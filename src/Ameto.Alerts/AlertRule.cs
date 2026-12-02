@@ -199,6 +199,14 @@ public sealed class AlertRule
 public abstract class AlertChannel
 {
     public string Type { get; init; } = "";
+
+    /// <summary>
+    /// On a response only: the channel's place in the stored rule. A client sends it back with the
+    /// channel, and a hidden secret is kept from THAT stored channel — not from whichever stood at
+    /// the same position, which is a different one once a channel before it was removed. Never stored.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Ref { get; set; }
     /// <summary>When true, this channel only fires on escalation (not on the initial notification).</summary>
     public bool   EscalationOnly { get; set; }
     /// <summary>When set, this channel only fires if the rule's severity is at least this. Null = any severity.</summary>
@@ -333,7 +341,18 @@ public sealed class AlertStateSnapshot
 
     /// <summary>Why the rule is not evaluated — its filter no longer parses. Null while it is.</summary>
     public string?                 Error        { get; init; }
+
+    /// <summary>
+    /// The checks have been passing the rule by — no search slot was free, or its store could not
+    /// answer — and since when; null once a check reads it again. Said here, and not only in the
+    /// server log once a minute: a rule that is not checked cannot fire, and that is the
+    /// operator's to know.
+    /// </summary>
+    public AlertSkip?              Skipped      { get; init; }
 }
+
+/// <summary>Why the checks pass a rule by — <c>busy</c>, <c>loading</c>, <c>degraded</c>, <c>closed</c> — and since when.</summary>
+public sealed record AlertSkip(string Reason, DateTimeOffset Since);
 
 /// <summary>One group of a rule split by groups, as the state endpoint shows it.</summary>
 public sealed class AlertGroupStateSnapshot

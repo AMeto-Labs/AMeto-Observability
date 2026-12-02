@@ -8,20 +8,13 @@ import { LucideAngularModule } from 'lucide-angular';
 import { format } from 'date-fns';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
+import { Observable } from 'rxjs';
 import {
   AlertRule, AlertStateSnapshot, AlertHistoryEntry, AlertSilence, AlertSource, AlertSeverity, AlertComparator,
-  AlertPreviewResult, MaintenanceWindow, AlertGroupState,
+  MaintenanceWindow, AlertGroupState, AlertSkip,
 } from '../../core/models/alert.model';
-import { measureText, ruleToRequest } from './rule-draft';
-
-/**
- * The preview's verdict. A `null` value means the window holds no finite value (every point NaN or
- * infinite, #92): the server evaluates nothing and leaves the rule's state alone, so the preview
- * claims no verdict either — "ok" there read as "this rule would resolve".
- */
-export function previewVerdict(p: AlertPreviewResult): string {
-  return p.value == null ? 'no data' : p.wouldFire ? 'WOULD FIRE' : 'ok';
-}
+import { serverSentence } from '../../shared/utils/unavailable';
+import { fmtThreshold, fmtValue, measureText, ruleToRequest } from './rule-draft';
 
 interface MaintDraft { name: string; days: boolean[]; startTime: string; durationMinutes: number; maxSeverity: string; }
 
@@ -58,8 +51,11 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   maintDraft: MaintDraft = this.blankMaint();
   readonly dayLabels = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
-  /** Rules whose groups the user folded or unfolded; the rest follow their state (see groupsOpen). */
-  private readonly toggled = signal<ReadonlySet<string>>(new Set());
+  /** Open or folded, as the user chose it, by rule; a rule not in it follows its state (see groupsOpen). */
+  private readonly folds = signal<ReadonlyMap<string, boolean>>(new Map());
+
+  /** What the last ack, silence, toggle or delete could not do — said, not swallowed. */
+  readonly actionError = signal<string | null>(null);
 
   private readonly comparators: { v: AlertComparator; label: string }[] = [
     { v: 'GreaterThan', label: '>' }, { v: 'GreaterOrEqual', label: '≥' },
@@ -107,11 +103,21 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
 
   /** The rule sent back whole, one field changed — nothing the list does not show is lost. */
   toggleEnabled(r: AlertRule) {
-    this.api.updateAlert(r.id, { ...ruleToRequest(r), enabled: !r.enabled }).subscribe(() => this.reload());
+    this.act(this.api.updateAlert(r.id, { ...ruleToRequest(r), enabled: !r.enabled }), () => this.reload(),
+      `"${r.name}" could not be ${r.enabled ? 'disabled' : 'enabled'}`);
   }
   remove(r: AlertRule) {
     if (!confirm(`Delete rule "${r.name}"?`)) return;
-    this.api.deleteAlert(r.id).subscribe(() => this.reload());
+    this.act(this.api.deleteAlert(r.id), () => this.reload(), `"${r.name}" could not be deleted`);
+  }
+
+  /** An action of the list: done, it refreshes what it changed; refused, it says so — "ack failed: …" — rather than nothing. */
+  private act<T>(op: Observable<T>, done: () => void, failed: string): void {
+    this.actionError.set(null);
+    op.subscribe({
+      next: () => done(),
+      error: (e: unknown) => this.actionError.set(`${failed}: ${serverSentence(e) ?? 'the server did not answer'}.`),
+    });
   }
 
   // ── Maintenance windows ─────────────────────────────────────────────────────
@@ -175,21 +181,21 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
 
   ack(id: string, e: Event, group?: string) {
     e.stopPropagation();
-    this.api.ackAlert(id, group).subscribe(() => this.refreshState());
+    this.act(this.api.ackAlert(id, group), () => this.refreshState(), 'The acknowledgement was refused');
   }
   unack(id: string, e: Event, group?: string) {
     e.stopPropagation();
-    this.api.unackAlert(id, group).subscribe(() => this.refreshState());
+    this.act(this.api.unackAlert(id, group), () => this.refreshState(), 'The acknowledgement could not be cleared');
   }
   silence(r: AlertRule, group?: AlertGroupState) {
     const what = group ? `"${r.name}" · ${group.label}` : `"${r.name}"`;
     const mins = Number(prompt(`Silence ${what} for how many minutes?`, '60'));
     if (!mins || mins <= 0) return;
-    this.api.createAlertSilence(r.id, mins, undefined, group?.id)
-      .subscribe(() => { if (this.tab() === 'silences') this.loadSilences(); });
+    this.act(this.api.createAlertSilence(r.id, mins, undefined, group?.id),
+      () => { if (this.tab() === 'silences') this.loadSilences(); }, `${what} could not be silenced`);
   }
   removeSilence(s: AlertSilence) {
-    this.api.deleteAlertSilence(s.id).subscribe(() => this.loadSilences());
+    this.act(this.api.deleteAlertSilence(s.id), () => this.loadSilences(), 'The silence could not be removed');
   }
   ruleName(id: string): string { return this.rules().find(r => r.id === id)?.name ?? id; }
 
@@ -212,6 +218,16 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     return this.fmtNum(s?.lastValue);
   }
 
+  /** Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store is loading". */
+  skippedText(r: AlertRule, s: AlertSkip): string {
+    const store = r.source === 'Metric' ? 'Metrics' : r.source === 'Trace' ? 'Traces' : 'Logs';
+    const why = s.reason === 'busy'     ? 'every search slot of the server is busy'
+              : s.reason === 'loading'  ? `the ${store} store is still loading`
+              : s.reason === 'degraded' ? `the ${store} store could not load everything at startup`
+              :                           `the ${store} store is closed`;
+    return `Not checked for ${this.fmtAgo(s.since, false)}: ${why}. The rule keeps its state and cannot fire until it is checked again.`;
+  }
+
   /** A rule split by groups — its state carries them, or at least their counts. */
   isSplit(r: AlertRule): boolean { return !!r.perGroup && (r.groupBy?.length ?? 0) > 0 && r.source === 'Log'; }
 
@@ -224,18 +240,20 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     return parts.join(' · ');
   }
 
-  /** Groups are shown open while some of them fire or wait, folded otherwise — until the user says. */
+  /**
+   * Groups are shown open while some of them fire or wait, folded otherwise — until the user says.
+   * What the user said is kept as said, open or folded: a group that starts to fire does not fold
+   * a list the user opened.
+   */
   groupsOpen(id: string): boolean {
+    const chosen = this.folds().get(id);
+    if (chosen !== undefined) return chosen;
     const s = this.stateOf(id);
-    const busy = !!(s?.groupsFiring || s?.groupsPending);
-    return this.toggled().has(id) ? !busy : busy;
+    return !!(s?.groupsFiring || s?.groupsPending);
   }
   toggleGroups(id: string) {
-    this.toggled.update(set => {
-      const next = new Set(set);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return next;
-    });
+    const open = !this.groupsOpen(id);
+    this.folds.update(m => new Map(m).set(id, open));
   }
 
   /** How long ago — "firing since 14:02 · 4 min" — for a group's row. */
@@ -260,7 +278,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   }
   condOp(r: AlertRule): string {
     if (r.source === 'Log' && r.noData) return '< 1';
-    return `${this.comparators.find(x => x.v === r.comparator)?.label ?? r.comparator} ${this.fmtNum(r.threshold)}`;
+    return `${this.comparators.find(x => x.v === r.comparator)?.label ?? r.comparator} ${fmtThreshold(r.threshold)}`;
   }
 
   sevCls(s: AlertSeverity): string { return 'sev-' + s.toLowerCase(); }
@@ -276,7 +294,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     if (s % 60 === 0 && s >= 60) return s / 60 + 'm';
     return s + 's';
   }
-  fmtNum(v: number | null | undefined): string { return v == null ? '—' : (v === Math.floor(v) ? String(v) : v.toFixed(2)); }
+  fmtNum(v: number | null | undefined): string { return fmtValue(v); }
   fmtTime(iso: string): string { return iso ? format(new Date(iso), 'dd/MM HH:mm:ss') : '—'; }
   fmtAgo(iso?: string | null, suffix = true): string {
     if (!iso) return '—';

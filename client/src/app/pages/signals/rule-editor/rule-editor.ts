@@ -4,13 +4,15 @@ import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
-import { catchError, debounceTime, distinctUntilChanged, map, of, switchMap, tap } from 'rxjs';
+import { Subject, catchError, concat, distinctUntilChanged, map, of, switchMap, timer } from 'rxjs';
 
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
+import { ViewPermission } from '../../../core/models/auth.model';
+import { MayLeave } from '../../../core/guards/may-leave.guard';
 import {
-  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewResult, AlertRuleError, AlertSeverity, AlertSource,
-  PreviewRange, TraceMetricKind,
+  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewResult, AlertRuleError, AlertRuleUpsertRequest,
+  AlertSeverity, AlertSource, PreviewRange, TraceMetricKind,
 } from '../../../core/models/alert.model';
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
@@ -18,7 +20,8 @@ import { serverSentence, unavailableMessage } from '../../../shared/utils/unavai
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
 import {
-  MAX_GROUPS_LIMIT, RuleDraft, blankDraft, clampGroups, draftToRequest, measureText, ruleToDraft,
+  MAX_GROUPS_LIMIT, RuleDraft, blankDraft, clampGroups, definitionOnly, draftToRequest, fmtThreshold as thresholdText,
+  fmtValue, measureText, previewVerdict, ruleToDraft,
 } from '../rule-draft';
 import { RuleChart, ruleChart, suggestThreshold } from './rule-chart';
 
@@ -28,6 +31,14 @@ type CheckState =
   | { state: 'checking' }
   | { state: 'ok'; query: string | null }
   | { state: 'error'; error: string; field: string | null };
+
+/** One read of the preview: what was asked, and with which condition — the verdict it comes back with is that condition's. */
+interface PreviewRun {
+  req: AlertRuleUpsertRequest;
+  key: string;
+  range: PreviewRange;
+  comparator: AlertComparator;
+}
 
 /** Group-by keys a notification may carry without a second thought: the built-in fields, not a property's values. */
 const BUILTIN_KEYS = new Set(['@service', 'ServiceName', 'service.name', '@l', 'Level']);
@@ -52,16 +63,18 @@ const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 4
   templateUrl: './rule-editor.html',
   styleUrl: './rule-editor.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: { '(window:beforeunload)': 'onBeforeUnload($event)' },
 })
-export class RuleEditorComponent {
+export class RuleEditorComponent implements MayLeave {
   private readonly api    = inject(ApiService);
+  private readonly auth   = inject(AuthService);
   private readonly route  = inject(ActivatedRoute);
   private readonly router = inject(Router);
   /**
    * Rules are an admin's to write, and so are the calls that read for one — validate, draft,
    * preview (the server keeps all of them to admins). Anyone else sees the rule as it is stored.
    */
-  readonly canSave = inject(AuthService).isAdmin;
+  readonly canSave = this.auth.isAdmin;
 
   readonly sources: AlertSource[]     = ['Log', 'Metric', 'Trace'];
   readonly severities: AlertSeverity[] = ['Info', 'Warning', 'Critical'];
@@ -85,6 +98,8 @@ export class RuleEditorComponent {
   readonly draft      = signal<RuleDraft>(blankDraft());
   readonly loading    = signal(true);
   readonly loadError  = signal<string | null>(null);
+  /** The Logs page's query could not be taken apart for a reason other than its own — said, and the rule starts empty. */
+  readonly draftError = signal<string | null>(null);
   readonly isNew      = signal(true);
   readonly fromLogs   = signal(false);
   /** A Logs table with several value columns: the ones the rule could watch. */
@@ -97,8 +112,11 @@ export class RuleEditorComponent {
   readonly preview      = signal<AlertPreviewResult | null>(null);
   readonly previewError = signal<string | null>(null);
   readonly previewing   = signal(false);
-  /** The definition the preview was made for — it goes stale when the rule changes. */
-  private readonly previewedKey = signal<string | null>(null);
+  /** The read the preview on screen came from — it goes stale when the rule changes. */
+  private readonly previewed = signal<PreviewRun | null>(null);
+  /** The read on its way; a new one replaces it, and the one before is cancelled. */
+  private inFlight: PreviewRun | null = null;
+  private readonly previewRuns = new Subject<PreviewRun>();
   readonly saving     = signal(false);
   readonly saveError  = signal<AlertRuleError | null>(null);
   readonly testStatus = signal('');
@@ -122,8 +140,13 @@ export class RuleEditorComponent {
   readonly keysCarryData = computed(() => this.draft().groupBy.some(k => !BUILTIN_KEYS.has(k)));
   /** A metric rule's label filters as the Metrics page writes them: <code>k=v, k2=v2</code>. */
   readonly labelsText    = computed(() => Object.entries(this.draft().labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', '));
-  /** The groups past the threshold in the window read now. */
-  readonly pastNow       = computed(() => this.preview()?.groups?.filter(g => g.wouldFire).length ?? 0);
+  /** The groups past the threshold in the window read now — all of them, as the server counted, not only the ones it listed. */
+  readonly pastNow       = computed(() => {
+    const p = this.preview();
+    return p?.groupsPast ?? p?.groups?.filter(g => g.wouldFire).length ?? 0;
+  });
+  /** The comparison the preview on screen was read with — not the draft's, which may have changed since. */
+  readonly previewComparator = computed(() => this.previewed()?.comparator ?? this.effectiveComparator());
 
   readonly fieldError = (field: string) => computed(() => {
     const c = this.check();
@@ -142,7 +165,7 @@ export class RuleEditorComponent {
       d.threshold, d.comparator,
     ]);
   });
-  readonly previewStale = computed(() => this.preview() !== null && this.previewedKey() !== this.definitionKey());
+  readonly previewStale = computed(() => this.preview() !== null && this.previewed()?.key !== this.definitionKey());
 
   /** The part of a log rule the server's parser checks — filter, measure, keys; null: nothing to check. */
   private readonly validationKey = computed(() => {
@@ -152,30 +175,65 @@ export class RuleEditorComponent {
       : null;
   });
 
+  /** Drawn against the draft's own condition — moving the threshold moves the line and the shading at once. */
   readonly chart = computed<RuleChart | null>(() =>
-    ruleChart(this.preview()?.history ?? null, this.effectiveThreshold(), this.firesAbove()));
+    ruleChart(this.preview()?.history ?? null, this.effectiveThreshold(), this.effectiveComparator()));
   readonly suggested = computed(() =>
     this.firesAbove() ? suggestThreshold(this.preview()?.history?.p95 ?? null) : null);
-  /** The Logs page query the rule reads, as the server builds it — "Open in Logs" opens it there. */
+  /**
+   * The Logs page query the rule reads, as the server builds it — "Open in Logs" opens it there.
+   * None while the definition is being checked or does not parse: the query of the text before
+   * is not this text's.
+   */
   readonly logsQuery = computed(() => {
     const c = this.check();
-    if (c.state === 'ok' && c.query) return c.query;
-    return this.preview()?.query ?? (this.isLog() ? this.draft().filter : null);
+    if (c.state === 'checking' || c.state === 'error') return null;
+    if (c.state === 'ok') return c.query ?? (this.isLog() ? this.draft().filter : null);
+    return this.previewStale() ? null : this.preview()?.query ?? null;
   });
 
+  /** What the draft was when it was loaded — what leaving the page would lose is the difference. */
+  private baseline: string | null = null;
+  /** Saved: the page is left on purpose. */
+  private leaving = false;
+
   constructor() {
-    // The server's parser, a moment after typing stops: the same checks a save makes, with nothing read.
+    // The server's parser, a moment after typing stops: the same checks a save makes, with nothing
+    // read. The answer for the text before is dropped the moment the text changes — not when typing
+    // stops — so "Valid" never stands under a filter it was not given.
     toObservable(this.validationKey).pipe(
       distinctUntilChanged(),
-      tap(key => this.check.set(key === null ? { state: 'idle' } : { state: 'checking' })),
-      debounceTime(300),
       switchMap(key => key === null
         ? of<CheckState>({ state: 'idle' })
-        : this.api.validateAlert(draftToRequest(this.draft())).pipe(
-            map(r => ({ state: 'ok', query: r.query ?? null }) as CheckState),
-            catchError((e: unknown) => of(checkError(e))))),
+        : concat(
+            of<CheckState>({ state: 'checking' }),
+            timer(300).pipe(switchMap(() =>
+              this.api.validateAlert(definitionOnly(draftToRequest(this.draft()))).pipe(
+                map(r => ({ state: 'ok', query: r.query ?? null }) as CheckState),
+                catchError((e: unknown) => of(checkError(e)))))))),
       takeUntilDestroyed(),
     ).subscribe(c => this.check.set(c));
+
+    // One preview in flight. A new read — another range, Enter again, "read it again" — cancels
+    // the one before, and so does leaving the page: the request is aborted and the server stops
+    // reading, giving back the search slot a history check holds. An answer that arrives is
+    // always the answer to the last read asked for.
+    this.previewRuns.pipe(
+      switchMap(run => this.api.previewAlert(run.req).pipe(
+        map(p => ({ run, p, error: null as unknown })),
+        catchError((e: unknown) => of({ run, p: null as AlertPreviewResult | null, error: e })))),
+      takeUntilDestroyed(),
+    ).subscribe(({ run, p, error }) => {
+      this.inFlight = null;
+      this.previewing.set(false);
+      if (p) {
+        this.preview.set(p);
+        this.previewed.set(run);
+      } else {
+        this.preview.set(null);
+        this.previewError.set(unavailableMessage(error) ?? serverSentence(error) ?? 'The preview failed.');
+      }
+    });
 
     this.load();
   }
@@ -183,7 +241,9 @@ export class RuleEditorComponent {
   // ── Loading ─────────────────────────────────────────────────────────────────
 
   private load(): void {
-    this.api.getPropertyNames().subscribe({ next: p => this.propNames.set(p), error: () => {} });
+    // Property names are read from the log store: asked only by someone who may view logs.
+    if (this.auth.can(ViewPermission.Logs))
+      this.api.getPropertyNames().subscribe({ next: p => this.propNames.set(p), error: () => {} });
 
     const id = this.route.snapshot.paramMap.get('id');
     if (id) {
@@ -198,6 +258,13 @@ export class RuleEditorComponent {
       return;
     }
 
+    // A new rule is an admin's to make; anyone else has nothing to do on an empty editor.
+    if (!this.canSave()) {
+      this.loadError.set('Rules are created by an admin.');
+      this.loading.set(false);
+      return;
+    }
+
     const qp = this.route.snapshot.queryParamMap;
     if (qp.get('from') !== 'logs') { this.ready(); return; }
 
@@ -206,8 +273,14 @@ export class RuleEditorComponent {
     if (!q) { this.patch({ name: 'All events' }); this.ready(); return; }
     this.api.draftAlert(q).subscribe({
       next: dr => { this.applyDraft(dr); this.ready(); },
-      // The page's query does not parse (a half-typed filter): it stays in the field, with the parser's word under it.
-      error: () => { this.patch({ filter: q, name: nameFor(q) }); this.ready(); },
+      error: (e: unknown) => {
+        // A 400 is the parser's: the query does not parse (a half-typed filter) — it stays in the
+        // field, with the parser's word under it. Anything else is no verdict on the query: the
+        // rule starts empty, and says why, rather than taking a whole select for its filter.
+        if (e instanceof HttpErrorResponse && e.status === 400) this.patch({ filter: q, name: nameFor(q) });
+        else this.draftError.set(`The Logs query could not be taken apart (${serverSentence(e) ?? 'the server did not answer'}), so the rule starts empty. The query was: ${q}`);
+        this.ready();
+      },
     });
   }
 
@@ -227,7 +300,24 @@ export class RuleEditorComponent {
   /** Loaded: a log rule's value is read at once — the editor opens on what the rule would see. */
   private ready(): void {
     this.loading.set(false);
+    this.baseline = JSON.stringify(draftToRequest(this.draft()));
     if (this.isLog()) this.runPreview();
+  }
+
+  /** Changes to the rule not saved yet. */
+  private dirty(): boolean {
+    return !this.leaving && this.baseline !== null && this.canSave()
+      && JSON.stringify(draftToRequest(this.draft())) !== this.baseline;
+  }
+
+  /** Whether the page may be left now — asked by the route on Cancel, the crumbs, the nav, anything but Save. */
+  mayLeave(): boolean {
+    return !this.dirty() || window.confirm('Leave without saving? The changes to this rule will be lost.');
+  }
+
+  /** A refresh or a closed tab: the browser asks, if there is something to lose. */
+  onBeforeUnload(e: BeforeUnloadEvent): void {
+    if (this.dirty()) e.preventDefault();
   }
 
   // ── Editing ─────────────────────────────────────────────────────────────────
@@ -235,9 +325,18 @@ export class RuleEditorComponent {
   patch(p: Partial<RuleDraft>): void { this.draft.update(d => ({ ...d, ...p })); }
 
   setSource(source: AlertSource): void {
-    this.patch({ source });
+    const from = this.draft().source;
+    if (from === source) return;
+    // A log rule's split keys are properties, a metric rule's group-by keys are label names:
+    // neither means anything to the other, and a metric rule has no field to remove them in.
+    this.patch(from === 'Log' || source === 'Log' ? { source, groupBy: [], perGroup: true } : { source });
     this.preview.set(null);
     this.previewError.set(null);
+  }
+
+  /** The dead-man's switch counts: turned on, it takes the measure back to a count, which the server requires. */
+  setNoData(on: boolean): void {
+    this.patch(on ? { noData: true, measureKind: 'Count', measureProperty: '' } : { noData: false });
   }
 
   setMeasure(kind: AlertMeasureKind): void {
@@ -270,27 +369,21 @@ export class RuleEditorComponent {
 
   runPreview(range: PreviewRange = this.range()): void {
     if (!this.canSave()) return;   // the server's to refuse; the panel says so instead
-    this.range.set(range);
     const key = this.definitionKey();
+    // The same read already on its way — an Enter held down — is not asked again.
+    if (this.inFlight && this.inFlight.key === key && this.inFlight.range === range) return;
+    this.range.set(range);
     this.previewing.set(true);
     this.previewError.set(null);
-    this.api.previewAlert({ ...draftToRequest(this.draft()), range }).subscribe({
-      next: p => {
-        this.preview.set(p);
-        this.previewedKey.set(key);
-        this.previewing.set(false);
-      },
-      error: (e: unknown) => {
-        this.previewing.set(false);
-        this.preview.set(null);
-        this.previewError.set(unavailableMessage(e) ?? serverSentence(e) ?? 'The preview failed.');
-      },
-    });
+    const run: PreviewRun = {
+      req: { ...definitionOnly(draftToRequest(this.draft())), range },
+      key, range, comparator: this.effectiveComparator(),
+    };
+    this.inFlight = run;
+    this.previewRuns.next(run);
   }
 
-  verdict(p: AlertPreviewResult): string {
-    return p.value == null ? 'no data' : p.wouldFire ? 'WOULD FIRE' : 'ok';
-  }
+  verdict(p: AlertPreviewResult): string { return previewVerdict(p); }
 
   // ── Saving ──────────────────────────────────────────────────────────────────
 
@@ -302,7 +395,7 @@ export class RuleEditorComponent {
     const req = draftToRequest(d);
     const op = d.id ? this.api.updateAlert(d.id, req) : this.api.createAlert(req);
     op.subscribe({
-      next: () => { this.saving.set(false); void this.router.navigate(['/signals']); },
+      next: () => { this.saving.set(false); this.leaving = true; void this.router.navigate(['/signals']); },
       error: (e: unknown) => {
         this.saving.set(false);
         this.saveError.set(ruleError(e) ?? { error: serverSentence(e) ?? 'The rule could not be saved.' });
@@ -329,16 +422,20 @@ export class RuleEditorComponent {
 
   fmtDuration(s: number): string {
     if (s === 0) return 'off';
+    return this.fmtSpan(s);
+  }
+
+  /** A length of time that may be none — "0 min", not "off". */
+  fmtSpan(s: number): string {
+    if (s === 0) return '0 min';
     if (s % 86400 === 0) return `${s / 86400} d`;
     if (s % 3600 === 0) return `${s / 3600} h`;
     if (s % 60 === 0) return `${s / 60} min`;
     return `${s} s`;
   }
 
-  fmtNum(v: number | null | undefined): string {
-    if (v == null) return '—';
-    return Number.isInteger(v) ? v.toLocaleString('en-US') : v.toLocaleString('en-US', { maximumFractionDigits: 2 });
-  }
+  fmtNum(v: number | null | undefined): string { return fmtValue(v); }
+  fmtThreshold(v: number): string { return thresholdText(v); }
 
   cmpLabel(c: AlertComparator): string { return this.comparators.find(x => x.v === c)?.label ?? c; }
 }

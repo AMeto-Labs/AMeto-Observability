@@ -1,7 +1,10 @@
 import {
-  AlertChannel, AlertComparator, AlertMeasureKind, AlertRule, AlertRuleUpsertRequest, AlertSeverity, AlertSource,
-  TraceMetricKind,
+  AlertChannel, AlertComparator, AlertMeasureKind, AlertPreviewResult, AlertRule, AlertRuleUpsertRequest, AlertSeverity,
+  AlertSource, TraceMetricKind,
 } from '../../core/models/alert.model';
+
+/** What a stored secret comes back as: the server keeps the stored value when it gets this back. */
+export const SECRET_MASK = '********';
 
 /**
  * A rule as the editor holds it, and the one place a rule becomes a request and back.
@@ -21,6 +24,12 @@ export interface SecretKV     { name: string; value: string; }
 
 export interface ChannelDraft {
   type: ChannelType;
+  /**
+   * The channel's place in the stored rule, as the server gave it; null for a channel added
+   * here. Sent back, it tells the server which stored channel a hidden secret is kept from —
+   * so removing a channel before it does not hand its secrets to the next one.
+   */
+  ref: number | null;
   url: string;
   /** Webhook headers; a stored value comes back masked and goes back masked, which keeps it. */
   headers: HeaderKV[];
@@ -84,7 +93,7 @@ export function blankDraft(): RuleDraft {
 
 export function newChannel(type: ChannelType): ChannelDraft {
   return {
-    type, url: '', headers: [], host: '', port: 587, useSsl: true, username: '', password: '', from: '', to: '',
+    type, ref: null, url: '', headers: [], host: '', port: 587, useSsl: true, username: '', password: '', from: '', to: '',
     botToken: '', chatId: '', webhookUrl: '', routingKey: '', escalationOnly: false, minSeverity: '', steps: [], secrets: [],
   };
 }
@@ -150,6 +159,39 @@ export function ruleToRequest(r: AlertRule): AlertRuleUpsertRequest {
   return draftToRequest(ruleToDraft(r));
 }
 
+/**
+ * The rule as validate and the preview need it: its definition and condition, without the
+ * channels and template — nothing to read there, and no secret typed into a channel goes out
+ * with every keystroke.
+ */
+export function definitionOnly(req: AlertRuleUpsertRequest): AlertRuleUpsertRequest {
+  return { ...req, channels: [], template: undefined };
+}
+
+/**
+ * The preview's verdict. A `null` value means the window holds no finite value (every point NaN or
+ * infinite, #92): the server evaluates nothing and leaves the rule's state alone, so the preview
+ * claims no verdict either — "ok" there read as "this rule would resolve".
+ */
+export function previewVerdict(p: AlertPreviewResult): string {
+  return p.value == null ? 'no data' : p.wouldFire ? 'WOULD FIRE' : 'ok';
+}
+
+/**
+ * A value a rule read: whole numbers with separators, others to the precision they need — a
+ * measure under 1 keeps its digits (0.0042, not 0).
+ */
+export function fmtValue(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '—';
+  if (Number.isInteger(v)) return v.toLocaleString('en-US');
+  return Math.abs(v) >= 1 ? v.toLocaleString('en-US', { maximumFractionDigits: 2 }) : `${+v.toPrecision(3)}`;
+}
+
+/** A threshold as it was written — never rounded: 0.005 is not 0.01. */
+export function fmtThreshold(v: number): string {
+  return v.toLocaleString('en-US', { maximumFractionDigits: 20 });
+}
+
 export function clampGroups(n: number): number {
   return Math.min(MAX_GROUPS_LIMIT, Math.max(1, Math.round(+n || DEFAULT_MAX_GROUPS)));
 }
@@ -165,7 +207,7 @@ export function secondsOf(ts: string | undefined, fallback: number): number {
 function channelToDraft(c: AlertChannel): ChannelDraft {
   const x = c as AlertChannel & Record<string, any>;
   return {
-    type: x.type as ChannelType, url: x['url'] ?? '',
+    type: x.type as ChannelType, ref: typeof x['ref'] === 'number' ? x['ref'] : null, url: x['url'] ?? '',
     headers: Object.entries((x['headers'] as Record<string, string> | undefined) ?? {}).map(([key, value]) => ({ key, value })),
     host: x['host'] ?? '', port: x['port'] ?? 587, useSsl: x['useSsl'] ?? true,
     username: x['username'] ?? '', password: x['password'] ?? '', from: x['from'] ?? '', to: x['to'] ?? '',
@@ -183,7 +225,8 @@ function channelToDraft(c: AlertChannel): ChannelDraft {
 }
 
 function draftToChannel(c: ChannelDraft): AlertChannel {
-  const esc = { escalationOnly: c.escalationOnly, minSeverity: c.minSeverity || undefined };
+  // -1: a channel added here — no stored channel to keep a hidden value from.
+  const esc = { ref: c.ref ?? -1, escalationOnly: c.escalationOnly, minSeverity: c.minSeverity || undefined };
   switch (c.type) {
     case 'webhook': {
       const headers = c.headers.filter(h => h.key.trim());

@@ -12,7 +12,9 @@ public interface IAlertSearchGate
     TimeSpan Budget { get; }
 
     /// <summary>A search slot to dispose when the search is done, or null when the server is at its limit.</summary>
-    ValueTask<IDisposable?> TryEnterAsync(CancellationToken ct);
+    /// <param name="wait">How long to wait for one; zero or less: the server's own wait for a search
+    /// (<c>Ameto:Query:QueueWait</c>), what a person at a page sits through.</param>
+    ValueTask<IDisposable?> TryEnterAsync(TimeSpan wait, CancellationToken ct);
 }
 
 /// <summary>
@@ -21,7 +23,10 @@ public interface IAlertSearchGate
 /// the log store, as one person at the Logs page is) and gives it back after the last of them; a
 /// preview or a history check holds one for its whole request.
 /// </summary>
-internal sealed class AlertSearchSlot(IAlertSearchGate? gate) : IDisposable
+/// <param name="wait">How long to wait for the slot: the server's own wait for a search (zero) for a
+/// preview, which a person is waiting on; longer for a check cycle, which keeps nobody waiting and
+/// would otherwise give up its turn to two long searches as soon as a person at the page would.</param>
+internal sealed class AlertSearchSlot(IAlertSearchGate? gate, TimeSpan wait = default) : IDisposable
 {
     private IDisposable? _lease;
     private int          _state;   // 0 not asked, 1 held, 2 refused
@@ -31,7 +36,7 @@ internal sealed class AlertSearchSlot(IAlertSearchGate? gate) : IDisposable
     {
         if (_state != 0) return _state == 1;
         if (gate is null) { _state = 1; return true; }
-        var lease = await gate.TryEnterAsync(ct).ConfigureAwait(false);
+        var lease = await gate.TryEnterAsync(wait, ct).ConfigureAwait(false);
         if (lease is null) { _state = 2; return false; }
         _lease = lease;
         _state = 1;

@@ -1,7 +1,24 @@
 import { describe, it, expect } from 'vitest';
 
 import { AlertRule } from '../../core/models/alert.model';
-import { blankDraft, draftToRequest, ruleToRequest, secondsOf } from './rule-draft';
+import { blankDraft, definitionOnly, draftToRequest, fmtThreshold, fmtValue, newChannel, ruleToRequest, secondsOf } from './rule-draft';
+
+/** One stored channel of every kind, as GET answers it — secrets masked, each with its place. */
+const EVERY_KIND = [
+  { type: 'webhook', ref: 0, url: 'https://hooks.example/x', headers: { Authorization: '********' }, escalationOnly: false, minSeverity: 'Critical' },
+  { type: 'smtp', ref: 1, host: 'smtp.example', port: 465, useSsl: true, username: 'ops', password: '********', from: 'a@example', to: 'b@example', escalationOnly: true },
+  { type: 'telegram', ref: 2, botToken: '********', chatId: '42', escalationOnly: false },
+  { type: 'slack', ref: 3, webhookUrl: '********', escalationOnly: false },
+  { type: 'discord', ref: 4, webhookUrl: '********', escalationOnly: false },
+  { type: 'teams', ref: 5, webhookUrl: '********', escalationOnly: false },
+  { type: 'pagerduty', ref: 6, routingKey: '********', escalationOnly: false },
+  {
+    type: 'httpflow', ref: 7, escalationOnly: false,
+    steps: [{ name: 'post', method: 'POST', url: 'https://flow.example/{{secret.TOKEN}}', headers: [{ key: 'X-Id', value: '{{alert.name}}' }],
+              bodyType: 'json', body: '{"v":{{alert.value}}}', extracts: [{ var: 'id', source: 'json', expr: '$.id' }] }],
+    secrets: { TOKEN: '********' },
+  },
+] as unknown as AlertRule['channels'];
 
 const base: AlertRule = {
   id: 'r1', name: 'rule', enabled: true, severity: 'Warning', source: 'Log',
@@ -24,6 +41,38 @@ describe('a rule as a request', () => {
     expect(req.labels).toEqual({ topic: 'payments' });
     expect(req.groupBy).toEqual(['partition']);
     expect((req.channels![0] as unknown as { headers: Record<string, string> }).headers).toEqual({ Authorization: '********' });
+  });
+
+  it('sends every kind of channel back whole — each field, its masked secrets and its place in the stored rule', () => {
+    const req = ruleToRequest({ ...base, channels: EVERY_KIND });
+    const sent = req.channels as unknown as Record<string, unknown>[];
+    expect(sent.map(c => c['type'])).toEqual(['webhook', 'smtp', 'telegram', 'slack', 'discord', 'teams', 'pagerduty', 'httpflow']);
+    expect(sent.map(c => c['ref'])).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(sent[0]).toMatchObject({ url: 'https://hooks.example/x', headers: { Authorization: '********' }, minSeverity: 'Critical' });
+    expect(sent[1]).toMatchObject({ host: 'smtp.example', port: 465, useSsl: true, username: 'ops', password: '********', from: 'a@example', to: 'b@example', escalationOnly: true });
+    expect(sent[2]).toMatchObject({ botToken: '********', chatId: '42' });
+    expect(sent.slice(3, 6).map(c => c['webhookUrl'])).toEqual(['********', '********', '********']);
+    expect(sent[6]).toMatchObject({ routingKey: '********' });
+    expect(sent[7]).toMatchObject({
+      secrets: { TOKEN: '********' },
+      steps: [{ name: 'post', method: 'POST', url: 'https://flow.example/{{secret.TOKEN}}', headers: [{ key: 'X-Id', value: '{{alert.name}}' }],
+                bodyType: 'json', body: '{"v":{{alert.value}}}', extracts: [{ var: 'id', source: 'json', expr: '$.id' }] }],
+    });
+  });
+
+  it('marks a channel added in the editor as matching no stored one', () => {
+    const req = draftToRequest({ ...blankDraft(), name: 'n', channels: [newChannel('slack')] });
+    expect((req.channels![0] as unknown as { ref: number }).ref).toBe(-1);
+  });
+
+  it('sends validate and the preview the definition only: no channel, no template', () => {
+    const req = definitionOnly(ruleToRequest({ ...base, channels: EVERY_KIND, template: '{{name}}' }));
+    expect([req.channels, req.template]).toEqual([[], undefined]);
+  });
+
+  it('writes a threshold as it is, and a small value with the digits it needs', () => {
+    expect([fmtThreshold(0.005), fmtThreshold(1.2345), fmtThreshold(1500)]).toEqual(['0.005', '1.2345', '1,500']);
+    expect([fmtValue(0.0042), fmtValue(12.345), fmtValue(null)]).toEqual(['0.0042', '12.35', '—']);
   });
 
   it('sends a log rule that counts with no groups as every log rule went before: no measure, no split', () => {

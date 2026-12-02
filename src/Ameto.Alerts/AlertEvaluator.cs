@@ -65,6 +65,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     /// <summary>Why a rule is not evaluated — its filter no longer parses — by rule id.</summary>
     private readonly ConcurrentDictionary<string, string> _ruleErrors = new();
+
+    /// <summary>The rules the checks have been passing by, why and since when, by rule id (see <see cref="AlertStateSnapshot.Skipped"/>).</summary>
+    private readonly ConcurrentDictionary<string, AlertSkip> _skipped = new();
     private readonly ConcurrentDictionary<string, AlertSilence> _silences = new();
     private readonly ConcurrentDictionary<string, MaintenanceWindow> _maintenance = new();
     private readonly AlertHistoryEntry[]   _history = new AlertHistoryEntry[HistoryCapacity];
@@ -173,9 +176,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         foreach (var r in rules)
         {
             string? error = _ruleErrors.GetValueOrDefault(r.Id);
+            var skipped = _skipped.GetValueOrDefault(r.Id);
             if (r.IsPerGroup)
             {
-                list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error));
+                list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error, skipped));
                 continue;
             }
             var s = _states.GetValueOrDefault(r.Id);
@@ -190,6 +194,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 AckedAt = s?.AckedAt,
                 AckedBy = s?.AckedBy,
                 Error = error,
+                Skipped = skipped,
             });
         }
         return list;
@@ -403,7 +408,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // rules after it are read. The evaluator is one more client of the store, queued with the
         // Logs page's searches, not a client per rule — so a busy server costs a cycle one wait for
         // a slot, not a wait per rule.
-        using var slot = new AlertSearchSlot(_gate);
+        // It waits for the slot as long as one rule may take, not as long as a person at the page
+        // would: a background check keeps nobody waiting.
+        using var slot = new AlertSearchSlot(_gate, RuleEvaluationBudget);
         var rules    = _store.GetAll();
         int lastScan = LastScanningRule(rules);
 
@@ -412,7 +419,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             var rule = rules[i];
             if (IsStopping) return;
             if (i > lastScan) slot.Release();   // no read after this one scans: the slot goes back
-            if (!rule.Enabled) { _states.TryRemove(rule.Id, out _); DropGroupsOf(rule.Id); continue; }
+            if (!rule.Enabled) { _states.TryRemove(rule.Id, out _); DropGroupsOf(rule.Id); _skipped.TryRemove(rule.Id, out _); continue; }
             try
             {
                 var reading = await ReadAsync(rule, now - rule.Window, now, slot, ct, preview: false);
@@ -434,6 +441,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 if (reading.Availability != QueryAvailability.Available)
                 {
                     WarnUnavailable(rule, reading.Availability);
+                    NoteSkipped(rule, reading.Availability.ToString().ToLowerInvariant(), now);
                     continue;
                 }
 
@@ -454,8 +462,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 if (reading.Busy)
                 {
                     WarnBusy(rule);
+                    NoteSkipped(rule, "busy", now);
                     continue;
                 }
+                _skipped.TryRemove(rule.Id, out _);   // read: checked again
 
                 if (rule.IsPerGroup)
                 {
@@ -503,6 +513,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     {
         foreach (var id in _ruleErrors.Keys)
             if (_store.GetById(id) is null) _ruleErrors.TryRemove(id, out _);
+        foreach (var id in _skipped.Keys)
+            if (_store.GetById(id) is null) _skipped.TryRemove(id, out _);
         foreach (var id in _groups.Keys)
             if (_store.GetById(id) is null) DropGroupsOf(id);
 

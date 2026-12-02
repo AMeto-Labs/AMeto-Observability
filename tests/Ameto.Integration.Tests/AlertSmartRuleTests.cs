@@ -643,6 +643,57 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal(_t0.AddMinutes(2), ev.GetStates().Single(x => x.RuleId == volume.Id).EvaluatedAt);      // checked all the same
     }
 
+    /// <summary>
+    /// A rule the checks pass by says so in its state — why, and since the first check that passed it
+    /// by — and stops saying it at the first check that reads it. And a check waits for a slot as long
+    /// as one rule may take, not the server's wait for a person at the Logs page; a preview, which a
+    /// person is waiting on, keeps that one.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_the_checks_pass_by_says_why_and_since_when_in_its_state()
+    {
+        Write(_t0, "payments", 3);
+        var errors = Save(new AlertRule { Id = "errors", Name = "errors", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 2 });
+        var shut = new CountingGate(grant: false);
+        var ev = NewEvaluator(shut);
+        _more.Add(ev);
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal(new AlertSkip("busy", _t0.AddMinutes(1)), ev.GetStates().Single(s => s.RuleId == errors.Id).Skipped);
+        Assert.Equal(ev.RuleEvaluationBudget, shut.LastWait);
+
+        await ev.PreviewReadingAsync(errors);
+        Assert.Equal(TimeSpan.Zero, shut.LastWait);   // the server's own wait: zero asks for it
+
+        shut.Grant = true;                            // a slot is free again
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(3));
+        var s = ev.GetStates().Single(x => x.RuleId == errors.Id);
+        Assert.Null(s.Skipped);
+        Assert.Equal(_t0.AddMinutes(3), s.EvaluatedAt);
+    }
+
+    /// <summary>
+    /// A history check whose request is cancelled — the editor read again, or left — stops reading and
+    /// gives its search slot back: the editor's abandoned reads do not hold the server's slots.
+    /// </summary>
+    [Fact]
+    public async Task A_cancelled_history_check_stops_and_gives_its_slot_back()
+    {
+        Write(_t0, "payments", 3);
+        var rule = Save(SplitRule("cancelled", 1));
+        var gate = new CountingGate(grant: true);
+        var ev = NewEvaluator(gate);
+        _more.Add(ev);
+
+        // Cancelled the moment it has its slot: the request is gone while the history is being read.
+        using var cancelled = new CancellationTokenSource();
+        gate.OnEnter = cancelled.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ev.BacktestAsync(rule, TimeSpan.FromDays(7), cancelled.Token));
+        Assert.Equal((1, 1), (gate.Entered, gate.Released));    // the slot it took is back
+    }
+
     /// <summary>The cycle's slot goes back after its last scanning log rule — not held while the rules after it are read.</summary>
     [Fact]
     public async Task The_search_slot_goes_back_after_the_last_scanning_log_rule()
@@ -729,12 +780,21 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     private sealed class CountingGate(bool grant) : IAlertSearchGate
     {
         public int Entered, Released;
+        /// <summary>Whether a slot is given; a test may change it between checks.</summary>
+        public bool Grant = grant;
+        /// <summary>Called as a slot is asked for — a test's hook into "while it holds one".</summary>
+        public Action? OnEnter;
         public TimeSpan Budget => TimeSpan.Zero;
 
-        public ValueTask<IDisposable?> TryEnterAsync(CancellationToken ct)
+        /// <summary>How long the last caller was ready to wait.</summary>
+        public TimeSpan LastWait;
+
+        public ValueTask<IDisposable?> TryEnterAsync(TimeSpan wait, CancellationToken ct)
         {
+            LastWait = wait;
+            OnEnter?.Invoke();
             Interlocked.Increment(ref Entered);
-            return new(grant ? new Lease(this) : null);
+            return new(Grant ? new Lease(this) : null);
         }
 
         private sealed class Lease(CountingGate gate) : IDisposable

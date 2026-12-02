@@ -55,6 +55,13 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
     }
 
+    private static async Task<(HttpStatusCode Status, JsonElement Body)> PutAsync(HttpClient client, string path, object body)
+    {
+        var resp = await client.PutAsJsonAsync(path, body);
+        var text = await resp.Content.ReadAsStringAsync();
+        return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
+    }
+
     // ── Validate ──────────────────────────────────────────────────────────────
 
     [Fact]
@@ -176,6 +183,7 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         var groups = p.GetProperty("groups").EnumerateArray().ToDictionary(g => g.GetProperty("label").GetString()!);
         Assert.Equal((4d, true),  (groups["preview-payments"].GetProperty("value").GetDouble(), groups["preview-payments"].GetProperty("wouldFire").GetBoolean()));
         Assert.Equal((1d, false), (groups["preview-checkout"].GetProperty("value").GetDouble(), groups["preview-checkout"].GetProperty("wouldFire").GetBoolean()));
+        Assert.Equal(1, p.GetProperty("groupsPast").GetInt32());   // of all the groups found, not only the ones listed
         Assert.StartsWith("select count(*) where @service in", p.GetProperty("query").GetString());
 
         var history = p.GetProperty("history");
@@ -219,6 +227,102 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         var entry = history.EnumerateArray().First(h => h.GetProperty("ruleId").GetString() == id);
         Assert.Equal("", entry.GetProperty("groupId").GetString());
         Assert.Equal("(a group)", entry.GetProperty("group").GetString());
+    }
+
+    // ── Hidden secrets ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A hidden secret is kept from the stored channel the client names by its <c>ref</c>: removing a
+    /// channel before it does not hand it another channel's secret. A client that sends no ref is
+    /// matched by position as before — and a mask that position cannot account for is refused, where
+    /// it used to save the rule without the channel.
+    /// </summary>
+    [Fact]
+    public async Task A_masked_secret_is_kept_from_the_channel_it_belongs_to_or_refused()
+    {
+        var admin = As();
+        async Task<string> CreateAsync()
+        {
+            var (status, created) = await PostAsync(admin, "/api/alerts", new
+            {
+                name = "two channels", source = "Log", filter = "@l = 'Error'",
+                channels = new object[]
+                {
+                    new { type = "slack", webhookUrl = "https://hooks.slack.invalid/A" },
+                    new { type = "telegram", botToken = "123:real-token", chatId = "42" },
+                },
+            });
+            Assert.Equal(HttpStatusCode.Created, status);
+            return created.GetProperty("id").GetString()!;
+        }
+
+        string id = await CreateAsync();
+        var back = await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}");
+        Assert.Equal(new[] { 0, 1 }, back.GetProperty("channels").EnumerateArray().Select(c => c.GetProperty("ref").GetInt32()));
+
+        // The Slack channel removed: the Telegram one goes back with its ref and its token masked — and keeps it.
+        var (kept, _) = await PutAsync(admin, $"/api/alerts/{id}", new
+        {
+            name = "two channels", source = "Log", filter = "@l = 'Error'",
+            channels = new object[] { new { type = "telegram", @ref = 1, botToken = "********", chatId = "42" } },
+        });
+        Assert.Equal(HttpStatusCode.OK, kept);
+        var stored = _factory.Services.GetRequiredService<AlertRuleStore>().GetById(id)!;
+        Assert.Equal("123:real-token", Assert.IsType<TelegramChannel>(Assert.Single(stored.Channels)).BotToken);
+
+        // The same removal from a client that sends no ref: the mask lands on the Slack channel's place.
+        string other = await CreateAsync();
+        var (refused, body) = await PutAsync(admin, $"/api/alerts/{other}", new
+        {
+            name = "two channels", source = "Log", filter = "@l = 'Error'",
+            channels = new object[] { new { type = "telegram", botToken = "********", chatId = "42" } },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, refused);
+        Assert.Equal("channels", body.GetProperty("field").GetString());
+        Assert.Equal(2, _factory.Services.GetRequiredService<AlertRuleStore>().GetById(other)!.Channels.Count);   // left as it was
+    }
+
+    /// <summary>
+    /// A hidden value is kept by its NAME: a webhook header or an HTTP-flow secret renamed while its
+    /// value stayed masked has nothing to be kept from, and is refused rather than saved as "********".
+    /// </summary>
+    [Fact]
+    public async Task A_masked_value_under_a_new_name_is_refused()
+    {
+        var admin = As();
+        var step = new { name = "post", method = "POST", url = "https://flow.invalid/hook", headers = Array.Empty<object>(), bodyType = "none" };
+        var (status, created) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "named secrets", source = "Log", filter = "@l = 'Error'",
+            channels = new object[]
+            {
+                new { type = "webhook", url = "https://hooks.invalid/x", headers = new Dictionary<string, string> { ["Authorisation"] = "Bearer real" } },
+                new { type = "httpflow", steps = new[] { step }, secrets = new Dictionary<string, string> { ["TOKEN"] = "abc" } },
+            },
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+
+        async Task<HttpStatusCode> SaveAsync(Dictionary<string, string> headers, Dictionary<string, string> secrets)
+        {
+            var (code, body) = await PutAsync(admin, $"/api/alerts/{id}", new
+            {
+                name = "named secrets", source = "Log", filter = "@l = 'Error'",
+                channels = new object[]
+                {
+                    new { type = "webhook", @ref = 0, url = "https://hooks.invalid/x", headers },
+                    new { type = "httpflow", @ref = 1, steps = new[] { step }, secrets },
+                },
+            });
+            if (code == HttpStatusCode.BadRequest) Assert.Equal("channels", body.GetProperty("field").GetString());
+            return code;
+        }
+
+        var keepAll = new Dictionary<string, string> { ["TOKEN"] = "********" };
+        Assert.Equal(HttpStatusCode.BadRequest, await SaveAsync(new() { ["Authorization"] = "********" }, keepAll));
+        Assert.Equal(HttpStatusCode.BadRequest, await SaveAsync(new() { ["Authorisation"] = "********" }, new() { ["TOKEN2"] = "********" }));
+        Assert.Equal(HttpStatusCode.OK,         await SaveAsync(new() { ["Authorisation"] = "********" }, keepAll));
+        Assert.Equal(HttpStatusCode.OK,         await SaveAsync(new() { ["Authorization"] = "Bearer typed again" }, keepAll));
     }
 
     /// <summary>

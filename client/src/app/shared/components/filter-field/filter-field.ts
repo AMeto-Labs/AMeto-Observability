@@ -4,7 +4,7 @@ import {
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 
 import { highlightFilterExpression } from '../../utils/filter-highlight';
-import { currentPrefix } from '../../../pages/events/store/events-filter.util';
+import { currentPrefix } from '../../utils/filter-prefix';
 
 /** The most candidates the popup lists. */
 const MAX_SHOWN = 40;

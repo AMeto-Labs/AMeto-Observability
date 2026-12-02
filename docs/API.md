@@ -697,6 +697,8 @@ Rule writes are admin-only because a rule owns its channels, and a channel holds
 
 **Secrets in channels.** Every response redacts channel secrets to `********`. Sending that sentinel back on an upsert means "unchanged" and the stored value is merged in — but only while the channel's destination is unchanged too (webhook URL, SMTP host/port, Telegram chat id, or the whole HTTP-flow step list). Moving the destination while leaving a secret masked returns `400`; re-send the secret to point a channel somewhere new.
 
+Each channel in a response carries `ref`, its place in the stored rule. Send it back with the channel (and `-1` for a channel added since): a masked secret is then kept from that stored channel, so removing a channel before it does not hand it another channel's secret. A channel sent without `ref` is matched with the stored channel at the same position, as before. A mask with nothing stored to keep it from — a webhook header or an HTTP-flow secret under a new name, or any masked secret whose stored channel is not of its kind or holds none — is refused (`400`, `field: "channels"`) rather than saved as `********`; type the value again.
+
 ### Log rules: filter, measure, groups
 
 A log rule is set by the same filter as the Logs page. Beside it, two optional fields say what to compute, and a third splits the rule into one incident per group:
@@ -720,7 +722,7 @@ A rule with a measure, or with `groupBy` and `perGroup`, is read as the Logs pag
 
 **Partial reads.** When a read runs out of its budget or reaches a cap, a count is a floor: it may keep a `>` rule firing (or resolve a `<` rule), never the opposite; any other measure decides nothing at that check.
 
-**Cost.** Every read that scans the log store takes a search slot from the server's search limit (`Ameto:Query:MaxConcurrent`), as a search from the Logs page does: one slot per check cycle for all its scanning log rules, given back after the last of them. A plain count that names no level — volume over the window, of one service or all — is read from event headers and takes none. When no slot is free within `Ameto:Query:QueueWait`, the cycle's scanning log rules keep their state and nothing is sent, said in the server log once a minute.
+**Cost.** Every read that scans the log store takes a search slot from the server's search limit (`Ameto:Query:MaxConcurrent`), as a search from the Logs page does: one slot per check cycle for all its scanning log rules, given back after the last of them. A plain count that names no level — volume over the window, of one service or all — is read from event headers and takes none. A check cycle waits for a slot as long as one rule may take (10 s) — longer than a search from a page waits (`Ameto:Query:QueueWait`), since it keeps nobody waiting; a preview waits as a page does. When none comes, the cycle's scanning log rules keep their state and nothing is sent, said in the server log once a minute and in each rule's state (`skipped`, below).
 
 **A filter that no longer parses** — accepted by an older build — leaves the rule unevaluated: `GET …/state` carries the parser's message in `error`, and the server log says it once.
 
@@ -747,7 +749,7 @@ A rule with a measure, or with `groupBy` and `perGroup`, is read as the Logs pag
 
 **Auth:** `admin`. Body: a rule, and optionally `"range": "1h" | "6h" | "24h" | "7d"`. Reads the rule's window now, exactly as a check reads it, under a search slot of its own.
 
-**Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`) and `groupsFound`; a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`.
+**Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`), `groupsFound` and `groupsPast` (how many of all the groups found are past the threshold); a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`.
 
 With `range`, `history` replays the rule: its window is read at points `stepSeconds` apart — the window itself, or wider so that there are at most 144 — newest first, under one search slot and the server's search budget, and the rule's state machine is stepped over them oldest first. It carries `points` (`at`, `value`, and `groups` — values of the up to five `groups` listed beside them), `firings` (how many times the rule, or a group of it, would have fired), `firingSeconds`, `coveredSeconds` (less than the range when the budget ran out: the most recent part is the part read), `partial`, `partialReason`, `median`, `p95` and `peak` of the value, and `busy` or `error` when it could not run. A spike shorter than the step may fall between points.
 
@@ -755,7 +757,7 @@ With `range`, `history` replays the rule: its window is read at points `stepSeco
 
 ### State, acknowledgement, silences
 
-`GET …/state` keeps one row per rule. For a rule with `perGroup`, the rule's `state` is its worst group's (Firing, then Pending, then Ok), `lastValue` the worst group's value, `ackedAt` set only when every firing group is acknowledged, and it adds `groups` (each: `id`, `key`, `label`, `state`, `value` — `null` when the last check had none — `pendingSince`, `firingSince`, `lastFiredAt`, `lastSeen`, `ackedAt`, `ackedBy`), `groupsTotal`, `groupsFiring`, `groupsPending` and `groupsOverLimit`. Every rule may carry `error` (see above).
+`GET …/state` keeps one row per rule. For a rule with `perGroup`, the rule's `state` is its worst group's (Firing, then Pending, then Ok), `lastValue` the worst group's value, `ackedAt` set only when every firing group is acknowledged, and it adds `groups` (each: `id`, `key`, `label`, `state`, `value` — `null` when the last check had none — `pendingSince`, `firingSince`, `lastFiredAt`, `lastSeen`, `ackedAt`, `ackedBy`), `groupsTotal`, `groupsFiring`, `groupsPending` and `groupsOverLimit`. Every rule may carry `error` (see above), and `skipped: { "reason": "busy" | "loading" | "degraded" | "closed", "since": "<time>" }` while the checks pass it by — every search slot busy, or its store unable to answer — `since` the first check of the run that did; it goes at the first check that reads the rule again. A rule that is not checked keeps its state and cannot fire.
 
 **A group's key is data from the rule's source**, so `groups` is returned only to a user who may view that source (the Logs, Metrics or Traces view permission); anyone else gets `groups: null` and the counts. In `…/history` and `…/silences` such a user sees a group's entry with `groupId: ""` and `group: "(a group)"`.
 

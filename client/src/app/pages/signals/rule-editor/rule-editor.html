@@ -24,6 +24,7 @@
   </header>
   @if (testStatus()) { <p class="status-line">{{ testStatus() }}</p> }
   @if (saveError(); as e) { <p class="status-line bad" role="alert">{{ e.error }}</p> }
+  @if (draftError(); as e) { <p class="status-line bad" role="alert">{{ e }}</p> }
 
   @if (loading()) {
     <div class="panel-empty">Loading…</div>
@@ -83,7 +84,7 @@
             }
           </div>
           <label class="chk">
-            <input type="checkbox" [ngModel]="draft().noData" (ngModelChange)="patch({ noData: $event })" />
+            <input type="checkbox" [ngModel]="draft().noData" (ngModelChange)="setNoData($event)" />
             Fire when no event arrives — the dead-man's switch: the condition becomes <code>count &lt; 1</code>
           </label>
         } @else if (draft().source === 'Metric') {
@@ -209,7 +210,8 @@
         <div class="cond-row">
           <label class="mini">Cooldown
             <select [ngModel]="draft().cooldownSeconds" (ngModelChange)="patch({ cooldownSeconds: +$event })">
-              @for (s of durationsFor(draft().cooldownSeconds, true); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
+              <!-- No "off": the server takes a cooldown of 0 for "not given" and keeps 15 minutes. -->
+              @for (s of durationsFor(draft().cooldownSeconds, false); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
             </select></label>
           <label class="mini">Re-notify
             <select [ngModel]="draft().repeatSeconds" (ngModelChange)="patch({ repeatSeconds: +$event })">
@@ -228,6 +230,9 @@
           @if (isSplit() && draft().perGroup) { <span class="hint">One message per rule and check: the groups that fired or resolved together</span> }
         </div>
         <app-rule-channels [channels]="draft().channels" (channelsChange)="patch({ channels: $event })" />
+        @if (saveError()?.field === 'channels') {
+          <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ saveError()!.error }}</p>
+        }
         <label class="fld"><span>Message template (optional)</span>
           <textarea [ngModel]="draft().template" (ngModelChange)="patch({ template: $event })" rows="2" spellcheck="false"></textarea></label>
         <p class="hint">{{ templateHint }}</p>
@@ -255,7 +260,7 @@
             <p class="field-msg warn">The rule has changed since this preview — <button type="button" class="link" (click)="runPreview()">read it again</button></p>
           }
           <p class="pv-now" [class.fires]="p.wouldFire">
-            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(effectiveComparator()) }} {{ fmtNum(p.threshold) }} → {{ verdict(p) }}
+            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(previewComparator()) }} {{ fmtThreshold(p.threshold) }} → {{ verdict(p) }}
           </p>
           @if (p.partial) { <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p> }
 
@@ -276,7 +281,7 @@
             </div>
             <div class="legend">
               @for (s of c.series; track $index) { <span class="lg"><i [style.background]="s.color"></i>{{ s.label }}</span> }
-              <span class="lg"><i class="lg-thr"></i>threshold {{ fmtNum(effectiveThreshold()) }}</span>
+              <span class="lg"><i class="lg-thr"></i>threshold {{ fmtThreshold(effectiveThreshold()) }}</span>
               <span class="lg"><i class="lg-band"></i>past it</span>
             </div>
           }
@@ -297,7 +302,7 @@
                 Checked every {{ fmtDuration(h.stepSeconds) }} — {{ h.points.length }} points, each read exactly as a check reads it.
                 A spike shorter than that may be missed.</p>
               @if (h.partial) {
-                <p class="field-msg warn">Covered {{ fmtDuration(h.coveredSeconds) }} of {{ h.range }} — {{ h.partialReason }}.</p>
+                <p class="field-msg warn">Covered {{ fmtSpan(h.coveredSeconds) }} of {{ h.range }} — {{ h.partialReason }}.</p>
               }
               @if (h.median != null) {
                 <div class="suggest-row">
@@ -327,7 +332,8 @@
           @if (isLog() && logsQuery(); as q) {
             <div class="q-box">
               <div class="lbl-row"><span>The same query on the Logs page</span>
-                <a [routerLink]="['/events']" [queryParams]="{ filter: q }" class="open-link">
+                <!-- A tab of its own: the draft here is not left behind. -->
+                <a [routerLink]="['/events']" [queryParams]="{ filter: q }" target="_blank" rel="noopener" class="open-link">
                   <lucide-icon name="external-link" [size]="11" /> Open in Logs</a></div>
               <code class="q">{{ q }}</code>
               @if (p.scanned != null) { <span class="hint">{{ fmtNum(p.scanned) }} events read for this window.</span> }

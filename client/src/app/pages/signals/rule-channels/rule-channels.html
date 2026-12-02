@@ -22,7 +22,7 @@
         <span class="hf-lbl">Headers</span>
         @for (h of c.headers; track $index) {
           <div class="hf-row">
-            <input class="hf-k" [(ngModel)]="h.key" placeholder="Authorization" aria-label="Header name" spellcheck="false" />
+            <input class="hf-k" [ngModel]="h.key" (ngModelChange)="renameHeader(h, $event)" placeholder="Authorization" aria-label="Header name" spellcheck="false" />
             <input class="hf-v" [(ngModel)]="h.value" type="password" placeholder="value" aria-label="Header value" spellcheck="false" autocomplete="off" />
             <button type="button" class="ic danger" (click)="removeHeader(c, $index)" aria-label="Remove header"><lucide-icon name="x" [size]="12" /></button>
           </div>
@@ -43,7 +43,7 @@
           <span class="hf-lbl">Secret variables</span>
           @for (sv of c.secrets; track $index) {
             <div class="hf-row">
-              <input class="hf-k" [(ngModel)]="sv.name" placeholder="name" aria-label="Secret name" spellcheck="false" />
+              <input class="hf-k" [ngModel]="sv.name" (ngModelChange)="renameSecret(sv, $event)" placeholder="name" aria-label="Secret name" spellcheck="false" />
               <input class="hf-v" [(ngModel)]="sv.value" type="password" placeholder="value" aria-label="Secret value" spellcheck="false" autocomplete="off" />
               <button type="button" class="ic danger" (click)="removeSecret(c, $index)" aria-label="Remove secret"><lucide-icon name="x" [size]="12" /></button>
             </div>

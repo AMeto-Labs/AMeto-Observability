@@ -478,13 +478,13 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>
-    private static AlertStateSnapshot GroupSummary(AlertRule rule, RuleGroups? rg, string? error)
+    private static AlertStateSnapshot GroupSummary(AlertRule rule, RuleGroups? rg, string? error, AlertSkip? skipped)
     {
         if (rg is null)
             return new AlertStateSnapshot
             {
                 RuleId = rule.Id, State = AlertState.Ok, LastValue = 0, EvaluatedAt = DateTimeOffset.MinValue,
-                Groups = [], Error = error,
+                Groups = [], Error = error, Skipped = skipped,
             };
 
         lock (rg.Gate)
@@ -533,6 +533,7 @@ public sealed partial class AlertEvaluator
                 GroupsFiring  = firing.Count,
                 GroupsPending = pending.Count,
                 Error        = error,
+                Skipped      = skipped,
             };
         }
 
@@ -553,6 +554,15 @@ public sealed partial class AlertEvaluator
     }
 
     private void ClearRuleError(string ruleId) => _ruleErrors.TryRemove(ruleId, out _);
+
+    /// <summary>
+    /// Keeps that a check passed a rule by, and why — shown in its state, not only in the log once a
+    /// minute. The time is the first skip of the run: a rule blind for an hour says an hour, whatever
+    /// the reason was at each check.
+    /// </summary>
+    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now) =>
+        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now),
+            static (_, old, a) => old.Reason == a.Reason ? old : old with { Reason = a.Reason }, (Reason: reason, Now: now));
 
     private int     _busySkipped;
     private long    _busyWarnedAt;

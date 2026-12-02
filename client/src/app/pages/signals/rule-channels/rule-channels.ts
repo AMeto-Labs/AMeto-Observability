@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, model } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 
-import { ChannelDraft, ChannelType, StepDraft, newChannel } from '../rule-draft';
+import { ChannelDraft, ChannelType, HeaderKV, SECRET_MASK, SecretKV, StepDraft, newChannel } from '../rule-draft';
 
 /**
  * A rule's notification channels: one card per channel, the fields its type needs, the routing
@@ -33,6 +33,23 @@ export class RuleChannelsComponent {
 
   /** The fields below are edited in place; a list of their own goes back to the host so it sees the change. */
   private bump(): void { this.channels.update(list => [...list]); }
+
+  /**
+   * A stored header comes back with its value hidden, and the server keeps a hidden value by the
+   * header's NAME: renamed, the hidden value has nothing to be kept from and would be sent as the
+   * mask itself. So renaming one clears its value, to be typed again — the same for a secret.
+   */
+  renameHeader(h: HeaderKV, key: string): void {
+    if (key !== h.key && h.value === SECRET_MASK) h.value = '';
+    h.key = key;
+    this.bump();
+  }
+
+  renameSecret(s: SecretKV, name: string): void {
+    if (name !== s.name && s.value === SECRET_MASK) s.value = '';
+    s.name = name;
+    this.bump();
+  }
 
   addHeader(c: ChannelDraft)                       { c.headers = [...c.headers, { key: '', value: '' }]; this.bump(); }
   removeHeader(c: ChannelDraft, i: number)         { c.headers = c.headers.filter((_, idx) => idx !== i); this.bump(); }

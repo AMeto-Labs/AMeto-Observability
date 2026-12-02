@@ -15,6 +15,8 @@ import { BUILTIN_SUGGESTIONS, LEVEL_ITEMS } from '../../store/events-filter.util
 
 /** The phone's suggestion strip holds this many chips; the rest is a letter away. */
 const PHONE_SUGGEST_MAX = 12;
+/** The suggestions while nothing shows them: one empty list, so the field's input does not change. */
+const NO_SUGGESTIONS: readonly string[] = [];
 /** The phone's recent-searches list under the field: pinned first, five rows in all. */
 const PHONE_RECENT_MAX = 5;
 
@@ -50,8 +52,14 @@ export class EventsToolbarComponent {
   readonly phone = this.viewport.phone;
   readonly levelItems = LEVEL_ITEMS;
 
-  /** What the field suggests: the language's words, then the properties the store has seen. */
-  readonly suggestions = computed(() => [...BUILTIN_SUGGESTIONS, ...this.store.knownPropPaths()]);
+  /**
+   * What the field suggests: the language's words, then the properties the store has seen — read
+   * only while the popup or the phone's strip is open. The properties are walked out of every
+   * event loaded, and read always, they would be walked again at every frame of a live tail and
+   * every page of a search, with the toolbar drawn again each time, for a list nobody had open.
+   */
+  readonly suggestions = computed<readonly string[]>(() =>
+    this.field()?.open() ? [...BUILTIN_SUGGESTIONS, ...this.store.knownPropPaths()] : NO_SUGGESTIONS);
 
   /** The phone's strip: the field's candidates for the identifier being typed, as many as a strip can take. */
   readonly phoneSuggestItems = computed(() => (this.field()?.matches() ?? []).slice(0, PHONE_SUGGEST_MAX));

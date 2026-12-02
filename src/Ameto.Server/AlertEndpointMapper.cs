@@ -17,11 +17,11 @@ internal sealed class QueryGuardAlertGate(QueryGuard guard) : IAlertSearchGate
 {
     public TimeSpan Budget => guard.Timeout;
 
-    public async ValueTask<IDisposable?> TryEnterAsync(CancellationToken ct)
+    public async ValueTask<IDisposable?> TryEnterAsync(TimeSpan wait, CancellationToken ct)
     {
         QueryGuard.Lease? lease;
         QueryGuard.Claim? claim = null;
-        try { lease = await guard.TryEnterAsync(ct, out claim); }
+        try { lease = await guard.TryEnterAsync(wait, ct, out claim); }
         catch
         {
             claim?.Abandon();   // a wait whose caller's await threw owes the guard its slot (see /api/events)
@@ -227,6 +227,9 @@ public static class AlertEndpointMapper
                         wouldFire = double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold),
                     }).ToArray();
                     answer["groupsFound"] = reading.GroupsFound;
+                    // Of ALL the groups found, not only the ones listed: "3 of 40 past the threshold".
+                    answer["groupsPast"]  = reading.Values.Count(g =>
+                        double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold));
                 }
                 answer["scanned"] = reading.Scanned;
                 if (AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _))
@@ -478,13 +481,27 @@ public static class AlertEndpointMapper
         var channels = new List<AlertChannel>(dtos.Count);
         for (int i = 0; i < dtos.Count; i++)
         {
-            // Match against the same-index existing channel to resolve masked (unchanged) secrets.
-            var prevCh = i < prev.Count ? prev[i] : null;
+            // The stored channel a masked (unchanged) secret is kept from: the one the client names by
+            // its ref — so removing a channel before it does not hand it the removed one's secrets —
+            // or, from a client that sends no ref, the one at the same position, as before.
+            var prevCh = dtos[i].Ref is int r
+                ? (r >= 0 && r < prev.Count ? prev[r] : null)
+                : (i < prev.Count ? prev[i] : null);
             if (RedirectsAMaskedSecret(dtos[i], prevCh))
             {
                 rule  = null!;
                 error = $"Channel #{i + 1}: the destination changed while a secret was left masked. " +
                         "Re-enter the secret to point this channel somewhere new.";
+                field = "channels";
+                return false;
+            }
+            // A mask with nothing stored to keep it from would be saved as the value itself — a header
+            // renamed, a channel whose stored one is gone — and sent as "********". Refused instead.
+            if (MaskWithoutStoredValue(dtos[i], prevCh))
+            {
+                rule  = null!;
+                error = $"Channel #{i + 1}: a hidden value has nothing stored to keep it from — it was renamed, " +
+                        "or the channel it belonged to is gone. Enter the value again.";
                 field = "channels";
                 return false;
             }
@@ -614,7 +631,7 @@ public static class AlertEndpointMapper
             LastFiredAt = s.LastFiredAt, EvaluatedAt = s.EvaluatedAt, AckedAt = s.AckedAt, AckedBy = s.AckedBy,
             Groups = null, GroupsOverLimit = s.GroupsOverLimit,
             GroupsTotal = s.GroupsTotal, GroupsFiring = s.GroupsFiring, GroupsPending = s.GroupsPending,
-            Error = s.Error,
+            Error = s.Error, Skipped = s.Skipped,
         };
     }
 
@@ -684,6 +701,27 @@ public static class AlertEndpointMapper
 
     private static bool HasMasked(Dictionary<string, string>? values) =>
         values is not null && values.Values.Any(static v => v == SecretMask);
+
+    /// <summary>
+    /// A field left at <see cref="SecretMask"/> with no stored value to stand for: a webhook header
+    /// or an HTTP-flow secret under a name the stored channel does not have, or any other masked
+    /// secret whose stored channel is not of its kind or holds none. Saved, the mask would become
+    /// the value — a webhook sending <c>Authorization: ********</c> — or the channel would drop out.
+    /// </summary>
+    private static bool MaskWithoutStoredValue(ChannelDto d, AlertChannel? prev) => d.Type?.ToLowerInvariant() switch
+    {
+        "webhook"   => d.Headers is { } h && h.Any(kv => kv.Value == SecretMask
+                         && !((prev as WebhookChannel)?.Headers?.ContainsKey(kv.Key) ?? false)),
+        "httpflow"  => d.Secrets is { } s && s.Any(kv => kv.Value == SecretMask
+                         && !((prev as HttpFlowChannel)?.Secrets?.ContainsKey(kv.Key) ?? false)),
+        "smtp"      => d.Password   == SecretMask && string.IsNullOrEmpty((prev as SmtpChannel)?.Password),
+        "telegram"  => d.BotToken   == SecretMask && string.IsNullOrEmpty((prev as TelegramChannel)?.BotToken),
+        "slack"     => d.WebhookUrl == SecretMask && string.IsNullOrEmpty((prev as SlackChannel)?.WebhookUrl),
+        "discord"   => d.WebhookUrl == SecretMask && string.IsNullOrEmpty((prev as DiscordChannel)?.WebhookUrl),
+        "teams"     => d.WebhookUrl == SecretMask && string.IsNullOrEmpty((prev as TeamsChannel)?.WebhookUrl),
+        "pagerduty" => d.RoutingKey == SecretMask && string.IsNullOrEmpty((prev as PagerDutyChannel)?.RoutingKey),
+        _           => false,
+    };
 
     /// <summary>Structural equality over the step list — any field change counts as a move.</summary>
     private static bool SameSteps(List<HttpFlowStep>? incoming, List<HttpFlowStep> stored) =>
@@ -773,7 +811,8 @@ public static class AlertEndpointMapper
         Channels    = r.Channels.Select(RedactChannel).ToList(), Template = r.Template,
     };
 
-    private static AlertChannel RedactChannel(AlertChannel ch)
+    /// <param name="index">The channel's place in the stored rule — its <see cref="AlertChannel.Ref"/>.</param>
+    private static AlertChannel RedactChannel(AlertChannel ch, int index)
     {
         AlertChannel red = ch switch
         {
@@ -790,6 +829,7 @@ public static class AlertEndpointMapper
         };
         red.EscalationOnly = ch.EscalationOnly;
         red.MinSeverity    = ch.MinSeverity;
+        red.Ref            = index;
         return red;
     }
 
@@ -878,6 +918,12 @@ public sealed class AlertDraftRequest
 public sealed class ChannelDto
 {
     public string? Type     { get; init; }
+    /// <summary>
+    /// The stored channel this one is, as a response gave it (<see cref="AlertChannel.Ref"/>); a
+    /// negative one for a channel added since. Absent: the stored channel at the same position, as
+    /// before refs existed.
+    /// </summary>
+    public int?    Ref      { get; init; }
     // webhook
     public string? Url      { get; init; }
     public Dictionary<string,string>? Headers { get; init; }

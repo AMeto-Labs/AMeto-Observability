@@ -1,4 +1,4 @@
-import { previewVerdict } from './signals';
+import { previewVerdict } from './rule-draft';
 
 /**
  * A PREVIEW WITH NO VALUE CLAIMS NO VERDICT (#92).

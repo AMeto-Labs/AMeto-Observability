@@ -27,10 +27,16 @@
     </button>
   </div>
 
+  @if (actionError(); as e) { <p class="action-error" role="alert"><lucide-icon name="circle-alert" [size]="13" /> {{ e }}</p> }
+
   <!-- ══ RULES ═════════════════════════════════════════════════════════════ -->
   @if (tab() === 'rules') {
     @if (!rules().length && !loading()) {
-      <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs page to start from a filter.</div>
+      @if (canWrite()) {
+        <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs page to start from a filter.</div>
+      } @else {
+        <div class="panel-empty">No alert rules yet. Rules are created by an admin.</div>
+      }
     } @else {
       <div class="rules">
         @for (r of rules(); track r.id) {
@@ -96,9 +102,15 @@
 
             @if (st?.error; as err) {
               <div class="rule-error" role="alert">
-                <lucide-icon name="alert-circle" [size]="13" />
+                <lucide-icon name="circle-alert" [size]="13" />
                 <span>This filter no longer parses: <code>{{ err }}</code>. The rule is not evaluated and cannot fire.
                   @if (canWrite()) { <button type="button" class="link" (click)="edit(r)">Edit to fix</button> }</span>
+              </div>
+            } @else if (st?.skipped; as skip) {
+              <!-- The same line as a filter that no longer parses: the rule is blind, and says why. -->
+              <div class="rule-error" role="status">
+                <lucide-icon name="circle-alert" [size]="13" />
+                <span>{{ skippedText(r, skip) }}</span>
               </div>
             }
 

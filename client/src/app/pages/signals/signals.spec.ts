@@ -1,0 +1,138 @@
+import { TestBed } from '@angular/core/testing';
+import { provideZonelessChangeDetection, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
+import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
+import { of, throwError } from 'rxjs';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+
+import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
+import { AlertRule, AlertStateSnapshot } from '../../core/models/alert.model';
+import { SignalsPageComponent } from './signals';
+
+const base: AlertRule = {
+  id: 'r', name: 'rule', enabled: true, severity: 'Warning', source: 'Log',
+  comparator: 'GreaterOrEqual', threshold: 3, window: '00:05:00', for: '00:00:00', cooldown: '00:15:00',
+  noData: false, traceMetric: 'ErrorRatePct', channels: [],
+};
+
+const split: AlertRule = { ...base, id: 'split', name: 'Errors by service', filter: "@l = 'Error'", groupBy: ['@service'], perGroup: true };
+const small: AlertRule = { ...base, id: 'small', name: 'Latency share', threshold: 0.005, measure: { kind: 'Avg', property: 'Share' } };
+
+function firing(groups: AlertStateSnapshot['groups'], at = new Date().toISOString()): AlertStateSnapshot {
+  return {
+    ruleId: 'split', state: 'Firing', lastValue: 5, evaluatedAt: at, groups,
+    groupsTotal: groups!.length, groupsFiring: groups!.filter(g => g.state === 'Firing').length, groupsPending: 0,
+  };
+}
+const payments = { id: 'g1', key: ['payments'], label: 'payments', state: 'Firing' as const, value: 5, firingSince: new Date().toISOString() };
+
+/**
+ * The rule list: a split rule's groups with their own acknowledgement and silence, what each role
+ * may do, an action the server refuses said rather than swallowed, a rule the checks pass by, and
+ * the fold the user chose kept as chosen.
+ */
+describe('the alert rules list', () => {
+  afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+
+  function setup(opts: { role?: 'admin' | 'manager' | 'viewer'; rules?: AlertRule[]; states?: AlertStateSnapshot[]; api?: Partial<ApiService> } = {}) {
+    const role = opts.role ?? 'admin';
+    let states = opts.states ?? [];
+    const api: Partial<ApiService> = {
+      getAlerts: () => of(opts.rules ?? [split]),
+      getAlertState: () => of(states),
+      ackAlert: vi.fn(() => of(undefined as void)),
+      unackAlert: vi.fn(() => of(undefined as void)),
+      createAlertSilence: vi.fn(() => of({ id: 's', ruleId: 'split', until: '', createdAt: '' })),
+      ...opts.api,
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        provideZonelessChangeDetection(),
+        provideRouter([]),
+        { provide: ApiService, useValue: api },
+        { provide: AuthService, useValue: { isAdmin: signal(role === 'admin'), isManager: signal(role !== 'viewer') } },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons }) },
+      ],
+    });
+    const fixture = TestBed.createComponent(SignalsPageComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const button = (title: string) => el.querySelector<HTMLButtonElement>(`button[title="${title}"]`);
+    return { fixture, page: fixture.componentInstance, el, api, button, setStates: (s: AlertStateSnapshot[]) => { states = s; } };
+  }
+
+  it('shows a firing split rule\'s groups, each acknowledged and silenced on its own', () => {
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('30');
+    const { el, api, button } = setup({ states: [firing([payments])] });
+
+    expect(el.querySelector('.groups .g-key')?.textContent).toContain('payments');
+    button('Acknowledge payments')!.click();
+    expect(api.ackAlert).toHaveBeenCalledWith('split', 'g1');
+
+    button('Silence payments')!.click();
+    expect(prompt).toHaveBeenCalled();
+    expect(api.createAlertSilence).toHaveBeenCalledWith('split', 30, undefined, 'g1');
+  });
+
+  it('says what the server refused instead of doing nothing', () => {
+    const { fixture, el, button } = setup({
+      states: [firing([payments])],
+      api: { ackAlert: () => throwError(() => new HttpErrorResponse({ status: 403, error: { error: 'Naming one group of a rule takes the permission to view the rule\'s source.' } })) },
+    });
+    button('Acknowledge payments')!.click();
+    fixture.detectChanges();
+    expect(el.querySelector('.action-error')?.textContent).toContain('permission to view');
+  });
+
+  it('gives each role its own buttons: a viewer opens a rule and nothing more', () => {
+    const viewer = setup({ role: 'viewer', states: [firing([payments])] });
+    expect(viewer.button('Acknowledge payments')).toBeNull();
+    expect(viewer.button('Silence')).toBeNull();
+    expect(viewer.button('Delete')).toBeNull();
+    expect(viewer.button('Open')).not.toBeNull();
+    TestBed.resetTestingModule();
+
+    const manager = setup({ role: 'manager', states: [firing([payments])] });
+    expect(manager.button('Acknowledge payments')).not.toBeNull();
+    expect(manager.button('Delete')).toBeNull();
+    expect(manager.button('Edit')).toBeNull();
+  });
+
+  it('tells a viewer with no rules who creates them, rather than to press buttons it does not have', () => {
+    const { el } = setup({ role: 'viewer', rules: [] });
+    expect(el.querySelector('.panel-empty')?.textContent).toContain('Rules are created by an admin');
+    expect(el.querySelector('.panel-empty')?.textContent).not.toContain('New rule');
+  });
+
+  it('says that a rule the checks pass by is not checked, and why', () => {
+    const since = new Date(Date.now() - 3 * 60_000).toISOString();
+    const { el } = setup({ rules: [small], states: [{ ruleId: 'small', state: 'Ok', lastValue: 0, evaluatedAt: since, skipped: { reason: 'busy', since } }] });
+    expect(el.querySelector('.rule-error')?.textContent).toContain('Not checked for 3 min: every search slot of the server is busy');
+  });
+
+  it('writes the threshold as it was saved', () => {
+    const { el } = setup({ rules: [small] });
+    expect(el.querySelector('.cond-op')?.textContent?.trim()).toBe('≥ 0.005');
+  });
+
+  it('keeps the groups open or folded as the user left them when a group starts to fire', () => {
+    const calm = { ...payments, state: 'Ok' as const, firingSince: null };
+    const { fixture, page, el, setStates } = setup({ states: [{ ...firing([calm]), state: 'Ok', groupsFiring: 0 }] });
+    expect(el.querySelector('.groups')).toBeNull();   // nothing fires: folded
+
+    page.toggleGroups('split');                        // the user opens it
+    fixture.detectChanges();
+    expect(el.querySelector('.groups')).not.toBeNull();
+
+    setStates([firing([payments])]);                   // a group starts to fire
+    page.reload();
+    fixture.detectChanges();
+    expect(el.querySelector('.groups')).not.toBeNull();
+
+    page.toggleGroups('split');                        // folded by the user while it fires: it stays folded
+    fixture.detectChanges();
+    expect(el.querySelector('.groups')).toBeNull();
+  });
+});

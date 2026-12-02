@@ -112,6 +112,14 @@ export interface AlertStateSnapshot {
   groupsOverLimit?: number;
   /** The rule is not evaluated: its filter no longer parses. */
   error?:           string | null;
+  /** The checks have been passing the rule by since `since`: no search slot was free, or its store could not answer. */
+  skipped?:         AlertSkip | null;
+}
+
+/** Why a rule has not been checked, and since when. */
+export interface AlertSkip {
+  reason: 'busy' | 'loading' | 'degraded' | 'closed';
+  since:  string;
 }
 
 export interface AlertGroupState {
@@ -184,6 +192,8 @@ export interface AlertPreviewResult {
   wouldFire: boolean;
   groups?:        AlertPreviewGroup[];
   groupsFound?:   number;
+  /** How many of all the groups found are past the threshold now — `groups` lists at most 20. */
+  groupsPast?:    number;
   scanned?:       number;
   /** The Logs page query the rule reads. */
   query?:         string;
