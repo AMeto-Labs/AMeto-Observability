@@ -1,0 +1,701 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using Ameto.Core;
+using Ameto.Query;
+using Ameto.Query.Filtering;
+
+namespace Ameto.Alerts;
+
+/// <summary>
+/// Measures and groups: a log rule read as the Logs page's <c>select</c>, a rule split into one
+/// incident per group, and the history check that replays a rule over past windows.
+/// </summary>
+public sealed partial class AlertEvaluator
+{
+    // ── The log rule's query ─────────────────────────────────────────────────────
+
+    /// <summary>A log rule's query, built once per definition: the parsed select, its text, or why it cannot be built.</summary>
+    private sealed record BuiltLogQuery(AggregationQuery? Query, string Text, string? Error);
+
+    /// <summary>Bounded like <see cref="_headerShapes"/>: keyed by caller-supplied text, and the preview mints new keys.</summary>
+    private readonly ConcurrentDictionary<string, BuiltLogQuery> _logQueries = new();
+
+    /// <summary>
+    /// The rule's query: for a plain count, only whether its filter compiles; for a measure or a
+    /// group-by, the <c>select</c> the Logs page would run (<see cref="AlertLogQuery.TryBuild"/>).
+    /// </summary>
+    private BuiltLogQuery LogQueryOf(AlertRule rule)
+    {
+        if (_logQueries.Count >= MaxCachedShapes) _logQueries.Clear();
+        return _logQueries.GetOrAdd(GroupDefinition(rule), static (_, r) => BuildLogQuery(r), rule);
+    }
+
+    private static BuiltLogQuery BuildLogQuery(AlertRule rule)
+    {
+        if (rule.IsPlainLogCount)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Filter)) return new BuiltLogQuery(null, "", null);
+            return AlertLogQuery.FilterCompiles(rule.Filter, out var compileError)
+                ? new BuiltLogQuery(null, "", null)
+                : new BuiltLogQuery(null, "", compileError);
+        }
+
+        return AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out var query, out var error, out _)
+            ? new BuiltLogQuery(query, text, null)
+            : new BuiltLogQuery(null, text, error);
+    }
+
+    /// <summary>Why a log rule cannot be read — its filter, measure or keys do not parse — or null when it can.</summary>
+    private string? LogQueryError(AlertRule rule) => LogQueryOf(rule).Error;
+
+    /// <summary>
+    /// The rule's definition as far as its groups are concerned: filter, measure and keys. Groups
+    /// tracked under one definition mean nothing under another (see <see cref="EvaluateGroups"/>).
+    /// </summary>
+    private static string GroupDefinition(AlertRule rule)
+    {
+        var m = rule.EffectiveMeasure;
+        return string.Join('\u0001',
+            rule.IsPlainLogCount ? "count" : "select",
+            rule.Filter ?? "", m.Kind.ToString(), m.Property ?? "",
+            string.Join('\u0002', rule.GroupBy ?? []));
+    }
+
+    /// <summary>
+    /// A measure or a group-by: the rule's <c>select</c>, run by the Logs page's own executor —
+    /// the same index hints, header road, caps and partial answers as <c>GET /api/events/aggregate</c>
+    /// — under the rule's budget. Values come back worst first.
+    /// </summary>
+    private async Task<AlertReading> LogAggregationAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+    {
+        var built = LogQueryOf(rule);
+        if (built.Query is null) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
+
+        using var budget = StartRuleBudget(ct);
+        var result = await new AggregationExecutor(_logQuery, headerScan: _storage)
+            .ExecuteAsync(built.Query, from, to, budget.Token).ConfigureAwait(false);
+
+        var values = new List<AlertGroupValue>(result.Rows.Count);
+        foreach (var row in result.Rows)
+            values.Add(new AlertGroupValue(
+                AlertGroup.Of(row.Key),
+                row.Values.Length > 0 && row.Values[0] is { } v ? v : double.NaN));
+        SortWorstFirst(values, rule);
+
+        if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason);
+        return new AlertReading
+        {
+            Values        = values,
+            Partial       = result.Partial,
+            PartialReason = result.PartialReason,
+            Scanned       = result.Scanned,
+            GroupsFound   = result.GroupsFound,
+        };
+    }
+
+    /// <summary>Worst first — the largest for a rule that fires above its threshold, the smallest below — and no value last.</summary>
+    private static void SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
+    {
+        bool above = rule.FiresAbove;
+        values.Sort((a, b) =>
+        {
+            bool na = !double.IsFinite(a.Value), nb = !double.IsFinite(b.Value);
+            if (na || nb) return na == nb ? 0 : na ? 1 : -1;
+            return above ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value);
+        });
+    }
+
+    /// <summary>
+    /// The value a preview shows for a rule: what a check would compare (<see cref="ValueOf"/>) —
+    /// for a rule split by groups, the worst group's. NaN: no verdict.
+    /// </summary>
+    public static double RuleValue(AlertRule rule, AlertReading reading) => ValueOf(rule, reading);
+
+    /// <summary>
+    /// The one value a rule that is not split compares: the legacy roads' only value, or a
+    /// <c>select</c>'s worst group. NaN when there is nothing to decide on — no finite value, or a
+    /// partial read that cannot decide the rule (<see cref="UsableOnPartial"/>).
+    /// </summary>
+    private static double ValueOf(AlertRule rule, AlertReading reading)
+    {
+        if (!rule.IsLogAggregation) return reading.Values.Count > 0 ? reading.Values[0].Value : double.NaN;
+
+        bool isCount = rule.EffectiveMeasure.IsCount;
+        double worst = reading.Worst(rule);
+        // A count by groups whose window held no group at all held no event: the count is zero.
+        if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
+        if (reading.Partial && !UsableOnPartial(rule, isCount, worst)) return double.NaN;
+        return worst;
+    }
+
+    /// <summary>
+    /// What a partial read may decide. A count read in part is a FLOOR: the true count is at least
+    /// it. So a floor past a "&gt;" threshold proves the breach and may fire, and a floor at or above
+    /// a "&lt;" threshold proves there is none and may resolve — while the opposite verdicts would
+    /// rest on events nobody read, and wait for a whole read. Any other measure over part of a
+    /// window is no bound on the whole, and decides nothing.
+    /// </summary>
+    private static bool UsableOnPartial(AlertRule rule, bool isCount, double value) =>
+        isCount && double.IsFinite(value)
+        && rule.FiresAbove == Compare(value, rule.EffectiveComparator, rule.EffectiveThreshold);
+
+    // ── Groups ───────────────────────────────────────────────────────────────────
+
+    /// <summary>A group of a <see cref="AlertRule.IsPerGroup"/> rule, with the same state machine a rule has.</summary>
+    private sealed class GroupState(AlertGroup group)
+    {
+        public AlertGroup     Group { get; } = group;
+        public MutableState   State { get; init; } = new();
+        /// <summary>The last check whose window held the group.</summary>
+        public DateTimeOffset? LastSeen;
+        /// <summary>Whether the last check had a value for it — false for a measure whose group held no event.</summary>
+        public bool            Valued;
+    }
+
+    /// <summary>The groups one rule tracks. Mutated by the check under <see cref="Gate"/>, which the API's readers take too.</summary>
+    private sealed class RuleGroups
+    {
+        public readonly Lock Gate = new();
+        public readonly Dictionary<string, GroupState> Groups = new(StringComparer.Ordinal);
+        /// <summary>The <see cref="GroupDefinition"/> the groups were tracked under; null until the first check after a restart adopts the rule's.</summary>
+        public string?        Definition;
+        public int            OverLimit;
+        public DateTimeOffset EvaluatedAt;
+
+        public bool Acknowledge(string? groupId, DateTimeOffset at, string? by)
+        {
+            lock (Gate)
+            {
+                bool any = false;
+                foreach (var g in Groups.Values)
+                {
+                    if (groupId is not null && g.Group.Id != groupId) continue;
+                    if (g.State.State != AlertState.Firing) continue;
+                    g.State.AckedAt = at;
+                    g.State.AckedBy = by;
+                    any = true;
+                }
+                return any;
+            }
+        }
+
+        public bool Unacknowledge(string? groupId)
+        {
+            lock (Gate)
+            {
+                bool any = false;
+                foreach (var g in Groups.Values)
+                {
+                    if (groupId is not null && g.Group.Id != groupId) continue;
+                    if (g.State.AckedAt is null) continue;
+                    g.State.AckedAt = null;
+                    g.State.AckedBy = null;
+                    any = true;
+                }
+                return any;
+            }
+        }
+
+        public string? Label(string groupId)
+        {
+            lock (Gate) return Groups.TryGetValue(groupId, out var g) ? g.Group.Label : null;
+        }
+    }
+
+    /// <summary>What one check did to a rule's groups: the notices it owes, the rows to write, the groups to forget.</summary>
+    private sealed class GroupStep
+    {
+        public readonly List<AlertGroupNotice>   Fired      = [];
+        public readonly List<AlertGroupNotice>   Resolved   = [];
+        public readonly List<AlertGroupNotice>   Renotified = [];
+        public readonly List<AlertGroupNotice>   Escalated  = [];
+        public readonly List<AlertGroupStateRow> Rows       = [];
+        public readonly List<string>             Forgotten  = [];
+        /// <summary>Groups firing after the check.</summary>
+        public int Firing;
+        public int OverLimit;
+    }
+
+    /// <summary>A group of a measure (avg, max…) with no event for this long is gone: a firing one resolves, "no data".</summary>
+    private static TimeSpan GroupGoneAfter(AlertRule rule) =>
+        TimeSpan.FromTicks(Math.Max(2 * rule.Window.Ticks, TimeSpan.FromMinutes(10).Ticks));
+
+    /// <summary>A quiet group of a count that has not been seen for this long is forgotten: services come and go.</summary>
+    private static readonly TimeSpan ForgetQuietGroupAfter = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// A rule split by groups, at one check: the reading's groups admitted, every tracked group
+    /// stepped through the rule's own state machine, the notifications batched.
+    /// </summary>
+    private void TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now)
+    {
+        var rg = _groups.GetOrAdd(rule.Id, static _ => new RuleGroups());
+        GroupStep step;
+        lock (rg.Gate) step = EvaluateGroups(rule, rg, reading, now, PreviousTick(now));
+
+        // Outside the lock: the writes, the history and the channels.
+        if (step.Forgotten.Count > 0) _persist.DeleteGroupStates(rule.Id, step.Forgotten);
+        _persist.SaveGroupStates(rule.Id, step.Rows);
+        foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
+        foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
+
+        DispatchGroups(rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit);
+        DispatchGroups(rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit);
+        DispatchGroups(rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit);
+        DispatchGroups(rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true);
+    }
+
+    /// <summary>
+    /// The groups' part of a check, with no write, record or send of its own — the live check
+    /// applies what it returns, the history check counts it. Called under <see cref="RuleGroups.Gate"/>.
+    ///
+    /// <list type="bullet">
+    /// <item><b>Admission.</b> The reading's groups come worst first; a new one takes a free slot
+    /// up to <see cref="AlertRule.MaxGroups"/>, and once there is none, a new group past the
+    /// threshold takes the slot of the quietest group that is Ok and not past it. What still finds
+    /// no slot is counted in <see cref="GroupStep.OverLimit"/>. Firing and pending groups are
+    /// never pushed out.</item>
+    /// <item><b>A group the window did not hold.</b> A count is 0 — the truth, and what makes
+    /// "fewer than 1 event per service" fire for a service that went quiet. Any other measure has
+    /// no value: the group keeps its state and earns no <c>For</c> credit, as a rule over a store
+    /// that cannot answer; after <see cref="GroupGoneAfter"/> it is gone — a firing one resolves,
+    /// "no data since …" — and forgotten.</item>
+    /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
+    /// tracked meant something else: they are forgotten, without a notification.</item>
+    /// </list>
+    /// </summary>
+    private static GroupStep EvaluateGroups(
+        AlertRule rule, RuleGroups rg, AlertReading reading, DateTimeOffset now, DateTimeOffset previousTick)
+    {
+        var step = new GroupStep();
+
+        string definition = GroupDefinition(rule);
+        if (rg.Definition is null) rg.Definition = definition;
+        else if (rg.Definition != definition)
+        {
+            step.Forgotten.AddRange(rg.Groups.Keys);
+            rg.Groups.Clear();
+            rg.Definition = definition;
+        }
+        rg.EvaluatedAt = now;
+
+        bool isCount = rule.EffectiveMeasure.IsCount;
+        var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
+        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;
+
+        foreach (var v in reading.Values)
+        {
+            if (rg.Groups.ContainsKey(v.Group.Id)) continue;
+            if (rg.Groups.Count < rule.MaxGroups)
+            {
+                rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now };
+                continue;
+            }
+            if (!double.IsFinite(v.Value) || !Compare(v.Value, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
+            var victim = QuietestOk(rule, rg, present);
+            if (victim is null) { step.OverLimit++; continue; }
+            rg.Groups.Remove(victim.Group.Id);
+            step.Forgotten.Add(victim.Group.Id);
+            rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now };
+        }
+        rg.OverLimit = step.OverLimit;
+
+        var goneAfter = GroupGoneAfter(rule);
+        foreach (var gs in rg.Groups.Values.ToList())
+        {
+            var st = gs.State;
+            bool here = present.TryGetValue(gs.Group.Id, out var value);
+            if (here) gs.LastSeen = now;
+            else      value = isCount ? 0 : double.NaN;
+
+            if (reading.Partial && !UsableOnPartial(rule, isCount, value)) value = double.NaN;
+            gs.Valued = !double.IsNaN(value);
+
+            if (!gs.Valued)
+            {
+                bool gone = !here && !isCount && !reading.Partial
+                         && (gs.LastSeen is not { } seen || now - seen >= goneAfter);
+                if (gone)
+                {
+                    if (st.State == AlertState.Firing)
+                        step.Resolved.Add(Notice(gs, st.LastValue,
+                            gs.LastSeen is { } at ? $"no data since {at:HH:mm} UTC" : "no data"));
+                    rg.Groups.Remove(gs.Group.Id);
+                    step.Forgotten.Add(gs.Group.Id);
+                }
+                continue;
+            }
+
+            var o = Step(rule, st, value, now, previousTick);
+            if (o.Resolved) step.Resolved.Add(Notice(gs, value));
+            if (o.Fired)    step.Fired.Add(Notice(gs, value));
+            if (o.Renotify) step.Renotified.Add(Notice(gs, value));
+            if (o.Escalate) step.Escalated.Add(Notice(gs, value));
+
+            if (o.StateChanged || (st.State == AlertState.Pending && EvaluationDue(st, now)))
+            {
+                step.Rows.Add(Row(gs));
+                st.PersistedEvaluatedAt = st.EvaluatedAt == default ? null : st.EvaluatedAt;
+            }
+
+            if (!here && isCount && st.State == AlertState.Ok
+                && gs.LastSeen is { } last && now - last >= ForgetQuietGroupAfter)
+            {
+                rg.Groups.Remove(gs.Group.Id);
+                step.Forgotten.Add(gs.Group.Id);
+            }
+        }
+
+        foreach (var gs in rg.Groups.Values)
+            if (gs.State.State == AlertState.Firing) step.Firing++;
+        return step;
+    }
+
+    /// <summary>The Ok group furthest from the threshold that is not past it now — a group with no value first.</summary>
+    private static GroupState? QuietestOk(AlertRule rule, RuleGroups rg, Dictionary<string, double> present)
+    {
+        GroupState? best = null;
+        double bestKey = 0;
+        foreach (var gs in rg.Groups.Values)
+        {
+            if (gs.State.State != AlertState.Ok) continue;
+            bool here = present.TryGetValue(gs.Group.Id, out var v) && double.IsFinite(v);
+            if (here && Compare(v, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
+            double key = !here ? double.NegativeInfinity : rule.FiresAbove ? v : -v;
+            if (best is null || key < bestKey) { best = gs; bestKey = key; }
+        }
+        return best;
+    }
+
+    /// <summary>The same spacing <see cref="PersistEvaluationIfDue"/> keeps for a rule.</summary>
+    private static bool EvaluationDue(MutableState st, DateTimeOffset now) =>
+        st.PersistedEvaluatedAt is not { } last || now - last >= EvaluationPersistInterval || now < last;
+
+    private static AlertGroupStateRow Row(GroupState gs) => new(
+        gs.Group.Id, gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
+        gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
+        gs.State.FiringSince, gs.LastSeen);
+
+    private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
+    {
+        Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, Value = value, Note = note,
+    };
+
+    /// <summary>Forgets a rule's groups — in memory and on disk. Nothing to do for a rule that has none.</summary>
+    private void DropGroupsOf(string ruleId)
+    {
+        if (_groups.TryRemove(ruleId, out _)) _persist.DeleteGroupStates(ruleId);
+    }
+
+    /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>
+    private static AlertStateSnapshot GroupSummary(AlertRule rule, RuleGroups? rg, string? error)
+    {
+        if (rg is null)
+            return new AlertStateSnapshot
+            {
+                RuleId = rule.Id, State = AlertState.Ok, LastValue = 0, EvaluatedAt = DateTimeOffset.MinValue,
+                Groups = [], Error = error,
+            };
+
+        lock (rg.Gate)
+        {
+            var groups = new List<AlertGroupStateSnapshot>(rg.Groups.Count);
+            foreach (var gs in rg.Groups.Values)
+            {
+                var st = gs.State;
+                groups.Add(new AlertGroupStateSnapshot
+                {
+                    Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, State = st.State,
+                    Value = gs.Valued ? st.LastValue : null,
+                    PendingSince = st.PendingSince, FiringSince = st.FiringSince, LastFiredAt = st.LastFiredAt,
+                    LastSeen = gs.LastSeen, AckedAt = st.AckedAt, AckedBy = st.AckedBy,
+                });
+            }
+            groups.Sort((a, b) =>
+            {
+                int byState = Rank(a.State).CompareTo(Rank(b.State));
+                if (byState != 0) return byState;
+                double va = a.Value ?? double.NaN, vb = b.Value ?? double.NaN;
+                bool na = double.IsNaN(va), nb = double.IsNaN(vb);
+                if (na || nb) return na == nb ? string.CompareOrdinal(a.Label, b.Label) : na ? 1 : -1;
+                int byValue = rule.FiresAbove ? vb.CompareTo(va) : va.CompareTo(vb);
+                return byValue != 0 ? byValue : string.CompareOrdinal(a.Label, b.Label);
+            });
+
+            var firing  = groups.Where(g => g.State == AlertState.Firing).ToList();
+            var pending = groups.Where(g => g.State == AlertState.Pending).ToList();
+            var acked   = firing.Count > 0 && firing.All(g => g.AckedAt is not null)
+                ? firing.MaxBy(g => g.AckedAt) : null;
+
+            return new AlertStateSnapshot
+            {
+                RuleId       = rule.Id,
+                State        = firing.Count > 0 ? AlertState.Firing : pending.Count > 0 ? AlertState.Pending : AlertState.Ok,
+                LastValue    = groups.FirstOrDefault(g => g.Value is not null)?.Value ?? 0,
+                PendingSince = pending.Select(g => g.PendingSince).Min(),
+                LastFiredAt  = groups.Select(g => g.LastFiredAt).Max(),
+                EvaluatedAt  = rg.EvaluatedAt == default ? DateTimeOffset.MinValue : rg.EvaluatedAt,
+                AckedAt      = acked?.AckedAt,
+                AckedBy      = acked?.AckedBy,
+                Groups       = groups,
+                GroupsOverLimit = rg.OverLimit,
+                GroupsTotal   = groups.Count,
+                GroupsFiring  = firing.Count,
+                GroupsPending = pending.Count,
+                Error        = error,
+            };
+        }
+
+        static int Rank(AlertState s) => s switch { AlertState.Firing => 0, AlertState.Pending => 1, _ => 2 };
+    }
+
+    // ── Errors and skips, said once ─────────────────────────────────────────────
+
+    /// <summary>Keeps why a rule is not evaluated, and says so once per message — not on every check.</summary>
+    private void NoteRuleError(AlertRule rule, string error)
+    {
+        if (_ruleErrors.TryGetValue(rule.Id, out var known) && known == error) return;
+        _ruleErrors[rule.Id] = error;
+        _logger.LogWarning(
+            "Alert rule {Rule} is not evaluated: its filter does not parse — {Error}. It keeps its state "
+          + "and cannot fire until it is edited. Said once",
+            rule.Id, error);
+    }
+
+    private void ClearRuleError(string ruleId) => _ruleErrors.TryRemove(ruleId, out _);
+
+    private int     _busySkipped;
+    private long    _busyWarnedAt;
+    private string? _busyLastRule;
+
+    /// <summary>Counts a rule skipped for want of a search slot; <see cref="FlushBusyWarning"/> says it.</summary>
+    private void WarnBusy(AlertRule rule)
+    {
+        Interlocked.Increment(ref _busySkipped);
+        Volatile.Write(ref _busyLastRule, rule.Id);
+    }
+
+    /// <summary>Once a tick, at most once a minute: the rules skipped because every search slot was busy.</summary>
+    private void FlushBusyWarning()
+    {
+        if (Volatile.Read(ref _busySkipped) == 0) return;
+        long now  = _time.GetTimestamp();
+        long last = Volatile.Read(ref _busyWarnedAt);
+        if (last != 0 && _time.GetElapsedTime(last, now) < UnavailableWarnInterval) return;
+        Volatile.Write(ref _busyWarnedAt, now);
+        int skipped = Interlocked.Exchange(ref _busySkipped, 0);
+        _logger.LogWarning(
+            "Alert rule {Rule} was not evaluated: every search slot of the server was busy (Ameto:Query:MaxConcurrent), "
+          + "so the alert check could not read the log store — {Skipped} rule evaluation(s) skipped for this reason "
+          + "since the last such line. Rules keep their state and nothing is sent. Said at most once a minute",
+            Volatile.Read(ref _busyLastRule), skipped);
+    }
+
+    /// <summary>Says once a minute per rule that a read covered only part of its window.</summary>
+    private void WarnPartialRead(AlertRule rule, string? why)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
+        _partialWarned[rule.Id] = now;
+        _logger.LogWarning(
+            "Alert rule {Rule} read only part of its window — {Why}. A count read so is a floor and decides only "
+          + "what a floor can; any other measure is left undecided at that check",
+            rule.Id, why);
+    }
+
+    // ── History check ────────────────────────────────────────────────────────────
+
+    /// <summary>The most windows one history check reads.</summary>
+    public const int MaxHistoryPoints = 144;
+
+    /// <summary>
+    /// Replays a rule over <paramref name="range"/>: reads its window at points <see cref="AlertBacktest.Step"/>
+    /// apart — the window itself, or wider when the range holds more than <see cref="MaxHistoryPoints"/>
+    /// of them — with <see cref="ReadAsync"/>, exactly as a check reads, and steps the rule's own state
+    /// machine over them: "would have fired N times" is what the live rule would have done had its
+    /// checks fallen on those points.
+    ///
+    /// <para>One search slot for the whole replay and one budget — the server's search budget —
+    /// for all of it. Windows are read newest first, so a budget that runs out leaves the most
+    /// recent part covered, and says how much.</para>
+    /// </summary>
+    public async Task<AlertBacktest> BacktestAsync(AlertRule rule, TimeSpan range, CancellationToken ct = default)
+    {
+        using var slot     = new AlertSearchSlot(_gate);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (slot.Budget > TimeSpan.Zero) deadline.CancelAfter(slot.Budget);
+
+        var now  = DateTimeOffset.UtcNow;
+        var step = TimeSpan.FromTicks(Math.Max(rule.Window.Ticks, range.Ticks / MaxHistoryPoints));
+        int n    = (int)Math.Max(1, range.Ticks / step.Ticks);
+
+        var readings = new List<(DateTimeOffset At, AlertReading Reading)>(n);
+        string? stopped = null;
+        for (int i = 0; i < n; i++)
+        {
+            if (deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
+            var at = now - step * i;
+            AlertReading r;
+            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
+
+            if (r.Error is not null) return new AlertBacktest { Range = range, Step = step, Error = r.Error };
+            if (r.Busy)
+            {
+                if (readings.Count == 0) return new AlertBacktest { Range = range, Step = step, Busy = true };
+                stopped = "the server's search slots were busy";
+                break;
+            }
+            if (r.Availability != QueryAvailability.Available)
+            {
+                if (readings.Count == 0) return new AlertBacktest { Range = range, Step = step, Availability = r.Availability };
+                stopped = "the store stopped answering";
+                break;
+            }
+            // A read the deadline cut short is not a whole point: what came before it is the coverage.
+            if (r.Partial && deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
+            readings.Add((at, r));
+        }
+        ct.ThrowIfCancellationRequested();
+        readings.Reverse();   // oldest first: the state machine moves forward in time
+
+        return Replay(rule, range, step, readings, stopped);
+    }
+
+    private const string BudgetRanOut = "the search budget ran out";
+
+    private static AlertBacktest Replay(
+        AlertRule rule, TimeSpan range, TimeSpan step, List<(DateTimeOffset At, AlertReading Reading)> readings, string? stopped)
+    {
+        bool isCount = rule.EffectiveMeasure.IsCount;
+        int firings = 0, firingPoints = 0;
+        var worst   = new double[readings.Count];
+        var byGroup = new Dictionary<string, (AlertGroup Group, double Peak)>(StringComparer.Ordinal);
+        string? partialReason = stopped;
+
+        var rg = new RuleGroups();
+        var st = new MutableState();
+        DateTimeOffset? previous = null;
+        for (int i = 0; i < readings.Count; i++)
+        {
+            var (at, r) = readings[i];
+            if (r.Partial) partialReason ??= r.PartialReason;
+
+            double w = rule.IsLogAggregation ? r.Worst(rule) : r.Values.Count > 0 ? r.Values[0].Value : double.NaN;
+            if (double.IsNaN(w) && rule.IsLogAggregation && isCount && r.Values.Count == 0) w = 0;
+            worst[i] = w;
+
+            foreach (var v in r.Values)
+            {
+                if (!double.IsFinite(v.Value)) continue;
+                if (!byGroup.TryGetValue(v.Group.Id, out var known)
+                    || (rule.FiresAbove ? v.Value > known.Peak : v.Value < known.Peak))
+                    byGroup[v.Group.Id] = (v.Group, v.Value);
+            }
+
+            if (rule.IsPerGroup)
+            {
+                var g = EvaluateGroups(rule, rg, r, at, previous ?? at);
+                firings += g.Fired.Count;
+                if (g.Firing > 0) firingPoints++;
+            }
+            else
+            {
+                double value = ValueOf(rule, r);
+                if (!double.IsNaN(value))
+                {
+                    var o = Step(rule, st, value, at, previous ?? at);
+                    if (o.Fired) firings++;
+                }
+                if (st.State == AlertState.Firing) firingPoints++;
+            }
+            previous = at;
+        }
+
+        // The groups drawn: up to five, the furthest past the threshold at their peak.
+        var drawn = byGroup.Values
+            .Where(g => !g.Group.Equals(AlertGroup.None))
+            .OrderBy(g => rule.FiresAbove ? -g.Peak : g.Peak)
+            .Take(5).Select(g => g.Group).ToList();
+
+        var points = new List<AlertBacktestPoint>(readings.Count);
+        for (int i = 0; i < readings.Count; i++)
+        {
+            var (at, r) = readings[i];
+            var values = new double?[drawn.Count];
+            for (int k = 0; k < drawn.Count; k++)
+            {
+                double? v = null;
+                foreach (var gv in r.Values)
+                    if (gv.Group.Id == drawn[k].Id) { v = double.IsFinite(gv.Value) ? gv.Value : null; break; }
+                values[k] = v ?? (isCount && rule.IsLogAggregation && !r.Partial ? 0 : null);
+            }
+            points.Add(new AlertBacktestPoint
+            {
+                At     = at,
+                Value  = double.IsFinite(worst[i]) ? worst[i] : null,
+                Groups = values,
+            });
+        }
+
+        var finite = worst.Where(double.IsFinite).Order().ToArray();
+        return new AlertBacktest
+        {
+            Range         = range,
+            Step          = step,
+            Points        = points,
+            Groups        = drawn.Select(g => new AlertBacktestGroup { Id = g.Id, Label = g.Label }).ToList(),
+            Firings       = firings,
+            FiringTime    = step * firingPoints,
+            Covered       = step * readings.Count,
+            Partial       = partialReason is not null,
+            PartialReason = partialReason,
+            Median        = finite.Length > 0 ? finite[finite.Length / 2] : null,
+            P95           = finite.Length > 0 ? finite[Math.Min(finite.Length - 1, (int)Math.Ceiling(0.95 * finite.Length) - 1)] : null,
+            Peak          = finite.Length > 0 ? (rule.FiresAbove ? finite[^1] : finite[0]) : null,
+        };
+    }
+}
+
+/// <summary>A history check: the rule's value at points across a range, and what the rule would have done.</summary>
+public sealed class AlertBacktest
+{
+    public TimeSpan Range { get; init; }
+    /// <summary>How far apart the points are: the rule's window, or wider when the range holds more than <see cref="AlertEvaluator.MaxHistoryPoints"/> windows.</summary>
+    public TimeSpan Step  { get; init; }
+    /// <summary>Oldest first.</summary>
+    public IReadOnlyList<AlertBacktestPoint> Points { get; init; } = [];
+    /// <summary>The groups drawn, up to five — <see cref="AlertBacktestPoint.Groups"/> is in this order.</summary>
+    public IReadOnlyList<AlertBacktestGroup> Groups { get; init; } = [];
+    /// <summary>How many times the rule — or a group of it — would have fired at these points.</summary>
+    public int      Firings    { get; init; }
+    /// <summary>About how long it would have been firing: the points it was firing at, times <see cref="Step"/>.</summary>
+    public TimeSpan FiringTime { get; init; }
+    /// <summary>How much of the range was read: all of it, unless the budget ran out (the most recent part is the part read).</summary>
+    public TimeSpan Covered    { get; init; }
+    public bool     Partial       { get; init; }
+    public string?  PartialReason { get; init; }
+    /// <summary>No search slot was free: nothing was read.</summary>
+    public bool     Busy          { get; init; }
+    public QueryAvailability Availability { get; init; } = QueryAvailability.Available;
+    public string?  Error         { get; init; }
+    /// <summary>Of the value at the points — what a threshold can be chosen from.</summary>
+    public double?  Median        { get; init; }
+    public double?  P95           { get; init; }
+    public double?  Peak          { get; init; }
+}
+
+public sealed class AlertBacktestPoint
+{
+    public DateTimeOffset          At     { get; init; }
+    /// <summary>The rule's value — the worst group's — or null where the window held none.</summary>
+    public double?                 Value  { get; init; }
+    public IReadOnlyList<double?>  Groups { get; init; } = [];
+}
+
+public sealed class AlertBacktestGroup
+{
+    public required string Id    { get; init; }
+    public required string Label { get; init; }
+}

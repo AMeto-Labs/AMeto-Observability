@@ -1,9 +1,45 @@
+using System.Security.Claims;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authorization;
 using Ameto.Alerts;
+using Ameto.Core;
+using Ameto.Query.Filtering;
 using Ameto.Server.Auth;
 
 namespace Ameto.Server;
+
+/// <summary>
+/// The alert evaluator's search slots are the server's own: a rule's read of the log store waits in
+/// the same queue, for the same slots, under the same budget as a search from the Logs page.
+/// </summary>
+internal sealed class QueryGuardAlertGate(QueryGuard guard) : IAlertSearchGate
+{
+    public TimeSpan Budget => guard.Timeout;
+
+    public async ValueTask<IDisposable?> TryEnterAsync(CancellationToken ct)
+    {
+        QueryGuard.Lease? lease;
+        QueryGuard.Claim? claim = null;
+        try { lease = await guard.TryEnterAsync(ct, out claim); }
+        catch
+        {
+            claim?.Abandon();   // a wait whose caller's await threw owes the guard its slot (see /api/events)
+            throw;
+        }
+        return lease is { } taken ? new Slot(taken) : null;
+    }
+
+    private sealed class Slot(QueryGuard.Lease lease) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) lease.Dispose();
+        }
+    }
+}
 
 public static class AlertEndpointMapper
 {
@@ -13,7 +49,9 @@ public static class AlertEndpointMapper
     ///   GET  /api/alerts/state
     ///   GET  /api/alerts/history
     ///   GET/POST/DELETE /api/alerts/silences[/{id}]
-    ///   POST /api/alerts/preview
+    ///   POST /api/alerts/preview     (with `range`: the history check)
+    ///   POST /api/alerts/validate    (the editor's check while typing)
+    ///   POST /api/alerts/draft       (a rule from what the Logs page shows)
     ///
     /// Three privilege tiers rather than one:
     ///   read   (any signed-in user) — state, history, and the redacted rule list.
@@ -31,24 +69,51 @@ public static class AlertEndpointMapper
         var manage = app.MapGroup("/api/alerts").RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         // ── Live state / history (literal segments before {id}) ─────────────────
-        group.MapGet("/state", (AlertEvaluator ev) => Results.Ok(ev.GetStates()));
+        // A group's key is data from the rule's source — a service, a route, a property's value —
+        // so it is shown only to a user who may view that source; anyone else sees how many
+        // groups there are and how many fire, as every reader always saw the rule's own state.
+        group.MapGet("/state", async (AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth) =>
+        {
+            var view = await ViewableSourcesAsync(auth, ctx.User);
+            return Results.Ok(ev.GetStates().Select(s => GroupsFor(s, store.GetById(s.RuleId), view)));
+        });
 
-        group.MapGet("/history", (AlertEvaluator ev, int? limit) =>
-            Results.Ok(ev.GetHistory(Math.Clamp(limit ?? 200, 1, 2000))));
+        group.MapGet("/history", async (AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth, int? limit) =>
+        {
+            var view = await ViewableSourcesAsync(auth, ctx.User);
+            return Results.Ok(ev.GetHistory(Math.Clamp(limit ?? 200, 1, 2000))
+                .Select(h => h.GroupId is null || MayView(store.GetById(h.RuleId), view) ? h : WithoutGroup(h)));
+        });
 
         // ── Silences ────────────────────────────────────────────────────────────
-        group.MapGet("/silences", (AlertEvaluator ev) => Results.Ok(ev.GetSilences()));
+        group.MapGet("/silences", async (AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth) =>
+        {
+            var view = await ViewableSourcesAsync(auth, ctx.User);
+            return Results.Ok(ev.GetSilences()
+                .Select(s => s.GroupId is null || MayView(store.GetById(s.RuleId), view) ? s : WithoutGroup(s)));
+        });
 
         ops.MapPost("/silences", (SilenceRequest req, AlertEvaluator ev) =>
         {
             if (string.IsNullOrWhiteSpace(req.RuleId) || req.Minutes <= 0)
                 return Results.BadRequest("ruleId and positive minutes required");
+
+            // One group of a rule split by groups: named by its id, which the rule must be tracking.
+            string? groupLabel = null;
+            if (!string.IsNullOrEmpty(req.Group))
+            {
+                groupLabel = ev.GroupLabel(req.RuleId!, req.Group);
+                if (groupLabel is null) return Results.BadRequest("The rule tracks no such group.");
+            }
+
             var s = ev.AddSilence(new AlertSilence
             {
-                Id     = Guid.NewGuid().ToString("N")[..8],
-                RuleId = req.RuleId!,
-                Reason = req.Reason,
-                Until  = DateTimeOffset.UtcNow.AddMinutes(req.Minutes),
+                Id      = Guid.NewGuid().ToString("N")[..8],
+                RuleId  = req.RuleId!,
+                Reason  = req.Reason,
+                Until   = DateTimeOffset.UtcNow.AddMinutes(req.Minutes),
+                GroupId = string.IsNullOrEmpty(req.Group) ? null : req.Group,
+                Group   = groupLabel,
             });
             return Results.Ok(s);
         });
@@ -81,40 +146,154 @@ public static class AlertEndpointMapper
         // ── Preview: evaluate the condition value right now ─────────────────────
         // No stored rule is passed, so no masked secret can resolve here; preview
         // only evaluates the condition and never dispatches to a channel.
+        //
+        // The value comes from the evaluator's own reading of the window (ReadAsync) — the one a
+        // check acts on — under a search slot of the preview's own. With `range`, the rule is also
+        // replayed over that much history (BacktestAsync), every point read the same way.
         manage.MapPost("/preview", async (AlertRuleUpsertRequest req, AlertEvaluator ev, HttpContext ctx, CancellationToken ct) =>
         {
-            if (!TryBuildRule(req.Id, req, null, out var rule, out var error))
-                return Results.BadRequest(new { error });
-            var value = await ev.PreviewAsync(rule, ct);
+            if (!TryBuildRule(req.Id, req, null, validateAll: true, out var rule, out var error, out var field))
+                return Results.BadRequest(new { error, field });
+
+            TimeSpan? range = null;
+            if (!string.IsNullOrEmpty(req.Range))
+            {
+                if (!TryParseRange(req.Range, out var r))
+                    return Results.BadRequest(new { error = "range is one of 1h, 6h, 24h and 7d.", field = "range" });
+                range = r;
+            }
+
+            var reading = await ev.PreviewReadingAsync(rule, ct);
 
             // The store the rule reads cannot answer truly (#95): closed, still loading its cold
             // tier, or degraded — done loading without having reached everything on disk (#94),
             // which the evaluator skips unless Ameto:Alerts:EvaluateOnDegradedStore says otherwise.
             // A preview of 0 would say "would not fire" about a number nobody measured.
-            if (!value.IsAvailable)
-            {
-                // Retry-After only for Loading, which ends by itself; Degraded and Closed end with a restart.
-                if (value.Availability == Ameto.Core.QueryAvailability.Loading)
-                    ctx.Response.Headers.RetryAfter = "5";
-                string source = rule.Source.ToString().ToLowerInvariant();
-                return Results.Json(
-                    new { error = value.Availability switch
-                    {
-                        Ameto.Core.QueryAvailability.Loading =>
-                            $"The {source} store is still loading its data, so the rule cannot be previewed yet. Try again in a moment.",
-                        Ameto.Core.QueryAvailability.Degraded =>
-                            $"The {source} store could not load all of its data at startup, so the rule's value would be partial: "
-                          + "rules over it are not evaluated until the server restarts (see Ameto:Alerts:EvaluateOnDegradedStore).",
-                        _ => $"The {source} store is shut down, so the rule cannot be previewed.",
-                    } },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
+            if (reading.Availability != QueryAvailability.Available)
+                return StoreCannotAnswer(ctx, rule, reading.Availability);
+            if (reading.Busy) return Busy(ctx);
+            if (reading.Error is { } readError) return Results.BadRequest(new { error = readError, field = "filter" });
 
             // Available, and value null: the window holds no finite value, so there is no verdict —
             // as the evaluator, which leaves such a rule's state alone (#92). The client prints "no data".
-            double? v  = double.IsNaN(value.Value) ? null : value.Value;
-            bool fires = v is { } x && Compare(x, rule.Comparator, rule.Threshold);
-            return Results.Ok(new { value = v, threshold = rule.Threshold, wouldFire = fires });
+            double  value = AlertEvaluator.RuleValue(rule, reading);
+            double? v     = double.IsNaN(value) ? null : value;
+            bool fires    = v is { } x && Compare(x, rule.EffectiveComparator, rule.EffectiveThreshold);
+
+            object? history = null;
+            if (range is { } span)
+            {
+                var b = await ev.BacktestAsync(rule, span, ct);
+                history = new
+                {
+                    range          = req.Range,
+                    stepSeconds    = (long)b.Step.TotalSeconds,
+                    points         = b.Points.Select(p => new { at = p.At, value = p.Value, groups = p.Groups }),
+                    groups         = b.Groups.Select(g => new { id = g.Id, label = g.Label }),
+                    firings        = b.Firings,
+                    firingSeconds  = (long)b.FiringTime.TotalSeconds,
+                    coveredSeconds = (long)b.Covered.TotalSeconds,
+                    partial        = b.Partial,
+                    partialReason  = b.PartialReason,
+                    busy           = b.Busy,
+                    error          = b.Error ?? (b.Availability != QueryAvailability.Available
+                                         ? $"The {rule.Source.ToString().ToLowerInvariant()} store cannot answer: it is {b.Availability.ToString().ToLowerInvariant()}."
+                                         : null),
+                    median         = b.Median,
+                    p95            = b.P95,
+                    peak           = b.Peak,
+                };
+            }
+
+            // The answer a rule without groups, a measure or a history check has always had —
+            // value, threshold, verdict — and what the rest adds only where there is something.
+            var answer = new Dictionary<string, object?>
+            {
+                ["value"]     = v,
+                ["threshold"] = rule.EffectiveThreshold,
+                ["wouldFire"] = fires,
+            };
+            if (rule.IsLogAggregation)
+            {
+                if (rule.GroupBy is { Length: > 0 })
+                {
+                    answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select(g => new
+                    {
+                        id        = g.Group.Id,
+                        key       = g.Group.Parts,
+                        label     = g.Group.Label,
+                        value     = double.IsFinite(g.Value) ? g.Value : (double?)null,
+                        wouldFire = double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold),
+                    }).ToArray();
+                    answer["groupsFound"] = reading.GroupsFound;
+                }
+                answer["scanned"] = reading.Scanned;
+                if (AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _))
+                    answer["query"] = text;
+            }
+            if (reading.Partial)
+            {
+                answer["partial"]       = true;
+                answer["partialReason"] = reading.PartialReason;
+            }
+            if (history is not null) answer["history"] = history;
+            return Results.Ok(answer);
+        });
+
+        // ── Validate: would this rule be accepted, and what would it read ───────
+        // The editor asks while the filter is typed: the same checks a save makes, with the
+        // parser's own message and the part of the rule it is about. Nothing is read.
+        manage.MapPost("/validate", (AlertRuleUpsertRequest req, AlertRuleStore store) =>
+        {
+            var existing = string.IsNullOrEmpty(req.Id) ? null : store.GetById(req.Id!);
+            if (!TryBuildRule(req.Id, req, existing, validateAll: true, out var rule, out var error, out var field))
+                return Results.BadRequest(new { error, field });
+            string? query = rule.IsLogAggregation
+                && AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _)
+                ? text : null;
+            return Results.Ok(new { ok = true, query });
+        });
+
+        // ── Draft: a rule from what the Logs page is showing ────────────────────
+        // A search becomes the filter; a `select` becomes the filter, the measures and the
+        // group-by — parsed by the Logs page's own parser, so the editor never reads one itself.
+        manage.MapPost("/draft", (AlertDraftRequest req) =>
+        {
+            string text = req.Query?.Trim() ?? "";
+            if (text.Length == 0)
+                return Results.Ok(new { filter = (string?)null, measures = Array.Empty<object>(), groupBy = Array.Empty<string>() });
+
+            AggregationQuery? q;
+            try
+            {
+                if (!AggregationParser.TryParse(text, out q) || q is null)
+                {
+                    if (!AlertLogQuery.FilterCompiles(text, out var filterError))
+                        return Results.BadRequest(new { error = filterError, field = "query" });
+                    return Results.Ok(new { filter = (string?)text, measures = Array.Empty<object>(), groupBy = Array.Empty<string>() });
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                return Results.BadRequest(new { error = ex.Message, field = "query" });
+            }
+
+            return Results.Ok(new
+            {
+                filter   = q.FilterText,
+                measures = q.Aggregates.Select(a => new
+                {
+                    kind     = (a.Kind, a.Property) switch
+                    {
+                        (AggregateKind.Count, null) => nameof(AlertMeasureKind.Count),
+                        (AggregateKind.Count, _)    => nameof(AlertMeasureKind.CountOf),
+                        _                           => a.Kind.ToString(),
+                    },
+                    property = a.Property is null ? null : PropertyPath.ToDisplay(a.Property),
+                    column   = a.Alias,
+                }).ToArray(),
+                groupBy  = q.Keys.Select(k => PropertyPath.ToDisplay(k.Property)).ToArray(),
+            });
         });
 
         // ── Test: send a one-off notification through the rule's channels ────────
@@ -131,11 +310,13 @@ public static class AlertEndpointMapper
         });
 
         // ── Acknowledge / un-acknowledge a firing incident (mutes re-notify) ─────
-        ops.MapPost("/{id}/ack", (string id, HttpContext ctx, AlertEvaluator ev) =>
-            ev.Acknowledge(id, ctx.User.Identity?.Name) ? Results.Ok() : Results.BadRequest("Rule is not firing."));
+        // `group` names one group of a rule split by groups; without it, every firing group.
+        ops.MapPost("/{id}/ack", (string id, string? group, HttpContext ctx, AlertEvaluator ev) =>
+            ev.Acknowledge(id, ctx.User.Identity?.Name, string.IsNullOrEmpty(group) ? null : group)
+                ? Results.Ok() : Results.BadRequest("Rule is not firing."));
 
-        ops.MapDelete("/{id}/ack", (string id, AlertEvaluator ev) =>
-            ev.Unacknowledge(id) ? Results.NoContent() : Results.NotFound());
+        ops.MapDelete("/{id}/ack", (string id, string? group, AlertEvaluator ev) =>
+            ev.Unacknowledge(id, string.IsNullOrEmpty(group) ? null : group) ? Results.NoContent() : Results.NotFound());
 
         // ── CRUD ────────────────────────────────────────────────────────────────
         // Secrets are redacted in every response; on upsert a redacted (unchanged) secret
@@ -147,8 +328,8 @@ public static class AlertEndpointMapper
 
         manage.MapPost("/", (HttpContext ctx, AlertRuleUpsertRequest req, AlertRuleStore store) =>
         {
-            if (!TryBuildRule(null, req, null, out var rule, out var error))
-                return Results.BadRequest(new { error });
+            if (!TryBuildRule(null, req, null, validateAll: false, out var rule, out var error, out var field))
+                return Results.BadRequest(new { error, field });
             store.Upsert(rule);
             return Results.Created(ctx.AppUrl($"/api/alerts/{rule.Id}"), Redact(rule));
         });
@@ -157,8 +338,8 @@ public static class AlertEndpointMapper
         {
             var existing = store.GetById(id);
             if (existing is null) return Results.NotFound();
-            if (!TryBuildRule(id, req, existing, out var rule, out var error))
-                return Results.BadRequest(new { error });
+            if (!TryBuildRule(id, req, existing, validateAll: false, out var rule, out var error, out var field))
+                return Results.BadRequest(new { error, field });
             store.Upsert(rule);
             return Results.Ok(Redact(rule));
         });
@@ -182,7 +363,18 @@ public static class AlertEndpointMapper
     private static bool TryBuildRule(
         string? id, AlertRuleUpsertRequest req, AlertRule? existing,
         out AlertRule rule, out string? error)
+        => TryBuildRule(id, req, existing, validateAll: false, out rule, out error, out _);
+
+    /// <param name="validateAll">Check the filter, measure and keys whether or not they changed —
+    /// the editor's validate call and the preview, which act on the rule as sent, not as stored.</param>
+    /// <param name="field">The part of the rule an <paramref name="error"/> is about: <c>filter</c>,
+    /// <c>measure</c>, <c>groupBy</c> or <c>channels</c>.</param>
+    private static bool TryBuildRule(
+        string? id, AlertRuleUpsertRequest req, AlertRule? existing, bool validateAll,
+        out AlertRule rule, out string? error, out string? field)
     {
+        field = null;
+
         // A rule is only as good as the query it counts. An unparseable filter was accepted,
         // stored, and then failed on every tick from then on — the evaluator logs a warning
         // per rule and carries on, so a rule that can NEVER fire is indistinguishable from
@@ -192,15 +384,18 @@ public static class AlertEndpointMapper
         // longer compiles must still be editable, and the first thing anyone will want to do
         // with it is turn it off. Refusing the whole upsert would leave it stuck on, firing
         // nothing, with no way to reach it but the database.
-        bool filterChanged = !string.Equals(req.Filter ?? "", existing?.Filter ?? "", StringComparison.Ordinal);
+        bool filterChanged = validateAll || !string.Equals(req.Filter ?? "", existing?.Filter ?? "", StringComparison.Ordinal);
         if (filterChanged && Ameto.Query.Filtering.AggregationParser.LooksLikeAggregation(req.Filter))
         {
-            // An aggregation is a table, and a rule counts events against a threshold. The
+            // An aggregation is a table, and a rule compares one value with a threshold. The
             // evaluator would read this as free text, match nothing, and give back a rule that
-            // can never fire — which looks exactly like one that has not fired yet.
+            // can never fire — which looks exactly like one that has not fired yet. Its parts
+            // have places of their own: the where-clause here, the column in the measure, the
+            // keys in the group-by (the draft endpoint takes a select apart into them).
             rule  = null!;
-            error = "An alert rule counts events, so its filter cannot be an aggregation. " +
-                    "Use the filter alone — the rule's own threshold does the counting.";
+            error = "A rule's filter is the where-part of a query, so it cannot be an aggregation. " +
+                    "Put the filter here and choose the measure and the group-by beside it.";
+            field = "filter";
             return false;
         }
         if (filterChanged && !string.IsNullOrWhiteSpace(req.Filter))
@@ -210,6 +405,58 @@ public static class AlertEndpointMapper
             {
                 rule  = null!;
                 error = $"Invalid filter: {ex.Message}";
+                field = "filter";
+                return false;
+            }
+        }
+
+        // The measure and the groups. A log rule with either is read as the Logs page's select,
+        // so it is held to the page's parser — the select it builds must parse, and parse back to
+        // this filter, measure and keys (AlertLogQuery.TryBuild). Like the filter, only when the
+        // definition changed: a stored rule must stay editable even if a later parser refuses it.
+        var source = ParseEnum(req.Source, AlertSource.Log);
+        AlertMeasure? measure = null;
+        if (req.Measure is { } m)
+        {
+            if (!Enum.TryParse<AlertMeasureKind>(m.Kind, ignoreCase: true, out var kind) || !Enum.IsDefined(kind)
+                || int.TryParse(m.Kind, out _))
+            {
+                rule  = null!;
+                error = $"Unknown measure '{m.Kind}' — it is one of count, countOf, sum, min, max and avg.";
+                field = "measure";
+                return false;
+            }
+            measure = new AlertMeasure { Kind = kind, Property = string.IsNullOrWhiteSpace(m.Property) ? null : m.Property.Trim() };
+        }
+        if (source != AlertSource.Log && (measure is not null || req.PerGroup))
+        {
+            rule  = null!;
+            error = "A measure and a split by groups are for log rules.";
+            field = "measure";
+            return false;
+        }
+        if (source == AlertSource.Log)
+        {
+            var probe = new AlertRule
+            {
+                Id = "probe", Name = "probe", Source = AlertSource.Log, Filter = req.Filter, Measure = measure, GroupBy = req.GroupBy,
+            };
+            bool definitionChanged = validateAll || existing is null || filterChanged || existing.Source != AlertSource.Log
+                || !SameMeasure(existing.Measure, measure) || !SameKeys(existing.GroupBy, req.GroupBy);
+            if (probe.IsLogAggregation && definitionChanged
+                && !AlertLogQuery.TryBuild(req.Filter, measure, req.GroupBy, out _, out _, out var queryError, out var queryField))
+            {
+                rule  = null!;
+                error = queryError;
+                field = queryField;
+                return false;
+            }
+            if (req.NoData && measure is { IsCount: false })
+            {
+                rule  = null!;
+                error = "The dead-man's switch fires when no event arrives, so its value is a count. "
+                      + "Choose a count, or turn the switch off.";
+                field = "measure";
                 return false;
             }
         }
@@ -226,6 +473,7 @@ public static class AlertEndpointMapper
                 rule  = null!;
                 error = $"Channel #{i + 1}: the destination changed while a secret was left masked. " +
                         "Re-enter the secret to point this channel somewhere new.";
+                field = "channels";
                 return false;
             }
             var ch = MapChannel(dtos[i], prevCh);
@@ -249,6 +497,9 @@ public static class AlertEndpointMapper
             EscalateAfter  = TimeSpan.FromSeconds(req.EscalateSeconds > 0 ? req.EscalateSeconds : 0),
             Filter      = req.Filter,
             NoData      = req.NoData,
+            Measure     = measure,
+            PerGroup    = req.PerGroup,
+            MaxGroups   = Math.Clamp(req.MaxGroups ?? AlertRule.DefaultMaxGroups, 1, AlertRule.MaxGroupsLimit),
             Metric      = req.Metric,
             Aggregation = req.Aggregation,
             Quantile    = req.Quantile,
@@ -261,6 +512,101 @@ public static class AlertEndpointMapper
         };
         return true;
     }
+
+    private static bool SameMeasure(AlertMeasure? a, AlertMeasure? b) =>
+        (a ?? new AlertMeasure()).Kind == (b ?? new AlertMeasure()).Kind
+        && string.Equals(a?.Property ?? "", b?.Property ?? "", StringComparison.Ordinal);
+
+    private static bool SameKeys(string[]? a, string[]? b) => (a ?? []).SequenceEqual(b ?? [], StringComparer.Ordinal);
+
+    // ── Preview helpers ─────────────────────────────────────────────────────────
+
+    private static IResult StoreCannotAnswer(HttpContext ctx, AlertRule rule, QueryAvailability availability)
+    {
+        // Retry-After only for Loading, which ends by itself; Degraded and Closed end with a restart.
+        if (availability == QueryAvailability.Loading)
+            ctx.Response.Headers.RetryAfter = "5";
+        string source = rule.Source.ToString().ToLowerInvariant();
+        return Results.Json(
+            new { error = availability switch
+            {
+                QueryAvailability.Loading =>
+                    $"The {source} store is still loading its data, so the rule cannot be previewed yet. Try again in a moment.",
+                QueryAvailability.Degraded =>
+                    $"The {source} store could not load all of its data at startup, so the rule's value would be partial: "
+                  + "rules over it are not evaluated until the server restarts (see Ameto:Alerts:EvaluateOnDegradedStore).",
+                _ => $"The {source} store is shut down, so the rule cannot be previewed.",
+            } },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    /// <summary>Every search slot is taken: the answer the search endpoints give (EndpointMapper.Refused).</summary>
+    private static IResult Busy(HttpContext ctx)
+    {
+        ctx.Response.Headers.RetryAfter = "5";
+        return Results.Json(
+            new { error = "Too many searches are running. Try again in a moment." },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static bool TryParseRange(string range, out TimeSpan span)
+    {
+        span = range switch
+        {
+            "1h"  => TimeSpan.FromHours(1),
+            "6h"  => TimeSpan.FromHours(6),
+            "24h" => TimeSpan.FromHours(24),
+            "7d"  => TimeSpan.FromDays(7),
+            _     => TimeSpan.Zero,
+        };
+        return span > TimeSpan.Zero;
+    }
+
+    // ── Who sees a group's key ──────────────────────────────────────────────────
+
+    /// <summary>The sources whose data the caller may view — the policies the pages themselves require.</summary>
+    private static async Task<HashSet<AlertSource>> ViewableSourcesAsync(IAuthorizationService auth, ClaimsPrincipal user)
+    {
+        var view = new HashSet<AlertSource>();
+        if ((await auth.AuthorizeAsync(user, null, AuthServiceExtensions.PolicyViewLogs)).Succeeded)    view.Add(AlertSource.Log);
+        if ((await auth.AuthorizeAsync(user, null, AuthServiceExtensions.PolicyViewMetrics)).Succeeded) view.Add(AlertSource.Metric);
+        if ((await auth.AuthorizeAsync(user, null, AuthServiceExtensions.PolicyViewTraces)).Succeeded)  view.Add(AlertSource.Trace);
+        return view;
+    }
+
+    /// <summary>A rule that is gone has no source to show a key under: its keys stay hidden.</summary>
+    private static bool MayView(AlertRule? rule, HashSet<AlertSource> view) => rule is not null && view.Contains(rule.Source);
+
+    private static AlertStateSnapshot GroupsFor(AlertStateSnapshot s, AlertRule? rule, HashSet<AlertSource> view)
+    {
+        if (s.Groups is null || MayView(rule, view)) return s;
+        return new AlertStateSnapshot
+        {
+            RuleId = s.RuleId, State = s.State, LastValue = s.LastValue, PendingSince = s.PendingSince,
+            LastFiredAt = s.LastFiredAt, EvaluatedAt = s.EvaluatedAt, AckedAt = s.AckedAt, AckedBy = s.AckedBy,
+            Groups = null, GroupsOverLimit = s.GroupsOverLimit,
+            GroupsTotal = s.GroupsTotal, GroupsFiring = s.GroupsFiring, GroupsPending = s.GroupsPending,
+            Error = s.Error,
+        };
+    }
+
+    // An entry about one group stays an entry about A group — an empty id, not a missing one, which
+    // would read as the whole rule — and keeps no trace of which: not the label, and not the id,
+    // which is a hash of the key that a guessed key could be checked against.
+    private const string HiddenGroup = "(a group)";
+
+    private static AlertHistoryEntry WithoutGroup(AlertHistoryEntry h) => new()
+    {
+        RuleId = h.RuleId, RuleName = h.RuleName, Severity = h.Severity, State = h.State,
+        Value = h.Value, Threshold = h.Threshold, At = h.At,
+        GroupId = "", Group = HiddenGroup,
+    };
+
+    private static AlertSilence WithoutGroup(AlertSilence s) => new()
+    {
+        Id = s.Id, RuleId = s.RuleId, Reason = s.Reason, Until = s.Until, CreatedAt = s.CreatedAt,
+        GroupId = "", Group = HiddenGroup,
+    };
 
     /// <summary>
     /// True when the payload asks to keep a stored secret — a field left at
@@ -394,6 +740,7 @@ public static class AlertEndpointMapper
         Comparator  = r.Comparator, Threshold = r.Threshold, Window = r.Window, For = r.For, Cooldown = r.Cooldown,
         RepeatInterval = r.RepeatInterval, EscalateAfter = r.EscalateAfter,
         Filter      = r.Filter, NoData = r.NoData, Metric = r.Metric, Aggregation = r.Aggregation, Quantile = r.Quantile,
+        Measure     = r.Measure, PerGroup = r.PerGroup, MaxGroups = r.MaxGroups,
         GroupBy     = r.GroupBy, Labels = r.Labels, Service = r.Service, TraceMetric = r.TraceMetric,
         Channels    = r.Channels.Select(RedactChannel).ToList(), Template = r.Template,
     };
@@ -477,6 +824,26 @@ public sealed class AlertRuleUpsertRequest
     public string?  TraceMetric { get; init; }
     public List<ChannelDto>? Channels { get; init; }
     public string?  Template    { get; init; }
+    /// <summary>Log rules: what to compute — null is a count of the matching events.</summary>
+    public AlertMeasureRequest? Measure { get; init; }
+    /// <summary>Log rules with a group-by: one incident per group.</summary>
+    public bool     PerGroup    { get; init; }
+    public int?     MaxGroups   { get; init; }
+    /// <summary><c>POST …/preview</c> only: replay the rule over this much history — 1h, 6h, 24h or 7d.</summary>
+    public string?  Range       { get; init; }
+}
+
+public sealed class AlertMeasureRequest
+{
+    /// <summary>count | countOf | sum | min | max | avg.</summary>
+    public string? Kind     { get; init; }
+    public string? Property { get; init; }
+}
+
+/// <summary>What the Logs page is showing — a search, or a <c>select</c> — to make a rule from.</summary>
+public sealed class AlertDraftRequest
+{
+    public string? Query { get; init; }
 }
 
 /// <summary>Flat channel payload — avoids polymorphic deserialization of abstract AlertChannel.</summary>
@@ -514,6 +881,8 @@ public sealed class SilenceRequest
     public string? RuleId  { get; init; }
     public int     Minutes { get; init; }
     public string? Reason  { get; init; }
+    /// <summary>One group of a rule split by groups, by its id; null silences the whole rule.</summary>
+    public string? Group   { get; init; }
 }
 
 public sealed class MaintenanceRequest

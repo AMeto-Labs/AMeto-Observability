@@ -24,6 +24,42 @@ public enum AlertState { Ok, Pending, Firing, NoData }
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TraceMetricKind { ErrorRatePct, P50Ms, P95Ms, P99Ms, AvgDurationMs, SpanCount }
 
+/// <summary>
+/// What a log rule computes over its window — the aggregates of <c>select</c> on the Logs page,
+/// and no others: a function the alert has is a function the page has.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AlertMeasureKind
+{
+    /// <summary><c>count(*)</c>: the events the filter matches.</summary>
+    Count,
+    /// <summary><c>count(P)</c>: the matching events that carry <see cref="AlertMeasure.Property"/>.</summary>
+    CountOf,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+/// <summary>The value a log rule compares with its threshold. Null on a rule means <see cref="AlertMeasureKind.Count"/>.</summary>
+public sealed class AlertMeasure
+{
+    public AlertMeasureKind Kind     { get; init; } = AlertMeasureKind.Count;
+
+    /// <summary>
+    /// The property it reads, spelled as on the Logs page (<c>Elapsed</c>, <c>Headers['X-Id']</c>).
+    /// Null for <see cref="AlertMeasureKind.Count"/>, required for every other kind.
+    /// </summary>
+    public string?          Property { get; init; }
+
+    /// <summary>
+    /// A count, for which a group the window holds no event of IS a value — 0 — rather than no
+    /// value. True for <see cref="AlertMeasureKind.Count"/> and <see cref="AlertMeasureKind.CountOf"/>.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsCount => Kind is AlertMeasureKind.Count or AlertMeasureKind.CountOf;
+}
+
 // ── Alert rule model (v2 — unified log/metric/trace) ────────────────────────────
 
 /// <summary>
@@ -55,16 +91,44 @@ public sealed class AlertRule
     public TimeSpan               EscalateAfter  { get; init; } = TimeSpan.Zero;
 
     // ── Log source ────────────────────────────────────────────────────────────
-    /// <summary>Seq filter expression; value = count of matching events in the window.</summary>
+    /// <summary>Seq filter expression — the Logs page's; value = count of matching events in the window, or <see cref="Measure"/>.</summary>
     public string?                Filter     { get; init; }
-    /// <summary>When true, the rule fires on the ABSENCE of matching events (dead-man's switch).</summary>
+    /// <summary>
+    /// When true, the rule fires on the ABSENCE of matching events (dead-man's switch): its
+    /// condition is <c>count &lt; 1</c>, whatever <see cref="Comparator"/> and
+    /// <see cref="Threshold"/> were saved beside it (see <see cref="EffectiveComparator"/>).
+    /// </summary>
     public bool                   NoData     { get; init; }
+
+    /// <summary>
+    /// What a log rule computes; null is <see cref="AlertMeasureKind.Count"/> — the rule as every
+    /// rule was before measures existed.
+    /// </summary>
+    public AlertMeasure?          Measure    { get; init; }
+
+    /// <summary>
+    /// With <see cref="GroupBy"/> on a log rule: one incident per group — its own state,
+    /// notification, acknowledgement and silence. False: one value for the rule, the worst
+    /// group's (what a metric rule with a group-by has always done).
+    /// </summary>
+    public bool                   PerGroup   { get; init; }
+
+    /// <summary>How many groups a <see cref="PerGroup"/> rule tracks at most; see <see cref="MaxGroupsLimit"/>.</summary>
+    public int                    MaxGroups  { get; init; } = DefaultMaxGroups;
+
+    public const int DefaultMaxGroups = 20;
+    /// <summary>The most groups any rule may track: a bound on the states, and on the notifications one check can send.</summary>
+    public const int MaxGroupsLimit   = 100;
 
     // ── Metric source ───────────────────────────────────────────────────────────
     public string?                Metric      { get; init; }
     /// <summary>rate|increase|avg|min|max|last|sum|quantile.</summary>
     public string?                Aggregation { get; init; }
     public double?                Quantile    { get; init; }
+    /// <summary>
+    /// Metric rules: label keys the series are grouped by. Log rules: properties, as in
+    /// <c>group by</c> on the Logs page.
+    /// </summary>
     public string[]?              GroupBy     { get; init; }
     public Dictionary<string,string>? Labels  { get; init; }
 
@@ -74,8 +138,54 @@ public sealed class AlertRule
 
     // ── Notification ────────────────────────────────────────────────────────────
     public IReadOnlyList<AlertChannel> Channels { get; init; } = [];
-    /// <summary>Optional message template; placeholders {{name}} {{value}} {{severity}} {{state}} {{threshold}}.</summary>
+    /// <summary>
+    /// Optional message template; placeholders {{name}} {{value}} {{severity}} {{state}} {{threshold}}
+    /// {{source}}, and for a rule split by groups {{groups}} {{group}} {{count}}.
+    /// </summary>
     public string?                Template { get; init; }
+
+    // ── Derived ─────────────────────────────────────────────────────────────────
+
+    /// <summary>A log rule with the dead-man's switch on: its condition is <c>count &lt; 1</c>.</summary>
+    [JsonIgnore]
+    public bool IsSilenceRule => NoData && Source == AlertSource.Log;
+
+    /// <summary>The comparison the rule makes — <see cref="Comparator"/>, or <c>&lt;</c> for a <see cref="IsSilenceRule"/>.</summary>
+    [JsonIgnore]
+    public AlertComparator EffectiveComparator => IsSilenceRule ? AlertComparator.LessThan : Comparator;
+
+    /// <summary>The threshold the rule compares with — <see cref="Threshold"/>, or 1 for a <see cref="IsSilenceRule"/>.</summary>
+    [JsonIgnore]
+    public double EffectiveThreshold => IsSilenceRule ? 1 : Threshold;
+
+    /// <summary>True when the rule fires above its threshold, so its worst value is the largest.</summary>
+    [JsonIgnore]
+    public bool FiresAbove => EffectiveComparator is AlertComparator.GreaterThan or AlertComparator.GreaterOrEqual;
+
+    /// <summary>
+    /// A log rule that counts, with no groups: read by the road every log rule took before
+    /// measures and groups existed — the header count or the event scan — and so evaluated
+    /// exactly as it was.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsPlainLogCount =>
+        Source == AlertSource.Log
+        && (Measure is null || (Measure.Kind == AlertMeasureKind.Count && string.IsNullOrEmpty(Measure.Property)))
+        && (GroupBy is null || GroupBy.Length == 0);
+
+    /// <summary>A log rule read as a <c>select</c> (a measure, or a group-by), not as a plain count.</summary>
+    [JsonIgnore]
+    public bool IsLogAggregation => Source == AlertSource.Log && !IsPlainLogCount;
+
+    /// <summary>A rule with one incident per group.</summary>
+    [JsonIgnore]
+    public bool IsPerGroup => IsLogAggregation && PerGroup && GroupBy is { Length: > 0 };
+
+    /// <summary>The measure, defaulted: what the rule computes.</summary>
+    [JsonIgnore]
+    public AlertMeasure EffectiveMeasure => Measure ?? CountMeasure;
+
+    private static readonly AlertMeasure CountMeasure = new();
 }
 
 // ── Notification channels ─────────────────────────────────────────────────────
@@ -199,6 +309,44 @@ public sealed class AlertStateSnapshot
     /// <summary>When the current firing incident was acknowledged (mutes re-notify). Null = not acked.</summary>
     public DateTimeOffset?         AckedAt      { get; init; }
     public string?                 AckedBy      { get; init; }
+
+    /// <summary>For a rule split by groups: the groups it tracks, worst first. Null for any other rule.</summary>
+    public IReadOnlyList<AlertGroupStateSnapshot>? Groups { get; init; }
+
+    /// <summary>Groups past the threshold that the rule did not track at its last check: <see cref="AlertRule.MaxGroups"/> was reached.</summary>
+    public int                     GroupsOverLimit { get; init; }
+
+    /// <summary>
+    /// How many groups the rule tracks, and how many of them fire and wait — counts a caller sees
+    /// even when <see cref="Groups"/> is withheld from it (a group's key is data from the rule's
+    /// source, and only a user who may view that source sees it).
+    /// </summary>
+    public int                     GroupsTotal   { get; init; }
+    public int                     GroupsFiring  { get; init; }
+    public int                     GroupsPending { get; init; }
+
+    /// <summary>Why the rule is not evaluated — its filter no longer parses. Null while it is.</summary>
+    public string?                 Error        { get; init; }
+}
+
+/// <summary>One group of a rule split by groups, as the state endpoint shows it.</summary>
+public sealed class AlertGroupStateSnapshot
+{
+    /// <summary>The group's stable id: what an acknowledgement or a silence of this one group names.</summary>
+    public required string                  Id    { get; init; }
+    /// <summary>The group's values in <see cref="AlertRule.GroupBy"/> order; null where an event did not carry the key.</summary>
+    public required IReadOnlyList<string?>  Key   { get; init; }
+    public required string                  Label { get; init; }
+    public AlertState                       State { get; init; }
+    /// <summary>The value at the last check, or null when the window held nothing to compute it from.</summary>
+    public double?                          Value { get; init; }
+    public DateTimeOffset?                  PendingSince { get; init; }
+    public DateTimeOffset?                  FiringSince  { get; init; }
+    public DateTimeOffset?                  LastFiredAt  { get; init; }
+    /// <summary>The last check whose window held the group.</summary>
+    public DateTimeOffset?                  LastSeen     { get; init; }
+    public DateTimeOffset?                  AckedAt      { get; init; }
+    public string?                          AckedBy      { get; init; }
 }
 
 /// <summary>A persisted state-transition record for the history timeline.</summary>
@@ -211,9 +359,12 @@ public sealed class AlertHistoryEntry
     public double                  Value     { get; init; }
     public double                  Threshold { get; init; }
     public required DateTimeOffset At        { get; init; }
+    /// <summary>The group the transition belongs to — its id and label — for a rule split by groups; null otherwise.</summary>
+    public string?                 GroupId   { get; init; }
+    public string?                 Group     { get; init; }
 }
 
-/// <summary>Temporarily mutes a rule's notifications until <see cref="Until"/>.</summary>
+/// <summary>Temporarily mutes a rule's notifications — or one group's — until <see cref="Until"/>.</summary>
 public sealed class AlertSilence
 {
     public required string         Id     { get; init; }
@@ -221,6 +372,9 @@ public sealed class AlertSilence
     public string?                 Reason { get; init; }
     public required DateTimeOffset Until  { get; init; }
     public DateTimeOffset          CreatedAt { get; init; } = DateTimeOffset.UtcNow;
+    /// <summary>The one group it mutes, by id, with its label for display; null mutes the whole rule.</summary>
+    public string?                 GroupId { get; init; }
+    public string?                 Group   { get; init; }
 }
 
 /// <summary>
@@ -277,4 +431,29 @@ public sealed class AlertFiredEvent
     public bool                    IsEscalation { get; init; }
     /// <summary>Representative sample events (log source only), up to 5.</summary>
     public IReadOnlyList<Ameto.Core.LogEvent> SampleEvents { get; init; } = [];
+
+    /// <summary>
+    /// For a rule split by groups: the groups this notification is about — the ones that fired,
+    /// resolved, were re-sent or escalated at this check, worst first. Empty for any other rule.
+    /// <see cref="Value"/> is then the worst of them, so a receiver that knows nothing of groups
+    /// still reads a value that crossed the threshold.
+    /// </summary>
+    public IReadOnlyList<AlertGroupNotice> Groups { get; init; } = [];
+
+    /// <summary>Groups still firing that this notification is not about.</summary>
+    public int                     OtherFiring { get; init; }
+
+    /// <summary>Groups past the threshold the rule does not track (<see cref="AlertRule.MaxGroups"/>).</summary>
+    public int                     GroupsOverLimit { get; init; }
+}
+
+/// <summary>One group in a notification.</summary>
+public sealed class AlertGroupNotice
+{
+    public required string                 Id    { get; init; }
+    public required IReadOnlyList<string?> Key   { get; init; }
+    public required string                 Label { get; init; }
+    public double                          Value { get; init; }
+    /// <summary>Why a resolve happened other than by its value — "no data since 13:40". Null otherwise.</summary>
+    public string?                         Note  { get; init; }
 }

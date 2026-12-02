@@ -251,6 +251,13 @@ public sealed class AlertRuleStore : IDisposable
         EscalateAfter  = TimeSpan.FromSeconds(d.EscalateSeconds > 0 ? d.EscalateSeconds : 0),
         Filter      = d.Filter,
         NoData      = d.NoData,
+        Measure     = d.Measure is null ? null : new AlertMeasure
+        {
+            Kind     = ParseEnum(d.Measure.Kind, AlertMeasureKind.Count),
+            Property = d.Measure.Property,
+        },
+        PerGroup    = d.PerGroup,
+        MaxGroups   = Math.Clamp(d.MaxGroups > 0 ? d.MaxGroups : AlertRule.DefaultMaxGroups, 1, AlertRule.MaxGroupsLimit),
         Metric      = d.Metric,
         Aggregation = d.Aggregation,
         Quantile    = d.Quantile,
@@ -278,6 +285,9 @@ public sealed class AlertRuleStore : IDisposable
         EscalateSeconds = (int)r.EscalateAfter.TotalSeconds,
         Filter          = r.Filter,
         NoData          = r.NoData,
+        Measure         = r.Measure is null ? null : new AlertMeasureDto { Kind = r.Measure.Kind.ToString(), Property = r.Measure.Property },
+        PerGroup        = r.PerGroup,
+        MaxGroups       = r.MaxGroups,
         Metric          = r.Metric,
         Aggregation     = r.Aggregation,
         Quantile        = r.Quantile,
@@ -363,6 +373,11 @@ internal sealed class AlertRuleDto
     public int                  EscalateSeconds { get; set; }
     public string?              Filter          { get; set; }
     public bool                 NoData          { get; set; }
+    // Added with measures and groups: absent from every row written before them, and the
+    // defaults are the rule as it was — a count, no groups.
+    public AlertMeasureDto?     Measure         { get; set; }
+    public bool                 PerGroup        { get; set; }
+    public int                  MaxGroups       { get; set; } = AlertRule.DefaultMaxGroups;
     public string?              Metric          { get; set; }
     public string?              Aggregation     { get; set; }
     public double?              Quantile        { get; set; }
@@ -372,6 +387,12 @@ internal sealed class AlertRuleDto
     public string?              TraceMetric     { get; set; }
     public List<AlertChannel>?  Channels        { get; set; }
     public string?              Template        { get; set; }
+}
+
+internal sealed class AlertMeasureDto
+{
+    public string?              Kind            { get; set; }
+    public string?              Property        { get; set; }
 }
 
 // ── Polymorphic channel JSON converter ────────────────────────────────────────

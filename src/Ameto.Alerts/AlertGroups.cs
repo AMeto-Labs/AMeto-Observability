@@ -1,0 +1,252 @@
+using System.Security.Cryptography;
+using System.Text;
+using Ameto.Core;
+using Ameto.Query.Filtering;
+
+namespace Ameto.Alerts;
+
+/// <summary>
+/// One group of a rule split by groups: the values of its group-by keys, in order.
+///
+/// <para>The identity is <see cref="Composite"/> — the parts joined the way the aggregation joins
+/// them (U+0001 between parts, U+0002 for a part the event did not carry), so <c>['a','b']</c> and
+/// <c>['ab']</c> stay apart and "absent" never meets the empty string. <see cref="Id"/> is a short
+/// hash of it: what the API, an acknowledgement, a silence and a PagerDuty dedup key name, since
+/// the composite holds control characters no URL or chat message should carry.</para>
+/// </summary>
+public sealed class AlertGroup : IEquatable<AlertGroup>
+{
+    private const char Separator = '\u0001';
+    private const char Absent    = '\u0002';
+
+    /// <summary>The one group of a rule that has none.</summary>
+    public static readonly AlertGroup None = new([], "", "", "");
+
+    public IReadOnlyList<string?> Parts     { get; }
+    public string                 Composite { get; }
+    /// <summary>16 hex characters of SHA-256 over <see cref="Composite"/>.</summary>
+    public string                 Id        { get; }
+    /// <summary>The parts for a person: joined by " · ", an absent one shown as "(none)".</summary>
+    public string                 Label     { get; }
+
+    private AlertGroup(IReadOnlyList<string?> parts, string composite, string id, string label)
+    {
+        Parts = parts; Composite = composite; Id = id; Label = label;
+    }
+
+    public static AlertGroup Of(IReadOnlyList<string?> parts)
+    {
+        if (parts.Count == 0) return None;
+        var composite = new StringBuilder();
+        var label     = new StringBuilder();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (i > 0) { composite.Append(Separator); label.Append(" · "); }
+            if (parts[i] is { } p) { composite.Append(p); label.Append(p); }
+            else                   { composite.Append(Absent); label.Append("(none)"); }
+        }
+        string c = composite.ToString();
+        return new AlertGroup(parts.ToArray(), c, IdOf(c), label.ToString());
+    }
+
+    /// <summary>The id of a composite — the same function for a group read now and one restored from disk.</summary>
+    public static string IdOf(string composite)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(Encoding.UTF8.GetBytes(composite), hash);
+        return Convert.ToHexStringLower(hash[..8]);
+    }
+
+    public bool Equals(AlertGroup? other) => other is not null && string.Equals(Composite, other.Composite, StringComparison.Ordinal);
+    public override bool Equals(object? obj) => Equals(obj as AlertGroup);
+    public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(Composite);
+    public override string ToString() => Label;
+}
+
+/// <summary>One group's value in a reading. NaN: the window held nothing to compute it from.</summary>
+public readonly record struct AlertGroupValue(AlertGroup Group, double Value);
+
+/// <summary>
+/// What a rule read from one window: a value per group — one, under <see cref="AlertGroup.None"/>,
+/// for a rule without groups — or the statement that it could not read.
+///
+/// <para>The live check, the editor's preview and the history check all take their numbers from
+/// this — one reading, one code (<see cref="AlertEvaluator.ReadAsync"/>).</para>
+/// </summary>
+public sealed class AlertReading
+{
+    /// <summary>As <see cref="AlertValue.Availability"/>: Available, or the store's reason it could not answer truly.</summary>
+    public QueryAvailability Availability { get; init; } = QueryAvailability.Available;
+
+    /// <summary>The store answered and the reading may be acted on (see <see cref="Busy"/>, <see cref="Error"/>).</summary>
+    public bool IsAvailable => Availability == QueryAvailability.Available && !Busy && Error is null;
+
+    /// <summary>The values the window held, worst first. A group of a split rule that is absent here had no event in the window.</summary>
+    public IReadOnlyList<AlertGroupValue> Values { get; init; } = [];
+
+    /// <summary>
+    /// The numbers are not the whole window's: the read ran out of time, reached its event cap, or
+    /// met more distinct groups than an aggregation keeps. A count is then a floor; any other
+    /// measure is a value over part of the window.
+    /// </summary>
+    public bool    Partial       { get; init; }
+    public string? PartialReason { get; init; }
+
+    /// <summary>No search slot was free: the server is at its search limit. Nothing was read.</summary>
+    public bool    Busy          { get; init; }
+
+    /// <summary>The rule could not be read at all — its filter does not parse. The message is the parser's.</summary>
+    public string? Error         { get; init; }
+
+    /// <summary>Events read, for the preview's cost line; 0 where the road does not count them.</summary>
+    public long    Scanned       { get; init; }
+
+    /// <summary>Distinct groups the window held — which can exceed <see cref="Values"/> once a rule's limit applied.</summary>
+    public int     GroupsFound   { get; init; }
+
+    public static AlertReading Unavailable(QueryAvailability why) => new() { Availability = why };
+    public static AlertReading Refused()                         => new() { Busy = true };
+    public static AlertReading Failed(string error)              => new() { Error = error };
+
+    public static AlertReading Single(double value) => new() { Values = [new AlertGroupValue(AlertGroup.None, value)], GroupsFound = 1 };
+
+    /// <summary>
+    /// The value the rule compares when it is not split: the worst finite group's — the largest
+    /// for a rule that fires above its threshold, the smallest below — or NaN when no group has one.
+    /// </summary>
+    public double Worst(AlertRule rule)
+    {
+        double worst = double.NaN;
+        foreach (var v in Values)
+        {
+            if (!double.IsFinite(v.Value)) continue;
+            if (double.IsNaN(worst) || (rule.FiresAbove ? v.Value > worst : v.Value < worst)) worst = v.Value;
+        }
+        return worst;
+    }
+}
+
+/// <summary>
+/// A log rule as the Logs page would ask it: <c>select {measure} where {filter} group by {keys}</c>,
+/// parsed by the page's own parser (<see cref="AggregationParser"/>) and run by the page's own
+/// executor. Nothing here reads a filter, a property path or a group key by rules of its own.
+/// </summary>
+public static class AlertLogQuery
+{
+    /// <summary>
+    /// Builds and parses the rule's <c>select</c>. False with the parser's message — or the
+    /// round-trip check's — when it cannot be built; <paramref name="field"/> then names the part of
+    /// the rule at fault: <c>filter</c>, <c>measure</c> or <c>groupBy</c>.
+    ///
+    /// <para><b>The round trip.</b> The parser finds the end of the where-clause by looking for
+    /// <c>group by</c> or <c>limit &lt;n&gt;</c> at the top level. A free-text filter holding those
+    /// words would be cut short and the rest read as clauses; so the clause the parser kept must be
+    /// the rule's filter, whole, and the columns and keys must be the rule's, or the rule is
+    /// refused rather than read differently from how it was written.</para>
+    /// </summary>
+    /// <param name="text">The <c>select</c> as the Logs page would show it — what "Open in Logs" carries.</param>
+    /// <param name="query">The query to execute: the parsed one, with every group kept (the page's own limit is 100 rows).</param>
+    public static bool TryBuild(
+        string? filter, AlertMeasure? measure, string[]? groupBy,
+        out string text, out AggregationQuery? query, out string? error, out string? field)
+    {
+        var m = measure ?? new AlertMeasure();
+        query = null; error = null; field = null;
+        text  = "";
+
+        string? property = m.Property?.Trim();
+        if (m.Kind == AlertMeasureKind.Count && !string.IsNullOrEmpty(property))
+            return Fail("A count of events takes no property — choose \"count with a property\" to count the events that carry one.", "measure", out error, out field);
+        if (m.Kind != AlertMeasureKind.Count && string.IsNullOrEmpty(property))
+            return Fail($"{Name(m.Kind)} needs a property to work on.", "measure", out error, out field);
+
+        string? f = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
+        var keys  = (groupBy ?? []).Select(k => k?.Trim() ?? "").ToArray();
+        if (keys.Any(string.IsNullOrEmpty))
+            return Fail("A group-by key is empty.", "groupBy", out error, out field);
+        if (keys.Length > AggregationParser.MaxGroupKeys)
+            return Fail($"At most {AggregationParser.MaxGroupKeys} keys can be grouped by.", "groupBy", out error, out field);
+        if (keys.Distinct(StringComparer.Ordinal).Count() != keys.Length)
+            return Fail("The same key is grouped by twice.", "groupBy", out error, out field);
+
+        string aggregate = m.Kind switch
+        {
+            AlertMeasureKind.Count   => "count(*)",
+            AlertMeasureKind.CountOf => $"count({property})",
+            AlertMeasureKind.Sum     => $"sum({property})",
+            AlertMeasureKind.Min     => $"min({property})",
+            AlertMeasureKind.Max     => $"max({property})",
+            _                        => $"avg({property})",
+        };
+        var sb = new StringBuilder("select ").Append(aggregate);
+        if (f is not null) sb.Append(" where ").Append(f);
+        if (keys.Length > 0) sb.Append(" group by ").Append(string.Join(", ", keys));
+        text = sb.ToString();
+
+        AggregationQuery parsed;
+        try { parsed = AggregationParser.Parse(text); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Which part the parser's message is about. The filter first — the message is then the
+            // compiler's own, as the Logs page gives it — then the measure on its own, then the
+            // filter inside the select (free-text words that end its where-clause); what is left is
+            // a group-by key.
+            if (f is not null && !FilterCompiles(f, out var filterError))
+                return Fail(filterError!, "filter", out error, out field);
+            try { AggregationParser.Parse("select " + aggregate); }
+            catch (Exception mex) when (mex is not OutOfMemoryException) { return Fail(mex.Message, "measure", out error, out field); }
+            if (f is not null && !WhereClauseHolds(aggregate, f))
+                return Fail(CutShort, "filter", out error, out field);
+            return Fail(ex.Message, keys.Length > 0 ? "groupBy" : "measure", out error, out field);
+        }
+
+        if (!string.Equals(parsed.FilterText, f, StringComparison.Ordinal))
+            return Fail(CutShort, "filter", out error, out field);
+        if (parsed.Aggregates.Count != 1 || parsed.Keys.Count != keys.Length)
+            return Fail("The measure and the group-by keys must each be one property.", keys.Length > 0 ? "groupBy" : "measure", out error, out field);
+
+        query = new AggregationQuery
+        {
+            Aggregates = parsed.Aggregates,
+            Keys       = parsed.Keys,
+            FilterText = parsed.FilterText,
+            Limit      = AggregationParser.MaxGroups,   // every group the scan keeps: the rule picks its own
+        };
+        return true;
+    }
+
+    private const string CutShort =
+        "This filter cannot be measured or split into groups: in a select, words like 'group by' or "
+      + "'limit 5' in a free-text search end the where-clause. Write the search as an expression — "
+      + "for example ci_contains(@mt, 'rate limit 5').";
+
+    /// <summary>Whether <c>select {aggregate} where {filter}</c> parses with the whole filter as its where-clause.</summary>
+    private static bool WhereClauseHolds(string aggregate, string filter)
+    {
+        try { return string.Equals(AggregationParser.Parse($"select {aggregate} where {filter}").FilterText, filter, StringComparison.Ordinal); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+    }
+
+    /// <summary>Whether a plain filter compiles — the check the Logs page's own validate endpoint makes — and the compiler's message when not.</summary>
+    public static bool FilterCompiles(string filter, out string? error)
+    {
+        try { CompiledFilter.Compile(filter); error = null; return true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { error = ex.Message; return false; }
+    }
+
+    private static string Name(AlertMeasureKind kind) => kind switch
+    {
+        AlertMeasureKind.CountOf => "A count with a property",
+        AlertMeasureKind.Sum     => "A sum",
+        AlertMeasureKind.Min     => "A minimum",
+        AlertMeasureKind.Max     => "A maximum",
+        AlertMeasureKind.Avg     => "An average",
+        _                        => "A count",
+    };
+
+    private static bool Fail(string message, string part, out string? error, out string? field)
+    {
+        error = message; field = part;
+        return false;
+    }
+}

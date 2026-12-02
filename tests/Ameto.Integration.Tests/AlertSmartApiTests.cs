@@ -1,0 +1,217 @@
+using System.Buffers;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using MessagePack;
+using Microsoft.Extensions.DependencyInjection;
+using Ameto.Alerts;
+using Ameto.Core;
+using Ameto.Storage;
+using LogLevel = Ameto.Core.LogLevel;
+
+namespace Ameto.Integration.Tests;
+
+/// <summary>
+/// The API of measures and groups: the editor's validate call, the draft from a Logs page query,
+/// the refusals, the preview with its history check, and who sees a group's key.
+/// </summary>
+public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
+{
+    private readonly AmetoWebAppFactory _factory;
+    public AlertSmartApiTests(AmetoWebAppFactory factory) => _factory = factory;
+
+    private HttpClient As(string role = "admin", int? perm = null)
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, role);
+        if (perm is { } p) client.DefaultRequestHeaders.Add(TestAuthHandler.PermHeader, p.ToString());
+        return client;
+    }
+
+    /// <summary>Errors of the given services, minutes ago, in this host's own log store.</summary>
+    private void SeedErrors(params (string Service, int Count)[] services)
+    {
+        var engine = _factory.Services.GetRequiredService<StorageEngine>();
+        var buf    = new ArrayBufferWriter<byte>(16);
+        var w      = new MessagePackWriter(buf);
+        w.WriteMapHeader(0);
+        w.Flush();
+        long at = DateTimeOffset.UtcNow.AddMinutes(-10).UtcTicks;
+        foreach (var (service, count) in services)
+            for (int i = 0; i < count; i++)
+                Assert.True(engine.TryWrite(new LogEventHeader
+                {
+                    TimestampUtcTicks        = at + i * TimeSpan.TicksPerMillisecond,
+                    Level                    = LogLevel.Error,
+                    MessageTemplatePoolIndex = engine.TemplatePool.Intern("failed {n}"),
+                    ServiceNamePoolIndex     = engine.TemplatePool.Intern(service),
+                }, buf.WrittenSpan, "failed {n}"));
+    }
+
+    private static async Task<(HttpStatusCode Status, JsonElement Body)> PostAsync(HttpClient client, string path, object body)
+    {
+        var resp = await client.PostAsJsonAsync(path, body);
+        var text = await resp.Content.ReadAsStringAsync();
+        return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
+    }
+
+    // ── Validate ──────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Validate_names_the_part_of_the_rule_at_fault()
+    {
+        var admin = As();
+
+        async Task<string?> FieldOf(object rule)
+        {
+            var (status, body) = await PostAsync(admin, "/api/alerts/validate", rule);
+            if (status == HttpStatusCode.OK) return null;
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.False(string.IsNullOrEmpty(body.GetProperty("error").GetString()));
+            return body.GetProperty("field").GetString();
+        }
+
+        Assert.Equal("filter",  await FieldOf(new { source = "Log", filter = "@l = 'Error' and (Elapsed > )" }));
+        Assert.Equal("measure", await FieldOf(new { source = "Log", filter = "@l = 'Error'", measure = new { kind = "avg" } }));
+        Assert.Equal("measure", await FieldOf(new { source = "Log", measure = new { kind = "median", property = "Elapsed" } }));
+        Assert.Equal("groupBy", await FieldOf(new { source = "Log", groupBy = new[] { "@service", "" } }));
+        // Free text whose words end a select's where-clause: refused rather than read differently.
+        Assert.Equal("filter",  await FieldOf(new { source = "Log", filter = "rate limit 5 exceeded", groupBy = new[] { "@service" } }));
+
+        var (ok, body) = await PostAsync(admin, "/api/alerts/validate", new
+        {
+            source = "Log", filter = "@l = 'Error'", measure = new { kind = "avg", property = "Elapsed" }, groupBy = new[] { "@service" },
+        });
+        Assert.Equal(HttpStatusCode.OK, ok);
+        Assert.Equal("select avg(Elapsed) where @l = 'Error' group by @service", body.GetProperty("query").GetString());
+    }
+
+    // ── Draft ─────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Draft_takes_a_logs_page_select_apart_and_keeps_a_search_whole()
+    {
+        var admin = As();
+
+        var (status, draft) = await PostAsync(admin, "/api/alerts/draft",
+            new { query = "select avg(Elapsed), count(*) where @l = 'Error' group by @service, RequestPath" });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("@l = 'Error'", draft.GetProperty("filter").GetString());
+        var measures = draft.GetProperty("measures").EnumerateArray().ToArray();
+        Assert.Equal(("Avg", "Elapsed"), (measures[0].GetProperty("kind").GetString(), measures[0].GetProperty("property").GetString()));
+        Assert.Equal("Count", measures[1].GetProperty("kind").GetString());
+        Assert.Equal(new[] { "@service", "RequestPath" }, draft.GetProperty("groupBy").EnumerateArray().Select(e => e.GetString()));
+
+        var (plainStatus, plain) = await PostAsync(admin, "/api/alerts/draft", new { query = "@l = 'Error' and Elapsed > 500" });
+        Assert.Equal(HttpStatusCode.OK, plainStatus);
+        Assert.Equal("@l = 'Error' and Elapsed > 500", plain.GetProperty("filter").GetString());
+        Assert.Empty(plain.GetProperty("measures").EnumerateArray());
+
+        var (bad, _) = await PostAsync(admin, "/api/alerts/draft", new { query = "select avg() where @l = 'Error'" });
+        Assert.Equal(HttpStatusCode.BadRequest, bad);
+    }
+
+    // ── Refusals and round trips ──────────────────────────────────────────────
+
+    [Fact]
+    public async Task A_measure_is_for_log_rules_and_a_dead_mans_switch_counts()
+    {
+        var admin = As();
+        var (metric, _) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "metric with a measure", source = "Metric", metric = "m", measure = new { kind = "avg", property = "x" },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, metric);
+
+        var (silence, body) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "silence of an average", source = "Log", noData = true, measure = new { kind = "avg", property = "Elapsed" },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, silence);
+        Assert.Equal("measure", body.GetProperty("field").GetString());
+    }
+
+    /// <summary>A rule's measure and groups survive a write and a read through the API — the request mapping and the redaction alike.</summary>
+    [Fact]
+    public async Task A_rules_measure_and_groups_survive_the_api()
+    {
+        var admin = As();
+        var (status, created) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "split avg", source = "Log", filter = "@l = 'Error'",
+            measure = new { kind = "countOf", property = "Elapsed" }, groupBy = new[] { "@service" }, perGroup = true, maxGroups = 42,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+
+        var back = await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}");
+        Assert.Equal("CountOf", back.GetProperty("measure").GetProperty("kind").GetString());
+        Assert.Equal("Elapsed", back.GetProperty("measure").GetProperty("property").GetString());
+        Assert.True(back.GetProperty("perGroup").GetBoolean());
+        Assert.Equal(42, back.GetProperty("maxGroups").GetInt32());
+        Assert.Equal("@service", back.GetProperty("groupBy")[0].GetString());
+    }
+
+    // ── Preview ───────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task The_preview_reads_every_group_and_replays_the_history()
+    {
+        SeedErrors(("preview-payments", 4), ("preview-checkout", 1));
+        var (status, p) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Log", filter = "@service in ['preview-payments', 'preview-checkout']",
+            groupBy = new[] { "@service" }, perGroup = true, threshold = 2.0, windowSeconds = 3600, range = "1h",
+        });
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        Assert.Equal(4, p.GetProperty("value").GetDouble());
+        Assert.True(p.GetProperty("wouldFire").GetBoolean());
+        var groups = p.GetProperty("groups").EnumerateArray().ToDictionary(g => g.GetProperty("label").GetString()!);
+        Assert.Equal((4d, true),  (groups["preview-payments"].GetProperty("value").GetDouble(), groups["preview-payments"].GetProperty("wouldFire").GetBoolean()));
+        Assert.Equal((1d, false), (groups["preview-checkout"].GetProperty("value").GetDouble(), groups["preview-checkout"].GetProperty("wouldFire").GetBoolean()));
+        Assert.StartsWith("select count(*) where @service in", p.GetProperty("query").GetString());
+
+        var history = p.GetProperty("history");
+        Assert.Equal(1, history.GetProperty("firings").GetInt32());
+        Assert.Equal(4, history.GetProperty("points").EnumerateArray().Last().GetProperty("value").GetDouble());
+        Assert.False(history.GetProperty("partial").GetBoolean());
+    }
+
+    // ── Who sees a group ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A group's key is data from the rule's source: the state and the history show it to a user
+    /// who may view logs, and only counts — no label, no id — to one who may not.
+    /// </summary>
+    [Fact]
+    public async Task Group_keys_are_shown_only_to_a_user_who_may_view_the_source()
+    {
+        SeedErrors(("keyed-service", 3));
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = "keyed", source = "Log", filter = "@service = 'keyed-service'",
+            groupBy = new[] { "@service" }, perGroup = true, threshold = 1.0, windowSeconds = 3600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+
+        await _factory.Services.GetRequiredService<AlertEvaluator>().EvaluateOnceAsync();
+
+        JsonElement StateOf(JsonElement states) => states.EnumerateArray().Single(s => s.GetProperty("ruleId").GetString() == id);
+
+        var logsViewer = await As("viewer", perm: 1).GetFromJsonAsync<JsonElement>("/api/alerts/state");
+        Assert.Equal("keyed-service", StateOf(logsViewer).GetProperty("groups")[0].GetProperty("label").GetString());
+
+        var metricsViewer = await As("viewer", perm: 2).GetFromJsonAsync<JsonElement>("/api/alerts/state");
+        var hidden = StateOf(metricsViewer);
+        Assert.Equal(JsonValueKind.Null, hidden.GetProperty("groups").ValueKind);
+        Assert.Equal(1, hidden.GetProperty("groupsFiring").GetInt32());
+        Assert.Equal("Firing", hidden.GetProperty("state").GetString());
+
+        var history = await As("viewer", perm: 2).GetFromJsonAsync<JsonElement>("/api/alerts/history");
+        var entry = history.EnumerateArray().First(h => h.GetProperty("ruleId").GetString() == id);
+        Assert.Equal("", entry.GetProperty("groupId").GetString());
+        Assert.Equal("(a group)", entry.GetProperty("group").GetString());
+    }
+}

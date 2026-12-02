@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Mail;
 using System.Text;
 using System.Text.Json;
@@ -23,7 +24,7 @@ public sealed class AlertDispatcher
         _logger.Log(resolved && !fired.IsTest ? LogLevel.Information : LogLevel.Warning,
             "Alert {State}: [{Rule}] value={Value} threshold={Threshold} at {At:O}",
             fired.IsTest ? "TEST" : fired.IsEscalation ? "ESCALATED" : resolved ? "RESOLVED" : "FIRING",
-            fired.Rule.Name, fired.Value, fired.Rule.Threshold, fired.At);
+            fired.Rule.Name, fired.Value, fired.Rule.EffectiveThreshold, fired.At);
 
         await Task.WhenAll(SelectChannels(fired).Select(ch => DispatchOneAsync(ch, fired)));
     }
@@ -74,16 +75,22 @@ public sealed class AlertDispatcher
         {
             ["alert.name"]      = r.Name,
             ["alert.value"]     = Fmt(fired.Value),
-            ["alert.threshold"] = Fmt(r.Threshold),
+            ["alert.threshold"] = Fmt(r.EffectiveThreshold),
             ["alert.severity"]  = r.Severity.ToString().ToLowerInvariant(),
             ["alert.state"]     = fired.IsTest ? "test" : resolved ? "resolved" : "firing",
             ["alert.source"]    = r.Source.ToString().ToLowerInvariant(),
             ["alert.message"]   = RenderMessage(fired),
             ["alert.at"]        = fired.At.ToString("O"),
+            ["alert.groups"]    = GroupLines(fired),
+            ["alert.group"]     = fired.Groups.Count > 0 ? fired.Groups[0].Label : "",
+            ["alert.count"]     = fired.Groups.Count.ToString(CultureInfo.InvariantCulture),
         };
     }
 
     // ── Message rendering ───────────────────────────────────────────────────────
+
+    /// <summary>The most groups a message lists by name; the rest are counted.</summary>
+    private const int ListedGroups = 5;
 
     /// <summary>Renders the notification text — custom template or a sensible default.</summary>
     private static string RenderMessage(AlertFiredEvent fired)
@@ -99,21 +106,72 @@ public sealed class AlertDispatcher
             return r.Template
                 .Replace("{{name}}",      r.Name)
                 .Replace("{{value}}",     Fmt(fired.Value))
-                .Replace("{{threshold}}", Fmt(r.Threshold))
+                .Replace("{{threshold}}", Fmt(r.EffectiveThreshold))
                 .Replace("{{severity}}",  r.Severity.ToString().ToLowerInvariant())
                 .Replace("{{state}}",     resolved ? "resolved" : "firing")
-                .Replace("{{source}}",    r.Source.ToString().ToLowerInvariant());
+                .Replace("{{source}}",    r.Source.ToString().ToLowerInvariant())
+                .Replace("{{groups}}",    GroupLines(fired))
+                .Replace("{{group}}",     fired.Groups.Count > 0 ? fired.Groups[0].Label : "")
+                .Replace("{{count}}",     fired.Groups.Count.ToString(CultureInfo.InvariantCulture));
 
         var sb = new StringBuilder();
+        if (fired.Groups.Count > 0)
+        {
+            // A rule split by groups: what crossed, group by group, then what the rule is.
+            sb.AppendLine($"{status} — {r.Name}");
+            sb.AppendLine($"{Plural(fired.Groups.Count, "group")} · {Measure(r)} {Op(r.EffectiveComparator)} {Fmt(r.EffectiveThreshold)} "
+                        + $"in {(int)r.Window.TotalSeconds}s · {r.Severity.ToString().ToLowerInvariant()}");
+            sb.Append(GroupLines(fired));
+            if (fired.OtherFiring > 0)
+                sb.AppendLine($"{Plural(fired.OtherFiring, "other group")} still firing");
+            if (fired.GroupsOverLimit > 0)
+                sb.AppendLine($"+{Plural(fired.GroupsOverLimit, "group")} past the threshold not tracked (limit {r.MaxGroups})");
+            if (!string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
+            sb.AppendLine($"by: {string.Join(", ", r.GroupBy ?? [])}");
+            sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
+            return sb.ToString();
+        }
+
         sb.AppendLine($"{status} — {r.Name}");
         sb.AppendLine($"severity: {r.Severity.ToString().ToLowerInvariant()} · source: {r.Source.ToString().ToLowerInvariant()}");
-        sb.AppendLine($"value {Fmt(fired.Value)} {Op(r.Comparator)} {Fmt(r.Threshold)} (window {(int)r.Window.TotalSeconds}s)");
+        sb.AppendLine($"value {Fmt(fired.Value)} {Op(r.EffectiveComparator)} {Fmt(r.EffectiveThreshold)} (window {(int)r.Window.TotalSeconds}s)");
+        if (r.IsLogAggregation) sb.AppendLine($"measure: {Measure(r)}{(r.GroupBy is { Length: > 0 } g ? " · worst of " + string.Join(", ", g) : "")}");
         if (r.Source == AlertSource.Log && !string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
         if (r.Source == AlertSource.Metric && !string.IsNullOrEmpty(r.Metric)) sb.AppendLine($"metric: {r.Metric}");
         if (r.Source == AlertSource.Trace && !string.IsNullOrEmpty(r.Service)) sb.AppendLine($"service: {r.Service} · {r.TraceMetric}");
         sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
         return sb.ToString();
     }
+
+    /// <summary>One line per group — "• payments-api — 96", with a resolve's note — the first <see cref="ListedGroups"/>, then a count of the rest.</summary>
+    private static string GroupLines(AlertFiredEvent fired)
+    {
+        if (fired.Groups.Count == 0) return "";
+        var sb = new StringBuilder();
+        for (int i = 0; i < fired.Groups.Count && i < ListedGroups; i++)
+        {
+            var g = fired.Groups[i];
+            sb.Append("• ").Append(g.Label).Append(" — ").Append(Fmt(g.Value));
+            if (g.Note is not null) sb.Append(" (").Append(g.Note).Append(')');
+            sb.AppendLine();
+        }
+        if (fired.Groups.Count > ListedGroups) sb.AppendLine($"(+{fired.Groups.Count - ListedGroups} more)");
+        return sb.ToString();
+    }
+
+    /// <summary>What a log rule computes, as the Logs page would write it: <c>count</c>, <c>avg(Elapsed)</c>.</summary>
+    private static string Measure(AlertRule r)
+    {
+        var m = r.EffectiveMeasure;
+        return m.Kind switch
+        {
+            AlertMeasureKind.Count   => "count",
+            AlertMeasureKind.CountOf => $"count({m.Property})",
+            _                        => $"{m.Kind.ToString().ToLowerInvariant()}({m.Property})",
+        };
+    }
+
+    private static string Plural(int n, string noun) => n == 1 ? $"1 {noun}" : $"{n} {noun}s";
 
     private static string Icon(AlertSeverity s) => s switch
     {
@@ -203,29 +261,46 @@ public sealed class AlertDispatcher
     {
         try
         {
-            bool resolved = fired.State == AlertState.Ok;
-            // dedup_key ties trigger↔resolve to the same incident.
-            var body = new Dictionary<string, object>
+            // A rule split by groups opens an incident per group, so each closes on its own: one
+            // event per group, its dedup key the rule's and the group's id.
+            if (fired.Groups.Count > 0)
             {
-                ["routing_key"]  = ch.RoutingKey,
-                ["event_action"] = resolved ? "resolve" : "trigger",
-                ["dedup_key"]    = "ameto-" + fired.Rule.Id,
-            };
-            if (!resolved)
-                body["payload"] = new
-                {
-                    summary  = $"{fired.Rule.Name}: {Fmt(fired.Value)} {Op(fired.Rule.Comparator)} {Fmt(fired.Rule.Threshold)}",
-                    source   = "ameto",
-                    severity = fired.Rule.Severity switch
-                    {
-                        AlertSeverity.Critical => "critical",
-                        AlertSeverity.Warning  => "warning",
-                        _                      => "info",
-                    },
-                };
-            await PostJsonAsync("https://events.pagerduty.com/v2/enqueue", body, "PagerDuty");
+                foreach (var g in fired.Groups)
+                    await PostJsonAsync("https://events.pagerduty.com/v2/enqueue",
+                        PagerDutyBody(ch, fired, "ameto-" + fired.Rule.Id + "-" + g.Id, g.Value, g.Label), "PagerDuty");
+                return;
+            }
+            // dedup_key ties trigger↔resolve to the same incident.
+            await PostJsonAsync("https://events.pagerduty.com/v2/enqueue",
+                PagerDutyBody(ch, fired, "ameto-" + fired.Rule.Id, fired.Value, null), "PagerDuty");
         }
         catch (Exception ex) { _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}", fired.Rule.Name); }
+    }
+
+    private static Dictionary<string, object> PagerDutyBody(
+        PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group)
+    {
+        bool resolved = fired.State == AlertState.Ok;
+        var body = new Dictionary<string, object>
+        {
+            ["routing_key"]  = ch.RoutingKey,
+            ["event_action"] = resolved ? "resolve" : "trigger",
+            ["dedup_key"]    = dedupKey,
+        };
+        if (!resolved)
+            body["payload"] = new
+            {
+                summary  = $"{fired.Rule.Name}{(group is null ? "" : " · " + group)}: "
+                         + $"{Fmt(value)} {Op(fired.Rule.EffectiveComparator)} {Fmt(fired.Rule.EffectiveThreshold)}",
+                source   = "ameto",
+                severity = fired.Rule.Severity switch
+                {
+                    AlertSeverity.Critical => "critical",
+                    AlertSeverity.Warning  => "warning",
+                    _                      => "info",
+                },
+            };
+        return body;
     }
 
     // ── Shared helpers ──────────────────────────────────────────────────────────
@@ -237,6 +312,15 @@ public sealed class AlertDispatcher
         using var resp = await _http.PostAsync(url, content);
         if (!resp.IsSuccessStatusCode)
             _logger.LogWarning("{Name} webhook returned {Status}", name, resp.StatusCode);
+    }
+
+    /// <summary>A group's key as an object — <c>{"@service": "payments-api"}</c> — by the rule's group-by names.</summary>
+    private static Dictionary<string, string?> KeyObject(string[]? names, IReadOnlyList<string?> parts)
+    {
+        var key = new Dictionary<string, string?>(StringComparer.Ordinal);
+        for (int i = 0; i < parts.Count; i++)
+            key[names is not null && i < names.Length ? names[i] : "key" + i] = parts[i];
+        return key;
     }
 
     private static string ColorHex(AlertFiredEvent f) =>
@@ -251,6 +335,8 @@ public sealed class AlertDispatcher
     {
         try
         {
+            // Fields added for rules split by groups come after the ones receivers already read:
+            // `value` stays the one value that crossed — for a split rule, the worst group's.
             var payload = new
             {
                 alert     = fired.Rule.Name,
@@ -258,10 +344,21 @@ public sealed class AlertDispatcher
                 severity  = fired.Rule.Severity.ToString().ToLowerInvariant(),
                 source    = fired.Rule.Source.ToString().ToLowerInvariant(),
                 value     = fired.Value,
-                threshold = fired.Rule.Threshold,
+                threshold = fired.Rule.EffectiveThreshold,
                 window    = (int)fired.Rule.Window.TotalSeconds,
                 at        = fired.At.ToString("O"),
                 message   = RenderMessage(fired),
+                rule      = new { id = fired.Rule.Id, measure = fired.Rule.IsLogAggregation ? Measure(fired.Rule) : null, groupBy = fired.Rule.GroupBy },
+                groups    = fired.Groups.Select(g => new
+                {
+                    id    = g.Id,
+                    key   = KeyObject(fired.Rule.GroupBy, g.Key),
+                    label = g.Label,
+                    value = g.Value,
+                    note  = g.Note,
+                }).ToArray(),
+                otherFiring     = fired.OtherFiring,
+                groupsOverLimit = fired.GroupsOverLimit,
             };
             var content = new StringContent(JsonSerializer.Serialize(payload, _json), Encoding.UTF8, "application/json");
 
