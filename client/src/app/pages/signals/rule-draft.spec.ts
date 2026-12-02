@@ -45,6 +45,21 @@ describe('a rule as a request', () => {
     expect(req.maxGroups).toBe(100);   // the server's limit
   });
 
+  it('says Count for a split count: on a log rule a group-by takes effect with a measure', () => {
+    const worst = draftToRequest({ ...blankDraft(), name: 'worst', groupBy: ['@service'], perGroup: false });
+    expect(worst.measure).toEqual({ kind: 'Count', property: null });
+    expect(worst.groupBy).toEqual(['@service']);
+  });
+
+  it('does not show a legacy rule\'s unread group-by as a split, and sends it back as the count it is', () => {
+    // Saved before measures existed: the API took a group-by on a log rule and never read it.
+    const legacy: AlertRule = { ...base, filter: "@l = 'Error'", groupBy: ['@service'] };
+    const req = ruleToRequest(legacy);
+    expect(req.measure).toBeUndefined();
+    expect(req.groupBy).toBeUndefined();
+    expect(req.perGroup).toBeUndefined();
+  });
+
   it('reads a TimeSpan as the API writes it', () => {
     expect(secondsOf('00:05:00', 0)).toBe(300);
     expect(secondsOf('1.02:03:04', 0)).toBe(93_784);

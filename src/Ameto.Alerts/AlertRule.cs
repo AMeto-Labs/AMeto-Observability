@@ -166,12 +166,18 @@ public sealed class AlertRule
     /// A log rule that counts, with no groups: read by the road every log rule took before
     /// measures and groups existed — the header count or the event scan — and so evaluated
     /// exactly as it was.
+    ///
+    /// <para>A group-by alone does not make groups. Before measures existed a log rule's
+    /// <see cref="GroupBy"/> was stored and never read (the API took it, the page never sent it),
+    /// so a rule saved with one and no measure still counts its filter as a whole. Groups come
+    /// with a <see cref="Measure"/> — <c>{ kind: Count }</c> for the worst group's count — or with
+    /// <see cref="PerGroup"/>, which no rule had before.</para>
     /// </summary>
     [JsonIgnore]
     public bool IsPlainLogCount =>
         Source == AlertSource.Log
         && (Measure is null || (Measure.Kind == AlertMeasureKind.Count && string.IsNullOrEmpty(Measure.Property)))
-        && (GroupBy is null || GroupBy.Length == 0);
+        && (GroupBy is null || GroupBy.Length == 0 || (Measure is null && !PerGroup));
 
     /// <summary>A log rule read as a <c>select</c> (a measure, or a group-by), not as a plain count.</summary>
     [JsonIgnore]
@@ -445,6 +451,13 @@ public sealed class AlertFiredEvent
 
     /// <summary>Groups past the threshold the rule does not track (<see cref="AlertRule.MaxGroups"/>).</summary>
     public int                     GroupsOverLimit { get; init; }
+
+    /// <summary>
+    /// Why a rule as a whole resolved other than by its value — "rule changed", when it was split
+    /// into groups and its own incident closed. Null otherwise; a group's reason is its own
+    /// (<see cref="AlertGroupNotice.Note"/>).
+    /// </summary>
+    public string?                 Note { get; init; }
 }
 
 /// <summary>One group in a notification.</summary>

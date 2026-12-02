@@ -250,7 +250,8 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   condition(r: AlertRule): { what: string; where: string | null; by: string | null } {
     if (r.source === 'Log') {
       const m = measureText(r.measure?.kind, r.measure?.property);
-      const by = r.groupBy?.length ? r.groupBy.join(', ') : null;
+      // Keys split a log rule only with a measure or a split — a rule saved before either existed counts as a whole.
+      const by = r.groupBy?.length && (r.measure || r.perGroup) ? r.groupBy.join(', ') : null;
       if (r.noData) return { what: 'count', where: r.filter || null, by };
       return { what: m, where: r.filter || null, by };
     }

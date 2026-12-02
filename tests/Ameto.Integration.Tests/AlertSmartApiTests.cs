@@ -74,9 +74,15 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("filter",  await FieldOf(new { source = "Log", filter = "@l = 'Error' and (Elapsed > )" }));
         Assert.Equal("measure", await FieldOf(new { source = "Log", filter = "@l = 'Error'", measure = new { kind = "avg" } }));
         Assert.Equal("measure", await FieldOf(new { source = "Log", measure = new { kind = "median", property = "Elapsed" } }));
-        Assert.Equal("groupBy", await FieldOf(new { source = "Log", groupBy = new[] { "@service", "" } }));
+        Assert.Equal("groupBy", await FieldOf(new { source = "Log", measure = new { kind = "count" }, groupBy = new[] { "@service", "" } }));
         // Free text whose words end a select's where-clause: refused rather than read differently.
-        Assert.Equal("filter",  await FieldOf(new { source = "Log", filter = "rate limit 5 exceeded", groupBy = new[] { "@service" } }));
+        Assert.Equal("filter",  await FieldOf(new { source = "Log", filter = "rate limit 5 exceeded", measure = new { kind = "count" }, groupBy = new[] { "@service" } }));
+        // A key is one property: one the select would read with a clause of its own, or renamed, is refused.
+        Assert.Equal("groupBy", await FieldOf(new { source = "Log", measure = new { kind = "count" }, groupBy = new[] { "@service limit 5" } }));
+        Assert.Equal("groupBy", await FieldOf(new { source = "Log", perGroup = true, groupBy = new[] { "@service as svc" } }));
+        Assert.Equal("groupBy", await FieldOf(new { source = "Log", perGroup = true, groupBy = new[] { "@service", "@l limit 2" } }));
+        // A group-by with neither a measure nor a split is the plain count it always was: nothing to refuse.
+        Assert.Null(await FieldOf(new { source = "Log", filter = "@l = 'Error'", groupBy = new[] { "@service limit 5" } }));
 
         var (ok, body) = await PostAsync(admin, "/api/alerts/validate", new
         {
@@ -213,5 +219,43 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         var entry = history.EnumerateArray().First(h => h.GetProperty("ruleId").GetString() == id);
         Assert.Equal("", entry.GetProperty("groupId").GetString());
         Assert.Equal("(a group)", entry.GetProperty("group").GetString());
+    }
+
+    /// <summary>
+    /// Naming one group — to acknowledge or silence it — takes the right to see it. A group's id is a
+    /// hash of its key, so a caller who may not see the keys gets the same refusal for an id the rule
+    /// tracks and for one it does not; the rule as a whole stays theirs to silence, as before.
+    /// </summary>
+    [Fact]
+    public async Task Naming_a_group_takes_the_right_to_see_it()
+    {
+        SeedErrors(("named-service", 3));
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = "named", source = "Log", filter = "@service = 'named-service'",
+            groupBy = new[] { "@service" }, perGroup = true, threshold = 1.0, windowSeconds = 3600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+        await _factory.Services.GetRequiredService<AlertEvaluator>().EvaluateOnceAsync();
+
+        var states  = await As().GetFromJsonAsync<JsonElement>("/api/alerts/state");
+        string group = states.EnumerateArray().Single(s => s.GetProperty("ruleId").GetString() == id)
+            .GetProperty("groups")[0].GetProperty("id").GetString()!;
+        const string untracked = "0123456789abcdef";
+
+        var blind = As("manager", perm: 2);   // may view metrics, not logs
+        foreach (var g in new[] { group, untracked })
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostAsync(blind, "/api/alerts/silences", new { ruleId = id, minutes = 5, group = g })).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await blind.PostAsync($"/api/alerts/{id}/ack?group={g}", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await blind.DeleteAsync($"/api/alerts/{id}/ack?group={g}")).StatusCode);
+        }
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(blind, "/api/alerts/silences", new { ruleId = id, minutes = 5 })).Status);
+
+        var seeing = As("manager", perm: 1);
+        Assert.Equal(HttpStatusCode.OK, (await seeing.PostAsync($"/api/alerts/{id}/ack?group={group}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(seeing, "/api/alerts/silences", new { ruleId = id, minutes = 5, group })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(seeing, "/api/alerts/silences", new { ruleId = id, minutes = 5, group = untracked })).Status);
     }
 }

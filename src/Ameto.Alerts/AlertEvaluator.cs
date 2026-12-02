@@ -158,7 +158,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     EvaluatedAt = row.EvaluatedAt ?? default, PersistedEvaluatedAt = row.EvaluatedAt,
                     FiringSince = row.FiringSince,
                 },
-                LastSeen = row.LastSeen,
+                LastSeen      = row.LastSeen,
+                PersistedSeen = row.LastSeen,
             };
         }
     }
@@ -397,15 +398,20 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         _previousCycleAt = _cycleAt;   // see HeldPastUnobservedTicks
         _cycleAt         = now;
 
-        // ONE search slot for the cycle's reads of the log store: taken at the first rule that reads
-        // it, given back when the cycle ends. The evaluator is one more client of the store, queued
-        // with the Logs page's searches, not a client per rule — so a busy server costs a cycle one
-        // wait for a slot, not a wait per rule.
+        // ONE search slot for the cycle's scanning reads of the log store: taken at the first rule
+        // that scans it, given back right after the last one — not held while the metric and trace
+        // rules after it are read. The evaluator is one more client of the store, queued with the
+        // Logs page's searches, not a client per rule — so a busy server costs a cycle one wait for
+        // a slot, not a wait per rule.
         using var slot = new AlertSearchSlot(_gate);
+        var rules    = _store.GetAll();
+        int lastScan = LastScanningRule(rules);
 
-        foreach (var rule in _store.GetAll())
+        for (int i = 0; i < rules.Count; i++)
         {
+            var rule = rules[i];
             if (IsStopping) return;
+            if (i > lastScan) slot.Release();   // no read after this one scans: the slot goes back
             if (!rule.Enabled) { _states.TryRemove(rule.Id, out _); DropGroupsOf(rule.Id); continue; }
             try
             {
@@ -453,10 +459,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
                 if (rule.IsPerGroup)
                 {
+                    CloseRuleState(rule, now);   // split now: the state it had as a whole is closed
                     TransitionGroups(rule, reading, now);
                     continue;
                 }
-                DropGroupsOf(rule.Id);   // a rule no longer split by groups keeps none
+                CloseGroupsOf(rule, now);   // no longer split: its groups are closed
 
                 double value = ValueOf(rule, reading);
 
@@ -689,11 +696,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         st.PersistedEvaluatedAt = evaluated;
     }
 
-    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false)
+    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null)
     {
         if (IsSilenced(rule.Id)) return;
         if (IsInMaintenance(rule, now)) return;
-        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation };
+        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note };
         _onDispatchForTest?.Invoke(fired);
         _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
     }
@@ -809,9 +816,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     ///
     /// <para><b>One reading for the check, the preview and the history check.</b> All three call this
     /// with the window they want, so the number the editor shows is the number a check acts on.
-    /// A log read takes the search slot it is handed (<see cref="AlertSearchSlot"/>): the cycle's
-    /// one, or the preview's own; a slot refused is a <see cref="AlertReading.Busy"/> reading that
-    /// read nothing. A log rule whose filter does not parse reads nothing either: its reading
+    /// A log read that scans the store takes the search slot it is handed (<see cref="AlertSearchSlot"/>,
+    /// <see cref="ScansLogStore"/>): the cycle's one, or the preview's own; a slot refused is a
+    /// <see cref="AlertReading.Busy"/> reading that read nothing. The header count takes none. A log rule whose filter does not parse reads nothing either: its reading
     /// carries the parser's message (<see cref="AlertReading.Error"/>).</para>
     /// </summary>
     /// <param name="preview">The editor's preview, not an evaluation: says nothing in the log (see
@@ -832,7 +839,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         if (rule.Source == AlertSource.Log)
         {
             if (LogQueryError(rule) is { } error) return AlertReading.Failed(error);
-            if (!await slot.EnsureAsync(ct).ConfigureAwait(false)) return AlertReading.Refused();
+            // A slot only for a read that SCANS the store. The header count reads the catalog and
+            // the events' headers — milliseconds, no budget — and never queued behind the Logs
+            // page's searches: a "volume over the window" rule is checked even when every slot is
+            // taken, as it was before slots were asked for.
+            if (ScansLogStore(rule) && !await slot.EnsureAsync(ct).ConfigureAwait(false)) return AlertReading.Refused();
         }
 
         AlertReading reading;
@@ -843,7 +854,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
                 AlertSource.Trace            => AlertReading.Single(await TraceValueAsync(rule, from, to, ct)),
                 _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview),
-                _                            => AlertReading.Single(await LogValueAsync(rule, from, to, ct)),
+                _                            => await LogCountAsync(rule, from, to, ct, preview),
             };
         }
         catch (ObjectDisposedException) when (store?.Availability == QueryAvailability.Closed)
@@ -967,7 +978,43 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     private const int MaxScannedForCount = 1_000_000;
 
-    private async Task<double> LogValueAsync(AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
+    /// <summary>The index of the cycle's last rule whose read scans the log store; -1 when none does.</summary>
+    private int LastScanningRule(IReadOnlyList<AlertRule> rules)
+    {
+        for (int i = rules.Count - 1; i >= 0; i--)
+            if (rules[i].Enabled && rules[i].Source == AlertSource.Log && ScansLogStore(rules[i])) return i;
+        return -1;
+    }
+
+    /// <summary>
+    /// Whether reading this log rule scans the store, and so takes a search slot: a <c>select</c>
+    /// always (it runs the Logs page's executor), a plain count unless it is the header count —
+    /// the shape <see cref="LogValueAsync"/> answers from headers alone.
+    /// </summary>
+    private bool ScansLogStore(AlertRule rule) =>
+        rule.IsLogAggregation || !(TryHeaderShape(rule.Filter, out var levels, out _) && levels is null);
+
+    /// <summary>
+    /// A plain count: the header count, or the scan. A scan cut short — its budget, or the cap —
+    /// is a FLOOR, and the reading says so (<see cref="AlertReading.Partial"/>); a check acts on it
+    /// as it always has (a floor past a "&gt;" threshold still fires), and a preview or a history
+    /// check shows it as partial.
+    /// </summary>
+    /// <param name="preview">The editor's preview or a history check, not an evaluation: a read it
+    /// cut short is said in its own answer, not in the log as if a check had been.</param>
+    private async Task<AlertReading> LogCountAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+    {
+        var (count, cutShort) = await LogValueAsync(rule, from, to, ct, preview);
+        var reading = AlertReading.Single(count);
+        return cutShort is null ? reading : new AlertReading
+        {
+            Values = reading.Values, GroupsFound = reading.GroupsFound, Partial = true, PartialReason = cutShort,
+        };
+    }
+
+    private async Task<(double Count, string? CutShort)> LogValueAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
     {
         // FAST PATH — and only where it is actually fast. The header aggregator reads three
         // columns instead of materialising events, but it consults NO index: it decompresses
@@ -983,7 +1030,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // rule over 500 segments opens the two boundary segments instead of all 500, every
         // 15 seconds. See the totalsOnly parameter on AggregateLogVolumeAsync.
         if (TryHeaderShape(rule.Filter, out var levels, out var service) && levels is null)
-            return await HeaderCountAsync(from, to, service, ct);
+            return (await HeaderCountAsync(from, to, service, ct), null);
 
         var req = new QueryRequest
         {
@@ -1000,6 +1047,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // its interval AFTER the cycle, so the delay compounds.
         using var budget = StartRuleBudget(ct);
 
+        const string expired = "its evaluation budget expired";
         int count = 0;
         try
         {
@@ -1010,12 +1058,22 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            WarnPartialCount(rule, count, "its evaluation budget expired");
-            return count;
+            if (!preview) WarnPartialCount(rule, count, expired);
+            return (count, expired);
         }
 
-        if (count >= MaxScannedForCount) WarnPartialCount(rule, count, "the scan cap was reached");
-        return count;
+        // The executor ENDS its stream when its token is cancelled — it does not throw — so a
+        // budget that ran out is seen here, not only in the catch above: what was counted is a floor.
+        if (budget.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            if (!preview) WarnPartialCount(rule, count, expired);
+            return (count, expired);
+        }
+
+        if (count < MaxScannedForCount) return (count, null);
+        const string capped = "the scan cap was reached";
+        if (!preview) WarnPartialCount(rule, count, capped);
+        return (count, capped);
     }
 
     /// <summary>

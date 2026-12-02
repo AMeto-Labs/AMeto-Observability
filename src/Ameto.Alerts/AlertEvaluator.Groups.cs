@@ -149,9 +149,38 @@ public sealed partial class AlertEvaluator
         public MutableState   State { get; init; } = new();
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
+        /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
+        public DateTimeOffset? PersistedSeen;
+        /// <summary>
+        /// The first check of THIS process that looked for the group. A group restored after a
+        /// restart was not looked for while the server was down: its absence is counted from here,
+        /// not from its last sighting before the restart (see <see cref="UnseenSince"/>).
+        /// </summary>
+        public DateTimeOffset? WatchedSince;
         /// <summary>Whether the last check had a value for it — false for a measure whose group held no event.</summary>
         public bool            Valued;
     }
+
+    /// <summary>The note a group's resolve carries when it ended because the rule did, not its value.</summary>
+    private const string RuleChanged = "rule changed";
+
+    /// <summary>
+    /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
+    /// that came before this process began looking — the first check that looked. A restart adds no
+    /// time to a group's absence, as it adds none to a Pending rule's <c>For</c> (#94): the windows
+    /// nobody read are not windows the group was missing from.
+    /// </summary>
+    private static DateTimeOffset UnseenSince(GroupState gs)
+    {
+        var watched = gs.WatchedSince ?? DateTimeOffset.MinValue;
+        return gs.LastSeen is { } seen && seen > watched ? seen : watched;
+    }
+
+    /// <summary>How often a firing group's last sighting is written while it is seen.</summary>
+    private static readonly TimeSpan SeenPersistInterval = TimeSpan.FromMinutes(1);
+
+    private static bool SeenDue(GroupState gs, DateTimeOffset now) =>
+        gs.PersistedSeen is not { } last || now - last >= SeenPersistInterval || now < last;
 
     /// <summary>The groups one rule tracks. Mutated by the check under <see cref="Gate"/>, which the API's readers take too.</summary>
     private sealed class RuleGroups
@@ -262,7 +291,8 @@ public sealed partial class AlertEvaluator
     /// that cannot answer; after <see cref="GroupGoneAfter"/> it is gone — a firing one resolves,
     /// "no data since …" — and forgotten.</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
-    /// tracked meant something else: they are forgotten, without a notification.</item>
+    /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
+    /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
     /// </list>
     /// </summary>
     private static GroupStep EvaluateGroups(
@@ -274,6 +304,8 @@ public sealed partial class AlertEvaluator
         if (rg.Definition is null) rg.Definition = definition;
         else if (rg.Definition != definition)
         {
+            foreach (var gs in rg.Groups.Values)
+                if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
             step.Forgotten.AddRange(rg.Groups.Keys);
             rg.Groups.Clear();
             rg.Definition = definition;
@@ -292,8 +324,11 @@ public sealed partial class AlertEvaluator
                 rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now };
                 continue;
             }
-            if (!double.IsFinite(v.Value) || !Compare(v.Value, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
-            var victim = QuietestOk(rule, rg, present);
+            // Past the threshold by the value the step would act on — a partial read's floor
+            // that cannot decide the newcomer does not push anyone out either.
+            double newcomer = GroupValue(rule, reading, isCount, true, v.Value);
+            if (!double.IsFinite(newcomer) || !Compare(newcomer, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
+            var victim = QuietestOk(rule, rg, reading, present, isCount);
             if (victim is null) { step.OverLimit++; continue; }
             rg.Groups.Remove(victim.Group.Id);
             step.Forgotten.Add(victim.Group.Id);
@@ -305,17 +340,15 @@ public sealed partial class AlertEvaluator
         foreach (var gs in rg.Groups.Values.ToList())
         {
             var st = gs.State;
-            bool here = present.TryGetValue(gs.Group.Id, out var value);
+            gs.WatchedSince ??= now;
+            bool here = present.TryGetValue(gs.Group.Id, out var read);
             if (here) gs.LastSeen = now;
-            else      value = isCount ? 0 : double.NaN;
-
-            if (reading.Partial && !UsableOnPartial(rule, isCount, value)) value = double.NaN;
+            double value = GroupValue(rule, reading, isCount, here, read);
             gs.Valued = !double.IsNaN(value);
 
             if (!gs.Valued)
             {
-                bool gone = !here && !isCount && !reading.Partial
-                         && (gs.LastSeen is not { } seen || now - seen >= goneAfter);
+                bool gone = !here && !isCount && !reading.Partial && now - UnseenSince(gs) >= goneAfter;
                 if (gone)
                 {
                     if (st.State == AlertState.Firing)
@@ -333,14 +366,17 @@ public sealed partial class AlertEvaluator
             if (o.Renotify) step.Renotified.Add(Notice(gs, value));
             if (o.Escalate) step.Escalated.Add(Notice(gs, value));
 
-            if (o.StateChanged || (st.State == AlertState.Pending && EvaluationDue(st, now)))
+            // A firing group of a measure resolves "no data since …" once it is gone, and the time is
+            // its last sighting: written once a minute while it is seen, so a restart restores it.
+            bool seenDue = here && !isCount && st.State == AlertState.Firing && SeenDue(gs, now);
+            if (o.StateChanged || (st.State == AlertState.Pending && EvaluationDue(st, now)) || seenDue)
             {
                 step.Rows.Add(Row(gs));
                 st.PersistedEvaluatedAt = st.EvaluatedAt == default ? null : st.EvaluatedAt;
+                gs.PersistedSeen = gs.LastSeen;
             }
 
-            if (!here && isCount && st.State == AlertState.Ok
-                && gs.LastSeen is { } last && now - last >= ForgetQuietGroupAfter)
+            if (!here && isCount && st.State == AlertState.Ok && now - UnseenSince(gs) >= ForgetQuietGroupAfter)
             {
                 rg.Groups.Remove(gs.Group.Id);
                 step.Forgotten.Add(gs.Group.Id);
@@ -352,17 +388,36 @@ public sealed partial class AlertEvaluator
         return step;
     }
 
-    /// <summary>The Ok group furthest from the threshold that is not past it now — a group with no value first.</summary>
-    private static GroupState? QuietestOk(AlertRule rule, RuleGroups rg, Dictionary<string, double> present)
+    /// <summary>
+    /// The value a check acts on for one group: what the window held for it; for a group it did not
+    /// hold, 0 for a count — the truth — and no value for any other measure; and no value where a
+    /// partial read cannot decide (<see cref="UsableOnPartial"/>). The step, the admission of a new
+    /// group and the choice of whom it pushes out all read a group by this one rule.
+    /// </summary>
+    private static double GroupValue(AlertRule rule, AlertReading reading, bool isCount, bool here, double read)
+    {
+        double value = here ? read : isCount ? 0 : double.NaN;
+        if (!double.IsFinite(value)) return double.NaN;
+        return reading.Partial && !UsableOnPartial(rule, isCount, value) ? double.NaN : value;
+    }
+
+    /// <summary>
+    /// The Ok group furthest from the threshold that is not past it now — a group with no value
+    /// first — read by <see cref="GroupValue"/>, as the step reads it: a count's group the window
+    /// did not hold is at 0, and under "count &lt; N" that is past the threshold, not quiet.
+    /// </summary>
+    private static GroupState? QuietestOk(
+        AlertRule rule, RuleGroups rg, AlertReading reading, Dictionary<string, double> present, bool isCount)
     {
         GroupState? best = null;
         double bestKey = 0;
         foreach (var gs in rg.Groups.Values)
         {
             if (gs.State.State != AlertState.Ok) continue;
-            bool here = present.TryGetValue(gs.Group.Id, out var v) && double.IsFinite(v);
-            if (here && Compare(v, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
-            double key = !here ? double.NegativeInfinity : rule.FiresAbove ? v : -v;
+            bool here = present.TryGetValue(gs.Group.Id, out var read);
+            double v = GroupValue(rule, reading, isCount, here, read);
+            if (!double.IsNaN(v) && Compare(v, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
+            double key = double.IsNaN(v) ? double.NegativeInfinity : rule.FiresAbove ? v : -v;
             if (best is null || key < bestKey) { best = gs; bestKey = key; }
         }
         return best;
@@ -382,10 +437,44 @@ public sealed partial class AlertEvaluator
         Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, Value = value, Note = note,
     };
 
-    /// <summary>Forgets a rule's groups — in memory and on disk. Nothing to do for a rule that has none.</summary>
+    /// <summary>
+    /// Forgets a rule's groups — in memory and on disk — without a word: a rule disabled or
+    /// deleted, which close nothing at the receivers for a rule as a whole either. Nothing to do
+    /// for a rule that has none.
+    /// </summary>
     private void DropGroupsOf(string ruleId)
     {
         if (_groups.TryRemove(ruleId, out _)) _persist.DeleteGroupStates(ruleId);
+    }
+
+    /// <summary>
+    /// A rule no longer split by groups: its groups go, and a firing one is resolved — "rule
+    /// changed" — in the history and at the receivers, so the incident opened under its id is
+    /// closed where it was opened. Nothing to do for a rule that has none.
+    /// </summary>
+    private void CloseGroupsOf(AlertRule rule, DateTimeOffset now)
+    {
+        if (!_groups.TryRemove(rule.Id, out var rg)) return;
+        var closed = new List<AlertGroupNotice>();
+        lock (rg.Gate)
+            foreach (var gs in rg.Groups.Values)
+                if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+        _persist.DeleteGroupStates(rule.Id);
+        foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
+        DispatchGroups(rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
+    }
+
+    /// <summary>
+    /// A rule now split by groups: the state it had as a whole goes — in memory and on disk, so
+    /// undoing the split does not bring it back — and a firing one is resolved, "rule changed".
+    /// </summary>
+    private void CloseRuleState(AlertRule rule, DateTimeOffset now)
+    {
+        if (!_states.TryRemove(rule.Id, out var st)) return;
+        _persist.DeleteState(rule.Id);
+        if (st.State != AlertState.Firing) return;
+        Record(rule, AlertState.Ok, st.LastValue, now);
+        Dispatch(rule, AlertState.Ok, st.LastValue, now, note: RuleChanged);
     }
 
     /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>

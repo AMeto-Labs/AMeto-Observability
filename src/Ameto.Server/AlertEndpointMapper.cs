@@ -93,7 +93,7 @@ public static class AlertEndpointMapper
                 .Select(s => s.GroupId is null || MayView(store.GetById(s.RuleId), view) ? s : WithoutGroup(s)));
         });
 
-        ops.MapPost("/silences", (SilenceRequest req, AlertEvaluator ev) =>
+        ops.MapPost("/silences", async (SilenceRequest req, AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth) =>
         {
             if (string.IsNullOrWhiteSpace(req.RuleId) || req.Minutes <= 0)
                 return Results.BadRequest("ruleId and positive minutes required");
@@ -102,6 +102,7 @@ public static class AlertEndpointMapper
             string? groupLabel = null;
             if (!string.IsNullOrEmpty(req.Group))
             {
+                if (!await MayNameGroupsAsync(auth, ctx.User, store.GetById(req.RuleId!))) return GroupsNotYours();
                 groupLabel = ev.GroupLabel(req.RuleId!, req.Group);
                 if (groupLabel is null) return Results.BadRequest("The rule tracks no such group.");
             }
@@ -310,13 +311,20 @@ public static class AlertEndpointMapper
         });
 
         // ── Acknowledge / un-acknowledge a firing incident (mutes re-notify) ─────
-        // `group` names one group of a rule split by groups; without it, every firing group.
-        ops.MapPost("/{id}/ack", (string id, string? group, HttpContext ctx, AlertEvaluator ev) =>
-            ev.Acknowledge(id, ctx.User.Identity?.Name, string.IsNullOrEmpty(group) ? null : group)
-                ? Results.Ok() : Results.BadRequest("Rule is not firing."));
+        // `group` names one group of a rule split by groups; without it, every firing group. Naming
+        // one takes the right to see it (MayNameGroupsAsync).
+        ops.MapPost("/{id}/ack", async (string id, string? group, HttpContext ctx, AlertEvaluator ev, AlertRuleStore store, IAuthorizationService auth) =>
+        {
+            if (!string.IsNullOrEmpty(group) && !await MayNameGroupsAsync(auth, ctx.User, store.GetById(id))) return GroupsNotYours();
+            return ev.Acknowledge(id, ctx.User.Identity?.Name, string.IsNullOrEmpty(group) ? null : group)
+                ? Results.Ok() : Results.BadRequest("Rule is not firing.");
+        });
 
-        ops.MapDelete("/{id}/ack", (string id, string? group, AlertEvaluator ev) =>
-            ev.Unacknowledge(id, string.IsNullOrEmpty(group) ? null : group) ? Results.NoContent() : Results.NotFound());
+        ops.MapDelete("/{id}/ack", async (string id, string? group, HttpContext ctx, AlertEvaluator ev, AlertRuleStore store, IAuthorizationService auth) =>
+        {
+            if (!string.IsNullOrEmpty(group) && !await MayNameGroupsAsync(auth, ctx.User, store.GetById(id))) return GroupsNotYours();
+            return ev.Unacknowledge(id, string.IsNullOrEmpty(group) ? null : group) ? Results.NoContent() : Results.NotFound();
+        });
 
         // ── CRUD ────────────────────────────────────────────────────────────────
         // Secrets are redacted in every response; on upsert a redacted (unchanged) secret
@@ -440,9 +448,13 @@ public static class AlertEndpointMapper
             var probe = new AlertRule
             {
                 Id = "probe", Name = "probe", Source = AlertSource.Log, Filter = req.Filter, Measure = measure, GroupBy = req.GroupBy,
+                PerGroup = req.PerGroup,
             };
+            // A rule that starts to be read as a select — a measure or a split added to keys it
+            // already had — is new to the parser even when its filter, measure and keys are not.
             bool definitionChanged = validateAll || existing is null || filterChanged || existing.Source != AlertSource.Log
-                || !SameMeasure(existing.Measure, measure) || !SameKeys(existing.GroupBy, req.GroupBy);
+                || !SameMeasure(existing.Measure, measure) || !SameKeys(existing.GroupBy, req.GroupBy)
+                || existing.IsLogAggregation != probe.IsLogAggregation;
             if (probe.IsLogAggregation && definitionChanged
                 && !AlertLogQuery.TryBuild(req.Filter, measure, req.GroupBy, out _, out _, out var queryError, out var queryField))
             {
@@ -513,9 +525,10 @@ public static class AlertEndpointMapper
         return true;
     }
 
+    /// <summary>No measure and a count are not the same: with a group-by, only the count makes groups (<see cref="AlertRule.IsPlainLogCount"/>).</summary>
     private static bool SameMeasure(AlertMeasure? a, AlertMeasure? b) =>
-        (a ?? new AlertMeasure()).Kind == (b ?? new AlertMeasure()).Kind
-        && string.Equals(a?.Property ?? "", b?.Property ?? "", StringComparison.Ordinal);
+        (a is null) == (b is null)
+        && (a is null || (a.Kind == b!.Kind && string.Equals(a.Property ?? "", b.Property ?? "", StringComparison.Ordinal)));
 
     private static bool SameKeys(string[]? a, string[]? b) => (a ?? []).SequenceEqual(b ?? [], StringComparer.Ordinal);
 
@@ -576,6 +589,21 @@ public static class AlertEndpointMapper
 
     /// <summary>A rule that is gone has no source to show a key under: its keys stay hidden.</summary>
     private static bool MayView(AlertRule? rule, HashSet<AlertSource> view) => rule is not null && view.Contains(rule.Source);
+
+    /// <summary>
+    /// Whether the caller may act on one group of <paramref name="rule"/> by its id — the right to
+    /// see the group, no less. A group's id is an unsalted hash of its key, so an answer that
+    /// differs between a tracked id and an untracked one would let a caller who may not see the
+    /// keys test guessed ones; such a caller gets the same refusal for every id. A rule that does
+    /// not exist has no groups to hide (and every reader sees which rules exist): the request goes
+    /// on to say so as before.
+    /// </summary>
+    private static async Task<bool> MayNameGroupsAsync(IAuthorizationService auth, ClaimsPrincipal user, AlertRule? rule) =>
+        rule is null || MayView(rule, await ViewableSourcesAsync(auth, user));
+
+    private static IResult GroupsNotYours() => Results.Json(
+        new { error = "Naming one group of a rule takes the permission to view the rule's source." },
+        statusCode: StatusCodes.Status403Forbidden);
 
     private static AlertStateSnapshot GroupsFor(AlertStateSnapshot s, AlertRule? rule, HashSet<AlertSource> view)
     {

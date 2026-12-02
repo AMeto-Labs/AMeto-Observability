@@ -249,6 +249,21 @@ public sealed class AlertPersistence
         catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert state"); }
     }
 
+    /// <summary>Removes a rule's own state — the rule is split by groups now, and its groups carry it.</summary>
+    public void DeleteState(string ruleId)
+    {
+        lock (_lock)
+        try
+        {
+            using var conn = Open();
+            using var cmd  = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM alert_state WHERE rule_id = @id";
+            cmd.Parameters.AddWithValue("@id", ruleId);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to delete alert state"); }
+    }
+
     public IReadOnlyList<(string RuleId, AlertState State, double LastValue, DateTimeOffset? Pending, DateTimeOffset? Fired, DateTimeOffset? Evaluated)> LoadStates()
     {
         var list = new List<(string, AlertState, double, DateTimeOffset?, DateTimeOffset?, DateTimeOffset?)>();

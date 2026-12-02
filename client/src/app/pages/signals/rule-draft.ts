@@ -97,7 +97,10 @@ export function ruleToDraft(r: AlertRule): RuleDraft {
     repeatSeconds: secondsOf(r.repeatInterval, 0), escalateSeconds: secondsOf(r.escalateAfter, 0),
     filter: r.filter ?? '', noData: r.noData,
     measureKind: r.measure?.kind ?? 'Count', measureProperty: r.measure?.property ?? '',
-    groupBy: [...(r.groupBy ?? [])],
+    // A log rule's group-by splits it only with a measure or a split (the server's rule): keys a
+    // rule saved before measures existed carries, and never read, are not shown as a split — and
+    // go when it is saved, which changes nothing it does.
+    groupBy: r.source === 'Log' && !r.measure && !r.perGroup ? [] : [...(r.groupBy ?? [])],
     // A rule saved before groups existed has none to split; a split is on by default for new ones.
     perGroup: r.perGroup ?? false,
     maxGroups: r.maxGroups ?? DEFAULT_MAX_GROUPS,
@@ -123,7 +126,9 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
     filter: log ? d.filter : undefined,
     noData: log ? d.noData : undefined,
-    measure: log && !(d.measureKind === 'Count' && !d.measureProperty.trim())
+    // Sent for every split, a count's included: on a log rule a group-by takes effect with a
+    // measure (or a per-group split), so "the worst group's count" says Count explicitly.
+    measure: log && !isPlainCount(d)
       ? { kind: d.measureKind, property: d.measureProperty.trim() || null }
       : undefined,
     groupBy: (log || d.source === 'Metric') && d.groupBy.length ? [...d.groupBy] : undefined,

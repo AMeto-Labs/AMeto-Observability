@@ -16,9 +16,10 @@ public interface IAlertSearchGate
 }
 
 /// <summary>
-/// One search slot, taken the first time something asks for it and held until disposed: a check
-/// cycle holds one for all of its log reads (it is one client of the log store, as one person at
-/// the Logs page is), and a preview or a history check holds one for its whole request.
+/// One search slot, taken the first time a read that scans the log store asks for it and held
+/// until released: a check cycle holds one for all of its scanning log reads (it is one client of
+/// the log store, as one person at the Logs page is) and gives it back after the last of them; a
+/// preview or a history check holds one for its whole request.
 /// </summary>
 internal sealed class AlertSearchSlot(IAlertSearchGate? gate) : IDisposable
 {
@@ -40,9 +41,16 @@ internal sealed class AlertSearchSlot(IAlertSearchGate? gate) : IDisposable
     /// <summary>The budget one search may take under this slot; zero for no limit.</summary>
     public TimeSpan Budget => gate?.Budget ?? TimeSpan.Zero;
 
-    public void Dispose()
+    /// <summary>
+    /// Gives the slot back before the holder is done — the cycle after its last scanning log rule,
+    /// so the metric and trace rules after it do not keep a search slot from the Logs page. A read
+    /// that asks again afterwards takes a new one.
+    /// </summary>
+    public void Release()
     {
-        var lease = Interlocked.Exchange(ref _lease, null);
-        lease?.Dispose();
+        Interlocked.Exchange(ref _lease, null)?.Dispose();
+        _state = 0;
     }
+
+    public void Dispose() => Interlocked.Exchange(ref _lease, null)?.Dispose();
 }

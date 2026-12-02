@@ -205,6 +205,19 @@ public static class AlertLogQuery
         if (parsed.Aggregates.Count != 1 || parsed.Keys.Count != keys.Length)
             return Fail("The measure and the group-by keys must each be one property.", keys.Length > 0 ? "groupBy" : "measure", out error, out field);
 
+        // Counted, a key can still carry a clause the parser takes along — '@service limit 5' is
+        // one key and a limit, the limit then dropped — or a rename, '@service as svc'. So each key
+        // is read on its own, as the page reads one, and must be the very property the select
+        // groups by, under its own name; and the measure must not be renamed either.
+        for (int i = 0; i < keys.Length; i++)
+            if (OneKeyPath(keys[i]) is not { } path || !string.Equals(path, parsed.Keys[i].Property, StringComparison.Ordinal))
+                return Fail($"'{keys[i]}' is not one property to group by: write the property alone, with no 'as' or 'limit'.",
+                    "groupBy", out error, out field);
+        var column = parsed.Aggregates[0];
+        string plainName = column.Property is null ? "count" : $"{column.Kind.ToString().ToLowerInvariant()}({PropertyPath.ToDisplay(column.Property)})";
+        if (!string.Equals(column.Alias, plainName, StringComparison.Ordinal))
+            return Fail("The measure is one property, not renamed.", "measure", out error, out field);
+
         query = new AggregationQuery
         {
             Aggregates = parsed.Aggregates,
@@ -219,6 +232,23 @@ public static class AlertLogQuery
         "This filter cannot be measured or split into groups: in a select, words like 'group by' or "
       + "'limit 5' in a free-text search end the where-clause. Write the search as an expression — "
       + "for example ci_contains(@mt, 'rate limit 5').";
+
+    /// <summary>
+    /// A group-by key read on its own — <c>select count(*) group by {key} limit 1</c> — as the path the
+    /// page resolves it to; null when it is not exactly one property: it does not parse, it brings a
+    /// limit of its own (the one appended then makes two), or an <c>as</c> renames it.
+    /// </summary>
+    private static string? OneKeyPath(string key)
+    {
+        try
+        {
+            var q = AggregationParser.Parse($"select count(*) group by {key} limit 1");
+            if (q.Keys.Count != 1 || q.Limit != 1 || q.FilterText is not null) return null;
+            var k = q.Keys[0];
+            return string.Equals(k.Alias, PropertyPath.ToDisplay(k.Property), StringComparison.Ordinal) ? k.Property : null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+    }
 
     /// <summary>Whether <c>select {aggregate} where {filter}</c> parses with the whole filter as its where-clause.</summary>
     private static bool WhereClauseHolds(string aggregate, string filter)

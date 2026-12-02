@@ -127,12 +127,13 @@ public sealed class AlertDispatcher
             if (fired.GroupsOverLimit > 0)
                 sb.AppendLine($"+{Plural(fired.GroupsOverLimit, "group")} past the threshold not tracked (limit {r.MaxGroups})");
             if (!string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
-            sb.AppendLine($"by: {string.Join(", ", r.GroupBy ?? [])}");
+            if (r.GroupBy is { Length: > 0 }) sb.AppendLine($"by: {string.Join(", ", r.GroupBy)}");
             sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
             return sb.ToString();
         }
 
         sb.AppendLine($"{status} — {r.Name}");
+        if (fired.Note is not null) sb.AppendLine($"({fired.Note})");
         sb.AppendLine($"severity: {r.Severity.ToString().ToLowerInvariant()} · source: {r.Source.ToString().ToLowerInvariant()}");
         sb.AppendLine($"value {Fmt(fired.Value)} {Op(r.EffectiveComparator)} {Fmt(r.EffectiveThreshold)} (window {(int)r.Window.TotalSeconds}s)");
         if (r.IsLogAggregation) sb.AppendLine($"measure: {Measure(r)}{(r.GroupBy is { Length: > 0 } g ? " · worst of " + string.Join(", ", g) : "")}");
@@ -359,6 +360,7 @@ public sealed class AlertDispatcher
                 }).ToArray(),
                 otherFiring     = fired.OtherFiring,
                 groupsOverLimit = fired.GroupsOverLimit,
+                note            = fired.Note,
             };
             var content = new StringContent(JsonSerializer.Serialize(payload, _json), Encoding.UTF8, "application/json");
 
