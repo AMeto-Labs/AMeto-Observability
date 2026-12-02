@@ -43,6 +43,11 @@ interface PreviewRun {
 /** Group-by keys a notification may carry without a second thought: the built-in fields, not a property's values. */
 const BUILTIN_KEYS = new Set(['@service', 'ServiceName', 'service.name', '@l', 'Level']);
 
+/** Each comparison's opposite: what holds of a value the rule's condition does not hold of. */
+const OPPOSITE: Record<AlertComparator, AlertComparator> = {
+  GreaterThan: 'LessOrEqual', GreaterOrEqual: 'LessThan', LessThan: 'GreaterOrEqual', LessOrEqual: 'GreaterThan',
+};
+
 /** The durations the condition offers, in seconds. */
 const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
 
@@ -438,6 +443,15 @@ export class RuleEditorComponent implements MayLeave {
   fmtThreshold(v: number): string { return thresholdText(v); }
 
   cmpLabel(c: AlertComparator): string { return this.comparators.find(x => x.v === c)?.label ?? c; }
+
+  /**
+   * The comparison the preview's "Now" line states, of the condition it was read with: the rule's
+   * when the value fires, its opposite when it does not — "3 < 5 → ok", never "3 ≥ 5 → ok".
+   */
+  nowComparator(p: AlertPreviewResult): AlertComparator {
+    const c = this.previewComparator();
+    return p.value == null || p.wouldFire ? c : OPPOSITE[c];
+  }
 }
 
 /** The 400 of a validate call or a save — the parser's message and the part of the rule it is about. */

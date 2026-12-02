@@ -115,11 +115,18 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// The one value a rule that is not split compares: the legacy roads' only value, or a
     /// <c>select</c>'s worst group. NaN when there is nothing to decide on — no finite value, or a
-    /// partial read that cannot decide the rule (<see cref="UsableOnPartial"/>).
+    /// partial read that cannot decide the rule (<see cref="UsableOnPartial"/>). One rule for
+    /// partial reads on every log road: a plain count's scan cut short is a floor too, and a floor
+    /// of 0 no more proves "no event" for a dead-man's switch than it does for a select.
     /// </summary>
     private static double ValueOf(AlertRule rule, AlertReading reading)
     {
-        if (!rule.IsLogAggregation) return reading.Values.Count > 0 ? reading.Values[0].Value : double.NaN;
+        if (!rule.IsLogAggregation)
+        {
+            double value = reading.Values.Count > 0 ? reading.Values[0].Value : double.NaN;
+            return rule.Source == AlertSource.Log && reading.Partial && !UsableOnPartial(rule, isCount: true, value)
+                ? double.NaN : value;
+        }
 
         bool isCount = rule.EffectiveMeasure.IsCount;
         double worst = reading.Worst(rule);
@@ -159,6 +166,12 @@ public sealed partial class AlertEvaluator
         public DateTimeOffset? WatchedSince;
         /// <summary>Whether the last check had a value for it — false for a measure whose group held no event.</summary>
         public bool            Valued;
+        /// <summary>
+        /// Admitted and not written yet. A group's row is written when it is admitted, not only when
+        /// its state changes: a group that is always Ok had no row, and after a restart a split
+        /// dead-man's switch no longer knew a service it should miss.
+        /// </summary>
+        public bool            Unwritten;
     }
 
     /// <summary>The note a group's resolve carries when it ended because the rule did, not its value.</summary>
@@ -190,39 +203,41 @@ public sealed partial class AlertEvaluator
         /// <summary>The <see cref="GroupDefinition"/> the groups were tracked under; null until the first check after a restart adopts the rule's.</summary>
         public string?        Definition;
         public int            OverLimit;
+        public int            NotTracked;
         public DateTimeOffset EvaluatedAt;
 
-        public bool Acknowledge(string? groupId, DateTimeOffset at, string? by)
+        /// <summary>Acknowledges firing groups — one, or all — and gives back their rows to write.</summary>
+        public List<AlertGroupStateRow> Acknowledge(string? groupId, DateTimeOffset at, string? by)
         {
             lock (Gate)
             {
-                bool any = false;
+                var changed = new List<AlertGroupStateRow>();
                 foreach (var g in Groups.Values)
                 {
                     if (groupId is not null && g.Group.Id != groupId) continue;
                     if (g.State.State != AlertState.Firing) continue;
                     g.State.AckedAt = at;
                     g.State.AckedBy = by;
-                    any = true;
+                    changed.Add(Row(g));
                 }
-                return any;
+                return changed;
             }
         }
 
-        public bool Unacknowledge(string? groupId)
+        public List<AlertGroupStateRow> Unacknowledge(string? groupId)
         {
             lock (Gate)
             {
-                bool any = false;
+                var changed = new List<AlertGroupStateRow>();
                 foreach (var g in Groups.Values)
                 {
                     if (groupId is not null && g.Group.Id != groupId) continue;
                     if (g.State.AckedAt is null) continue;
                     g.State.AckedAt = null;
                     g.State.AckedBy = null;
-                    any = true;
+                    changed.Add(Row(g));
                 }
-                return any;
+                return changed;
             }
         }
 
@@ -244,6 +259,8 @@ public sealed partial class AlertEvaluator
         /// <summary>Groups firing after the check.</summary>
         public int Firing;
         public int OverLimit;
+        /// <summary>Groups the window held that the rule does not track — past the threshold or not.</summary>
+        public int NotTracked;
     }
 
     /// <summary>A group of a measure (avg, max…) with no event for this long is gone: a firing one resolves, "no data".</summary>
@@ -321,20 +338,25 @@ public sealed partial class AlertEvaluator
             if (rg.Groups.ContainsKey(v.Group.Id)) continue;
             if (rg.Groups.Count < rule.MaxGroups)
             {
-                rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now };
+                rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
                 continue;
             }
             // Past the threshold by the value the step would act on — a partial read's floor
             // that cannot decide the newcomer does not push anyone out either.
             double newcomer = GroupValue(rule, reading, isCount, true, v.Value);
-            if (!double.IsFinite(newcomer) || !Compare(newcomer, rule.EffectiveComparator, rule.EffectiveThreshold)) continue;
+            if (!double.IsFinite(newcomer) || !Compare(newcomer, rule.EffectiveComparator, rule.EffectiveThreshold))
+            {
+                step.NotTracked++;   // seen, quiet, and no slot for it
+                continue;
+            }
             var victim = QuietestOk(rule, rg, reading, present, isCount);
-            if (victim is null) { step.OverLimit++; continue; }
+            if (victim is null) { step.OverLimit++; step.NotTracked++; continue; }
             rg.Groups.Remove(victim.Group.Id);
             step.Forgotten.Add(victim.Group.Id);
-            rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now };
+            rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
         }
-        rg.OverLimit = step.OverLimit;
+        rg.OverLimit   = step.OverLimit;
+        rg.NotTracked  = step.NotTracked;
 
         var goneAfter = GroupGoneAfter(rule);
         foreach (var gs in rg.Groups.Values.ToList())
@@ -368,12 +390,16 @@ public sealed partial class AlertEvaluator
 
             // A firing group of a measure resolves "no data since …" once it is gone, and the time is
             // its last sighting: written once a minute while it is seen, so a restart restores it.
+            // Written too: a group just admitted (a restart must know it), and an escalation (a restart
+            // must not escalate it again).
             bool seenDue = here && !isCount && st.State == AlertState.Firing && SeenDue(gs, now);
-            if (o.StateChanged || (st.State == AlertState.Pending && EvaluationDue(st, now)) || seenDue)
+            if (o.StateChanged || gs.Unwritten || o.Escalate
+                || (st.State == AlertState.Pending && EvaluationDue(st, now)) || seenDue)
             {
                 step.Rows.Add(Row(gs));
                 st.PersistedEvaluatedAt = st.EvaluatedAt == default ? null : st.EvaluatedAt;
                 gs.PersistedSeen = gs.LastSeen;
+                gs.Unwritten = false;
             }
 
             if (!here && isCount && st.State == AlertState.Ok && now - UnseenSince(gs) >= ForgetQuietGroupAfter)
@@ -430,7 +456,15 @@ public sealed partial class AlertEvaluator
     private static AlertGroupStateRow Row(GroupState gs) => new(
         gs.Group.Id, gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
-        gs.State.FiringSince, gs.LastSeen);
+        gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated);
+
+    /// <summary>An acknowledgement changed groups: their rows are written at once, so a restart keeps it.</summary>
+    private bool SaveChanged(string ruleId, List<AlertGroupStateRow> rows)
+    {
+        if (rows.Count == 0) return false;
+        _persist.SaveGroupStates(ruleId, rows);
+        return true;
+    }
 
     private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
     {
@@ -529,6 +563,7 @@ public sealed partial class AlertEvaluator
                 AckedBy      = acked?.AckedBy,
                 Groups       = groups,
                 GroupsOverLimit = rg.OverLimit,
+                GroupsNotTracked = rg.NotTracked,
                 GroupsTotal   = groups.Count,
                 GroupsFiring  = firing.Count,
                 GroupsPending = pending.Count,

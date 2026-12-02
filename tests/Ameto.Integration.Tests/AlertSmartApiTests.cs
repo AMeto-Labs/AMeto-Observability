@@ -28,10 +28,14 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         return client;
     }
 
-    /// <summary>Errors of the given services, minutes ago, in this host's own log store.</summary>
-    private void SeedErrors(params (string Service, int Count)[] services)
+    /// <summary>
+    /// Errors of the given services, minutes ago, in this host's own log store — once its boot scan of
+    /// the catalog is done: a read before it races the scan (the class #177 fixed for the store's tests).
+    /// </summary>
+    private async Task SeedErrors(params (string Service, int Count)[] services)
     {
         var engine = _factory.Services.GetRequiredService<StorageEngine>();
+        await engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
         var buf    = new ArrayBufferWriter<byte>(16);
         var w      = new MessagePackWriter(buf);
         w.WriteMapHeader(0);
@@ -170,7 +174,7 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
     [Fact]
     public async Task The_preview_reads_every_group_and_replays_the_history()
     {
-        SeedErrors(("preview-payments", 4), ("preview-checkout", 1));
+        await SeedErrors(("preview-payments", 4), ("preview-checkout", 1));
         var (status, p) = await PostAsync(As(), "/api/alerts/preview", new
         {
             source = "Log", filter = "@service in ['preview-payments', 'preview-checkout']",
@@ -201,7 +205,7 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
     [Fact]
     public async Task Group_keys_are_shown_only_to_a_user_who_may_view_the_source()
     {
-        SeedErrors(("keyed-service", 3));
+        await SeedErrors(("keyed-service", 3));
         var (status, created) = await PostAsync(As(), "/api/alerts", new
         {
             name = "keyed", source = "Log", filter = "@service = 'keyed-service'",
@@ -333,7 +337,7 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
     [Fact]
     public async Task Naming_a_group_takes_the_right_to_see_it()
     {
-        SeedErrors(("named-service", 3));
+        await SeedErrors(("named-service", 3));
         var (status, created) = await PostAsync(As(), "/api/alerts", new
         {
             name = "named", source = "Log", filter = "@service = 'named-service'",
@@ -361,5 +365,105 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal(HttpStatusCode.OK, (await seeing.PostAsync($"/api/alerts/{id}/ack?group={group}", null)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await PostAsync(seeing, "/api/alerts/silences", new { ruleId = id, minutes = 5, group })).Status);
         Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(seeing, "/api/alerts/silences", new { ruleId = id, minutes = 5, group = untracked })).Status);
+
+        // The group's silence, read by someone who may not see the group: an entry about A group.
+        var silences = (await blind.GetFromJsonAsync<JsonElement>("/api/alerts/silences")).EnumerateArray()
+            .Where(s => s.GetProperty("ruleId").GetString() == id).ToList();
+        Assert.Contains(silences, s => s.GetProperty("groupId").GetString() == "" && s.GetProperty("group").GetString() == "(a group)");
+        Assert.DoesNotContain(silences, s => s.GetProperty("groupId").GetString() == group);
+    }
+
+    /// <summary>An acknowledgement naming one group acknowledges that group, not its neighbours.</summary>
+    [Fact]
+    public async Task Acknowledging_one_group_leaves_the_others_as_they_were()
+    {
+        await SeedErrors(("ack-one", 3), ("ack-two", 3));
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = "ack one", source = "Log", filter = "@service in ['ack-one', 'ack-two']",
+            groupBy = new[] { "@service" }, perGroup = true, threshold = 1.0, windowSeconds = 3600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+        await _factory.Services.GetRequiredService<AlertEvaluator>().EvaluateOnceAsync();
+
+        async Task<JsonElement> GroupsAsync() => (await As().GetFromJsonAsync<JsonElement>("/api/alerts/state")).EnumerateArray()
+            .Single(s => s.GetProperty("ruleId").GetString() == id).GetProperty("groups");
+        string one = (await GroupsAsync()).EnumerateArray().Single(g => g.GetProperty("label").GetString() == "ack-one").GetProperty("id").GetString()!;
+
+        Assert.Equal(HttpStatusCode.OK, (await As().PostAsync($"/api/alerts/{id}/ack?group={one}", null)).StatusCode);
+        var acked = (await GroupsAsync()).EnumerateArray().ToDictionary(g => g.GetProperty("label").GetString()!, g => g.GetProperty("ackedAt").ValueKind);
+        Assert.Equal(JsonValueKind.String, acked["ack-one"]);
+        Assert.Equal(JsonValueKind.Null, acked["ack-two"]);
+    }
+
+    // ── What the API keeps (who may call it: AlertAuthorizationTests) ─────────
+
+    [Fact]
+    public async Task The_preview_takes_a_range_it_knows_and_refuses_any_other()
+    {
+        var (status, body) = await PostAsync(As(), "/api/alerts/preview", new { source = "Log", filter = "@l = 'Error'", threshold = 1.0, range = "2h" });
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("range", body.GetProperty("field").GetString());
+    }
+
+    /// <summary>One search slot, and a queue wait short enough for a refusal to come back within the test.</summary>
+    private sealed class OneSlotFactory : AmetoWebAppFactory
+    {
+        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = 1, QueueWait = TimeSpan.FromMilliseconds(150) };
+    }
+
+    /// <summary>
+    /// The preview's read waits in the host's own queue for searches (the gate Program.cs registers):
+    /// with the only slot held by a search that has not finished, it is refused as a search is — 503,
+    /// come back in five seconds — and with the slot back, answered. Without the gate registered it
+    /// would read beside the search, and answer 200 both times.
+    /// </summary>
+    [Fact]
+    public async Task The_preview_waits_for_a_search_slot_like_any_search()
+    {
+        using var factory = new OneSlotFactory();
+        var client = factory.CreateClient();
+        await factory.Services.GetRequiredService<StorageEngine>().CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
+        var preview = new { source = "Log", filter = "@l = 'Error'", groupBy = new[] { "@service" }, perGroup = true, threshold = 1.0 };
+
+        var guard = factory.Services.GetRequiredService<Ameto.Server.QueryGuard>();
+        var held  = await guard.TryEnterAsync(default, out _);
+        Assert.NotNull(held);
+        try
+        {
+            using var refused = await client.PostAsJsonAsync("/api/alerts/preview", preview);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, refused.StatusCode);
+            Assert.Contains("Too many searches", await refused.Content.ReadAsStringAsync());
+            Assert.Equal(TimeSpan.FromSeconds(5), refused.Headers.RetryAfter?.Delta);
+        }
+        finally { held.Value.Dispose(); }
+
+        using var answered = await client.PostAsJsonAsync("/api/alerts/preview", preview);
+        Assert.Equal(HttpStatusCode.OK, answered.StatusCode);
+    }
+
+    /// <summary>
+    /// What the API keeps: maxGroups taken into 1…100, and a dead-man's switch stored as what it
+    /// means — count &lt; 1 — whatever comparison came with it, so a build that predates the switch,
+    /// rolled back to, reads it the same way.
+    /// </summary>
+    [Fact]
+    public async Task The_api_keeps_max_groups_in_bounds_and_a_dead_mans_switch_as_count_below_one()
+    {
+        var admin = As();
+        async Task<JsonElement> RoundTripAsync(object rule)
+        {
+            var (status, created) = await PostAsync(admin, "/api/alerts", rule);
+            Assert.Equal(HttpStatusCode.Created, status);
+            return await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{created.GetProperty("id").GetString()}");
+        }
+
+        var many = await RoundTripAsync(new { name = "many", source = "Log", groupBy = new[] { "@service" }, perGroup = true, maxGroups = 500 });
+        var none = await RoundTripAsync(new { name = "none", source = "Log", groupBy = new[] { "@service" }, perGroup = true, maxGroups = 0 });
+        Assert.Equal((100, 1), (many.GetProperty("maxGroups").GetInt32(), none.GetProperty("maxGroups").GetInt32()));
+
+        var quiet = await RoundTripAsync(new { name = "quiet", source = "Log", filter = "@l = 'Error'", noData = true, comparator = "GreaterThan", threshold = 5.0 });
+        Assert.Equal(("LessThan", 1d), (quiet.GetProperty("comparator").GetString(), quiet.GetProperty("threshold").GetDouble()));
     }
 }

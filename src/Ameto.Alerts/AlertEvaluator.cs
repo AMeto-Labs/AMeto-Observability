@@ -160,6 +160,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     LastFiredAt = row.LastFiredAt, Notified = row.State == AlertState.Firing,
                     EvaluatedAt = row.EvaluatedAt ?? default, PersistedEvaluatedAt = row.EvaluatedAt,
                     FiringSince = row.FiringSince,
+                    // Kept with the row: an acknowledged group is not re-sent after a restart, and an
+                    // escalated one is not escalated again by the first check (its FiringSince is kept too).
+                    AckedAt = row.AckedAt, AckedBy = row.AckedBy, Escalated = row.Escalated,
                 },
                 LastSeen      = row.LastSeen,
                 PersistedSeen = row.LastSeen,
@@ -226,7 +229,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     public bool Acknowledge(string ruleId, string? by, string? groupId = null)
     {
         if (_groups.TryGetValue(ruleId, out var rg))
-            return rg.Acknowledge(groupId, DateTimeOffset.UtcNow, by);
+            return SaveChanged(ruleId, rg.Acknowledge(groupId, DateTimeOffset.UtcNow, by));
         if (groupId is not null) return false;
         if (!_states.TryGetValue(ruleId, out var st) || st.State != AlertState.Firing) return false;
         st.AckedAt = DateTimeOffset.UtcNow;
@@ -238,7 +241,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     public bool Unacknowledge(string ruleId, string? groupId = null)
     {
         if (_groups.TryGetValue(ruleId, out var rg))
-            return rg.Unacknowledge(groupId);
+            return SaveChanged(ruleId, rg.Unacknowledge(groupId));
         if (groupId is not null) return false;
         if (!_states.TryGetValue(ruleId, out var st) || st.AckedAt is null) return false;
         st.AckedAt = null;
@@ -641,6 +644,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 st.AckedBy = null;
                 st.FiringSince = null;
                 st.Escalated = false;
+                // The incident is over, and so is its announcement: the next one is announced. Left
+                // set, a rule with For = 0 — which goes from Ok to Firing without passing Pending, the
+                // only other place this is cleared — announced its first incident and never another
+                // until a restart (in main too).
+                st.Notified = false;
                 o.Resolved = true;
             }
             else

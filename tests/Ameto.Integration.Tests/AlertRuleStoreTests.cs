@@ -196,7 +196,12 @@ public sealed class AlertRuleStoreTests : IDisposable
             PerGroup = true, MaxGroups = 42,
             Metric = "m", Aggregation = "max", Quantile = 0.9, GroupBy = ["@service", "RequestPath"],
             Labels = new Dictionary<string, string> { ["k"] = "v" }, Service = "svc", TraceMetric = TraceMetricKind.P99Ms,
-            Channels = [new TelegramChannel { ChatId = "1", BotToken = "t" }], Template = "{{name}}",
+            Channels =
+            [
+                new TelegramChannel { ChatId = "1", BotToken = "t" },
+                new WebhookChannel  { Url = "https://hooks.invalid/x", Headers = new() { ["Authorization"] = "Bearer h" } },
+            ],
+            Template = "{{name}}",
         };
         NewStore().Upsert(rule);
         var back = NewStore().GetById("all")!;
@@ -208,5 +213,11 @@ public sealed class AlertRuleStoreTests : IDisposable
                 System.Text.Json.JsonSerializer.Serialize(p.GetValue(rule)) == System.Text.Json.JsonSerializer.Serialize(p.GetValue(back)),
                 $"{p.Name} did not survive the store");
         }
+
+        // The loop above writes a channel as the base type its list declares — its kind and no more.
+        // Each channel as what it is: the chat, the token, the URL and the header, in their places.
+        static string[] Channels(AlertRule r) => r.Channels.Select(c => System.Text.Json.JsonSerializer.Serialize(c, c.GetType())).ToArray();
+        Assert.Equal(Channels(rule), Channels(back));
+        Assert.Contains("Bearer h", Channels(back)[1]);
     }
 }

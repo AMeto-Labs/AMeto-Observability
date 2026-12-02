@@ -78,6 +78,32 @@ public sealed class AlertAuthorizationTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal(HttpStatusCode.OK, silence.StatusCode);
     }
 
+    /// <summary>
+    /// The editor's calls read for a rule's author — validate and preview take a whole rule, its
+    /// channels included, and preview runs it against the store — so they are an admin's, as writing
+    /// the rule is. Naming one group of a rule, to acknowledge or silence it, is an operational verb
+    /// like the rule's own: not a viewer's.
+    /// </summary>
+    [Fact]
+    public async Task OnlyAnAdmin_ValidatesDraftsOrPreviewsARule_AndAViewerNamesNoGroup()
+    {
+        foreach (var role in new[] { "manager", "viewer" })
+        {
+            var client = ClientAs(role);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/alerts/validate", new { source = "Log", filter = "@l = 'Error'" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/alerts/draft", new { query = "@l = 'Error'" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/alerts/preview", new { source = "Log", filter = "@l = 'Error'" })).StatusCode);
+        }
+        var admin = ClientAs("admin");
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/alerts/validate", new { source = "Log", filter = "@l = 'Error'" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("/api/alerts/draft", new { query = "@l = 'Error'" })).StatusCode);
+
+        var viewer = ClientAs("viewer");
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsync("/api/alerts/any/ack?group=0123456789abcdef", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/alerts/silences",
+            new { ruleId = "any", minutes = 5, group = "0123456789abcdef" })).StatusCode);
+    }
+
     [Fact]
     public async Task Viewer_CanStillReadAlertState()
     {

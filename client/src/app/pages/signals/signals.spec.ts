@@ -76,6 +76,20 @@ describe('the alert rules list', () => {
     expect(api.createAlertSilence).toHaveBeenCalledWith('split', 30, undefined, 'g1');
   });
 
+  it('counts the groups the rule saw and has no room for, past the threshold or quiet', () => {
+    const { el, fixture, setStates, page } = setup({ states: [{ ...firing([payments]), groupsOverLimit: 1, groupsNotTracked: 3 }] });
+    const note = () => el.querySelector('.groups-note')!.textContent!.replace(/\s+/g, ' ');
+    expect(note()).toContain('+1 past the threshold not tracked');
+    expect(note()).toContain('2 more seen, not tracked');
+
+    // Every group it does not track is past the threshold: nothing quiet to add.
+    setStates([{ ...firing([payments]), groupsOverLimit: 1, groupsNotTracked: 1 }]);
+    page.reload();
+    fixture.detectChanges();
+    expect(note()).toContain('+1 past the threshold not tracked');
+    expect(note()).not.toContain('more seen');
+  });
+
   it('says what the server refused instead of doing nothing', () => {
     const { fixture, el, button } = setup({
       states: [firing([payments])],

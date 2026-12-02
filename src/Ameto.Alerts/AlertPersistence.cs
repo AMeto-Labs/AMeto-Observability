@@ -303,12 +303,13 @@ public sealed class AlertPersistence
             cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT INTO alert_group_state (rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks,
-                                               evaluated_ticks, firing_since_ticks, seen_ticks)
-                VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen)
+                                               evaluated_ticks, firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated)
+                VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc)
                 ON CONFLICT(rule_id, group_id) DO UPDATE SET key_json=excluded.key_json, state=excluded.state,
                     last_value=excluded.last_value, pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
                     evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
-                    seen_ticks=excluded.seen_ticks
+                    seen_ticks=excluded.seen_ticks, acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by,
+                    escalated=excluded.escalated
                 """;
             var pRid = cmd.Parameters.Add("@rid", SqliteType.Text);
             var pGid = cmd.Parameters.Add("@gid", SqliteType.Text);
@@ -320,8 +321,14 @@ public sealed class AlertPersistence
             var pEva = cmd.Parameters.Add("@eval", SqliteType.Integer);
             var pSin = cmd.Parameters.Add("@since", SqliteType.Integer);
             var pSee = cmd.Parameters.Add("@seen", SqliteType.Integer);
+            var pAck = cmd.Parameters.Add("@acked", SqliteType.Integer);
+            var pBy  = cmd.Parameters.Add("@ackedBy", SqliteType.Text);
+            var pEsc = cmd.Parameters.Add("@esc", SqliteType.Integer);
             foreach (var r in rows)
             {
+                pAck.Value = Ticks(r.AckedAt);
+                pBy.Value  = (object?)r.AckedBy ?? DBNull.Value;
+                pEsc.Value = r.Escalated ? 1 : 0;
                 pRid.Value = ruleId;
                 pGid.Value = r.GroupId;
                 pKey.Value = System.Text.Json.JsonSerializer.Serialize(r.Key);
@@ -378,7 +385,7 @@ public sealed class AlertPersistence
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
-                       firing_since_ticks, seen_ticks
+                       firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated
                 FROM alert_group_state
                 """;
             using var r = cmd.ExecuteReader();
@@ -389,7 +396,8 @@ public sealed class AlertPersistence
                     var key = System.Text.Json.JsonSerializer.Deserialize<string?[]>(r.GetString(2)) ?? [];
                     list.Add((r.GetString(0), new AlertGroupStateRow(
                         r.GetString(1), key, (AlertState)r.GetInt32(3), r.GetDouble(4),
-                        At(r, 5), At(r, 6), At(r, 7), At(r, 8), At(r, 9))));
+                        At(r, 5), At(r, 6), At(r, 7), At(r, 8), At(r, 9),
+                        At(r, 10), r.IsDBNull(11) ? null : r.GetString(11), !r.IsDBNull(12) && r.GetInt32(12) != 0)));
                 }
                 catch (Exception ex) { _logger.LogError(ex, "Skipping an unreadable alert group state"); }
             }
@@ -429,6 +437,7 @@ public sealed class AlertPersistence
                 state INTEGER NOT NULL, last_value REAL NOT NULL,
                 pending_ticks INTEGER, fired_ticks INTEGER, evaluated_ticks INTEGER,
                 firing_since_ticks INTEGER, seen_ticks INTEGER,
+                acked_ticks INTEGER, acked_by TEXT, escalated INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (rule_id, group_id));
             """;
         cmd.ExecuteNonQuery();
@@ -449,6 +458,11 @@ public sealed class AlertPersistence
         AddColumn(conn, "alert_history",  "group_label TEXT");
         AddColumn(conn, "alert_silences", "group_id TEXT");
         AddColumn(conn, "alert_silences", "group_label TEXT");
+        // A group's acknowledgement and escalation, so neither is lost at a restart (a table an
+        // earlier build of the group feature created lacks them).
+        AddColumn(conn, "alert_group_state", "acked_ticks INTEGER");
+        AddColumn(conn, "alert_group_state", "acked_by TEXT");
+        AddColumn(conn, "alert_group_state", "escalated INTEGER NOT NULL DEFAULT 0");
 
         PruneHistory();
     }
@@ -476,6 +490,9 @@ public sealed class AlertPersistence
 }
 
 /// <summary>One group's state of a rule split by groups, as <c>alert_group_state</c> holds it.</summary>
+/// <param name="AckedAt">When the group's firing incident was acknowledged — kept across a restart,
+/// so an acknowledged group is not re-sent and escalated at the first check after one.</param>
+/// <param name="Escalated">Whether the incident has been escalated — kept for the same reason.</param>
 public sealed record AlertGroupStateRow(
     string                 GroupId,
     IReadOnlyList<string?> Key,
@@ -485,4 +502,7 @@ public sealed record AlertGroupStateRow(
     DateTimeOffset?        LastFiredAt,
     DateTimeOffset?        EvaluatedAt,
     DateTimeOffset?        FiringSince,
-    DateTimeOffset?        LastSeen);
+    DateTimeOffset?        LastSeen,
+    DateTimeOffset?        AckedAt   = null,
+    string?                AckedBy   = null,
+    bool                   Escalated = false);

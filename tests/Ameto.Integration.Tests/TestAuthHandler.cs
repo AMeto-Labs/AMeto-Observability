@@ -68,9 +68,13 @@ internal sealed class TestAuthHandler : AuthenticationHandler<AuthenticationSche
         // ClaimTypes.Role = "admin" satisfies every RequireRole policy the app
         // defines (admin / manager / viewer). Lesser roles carry the full view
         // bitmask so a refusal in a test is about the role, never a missing scope.
-        int perm = Request.Headers.TryGetValue(PermHeader, out var permHdr) && int.TryParse(permHdr, out var bits)
-            ? bits
-            : (int)Ameto.Server.Auth.ViewPermissions.All;
+        // A header that does not read as a number is the test's mistake, not "every right": it fails
+        // the request loudly rather than run the test as a user who may see everything.
+        int perm = (int)Ameto.Server.Auth.ViewPermissions.All;
+        if (Request.Headers.TryGetValue(PermHeader, out var permHdr))
+            perm = int.TryParse(permHdr, out var bits)
+                ? bits
+                : throw new InvalidOperationException($"{PermHeader}: '{permHdr}' is not a number of view permissions.");
 
         Claim[] claims =
         [

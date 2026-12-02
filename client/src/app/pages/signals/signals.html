@@ -123,6 +123,7 @@
                 <div class="groups-note">
                   {{ st!.groupsTotal }} {{ st!.groupsTotal === 1 ? 'group' : 'groups' }} tracked of {{ r.maxGroups ?? 20 }}
                   @if (st!.groupsOverLimit) { · <span class="over">+{{ st!.groupsOverLimit }} past the threshold not tracked</span> }
+                  @if (quietNotTracked(st!); as quiet) { · {{ quiet }} more seen, not tracked }
                   · groups are learned from what the rule has seen
                 </div>
                 @for (g of st!.groups!; track g.id) {

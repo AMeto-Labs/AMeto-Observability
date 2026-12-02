@@ -163,10 +163,16 @@ describe('the rule editor', () => {
 
   it('says the verdict the preview was read with, not the draft\'s condition changed since', () => {
     const { fixture, ed, el } = setup({ id: 'r1' }, {});
-    ed.patch({ comparator: 'LessThan' });
+    const now = () => el.querySelector('.pv-now')?.textContent?.replace(/\s+/g, ' ') ?? '';
+    ed.patch({ comparator: 'GreaterThan' });
     fixture.detectChanges();
     expect(ed.previewComparator()).toBe('GreaterOrEqual');
-    expect(el.querySelector('.pv-now')?.textContent).toContain('≥ 5');
+    // Read with "≥ 5", 3 does not fire: the line says what holds — not "3 ≥ 5", nor the draft's "3 ≤ 5".
+    expect(now()).toContain('value 3 < 5 → ok');
+
+    ed.preview.set({ ...result, value: 9, wouldFire: true });
+    fixture.detectChanges();
+    expect(now()).toContain('value 9 ≥ 5 → WOULD FIRE');
   });
 
   it('saves a stored rule whole: a webhook keeps the header the form does not show, and its place', () => {

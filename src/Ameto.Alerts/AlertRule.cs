@@ -331,6 +331,13 @@ public sealed class AlertStateSnapshot
     public int                     GroupsOverLimit { get; init; }
 
     /// <summary>
+    /// Every group the last check's window held that the rule does not track — past the threshold
+    /// (<see cref="GroupsOverLimit"/>) or not. Under "count &lt; N" a quiet group not tracked is one
+    /// the rule will not miss when it goes silent: this says how many there are.
+    /// </summary>
+    public int                     GroupsNotTracked { get; init; }
+
+    /// <summary>
     /// How many groups the rule tracks, and how many of them fire and wait — counts a caller sees
     /// even when <see cref="Groups"/> is withheld from it (a group's key is data from the rule's
     /// source, and only a user who may view that source sees it).

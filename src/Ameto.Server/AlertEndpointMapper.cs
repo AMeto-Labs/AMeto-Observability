@@ -510,6 +510,7 @@ public static class AlertEndpointMapper
         }
 
         error = null;
+        bool deadMans = req.NoData && source == AlertSource.Log;
         rule  = new AlertRule
         {
             Id          = id ?? (string.IsNullOrEmpty(req.Id) ? Guid.NewGuid().ToString("N")[..8] : req.Id!),
@@ -517,8 +518,10 @@ public static class AlertEndpointMapper
             Enabled     = req.Enabled,
             Severity    = ParseEnum(req.Severity, AlertSeverity.Warning),
             Source      = ParseEnum(req.Source, AlertSource.Log),
-            Comparator  = ParseEnum(req.Comparator, AlertComparator.GreaterOrEqual),
-            Threshold   = req.Threshold,
+            // A dead-man's switch is stored as what it means, count < 1: a build that predates the
+            // switch read its comparator and threshold, not the flag — rolled back to, it reads it right.
+            Comparator  = deadMans ? AlertComparator.LessThan : ParseEnum(req.Comparator, AlertComparator.GreaterOrEqual),
+            Threshold   = deadMans ? 1 : req.Threshold,
             Window      = TimeSpan.FromSeconds(req.WindowSeconds   > 0 ? req.WindowSeconds   : 300),
             For         = TimeSpan.FromSeconds(req.ForSeconds      > 0 ? req.ForSeconds      : 0),
             Cooldown       = TimeSpan.FromSeconds(req.CooldownSeconds > 0 ? req.CooldownSeconds : 900),
@@ -629,7 +632,7 @@ public static class AlertEndpointMapper
         {
             RuleId = s.RuleId, State = s.State, LastValue = s.LastValue, PendingSince = s.PendingSince,
             LastFiredAt = s.LastFiredAt, EvaluatedAt = s.EvaluatedAt, AckedAt = s.AckedAt, AckedBy = s.AckedBy,
-            Groups = null, GroupsOverLimit = s.GroupsOverLimit,
+            Groups = null, GroupsOverLimit = s.GroupsOverLimit, GroupsNotTracked = s.GroupsNotTracked,
             GroupsTotal = s.GroupsTotal, GroupsFiring = s.GroupsFiring, GroupsPending = s.GroupsPending,
             Error = s.Error, Skipped = s.Skipped,
         };

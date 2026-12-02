@@ -260,7 +260,7 @@
             <p class="field-msg warn">The rule has changed since this preview — <button type="button" class="link" (click)="runPreview()">read it again</button></p>
           }
           <p class="pv-now" [class.fires]="p.wouldFire">
-            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(previewComparator()) }} {{ fmtThreshold(p.threshold) }} → {{ verdict(p) }}
+            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ fmtThreshold(p.threshold) }} → {{ verdict(p) }}
           </p>
           @if (p.partial) { <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p> }
 

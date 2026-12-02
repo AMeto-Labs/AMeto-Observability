@@ -241,6 +241,15 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   }
 
   /**
+   * Groups the last check saw, quiet, that the rule does not track: it had no room for them. Under
+   * "count < N" these are the ones whose silence it would not notice — said, so that the limit is
+   * raised rather than trusted. The ones past the threshold are said on their own (groupsOverLimit).
+   */
+  quietNotTracked(s: AlertStateSnapshot): number {
+    return Math.max(0, (s.groupsNotTracked ?? 0) - (s.groupsOverLimit ?? 0));
+  }
+
+  /**
    * Groups are shown open while some of them fire or wait, folded otherwise — until the user says.
    * What the user said is kept as said, open or folded: a group that starts to fire does not fold
    * a list the user opened.

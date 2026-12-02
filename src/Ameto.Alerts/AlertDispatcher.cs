@@ -13,10 +13,18 @@ namespace Ameto.Alerts;
 public sealed class AlertDispatcher
 {
     private readonly ILogger<AlertDispatcher> _logger;
-    private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http;
     private static readonly JsonSerializerOptions _json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
-    public AlertDispatcher(ILogger<AlertDispatcher> logger) => _logger = logger;
+    public AlertDispatcher(ILogger<AlertDispatcher> logger) : this(logger, null) { }
+
+    /// <summary>Test seam: every request goes through <paramref name="handler"/> — a test reads what each channel was sent.</summary>
+    internal AlertDispatcher(ILogger<AlertDispatcher> logger, HttpMessageHandler? handler)
+    {
+        _logger = logger;
+        _http   = handler is null ? SharedHttp : new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+    }
 
     public async Task DispatchAsync(AlertFiredEvent fired)
     {
@@ -92,10 +100,19 @@ public sealed class AlertDispatcher
     /// <summary>The most groups a message lists by name; the rest are counted.</summary>
     private const int ListedGroups = 5;
 
-    /// <summary>Renders the notification text — custom template or a sensible default.</summary>
-    private static string RenderMessage(AlertFiredEvent fired)
+    /// <summary>
+    /// Renders the notification text — custom template or a sensible default.
+    ///
+    /// <para><b>A group's label is data from the logs</b> — a request path, a user agent — set by
+    /// whoever sends the requests. A chat channel reads its text as markup: in Slack <c>&lt;!channel&gt;</c>
+    /// pings a channel and <c>&lt;https://…|text&gt;</c> is a link, in Discord and Teams <c>[text](url)</c>
+    /// is one. So the labels and notes of groups pass through <paramref name="escape"/>, the channel's
+    /// own escaping; plain-text channels (Telegram without a parse mode, e-mail) take them as they are.</para>
+    /// </summary>
+    private static string RenderMessage(AlertFiredEvent fired, Func<string, string>? escape = null)
     {
         var r = fired.Rule;
+        escape ??= static s => s;
         bool resolved = fired.State == AlertState.Ok;
         string status = fired.IsTest       ? "🧪 TEST"
                       : fired.IsEscalation ? "⏫ ESCALATED"
@@ -103,16 +120,23 @@ public sealed class AlertDispatcher
                                            : Icon(r.Severity) + " FIRING";
 
         if (!string.IsNullOrWhiteSpace(r.Template))
-            return r.Template
+        {
+            var text = r.Template
                 .Replace("{{name}}",      r.Name)
                 .Replace("{{value}}",     Fmt(fired.Value))
                 .Replace("{{threshold}}", Fmt(r.EffectiveThreshold))
                 .Replace("{{severity}}",  r.Severity.ToString().ToLowerInvariant())
                 .Replace("{{state}}",     resolved ? "resolved" : "firing")
-                .Replace("{{source}}",    r.Source.ToString().ToLowerInvariant())
-                .Replace("{{groups}}",    GroupLines(fired))
-                .Replace("{{group}}",     fired.Groups.Count > 0 ? fired.Groups[0].Label : "")
-                .Replace("{{count}}",     fired.Groups.Count.ToString(CultureInfo.InvariantCulture));
+                .Replace("{{source}}",    r.Source.ToString().ToLowerInvariant());
+            // The groups' placeholders are a split rule's: in any other rule's template they are text
+            // that was written before they existed, and stay as written ("{{count}}" is not a 0).
+            if (fired.Groups.Count > 0 || r.IsPerGroup)
+                text = text
+                    .Replace("{{groups}}", GroupLines(fired, escape))
+                    .Replace("{{group}}",  fired.Groups.Count > 0 ? escape(fired.Groups[0].Label) : "")
+                    .Replace("{{count}}",  fired.Groups.Count.ToString(CultureInfo.InvariantCulture));
+            return text;
+        }
 
         var sb = new StringBuilder();
         if (fired.Groups.Count > 0)
@@ -121,7 +145,7 @@ public sealed class AlertDispatcher
             sb.AppendLine($"{status} — {r.Name}");
             sb.AppendLine($"{Plural(fired.Groups.Count, "group")} · {Measure(r)} {Op(r.EffectiveComparator)} {Fmt(r.EffectiveThreshold)} "
                         + $"in {(int)r.Window.TotalSeconds}s · {r.Severity.ToString().ToLowerInvariant()}");
-            sb.Append(GroupLines(fired));
+            sb.Append(GroupLines(fired, escape));
             if (fired.OtherFiring > 0)
                 sb.AppendLine($"{Plural(fired.OtherFiring, "other group")} still firing");
             if (fired.GroupsOverLimit > 0)
@@ -145,18 +169,55 @@ public sealed class AlertDispatcher
     }
 
     /// <summary>One line per group — "• payments-api — 96", with a resolve's note — the first <see cref="ListedGroups"/>, then a count of the rest.</summary>
-    private static string GroupLines(AlertFiredEvent fired)
+    private static string GroupLines(AlertFiredEvent fired, Func<string, string>? escape = null)
     {
         if (fired.Groups.Count == 0) return "";
+        escape ??= static s => s;
         var sb = new StringBuilder();
         for (int i = 0; i < fired.Groups.Count && i < ListedGroups; i++)
         {
             var g = fired.Groups[i];
-            sb.Append("• ").Append(g.Label).Append(" — ").Append(Fmt(g.Value));
-            if (g.Note is not null) sb.Append(" (").Append(g.Note).Append(')');
+            sb.Append("• ").Append(escape(g.Label)).Append(" — ").Append(Fmt(g.Value));
+            if (g.Note is not null) sb.Append(" (").Append(escape(g.Note)).Append(')');
             sb.AppendLine();
         }
         if (fired.Groups.Count > ListedGroups) sb.AppendLine($"(+{fired.Groups.Count - ListedGroups} more)");
+        return sb.ToString();
+    }
+
+    // ── Each chat channel's escaping of text from the logs ──────────────────────
+
+    /// <summary>
+    /// Slack's mrkdwn: <c>&amp;</c>, <c>&lt;</c> and <c>&gt;</c> are its control characters — every link,
+    /// mention and <c>&lt;!channel&gt;</c> is written between angle brackets — so escaping these three,
+    /// as Slack asks, leaves a label nothing to link or ping with.
+    /// </summary>
+    internal static string EscapeSlack(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+
+    private static readonly System.Buffers.SearchValues<char> MarkdownSpecials = System.Buffers.SearchValues.Create("\\`*_~|>[]()#<");
+
+    /// <summary>
+    /// Discord's markdown: a backslash before every character its markdown reads — so <c>[x](http://…)</c>
+    /// stays text, not a link — and <c>@</c> followed by a zero-width space, so <c>@everyone</c> is no mention.
+    /// </summary>
+    internal static string EscapeDiscord(string s) => EscapeMarkdown(s).Replace("@", "@​");
+
+    /// <summary>
+    /// Teams' card text: markdown, and some HTML. A backslash before the markdown characters, and the
+    /// HTML ones as entities.
+    /// </summary>
+    internal static string EscapeTeams(string s) =>
+        EscapeMarkdown(s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;"));
+
+    private static string EscapeMarkdown(string s)
+    {
+        if (s.AsSpan().IndexOfAny(MarkdownSpecials) < 0) return s;
+        var sb = new StringBuilder(s.Length + 8);
+        foreach (char c in s)
+        {
+            if (MarkdownSpecials.Contains(c)) sb.Append('\\');
+            sb.Append(c);
+        }
         return sb.ToString();
     }
 
@@ -213,7 +274,7 @@ public sealed class AlertDispatcher
             {
                 color    = ColorHex(fired),
                 fallback = fired.Rule.Name,
-                text     = RenderMessage(fired),
+                text     = RenderMessage(fired, EscapeSlack),
             } } };
             await PostJsonAsync(ch.WebhookUrl, payload, "Slack");
         }
@@ -225,12 +286,17 @@ public sealed class AlertDispatcher
         try
         {
             bool resolved = fired.State == AlertState.Ok;
-            var payload = new { embeds = new[] { new
+            // No mention of any kind may ping, whatever the text holds.
+            var payload = new
             {
-                title       = (resolved ? "✅ RESOLVED — " : Icon(fired.Rule.Severity) + " FIRING — ") + fired.Rule.Name,
-                description = RenderMessage(fired),
-                color       = ColorInt(fired),
-            } } };
+                embeds = new[] { new
+                {
+                    title       = (resolved ? "✅ RESOLVED — " : Icon(fired.Rule.Severity) + " FIRING — ") + fired.Rule.Name,
+                    description = RenderMessage(fired, EscapeDiscord),
+                    color       = ColorInt(fired),
+                } },
+                allowed_mentions = new { parse = Array.Empty<string>() },
+            };
             await PostJsonAsync(ch.WebhookUrl, payload, "Discord");
         }
         catch (Exception ex) { _logger.LogError(ex, "Discord dispatch failed for rule {Rule}", fired.Rule.Name); }
@@ -249,7 +315,7 @@ public sealed class AlertDispatcher
                 ["themeColor"] = ColorHex(fired).TrimStart('#'),
                 ["summary"]    = fired.Rule.Name,
                 ["title"]      = (resolved ? "RESOLVED — " : "FIRING — ") + fired.Rule.Name,
-                ["text"]       = RenderMessage(fired).Replace("\n", "  \n"), // Teams needs 2 spaces for a line break
+                ["text"]       = RenderMessage(fired, EscapeTeams).Replace("\n", "  \n"), // Teams needs 2 spaces for a line break
             };
             await PostJsonAsync(ch.WebhookUrl, payload, "Teams");
         }

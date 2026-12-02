@@ -110,6 +110,8 @@ export interface AlertStateSnapshot {
   groupsFiring?:    number;
   groupsPending?:   number;
   groupsOverLimit?: number;
+  /** Groups the last check saw that the rule does not track, past the threshold or not (groupsOverLimit is part of it). */
+  groupsNotTracked?: number;
   /** The rule is not evaluated: its filter no longer parses. */
   error?:           string | null;
   /** The checks have been passing the rule by since `since`: no search slot was free, or its store could not answer. */
