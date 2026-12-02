@@ -1,0 +1,345 @@
+<div class="ed-page">
+
+  <!-- Header: where it is, what it is, and its three actions -->
+  <header class="ed-hdr">
+    <div class="crumb">
+      <lucide-icon name="bell" [size]="15" class="crumb-icon" />
+      <a routerLink="/signals" class="crumb-root">Alerts</a>
+      <span class="crumb-sep" aria-hidden="true">/</span>
+      <h1 class="crumb-title">{{ title() }}</h1>
+      <span class="pill acc">{{ kindLabel() }}</span>
+      @if (fromLogs()) { <span class="pill">from Logs</span> }
+    </div>
+    <div class="hdr-actions">
+      <a class="btn-secondary" routerLink="/signals">Cancel</a>
+      <button type="button" class="btn-secondary" (click)="sendTest()" [disabled]="!draft().channels.length || !canSave()"
+              title="Send a test notification through this rule's channels">
+        <lucide-icon name="send" [size]="12" /> Send test
+      </button>
+      <button type="button" class="btn-primary" (click)="save()" [disabled]="!draft().name.trim() || saving() || !canSave()"
+              [title]="canSave() ? '' : 'Rules are written by an admin'">
+        {{ draft().id ? 'Save' : 'Create' }}
+      </button>
+    </div>
+  </header>
+  @if (testStatus()) { <p class="status-line">{{ testStatus() }}</p> }
+  @if (saveError(); as e) { <p class="status-line bad" role="alert">{{ e.error }}</p> }
+
+  @if (loading()) {
+    <div class="panel-empty">Loading…</div>
+  } @else if (loadError(); as err) {
+    <div class="panel-empty" role="alert">{{ err }} <a routerLink="/signals">Back to the rules</a></div>
+  } @else {
+  <div class="ed-cols">
+
+    <!-- ══ The rule ═══════════════════════════════════════════════════════ -->
+    <div class="ed-left">
+
+      <section class="sec">
+        <div class="row-rule">
+          <label class="fld grow"><span>Name</span>
+            <input [ngModel]="draft().name" (ngModelChange)="patch({ name: $event })" placeholder="Payment errors by service" /></label>
+          <label class="fld"><span>Severity</span>
+            <select [ngModel]="draft().severity" (ngModelChange)="patch({ severity: $event })">
+              @for (s of severities; track s) { <option [value]="s">{{ s }}</option> }
+            </select></label>
+          <label class="fld enabled"><span>Enabled</span>
+            <input type="checkbox" role="switch" [ngModel]="draft().enabled" (ngModelChange)="patch({ enabled: $event })" /></label>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-hdr">
+          <span class="sct">What to watch</span>
+          <div class="seg" role="radiogroup" aria-label="Source">
+            @for (s of sources; track s) {
+              <button type="button" role="radio" [attr.aria-checked]="draft().source === s" [class.on]="draft().source === s"
+                      (click)="setSource(s)">{{ s === 'Log' ? 'Logs' : s === 'Metric' ? 'Metrics' : 'Traces' }}</button>
+            }
+          </div>
+        </div>
+
+        @if (isLog()) {
+          <div class="fld">
+            <div class="lbl-row"><span>Filter</span><span class="hint">The Logs page language · empty: every event</span></div>
+            <div class="filter-frame" [class.bad]="filterError()">
+              <lucide-icon name="search" [size]="13" class="filter-icon" />
+              <app-filter-field
+                [value]="draft().filter"
+                (valueChange)="patch({ filter: $event })"
+                [suggestions]="suggestions()"
+                placeholder="Filter expression… (Enter = preview, Ctrl+Space = suggest)"
+                label="Filter"
+                [invalid]="!!filterError()"
+                (submitted)="runPreview()" />
+              <span class="kbd-hint">Ctrl+Space</span>
+            </div>
+            @if (filterError(); as err) {
+              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
+            } @else if (check().state === 'checking') {
+              <p class="field-msg">Checking…</p>
+            } @else if (check().state === 'ok') {
+              <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
+            }
+          </div>
+          <label class="chk">
+            <input type="checkbox" [ngModel]="draft().noData" (ngModelChange)="patch({ noData: $event })" />
+            Fire when no event arrives — the dead-man's switch: the condition becomes <code>count &lt; 1</code>
+          </label>
+        } @else if (draft().source === 'Metric') {
+          <div class="row-2">
+            <label class="fld grow"><span>Metric</span>
+              <input [ngModel]="draft().metric" (ngModelChange)="patch({ metric: $event })" placeholder="http.server.request.duration" spellcheck="false" /></label>
+            <label class="fld"><span>Aggregation</span>
+              <select [ngModel]="draft().aggregation" (ngModelChange)="patch({ aggregation: $event })">
+                @for (a of aggregations; track a) { <option [value]="a">{{ a }}</option> }
+              </select></label>
+            @if (draft().aggregation === 'quantile') {
+              <label class="fld"><span>Quantile</span>
+                <select [ngModel]="draft().quantile" (ngModelChange)="patch({ quantile: +$event })">
+                  <option [ngValue]="0.5">p50</option><option [ngValue]="0.9">p90</option>
+                  <option [ngValue]="0.95">p95</option><option [ngValue]="0.99">p99</option>
+                </select></label>
+            }
+          </div>
+          @if (labelsText() || draft().groupBy.length) {
+            <p class="hint">
+              @if (labelsText()) { Label filters: <code>{{ labelsText() }}</code>. }
+              @if (draft().groupBy.length) { Grouped by <code>{{ draft().groupBy.join(', ') }}</code>; the rule takes the worst series. }
+              Kept as they are; editing them comes with metric rules by filter.
+            </p>
+          }
+        } @else {
+          <div class="row-2">
+            <label class="fld grow"><span>Service</span>
+              <input [ngModel]="draft().service" (ngModelChange)="patch({ service: $event })" placeholder="checkout" spellcheck="false" /></label>
+            <label class="fld"><span>Trace metric</span>
+              <select [ngModel]="draft().traceMetric" (ngModelChange)="patch({ traceMetric: $event })">
+                @for (t of traceMetrics; track t) { <option [value]="t">{{ t }}</option> }
+              </select></label>
+          </div>
+        }
+      </section>
+
+      @if (isLog()) {
+        <section class="sec">
+          <div class="sec-hdr"><span class="sct">Value</span><span class="hint">The functions of <code>select</code> on the Logs page</span></div>
+          @if (columns().length > 1) {
+            <div class="cols-pick">
+              <span class="hint">The Logs table had {{ columns().length }} value columns — the rule watches one:</span>
+              @for (c of columns(); track $index) {
+                <button type="button" class="chip" [class.on]="draft().measureKind === c.kind && (draft().measureProperty || null) === (c.property || null)"
+                        (click)="pickColumn($index)">{{ c.column }}</button>
+              }
+            </div>
+          }
+          <div class="row-2">
+            <label class="fld"><span>Measure</span>
+              <select [ngModel]="draft().measureKind" (ngModelChange)="setMeasure($event)" [disabled]="draft().noData">
+                @for (m of measures; track m.kind) { <option [value]="m.kind">{{ m.label }}</option> }
+              </select></label>
+            <label class="fld grow"><span>Property</span>
+              <input [ngModel]="draft().measureProperty" (ngModelChange)="patch({ measureProperty: $event })"
+                     [disabled]="!needsProperty()" [placeholder]="needsProperty() ? 'Elapsed' : '— not needed for a count'"
+                     [appSuggestInput]="keySuggestions()" spellcheck="false" autocomplete="off" /></label>
+          </div>
+          @if (measureError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
+        </section>
+
+        <section class="sec">
+          <div class="sec-hdr"><span class="sct">Split by</span><span class="hint">A property, as in <code>group by</code> · up to 4</span></div>
+          <div class="chips">
+            @for (k of draft().groupBy; track k) {
+              <span class="chip on"><code>{{ k }}</code>
+                <button type="button" class="chip-x" (click)="removeKey(k)" [attr.aria-label]="'Stop splitting by ' + k"><lucide-icon name="x" [size]="11" /></button>
+              </span>
+            }
+            @if (draft().groupBy.length < 4) {
+              <input class="key-input" [ngModel]="newKey()" (ngModelChange)="newKey.set($event)"
+                     [appSuggestInput]="keySuggestions()" (suggestSubmit)="addKey()" (blur)="addKey()"
+                     placeholder="+ add a property (Enter)" aria-label="Split by a property" spellcheck="false" autocomplete="off" />
+            }
+          </div>
+          @if (groupByError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
+          @if (isSplit()) {
+            <div class="radios" role="radiogroup" aria-label="How the groups alert">
+              <label class="rad">
+                <input type="radio" name="per-group" [checked]="draft().perGroup" (change)="patch({ perGroup: true })" />
+                <span><b>A separate alert for each group</b><small>Own state, notification, ack and silence per group</small></span>
+              </label>
+              <label class="rad">
+                <input type="radio" name="per-group" [checked]="!draft().perGroup" (change)="patch({ perGroup: false })" />
+                <span><b>One alert — the worst group</b><small>The value of the group furthest past the threshold</small></span>
+              </label>
+            </div>
+            @if (draft().perGroup) {
+              <div class="row-inline">
+                <label for="max-groups">Track up to</label>
+                <input id="max-groups" type="number" min="1" [max]="maxGroupsLimit" class="num-sm"
+                       [ngModel]="draft().maxGroups" (ngModelChange)="setMaxGroups($event)" />
+                <span class="hint">groups (at most {{ maxGroupsLimit }}). Firing and pending groups are always kept; a group with no events counts as 0 for a count.</span>
+              </div>
+            }
+            @if (keysCarryData()) {
+              <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> The values of these keys go into the notifications this rule sends.</p>
+            }
+          }
+        </section>
+      }
+
+      <section class="sec">
+        <span class="sct">Condition</span>
+        <div class="cond-row">
+          <span>Alert when the value is</span>
+          <select [ngModel]="draft().comparator" (ngModelChange)="patch({ comparator: $event })" [disabled]="isLog() && draft().noData" aria-label="Comparison">
+            @for (c of comparators; track c.v) { <option [value]="c.v">{{ c.label }}</option> }
+          </select>
+          <input type="number" class="num" [ngModel]="draft().threshold" (ngModelChange)="patch({ threshold: $event })"
+                 [disabled]="isLog() && draft().noData" aria-label="Threshold" />
+          <span>in the last</span>
+          <select [ngModel]="draft().windowSeconds" (ngModelChange)="patch({ windowSeconds: +$event })" aria-label="Window">
+            @for (s of durationsFor(draft().windowSeconds, false); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
+          </select>
+          <span>for at least</span>
+          <select [ngModel]="draft().forSeconds" (ngModelChange)="patch({ forSeconds: +$event })" aria-label="For">
+            @for (s of durationsFor(draft().forSeconds, true); track s) { <option [ngValue]="s">{{ s ? fmtDuration(s) : 'at once' }}</option> }
+          </select>
+        </div>
+        @if (isLog() && draft().noData) { <p class="hint">The dead-man's switch decides the condition: <code>count &lt; 1</code>.</p> }
+        <div class="cond-row">
+          <label class="mini">Cooldown
+            <select [ngModel]="draft().cooldownSeconds" (ngModelChange)="patch({ cooldownSeconds: +$event })">
+              @for (s of durationsFor(draft().cooldownSeconds, true); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
+            </select></label>
+          <label class="mini">Re-notify
+            <select [ngModel]="draft().repeatSeconds" (ngModelChange)="patch({ repeatSeconds: +$event })">
+              @for (s of durationsFor(draft().repeatSeconds, true); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
+            </select></label>
+          <label class="mini">Escalate after
+            <select [ngModel]="draft().escalateSeconds" (ngModelChange)="patch({ escalateSeconds: +$event })">
+              @for (s of durationsFor(draft().escalateSeconds, true); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
+            </select></label>
+          @if (isSplit() && draft().perGroup) { <span class="hint">per group</span> }
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-hdr"><span class="sct">Notify</span>
+          @if (isSplit() && draft().perGroup) { <span class="hint">One message per rule and check: the groups that fired or resolved together</span> }
+        </div>
+        <app-rule-channels [channels]="draft().channels" (channelsChange)="patch({ channels: $event })" />
+        <label class="fld"><span>Message template (optional)</span>
+          <textarea [ngModel]="draft().template" (ngModelChange)="patch({ template: $event })" rows="2" spellcheck="false"></textarea></label>
+        <p class="hint">{{ templateHint }}</p>
+      </section>
+    </div>
+
+    <!-- ══ The preview ════════════════════════════════════════════════════ -->
+    <div class="ed-right">
+      <section class="sec pv" aria-live="polite">
+        <div class="sec-hdr">
+          <span class="sct">Preview <span class="hint plain">as the rule would have seen it</span></span>
+          <div class="seg" role="radiogroup" aria-label="Range">
+            @for (r of ranges; track r) {
+              <button type="button" role="radio" [attr.aria-checked]="range() === r" [class.on]="range() === r"
+                      (click)="runPreview(r)" [disabled]="previewing() || !canSave()">{{ r }}</button>
+            }
+          </div>
+        </div>
+
+        @if (previewing()) { <p class="hint">Reading the windows…</p> }
+        @if (previewError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
+
+        @if (preview(); as p) {
+          @if (previewStale()) {
+            <p class="field-msg warn">The rule has changed since this preview — <button type="button" class="link" (click)="runPreview()">read it again</button></p>
+          }
+          <p class="pv-now" [class.fires]="p.wouldFire">
+            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(effectiveComparator()) }} {{ fmtNum(p.threshold) }} → {{ verdict(p) }}
+          </p>
+          @if (p.partial) { <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p> }
+
+          @if (chart(); as c) {
+            <div class="chart-box">
+              <svg class="chart" [attr.viewBox]="'0 0 ' + c.w + ' ' + c.h" role="img" [attr.aria-label]="c.label">
+                @for (b of c.bands; track $index) { <rect class="band" [attr.x]="b.x" [attr.y]="c.mt" [attr.width]="b.w" [attr.height]="c.ph"></rect> }
+                @for (t of c.yTicks; track $index) {
+                  <line class="grid" [attr.x1]="c.ml" [attr.x2]="c.w - c.mr" [attr.y1]="t.y" [attr.y2]="t.y"></line>
+                  <text class="tick" [attr.x]="c.ml - 6" [attr.y]="t.y + 3" text-anchor="end">{{ t.label }}</text>
+                }
+                <line class="thr" [attr.x1]="c.ml" [attr.x2]="c.w - c.mr" [attr.y1]="c.thresholdY" [attr.y2]="c.thresholdY"></line>
+                @for (s of c.series; track $index) { <path class="series" [attr.d]="s.d" [attr.stroke]="s.color"></path> }
+                @for (x of c.xTicks; track $index) {
+                  <text class="tick" [attr.x]="x.x" [attr.y]="c.h - 4" [attr.text-anchor]="x.anchor">{{ x.label }}</text>
+                }
+              </svg>
+            </div>
+            <div class="legend">
+              @for (s of c.series; track $index) { <span class="lg"><i [style.background]="s.color"></i>{{ s.label }}</span> }
+              <span class="lg"><i class="lg-thr"></i>threshold {{ fmtNum(effectiveThreshold()) }}</span>
+              <span class="lg"><i class="lg-band"></i>past it</span>
+            </div>
+          }
+
+          @if (p.history; as h) {
+            @if (h.busy) {
+              <p class="field-msg warn">The server's search slots were busy — the history was not read. Try again in a moment.</p>
+            } @else if (h.error) {
+              <p class="field-msg bad" role="alert">{{ h.error }}</p>
+            } @else {
+              <div class="tiles">
+                <div class="tile"><span class="hint">Would have fired</span><b>{{ h.firings }} {{ h.firings === 1 ? 'time' : 'times' }}</b></div>
+                <div class="tile"><span class="hint">Firing in total</span><b>{{ h.firingSeconds ? fmtDuration(h.firingSeconds) : '—' }}</b></div>
+                <div class="tile"><span class="hint">Past the threshold now</span>
+                  <b>@if (p.groups) { {{ pastNow() }} of {{ p.groupsFound }} } @else { {{ p.wouldFire ? 'yes' : 'no' }} }</b></div>
+              </div>
+              <p class="field-msg note"><lucide-icon name="info" [size]="12" />
+                Checked every {{ fmtDuration(h.stepSeconds) }} — {{ h.points.length }} points, each read exactly as a check reads it.
+                A spike shorter than that may be missed.</p>
+              @if (h.partial) {
+                <p class="field-msg warn">Covered {{ fmtDuration(h.coveredSeconds) }} of {{ h.range }} — {{ h.partialReason }}.</p>
+              }
+              @if (h.median != null) {
+                <div class="suggest-row">
+                  <span class="hint">The value over {{ h.range }}: median <b>{{ fmtNum(h.median) }}</b> · 95th percentile <b>{{ fmtNum(h.p95) }}</b> · {{ firesAbove() ? 'peak' : 'lowest' }} <b>{{ fmtNum(h.peak) }}</b></span>
+                  @if (suggested(); as s) {
+                    @if (s !== effectiveThreshold()) { <button type="button" class="btn-secondary sm" (click)="useSuggested()">Use {{ fmtNum(s) }}</button> }
+                  }
+                </div>
+              }
+            }
+          }
+
+          @if (p.groups?.length) {
+            <div class="groups" role="table" aria-label="Groups now">
+              <div class="g-row g-hdr" role="row"><span role="columnheader">Group</span><span role="columnheader" class="num-col">Now</span><span role="columnheader"></span></div>
+              @for (g of p.groups; track g.id) {
+                <div class="g-row" role="row">
+                  <span role="cell" class="g-key">{{ g.label }}</span>
+                  <span role="cell" class="num-col">{{ fmtNum(g.value) }}</span>
+                  <span role="cell">@if (g.wouldFire) { <span class="pill bad">past</span> }</span>
+                </div>
+              }
+              @if ((p.groupsFound ?? 0) > p.groups!.length) { <p class="hint">and {{ p.groupsFound! - p.groups!.length }} more groups</p> }
+            </div>
+          }
+
+          @if (isLog() && logsQuery(); as q) {
+            <div class="q-box">
+              <div class="lbl-row"><span>The same query on the Logs page</span>
+                <a [routerLink]="['/events']" [queryParams]="{ filter: q }" class="open-link">
+                  <lucide-icon name="external-link" [size]="11" /> Open in Logs</a></div>
+              <code class="q">{{ q }}</code>
+              @if (p.scanned != null) { <span class="hint">{{ fmtNum(p.scanned) }} events read for this window.</span> }
+            </div>
+          }
+        } @else if (!canSave()) {
+          <p class="hint preview-admin">The preview reads the store as a check does, and runs for admins only — as saving the rule does.</p>
+        } @else if (!previewing() && !previewError()) {
+          <button type="button" class="btn-secondary" (click)="runPreview()"><lucide-icon name="play" [size]="12" /> Read the rule's value</button>
+        }
+      </section>
+    </div>
+  </div>
+  }
+</div>

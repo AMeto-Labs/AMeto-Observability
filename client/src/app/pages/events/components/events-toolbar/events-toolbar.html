@@ -129,6 +129,15 @@
         <span class="live-dot" [class.on]="store.live()"></span>
         <span>Live</span>
       </button>
+      @if (canCreateAlert()) {
+        <button
+          class="tb-live-btn"
+          (click)="createAlert()"
+          title="Create an alert rule from the applied filter">
+          <lucide-icon name="bell-plus" [size]="12" />
+          <span>Alert</span>
+        </button>
+      }
       <button
         class="tb-icon-btn"
         [class.tb-icon-btn--on]="store.signalsPanelOpen()"
@@ -140,35 +149,17 @@
   </div>
 }
 
-<!-- The one filter field, in the desktop bar or the phone's row: the highlight overlay, the
-     transparent textarea over it and, wider than a phone, the Ctrl+Space popup. -->
+<!-- The one filter field, in the desktop bar or the phone's row: the shared field of every
+     Logs filter — the highlight overlay, the transparent textarea over it and, wider than a
+     phone, the Ctrl+Space popup. On a phone it grows to three lines at most. -->
 <ng-template #filterField>
-  <div class="filter-hl-wrap">
-    <div class="filter-hl" [innerHTML]="filterHighlight()" aria-hidden="true"></div>
-    <textarea
-      #filterEl
-      class="filter-input"
-      [placeholder]="phone() ? 'Filter expression…' : 'Filter expression… (Enter = run, Ctrl+Enter = newline, Ctrl+Space = suggest)'"
-      [rows]="filterRows()"
-      [attr.enterkeyhint]="phone() ? 'search' : null"
-      (input)="onFilterInput($any($event.target).value)"
-      (keydown)="onFilterKeydown($event)"
-      (focus)="onFilterFocus()"
-      (blur)="onFilterBlur()"
-      spellcheck="false"
-      autocomplete="off"
-      wrap="soft"></textarea>
-    @if (!phone() && suggestOpen() && suggestItems().length) {
-      <div class="suggest-pop" role="listbox" aria-label="Filter suggestions" (mousedown)="$event.preventDefault()">
-        @for (item of suggestItems(); track item; let i = $index) {
-          <div
-            class="suggest-item"
-            role="option"
-            [class.active]="i === suggestIndex()"
-            (mouseenter)="suggestIndex.set(i)"
-            (click)="selectSuggestion(item)">{{ item }}</div>
-        }
-      </div>
-    }
-  </div>
+  <app-filter-field
+    [value]="store.filterInput()"
+    (valueChange)="store.setFilterInput($event)"
+    [suggestions]="suggestions()"
+    [placeholder]="phone() ? 'Filter expression…' : 'Filter expression… (Enter = run, Ctrl+Enter = newline, Ctrl+Space = suggest)'"
+    [phone]="phone()"
+    [maxRows]="phone() ? 3 : null"
+    (submitted)="onSubmit()"
+    (focusChange)="onFocusChange($event)" />
 </ng-template>

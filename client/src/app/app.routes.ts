@@ -35,6 +35,15 @@ export const routes: Routes = [
         loadComponent: () => import('./pages/signals/signals').then(m => m.SignalsPageComponent),
       },
       {
+        // A rule on a page of its own; `new` takes ?from=logs&q=… from the Logs page's Alert button.
+        path: 'signals/rules/new',
+        loadComponent: () => import('./pages/signals/rule-editor/rule-editor').then(m => m.RuleEditorComponent),
+      },
+      {
+        path: 'signals/rules/:id',
+        loadComponent: () => import('./pages/signals/rule-editor/rule-editor').then(m => m.RuleEditorComponent),
+      },
+      {
         path: 'nodes',
         loadComponent: () => import('./pages/nodes/nodes').then(m => m.NodesComponent),
       },

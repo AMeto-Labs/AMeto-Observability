@@ -1,17 +1,18 @@
 import {
   Component, signal, computed, inject, OnInit, OnDestroy,
-  ChangeDetectionStrategy, ChangeDetectorRef,
+  ChangeDetectionStrategy,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { Router } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
 import { format } from 'date-fns';
 import { ApiService } from '../../core/services/api.service';
-import { unavailableMessage } from '../../shared/utils/unavailable';
+import { AuthService } from '../../core/services/auth.service';
 import {
-  AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertChannel, AlertSource, AlertSeverity, AlertComparator,
-  TraceMetricKind, AlertPreviewResult, MaintenanceWindow,
+  AlertRule, AlertStateSnapshot, AlertHistoryEntry, AlertSilence, AlertSource, AlertSeverity, AlertComparator,
+  AlertPreviewResult, MaintenanceWindow, AlertGroupState,
 } from '../../core/models/alert.model';
+import { measureText, ruleToRequest } from './rule-draft';
 
 /**
  * The preview's verdict. A `null` value means the window holds no finite value (every point NaN or
@@ -26,47 +27,11 @@ interface MaintDraft { name: string; days: boolean[]; startTime: string; duratio
 
 type Tab = 'rules' | 'history' | 'silences';
 
-type ChannelType = 'webhook' | 'smtp' | 'telegram' | 'slack' | 'discord' | 'teams' | 'pagerduty' | 'httpflow';
-
-interface HeaderKV { key: string; value: string; }
-interface ExtractDraft { var: string; source: string; expr: string; }
-interface StepDraft { name: string; method: string; url: string; headers: HeaderKV[]; bodyType: string; body: string; extracts: ExtractDraft[]; }
-interface SecretKV { name: string; value: string; }
-
-interface ChannelDraft {
-  type: ChannelType;
-  url: string;
-  host: string; port: number; useSsl: boolean; username: string; password: string; from: string; to: string;
-  botToken: string; chatId: string;
-  webhookUrl: string; routingKey: string;
-  escalationOnly: boolean; minSeverity: string;
-  steps: StepDraft[]; secrets: SecretKV[];
-}
-
-interface RuleDraft {
-  id?: string;
-  name: string;
-  enabled: boolean;
-  severity: AlertSeverity;
-  source: AlertSource;
-  comparator: AlertComparator;
-  threshold: number;
-  windowSeconds: number;
-  forSeconds: number;
-  cooldownSeconds: number;
-  repeatSeconds: number;
-  escalateSeconds: number;
-  filter: string;
-  noData: boolean;
-  metric: string;
-  aggregation: string;
-  quantile: number;
-  service: string;
-  traceMetric: TraceMetricKind;
-  template: string;
-  channels: ChannelDraft[];
-}
-
+/**
+ * Alerts: the rules with their live state — a rule split by groups shows its groups, each with its
+ * own acknowledgement and silence — the history of firings and resolves, and the silences and
+ * maintenance windows. A rule is edited on a page of its own (see RuleEditorComponent).
+ */
 @Component({
   selector: 'app-signals-page',
   imports: [FormsModule, LucideAngularModule],
@@ -76,7 +41,12 @@ interface RuleDraft {
 })
 export class SignalsPageComponent implements OnInit, OnDestroy {
   private api = inject(ApiService);
-  private cdr = inject(ChangeDetectorRef);
+  private router = inject(Router);
+  private auth = inject(AuthService);
+
+  /** Rules are an admin's to write; silences and acknowledgements a manager's. */
+  readonly canWrite = this.auth.isAdmin;
+  readonly canOperate = this.auth.isManager;
 
   tab      = signal<Tab>('rules');
   loading  = signal(false);
@@ -87,25 +57,14 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   maintenance = signal<MaintenanceWindow[]>([]);
   maintDraft: MaintDraft = this.blankMaint();
   readonly dayLabels = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-  // Documented literally (interpolation emits the {{…}} as text) — not evaluated as template expressions.
-  readonly hfVarsHint = 'Substitute anywhere with {{var}}. Built-in: {{alert.name}} {{alert.value}} {{alert.severity}} {{alert.state}} {{alert.threshold}} {{alert.message}} {{alert.at}}. Secret vars: {{secret.NAME}}.';
 
-  editing  = signal<RuleDraft | null>(null);
-  preview  = signal<AlertPreviewResult | null>(null);
-  previewing = signal(false);
-  protected readonly previewVerdict = previewVerdict;
-  /** The server's sentence when the preview was refused with 503. */
-  previewError = signal<string | null>(null);
-  testStatus = signal<string>('');
+  /** Rules whose groups the user folded or unfolded; the rest follow their state (see groupsOpen). */
+  private readonly toggled = signal<ReadonlySet<string>>(new Set());
 
-  readonly sources: AlertSource[] = ['Log', 'Metric', 'Trace'];
-  readonly severities: AlertSeverity[] = ['Info', 'Warning', 'Critical'];
-  readonly comparators: { v: AlertComparator; label: string }[] = [
+  private readonly comparators: { v: AlertComparator; label: string }[] = [
     { v: 'GreaterThan', label: '>' }, { v: 'GreaterOrEqual', label: '≥' },
     { v: 'LessThan', label: '<' }, { v: 'LessOrEqual', label: '≤' },
   ];
-  readonly aggregations = ['last', 'avg', 'min', 'max', 'sum', 'rate', 'increase', 'quantile'];
-  readonly traceMetrics: TraceMetricKind[] = ['ErrorRatePct', 'P50Ms', 'P95Ms', 'P99Ms', 'SpanCount'];
 
   firingCount = computed(() =>
     Object.values(this.states()).filter(s => s.state === 'Firing').length);
@@ -114,7 +73,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.reload();
-    this._poll = setInterval(() => this.refreshLive(), 15_000);
+    this._poll = setInterval(() => this.refreshState(), 15_000);
   }
   ngOnDestroy() { if (this._poll) clearInterval(this._poll); }
 
@@ -127,20 +86,33 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   reload() {
     this.loading.set(true);
     this.api.getAlerts().subscribe({
-      next: r => { this.rules.set(r); this.loading.set(false); this.refreshLive(); this.cdr.markForCheck(); },
-      error: () => { this.loading.set(false); this.cdr.markForCheck(); },
+      next: r => { this.rules.set(r); this.loading.set(false); this.refreshState(); },
+      error: () => this.loading.set(false),
     });
   }
-  private refreshLive() {
+  private refreshState() {
     this.api.getAlertState().subscribe(s => {
       const map: Record<string, AlertStateSnapshot> = {};
       for (const x of s) map[x.ruleId] = x;
-      this.states.set(map); this.cdr.markForCheck();
+      this.states.set(map);
     });
   }
-  loadHistory() { this.api.getAlertHistory(200).subscribe(h => { this.history.set(h); this.cdr.markForCheck(); }); }
-  loadSilences() { this.api.getAlertSilences().subscribe(s => { this.silences.set(s); this.cdr.markForCheck(); }); }
-  loadMaintenance() { this.api.getMaintenance().subscribe(m => { this.maintenance.set(m); this.cdr.markForCheck(); }); }
+  loadHistory() { this.api.getAlertHistory(200).subscribe(h => this.history.set(h)); }
+  loadSilences() { this.api.getAlertSilences().subscribe(s => this.silences.set(s)); }
+  loadMaintenance() { this.api.getMaintenance().subscribe(m => this.maintenance.set(m)); }
+
+  // ── Editing — on the rule's own page ────────────────────────────────────────
+  newRule() { void this.router.navigate(['/signals/rules/new']); }
+  edit(r: AlertRule) { void this.router.navigate(['/signals/rules', r.id]); }
+
+  /** The rule sent back whole, one field changed — nothing the list does not show is lost. */
+  toggleEnabled(r: AlertRule) {
+    this.api.updateAlert(r.id, { ...ruleToRequest(r), enabled: !r.enabled }).subscribe(() => this.reload());
+  }
+  remove(r: AlertRule) {
+    if (!confirm(`Delete rule "${r.name}"?`)) return;
+    this.api.deleteAlert(r.id).subscribe(() => this.reload());
+  }
 
   // ── Maintenance windows ─────────────────────────────────────────────────────
   private blankMaint(): MaintDraft {
@@ -191,201 +163,110 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   }
   maintSevLabel(w: MaintenanceWindow): string { return w.maxSeverity ? `≤ ${w.maxSeverity}` : 'all'; }
 
-  // ── Rule list helpers ───────────────────────────────────────────────────────
+  // ── Rule rows ───────────────────────────────────────────────────────────────
   stateOf(id: string): AlertStateSnapshot | undefined { return this.states()[id]; }
-  stateLabel(id: string): string { return this.stateOf(id)?.state ?? 'Ok'; }
+  stateLabel(id: string): string {
+    const s = this.stateOf(id);
+    return s?.error ? 'filter error' : s?.state ?? 'Ok';
+  }
   isFiring(id: string): boolean { return this.stateOf(id)?.state === 'Firing'; }
   isAcked(id: string): boolean { return !!this.stateOf(id)?.ackedAt; }
   ackedBy(id: string): string { return this.stateOf(id)?.ackedBy ?? ''; }
 
-  ack(id: string, e: Event) {
+  ack(id: string, e: Event, group?: string) {
     e.stopPropagation();
-    this.api.ackAlert(id).subscribe(() => this.refreshState());
+    this.api.ackAlert(id, group).subscribe(() => this.refreshState());
   }
-  unack(id: string, e: Event) {
+  unack(id: string, e: Event, group?: string) {
     e.stopPropagation();
-    this.api.unackAlert(id).subscribe(() => this.refreshState());
+    this.api.unackAlert(id, group).subscribe(() => this.refreshState());
   }
-  private refreshState() {
-    this.api.getAlertState().subscribe(s => {
-      const map: Record<string, AlertStateSnapshot> = {};
-      for (const x of s) map[x.ruleId] = x;
-      this.states.set(map); this.cdr.markForCheck();
-    });
-  }
-  stateCls(id: string): string {
-    const s = this.stateOf(id)?.state ?? 'Ok';
-    return s === 'Firing' ? 'st-firing' : s === 'Pending' ? 'st-pending' : s === 'NoData' ? 'st-nodata' : 'st-ok';
-  }
-  lastValue(id: string): string {
-    const v = this.stateOf(id)?.lastValue;
-    return v == null ? '—' : (v === Math.floor(v) ? String(v) : v.toFixed(2));
-  }
-  sevCls(s: AlertSeverity): string { return 'sev-' + s.toLowerCase(); }
-  cmpLabel(c: AlertComparator): string { return this.comparators.find(x => x.v === c)?.label ?? c; }
-
-  toggleEnabled(r: AlertRule) {
-    const req = this.toRequest(this.fromRule(r));
-    req.enabled = !r.enabled;
-    this.api.updateAlert(r.id, req).subscribe(() => this.reload());
-  }
-  remove(r: AlertRule) {
-    if (!confirm(`Delete rule "${r.name}"?`)) return;
-    this.api.deleteAlert(r.id).subscribe(() => this.reload());
-  }
-  silence(r: AlertRule) {
-    const mins = Number(prompt(`Silence "${r.name}" for how many minutes?`, '60'));
+  silence(r: AlertRule, group?: AlertGroupState) {
+    const what = group ? `"${r.name}" · ${group.label}` : `"${r.name}"`;
+    const mins = Number(prompt(`Silence ${what} for how many minutes?`, '60'));
     if (!mins || mins <= 0) return;
-    this.api.createAlertSilence(r.id, mins).subscribe(() => { if (this.tab() === 'silences') this.loadSilences(); });
+    this.api.createAlertSilence(r.id, mins, undefined, group?.id)
+      .subscribe(() => { if (this.tab() === 'silences') this.loadSilences(); });
   }
   removeSilence(s: AlertSilence) {
     this.api.deleteAlertSilence(s.id).subscribe(() => this.loadSilences());
   }
   ruleName(id: string): string { return this.rules().find(r => r.id === id)?.name ?? id; }
 
-  // ── Editor ──────────────────────────────────────────────────────────────────
-  newRule() { this.editing.set(this.blankDraft()); this.preview.set(null); this.previewError.set(null); this.testStatus.set(''); }
-  edit(r: AlertRule) { this.editing.set(this.fromRule(r)); this.preview.set(null); this.previewError.set(null); this.testStatus.set(''); }
-  cancel() { this.editing.set(null); this.preview.set(null); this.previewError.set(null); this.testStatus.set(''); }
-
-  addChannel(type: ChannelType) {
-    const d = this.editing(); if (!d) return;
-    d.channels = [...d.channels, { type, url: '', host: '', port: 587, useSsl: true, username: '', password: '', from: '', to: '', botToken: '', chatId: '', webhookUrl: '', routingKey: '', escalationOnly: false, minSeverity: '', steps: [], secrets: [] }];
-    this.editing.set({ ...d });
+  stateCls(id: string): string {
+    const s = this.stateOf(id);
+    if (s?.error) return 'st-error';
+    return this.stateClass(s?.state ?? 'Ok');
   }
-  removeChannel(i: number) {
-    const d = this.editing(); if (!d) return;
-    d.channels = d.channels.filter((_, idx) => idx !== i);
-    this.editing.set({ ...d });
+  stateClass(state: string): string {
+    return state === 'Firing' ? 'st-firing' : state === 'Pending' ? 'st-pending' : state === 'NoData' ? 'st-nodata' : 'st-ok';
+  }
+  /** When the rule was last checked — '—' for never (the server's DateTimeOffset.MinValue). */
+  evaluatedAgo(id: string): string {
+    const at = this.stateOf(id)?.evaluatedAt;
+    return !at || at.startsWith('0001') ? '—' : this.fmtAgo(at);
+  }
+  lastValue(id: string): string {
+    const s = this.stateOf(id);
+    if (s?.error) return '—';
+    return this.fmtNum(s?.lastValue);
   }
 
-  runPreview() {
-    const d = this.editing(); if (!d) return;
-    this.previewing.set(true);
-    this.previewError.set(null);
-    this.api.previewAlert(this.toRequest(d)).subscribe({
-      next: p => { this.preview.set(p); this.previewing.set(false); this.cdr.markForCheck(); },
-      // A 503 is the rule's store saying it cannot answer (#95: shut down, or still loading) —
-      // shown, in place of a stale result, rather than dropped.
-      error: err => {
-        const message = unavailableMessage(err);
-        if (message) { this.preview.set(null); this.previewError.set(message); }
-        this.previewing.set(false);
-        this.cdr.markForCheck();
-      },
+  /** A rule split by groups — its state carries them, or at least their counts. */
+  isSplit(r: AlertRule): boolean { return !!r.perGroup && (r.groupBy?.length ?? 0) > 0 && r.source === 'Log'; }
+
+  /** "2 of 6 firing" — what every reader may see, the group names or not. */
+  groupsSummary(id: string): string {
+    const s = this.stateOf(id);
+    if (!s || !s.groupsTotal) return '';
+    const parts = [`${s.groupsFiring ?? 0} of ${s.groupsTotal} firing`];
+    if (s.groupsPending) parts.push(`${s.groupsPending} pending`);
+    return parts.join(' · ');
+  }
+
+  /** Groups are shown open while some of them fire or wait, folded otherwise — until the user says. */
+  groupsOpen(id: string): boolean {
+    const s = this.stateOf(id);
+    const busy = !!(s?.groupsFiring || s?.groupsPending);
+    return this.toggled().has(id) ? !busy : busy;
+  }
+  toggleGroups(id: string) {
+    this.toggled.update(set => {
+      const next = new Set(set);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
     });
   }
 
-  save() {
-    const d = this.editing(); if (!d || !d.name.trim()) return;
-    const req = this.toRequest(d);
-    const op = d.id ? this.api.updateAlert(d.id, req) : this.api.createAlert(req);
-    op.subscribe(() => { this.editing.set(null); this.preview.set(null); this.reload(); });
+  /** How long ago — "firing since 14:02 · 4 min" — for a group's row. */
+  groupSince(g: AlertGroupState): string {
+    if (g.state === 'Firing' && g.firingSince) return `firing since ${format(new Date(g.firingSince), 'HH:mm')} · ${this.fmtAgo(g.firingSince, false)}`;
+    if (g.state === 'Pending' && g.pendingSince) return `past the threshold for ${this.fmtAgo(g.pendingSince, false)}`;
+    if (g.value === null) return g.lastSeen ? `no data since ${format(new Date(g.lastSeen), 'HH:mm')}` : 'no data';
+    return '';
   }
 
-  sendTest() {
-    const d = this.editing(); if (!d) return;
-    if (!d.channels.length) { this.testStatus.set('Add a channel first'); return; }
-    this.testStatus.set('Sending…');
-    this.api.testAlert(this.toRequest(d)).subscribe({
-      next: r => { this.testStatus.set(`Test sent to ${r.sent} channel(s) — check they arrived`); this.cdr.markForCheck(); },
-      error: e => { this.testStatus.set(e?.error ?? 'Test failed'); this.cdr.markForCheck(); },
-    });
-  }
-
-  // ── Mapping ───────────────────────────────────────────────────────────────
-  private blankDraft(): RuleDraft {
-    return {
-      name: '', enabled: true, severity: 'Warning', source: 'Metric',
-      comparator: 'GreaterOrEqual', threshold: 1, windowSeconds: 300, forSeconds: 0, cooldownSeconds: 900, repeatSeconds: 0, escalateSeconds: 0,
-      filter: '', noData: false, metric: '', aggregation: 'quantile', quantile: 0.95,
-      service: '', traceMetric: 'ErrorRatePct', template: '', channels: [],
-    };
-  }
-  private fromRule(r: AlertRule): RuleDraft {
-    return {
-      id: r.id, name: r.name, enabled: r.enabled, severity: r.severity, source: r.source,
-      comparator: r.comparator, threshold: r.threshold,
-      windowSeconds: this.secs(r.window, 300), forSeconds: this.secs(r.for, 0), cooldownSeconds: this.secs(r.cooldown, 900),
-      repeatSeconds: this.secs(r.repeatInterval, 0), escalateSeconds: this.secs(r.escalateAfter, 0),
-      filter: r.filter ?? '', noData: r.noData, metric: r.metric ?? '', aggregation: r.aggregation ?? 'last',
-      quantile: r.quantile ?? 0.95, service: r.service ?? '', traceMetric: r.traceMetric, template: r.template ?? '',
-      channels: r.channels.map(c => this.channelToDraft(c)),
-    };
-  }
-  private toRequest(d: RuleDraft): AlertRuleUpsertRequest {
-    return {
-      id: d.id, name: d.name, enabled: d.enabled, severity: d.severity, source: d.source,
-      comparator: d.comparator, threshold: +d.threshold,
-      windowSeconds: +d.windowSeconds, forSeconds: +d.forSeconds, cooldownSeconds: +d.cooldownSeconds,
-      repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
-      filter: d.source === 'Log' ? d.filter : undefined,
-      noData: d.source === 'Log' ? d.noData : undefined,
-      metric: d.source === 'Metric' ? d.metric : undefined,
-      aggregation: d.source === 'Metric' ? d.aggregation : undefined,
-      quantile: d.source === 'Metric' && d.aggregation === 'quantile' ? +d.quantile : undefined,
-      service: d.source === 'Trace' ? d.service : undefined,
-      traceMetric: d.source === 'Trace' ? d.traceMetric : undefined,
-      template: d.template || undefined,
-      channels: d.channels.map(c => this.draftToChannel(c)),
-    };
-  }
-  private channelToDraft(c: any): ChannelDraft {
-    return {
-      type: c.type, url: c.url ?? '', host: c.host ?? '', port: c.port ?? 587, useSsl: c.useSsl ?? true,
-      username: c.username ?? '', password: c.password ?? '', from: c.from ?? '', to: c.to ?? '',
-      botToken: c.botToken ?? '', chatId: c.chatId ?? '',
-      webhookUrl: c.webhookUrl ?? '', routingKey: c.routingKey ?? '',
-      escalationOnly: c.escalationOnly ?? false, minSeverity: c.minSeverity ?? '',
-      steps: (c.steps ?? []).map((s: any) => ({
-        name: s.name ?? '', method: s.method ?? 'POST', url: s.url ?? '',
-        headers: (s.headers ?? []).map((h: any) => ({ key: h.key ?? '', value: h.value ?? '' })),
-        bodyType: s.bodyType ?? 'none', body: s.body ?? '',
-        extracts: (s.extracts ?? []).map((e: any) => ({ var: e.var ?? '', source: e.source ?? 'json', expr: e.expr ?? '' })),
-      })),
-      secrets: Object.entries(c.secrets ?? {}).map(([name, value]) => ({ name, value: value as string })),
-    };
-  }
-  private draftToChannel(c: ChannelDraft): AlertChannel {
-    const esc = { escalationOnly: c.escalationOnly, minSeverity: c.minSeverity || undefined };
-    switch (c.type) {
-      case 'webhook':   return { type: 'webhook', url: c.url, ...esc } as any;
-      case 'telegram':  return { type: 'telegram', botToken: c.botToken, chatId: c.chatId, ...esc } as any;
-      case 'slack':     return { type: 'slack', webhookUrl: c.webhookUrl, ...esc } as any;
-      case 'discord':   return { type: 'discord', webhookUrl: c.webhookUrl, ...esc } as any;
-      case 'teams':     return { type: 'teams', webhookUrl: c.webhookUrl, ...esc } as any;
-      case 'pagerduty': return { type: 'pagerduty', routingKey: c.routingKey, ...esc } as any;
-      case 'httpflow':  return { type: 'httpflow', ...esc,
-        steps: c.steps.map(s => ({
-          name: s.name, method: s.method, url: s.url,
-          headers: s.headers.filter(h => h.key.trim()),
-          bodyType: s.bodyType, body: s.body || undefined,
-          extracts: s.extracts.filter(e => e.var.trim()),
-        })),
-        secrets: Object.fromEntries(c.secrets.filter(x => x.name.trim()).map(x => [x.name.trim(), x.value])),
-      } as any;
-      default:          return { type: 'smtp', host: c.host, port: +c.port, useSsl: c.useSsl, username: c.username, password: c.password, from: c.from, to: c.to, ...esc } as any;
+  /** The rule's condition in the language of its source: `avg(Elapsed) where … by @service ≥ 50`. */
+  condition(r: AlertRule): { what: string; where: string | null; by: string | null } {
+    if (r.source === 'Log') {
+      const m = measureText(r.measure?.kind, r.measure?.property);
+      const by = r.groupBy?.length ? r.groupBy.join(', ') : null;
+      if (r.noData) return { what: 'count', where: r.filter || null, by };
+      return { what: m, where: r.filter || null, by };
     }
+    if (r.source === 'Metric') return { what: `${r.aggregation}(${r.metric})`, where: null, by: r.groupBy?.length ? r.groupBy.join(', ') : null };
+    return { what: `${r.service || '*'} · ${r.traceMetric}`, where: null, by: null };
+  }
+  condOp(r: AlertRule): string {
+    if (r.source === 'Log' && r.noData) return '< 1';
+    return `${this.comparators.find(x => x.v === r.comparator)?.label ?? r.comparator} ${this.fmtNum(r.threshold)}`;
   }
 
-  // ── HTTP-flow builder helpers ────────────────────────────────────────────────
-  private bumpEditing() { const d = this.editing(); if (d) this.editing.set({ ...d }); }
-  addStep(c: ChannelDraft)          { c.steps = [...c.steps, { name: '', method: 'POST', url: '', headers: [], bodyType: 'none', body: '', extracts: [] }]; this.bumpEditing(); }
-  removeStep(c: ChannelDraft, i: number) { c.steps = c.steps.filter((_, idx) => idx !== i); this.bumpEditing(); }
-  addHeader(s: StepDraft)           { s.headers = [...s.headers, { key: '', value: '' }]; this.bumpEditing(); }
-  removeHeader(s: StepDraft, i: number)  { s.headers = s.headers.filter((_, idx) => idx !== i); this.bumpEditing(); }
-  addExtract(s: StepDraft)          { s.extracts = [...s.extracts, { var: '', source: 'json', expr: '' }]; this.bumpEditing(); }
-  removeExtract(s: StepDraft, i: number) { s.extracts = s.extracts.filter((_, idx) => idx !== i); this.bumpEditing(); }
-  addSecret(c: ChannelDraft)        { c.secrets = [...c.secrets, { name: '', value: '' }]; this.bumpEditing(); }
-  removeSecret(c: ChannelDraft, i: number) { c.secrets = c.secrets.filter((_, idx) => idx !== i); this.bumpEditing(); }
-  secsOf(ts: string | undefined): number { return this.secs(ts, 0); }
-  private secs(ts: string | undefined, def: number): number {
-    if (!ts) return def;
-    // "hh:mm:ss" or "d.hh:mm:ss"
+  sevCls(s: AlertSeverity): string { return 'sev-' + s.toLowerCase(); }
+  secsOf(ts: string | undefined): number {
+    if (!ts) return 0;
     const m = ts.match(/(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})/);
-    if (!m) return def;
-    const d = +(m[1] ?? 0), h = +m[2], mi = +m[3], s = +m[4];
-    return d * 86400 + h * 3600 + mi * 60 + s;
+    return m ? +(m[1] ?? 0) * 86400 + +m[2] * 3600 + +m[3] * 60 + +m[4] : 0;
   }
 
   // ── Formatting ──────────────────────────────────────────────────────────────
@@ -394,15 +275,16 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     if (s % 60 === 0 && s >= 60) return s / 60 + 'm';
     return s + 's';
   }
-  fmtNum(v: number | null): string { return v == null ? '—' : (v === Math.floor(v) ? String(v) : v.toFixed(2)); }
+  fmtNum(v: number | null | undefined): string { return v == null ? '—' : (v === Math.floor(v) ? String(v) : v.toFixed(2)); }
   fmtTime(iso: string): string { return iso ? format(new Date(iso), 'dd/MM HH:mm:ss') : '—'; }
-  fmtAgo(iso?: string): string {
+  fmtAgo(iso?: string | null, suffix = true): string {
     if (!iso) return '—';
     const d = Date.now() - new Date(iso).getTime();
-    if (d < 60_000) return Math.round(d / 1000) + 's ago';
-    if (d < 3_600_000) return Math.round(d / 60_000) + 'm ago';
-    if (d < 86_400_000) return Math.round(d / 3_600_000) + 'h ago';
-    return Math.round(d / 86_400_000) + 'd ago';
+    const text = d < 60_000 ? Math.round(d / 1000) + 's'
+      : d < 3_600_000 ? Math.round(d / 60_000) + ' min'
+      : d < 86_400_000 ? Math.round(d / 3_600_000) + 'h'
+      : Math.round(d / 86_400_000) + 'd';
+    return suffix ? text + ' ago' : text;
   }
   sourceIcon(s: AlertSource): string { return s === 'Metric' ? 'chart-line' : s === 'Trace' ? 'git-branch' : 'scroll-text'; }
 }

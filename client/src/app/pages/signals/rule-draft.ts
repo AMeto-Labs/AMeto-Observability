@@ -1,0 +1,219 @@
+import {
+  AlertChannel, AlertComparator, AlertMeasureKind, AlertRule, AlertRuleUpsertRequest, AlertSeverity, AlertSource,
+  TraceMetricKind,
+} from '../../core/models/alert.model';
+
+/**
+ * A rule as the editor holds it, and the one place a rule becomes a request and back.
+ *
+ * <p>Every field of a rule travels through here, the ones the editor does not show included —
+ * a metric rule's labels and group-by, a webhook's headers. The page used to build a request
+ * from the fields its form had, and so a save, or the list's enable switch, quietly erased the
+ * rest: a webhook lost its <code>Authorization</code> header, a metric rule its label filters.</p>
+ */
+
+export type ChannelType = 'webhook' | 'smtp' | 'telegram' | 'slack' | 'discord' | 'teams' | 'pagerduty' | 'httpflow';
+
+export interface HeaderKV     { key: string; value: string; }
+export interface ExtractDraft { var: string; source: string; expr: string; }
+export interface StepDraft    { name: string; method: string; url: string; headers: HeaderKV[]; bodyType: string; body: string; extracts: ExtractDraft[]; }
+export interface SecretKV     { name: string; value: string; }
+
+export interface ChannelDraft {
+  type: ChannelType;
+  url: string;
+  /** Webhook headers; a stored value comes back masked and goes back masked, which keeps it. */
+  headers: HeaderKV[];
+  host: string; port: number; useSsl: boolean; username: string; password: string; from: string; to: string;
+  botToken: string; chatId: string;
+  webhookUrl: string; routingKey: string;
+  escalationOnly: boolean; minSeverity: string;
+  steps: StepDraft[]; secrets: SecretKV[];
+}
+
+export interface RuleDraft {
+  id?: string;
+  name: string;
+  enabled: boolean;
+  severity: AlertSeverity;
+  source: AlertSource;
+  comparator: AlertComparator;
+  threshold: number;
+  windowSeconds: number;
+  forSeconds: number;
+  cooldownSeconds: number;
+  repeatSeconds: number;
+  escalateSeconds: number;
+  // Log
+  filter: string;
+  noData: boolean;
+  measureKind: AlertMeasureKind;
+  measureProperty: string;
+  /** Log rules: the split keys. Metric rules: the label keys their series are grouped by. */
+  groupBy: string[];
+  perGroup: boolean;
+  maxGroups: number;
+  // Metric
+  metric: string;
+  aggregation: string;
+  quantile: number;
+  labels: Record<string, string> | null;
+  // Trace
+  service: string;
+  traceMetric: TraceMetricKind;
+  // Notification
+  template: string;
+  channels: ChannelDraft[];
+}
+
+export const DEFAULT_MAX_GROUPS = 20;
+export const MAX_GROUPS_LIMIT   = 100;
+
+export function blankDraft(): RuleDraft {
+  return {
+    name: '', enabled: true, severity: 'Warning', source: 'Log',
+    comparator: 'GreaterOrEqual', threshold: 1,
+    windowSeconds: 300, forSeconds: 0, cooldownSeconds: 900, repeatSeconds: 0, escalateSeconds: 0,
+    filter: '', noData: false, measureKind: 'Count', measureProperty: '',
+    groupBy: [], perGroup: true, maxGroups: DEFAULT_MAX_GROUPS,
+    metric: '', aggregation: 'quantile', quantile: 0.95, labels: null,
+    service: '', traceMetric: 'ErrorRatePct',
+    template: '', channels: [],
+  };
+}
+
+export function newChannel(type: ChannelType): ChannelDraft {
+  return {
+    type, url: '', headers: [], host: '', port: 587, useSsl: true, username: '', password: '', from: '', to: '',
+    botToken: '', chatId: '', webhookUrl: '', routingKey: '', escalationOnly: false, minSeverity: '', steps: [], secrets: [],
+  };
+}
+
+export function ruleToDraft(r: AlertRule): RuleDraft {
+  return {
+    id: r.id, name: r.name, enabled: r.enabled, severity: r.severity, source: r.source,
+    comparator: r.comparator, threshold: r.threshold,
+    windowSeconds: secondsOf(r.window, 300), forSeconds: secondsOf(r.for, 0), cooldownSeconds: secondsOf(r.cooldown, 900),
+    repeatSeconds: secondsOf(r.repeatInterval, 0), escalateSeconds: secondsOf(r.escalateAfter, 0),
+    filter: r.filter ?? '', noData: r.noData,
+    measureKind: r.measure?.kind ?? 'Count', measureProperty: r.measure?.property ?? '',
+    groupBy: [...(r.groupBy ?? [])],
+    // A rule saved before groups existed has none to split; a split is on by default for new ones.
+    perGroup: r.perGroup ?? false,
+    maxGroups: r.maxGroups ?? DEFAULT_MAX_GROUPS,
+    metric: r.metric ?? '', aggregation: r.aggregation ?? 'last', quantile: r.quantile ?? 0.95,
+    labels: r.labels ? { ...r.labels } : null,
+    service: r.service ?? '', traceMetric: r.traceMetric,
+    template: r.template ?? '',
+    channels: r.channels.map(channelToDraft),
+  };
+}
+
+/** A log rule that counts with no groups: sent with no measure, read the way every log rule was. */
+export function isPlainCount(d: RuleDraft): boolean {
+  return d.measureKind === 'Count' && !d.measureProperty.trim() && d.groupBy.length === 0;
+}
+
+export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
+  const log = d.source === 'Log';
+  return {
+    id: d.id, name: d.name, enabled: d.enabled, severity: d.severity, source: d.source,
+    comparator: d.comparator, threshold: +d.threshold,
+    windowSeconds: +d.windowSeconds, forSeconds: +d.forSeconds, cooldownSeconds: +d.cooldownSeconds,
+    repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
+    filter: log ? d.filter : undefined,
+    noData: log ? d.noData : undefined,
+    measure: log && !(d.measureKind === 'Count' && !d.measureProperty.trim())
+      ? { kind: d.measureKind, property: d.measureProperty.trim() || null }
+      : undefined,
+    groupBy: (log || d.source === 'Metric') && d.groupBy.length ? [...d.groupBy] : undefined,
+    perGroup: log && d.groupBy.length > 0 ? d.perGroup : undefined,
+    maxGroups: log && d.groupBy.length > 0 ? clampGroups(d.maxGroups) : undefined,
+    metric: d.source === 'Metric' ? d.metric : undefined,
+    aggregation: d.source === 'Metric' ? d.aggregation : undefined,
+    quantile: d.source === 'Metric' && d.aggregation === 'quantile' ? +d.quantile : undefined,
+    labels: d.source === 'Metric' && d.labels ? { ...d.labels } : undefined,
+    service: d.source === 'Trace' ? d.service : undefined,
+    traceMetric: d.source === 'Trace' ? d.traceMetric : undefined,
+    template: d.template || undefined,
+    channels: d.channels.map(draftToChannel),
+  };
+}
+
+/** A stored rule sent back whole — the list's enable switch changes one field and keeps the rest. */
+export function ruleToRequest(r: AlertRule): AlertRuleUpsertRequest {
+  return draftToRequest(ruleToDraft(r));
+}
+
+export function clampGroups(n: number): number {
+  return Math.min(MAX_GROUPS_LIMIT, Math.max(1, Math.round(+n || DEFAULT_MAX_GROUPS)));
+}
+
+/** "hh:mm:ss" or "d.hh:mm:ss" — a .NET TimeSpan as the API writes it — in seconds. */
+export function secondsOf(ts: string | undefined, fallback: number): number {
+  if (!ts) return fallback;
+  const m = ts.match(/(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return fallback;
+  return +(m[1] ?? 0) * 86400 + +m[2] * 3600 + +m[3] * 60 + +m[4];
+}
+
+function channelToDraft(c: AlertChannel): ChannelDraft {
+  const x = c as AlertChannel & Record<string, any>;
+  return {
+    type: x.type as ChannelType, url: x['url'] ?? '',
+    headers: Object.entries((x['headers'] as Record<string, string> | undefined) ?? {}).map(([key, value]) => ({ key, value })),
+    host: x['host'] ?? '', port: x['port'] ?? 587, useSsl: x['useSsl'] ?? true,
+    username: x['username'] ?? '', password: x['password'] ?? '', from: x['from'] ?? '', to: x['to'] ?? '',
+    botToken: x['botToken'] ?? '', chatId: x['chatId'] ?? '',
+    webhookUrl: x['webhookUrl'] ?? '', routingKey: x['routingKey'] ?? '',
+    escalationOnly: x['escalationOnly'] ?? false, minSeverity: x['minSeverity'] ?? '',
+    steps: ((x['steps'] as any[] | undefined) ?? []).map(s => ({
+      name: s.name ?? '', method: s.method ?? 'POST', url: s.url ?? '',
+      headers: (s.headers ?? []).map((h: any) => ({ key: h.key ?? '', value: h.value ?? '' })),
+      bodyType: s.bodyType ?? 'none', body: s.body ?? '',
+      extracts: (s.extracts ?? []).map((e: any) => ({ var: e.var ?? '', source: e.source ?? 'json', expr: e.expr ?? '' })),
+    })),
+    secrets: Object.entries((x['secrets'] as Record<string, string> | undefined) ?? {}).map(([name, value]) => ({ name, value })),
+  };
+}
+
+function draftToChannel(c: ChannelDraft): AlertChannel {
+  const esc = { escalationOnly: c.escalationOnly, minSeverity: c.minSeverity || undefined };
+  switch (c.type) {
+    case 'webhook': {
+      const headers = c.headers.filter(h => h.key.trim());
+      return {
+        type: 'webhook', url: c.url, ...esc,
+        headers: headers.length ? Object.fromEntries(headers.map(h => [h.key.trim(), h.value])) : undefined,
+      } as AlertChannel;
+    }
+    case 'telegram':  return { type: 'telegram', botToken: c.botToken, chatId: c.chatId, ...esc } as AlertChannel;
+    case 'slack':     return { type: 'slack', webhookUrl: c.webhookUrl, ...esc } as AlertChannel;
+    case 'discord':   return { type: 'discord', webhookUrl: c.webhookUrl, ...esc } as AlertChannel;
+    case 'teams':     return { type: 'teams', webhookUrl: c.webhookUrl, ...esc } as AlertChannel;
+    case 'pagerduty': return { type: 'pagerduty', routingKey: c.routingKey, ...esc } as AlertChannel;
+    case 'httpflow':  return {
+      type: 'httpflow', ...esc,
+      steps: c.steps.map(s => ({
+        name: s.name, method: s.method, url: s.url,
+        headers: s.headers.filter(h => h.key.trim()),
+        bodyType: s.bodyType, body: s.body || undefined,
+        extracts: s.extracts.filter(e => e.var.trim()),
+      })),
+      secrets: Object.fromEntries(c.secrets.filter(x => x.name.trim()).map(x => [x.name.trim(), x.value])),
+    } as AlertChannel;
+    default: return {
+      type: 'smtp', host: c.host, port: +c.port, useSsl: c.useSsl, username: c.username, password: c.password,
+      from: c.from, to: c.to, ...esc,
+    } as AlertChannel;
+  }
+}
+
+/** What a log rule computes, as the Logs page writes it: `count`, `avg(Elapsed)`. */
+export function measureText(kind: AlertMeasureKind | undefined, property: string | null | undefined): string {
+  switch (kind ?? 'Count') {
+    case 'Count':   return 'count';
+    case 'CountOf': return `count(${property ?? ''})`;
+    default:        return `${(kind ?? 'Count').toLowerCase()}(${property ?? ''})`;
+  }
+}

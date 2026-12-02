@@ -1,0 +1,32 @@
+<!-- The highlight overlay, the transparent textarea over it and, wider than a phone, the Ctrl+Space popup. -->
+<div class="filter-hl-wrap">
+  <div class="filter-hl" [innerHTML]="highlight()" aria-hidden="true"></div>
+  <textarea
+    #area
+    class="filter-input"
+    [attr.aria-label]="label()"
+    [attr.aria-invalid]="invalid() || null"
+    [placeholder]="placeholder()"
+    [rows]="rows()"
+    [attr.enterkeyhint]="phone() ? 'search' : null"
+    (input)="onInput($any($event.target).value)"
+    (keydown)="onKeydown($event)"
+    (focus)="onFocus()"
+    (blur)="onBlur()"
+    spellcheck="false"
+    autocomplete="off"
+    wrap="soft"></textarea>
+  @if (!phone() && open() && matches().length) {
+    <div class="suggest-pop" role="listbox" aria-label="Filter suggestions" (mousedown)="$event.preventDefault()">
+      @for (item of matches(); track item; let i = $index) {
+        <div
+          class="suggest-item"
+          role="option"
+          [class.active]="i === index()"
+          [attr.aria-selected]="i === index()"
+          (mouseenter)="index.set(i)"
+          (click)="applySuggestion(item)">{{ item }}</div>
+      }
+    </div>
+  }
+</div>

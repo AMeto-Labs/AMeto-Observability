@@ -1,0 +1,138 @@
+<div class="ch-hdr">
+  <div class="ch-add">
+    @for (t of types; track t.type) {
+      <button type="button" (click)="add(t.type)">+ {{ t.label }}</button>
+    }
+  </div>
+</div>
+<p class="ch-secret-hint">🔒 Secrets are encrypted at rest and never sent back. A masked field stays unchanged unless you type a new value.</p>
+
+@for (c of channels(); track $index) {
+  <div class="ch-card">
+    <div class="ch-card-hdr">
+      <span class="ch-type">{{ labelOf(c.type) }}</span>
+      <button type="button" class="ic danger" (click)="remove($index)" aria-label="Remove channel"><lucide-icon name="x" [size]="13" /></button>
+    </div>
+    @if (c.type === 'telegram') {
+      <input [(ngModel)]="c.botToken" type="password" placeholder="Bot token" aria-label="Bot token" spellcheck="false" autocomplete="off" />
+      <input [(ngModel)]="c.chatId" placeholder="Chat ID" aria-label="Chat ID" spellcheck="false" />
+    } @else if (c.type === 'webhook') {
+      <input [(ngModel)]="c.url" placeholder="https://hooks.example.com/..." aria-label="Webhook URL" spellcheck="false" />
+      <div class="hf-block">
+        <span class="hf-lbl">Headers</span>
+        @for (h of c.headers; track $index) {
+          <div class="hf-row">
+            <input class="hf-k" [(ngModel)]="h.key" placeholder="Authorization" aria-label="Header name" spellcheck="false" />
+            <input class="hf-v" [(ngModel)]="h.value" type="password" placeholder="value" aria-label="Header value" spellcheck="false" autocomplete="off" />
+            <button type="button" class="ic danger" (click)="removeHeader(c, $index)" aria-label="Remove header"><lucide-icon name="x" [size]="12" /></button>
+          </div>
+        }
+        <button type="button" class="hf-add" (click)="addHeader(c)">+ header</button>
+      </div>
+    } @else if (c.type === 'slack') {
+      <input [(ngModel)]="c.webhookUrl" type="password" placeholder="Slack incoming webhook URL" aria-label="Slack webhook URL" spellcheck="false" autocomplete="off" />
+    } @else if (c.type === 'discord') {
+      <input [(ngModel)]="c.webhookUrl" type="password" placeholder="Discord webhook URL" aria-label="Discord webhook URL" spellcheck="false" autocomplete="off" />
+    } @else if (c.type === 'teams') {
+      <input [(ngModel)]="c.webhookUrl" type="password" placeholder="Teams incoming webhook URL" aria-label="Teams webhook URL" spellcheck="false" autocomplete="off" />
+    } @else if (c.type === 'pagerduty') {
+      <input [(ngModel)]="c.routingKey" type="password" placeholder="PagerDuty routing key (integration key)" aria-label="PagerDuty routing key" spellcheck="false" autocomplete="off" />
+    } @else if (c.type === 'httpflow') {
+      <div class="hf">
+        <div class="hf-block">
+          <span class="hf-lbl">Secret variables</span>
+          @for (sv of c.secrets; track $index) {
+            <div class="hf-row">
+              <input class="hf-k" [(ngModel)]="sv.name" placeholder="name" aria-label="Secret name" spellcheck="false" />
+              <input class="hf-v" [(ngModel)]="sv.value" type="password" placeholder="value" aria-label="Secret value" spellcheck="false" autocomplete="off" />
+              <button type="button" class="ic danger" (click)="removeSecret(c, $index)" aria-label="Remove secret"><lucide-icon name="x" [size]="12" /></button>
+            </div>
+          }
+          <button type="button" class="hf-add" (click)="addSecret(c)">+ secret</button>
+        </div>
+
+        @for (s of c.steps; track $index) {
+          <div class="hf-step">
+            <div class="hf-step-hdr">
+              <span class="hf-step-n">Step {{ $index + 1 }}</span>
+              <input class="hf-name" [(ngModel)]="s.name" placeholder="label (optional)" aria-label="Step label" spellcheck="false" />
+              <button type="button" class="ic danger" (click)="removeStep(c, $index)" aria-label="Remove step"><lucide-icon name="x" [size]="12" /></button>
+            </div>
+            <div class="hf-req">
+              <select class="hf-method" [(ngModel)]="s.method" aria-label="Method">
+                <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option>
+              </select>
+              <input class="hf-url" [(ngModel)]="s.url" placeholder="https://host/path" aria-label="URL" spellcheck="false" />
+            </div>
+
+            <div class="hf-block">
+              <span class="hf-lbl">Headers</span>
+              @for (h of s.headers; track $index) {
+                <div class="hf-row">
+                  <input class="hf-k" [(ngModel)]="h.key" placeholder="key" aria-label="Header name" spellcheck="false" />
+                  <input class="hf-v" [(ngModel)]="h.value" placeholder="value" aria-label="Header value" spellcheck="false" />
+                  <button type="button" class="ic danger" (click)="removeStepHeader(s, $index)" aria-label="Remove header"><lucide-icon name="x" [size]="12" /></button>
+                </div>
+              }
+              <button type="button" class="hf-add" (click)="addStepHeader(s)">+ header</button>
+            </div>
+
+            <div class="hf-block">
+              <span class="hf-lbl">Body
+                <select class="hf-inline" [(ngModel)]="s.bodyType" aria-label="Body type">
+                  <option value="none">none</option><option value="json">json</option><option value="text">text</option><option value="form">form</option><option value="xml">xml</option>
+                </select>
+              </span>
+              @if (s.bodyType !== 'none') {
+                <textarea class="hf-body" [(ngModel)]="s.body" rows="2" spellcheck="false" placeholder="request body" aria-label="Request body"></textarea>
+              }
+            </div>
+
+            <div class="hf-block">
+              <span class="hf-lbl">Save response to variable</span>
+              @for (e of s.extracts; track $index) {
+                <div class="hf-row">
+                  <input class="hf-var" [(ngModel)]="e.var" placeholder="var" aria-label="Variable" spellcheck="false" />
+                  <select class="hf-src" [(ngModel)]="e.source" aria-label="Source">
+                    <option value="json">JSONPath</option><option value="xml">XPath</option><option value="header">header</option><option value="regex">regex</option><option value="status">status</option>
+                  </select>
+                  <input class="hf-expr" [(ngModel)]="e.expr" placeholder="$.access_token" aria-label="Expression" spellcheck="false" />
+                  <button type="button" class="ic danger" (click)="removeExtract(s, $index)" aria-label="Remove extract"><lucide-icon name="x" [size]="12" /></button>
+                </div>
+              }
+              <button type="button" class="hf-add" (click)="addExtract(s)">+ extract</button>
+            </div>
+          </div>
+        }
+        <button type="button" class="hf-addstep" (click)="addStep(c)"><lucide-icon name="plus" [size]="12" /> Add step</button>
+        <p class="hf-vars">{{ hfVarsHint }}</p>
+      </div>
+    } @else {
+      <div class="fld-row">
+        <input [(ngModel)]="c.host" placeholder="smtp.host" aria-label="SMTP host" />
+        <input type="number" [(ngModel)]="c.port" placeholder="587" aria-label="SMTP port" style="width:80px" />
+      </div>
+      <div class="fld-row">
+        <input [(ngModel)]="c.from" placeholder="from@x.com" aria-label="From" />
+        <input [(ngModel)]="c.to" placeholder="to@x.com" aria-label="To" />
+      </div>
+      <div class="fld-row">
+        <input [(ngModel)]="c.username" placeholder="username" aria-label="SMTP user" />
+        <input [(ngModel)]="c.password" type="password" placeholder="password" aria-label="SMTP password" />
+      </div>
+    }
+    <div class="ch-routing">
+      <label class="ch-fld"><span>fires when</span>
+        <select [(ngModel)]="c.minSeverity" title="Only fire this channel when the rule's severity is at least this">
+          <option value="">any severity</option>
+          <option value="Info">≥ Info</option>
+          <option value="Warning">≥ Warning</option>
+          <option value="Critical">≥ Critical</option>
+        </select>
+      </label>
+      <label class="ch-esc" title="Only notify this channel when the alert escalates (unacknowledged past the escalate-after time)">
+        <input type="checkbox" [(ngModel)]="c.escalationOnly"> escalation only
+      </label>
+    </div>
+  </div>
+}

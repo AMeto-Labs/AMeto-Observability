@@ -1,0 +1,94 @@
+/* The Logs page's filter field — moved here from the toolbar unchanged, so the toolbar and the
+   alert rule editor draw one field. The frame around it (border, icon, clear button) is the host's. */
+
+/* ── Filter highlight overlay ────────────────────────────────────── */
+.filter-hl-wrap {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+  display: block;
+  font-family: var(--font-code);
+  font-size: var(--log-font-size);
+  line-height: var(--log-line-height);
+  letter-spacing: var(--log-letter-spacing);
+  font-variant-ligatures: none;
+  font-feature-settings: normal;
+  text-rendering: optimizeLegibility;
+}
+.filter-hl {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+  padding: 0;
+  margin: 0;
+  font-size: inherit;
+  font-family: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  line-height: var(--lh-ui);
+}
+
+/* Token colours */
+.filter-hl ::ng-deep .fh-str   { color: var(--lvl-i);      }
+.filter-hl ::ng-deep .fh-kw    { color: var(--accent);      }
+.filter-hl ::ng-deep .fh-op    { color: var(--txt-dim);     }
+.filter-hl ::ng-deep .fh-num   { color: var(--lvl-w);       }
+.filter-hl ::ng-deep .fh-paren { color: var(--txt-muted);   }
+/* No font-weight here: the highlight div and the transparent textarea must stay
+   glyph-for-glyph identical. The expression is set in --font-code (IBM Plex Mono), whose
+   advance does not change with weight, but only its 400 ships, so a heavier run would be
+   a synthesized bold. Identifiers are set apart by colour alone. */
+.filter-hl ::ng-deep .fh-ident { color: var(--txt); }
+
+.filter-input {
+  position: relative;
+  display: block;
+  width: 100%;
+  background: none;
+  border: none;
+  outline: none;
+  padding: 0;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  font: inherit;
+  line-height: var(--lh-ui);
+  color: transparent;
+  caret-color: var(--accent);
+  min-width: 0;
+}
+.filter-input::placeholder { color: var(--txt-dim); }
+
+/* ── Filter autocomplete popup ──────────────────────────────────── */
+.suggest-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 220px;
+  max-width: 420px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--surface-up);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  z-index: 50;
+  font-family: var(--font-code);
+  font-size: var(--fs-sm);
+}
+.suggest-item {
+  padding: 3px 10px;
+  color: var(--txt);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.suggest-item.active,
+.suggest-item:hover { background: var(--accent-bg); }
