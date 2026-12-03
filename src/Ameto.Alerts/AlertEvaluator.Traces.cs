@@ -25,11 +25,13 @@ public sealed partial class AlertEvaluator
     private BuiltTraceQuery TraceQueryOf(AlertRule rule)
     {
         if (_traceQueries.Count >= MaxCachedShapes) _traceQueries.Clear();
-        return _traceQueries.GetOrAdd(GroupDefinition(rule), static (_, r) =>
-            AlertTraceQuery.TryBuild(r.Filter, r.Measure, r.GroupBy, out var q, out var error, out _)
-                ? new BuiltTraceQuery(q, null)
-                : new BuiltTraceQuery(null, error), rule);
+        return _traceQueries.GetOrAdd(GroupDefinition(rule), static (_, r) => BuildTraceQuery(r), rule);
     }
+
+    private static BuiltTraceQuery BuildTraceQuery(AlertRule rule) =>
+        AlertTraceQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var query, out var error, out _)
+            ? new BuiltTraceQuery(query, null)
+            : new BuiltTraceQuery(null, error);
 
     /// <summary>
     /// Where a trace rule's numbers come from — what its read does, so the editor can say so before

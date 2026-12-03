@@ -127,6 +127,15 @@ public sealed partial class AlertEvaluator
     public static double RuleValue(AlertRule rule, AlertReading reading) => ValueOf(rule, reading);
 
     /// <summary>
+    /// The value a preview shows for one group the window held: what a check acts on for it
+    /// (<see cref="GroupValue"/>) — NaN where a partial read cannot decide, as <see cref="RuleValue"/>
+    /// is for the rule. A group's p95 over the newest spans of a window that held more is no
+    /// verdict, and is not shown as one.
+    /// </summary>
+    public static double GroupCheckValue(AlertRule rule, AlertReading reading, double read) =>
+        GroupValue(rule, reading, rule.CountsEvents, here: true, read);
+
+    /// <summary>
     /// The one value a rule that is not split compares: the legacy roads' only value, or the worst
     /// group of a reading by groups (<see cref="AlertRule.ReadsGroups"/>). NaN when there is nothing
     /// to decide on — no finite value, or a partial read that cannot decide the rule
@@ -732,16 +741,18 @@ public sealed partial class AlertEvaluator
             var (at, r) = readings[i];
             if (r.Partial) partialReason ??= r.PartialReason;
 
-            double w = rule.ReadsGroups ? r.Worst(rule) : r.Values.Count > 0 ? r.Values[0].Value : double.NaN;
-            if (double.IsNaN(w) && rule.ReadsGroups && isCount && r.Values.Count == 0) w = 0;
-            worst[i] = w;
+            // What a check would have compared, as the preview's "now": a read that stopped at its
+            // limit draws a count's floor where the floor decides, and nothing for a measure it cannot
+            // decide — no line, no peak, no part of the median or of the threshold suggested from it.
+            worst[i] = ValueOf(rule, r);
 
             foreach (var v in r.Values)
             {
-                if (!double.IsFinite(v.Value)) continue;
+                double value = GroupValue(rule, r, isCount, here: true, v.Value);
+                if (!double.IsFinite(value)) continue;
                 if (!byGroup.TryGetValue(v.Group.Id, out var known)
-                    || (rule.FiresAbove ? v.Value > known.Peak : v.Value < known.Peak))
-                    byGroup[v.Group.Id] = (v.Group, v.Value);
+                    || (rule.FiresAbove ? value > known.Peak : value < known.Peak))
+                    byGroup[v.Group.Id] = (v.Group, value);
             }
 
             if (rule.IsPerGroup)
@@ -752,7 +763,7 @@ public sealed partial class AlertEvaluator
             }
             else
             {
-                double value = ValueOf(rule, r);
+                double value = worst[i];
                 if (!double.IsNaN(value))
                 {
                     var o = Step(rule, st, value, at, previous ?? at);
@@ -776,10 +787,14 @@ public sealed partial class AlertEvaluator
             var values = new double?[drawn.Count];
             for (int k = 0; k < drawn.Count; k++)
             {
-                double? v = null;
+                bool here = false;
+                double read = double.NaN;
                 foreach (var gv in r.Values)
-                    if (gv.Group.Id == drawn[k].Id) { v = double.IsFinite(gv.Value) ? gv.Value : null; break; }
-                values[k] = v ?? (isCount && rule.ReadsGroups && !r.Partial ? 0 : null);
+                    if (gv.Group.Id == drawn[k].Id) { here = true; read = gv.Value; break; }
+                // As a check reads the group: one the window did not hold is at 0 for a count read
+                // whole, and has no value where a partial read cannot decide.
+                double value = GroupValue(rule, r, isCount, here, read);
+                values[k] = double.IsFinite(value) ? value : null;
             }
             points.Add(new AlertBacktestPoint
             {

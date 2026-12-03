@@ -223,18 +223,22 @@ public static class AlertEndpointMapper
             // The groups of a rule that reads them: a log or TraceQL rule with keys, a metric rule split by its labels.
             if (rule.GroupBy is { Length: > 0 } && (rule.IsLogAggregation || rule.IsTraceQuery || rule.IsPerGroup))
             {
-                answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select(g => new
+                // Each group as a check acts on it, as `value` is for the rule: a read that stopped
+                // short of the window has a count's floor where the floor decides, and no value where
+                // it cannot decide — the newest spans' p95 is no group's p95, nor past anything.
+                var acted = reading.Values.Select(g => AlertEvaluator.GroupCheckValue(rule, reading, g.Value)).ToArray();
+                answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select((g, i) => new
                 {
                     id        = g.Group.Id,
                     key       = g.Group.Parts,
                     label     = g.Group.Label,
-                    value     = double.IsFinite(g.Value) ? g.Value : (double?)null,
-                    wouldFire = double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold),
+                    value     = double.IsFinite(acted[i]) ? acted[i] : (double?)null,
+                    wouldFire = double.IsFinite(acted[i]) && Compare(acted[i], rule.EffectiveComparator, rule.EffectiveThreshold),
                 }).ToArray();
                 answer["groupsFound"] = reading.GroupsFound;
                 // Of ALL the groups found, not only the ones listed: "3 of 40 past the threshold".
-                answer["groupsPast"]  = reading.Values.Count(g =>
-                    double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold));
+                answer["groupsPast"]  = acted.Count(v =>
+                    double.IsFinite(v) && Compare(v, rule.EffectiveComparator, rule.EffectiveThreshold));
             }
             if (rule.IsLogAggregation)
             {

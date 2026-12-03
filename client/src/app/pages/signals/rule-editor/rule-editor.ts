@@ -12,8 +12,8 @@ import { ViewPermission } from '../../../core/models/auth.model';
 import { MetricCatalogDto } from '../../../core/models/metric.model';
 import { MayLeave } from '../../../core/guards/may-leave.guard';
 import {
-  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewResult, AlertReadRoad, AlertRuleError, AlertRuleUpsertRequest,
-  AlertSeverity, AlertSource, PreviewRange, TraceMetricKind,
+  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewHistory, AlertPreviewResult, AlertReadRoad, AlertRuleError,
+  AlertRuleUpsertRequest, AlertSeverity, AlertSource, PreviewRange, TraceMetricKind,
 } from '../../../core/models/alert.model';
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
@@ -65,6 +65,9 @@ const OPPOSITE: Record<AlertComparator, AlertComparator> = {
 const LEGACY_MEASURE: Record<TraceMetricKind, AlertMeasureKind> = {
   ErrorRatePct: 'ErrorRate', P50Ms: 'P50', P95Ms: 'P95', P99Ms: 'P99', AvgDurationMs: 'Avg', SpanCount: 'Count',
 };
+
+/** A history range, in seconds. */
+const RANGE_SECONDS: Record<PreviewRange, number> = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
 
 /** The durations the condition offers, in seconds. */
 const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
@@ -582,6 +585,12 @@ export class RuleEditorComponent implements MayLeave {
   }
 
   verdict(p: AlertPreviewResult): string { return previewVerdict(p); }
+  /**
+   * The history read every window of its range — so a partial one had windows read in part, not a
+   * budget that ran out before the oldest. A range that is not a whole number of steps is read to
+   * its last whole step, and says how much it covered, as one cut short does.
+   */
+  readWhole(h: AlertPreviewHistory): boolean { return h.coveredSeconds >= RANGE_SECONDS[h.range]; }
 
   // ── Saving ──────────────────────────────────────────────────────────────────
 

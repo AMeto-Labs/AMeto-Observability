@@ -12,6 +12,13 @@ describe('alert preview verdict', () => {
     expect(previewVerdict({ value: null, threshold: 5, wouldFire: false })).toBe('no data');
   });
 
+  it('is "no verdict" when a read that stopped short of the window cannot decide', () => {
+    // A p95 of the newest spans, a count's floor that proves nothing: the window was not empty.
+    expect(previewVerdict({ value: null, threshold: 5, wouldFire: false, partial: true })).toBe('no verdict');
+    // A floor that decides is a value, as any other.
+    expect(previewVerdict({ value: 9, threshold: 5, wouldFire: true, partial: true })).toBe('WOULD FIRE');
+  });
+
   it('is the server verdict for a value, as before', () => {
     expect(previewVerdict({ value: 3, threshold: 5, wouldFire: true })).toBe('WOULD FIRE');
     expect(previewVerdict({ value: 7, threshold: 5, wouldFire: false })).toBe('ok');

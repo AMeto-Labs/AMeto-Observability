@@ -404,13 +404,17 @@
                 <div class="tile"><span class="hint">Would have fired</span><b>{{ h.firings }} {{ h.firings === 1 ? 'time' : 'times' }}</b></div>
                 <div class="tile"><span class="hint">Firing in total</span><b>{{ h.firingSeconds ? fmtDuration(h.firingSeconds) : '—' }}</b></div>
                 <div class="tile"><span class="hint">Past the threshold now</span>
-                  <b>@if (p.groups) { {{ pastNow() }} of {{ p.groupsFound }} } @else { {{ p.wouldFire ? 'yes' : 'no' }} }</b></div>
+                  <b>@if (p.value == null && p.partial) { no verdict } @else if (p.groups) { {{ pastNow() }} of {{ p.groupsFound }} } @else { {{ p.wouldFire ? 'yes' : 'no' }} }</b></div>
               </div>
               <p class="field-msg note"><lucide-icon name="info" [size]="12" />
                 Checked every {{ fmtDuration(h.stepSeconds) }} — {{ h.points.length }} points, each read exactly as a check reads it.
                 A spike shorter than that may be missed.</p>
               @if (h.partial) {
-                <p class="field-msg warn">Covered {{ fmtSpan(h.coveredSeconds) }} of {{ h.range }} — {{ h.partialReason }}.</p>
+                @if (readWhole(h)) {
+                  <p class="field-msg warn history-part">Every window was read, some in part — {{ h.partialReason }}: a point there shows only what a check could decide.</p>
+                } @else {
+                  <p class="field-msg warn history-part">Covered {{ fmtSpan(h.coveredSeconds) }} of {{ h.range }} — {{ h.partialReason }}.</p>
+                }
               }
               @if (h.median != null) {
                 <div class="suggest-row">

@@ -42,13 +42,14 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
     }
 
-    /// <summary><paramref name="count"/> spans of a service in the last minutes, in this host's own trace store.</summary>
-    private async Task SeedSpans(string service, int count, string name = "GET /x", bool error = false, int durationMs = 5, string? route = null)
+    /// <summary><paramref name="count"/> spans of a service, <paramref name="agoSeconds"/> old, in this host's own trace store.</summary>
+    private async Task SeedSpans(
+        string service, int count, string name = "GET /x", bool error = false, int durationMs = 5, string? route = null, int agoSeconds = 60)
     {
         var engine = _factory.Services.GetRequiredService<TraceStorageEngine>();
         await engine.ColdLoadCompleted.WaitAsync(Patience);
         byte[] attrs = route is null ? [] : Blob(("http.route", route));
-        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000L) * 1_000_000L;
+        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - agoSeconds * 1_000L) * 1_000_000L;
         for (int i = 0; i < count; i++)
         {
             ulong id = (ulong)Interlocked.Increment(ref _nextId);
@@ -281,6 +282,71 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         });
         Assert.Equal(JsonValueKind.Null, rate.GetProperty("value").ValueKind);   // the newest spans' rate is not the window's
         Assert.False(rate.GetProperty("wouldFire").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_read_stopped_at_its_limit_shows_its_groups_and_its_history_as_a_check_acts_on_them()
+    {
+        // The newest 10-minute window: two routes, 12 000 spans of 600 ms — a read of it stops at its
+        // newest 10 000, both routes among them. 20 minutes back: 100 spans of /a, 300 ms, read whole.
+        await SeedSpans("pv-capped", 6_000, name: "GET /a", error: true, durationMs: 600, route: "/a");
+        await SeedSpans("pv-capped", 6_000, name: "GET /b", error: true, durationMs: 600, route: "/b");
+        await SeedSpans("pv-capped", 100, name: "GET /a", error: true, durationMs: 300, route: "/a", agoSeconds: 1_500);
+
+        async Task<JsonElement> Preview(string kind, double threshold)
+        {
+            var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
+            {
+                source = "Trace", filter = "{ service = \"pv-capped\" }", measure = new { kind },
+                groupBy = new[] { ".http.route" }, perGroup = true, threshold, windowSeconds = 600, range = "1h",
+            });
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal(AlertEvaluator.MaxTraceSpans, body.GetProperty("spansRead").GetInt32());
+            Assert.Equal(2, body.GetProperty("groups").GetArrayLength());
+            return body;
+        }
+        static JsonElement Newest(JsonElement p) => p.GetProperty("history").GetProperty("points").EnumerateArray().Last();
+        static string[] Drawn(JsonElement p) =>
+            p.GetProperty("history").GetProperty("groups").EnumerateArray().Select(g => g.GetProperty("label").GetString()!).ToArray();
+
+        // The newest spans' p95 is no route's p95: no value and past nothing — now, and in the history,
+        // which neither draws it nor makes a peak, a median or a threshold of it. The older window, read
+        // whole, is a value: /a's p95 there (about 490 ms, where the newest spans' is about 975).
+        var p95 = await Preview("p95", 1.0);
+        Assert.Equal(JsonValueKind.Null, p95.GetProperty("value").ValueKind);
+        Assert.All(p95.GetProperty("groups").EnumerateArray(), g =>
+        {
+            Assert.Equal(JsonValueKind.Null, g.GetProperty("value").ValueKind);
+            Assert.False(g.GetProperty("wouldFire").GetBoolean());
+        });
+        Assert.Equal(0, p95.GetProperty("groupsPast").GetInt32());
+        Assert.Equal(["/a"], Drawn(p95));
+        Assert.Equal(JsonValueKind.Null, Newest(p95).GetProperty("value").ValueKind);
+        Assert.Equal(JsonValueKind.Null, Assert.Single(Newest(p95).GetProperty("groups").EnumerateArray()).ValueKind);
+        Assert.InRange(p95.GetProperty("history").GetProperty("peak").GetDouble(), 250, 500);
+        Assert.Equal(1, p95.GetProperty("history").GetProperty("firings").GetInt32());   // the older window's /a; the newest decides nothing
+
+        // A count's floor past "> 1000" proves the breach: each route's floor is shown, and past.
+        var past = await Preview("count", 1000.0);
+        Assert.All(past.GetProperty("groups").EnumerateArray(), g =>
+        {
+            Assert.InRange(g.GetProperty("value").GetDouble(), 4_000, 6_000);
+            Assert.True(g.GetProperty("wouldFire").GetBoolean());
+        });
+        Assert.Equal(2, past.GetProperty("groupsPast").GetInt32());
+        Assert.InRange(Newest(past).GetProperty("value").GetDouble(), 5_000, 6_000);
+        Assert.All(Newest(past).GetProperty("groups").EnumerateArray(), v => Assert.InRange(v.GetDouble(), 4_000, 6_000));
+
+        // Under "> 7000" a floor proves nothing — the 2 000 spans not read may hold the rest. The older
+        // window's 100 are the history's peak; the floors near 6 000 are not drawn.
+        var unproven = await Preview("count", 7000.0);
+        Assert.Equal(JsonValueKind.Null, unproven.GetProperty("value").ValueKind);
+        Assert.All(unproven.GetProperty("groups").EnumerateArray(), g => Assert.Equal(JsonValueKind.Null, g.GetProperty("value").ValueKind));
+        Assert.Equal(0, unproven.GetProperty("groupsPast").GetInt32());
+        Assert.Equal(["/a"], Drawn(unproven));
+        Assert.Equal(JsonValueKind.Null, Newest(unproven).GetProperty("value").ValueKind);
+        Assert.Equal(JsonValueKind.Null, Assert.Single(Newest(unproven).GetProperty("groups").EnumerateArray()).ValueKind);
+        Assert.Equal(100, unproven.GetProperty("history").GetProperty("peak").GetDouble());
     }
 
     [Fact]

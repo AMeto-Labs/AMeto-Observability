@@ -189,12 +189,14 @@ export function definitionOnly(req: AlertRuleUpsertRequest): AlertRuleUpsertRequ
 }
 
 /**
- * The preview's verdict. A `null` value means the window holds no finite value (every point NaN or
- * infinite, #92): the server evaluates nothing and leaves the rule's state alone, so the preview
- * claims no verdict either — "ok" there read as "this rule would resolve".
+ * The preview's verdict. A `null` value means there is nothing to decide on: the window holds no
+ * finite value (every point NaN or infinite, #92) — "no data" — or a read that stopped short of
+ * the window cannot decide the rule — a percentile of its newest spans, a count's floor that
+ * proves nothing — "no verdict". Either way the server evaluates nothing and leaves the rule's
+ * state alone, so the preview claims no verdict either — "ok" there read as "this rule would resolve".
  */
 export function previewVerdict(p: AlertPreviewResult): string {
-  return p.value == null ? 'no data' : p.wouldFire ? 'WOULD FIRE' : 'ok';
+  return p.value == null ? (p.partial ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
 }
 
 /**

@@ -173,7 +173,53 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect(previews.at(-1)!.measure).toEqual({ kind: 'ErrorRate', property: null });
     expect(line()).toContain('decides nothing: no verdict');
-    expect(text(el.querySelector('.pv-now'))).toContain('→ no data');
+    expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');
+  });
+
+  it('shows a read stopped at its span limit as a check acts on it: no group past, a history read in part', () => {
+    const reason = 'only the newest 10,000 spans of the window were read';
+    const history = (coveredSeconds: number, partialReason: string): AlertPreviewResult['history'] => ({
+      range: '24h', stepSeconds: 600, points: [], groups: [], firings: 0, firingSeconds: 0,
+      coveredSeconds, partial: true, partialReason, busy: false, median: null, p95: null, peak: null,
+    });
+    // As the server answers a p95 split by route over a window that held more than it read.
+    let answer: AlertPreviewResult = {
+      value: null, threshold: 500, wouldFire: false, road: 'spans', scanned: 10_000, spansRead: 10_000,
+      partial: true, partialReason: reason,
+      groups: [
+        { id: 'a', key: ['/a'], label: '/a', value: null, wouldFire: false },
+        { id: 'b', key: ['/b'], label: '/b', value: null, wouldFire: false },
+      ],
+      groupsFound: 2, groupsPast: 0, history: history(86_400, reason),
+    };
+    const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' }, { api: {
+      previewAlert: (req: AlertRuleUpsertRequest) => { previews.push(req); return of(answer); },
+    } });
+    fixture.detectChanges();
+    const tile = () => text([...el.querySelectorAll('.tile')].find(t => t.textContent?.includes('Past the threshold now')));
+
+    expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');
+    expect(tile()).toBe('Past the threshold now no verdict');
+    expect([...el.querySelectorAll('.groups .g-row:not(.g-hdr)')].map(r => [text(r.querySelector('.g-key')), text(r.querySelector('.num-col'))]))
+      .toEqual([['/a', '—'], ['/b', '—']]);
+    expect(el.querySelectorAll('.groups .pill.bad').length).toBe(0);
+    // Every window of the range was read: the history was not cut short, some windows were read in part.
+    expect(text(el.querySelector('.history-part'))).toBe(
+      `Every window was read, some in part — ${reason}: a point there shows only what a check could decide.`);
+
+    // A budget that ran out before the oldest window: how much of the range was read.
+    answer = { ...answer, history: history(7_200, 'the search budget ran out') };
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(text(el.querySelector('.history-part'))).toBe('Covered 2 h of 24h — the search budget ran out.');
+
+    // A count's floor past the threshold decides: its groups are past, as the server counted them.
+    answer = { ...answer, value: 6_000, wouldFire: true, groupsPast: 1,
+      groups: [{ id: 'a', key: ['/a'], label: '/a', value: 6_000, wouldFire: true }, { id: 'b', key: ['/b'], label: '/b', value: null, wouldFire: false }] };
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(tile()).toBe('Past the threshold now 1 of 2');
+    expect(el.querySelectorAll('.groups .pill.bad').length).toBe(1);
   });
 
   // ── A trace rule saved before TraceQL rules ───────────────────────────────────
