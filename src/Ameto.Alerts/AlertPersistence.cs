@@ -33,8 +33,8 @@ public sealed class AlertPersistence
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO alert_history (rule_id, rule_name, severity, state, value, threshold, at_ticks)
-                VALUES (@id, @name, @sev, @state, @val, @thr, @at)
+                INSERT INTO alert_history (rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label)
+                VALUES (@id, @name, @sev, @state, @val, @thr, @at, @gid, @glabel)
                 """;
             cmd.Parameters.AddWithValue("@id",   e.RuleId);
             cmd.Parameters.AddWithValue("@name", e.RuleName);
@@ -43,6 +43,8 @@ public sealed class AlertPersistence
             cmd.Parameters.AddWithValue("@val",  e.Value);
             cmd.Parameters.AddWithValue("@thr",  e.Threshold);
             cmd.Parameters.AddWithValue("@at",   e.At.UtcTicks);
+            cmd.Parameters.AddWithValue("@gid",    (object?)e.GroupId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@glabel", (object?)e.Group ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert history"); }
@@ -55,7 +57,7 @@ public sealed class AlertPersistence
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT rule_id, rule_name, severity, state, value, threshold, at_ticks FROM alert_history ORDER BY at_ticks DESC LIMIT @n";
+            cmd.CommandText = "SELECT rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label FROM alert_history ORDER BY at_ticks DESC LIMIT @n";
             cmd.Parameters.AddWithValue("@n", limit);
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -65,6 +67,8 @@ public sealed class AlertPersistence
                     Severity = (AlertSeverity)r.GetInt32(2), State = (AlertState)r.GetInt32(3),
                     Value = r.GetDouble(4), Threshold = r.GetDouble(5),
                     At = new DateTimeOffset(r.GetInt64(6), TimeSpan.Zero),
+                    GroupId = r.IsDBNull(7) ? null : r.GetString(7),
+                    Group   = r.IsDBNull(8) ? null : r.GetString(8),
                 });
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load alert history"); }
@@ -94,16 +98,19 @@ public sealed class AlertPersistence
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO alert_silences (id, rule_id, reason, until_ticks, created_ticks)
-                VALUES (@id, @rid, @reason, @until, @created)
+                INSERT INTO alert_silences (id, rule_id, reason, until_ticks, created_ticks, group_id, group_label)
+                VALUES (@id, @rid, @reason, @until, @created, @gid, @glabel)
                 ON CONFLICT(id) DO UPDATE SET rule_id=excluded.rule_id, reason=excluded.reason,
-                    until_ticks=excluded.until_ticks, created_ticks=excluded.created_ticks
+                    until_ticks=excluded.until_ticks, created_ticks=excluded.created_ticks,
+                    group_id=excluded.group_id, group_label=excluded.group_label
                 """;
             cmd.Parameters.AddWithValue("@id",      s.Id);
             cmd.Parameters.AddWithValue("@rid",     s.RuleId);
             cmd.Parameters.AddWithValue("@reason",  (object?)s.Reason ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@until",   s.Until.UtcTicks);
             cmd.Parameters.AddWithValue("@created", s.CreatedAt.UtcTicks);
+            cmd.Parameters.AddWithValue("@gid",     (object?)s.GroupId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@glabel",  (object?)s.Group ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to persist silence"); }
@@ -130,7 +137,7 @@ public sealed class AlertPersistence
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT id, rule_id, reason, until_ticks, created_ticks FROM alert_silences";
+            cmd.CommandText = "SELECT id, rule_id, reason, until_ticks, created_ticks, group_id, group_label FROM alert_silences";
             using var r = cmd.ExecuteReader();
             while (r.Read())
                 list.Add(new AlertSilence
@@ -139,6 +146,8 @@ public sealed class AlertPersistence
                     Reason = r.IsDBNull(2) ? null : r.GetString(2),
                     Until = new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero),
                     CreatedAt = new DateTimeOffset(r.GetInt64(4), TimeSpan.Zero),
+                    GroupId = r.IsDBNull(5) ? null : r.GetString(5),
+                    Group   = r.IsDBNull(6) ? null : r.GetString(6),
                 });
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load silences"); }
@@ -240,6 +249,21 @@ public sealed class AlertPersistence
         catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert state"); }
     }
 
+    /// <summary>Removes a rule's own state — the rule is split by groups now, and its groups carry it.</summary>
+    public void DeleteState(string ruleId)
+    {
+        lock (_lock)
+        try
+        {
+            using var conn = Open();
+            using var cmd  = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM alert_state WHERE rule_id = @id";
+            cmd.Parameters.AddWithValue("@id", ruleId);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to delete alert state"); }
+    }
+
     public IReadOnlyList<(string RuleId, AlertState State, double LastValue, DateTimeOffset? Pending, DateTimeOffset? Fired, DateTimeOffset? Evaluated)> LoadStates()
     {
         var list = new List<(string, AlertState, double, DateTimeOffset?, DateTimeOffset?, DateTimeOffset?)>();
@@ -258,6 +282,131 @@ public sealed class AlertPersistence
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load alert states"); }
         return list;
+    }
+
+    // ── Per-group state (rules split by groups) ─────────────────────────────────
+
+    /// <summary>
+    /// Writes the given groups' states of one rule in one transaction — a check writes every group
+    /// it changed (and every Pending one, for its <c>For</c> credit across a restart) at once, not a
+    /// connection per group.
+    /// </summary>
+    public void SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows)
+    {
+        if (rows.Count == 0) return;
+        lock (_lock)
+        try
+        {
+            using var conn = Open();
+            using var tx   = conn.BeginTransaction();
+            using var cmd  = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO alert_group_state (rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks,
+                                               evaluated_ticks, firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated)
+                VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc)
+                ON CONFLICT(rule_id, group_id) DO UPDATE SET key_json=excluded.key_json, state=excluded.state,
+                    last_value=excluded.last_value, pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
+                    evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
+                    seen_ticks=excluded.seen_ticks, acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by,
+                    escalated=excluded.escalated
+                """;
+            var pRid = cmd.Parameters.Add("@rid", SqliteType.Text);
+            var pGid = cmd.Parameters.Add("@gid", SqliteType.Text);
+            var pKey = cmd.Parameters.Add("@key", SqliteType.Text);
+            var pSt  = cmd.Parameters.Add("@state", SqliteType.Integer);
+            var pVal = cmd.Parameters.Add("@val", SqliteType.Real);
+            var pPen = cmd.Parameters.Add("@pend", SqliteType.Integer);
+            var pFir = cmd.Parameters.Add("@fired", SqliteType.Integer);
+            var pEva = cmd.Parameters.Add("@eval", SqliteType.Integer);
+            var pSin = cmd.Parameters.Add("@since", SqliteType.Integer);
+            var pSee = cmd.Parameters.Add("@seen", SqliteType.Integer);
+            var pAck = cmd.Parameters.Add("@acked", SqliteType.Integer);
+            var pBy  = cmd.Parameters.Add("@ackedBy", SqliteType.Text);
+            var pEsc = cmd.Parameters.Add("@esc", SqliteType.Integer);
+            foreach (var r in rows)
+            {
+                pAck.Value = Ticks(r.AckedAt);
+                pBy.Value  = (object?)r.AckedBy ?? DBNull.Value;
+                pEsc.Value = r.Escalated ? 1 : 0;
+                pRid.Value = ruleId;
+                pGid.Value = r.GroupId;
+                pKey.Value = System.Text.Json.JsonSerializer.Serialize(r.Key);
+                pSt.Value  = (int)r.State;
+                pVal.Value = double.IsFinite(r.LastValue) ? r.LastValue : 0d;
+                pPen.Value = Ticks(r.PendingSince);
+                pFir.Value = Ticks(r.LastFiredAt);
+                pEva.Value = Ticks(r.EvaluatedAt);
+                pSin.Value = Ticks(r.FiringSince);
+                pSee.Value = Ticks(r.LastSeen);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert group states"); }
+
+        static object Ticks(DateTimeOffset? t) => (object?)t?.UtcTicks ?? DBNull.Value;
+    }
+
+    /// <summary>Removes groups of one rule — the ones it forgot; all of them when <paramref name="groupIds"/> is null.</summary>
+    public void DeleteGroupStates(string ruleId, IReadOnlyCollection<string>? groupIds = null)
+    {
+        if (groupIds is { Count: 0 }) return;
+        lock (_lock)
+        try
+        {
+            using var conn = Open();
+            using var tx   = conn.BeginTransaction();
+            using var cmd  = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.Parameters.AddWithValue("@rid", ruleId);
+            if (groupIds is null)
+            {
+                cmd.CommandText = "DELETE FROM alert_group_state WHERE rule_id = @rid";
+                cmd.ExecuteNonQuery();
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM alert_group_state WHERE rule_id = @rid AND group_id = @gid";
+                var pGid = cmd.Parameters.Add("@gid", SqliteType.Text);
+                foreach (var id in groupIds) { pGid.Value = id; cmd.ExecuteNonQuery(); }
+            }
+            tx.Commit();
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to delete alert group states"); }
+    }
+
+    public IReadOnlyList<(string RuleId, AlertGroupStateRow Row)> LoadGroupStates()
+    {
+        var list = new List<(string, AlertGroupStateRow)>();
+        try
+        {
+            using var conn = Open();
+            using var cmd  = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
+                       firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated
+                FROM alert_group_state
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                try
+                {
+                    var key = System.Text.Json.JsonSerializer.Deserialize<string?[]>(r.GetString(2)) ?? [];
+                    list.Add((r.GetString(0), new AlertGroupStateRow(
+                        r.GetString(1), key, (AlertState)r.GetInt32(3), r.GetDouble(4),
+                        At(r, 5), At(r, 6), At(r, 7), At(r, 8), At(r, 9),
+                        At(r, 10), r.IsDBNull(11) ? null : r.GetString(11), !r.IsDBNull(12) && r.GetInt32(12) != 0)));
+                }
+                catch (Exception ex) { _logger.LogError(ex, "Skipping an unreadable alert group state"); }
+            }
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to load alert group states"); }
+        return list;
+
+        static DateTimeOffset? At(SqliteDataReader r, int i) =>
+            r.IsDBNull(i) ? null : new DateTimeOffset(r.GetInt64(i), TimeSpan.Zero);
     }
 
     // ── Setup ─────────────────────────────────────────────────────────────────
@@ -283,25 +432,50 @@ public sealed class AlertPersistence
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL,
                 days_of_week INTEGER NOT NULL, start_minute INTEGER NOT NULL,
                 duration_minutes INTEGER NOT NULL, max_severity INTEGER);
+            CREATE TABLE IF NOT EXISTS alert_group_state (
+                rule_id TEXT NOT NULL, group_id TEXT NOT NULL, key_json TEXT NOT NULL,
+                state INTEGER NOT NULL, last_value REAL NOT NULL,
+                pending_ticks INTEGER, fired_ticks INTEGER, evaluated_ticks INTEGER,
+                firing_since_ticks INTEGER, seen_ticks INTEGER,
+                acked_ticks INTEGER, acked_by TEXT, escalated INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (rule_id, group_id));
             """;
         cmd.ExecuteNonQuery();
 
         // Columns added after a table was first created — idempotent, as AuthDatabase.MigrateSchema
         // does it: the ALTER fails on a database that already has the column, and that is the only
-        // failure it can have here. CREATE TABLE above already carries it for a new database.
+        // failure it can have here. CREATE TABLE above already carries evaluated_ticks for a new
+        // database; the group columns come from these ALTERs alone, for a new database and an old one.
         //
         // evaluated_ticks (#94): when a rule was last evaluated, so a Pending rule's For credit
         // survives a restart — the downtime is excluded, what was seen before it is kept. Nullable:
         // a row written before the column existed reads as "unknown", and the clock restarts.
+        //
+        // group_id / group_label: the group a history entry or a silence belongs to, for a rule split
+        // by groups. Null on every row written before them — a whole-rule entry, which is what they were.
+        AddColumn(conn, "alert_state",    "evaluated_ticks INTEGER");
+        AddColumn(conn, "alert_history",  "group_id TEXT");
+        AddColumn(conn, "alert_history",  "group_label TEXT");
+        AddColumn(conn, "alert_silences", "group_id TEXT");
+        AddColumn(conn, "alert_silences", "group_label TEXT");
+        // A group's acknowledgement and escalation, so neither is lost at a restart (a table an
+        // earlier build of the group feature created lacks them).
+        AddColumn(conn, "alert_group_state", "acked_ticks INTEGER");
+        AddColumn(conn, "alert_group_state", "acked_by TEXT");
+        AddColumn(conn, "alert_group_state", "escalated INTEGER NOT NULL DEFAULT 0");
+
+        PruneHistory();
+    }
+
+    private static void AddColumn(SqliteConnection conn, string table, string column)
+    {
         try
         {
             using var alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE alert_state ADD COLUMN evaluated_ticks INTEGER";
+            alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column}";
             alter.ExecuteNonQuery();
         }
         catch (SqliteException) { /* column already exists */ }
-
-        PruneHistory();
     }
 
     private SqliteConnection Open()
@@ -314,3 +488,21 @@ public sealed class AlertPersistence
         return conn;
     }
 }
+
+/// <summary>One group's state of a rule split by groups, as <c>alert_group_state</c> holds it.</summary>
+/// <param name="AckedAt">When the group's firing incident was acknowledged — kept across a restart,
+/// so an acknowledged group is not re-sent and escalated at the first check after one.</param>
+/// <param name="Escalated">Whether the incident has been escalated — kept for the same reason.</param>
+public sealed record AlertGroupStateRow(
+    string                 GroupId,
+    IReadOnlyList<string?> Key,
+    AlertState             State,
+    double                 LastValue,
+    DateTimeOffset?        PendingSince,
+    DateTimeOffset?        LastFiredAt,
+    DateTimeOffset?        EvaluatedAt,
+    DateTimeOffset?        FiringSince,
+    DateTimeOffset?        LastSeen,
+    DateTimeOffset?        AckedAt   = null,
+    string?                AckedBy   = null,
+    bool                   Escalated = false);

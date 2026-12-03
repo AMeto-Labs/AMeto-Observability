@@ -15,6 +15,15 @@ export interface MaintenanceWindow {
 }
 export type TraceMetricKind = 'ErrorRatePct' | 'P50Ms' | 'P95Ms' | 'P99Ms' | 'AvgDurationMs' | 'SpanCount';
 
+/** What a log rule computes — the aggregates of `select` on the Logs page. */
+export type AlertMeasureKind = 'Count' | 'CountOf' | 'Sum' | 'Min' | 'Max' | 'Avg';
+
+/** A log rule's value; absent on a rule means `Count`. Every kind but `Count` names a property. */
+export interface AlertMeasure {
+  kind:      AlertMeasureKind;
+  property?: string | null;
+}
+
 // ── Channels ────────────────────────────────────────────────────────────────
 export interface AlertChannel { type: string; }
 export interface WebhookChannel  extends AlertChannel { type: 'webhook';  url: string; headers?: Record<string, string>; }
@@ -46,6 +55,9 @@ export interface AlertRule {
   traceMetric: TraceMetricKind;
   channels:    AlertChannel[];
   template?:   string;
+  measure?:    AlertMeasure | null;
+  perGroup?:   boolean;
+  maxGroups?:  number;
 }
 
 // ── Upsert request (what the form sends) ──────────────────────────────────────
@@ -73,7 +85,14 @@ export interface AlertRuleUpsertRequest {
   traceMetric?:  TraceMetricKind;
   channels?:     AlertChannel[];
   template?:     string;
+  measure?:      AlertMeasure | null;
+  perGroup?:     boolean;
+  maxGroups?:    number;
+  /** Preview only: replay the rule over this much history. */
+  range?:        PreviewRange;
 }
+
+export type PreviewRange = '1h' | '6h' | '24h' | '7d';
 
 // ── Live state / history / silences ───────────────────────────────────────────
 export interface AlertStateSnapshot {
@@ -85,6 +104,39 @@ export interface AlertStateSnapshot {
   evaluatedAt:  string;
   ackedAt?:     string;
   ackedBy?:     string;
+  /** A rule split by groups: its groups, worst first — null when the caller may not view the rule's source. */
+  groups?:          AlertGroupState[] | null;
+  groupsTotal?:     number;
+  groupsFiring?:    number;
+  groupsPending?:   number;
+  groupsOverLimit?: number;
+  /** Groups the last check saw that the rule does not track, past the threshold or not (groupsOverLimit is part of it). */
+  groupsNotTracked?: number;
+  /** The rule is not evaluated: its filter no longer parses. */
+  error?:           string | null;
+  /** The checks have been passing the rule by since `since`: no search slot was free, or its store could not answer. */
+  skipped?:         AlertSkip | null;
+}
+
+/** Why a rule has not been checked, and since when. */
+export interface AlertSkip {
+  reason: 'busy' | 'loading' | 'degraded' | 'closed';
+  since:  string;
+}
+
+export interface AlertGroupState {
+  id:            string;
+  key:           (string | null)[];
+  label:         string;
+  state:         AlertState;
+  /** null: the last check had nothing to compute it from. */
+  value:         number | null;
+  pendingSince?: string | null;
+  firingSince?:  string | null;
+  lastFiredAt?:  string | null;
+  lastSeen?:     string | null;
+  ackedAt?:      string | null;
+  ackedBy?:      string | null;
 }
 
 export interface AlertHistoryEntry {
@@ -95,6 +147,9 @@ export interface AlertHistoryEntry {
   value:     number;
   threshold: number;
   at:        string;
+  /** The group — "" with "(a group)" when the caller may not see which. */
+  groupId?:  string | null;
+  group?:    string | null;
 }
 
 export interface AlertSilence {
@@ -103,6 +158,33 @@ export interface AlertSilence {
   reason?:   string;
   until:     string;
   createdAt: string;
+  groupId?:  string | null;
+  group?:    string | null;
+}
+
+export interface AlertPreviewGroup {
+  id:        string;
+  key:       (string | null)[];
+  label:     string;
+  value:     number | null;
+  wouldFire: boolean;
+}
+
+export interface AlertPreviewHistory {
+  range:          PreviewRange;
+  stepSeconds:    number;
+  points:         { at: string; value: number | null; groups: (number | null)[] }[];
+  groups:         { id: string; label: string }[];
+  firings:        number;
+  firingSeconds:  number;
+  coveredSeconds: number;
+  partial:        boolean;
+  partialReason?: string | null;
+  busy:           boolean;
+  error?:         string | null;
+  median?:        number | null;
+  p95?:           number | null;
+  peak?:          number | null;
 }
 
 export interface AlertPreviewResult {
@@ -110,4 +192,27 @@ export interface AlertPreviewResult {
   value:     number | null;
   threshold: number;
   wouldFire: boolean;
+  groups?:        AlertPreviewGroup[];
+  groupsFound?:   number;
+  /** How many of all the groups found are past the threshold now — `groups` lists at most 20. */
+  groupsPast?:    number;
+  scanned?:       number;
+  /** The Logs page query the rule reads. */
+  query?:         string;
+  partial?:       boolean;
+  partialReason?: string | null;
+  history?:       AlertPreviewHistory;
+}
+
+/** What `POST /api/alerts/validate` and a refused save say about a rule. */
+export interface AlertRuleError {
+  error: string;
+  field?: 'filter' | 'measure' | 'groupBy' | 'channels' | 'range' | null;
+}
+
+/** A Logs page query taken apart by the server's own parser. */
+export interface AlertDraft {
+  filter:   string | null;
+  measures: { kind: AlertMeasureKind; property: string | null; column: string }[];
+  groupBy:  string[];
 }

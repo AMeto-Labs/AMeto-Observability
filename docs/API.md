@@ -689,13 +689,95 @@ Three privilege tiers:
 |------|------|-----------|
 | Read | any signed-in user | `GET` rule list/detail, `…/state`, `…/history`, `…/silences`, `…/maintenance` |
 | Ops | `manager`+ | `POST/DELETE …/silences`, `POST/PUT/DELETE …/maintenance`, `POST/DELETE …/{id}/ack` |
-| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview` |
+| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview`, `POST …/validate`, `POST …/draft` |
 
 Rule writes are admin-only because a rule owns its channels, and a channel holds a credential and names the host the server dials on dispatch.
 
 **A rule over a store that cannot answer for everything it holds is not evaluated** — while that store is still loading after a start, while it is **degraded** (its startup read left data on disk unread; this lasts until a restart), and once it has closed. The rule keeps its state and nothing is sent; see [Alert options](CONFIGURATION.md#alert-options-ametoalerts). `POST …/preview` answers such a rule with `503` and an `error` sentence, with `Retry-After: 5` only while the store is loading. With `Ameto:Alerts:EvaluateOnDegradedStore: true`, rules over a degraded store are evaluated, and previewed, on the data it has.
 
 **Secrets in channels.** Every response redacts channel secrets to `********`. Sending that sentinel back on an upsert means "unchanged" and the stored value is merged in — but only while the channel's destination is unchanged too (webhook URL, SMTP host/port, Telegram chat id, or the whole HTTP-flow step list). Moving the destination while leaving a secret masked returns `400`; re-send the secret to point a channel somewhere new.
+
+Each channel in a response carries `ref`, its place in the stored rule. Send it back with the channel (and `-1` for a channel added since): a masked secret is then kept from that stored channel, so removing a channel before it does not hand it another channel's secret. A channel sent without `ref` is matched with the stored channel at the same position, as before. A mask with nothing stored to keep it from — a webhook header or an HTTP-flow secret under a new name, or any masked secret whose stored channel is not of its kind or holds none — is refused (`400`, `field: "channels"`) rather than saved as `********`; type the value again.
+
+### Log rules: filter, measure, groups
+
+A log rule is set by the same filter as the Logs page. Beside it, two optional fields say what to compute, and a third splits the rule into one incident per group:
+
+| Field | Meaning |
+|-------|---------|
+| `filter` | The Logs page's filter expression — the where-part of the query. |
+| `measure` | `{ "kind": "count" \| "countOf" \| "sum" \| "min" \| "max" \| "avg", "property": "Elapsed" }` — the aggregates of `select` on the Logs page. Absent: `count`, the events the filter matches. Every kind but `count` names a property, spelled as on the Logs page (`Elapsed`, `Headers['X-Id']`). A kind is read in any case (`countOf`, `CountOf`); responses write it `CountOf`, `Avg`. |
+| `groupBy` | Properties to group by, as in `group by` on the Logs page (up to 4): `["@service"]` — each one property, with no `as` or `limit`. On a log rule it takes effect with `measure` or with `perGroup` (below). |
+| `perGroup` | With `groupBy`: one incident per group — its own state, notification, acknowledgement and silence. Without it, the rule compares one value: the worst group's (the largest for `>`/`≥`, the smallest for `<`/`≤`) — send a `measure` for that, `{ "kind": "count" }` for a count. |
+| `maxGroups` | How many groups a `perGroup` rule tracks: default 20, at most 100. A value outside 1–100 is taken to the nearer bound, not refused. |
+| `noData` | The dead-man's switch: the rule fires when **no** event matches — its condition is `count < 1`, whatever `comparator` and `threshold` say, and it is stored so: `comparator: "LessThan"`, `threshold: 1`. Its measure must be a count. |
+
+> **Changed in this release — `noData`.** The flag was stored and never read: a log rule saved with it was checked by its `comparator` and `threshold` like any other, so "count ≥ 5" fired on five events, not on none. It is now the switch it was labelled as, `count < 1`. Look at such rules before upgrading: one that did what its comparator and threshold say should have `noData` cleared.
+
+> **Rolling back** to a build before this one: it reads this one's rules without an error, but not as written — a measure as the count of the filter, a split rule as one count, a group's silence as the whole rule's. Disable the rules with a `measure` or `perGroup` before rolling back, and do not save them under the older build: it drops both fields. A `noData` rule is stored as `count < 1` (above), which the older build reads as such.
+
+A rule with a measure, or with `groupBy` and `perGroup`, is read as the Logs page's own query — `select avg(Elapsed) where @l = 'Error' group by @service` — parsed by the page's parser and run by the page's executor, with its caps (2 000 000 events, 10 000 distinct groups). The select must parse back to the rule's filter, measure and keys: a free-text filter whose words would end the where-clause (`rate limit 5 exceeded`) is refused; write it as an expression. A rule with neither is the plain count every log rule was before, read as it always was — **including one saved before measures existed with a `groupBy`**: the field was accepted then and never read, and a `groupBy` with no measure and no `perGroup` still is not.
+
+`measure` and `perGroup` are for log rules; on a metric or trace rule they are refused.
+
+**Groups.** A group's id is a hash of its key (16 hex digits). The groups a rule tracks are the ones it has seen; a group the window holds no event of counts **0** for `count`/`countOf` — so `noData` with `groupBy: ["@service"]` fires for the service that went quiet — and has **no value** for any other measure: it keeps its state, and after twice the window (at least 10 minutes) of checks that did not see it a firing one resolves with the note `no data since HH:mm UTC` and is forgotten. Time the server was down is not counted: after a restart the clock starts at the first check. A quiet count group not seen for a day is forgotten too. When `maxGroups` is reached, a new group past the threshold takes the slot of the quietest Ok group not past the threshold itself — a count group the window did not hold is at 0, so under `count < N` it is past the threshold and keeps its slot; the rest are counted in `groupsOverLimit`, and every group the check saw and does not track — past the threshold or not — in `groupsNotTracked`. Under `count < N` such a group is one whose silence the rule would not notice; raise `maxGroups` rather than trust the limit. A group under `count < N` that is gone for good keeps firing, and its slot, until it is silenced or the rule is edited.
+
+A group is written to the database as it is taken in, with its acknowledgement and escalation: after a restart a rule tracks the groups it tracked — a split dead-man's switch keeps watching the healthy ones — a pending group keeps the time it has been pending, an acknowledged one is not re-sent and an escalated one not escalated again.
+
+**Changing a rule closes what it had open.** A new filter, measure or group-by forgets the groups it tracked, and a firing one is resolved with the note `rule changed` — in the history and at the channels, so the incident a receiver opened under the group's id is closed. The same when a rule stops being split (its firing groups resolve, `rule changed`) or starts to be (the state it had as a whole resolves, with `note: "rule changed"` in the webhook body). Disabling or deleting a rule sends nothing, as before.
+
+**Partial reads.** When a read runs out of its budget or reaches a cap, a count is a floor: it may keep a `>` rule firing (or resolve a `<` rule), never the opposite; any other measure decides nothing at that check. This holds on every log road, a plain count's scan included.
+
+> **Changed in this release — a count cut short.** A plain count whose scan ran out of its budget was taken as whole, so a `<` rule — a dead-man's switch above all — could fire on the events the scan did not reach. Such a read now decides only what a floor can: a `<` rule is left as it was until a check reads the window whole.
+
+**Cost.** Every read that scans the log store takes a search slot from the server's search limit (`Ameto:Query:MaxConcurrent`), as a search from the Logs page does: one slot per check cycle for all its scanning log rules, given back after the last of them. A plain count that names no level — volume over the window, of one service or all — is read from event headers and takes none. A check cycle waits for a slot as long as one rule may take (10 s) — longer than a search from a page waits (`Ameto:Query:QueueWait`), since it keeps nobody waiting; a preview waits as a page does. When none comes, the cycle's scanning log rules keep their state and nothing is sent, said in the server log once a minute and in each rule's state (`skipped`, below).
+
+**A filter that no longer parses** — accepted by an older build — leaves the rule unevaluated: `GET …/state` carries the parser's message in `error`, and the server log says it once.
+
+### `POST /api/alerts/validate`
+
+**Auth:** `admin`. Body: a rule, as for `POST /api/alerts`. Runs every check a save runs, whether or not the rule changed, and reads nothing.
+
+**Response `200 OK`:** `{ "ok": true, "query": "select count(*) where @l = 'Error' group by @service" }` — `query` is the Logs page query the rule reads, for a rule read as a select (see above).  
+**Response `400`:** `{ "error": "…", "field": "filter" | "measure" | "groupBy" | "channels" }` — the parser's own message, and the part of the rule it is about. `POST` and `PUT` answer a refused rule the same way.
+
+### `POST /api/alerts/draft`
+
+**Auth:** `admin`. Body: `{ "query": "<what the Logs page shows>" }`. Takes a Logs page query apart into a rule's parts with the page's own parser: a search is the filter; a `select` is the filter, its columns and its keys.
+
+**Response `200 OK`:**
+```json
+{ "filter": "@l = 'Error'",
+  "measures": [ { "kind": "Avg", "property": "Elapsed", "column": "avg(Elapsed)" } ],
+  "groupBy": [ "@service" ] }
+```
+**Response `400`:** `{ "error", "field": "query" }`.
+
+### `POST /api/alerts/preview`
+
+**Auth:** `admin`. Body: a rule, and optionally `"range": "1h" | "6h" | "24h" | "7d"`. Reads the rule's window now, exactly as a check reads it, under a search slot of its own.
+
+**Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`), `groupsFound` and `groupsPast` (how many of all the groups found are past the threshold); a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`.
+
+With `range`, `history` replays the rule: its window is read at points `stepSeconds` apart — the window itself, or wider so that there are at most 144 — newest first, under one search slot and the server's search budget, and the rule's state machine is stepped over them oldest first. It carries `points` (`at`, `value`, and `groups` — values of the up to five `groups` listed beside them), `firings` (how many times the rule, or a group of it, would have fired), `firingSeconds`, `coveredSeconds` (less than the range when the budget ran out: the most recent part is the part read), `partial`, `partialReason`, `median`, `p95` and `peak` of the value, and `busy` or `error` when it could not run. A spike shorter than the step may fall between points.
+
+**Response `503`:** the store cannot answer (as before), or every search slot is busy (`Retry-After: 5`).
+
+### State, acknowledgement, silences
+
+`GET …/state` keeps one row per rule. For a rule with `perGroup`, the rule's `state` is its worst group's (Firing, then Pending, then Ok), `lastValue` the worst group's value, `ackedAt` set only when every firing group is acknowledged, and it adds `groups` (each: `id`, `key`, `label`, `state`, `value` — `null` when the last check had none — `pendingSince`, `firingSince`, `lastFiredAt`, `lastSeen`, `ackedAt`, `ackedBy`), `groupsTotal`, `groupsFiring`, `groupsPending`, `groupsOverLimit` and `groupsNotTracked` (see Groups, above). Every rule may carry `error` (see above), and `skipped: { "reason": "busy" | "loading" | "degraded" | "closed", "since": "<time>" }` while the checks pass it by — every search slot busy, or its store unable to answer — `since` the first check of the run that did; it goes at the first check that reads the rule again. A rule that is not checked keeps its state and cannot fire.
+
+**A group's key is data from the rule's source**, so `groups` is returned only to a user who may view that source (the Logs, Metrics or Traces view permission); anyone else gets `groups: null` and the counts. In `…/history` and `…/silences` such a user sees a group's entry with `groupId: ""` and `group: "(a group)"`.
+
+`POST/DELETE …/{id}/ack?group=<id>` acknowledges one group; without `group`, every firing group of the rule. `POST …/silences` takes `"group": "<id>"` to silence one group of a rule it tracks (`400` for a group it does not); a silence without `group` mutes the whole rule, its groups included. Naming a group takes the view permission of the rule's source, as seeing it does: without it the answer is `403`, whatever the id. `…/history` entries of a group carry `groupId` and `group` (its label).
+
+### Notifications of a rule split by groups
+
+One message per rule and check, listing the groups that fired — or resolved, were re-sent, or escalated — together: the first five by name with their values, then a count of the rest, the number of other groups still firing, and the groups past the threshold that were not tracked. Template placeholders: `{{groups}}` (those lines), `{{group}}` (the worst group's label), `{{count}}` — a split rule's; in the template of any other rule they stay as written. A webhook body keeps its fields — `value` is the worst group's — and adds `rule` (`id`, `measure`, `groupBy`), `groups` (`id`, `key` as an object of group-by names, `label`, `value`, `note`), `otherFiring`, `groupsOverLimit` and `note` (why a rule as a whole resolved other than by its value, or `null`); **every rule's webhook body now carries these fields**, a rule not split with `groups: []`. PagerDuty gets one event per group, its `dedup_key` the rule's id and the group's, so each group opens and resolves its own incident.
+
+A group's key values are thus sent to the rule's channels — data from the logs, set by whoever sent them (a request path, a user agent). In Slack, Discord and Teams a label or note is escaped for the chat's markup, so `<!channel>` or `[x](http://…)` in a key is shown as written, not acted on, and Discord is told to ping no one; a webhook's JSON, Telegram's and email's plain text carry it as it is.
+
+> **Changed in this release — every incident is announced.** A rule with no wait before firing (`forSeconds: 0`) that fired, resolved and fired again announced only its first incident: the next one was neither sent nor written to the history — or went out as a repeat, with `repeatSeconds` set — until the server restarted. Every incident is now sent and written; one that begins within the cooldown of the last message is sent when the cooldown is over. The same holds for each group of a split rule.
 
 ---
 

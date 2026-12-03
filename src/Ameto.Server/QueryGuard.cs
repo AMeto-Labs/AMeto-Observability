@@ -72,19 +72,28 @@ internal sealed class QueryGuard
     /// two comes second gives the slot back. Null when no wait began: the slot was free, or there is no
     /// limit. The uncontended path allocates nothing.</para>
     /// </summary>
-    public ValueTask<Lease?> TryEnterAsync(CancellationToken ct, out Claim? claim)
+    public ValueTask<Lease?> TryEnterAsync(CancellationToken ct, out Claim? claim) => TryEnterAsync(QueueWait, ct, out claim);
+
+    /// <summary>
+    /// <see cref="TryEnterAsync(CancellationToken, out Claim?)"/> with a wait of the caller's own:
+    /// <see cref="QueueWait"/> is what a person at a page will sit through; a background client that
+    /// keeps nobody waiting — the alert evaluator's check cycle — may wait longer than that before it
+    /// gives up its turn.
+    /// </summary>
+    /// <param name="wait">How long to wait for a slot; zero or less waits <see cref="QueueWait"/>.</param>
+    public ValueTask<Lease?> TryEnterAsync(TimeSpan wait, CancellationToken ct, out Claim? claim)
     {
         claim = null;
         _onEnteringForTest?.Invoke();
         if (_slots is null) return new(new Lease(null));
         if (_slots.Wait(0)) return new(new Lease(_slots));
         claim = new Claim(_slots);   // before the wait begins: one that cannot be made throws here, with nothing pending
-        return WaitForSlotAsync(claim, ct);
+        return WaitForSlotAsync(claim, wait > TimeSpan.Zero ? wait : QueueWait, ct);
     }
 
-    private async ValueTask<Lease?> WaitForSlotAsync(Claim claim, CancellationToken ct)
+    private async ValueTask<Lease?> WaitForSlotAsync(Claim claim, TimeSpan wait, CancellationToken ct)
     {
-        long deadline = Environment.TickCount64 + (long)QueueWait.TotalMilliseconds;
+        long deadline = Environment.TickCount64 + (long)wait.TotalMilliseconds;
         for (int pause = 1; ; pause = Math.Min(2 * pause, QueuePollMaxMs))
         {
             _beforeQueuePollForTest?.Invoke();

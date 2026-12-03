@@ -8,13 +8,13 @@ import {
   // full lucide `icons` barrel (~2.5 MB source) eagerly was the single biggest
   // contributor to the initial bundle. Add an icon here when you use a new one.
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
-  Bell, BellOff, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
+  Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
   CornerDownLeft, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,
-  Hash, History, Inbox, Info, Key, LayoutDashboard, List, ListFilter,
-  Loader, LoaderCircle, LogOut, Mail, Maximize2, Network, Pause, Pencil,
+  Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
+  Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
   Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,
@@ -26,13 +26,13 @@ import { routes } from './app.routes';
 
 const APP_ICONS = {
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
-  Bell, BellOff, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
+  Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
   CornerDownLeft, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,
-  Hash, History, Inbox, Info, Key, LayoutDashboard, List, ListFilter,
-  Loader, LoaderCircle, LogOut, Mail, Maximize2, Network, Pause, Pencil,
+  Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
+  Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
   Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,

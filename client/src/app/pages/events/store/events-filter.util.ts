@@ -40,8 +40,8 @@ export function parsePreset(raw: string | null): TimePreset | null {
 /** Safe identifier as accepted by the server-side lexer (letter/digit/_/@). */
 const IDENT_RE = /^[A-Za-z_@][A-Za-z0-9_@]*$/;
 
-/** Matches the trailing token under the caret that the autocomplete popup completes. */
-export const PREFIX_RE = /[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+/** The trailing token under the caret that the autocomplete popup completes — kept in shared/utils, which the shared filter field reads. */
+export { PREFIX_RE, currentPrefix } from '../../../shared/utils/filter-prefix';
 
 /** Matches an `@l = …` / `@l <> …` / `@l in […]` / `@l not in […]` clause for splicing. */
 const LEVEL_CLAUSE_RE =
@@ -326,12 +326,6 @@ export function collectPropPaths(obj: unknown, prefix: string, out: Set<string>,
     out.add(seg);
     collectPropPaths(v, seg, out, depth + 1);
   }
-}
-
-/** Extracts the identifier-like token that ends at `caret`. */
-export function currentPrefix(value: string, caret: number): string {
-  const m = value.slice(0, caret).match(PREFIX_RE);
-  return m ? m[0] : '';
 }
 
 /** Converts JS milliseconds-since-Unix-epoch into .NET UTC ticks (100ns since 0001-01-01). */

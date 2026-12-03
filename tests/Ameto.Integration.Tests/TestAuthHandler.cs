@@ -40,6 +40,13 @@ internal sealed class TestAuthHandler : AuthenticationHandler<AuthenticationSche
     /// </summary>
     public const string AnonymousRole = "anonymous";
 
+    /// <summary>
+    /// Request header carrying the caller's view permissions as the <c>perm</c> bitmask
+    /// (<see cref="Ameto.Server.Auth.ViewPermissions"/>), so a test can be a viewer who may not see
+    /// one source. Absent — every test that predates it — means every view.
+    /// </summary>
+    public const string PermHeader = "X-Test-Perm";
+
     public TestAuthHandler(
         IOptionsMonitor<AuthenticationSchemeOptions> options,
         ILoggerFactory                               logger,
@@ -61,11 +68,19 @@ internal sealed class TestAuthHandler : AuthenticationHandler<AuthenticationSche
         // ClaimTypes.Role = "admin" satisfies every RequireRole policy the app
         // defines (admin / manager / viewer). Lesser roles carry the full view
         // bitmask so a refusal in a test is about the role, never a missing scope.
+        // A header that does not read as a number is the test's mistake, not "every right": it fails
+        // the request loudly rather than run the test as a user who may see everything.
+        int perm = (int)Ameto.Server.Auth.ViewPermissions.All;
+        if (Request.Headers.TryGetValue(PermHeader, out var permHdr))
+            perm = int.TryParse(permHdr, out var bits)
+                ? bits
+                : throw new InvalidOperationException($"{PermHeader}: '{permHdr}' is not a number of view permissions.");
+
         Claim[] claims =
         [
             new(ClaimTypes.Name, "integration-test-" + role),
             new(ClaimTypes.Role, role),
-            new("perm", ((int)Ameto.Server.Auth.ViewPermissions.All).ToString()),
+            new("perm", perm.ToString()),
         ];
 
         var identity  = new ClaimsIdentity(claims, SchemeName);

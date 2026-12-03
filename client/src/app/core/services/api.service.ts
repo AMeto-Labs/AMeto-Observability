@@ -4,7 +4,7 @@ import { Observable, filter, map } from 'rxjs';
 import { EventDto, EventQueryParams, StatsDto, EventCountsDto, AggregationDto } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertPreviewResult, MaintenanceWindow,
+  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
@@ -304,6 +304,9 @@ export class ApiService {
   getAlerts(): Observable<AlertRule[]> {
     return this.http.get<AlertRule[]>('/api/alerts');
   }
+  getAlert(id: string): Observable<AlertRule> {
+    return this.http.get<AlertRule>(`/api/alerts/${encodeURIComponent(id)}`);
+  }
   createAlert(req: AlertRuleUpsertRequest): Observable<AlertRule> {
     return this.http.post<AlertRule>('/api/alerts', req);
   }
@@ -322,8 +325,9 @@ export class ApiService {
   getAlertSilences(): Observable<AlertSilence[]> {
     return this.http.get<AlertSilence[]>('/api/alerts/silences');
   }
-  createAlertSilence(ruleId: string, minutes: number, reason?: string): Observable<AlertSilence> {
-    return this.http.post<AlertSilence>('/api/alerts/silences', { ruleId, minutes, reason });
+  /** A silence of the whole rule — or, with `group`, of that one group of a rule split by groups. */
+  createAlertSilence(ruleId: string, minutes: number, reason?: string, group?: string): Observable<AlertSilence> {
+    return this.http.post<AlertSilence>('/api/alerts/silences', { ruleId, minutes, reason, group });
   }
   deleteAlertSilence(id: string): Observable<void> {
     return this.http.delete<void>(`/api/alerts/silences/${id}`);
@@ -340,14 +344,23 @@ export class ApiService {
   previewAlert(req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> {
     return this.http.post<AlertPreviewResult>('/api/alerts/preview', req);
   }
+  /** The checks a save makes, with nothing read: `{ ok, query }`, or a 400 carrying {@link AlertRuleError}. */
+  validateAlert(req: AlertRuleUpsertRequest): Observable<{ ok: true; query?: string | null }> {
+    return this.http.post<{ ok: true; query?: string | null }>('/api/alerts/validate', req);
+  }
+  /** A Logs page query — a search or a `select` — taken apart into a rule's filter, measures and group-by. */
+  draftAlert(query: string): Observable<AlertDraft> {
+    return this.http.post<AlertDraft>('/api/alerts/draft', { query });
+  }
   testAlert(req: AlertRuleUpsertRequest): Observable<{ sent: number }> {
     return this.http.post<{ sent: number }>('/api/alerts/test', req);
   }
-  ackAlert(id: string): Observable<void> {
-    return this.http.post<void>(`/api/alerts/${id}/ack`, {});
+  /** Acknowledges the rule — or, with `group`, one group of it. */
+  ackAlert(id: string, group?: string): Observable<void> {
+    return this.http.post<void>(`/api/alerts/${id}/ack${group ? `?group=${encodeURIComponent(group)}` : ''}`, {});
   }
-  unackAlert(id: string): Observable<void> {
-    return this.http.delete<void>(`/api/alerts/${id}/ack`);
+  unackAlert(id: string, group?: string): Observable<void> {
+    return this.http.delete<void>(`/api/alerts/${id}/ack${group ? `?group=${encodeURIComponent(group)}` : ''}`);
   }
 
   // ── Search history (per-user) ───────────────────────────────────────────────

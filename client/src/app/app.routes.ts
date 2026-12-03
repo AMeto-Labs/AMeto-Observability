@@ -2,6 +2,7 @@ import { Routes } from '@angular/router';
 import { authGuard } from './core/guards/auth.guard';
 import { permGuard } from './core/guards/perm.guard';
 import { settingsDeactivateGuard } from './core/guards/settings-deactivate.guard';
+import { mayLeaveGuard } from './core/guards/may-leave.guard';
 import { ViewPermission } from './core/models/auth.model';
 
 export const routes: Routes = [
@@ -33,6 +34,17 @@ export const routes: Routes = [
       {
         path: 'signals',
         loadComponent: () => import('./pages/signals/signals').then(m => m.SignalsPageComponent),
+      },
+      {
+        // A rule on a page of its own; `new` takes ?from=logs&q=… from the Logs page's Alert button.
+        path: 'signals/rules/new',
+        loadComponent: () => import('./pages/signals/rule-editor/rule-editor').then(m => m.RuleEditorComponent),
+        canDeactivate: [mayLeaveGuard],
+      },
+      {
+        path: 'signals/rules/:id',
+        loadComponent: () => import('./pages/signals/rule-editor/rule-editor').then(m => m.RuleEditorComponent),
+        canDeactivate: [mayLeaveGuard],
       },
       {
         path: 'nodes',

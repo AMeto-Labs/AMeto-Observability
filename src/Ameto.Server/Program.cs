@@ -239,6 +239,9 @@ if (enableAlerts)
     {
         EvaluateOnDegradedStore = builder.Configuration.GetValue("Ameto:Alerts:EvaluateOnDegradedStore", false),
     });
+    // A rule's read of the log store takes a search slot like any search (QueryGuard), so the
+    // checks queue with the Logs page rather than beside it.
+    builder.Services.AddSingleton<Ameto.Alerts.IAlertSearchGate, QueryGuardAlertGate>();
 }
 
 // ── AI endpoint (Model Context Protocol) ──────────────────────────────────────

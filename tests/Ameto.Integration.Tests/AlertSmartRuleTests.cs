@@ -1,0 +1,1189 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using MessagePack;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Ameto.Alerts;
+using Ameto.Core;
+using Ameto.Indexing;
+using Ameto.Query;
+using Ameto.Query.Filtering;
+using Ameto.Storage;
+using Ameto.Testing;
+using LogLevel = Ameto.Core.LogLevel;
+
+namespace Ameto.Integration.Tests;
+
+/// <summary>
+/// Log rules with a measure and with groups — read as the Logs page's <c>select</c>, one incident
+/// per group — over a real log store. Each test writes its own events at fixed times and drives
+/// checks at chosen moments through <see cref="AlertEvaluator.EvaluateOnceAsync(DateTimeOffset, CancellationToken)"/>;
+/// no timed loop runs.
+/// </summary>
+public sealed class AlertSmartRuleTests : IAsyncLifetime
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "Ameto-alertsmart-" + Guid.NewGuid().ToString("N"));
+    private readonly ConcurrentQueue<AlertFiredEvent> _sent = new();
+    private readonly WarningLog _log = new();
+
+    /// <summary>Where every test writes its events: half an hour ago, so its checks run in the past.</summary>
+    private readonly DateTimeOffset _t0 = DateTimeOffset.UtcNow.AddMinutes(-30);
+
+    private StorageEngine    _engine    = null!;
+    private QueryExecutor    _query     = null!;
+    private AlertRuleStore   _store     = null!;
+    private AlertPersistence _persist   = null!;
+    private AlertEvaluator   _evaluator = null!;
+    private readonly List<AlertEvaluator> _more = [];
+
+    public async Task InitializeAsync()
+    {
+        string alertDir = Path.Combine(_root, "alerts");
+        Directory.CreateDirectory(alertDir);
+
+        OpenEngine();
+        await _engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
+
+        _store     = new AlertRuleStore(alertDir, new NoopProtector(), NullLogger<AlertRuleStore>.Instance);
+        _persist   = new AlertPersistence(alertDir, NullLogger<AlertPersistence>.Instance);
+        _evaluator = NewEvaluator();
+    }
+
+    public async Task DisposeAsync()
+    {
+        foreach (var e in _more) await e.DisposeAsync();
+        await _evaluator.DisposeAsync();
+        await _engine.DisposeAsync();
+        TestDataDirectory.Delete(_root);   // clears the pool the alert stores' connections to Ameto.db are parked in
+    }
+
+    /// <summary>
+    /// The log store over the test's data directory, and the executor over it — at the start, and again
+    /// for a test that stops the store and starts it over what the first one left on disk.
+    /// </summary>
+    private void OpenEngine()
+    {
+        string dataDir = Path.Combine(_root, "data");
+        Directory.CreateDirectory(dataDir);
+        var opts = new ServerOptions { DataDirectory = dataDir };
+        _engine = new StorageEngine(
+            Options.Create(opts),
+            new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+            NullLogger<StorageEngine>.Instance);
+        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+    }
+
+    private AlertEvaluator NewEvaluator(IAlertSearchGate? gate = null, Ameto.Tracing.ITraceStatsProvider? traces = null)
+    {
+        AlertEvaluator.NoTimedLoopForTest.Value = true;
+        var ev = new AlertEvaluator(
+            _store, new AlertDispatcher(NullLogger<AlertDispatcher>.Instance), _persist, _query, _engine,
+            AlertHeaderCountTests.ThrowingProxy.For<Ameto.Metrics.IMetricAggregator>(),
+            traces ?? AlertHeaderCountTests.ThrowingProxy.For<Ameto.Tracing.ITraceStatsProvider>(),
+            _log, time: null, options: null, searchGate: gate);
+        ev._onDispatchForTest = _sent.Enqueue;
+        return ev;
+    }
+
+    // ── Events ───────────────────────────────────────────────────────────────────
+
+    private readonly ArrayBufferWriter<byte> _buf = new(64);
+
+    private void Write(DateTimeOffset at, string service, LogLevel level = LogLevel.Error, double? elapsed = null)
+    {
+        _buf.ResetWrittenCount();
+        var w = new MessagePackWriter(_buf);
+        if (elapsed is { } e) { w.WriteMapHeader(1); w.Write("Elapsed"); w.Write(e); }
+        else                    w.WriteMapHeader(0);
+        w.Flush();
+        Assert.True(_engine.TryWrite(new LogEventHeader
+        {
+            TimestampUtcTicks        = at.UtcTicks,
+            Level                    = level,
+            MessageTemplatePoolIndex = _engine.TemplatePool.Intern("request {Elapsed}"),
+            ServiceNamePoolIndex     = _engine.TemplatePool.Intern(service),
+        }, _buf.WrittenSpan, "request {Elapsed}"));
+    }
+
+    private void Write(DateTimeOffset at, string service, int count)
+    {
+        for (int i = 0; i < count; i++) Write(at.AddMilliseconds(i * 10), service);
+    }
+
+    private AlertRule Save(AlertRule rule) { _store.Upsert(rule); return rule; }
+
+    private static AlertRule SplitRule(string id, double threshold, Action<AlertRuleBuilder>? tweak = null)
+    {
+        var b = new AlertRuleBuilder { Id = id, Threshold = threshold };
+        tweak?.Invoke(b);
+        return b.Build();
+    }
+
+    /// <summary>The fields a test varies; the rest are a split count of errors by service, firing at once.</summary>
+    private sealed class AlertRuleBuilder
+    {
+        public required string Id;
+        public double          Threshold;
+        public string?         Filter     = "@l = 'Error'";
+        public AlertMeasure?   Measure;
+        public string[]?       GroupBy    = ["@service"];
+        public bool            PerGroup   = true;
+        public int             MaxGroups  = AlertRule.DefaultMaxGroups;
+        public bool            NoData;
+        public AlertComparator Comparator = AlertComparator.GreaterOrEqual;
+        public TimeSpan        Window     = TimeSpan.FromMinutes(5);
+        public TimeSpan        Repeat     = TimeSpan.Zero;
+        public TimeSpan        For        = TimeSpan.Zero;
+        public TimeSpan        Cooldown   = TimeSpan.Zero;
+        public TimeSpan        Escalate   = TimeSpan.Zero;
+
+        public AlertRule Build() => new()
+        {
+            Id = Id, Name = Id, Source = AlertSource.Log, Filter = Filter, Measure = Measure, GroupBy = GroupBy,
+            PerGroup = PerGroup, MaxGroups = MaxGroups, NoData = NoData, Comparator = Comparator, Threshold = Threshold,
+            Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate,
+        };
+    }
+
+    private AlertStateSnapshot StateOf(AlertRule rule) => _evaluator.GetStates().Single(s => s.RuleId == rule.Id);
+
+    private static Dictionary<string, AlertGroupStateSnapshot> GroupsOf(AlertStateSnapshot s) =>
+        s.Groups!.ToDictionary(g => g.Label);
+
+    // ── Groups ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The heart of it: a count of errors split by service fires for each service past the
+    /// threshold, leaves the others Ok with their own values, and says so in ONE notification
+    /// that names the groups — worst first, its value the worst group's.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_split_by_service_fires_per_group_in_one_notification()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "checkout", 3);
+        Write(_t0, "auth", 1);
+        Write(_t0, "payments", LogLevel.Information);
+        var rule = Save(SplitRule("split", 3));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var s = StateOf(rule);
+        Assert.Equal(AlertState.Firing, s.State);
+        Assert.Equal(5, s.LastValue);
+        Assert.Equal(3, s.GroupsTotal);
+        Assert.Equal(2, s.GroupsFiring);
+        var groups = GroupsOf(s);
+        Assert.Equal((AlertState.Firing, 5d), (groups["payments"].State, groups["payments"].Value!.Value));
+        Assert.Equal((AlertState.Firing, 3d), (groups["checkout"].State, groups["checkout"].Value!.Value));
+        Assert.Equal((AlertState.Ok, 1d),     (groups["auth"].State, groups["auth"].Value!.Value));
+
+        var sent = Assert.Single(_sent);
+        Assert.Equal(AlertState.Firing, sent.State);
+        Assert.Equal(new[] { "payments", "checkout" }, sent.Groups.Select(g => g.Label));
+        Assert.Equal(5, sent.Value);
+
+        var history = _evaluator.GetHistory();
+        Assert.Equal(new[] { "checkout", "payments" }, history.Select(h => h.Group!).Order());
+        Assert.All(history, h => Assert.Equal(AlertState.Firing, h.State));
+    }
+
+    /// <summary>
+    /// An acknowledgement and a silence can each name one group; a silence of the whole rule mutes
+    /// them all. The re-sends of the repeat interval show which groups each one reached.
+    /// </summary>
+    [Fact]
+    public async Task Ack_and_silence_reach_one_group_and_a_silence_of_the_rule_reaches_all()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "checkout", 4);
+        var rule = Save(SplitRule("acks", 3, b => b.Repeat = TimeSpan.FromMinutes(1)));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Single(_sent);
+        _sent.Clear();
+        var ids = GroupsOf(StateOf(rule)).ToDictionary(kv => kv.Key, kv => kv.Value.Id);
+
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops", ids["payments"]));
+        var acked = GroupsOf(StateOf(rule));
+        Assert.Equal("ops", acked["payments"].AckedBy);
+        Assert.Null(acked["checkout"].AckedBy);
+        Assert.Null(StateOf(rule).AckedBy);   // the rule is not acknowledged while a group of it is not
+
+        // A re-send is due for both: payments is acknowledged, checkout is silenced.
+        _evaluator.AddSilence(new AlertSilence
+        {
+            Id = "s-checkout", RuleId = rule.Id, GroupId = ids["checkout"], Group = "checkout",
+            Until = DateTimeOffset.UtcNow.AddHours(1),
+        });
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+
+        // The group's silence gone, the next re-send reaches checkout alone.
+        Assert.True(_evaluator.RemoveSilence("s-checkout"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(4.5));
+        var resent = Assert.Single(_sent);
+        Assert.Equal(new[] { "checkout" }, resent.Groups.Select(g => g.Label));
+        _sent.Clear();
+
+        // A silence of the rule mutes every group.
+        Assert.True(_evaluator.Unacknowledge(rule.Id, ids["payments"]));
+        _evaluator.AddSilence(new AlertSilence { Id = "s-rule", RuleId = rule.Id, Until = DateTimeOffset.UtcNow.AddHours(1) });
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(4.9));
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// A group the window holds no event of counts 0 — so the dead-man's switch split by service
+    /// fires for the one service that went quiet, while the one still talking stays Ok.
+    /// </summary>
+    [Fact]
+    public async Task A_service_that_goes_quiet_counts_zero_and_fires_a_split_dead_mans_switch()
+    {
+        Write(_t0, "orders", 1);
+        Write(_t0, "billing", 1);
+        Write(_t0.AddMinutes(10), "billing", 1);
+        var rule = Save(SplitRule("quiet", 1, b => { b.Filter = null; b.NoData = true; }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.All(StateOf(rule).Groups!, g => Assert.Equal(AlertState.Ok, g.State));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(12));   // window [t0+7m, t0+12m]: billing only
+        var groups = GroupsOf(StateOf(rule));
+        Assert.Equal((AlertState.Firing, 0d), (groups["orders"].State, groups["orders"].Value!.Value));
+        Assert.Equal(AlertState.Ok, groups["billing"].State);
+
+        var sent = Assert.Single(_sent);
+        Assert.Equal("orders", Assert.Single(sent.Groups).Label);
+        Assert.Equal(0, sent.Value);
+    }
+
+    /// <summary>
+    /// THE DEAD-MAN'S SWITCH WORKS (decision Р6). The flag was stored and never read: a rule with it
+    /// on and the comparator left at its default fired when events DID arrive. It now means
+    /// "count &lt; 1", whatever comparator and threshold were saved beside it.
+    /// </summary>
+    [Fact]
+    public async Task The_dead_mans_switch_fires_when_no_event_arrives_and_resolves_when_one_does()
+    {
+        var rule = Save(new AlertRule
+        {
+            Id = "deadman", Name = "billing silent", Source = AlertSource.Log, Filter = "@service = 'billing'",
+            NoData = true, Comparator = AlertComparator.GreaterOrEqual, Threshold = 1,
+            Window = TimeSpan.FromMinutes(5), Cooldown = TimeSpan.Zero,
+        });
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal((AlertState.Firing, 0d), (StateOf(rule).State, StateOf(rule).LastValue));
+
+        Write(_t0.AddMinutes(20), "billing", 1);
+        await _engine.FlushHotTierAsync();
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(21));
+        Assert.Equal((AlertState.Ok, 1d), (StateOf(rule).State, StateOf(rule).LastValue));
+
+        var history = _evaluator.GetHistory();
+        Assert.Equal(new[] { AlertState.Ok, AlertState.Firing }, history.Select(h => h.State));
+        Assert.All(history, h => Assert.Equal(1, h.Threshold));
+    }
+
+    /// <summary>
+    /// A measure is the value of the Logs page's own select: the average the rule compares is the
+    /// number <c>select avg(Elapsed) where …</c> gives over the same window.
+    /// </summary>
+    [Fact]
+    public async Task A_measure_is_the_value_of_the_logs_page_select()
+    {
+        Write(_t0, "checkout", LogLevel.Information, 100);
+        Write(_t0.AddSeconds(1), "checkout", LogLevel.Information, 200);
+        Write(_t0.AddSeconds(2), "checkout", LogLevel.Information, 600);
+        Write(_t0.AddSeconds(3), "orders", LogLevel.Information, 5000);
+        var rule = Save(new AlertRule
+        {
+            Id = "avg", Name = "slow checkout", Source = AlertSource.Log, Filter = "@service = 'checkout'",
+            Measure = new AlertMeasure { Kind = AlertMeasureKind.Avg, Property = "Elapsed" },
+            Comparator = AlertComparator.GreaterThan, Threshold = 250, Window = TimeSpan.FromMinutes(5), Cooldown = TimeSpan.Zero,
+        });
+        var at = _t0.AddMinutes(1);
+
+        var page = await new AggregationExecutor(_query, headerScan: _engine).ExecuteAsync(
+            AggregationParser.Parse("select avg(Elapsed) where @service = 'checkout'"), at - rule.Window, at);
+        Assert.Equal(300, Assert.Single(page.Rows).Values[0]);
+
+        await _evaluator.EvaluateOnceAsync(at);
+        Assert.Equal((AlertState.Firing, 300d), (StateOf(rule).State, StateOf(rule).LastValue));
+    }
+
+    /// <summary>
+    /// The preview, the check and the history check read one value: the same reading of the same
+    /// window, whichever of the three asks.
+    /// </summary>
+    [Fact]
+    public async Task The_preview_the_check_and_the_history_check_read_the_same_values()
+    {
+        var at = DateTimeOffset.UtcNow;
+        Write(at.AddMinutes(-20), "payments", 6);
+        Write(at.AddMinutes(-20), "checkout", 2);
+        var rule = Save(SplitRule("same", 3, b => b.Window = TimeSpan.FromHours(1)));
+
+        var preview = await _evaluator.PreviewReadingAsync(rule);
+        await _evaluator.EvaluateOnceAsync(at);
+        var history = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
+
+        var fromPreview = preview.Values.ToDictionary(v => v.Group.Label, v => v.Value);
+        var fromCheck   = GroupsOf(StateOf(rule)).ToDictionary(kv => kv.Key, kv => kv.Value.Value!.Value);
+        Assert.Equal(new Dictionary<string, double> { ["payments"] = 6, ["checkout"] = 2 }, fromPreview);
+        Assert.Equal(fromPreview, fromCheck);
+
+        var last = history.Points[^1];
+        Assert.Equal(6, last.Value);
+        Assert.Equal(new[] { "payments", "checkout" }, history.Groups.Select(g => g.Label));
+        Assert.Equal(new[] { 6d, 2d }, last.Groups.Select(v => v!.Value));
+        Assert.Equal(1, history.Firings);
+    }
+
+    /// <summary>
+    /// A rule saved under a parser that accepted its filter, which this one refuses, says so in its
+    /// state — the list and the editor show it — and in the log once, not on every check. It keeps
+    /// its state and is not evaluated.
+    /// </summary>
+    [Fact]
+    public async Task A_filter_that_no_longer_parses_is_said_once_and_kept_in_the_state()
+    {
+        var rule = Save(new AlertRule
+        {
+            Id = "broken", Name = "broken", Source = AlertSource.Log, Filter = "@l = 'Error' and (Elapsed > )",
+            Threshold = 1, Window = TimeSpan.FromMinutes(5),
+        });
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        var s = StateOf(rule);
+        Assert.False(string.IsNullOrEmpty(s.Error));
+        Assert.Equal(DateTimeOffset.MinValue, s.EvaluatedAt);
+        Assert.Single(_log.Lines, l => l.Contains("does not parse", StringComparison.Ordinal));
+    }
+
+    // ── Cost ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// One search slot serves a whole cycle — a plain count, a measure and a split rule take it once
+    /// — and a server whose slots are all busy gets a cycle that reads nothing: the rules keep
+    /// their state and nothing is sent, as with a store that cannot answer.
+    /// </summary>
+    [Fact]
+    public async Task One_search_slot_serves_a_cycle_and_a_busy_server_skips_the_log_rules()
+    {
+        Write(_t0, "payments", 5);
+        Save(new AlertRule { Id = "plain", Name = "plain", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1 });
+        Save(new AlertRule
+        {
+            Id = "measure", Name = "measure", Source = AlertSource.Log, Filter = "@l = 'Error'",
+            Measure = new AlertMeasure { Kind = AlertMeasureKind.CountOf, Property = "Elapsed" }, Threshold = 1,
+        });
+        var split = Save(SplitRule("split", 3));
+
+        var open = new CountingGate(grant: true);
+        var granted = NewEvaluator(open);
+        _more.Add(granted);
+        await granted.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal((1, 1), (open.Entered, open.Released));
+        Assert.All(granted.GetStates(), s => Assert.NotEqual(DateTimeOffset.MinValue, s.EvaluatedAt));
+
+        // A second evaluator over the same database — it restores what the first one wrote — whose
+        // server has no slot to give: its check changes nothing it restored.
+        var shut = new CountingGate(grant: false);
+        var refused = NewEvaluator(shut);
+        _more.Add(refused);
+        _sent.Clear();
+        var before = refused.GetStates().ToDictionary(s => s.RuleId, s => (s.State, s.LastValue, s.EvaluatedAt));
+        await refused.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var after = refused.GetStates().ToDictionary(s => s.RuleId, s => (s.State, s.LastValue, s.EvaluatedAt));
+
+        Assert.Equal(1, shut.Entered);   // asked once for the cycle, not once per rule
+        Assert.Equal(before, after);
+        Assert.Equal(DateTimeOffset.MinValue, after[split.Id].EvaluatedAt);
+        Assert.Empty(_sent);
+        Assert.Contains(_log.Lines, l => l.Contains("search slot", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A rule tracks at most its <see cref="AlertRule.MaxGroups"/>: the worst groups take the slots,
+    /// the rest past the threshold are counted — in the state and in the notification.
+    /// </summary>
+    [Fact]
+    public async Task Groups_past_the_limit_are_counted_not_tracked()
+    {
+        Write(_t0, "a", 9);
+        Write(_t0, "b", 8);
+        Write(_t0, "c", 7);
+        Write(_t0, "d", 6);
+        var rule = Save(SplitRule("limit", 3, b => b.MaxGroups = 2));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var s = StateOf(rule);
+        Assert.Equal(new[] { "a", "b" }, s.Groups!.Select(g => g.Label));
+        Assert.Equal(2, s.GroupsOverLimit);
+        Assert.Equal(2, Assert.Single(_sent).GroupsOverLimit);
+    }
+
+    // ── Groups that change ───────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A group of a measure that has no event has no value: it keeps its state for a while, and
+    /// once it has been gone long enough a firing one resolves — "no data since …" — and is forgotten.
+    /// </summary>
+    [Fact]
+    public async Task A_group_of_a_measure_that_goes_away_resolves_with_no_data()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("gone", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(8));    // no event, not gone yet: kept as it was
+        var kept = GroupsOf(StateOf(rule))["payments"];
+        Assert.Equal(AlertState.Firing, kept.State);
+        Assert.Null(kept.Value);
+        Assert.Empty(_sent);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(20));   // ten minutes past its last sighting: gone
+        Assert.Empty(StateOf(rule).Groups!);
+        var resolved = Assert.Single(_sent);
+        Assert.Equal(AlertState.Ok, resolved.State);
+        Assert.StartsWith("no data since", Assert.Single(resolved.Groups).Note);
+    }
+
+    /// <summary>
+    /// A new filter, measure or group-by means new groups: the old ones are forgotten, and a firing
+    /// one is resolved — "rule changed" — in the history and at the channels, so the incident a
+    /// receiver opened under its id is closed where it was opened.
+    /// </summary>
+    [Fact]
+    public async Task Changing_the_group_by_resolves_the_firing_groups_and_forgets_them()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("regroup", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(AlertState.Firing, StateOf(rule).State);
+        _sent.Clear();
+
+        Save(SplitRule("regroup", 3, b => b.GroupBy = ["@l"]));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        Assert.Equal(new[] { "Error" }, StateOf(rule).Groups!.Select(g => g.Label));
+        var sent = _sent.ToArray();
+        Assert.Equal(2, sent.Length);
+        var closed = Assert.Single(sent[0].Groups);
+        Assert.Equal((AlertState.Ok, "payments", "rule changed"), (sent[0].State, closed.Label, closed.Note));
+        Assert.Equal((AlertState.Firing, "Error"), (sent[1].State, Assert.Single(sent[1].Groups).Label));
+        Assert.Contains(_evaluator.GetHistory(), h => h.State == AlertState.Ok && h.Group == "payments");
+    }
+
+    /// <summary>A rule no longer split by groups closes its firing groups — "rule changed" — and goes on as one rule.</summary>
+    [Fact]
+    public async Task A_rule_that_stops_being_split_closes_its_firing_groups()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("unsplit", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        _sent.Clear();
+
+        // The worst group's count now: one value for the rule, no incident per group.
+        Save(SplitRule("unsplit", 3, b => { b.PerGroup = false; b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Count }; }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        var sent = _sent.ToArray();
+        var closed = Assert.Single(sent, e => e.State == AlertState.Ok);
+        Assert.Equal(("payments", "rule changed"), (Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+        Assert.Contains(sent, e => e.State == AlertState.Firing && e.Groups.Count == 0);
+        Assert.Null(StateOf(rule).Groups);
+    }
+
+    /// <summary>
+    /// A rule split into groups closes the state it had as a whole — "rule changed" — and forgets
+    /// it on disk too: undone, even after a restart, the rule starts afresh and says so, rather than
+    /// taking up a firing state whose incident it had closed.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_that_becomes_split_closes_its_state_as_a_whole_and_it_does_not_come_back()
+    {
+        Write(_t0, "payments", 5);
+        var whole = Save(SplitRule("whole", 3, b => { b.GroupBy = null; b.PerGroup = false; }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(AlertState.Firing, StateOf(whole).State);
+        _sent.Clear();
+
+        Save(SplitRule("whole", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var sent = _sent.ToArray();
+        Assert.Equal(2, sent.Length);
+        Assert.Equal((AlertState.Ok, "rule changed"), (sent[0].State, sent[0].Note));
+        Assert.Empty(sent[0].Groups);
+        Assert.Equal((AlertState.Firing, "payments"), (sent[1].State, Assert.Single(sent[1].Groups).Label));
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        _sent.Clear();
+        Save(SplitRule("whole", 3, b => { b.GroupBy = null; b.PerGroup = false; }));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+
+        sent = _sent.ToArray();
+        Assert.Contains(sent, e => e.State == AlertState.Ok && e.Groups.Count == 1 && e.Groups[0].Note == "rule changed");
+        Assert.Contains(sent, e => e.State == AlertState.Firing && e.Groups.Count == 0);
+    }
+
+    /// <summary>
+    /// Saved before measures existed, a log rule could carry a group-by the API took and never read.
+    /// It still counts its filter as a whole: a group-by makes groups only with a measure or a split.
+    /// </summary>
+    [Fact]
+    public async Task A_log_rule_saved_with_a_group_by_and_no_measure_still_counts_its_filter_as_a_whole()
+    {
+        Write(_t0, "a", 3);
+        Write(_t0, "b", 3);
+        var legacy = Save(new AlertRule
+        {
+            Id = "legacy", Name = "legacy", Source = AlertSource.Log, Filter = "@l = 'Error'", GroupBy = ["@service"],
+            Comparator = AlertComparator.GreaterOrEqual, Threshold = 5, Window = TimeSpan.FromMinutes(5),
+            For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
+        });
+        Assert.True(legacy.IsPlainLogCount);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var s = StateOf(legacy);
+        Assert.Equal((AlertState.Firing, 6d), (s.State, s.LastValue));   // 3 + 3, not the worst service's 3
+        Assert.Null(s.Groups);
+    }
+
+    // ── Admission ────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Under "count &lt; N" a service the window did not hold is at 0 — past the threshold, not the
+    /// quietest group there is. A newcomer past the threshold takes the slot of a group that is not
+    /// past it, never of the one that just went silent: that one fires.
+    /// </summary>
+    [Fact]
+    public async Task A_count_group_the_window_did_not_hold_keeps_its_slot_under_a_less_than_rule()
+    {
+        Write(_t0, "a", 150);
+        Write(_t0, "b", 150);
+        var rule = Save(SplitRule("quiet", 100, b => { b.Comparator = AlertComparator.LessThan; b.MaxGroups = 2; }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.All(StateOf(rule).Groups!, g => Assert.Equal(AlertState.Ok, g.State));
+
+        Write(_t0.AddMinutes(6), "b", 150);
+        Write(_t0.AddMinutes(6), "x", 5);
+        _sent.Clear();
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(8));   // "a" silent, "b" as before, "x" new with 5
+
+        var groups = GroupsOf(StateOf(rule));
+        Assert.Equal(AlertState.Firing, groups["a"].State);
+        Assert.Equal(AlertState.Firing, groups["x"].State);
+        Assert.False(groups.ContainsKey("b"));                     // Ok and not past the threshold: the one pushed out
+        Assert.Equal(new[] { "a", "x" }, Assert.Single(_sent).Groups.Select(g => g.Label).Order());
+    }
+
+    // ── Restarts ─────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A firing group of a measure is gone after ten minutes of checks that did not see it — and the
+    /// time the server was down is not such time: after a restart the clock starts at the first check.
+    /// Its note names its last sighting, which is written while it is seen.
+    /// </summary>
+    [Fact]
+    public async Task A_restart_adds_no_time_to_a_groups_absence()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("seen", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));   // still seen
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(20));   // seventeen minutes since it was seen, all of them down
+        Assert.Equal(AlertState.Firing, restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Single().State);
+        Assert.Empty(_sent);
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(31));   // ten minutes of checks that did not see it
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(3):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
+    // ── Search slots ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A count read from event headers — volume over the window, no level named — scans nothing and
+    /// takes no search slot: it is checked when every slot is busy, as it was before slots were asked
+    /// for, while a rule that scans is skipped.
+    /// </summary>
+    [Fact]
+    public async Task A_count_read_from_event_headers_takes_no_search_slot()
+    {
+        Write(_t0, "payments", 3);
+        var volume = Save(new AlertRule { Id = "volume", Name = "volume", Source = AlertSource.Log, Threshold = 2 });
+        var shut = new CountingGate(grant: false);
+        var ev = NewEvaluator(shut);
+        _more.Add(ev);
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(0, shut.Entered);
+        var s = ev.GetStates().Single(x => x.RuleId == volume.Id);
+        Assert.Equal((AlertState.Firing, 3d), (s.State, s.LastValue));
+
+        var errors = Save(new AlertRule { Id = "errors", Name = "errors", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 2 });
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal(1, shut.Entered);
+        Assert.Equal(DateTimeOffset.MinValue, ev.GetStates().Single(x => x.RuleId == errors.Id).EvaluatedAt);   // no slot: skipped
+        Assert.Equal(_t0.AddMinutes(2), ev.GetStates().Single(x => x.RuleId == volume.Id).EvaluatedAt);      // checked all the same
+    }
+
+    /// <summary>
+    /// A rule the checks pass by says so in its state — why, and since the first check that passed it
+    /// by — and stops saying it at the first check that reads it. And a check waits for a slot as long
+    /// as one rule may take, not the server's wait for a person at the Logs page; a preview, which a
+    /// person is waiting on, keeps that one.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_the_checks_pass_by_says_why_and_since_when_in_its_state()
+    {
+        Write(_t0, "payments", 3);
+        var errors = Save(new AlertRule { Id = "errors", Name = "errors", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 2 });
+        var shut = new CountingGate(grant: false);
+        var ev = NewEvaluator(shut);
+        _more.Add(ev);
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal(new AlertSkip("busy", _t0.AddMinutes(1)), ev.GetStates().Single(s => s.RuleId == errors.Id).Skipped);
+        Assert.Equal(ev.RuleEvaluationBudget, shut.LastWait);
+
+        await ev.PreviewReadingAsync(errors);
+        Assert.Equal(TimeSpan.Zero, shut.LastWait);   // the server's own wait: zero asks for it
+
+        shut.Grant = true;                            // a slot is free again
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(3));
+        var s = ev.GetStates().Single(x => x.RuleId == errors.Id);
+        Assert.Null(s.Skipped);
+        Assert.Equal(_t0.AddMinutes(3), s.EvaluatedAt);
+    }
+
+    /// <summary>
+    /// A history check whose request is cancelled — the editor read again, or left — stops reading and
+    /// gives its search slot back: the editor's abandoned reads do not hold the server's slots.
+    /// </summary>
+    [Fact]
+    public async Task A_cancelled_history_check_stops_and_gives_its_slot_back()
+    {
+        Write(_t0, "payments", 3);
+        var rule = Save(SplitRule("cancelled", 1));
+        var gate = new CountingGate(grant: true);
+        var ev = NewEvaluator(gate);
+        _more.Add(ev);
+
+        // Cancelled the moment it has its slot: the request is gone while the history is being read.
+        using var cancelled = new CancellationTokenSource();
+        gate.OnEnter = cancelled.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ev.BacktestAsync(rule, TimeSpan.FromDays(7), cancelled.Token));
+        Assert.Equal((1, 1), (gate.Entered, gate.Released));    // the slot it took is back
+    }
+
+    /// <summary>The cycle's slot goes back after its last scanning log rule — not held while the rules after it are read.</summary>
+    [Fact]
+    public async Task The_search_slot_goes_back_after_the_last_scanning_log_rule()
+    {
+        Write(_t0, "payments", 2);
+        Save(new AlertRule { Id = "errors", Name = "errors", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1 });
+        Save(new AlertRule { Id = "trace", Name = "trace", Source = AlertSource.Trace, Service = "checkout", Threshold = 1 });
+
+        var gate   = new CountingGate(grant: true);
+        var traces = new TraceStatsProbe(gate);
+        var ev = NewEvaluator(gate, traces);
+        _more.Add(ev);
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Equal((1, 1), (gate.Entered, gate.Released));
+        Assert.Equal(0, traces.SlotsHeldWhenRead);
+    }
+
+    /// <summary>
+    /// A preview or a history check cut short says so in its own answer — partial — and not in the
+    /// server log, which is for checks: a check cut short still says it there.
+    /// </summary>
+    [Fact]
+    public async Task A_preview_cut_short_says_so_in_its_answer_not_in_the_log()
+    {
+        Write(DateTimeOffset.UtcNow.AddMinutes(-1), "payments", 3);   // in the preview's window: there is something to cut short
+        Write(_t0, "payments", 3);                                    // and in the check's
+        var rule = Save(new AlertRule { Id = "floor", Name = "floor", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1 });
+        _evaluator.RuleEvaluationBudget = TimeSpan.Zero;   // expired before the read starts
+
+        var preview = await _evaluator.PreviewReadingAsync(rule);
+        Assert.True(preview.Partial);
+        Assert.Equal("its evaluation budget expired", preview.PartialReason);
+        await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("a floor", StringComparison.Ordinal));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Contains(_log.Lines, l => l.Contains("a floor", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A group's state survives a restart as a rule's does: still firing, and not announced again
+    /// by the first check after it.
+    /// </summary>
+    [Fact]
+    public async Task Group_states_survive_a_restart_without_a_second_notification()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("restart", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        Assert.Equal(AlertState.Firing, restarted.GetStates().Single(s => s.RuleId == rule.Id).State);
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal(AlertState.Firing, restarted.GetStates().Single(s => s.RuleId == rule.Id).State);
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// A read that ran out of its budget is partial, and a partial count is a floor: it may keep a
+    /// "≥" group firing, never resolve it. Here the second check reads nothing at all — every group
+    /// absent, a 0 that would have resolved them — and the groups stay as they were.
+    /// </summary>
+    [Fact]
+    public async Task A_partial_read_does_not_resolve_a_firing_group()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("partial", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        _sent.Clear();
+
+        _evaluator.RuleEvaluationBudget = TimeSpan.Zero;   // expired before the read starts
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+        Assert.Empty(_sent);
+        // Read, partial — not a read that threw, which would leave the group as it was too.
+        Assert.Equal(_t0.AddMinutes(2), StateOf(rule).EvaluatedAt);
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("Failed to evaluate", StringComparison.Ordinal));
+    }
+
+    // ── Incidents, one after another ─────────────────────────────────────────────
+
+    /// <summary>
+    /// A rule that fires at once (For = 0) announces every incident, not only its first: fired,
+    /// resolved, past the threshold again — announced and in the history again. In main the second
+    /// incident went unannounced until a restart. Within the cooldown the announcement waits, and goes
+    /// out when the cooldown is over.
+    /// </summary>
+    [Fact]
+    public async Task Every_incident_is_announced_not_only_the_first()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0.AddMinutes(20), "payments", 5);
+        var plain = Save(new AlertRule
+        {
+            Id = "again", Name = "again", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 3,
+            Window = TimeSpan.FromMinutes(5), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
+        });
+        var split = Save(SplitRule("again-split", 3));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));      // first incident
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(10));     // resolved
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(21));     // second incident
+
+        foreach (var rule in new[] { plain, split })
+        {
+            var sent = _sent.Where(e => e.Rule.Id == rule.Id).Select(e => e.State);
+            Assert.Equal(new[] { AlertState.Firing, AlertState.Ok, AlertState.Firing }, sent);
+            Assert.Equal(2, _evaluator.GetHistory().Count(h => h.RuleId == rule.Id && h.State == AlertState.Firing));
+        }
+    }
+
+    [Fact]
+    public async Task An_incident_within_the_cooldown_is_announced_when_the_cooldown_is_over()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0.AddMinutes(8), "payments", 5);
+        Write(_t0.AddMinutes(14), "payments", 5);
+        Save(new AlertRule
+        {
+            Id = "cool", Name = "cool", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 3,
+            Window = TimeSpan.FromMinutes(5), For = TimeSpan.Zero, Cooldown = TimeSpan.FromMinutes(15),
+        });
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));      // fires: announced
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7));      // resolved
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(9));      // past it again, eight minutes in: inside the cooldown
+        Assert.Equal(new[] { AlertState.Firing, AlertState.Ok }, _sent.Select(e => e.State));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(16));     // still past it, the cooldown over: announced now
+        Assert.Equal(new[] { AlertState.Firing, AlertState.Ok, AlertState.Firing }, _sent.Select(e => e.State));
+    }
+
+    // ── A dead-man's switch ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A plain dead-man's switch whose scan ran out of its budget read a floor of 0 — no proof that no
+    /// event came — and fired "no event" over a window nobody read. One rule for a partial read on
+    /// every log road now: the floor decides only what a floor can, and this rule is left as it was.
+    /// </summary>
+    [Fact]
+    public async Task A_dead_mans_switch_does_not_fire_on_a_scan_cut_short()
+    {
+        Write(_t0, "billing", 3);
+        var rule = Save(new AlertRule
+        {
+            Id = "dm", Name = "dm", Source = AlertSource.Log, Filter = "@l = 'Error'", NoData = true,
+            Window = TimeSpan.FromMinutes(5), Cooldown = TimeSpan.Zero,
+        });
+
+        _evaluator.RuleEvaluationBudget = TimeSpan.Zero;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(AlertState.Ok, StateOf(rule).State);
+        Assert.Empty(_sent);
+
+        _evaluator.RuleEvaluationBudget = TimeSpan.FromSeconds(10);
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal((AlertState.Ok, 3d), (StateOf(rule).State, StateOf(rule).LastValue));
+    }
+
+    /// <summary>The switch's condition is count &lt; 1, whatever threshold was stored beside it.</summary>
+    [Fact]
+    public async Task A_dead_mans_switch_compares_with_1_not_the_stored_threshold()
+    {
+        Write(_t0, "billing", 3);
+        var rule = Save(new AlertRule
+        {
+            Id = "dm5", Name = "dm5", Source = AlertSource.Log, Filter = "@l = 'Error'", NoData = true,
+            Comparator = AlertComparator.LessThan, Threshold = 5, Window = TimeSpan.FromMinutes(5), Cooldown = TimeSpan.Zero,
+        });
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));      // 3 events: "< 5" would fire, "< 1" does not
+        Assert.Equal((AlertState.Ok, 3d), (StateOf(rule).State, StateOf(rule).LastValue));
+    }
+
+    /// <summary>
+    /// A split dead-man's switch knows its healthy groups after a restart too — each group's row is
+    /// written when it is admitted, not only when its state changes — so a service that goes quiet
+    /// before it is seen again fires, as it does for an evaluator that kept running.
+    /// </summary>
+    [Fact]
+    public async Task A_split_dead_mans_switch_keeps_its_healthy_groups_across_a_restart()
+    {
+        Write(_t0, "orders", 1);
+        Write(_t0, "billing", 1);
+        Write(_t0.AddMinutes(10), "billing", 1);
+        var rule = Save(SplitRule("quiet", 1, b => { b.Filter = null; b.NoData = true; }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal(2, StateOf(rule).GroupsTotal);
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        Assert.Equal(2, restarted.GetStates().Single(s => s.RuleId == rule.Id).GroupsTotal);
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(12));      // window [t0+7m, t0+12m]: billing only
+        Assert.Equal("orders", Assert.Single(Assert.Single(_sent).Groups).Label);
+    }
+
+    /// <summary>A rule at its limit counts the groups it saw and does not track — quiet ones too — in its state.</summary>
+    [Fact]
+    public async Task A_rule_at_its_limit_counts_the_groups_it_does_not_track()
+    {
+        Write(_t0, "a", 9);
+        Write(_t0, "b", 8);
+        Write(_t0, "c", 1);
+        Write(_t0, "d", 7);
+        var rule = Save(SplitRule("count-untracked", 5, b => b.MaxGroups = 2));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var s = StateOf(rule);
+        Assert.Equal(new[] { "a", "b" }, s.Groups!.Select(g => g.Label));
+        Assert.Equal(1, s.GroupsOverLimit);     // d: past the threshold, no slot
+        Assert.Equal(2, s.GroupsNotTracked);    // d, and c — quiet, no slot either
+    }
+
+    /// <summary>
+    /// A select and a split rule over a log store that cannot answer keep what they had, as a plain
+    /// count does (#94, #95). Both fire; the store stops and starts again over the same directory with
+    /// its catalog still loading — the first checks after a restart — then loads, then closes outside
+    /// any host stop. While it cannot answer, the rule and its firing group stay firing, nothing is
+    /// sent or resolved, and each rule says why it is not checked; once it can, both are read again.
+    /// </summary>
+    [Fact]
+    public async Task A_select_and_a_split_rule_keep_their_state_over_a_loading_or_closed_store()
+    {
+        for (int i = 0; i < 3; i++) Write(_t0.AddSeconds(i), "payments", elapsed: 900);
+        Write(_t0, "checkout", 1);
+        var split  = Save(SplitRule("held-split", 2));
+        var select = Save(SplitRule("held-select", 500, b =>
+        {
+            b.GroupBy = null; b.PerGroup = false; b.Comparator = AlertComparator.GreaterThan;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Avg, Property = "Elapsed" };
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal((AlertState.Firing, AlertState.Firing), (StateOf(split).State, StateOf(select).State));
+        int sent = _sent.Count;
+
+        await _engine.DisposeAsync();   // its last flush puts the events in cold segments
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        StorageEngine.HoldCatalogScanForTest.Value = hold.Task;
+        try { OpenEngine(); }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+
+        try
+        {
+            Assert.Equal(QueryAvailability.Loading, _engine.Availability);
+            var restarted = NewEvaluator();
+            _more.Add(restarted);
+            AlertStateSnapshot Of(AlertRule r) => restarted.GetStates().Single(s => s.RuleId == r.Id);
+            void AssertHeld(string why)
+            {
+                Assert.Equal((AlertState.Firing, why), (Of(split).State, Of(split).Skipped?.Reason));
+                Assert.Equal((AlertState.Firing, why), (Of(select).State, Of(select).Skipped?.Reason));
+                Assert.Equal(AlertState.Firing, Of(split).Groups!.Single(g => g.Label == "payments").State);
+                Assert.Equal(sent, _sent.Count);
+            }
+
+            await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+            AssertHeld("loading");
+
+            hold.SetResult();
+            await _engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
+            await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+            Assert.Null(Of(split).Skipped);
+            Assert.Null(Of(select).Skipped);
+            Assert.Equal((AlertState.Firing, 900d), (Of(select).State, Of(select).LastValue));
+            Assert.Equal(sent, _sent.Count);   // read again, still firing: nothing new to say
+
+            await _engine.DisposeAsync();      // closed, and no host is stopping
+            await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+            AssertHeld("closed");
+            Assert.DoesNotContain(restarted.GetHistory(), h => h.State == AlertState.Ok);
+        }
+        finally { hold.TrySetResult(); }
+    }
+
+    // ── Across a restart ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A group's acknowledgement and escalation are kept across a restart: an acknowledged group is not
+    /// re-sent, and an escalated one not escalated again, by the first check after it.
+    /// </summary>
+    [Fact]
+    public async Task A_groups_acknowledgement_and_escalation_survive_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "checkout", 5);
+        var rule = Save(SplitRule("esc", 3, b => { b.Repeat = TimeSpan.FromMinutes(1); b.Escalate = TimeSpan.FromMinutes(2); }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));      // both fire
+        var ids = GroupsOf(StateOf(rule));
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops", ids["payments"].Id));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(4));      // checkout: re-sent and escalated; payments: neither
+        Assert.Contains(_sent, e => e.IsEscalation && e.Groups.Single().Label == "checkout");
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        var payments = restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Single(g => g.Label == "payments");
+        Assert.Equal("ops", payments.AckedBy);
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4.5));
+        Assert.DoesNotContain(_sent, e => e.IsEscalation);                                   // checkout was escalated already
+        Assert.DoesNotContain(_sent, e => e.Groups.Any(g => g.Label == "payments"));          // payments is acknowledged
+    }
+
+    /// <summary>A silence of one group is still one group's silence after a restart.</summary>
+    [Fact]
+    public async Task A_groups_silence_stays_the_groups_across_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "checkout", 5);
+        var rule = Save(SplitRule("hush", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        var payments = GroupsOf(StateOf(rule))["payments"];
+        _evaluator.AddSilence(new AlertSilence
+        {
+            Id = "s1", RuleId = rule.Id, GroupId = payments.Id, Group = payments.Label, Until = DateTimeOffset.UtcNow.AddHours(1),
+        });
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        var silence = Assert.Single(restarted.GetSilences());
+        Assert.Equal((payments.Id, "payments"), (silence.GroupId, silence.Group));
+
+        _sent.Clear();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(8));       // nothing in the window: both resolve — payments silenced, checkout said
+        Assert.Equal("checkout", Assert.Single(Assert.Single(_sent).Groups).Label);
+    }
+
+    /// <summary>A Pending group keeps the For credit it was seen to earn across a restart, as a rule does (#94).</summary>
+    [Fact]
+    public async Task A_pending_groups_for_credit_survives_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0.AddMinutes(2), "payments", 5);
+        var rule = Save(SplitRule("pending", 3, b => b.For = TimeSpan.FromMinutes(2)));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));      // pending
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));      // a minute of credit
+        Assert.Equal(AlertState.Pending, GroupsOf(StateOf(rule))["payments"].State);
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));       // restarted at once: the minute down adds nothing
+        Assert.Equal(AlertState.Pending, restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Single().State);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(5));       // a second minute seen: past For
+        Assert.Equal(AlertState.Firing, restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Single().State);
+    }
+
+    // ── Worst group, history ─────────────────────────────────────────────────────
+
+    /// <summary>A rule grouped but not split compares its worst group: the largest above, the smallest below.</summary>
+    [Fact]
+    public async Task A_rule_grouped_but_not_split_compares_its_worst_group()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "checkout", 3);
+        var above = Save(SplitRule("worst-above", 4, b => { b.PerGroup = false; b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Count }; }));
+        var below = Save(SplitRule("worst-below", 4, b =>
+        {
+            b.PerGroup = false; b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Count }; b.Comparator = AlertComparator.LessThan;
+        }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Equal((AlertState.Firing, 5d), (StateOf(above).State, StateOf(above).LastValue));
+        Assert.Equal((AlertState.Firing, 3d), (StateOf(below).State, StateOf(below).LastValue));
+        Assert.All(_sent, e => Assert.Empty(e.Groups));
+    }
+
+    /// <summary>A rule grouped but not split decides nothing on a read cut short that a floor cannot decide.</summary>
+    [Fact]
+    public async Task A_rule_grouped_but_not_split_decides_nothing_on_a_read_cut_short()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("worst-partial", 4, b => { b.PerGroup = false; b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Count }; }));
+        _evaluator.RuleEvaluationBudget = TimeSpan.Zero;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal((AlertState.Ok, DateTimeOffset.MinValue), (StateOf(rule).State, StateOf(rule).EvaluatedAt));
+    }
+
+    /// <summary>
+    /// The history check replays a range oldest first, every incident counted — two here, apart — and
+    /// takes at most 144 points, widening its step to cover a long range.
+    /// </summary>
+    [Fact]
+    public async Task The_history_check_replays_oldest_first_and_takes_at_most_144_points()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Write(now.AddMinutes(-32.5), "a", 4);
+        Write(now.AddMinutes(-12.5), "a", 4);
+        var plain = Save(new AlertRule
+        {
+            Id = "hist", Name = "hist", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 3,
+            Window = TimeSpan.FromMinutes(5), Cooldown = TimeSpan.Zero,
+        });
+
+        var h = await _evaluator.BacktestAsync(plain, TimeSpan.FromHours(1));
+        Assert.Equal(12, h.Points.Count);
+        for (int i = 1; i < h.Points.Count; i++) Assert.True(h.Points[i].At > h.Points[i - 1].At);
+        Assert.Equal(new double?[] { 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0 }, h.Points.Select(p => p.Value).ToArray());
+        Assert.Equal(2, h.Firings);
+        Assert.Equal(TimeSpan.FromMinutes(10), h.FiringTime);
+
+        var minute = Save(new AlertRule
+        {
+            Id = "hist-1m", Name = "hist-1m", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 3,
+            Window = TimeSpan.FromMinutes(1), Cooldown = TimeSpan.Zero,
+        });
+        var week = await _evaluator.BacktestAsync(minute, TimeSpan.FromDays(7));
+        Assert.Equal(AlertEvaluator.MaxHistoryPoints, week.Points.Count);
+        Assert.Equal(TimeSpan.FromMinutes(70), week.Step);
+    }
+
+    // ── Stand-ins ────────────────────────────────────────────────────────────────
+
+    private sealed class CountingGate(bool grant) : IAlertSearchGate
+    {
+        public int Entered, Released;
+        /// <summary>Whether a slot is given; a test may change it between checks.</summary>
+        public bool Grant = grant;
+        /// <summary>Called as a slot is asked for — a test's hook into "while it holds one".</summary>
+        public Action? OnEnter;
+        public TimeSpan Budget => TimeSpan.Zero;
+
+        /// <summary>How long the last caller was ready to wait.</summary>
+        public TimeSpan LastWait;
+
+        public ValueTask<IDisposable?> TryEnterAsync(TimeSpan wait, CancellationToken ct)
+        {
+            LastWait = wait;
+            OnEnter?.Invoke();
+            Interlocked.Increment(ref Entered);
+            return new(Grant ? new Lease(this) : null);
+        }
+
+        private sealed class Lease(CountingGate gate) : IDisposable
+        {
+            public void Dispose() => Interlocked.Increment(ref gate.Released);
+        }
+    }
+
+    /// <summary>A trace store with nothing in it, which notes how many search slots were held when it was read.</summary>
+    private sealed class TraceStatsProbe(CountingGate gate) : Ameto.Tracing.ITraceStatsProvider
+    {
+        public int SlotsHeldWhenRead = -1;
+
+        public Task<IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats>> GetAggregateStatsAsync(
+            DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
+        {
+            SlotsHeldWhenRead = Volatile.Read(ref gate.Entered) - Volatile.Read(ref gate.Released);
+            return Task.FromResult<IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats>>([]);
+        }
+    }
+
+    private sealed class WarningLog : ILogger<AlertEvaluator>
+    {
+        public readonly ConcurrentQueue<string> Lines = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= Microsoft.Extensions.Logging.LogLevel.Warning) Lines.Enqueue(formatter(state, exception));
+        }
+    }
+
+    private sealed class NoopProtector : ISecretProtector
+    {
+        public string Protect(string? plaintext) => plaintext ?? "";
+        public string Unprotect(string? value)   => value ?? "";
+        public bool   IsProtected(string? value) => false;
+    }
+}

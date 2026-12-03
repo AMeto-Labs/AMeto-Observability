@@ -122,7 +122,7 @@
 .ph-field-icon { color: var(--txt-dim); flex-shrink: 0; }
 // The field's highlight overlay and textarea come from events-toolbar.scss; the phone's field
 // is the plain one — no shadow of its own, no Ctrl+Space hint.
-.ph-field .filter-hl-wrap { padding: 8px 0; }
+.ph-field ::ng-deep .filter-hl-wrap { padding: 8px 0; }   /* inside the shared app-filter-field */
 .ph-clear {
   display: inline-flex;
   align-items: center;

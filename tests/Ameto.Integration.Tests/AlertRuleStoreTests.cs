@@ -141,4 +141,83 @@ public sealed class AlertRuleStoreTests : IDisposable
         Assert.Single(loaded);
         Assert.Equal("good", loaded[0].Id);
     }
+
+    // ── Rules saved before measures and groups ────────────────────────────────
+
+    /// <summary>
+    /// A row exactly as the store wrote it before measures and groups existed reads as the rule it
+    /// was: a count of the filter's events, no groups, one incident — read by the road every log rule
+    /// took then (<see cref="AlertRule.IsPlainLogCount"/>).
+    /// </summary>
+    [Fact]
+    public void A_row_written_before_measures_and_groups_reads_as_the_rule_it_was()
+    {
+        NewStore();   // creates the table
+        const string row = """
+            {"Id":"old1","Name":"Errors","Enabled":true,"Severity":"Critical","Source":"Log","Comparator":"GreaterOrEqual",
+             "Threshold":5,"WindowSeconds":600,"ForSeconds":60,"CooldownSeconds":900,"RepeatSeconds":0,"EscalateSeconds":0,
+             "Filter":"@l = 'Error'","NoData":false,"TraceMetric":"ErrorRatePct","Channels":[]}
+            """;
+        using (var conn = new SqliteConnection($"Data Source={Path.Combine(_dir, "Ameto.db")}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO alert_rules (id, data, updated_at) VALUES ('old1', @data, @ts)";
+            cmd.Parameters.AddWithValue("@data", row);
+            cmd.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+        }
+
+        var rule = Assert.Single(NewStore().GetAll());
+        Assert.Null(rule.Measure);
+        Assert.Null(rule.GroupBy);
+        Assert.False(rule.PerGroup);
+        Assert.Equal(AlertRule.DefaultMaxGroups, rule.MaxGroups);
+        Assert.True(rule.IsPlainLogCount);
+        Assert.False(rule.IsPerGroup);
+        Assert.Equal((AlertComparator.GreaterOrEqual, 5d), (rule.EffectiveComparator, rule.EffectiveThreshold));
+    }
+
+    /// <summary>
+    /// Every property of a rule survives the store — written, then read by a fresh store. The rule
+    /// is mapped onto a DTO and back field by field, so a property added to one side and not the
+    /// other would be lost silently; this asks every public property, not a list of them.
+    /// </summary>
+    [Fact]
+    public void Every_rule_property_survives_the_store()
+    {
+        var rule = new AlertRule
+        {
+            Id = "all", Name = "Everything", Enabled = false, Severity = AlertSeverity.Critical, Source = AlertSource.Log,
+            Comparator = AlertComparator.LessThan, Threshold = 7.5, Window = TimeSpan.FromMinutes(7), For = TimeSpan.FromMinutes(2),
+            Cooldown = TimeSpan.FromMinutes(3), RepeatInterval = TimeSpan.FromMinutes(4), EscalateAfter = TimeSpan.FromMinutes(5),
+            Filter = "@l = 'Error'", NoData = true,
+            Measure = new AlertMeasure { Kind = AlertMeasureKind.CountOf, Property = "Elapsed" },
+            PerGroup = true, MaxGroups = 42,
+            Metric = "m", Aggregation = "max", Quantile = 0.9, GroupBy = ["@service", "RequestPath"],
+            Labels = new Dictionary<string, string> { ["k"] = "v" }, Service = "svc", TraceMetric = TraceMetricKind.P99Ms,
+            Channels =
+            [
+                new TelegramChannel { ChatId = "1", BotToken = "t" },
+                new WebhookChannel  { Url = "https://hooks.invalid/x", Headers = new() { ["Authorization"] = "Bearer h" } },
+            ],
+            Template = "{{name}}",
+        };
+        NewStore().Upsert(rule);
+        var back = NewStore().GetById("all")!;
+
+        foreach (var p in typeof(AlertRule).GetProperties())
+        {
+            if (!p.CanWrite) continue;   // the derived ones: computed from the rest
+            Assert.True(
+                System.Text.Json.JsonSerializer.Serialize(p.GetValue(rule)) == System.Text.Json.JsonSerializer.Serialize(p.GetValue(back)),
+                $"{p.Name} did not survive the store");
+        }
+
+        // The loop above writes a channel as the base type its list declares — its kind and no more.
+        // Each channel as what it is: the chat, the token, the URL and the header, in their places.
+        static string[] Channels(AlertRule r) => r.Channels.Select(c => System.Text.Json.JsonSerializer.Serialize(c, c.GetType())).ToArray();
+        Assert.Equal(Channels(rule), Channels(back));
+        Assert.Contains("Bearer h", Channels(back)[1]);
+    }
 }
