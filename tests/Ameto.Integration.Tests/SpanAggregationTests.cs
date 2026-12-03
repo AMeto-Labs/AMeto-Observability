@@ -1,0 +1,378 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using MessagePack;
+using Ameto.Tracing;
+using Ameto.Tracing.Storage;
+using Ameto.Tracing.TraceQL;
+
+namespace Ameto.Integration.Tests;
+
+/// <summary>
+/// <see cref="TraceQLExecutor.AggregateAsync"/>: the spans a TraceQL filter selects, by group — read
+/// from the bytes of each span's attributes, its keys named as the parser names fields, its text the
+/// text a filter compares. The spans come from a provider that hands over exactly what a test gives
+/// it, newest first, and stops where the limit says, as the engine's scan does.
+/// </summary>
+public sealed class SpanAggregationTests
+{
+    private static readonly DateTimeOffset To   = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset From = To.AddMinutes(-5);
+
+    // ── Keys ────────────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("service",                   SpanGroupField.Service,    null)]
+    [InlineData("service.name",              SpanGroupField.Service,    null)]
+    [InlineData("SERVICE",                   SpanGroupField.Service,    null)]
+    [InlineData("name",                      SpanGroupField.Name,       null)]
+    [InlineData("span.name",                 SpanGroupField.Name,       null)]
+    [InlineData("kind",                      SpanGroupField.Kind,       null)]
+    [InlineData("status",                    SpanGroupField.Status,     null)]
+    [InlineData(".http.status_code",         SpanGroupField.HttpStatus, null)]
+    [InlineData(".http.response.status_code", SpanGroupField.HttpStatus, null)]
+    [InlineData(".http.route",               SpanGroupField.Attribute,  "http.route")]
+    [InlineData("  .db.system  ",            SpanGroupField.Attribute,  "db.system")]
+    [InlineData("tenant",                    SpanGroupField.Attribute,  "tenant")]
+    public void A_key_is_named_as_the_parser_names_a_field(string text, SpanGroupField field, string? attribute)
+    {
+        var key = SpanGroupKey.Parse(text);
+        Assert.Equal(field, key.Field);
+        Assert.Equal(attribute, key.Attribute);
+        Assert.Equal(text.Trim(), key.Text);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("duration")]
+    [InlineData(".")]
+    [InlineData("service name")]
+    [InlineData("{ service }")]
+    [InlineData(".a = 1")]
+    [InlineData("\"service\"")]
+    public void A_key_that_is_not_one_field_or_attribute_is_refused(string text) =>
+        Assert.Throws<TraceQLException>(() => SpanGroupKey.Parse(text));
+
+    // ── Groups ──────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Each_built_in_field_reads_as_the_filter_reads_it()
+    {
+        var spans = new[]
+        {
+            Span(1, "checkout", "GET /pay", SpanKind.Server, SpanStatusCode.Error, http: 503),
+            Span(2, "checkout", "GET /pay", SpanKind.Server, SpanStatusCode.Error, http: 503),
+            Span(3, "billing",  "charge",   SpanKind.Client, SpanStatusCode.Unset, http: 0),
+            Span(4, "billing",  "charge",   SpanKind.Consumer, SpanStatusCode.Ok,  http: 0),
+        };
+        var agg = await Aggregate(spans, "{}", ["service", "kind", "status", ".http.status_code"]);
+
+        Assert.Equal(3, agg.GroupsFound);
+        Assert.Equal(new[] { "V:checkout", "V:server", "V:error", "V:503" }, Parts(agg.Groups[0]));
+        Assert.Equal(2, agg.Groups[0].Count);
+        var rest = agg.Groups.Skip(1).Select(Parts).ToList();
+        Assert.Contains(new[] { "V:billing", "V:client", "V:unset", "A" }, rest);
+        Assert.Contains(new[] { "V:billing", "V:consumer", "V:ok", "A" }, rest);
+
+        var byName = await Aggregate(spans, "{}", ["span.name"]);
+        Assert.Equal(new[] { "V:GET /pay", "V:charge" }, byName.Groups.Select(g => Parts(g)[0]).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    [Fact]
+    public async Task An_attribute_reads_as_the_text_a_filter_compares_and_never_shows_a_complex_value()
+    {
+        var spans = new[]
+        {
+            Span(1, attrs: [("k", "text")]),
+            Span(2, attrs: [("k", 42L)]),
+            Span(3, attrs: [("k", 1.5)]),
+            Span(4, attrs: [("k", true)]),
+            Span(5, attrs: [("k", null)]),
+            Span(6, attrs: [("other", "x")]),
+            Span(7, attrs: [("k", new object[] { "secret", 1L })]),
+            Span(8),
+        };
+        var agg = await Aggregate(spans, "{}", [".k"]);
+
+        var parts = agg.Groups.Select(g => Parts(g)[0]).ToHashSet();
+        Assert.Equal(
+            new HashSet<string>
+            {
+                "V:text", "V:" + SpanAttributeBlob.InvariantText(42L), "V:" + SpanAttributeBlob.InvariantText(1.5),
+                "V:" + bool.TrueString, "A", "C",
+            },
+            parts);
+        // nil, a missing key and no attributes at all are one group: absent.
+        Assert.Equal(3, agg.Groups.Single(g => g.Key[0].Kind == SpanKeyKind.Absent).Count);
+        // An array is complex, and its content is nowhere in the answer.
+        var complex = agg.Groups.Single(g => g.Key[0].Kind == SpanKeyKind.Complex);
+        Assert.Null(complex.Key[0].Text);
+    }
+
+    [Fact]
+    public async Task The_last_copy_of_a_key_is_the_one_that_counts()
+    {
+        var spans = new[]
+        {
+            SpanWithBlob(1, Blob(("k", "first"), ("k", "last"))),
+            SpanWithBlob(2, Blob(("k", "first"), ("k", null))),
+        };
+        var agg = await Aggregate(spans, "{}", [".k"]);
+
+        Assert.Equal(new[] { "V:last" }, Parts(agg.Groups.Single(g => g.Key[0].Kind == SpanKeyKind.Value)));
+        Assert.Single(agg.Groups, g => g.Key[0].Kind == SpanKeyKind.Absent);
+    }
+
+    [Fact]
+    public async Task A_record_built_from_a_dictionary_reads_as_its_bytes_would()
+    {
+        (string, object?)[] attrs = [("s", "text"), ("i", 7L), ("n", 3), ("d", 0.25), ("f", 2.5f), ("b", false), ("a", new[] { 1L }), ("z", null)];
+        var fromBytes = await Aggregate([Span(1, attrs: attrs)], "{}", [".s", ".i", ".d", ".b"]);
+        var fromMap   = await Aggregate([SpanWithMap(1, attrs)], "{}", [".s", ".i", ".d", ".b"]);
+        Assert.Equal(Parts(fromBytes.Groups[0]), Parts(fromMap.Groups[0]));
+
+        var odd = await Aggregate([SpanWithMap(2, attrs)], "{}", [".n", ".f", ".a", ".z"]);
+        Assert.Equal(new[] { "V:3", "V:2.5", "C", "A" }, Parts(odd.Groups[0]));
+    }
+
+    [Fact]
+    public async Task A_map_that_will_not_read_whole_is_asked_key_by_key_as_the_filter_asks_it()
+    {
+        // A uint64 past long.MaxValue under one key: the one-walk read refuses the whole map, a
+        // key asked alone refuses only that key — as SpanPredicateEvaluator reads such a span.
+        var buf = new ArrayBufferWriter<byte>();
+        var w = new MessagePackWriter(buf);
+        w.WriteMapHeader(2);
+        w.Write("big"); w.Write(ulong.MaxValue);
+        w.Write("k");   w.Write("kept");
+        w.Flush();
+        var agg = await Aggregate([SpanWithBlob(1, buf.WrittenSpan.ToArray())], "{}", [".big", ".k"]);
+        Assert.Equal(new[] { "A", "V:kept" }, Parts(agg.Groups.Single()));
+    }
+
+    // ── What is counted ─────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Only_a_span_the_filter_answers_true_for_is_counted()
+    {
+        var spans = new[]
+        {
+            Span(1, attrs: [("k", "a")]),
+            Span(2, attrs: [("k", "b")]),
+            Span(3),                      // no k: unknown to both filters below, so in neither
+        };
+        Assert.Equal(1, (await Aggregate(spans, "{ .k = \"a\" }", [])).SpansMatched);
+        Assert.Equal(1, (await Aggregate(spans, "{ !(.k = \"a\") }", [])).SpansMatched);
+        Assert.Equal(3, (await Aggregate(spans, "{ !(.k = \"a\") }", [])).SpansRead);
+    }
+
+    [Fact]
+    public async Task A_group_holds_its_count_errors_durations_longest_and_sum()
+    {
+        var spans = new[]
+        {
+            Span(1, status: SpanStatusCode.Error, durationMs: 3),
+            Span(2, durationMs: 40),
+            Span(3, status: SpanStatusCode.Error, durationMs: 700),
+            Span(4, status: SpanStatusCode.Ok,    durationMs: 7),
+        };
+        var g = (await Aggregate(spans, "{}", [])).Groups.Single();
+
+        Assert.Empty(g.Key);
+        Assert.Equal(4, g.Count);
+        Assert.Equal(2, g.Errors);
+        Assert.Equal(700_000_000L, g.MaxDurationNanos);
+        Assert.Equal(750_000_000d, g.TotalDurationNanos);
+        var expected = new uint[HistogramBuckets.Count];
+        foreach (var ms in new[] { 3, 40, 700, 7 }) expected[HistogramBuckets.IndexOf(ms * 1_000_000L)]++;
+        Assert.Equal(expected, g.Buckets);
+    }
+
+    [Fact]
+    public async Task A_read_that_stops_at_its_limit_says_so_and_how_many_spans_it_read()
+    {
+        var spans = Enumerable.Range(1, 5).Select(i => Span(i)).ToArray();
+
+        var whole = await Aggregate(spans, "{}", [], spanLimit: 5);
+        Assert.False(whole.Truncated);
+        Assert.Equal(long.MinValue, whole.ScanFloorNano);
+
+        var part = await Aggregate(spans, "{}", [], spanLimit: 3);
+        Assert.True(part.Truncated);
+        Assert.Equal(3, part.SpansRead);
+        Assert.Equal(3, part.Groups.Single().Count);
+        Assert.Equal(spans[3].StartTimeUnixNano, part.ScanFloorNano);
+    }
+
+    [Fact]
+    public async Task The_largest_groups_are_kept_whenever_they_were_first_met_and_the_rest_are_counted()
+    {
+        // Newest first: "early" is met first and is the smallest; "big", met last, is the largest.
+        var spans = new List<SpanRecord> { Span(1, service: "early") };
+        for (int i = 0; i < 3; i++) spans.Add(Span(2 + i, service: "middle"));
+        for (int i = 0; i < 5; i++) spans.Add(Span(5 + i, service: "big"));
+
+        var agg = await Aggregate(spans, "{}", ["service"], groupLimit: 2);
+
+        Assert.Equal(3, agg.GroupsFound);
+        Assert.Equal(new[] { "V:big", "V:middle" }, agg.Groups.Select(g => Parts(g)[0]).ToArray());
+        Assert.Equal(9, agg.SpansMatched);
+    }
+
+    [Fact]
+    public async Task Cancelled_it_answers_nothing()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => TraceQLExecutor.AggregateAsync(
+            new ListProvider([Span(1)]), TruePredicate.Instance, From, To, [], 10, 10, cts.Token));
+    }
+
+    [Fact]
+    public async Task More_keys_than_it_takes_are_refused()
+    {
+        var keys = Enumerable.Range(0, TraceQLExecutor.MaxAggregateKeys + 1).Select(i => SpanGroupKey.Parse($".k{i}")).ToArray();
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => TraceQLExecutor.AggregateAsync(
+            new ListProvider([]), TruePredicate.Instance, From, To, keys, 10, 10, CancellationToken.None));
+    }
+
+    /// <summary>
+    /// Nothing is allocated for a span folded into a group already met: ten times the spans, the
+    /// same few groups, the same allocation. Each span carries its key as an attribute, so the key
+    /// is read from its bytes every time.
+    /// </summary>
+    [Fact]
+    public void Folding_a_span_into_a_group_it_has_met_allocates_nothing()
+    {
+        var few  = Enumerable.Range(1, 1_000).Select(i => Span(i, attrs: [("route", "/r" + (i % 3))])).ToArray();
+        var many = Enumerable.Range(1, 10_000).Select(i => Span(i, attrs: [("route", "/r" + (i % 3))])).ToArray();
+        var keys = new[] { SpanGroupKey.Parse("service"), SpanGroupKey.Parse(".route") };
+        var predicate = TraceQLParser.Parse("{ .route != \"/none\" }");
+
+        AllocatedBy(few, predicate, keys);   // warm: the code paths jitted, the pools filled
+        long a = AllocatedBy(few,  predicate, keys);
+        long b = AllocatedBy(many, predicate, keys);
+
+        Assert.True(b - a < 4_096, $"1 000 spans allocated {a:N0} bytes, 10 000 spans {b:N0}: {b - a:N0} more for 9 000 more spans");
+    }
+
+    private static long AllocatedBy(SpanRecord[] spans, SpanPredicate predicate, SpanGroupKey[] keys)
+    {
+        var provider = new ListProvider(spans);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var task = TraceQLExecutor.AggregateAsync(provider, predicate, From, To, keys, TraceQLExecutor.MaxAggregateSpans, 100, CancellationToken.None);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(task.IsCompletedSuccessfully);   // the provider yields synchronously: the whole read ran on this thread
+        Assert.Equal(spans.Length, task.GetAwaiter().GetResult().SpansMatched);
+        return after - before;
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────────────────────
+
+    private static Task<SpanAggregation> Aggregate(
+        IReadOnlyList<SpanRecord> spans, string filter, string[] keys, int spanLimit = 1_000, int groupLimit = 1_000) =>
+        TraceQLExecutor.AggregateAsync(
+            new ListProvider(spans), TraceQLParser.Parse(filter), From, To,
+            keys.Select(SpanGroupKey.Parse).ToArray(), spanLimit, groupLimit, CancellationToken.None);
+
+    /// <summary>A group's key as "V:text", "A" (absent) or "C" (complex), part by part.</summary>
+    private static string[] Parts(SpanGroupStats g) => g.Key.Select(p => p.Kind switch
+    {
+        SpanKeyKind.Value  => "V:" + p.Text,
+        SpanKeyKind.Absent => "A",
+        _                  => "C",
+    }).ToArray();
+
+    /// <summary>The i-th span from the window's end, newest first: i seconds before <see cref="To"/>.</summary>
+    private static SpanRecord Span(
+        int i, string service = "svc", string name = "op", SpanKind kind = SpanKind.Server,
+        SpanStatusCode status = SpanStatusCode.Unset, short http = 0, int durationMs = 1,
+        (string Key, object? Value)[]? attrs = null) =>
+        new()
+        {
+            TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
+            StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+            DurationNanos = durationMs * 1_000_000L,
+            ServiceName = service, Name = name, Kind = kind, Status = status, HttpStatusCode = http,
+            AttributesBytes = attrs is null ? ReadOnlyMemory<byte>.Empty : Blob(attrs),
+        };
+
+    private static SpanRecord SpanWithBlob(int i, byte[] blob) => new()
+    {
+        TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
+        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+        DurationNanos = 1_000_000, ServiceName = "svc", Name = "op", AttributesBytes = blob,
+    };
+
+    private static SpanRecord SpanWithMap(int i, (string Key, object? Value)[] attrs) => new()
+    {
+        TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
+        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+        DurationNanos = 1_000_000, ServiceName = "svc", Name = "op",
+        Attributes = attrs.ToDictionary(a => a.Key, a => a.Value),
+    };
+
+    /// <summary>A msgpack map, as the OTLP mapper writes one; an array value is written as an array.</summary>
+    private static byte[] Blob(params (string Key, object? Value)[] attrs)
+    {
+        var buf = new ArrayBufferWriter<byte>();
+        var w = new MessagePackWriter(buf);
+        w.WriteMapHeader(attrs.Length);
+        foreach (var (k, v) in attrs)
+        {
+            w.Write(k);
+            WriteValue(ref w, v);
+        }
+        w.Flush();
+        return buf.WrittenSpan.ToArray();
+    }
+
+    private static void WriteValue(ref MessagePackWriter w, object? v)
+    {
+        switch (v)
+        {
+            case null:     w.WriteNil(); break;
+            case string s: w.Write(s); break;
+            case long l:   w.Write(l); break;
+            case int n:    w.Write(n); break;
+            case double d: w.Write(d); break;
+            case float f:  w.Write((double)f); break;
+            case bool b:   w.Write(b); break;
+            case System.Collections.IList list:
+                w.WriteArrayHeader(list.Count);
+                foreach (var item in list) WriteValue(ref w, item);
+                break;
+            default: throw new ArgumentException($"no msgpack form for {v.GetType()}");
+        }
+    }
+
+    /// <summary>
+    /// Hands over the spans it holds, in the order given (newest first), up to the limit; stopped by
+    /// the limit, it records where — every span above the next one's start was handed over — as the
+    /// engine's scan does. It ignores the hints: callers post-filter, so the evaluator must.
+    /// </summary>
+    private sealed class ListProvider(IReadOnlyList<SpanRecord> spans) : ITraceProvider
+    {
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
+            SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null,
+            short? httpStatusCode = null, int limit = 200, IReadOnlyList<AttrHint>? attrHints = null,
+            SpanScanFloor? scanFloor = null, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            for (int i = 0; i < spans.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (i == limit)
+                {
+                    scanFloor?.StoppedAbove(spans[i].StartTimeUnixNano);
+                    yield break;
+                }
+                yield return spans[i];
+            }
+            await Task.CompletedTask;
+        }
+    }
+}

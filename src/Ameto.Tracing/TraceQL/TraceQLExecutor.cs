@@ -67,7 +67,7 @@ public sealed class SearchHints
 ///      each span's map — see <see cref="SpanPredicateEvaluator"/>.
 ///   4. Matching spans are grouped by TraceId and returned as <see cref="TraceRowDto"/> list.
 /// </summary>
-public static class TraceQLExecutor
+public static partial class TraceQLExecutor
 {
     // ── Hint extraction ────────────────────────────────────────────────────────
 
