@@ -270,7 +270,14 @@ public static class AlertEndpointMapper
             string? query = rule.IsLogAggregation
                 && AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _)
                 ? text : null;
-            return Results.Ok(new { ok = true, query });
+            // A trace rule's road, as its read takes it: the editor says it before anything is read.
+            string? road = AlertEvaluator.TraceRoadOf(rule) switch
+            {
+                AlertReadRoad.Stats => "stats",
+                AlertReadRoad.Spans => "spans",
+                _                   => null,
+            };
+            return Results.Ok(new { ok = true, query, road });
         });
 
         // ── Draft: a rule from what the Logs page is showing ────────────────────

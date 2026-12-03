@@ -192,6 +192,40 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.True(back.GetProperty("perGroup").GetBoolean());
     }
 
+    /// <summary>
+    /// The editor says where a trace rule's numbers come from as soon as the rule parses, before
+    /// its preview: the save check names the road a check reads it by, by the evaluator's own choice.
+    /// </summary>
+    [Fact]
+    public async Task The_save_check_of_a_trace_rule_names_the_road_a_check_reads_it_by()
+    {
+        var admin = As();
+
+        async Task<string?> RoadOf(object rule)
+        {
+            var (status, body) = await PostAsync(admin, "/api/alerts/validate", rule);
+            Assert.Equal(HttpStatusCode.OK, status);
+            var road = body.GetProperty("road");
+            return road.ValueKind == JsonValueKind.Null ? null : road.GetString();
+        }
+
+        Assert.Equal("stats", await RoadOf(new { source = "Trace", measure = new { kind = "errorRate" } }));
+        Assert.Equal("stats", await RoadOf(new
+        {
+            source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "p95" }, groupBy = new[] { "service" }, perGroup = true,
+        }));
+        Assert.Equal("spans", await RoadOf(new { source = "Trace", filter = "{ status = error }", measure = new { kind = "count" } }));
+        Assert.Equal("spans", await RoadOf(new { source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "avg" } }));
+        Assert.Equal("spans", await RoadOf(new { source = "Trace", measure = new { kind = "count" }, groupBy = new[] { ".http.route" }, perGroup = true }));
+        // A rule of the old kind: its statistic decides, and only an average is read from spans.
+        Assert.Equal("stats", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "P95Ms" }));
+        Assert.Equal("stats", await RoadOf(new { source = "Trace", traceMetric = "SpanCount" }));
+        Assert.Equal("spans", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "AvgDurationMs" }));
+        // Any other rule has no road.
+        Assert.Null(await RoadOf(new { source = "Log", filter = "@l = 'Error'" }));
+        Assert.Null(await RoadOf(new { source = "Metric", metric = "m" }));
+    }
+
     // ── Preview ───────────────────────────────────────────────────────────────
 
     [Fact]

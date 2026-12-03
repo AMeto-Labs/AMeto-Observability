@@ -243,15 +243,15 @@ public sealed class AlertDispatcher
 
     /// <summary>
     /// What a rule computes: a log rule's as the Logs page would write it — <c>count</c>,
-    /// <c>avg(Elapsed)</c>; a trace rule's over its spans' durations — <c>count</c>, <c>error rate %</c>,
-    /// <c>p95 ms</c>; a metric rule's as its aggregation of the metric — <c>rate(http_requests_total)</c>.
+    /// <c>avg(Elapsed)</c>; a trace rule's over its spans — <c>count</c>, <c>error rate %</c>,
+    /// <c>p95(duration)</c>, in ms; a metric rule's as its aggregation of the metric — <c>rate(http_requests_total)</c>.
     /// </summary>
     private static string Measure(AlertRule r)
     {
         if (r.Source == AlertSource.Metric)
         {
             // As the engine reads it (AlertEvaluator.MetricRequest): an aggregation it does not know is "last".
-            string agg = Enum.TryParse<Ameto.Metrics.MetricAggregation>(r.Aggregation, true, out var a) ? a.ToString().ToLowerInvariant() : "last";
+            string agg = AlertEvaluator.AggregationOf(r).ToString().ToLowerInvariant();
             if (agg == "quantile" && r.Quantile is { } q) agg = $"quantile {q.ToString("0.###", CultureInfo.InvariantCulture)}";
             return $"{agg}({r.Metric})";
         }
@@ -261,9 +261,7 @@ public sealed class AlertDispatcher
             {
                 AlertMeasureKind.Count     => "count",
                 AlertMeasureKind.ErrorRate => "error rate %",
-                AlertMeasureKind.Max       => "max duration ms",
-                AlertMeasureKind.Avg       => "avg duration ms",
-                _                          => $"{m.Kind.ToString().ToLowerInvariant()} ms",   // p50, p95, p99
+                _                          => $"{m.Kind.ToString().ToLowerInvariant()}(duration)",   // p50 … p99, max, avg: ms
             };
         return m.Kind switch
         {

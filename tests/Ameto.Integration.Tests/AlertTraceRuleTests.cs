@@ -284,6 +284,45 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(hostile, hook.GetProperty("groups")[0].GetProperty("label").GetString());
     }
 
+    /// <summary>
+    /// A notification names what a trace rule measures over its spans' duration, and a metric
+    /// rule's aggregation as the engine reads it — an aggregation it does not know is <c>last</c>.
+    /// </summary>
+    [Fact]
+    public async Task A_notification_names_a_trace_measure_by_the_spans_duration_and_a_metric_one_as_the_engine_reads_it()
+    {
+        async Task<(string? Measure, string Message)> Sent(AlertRule rule)
+        {
+            var wire = new Recorder();
+            await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync(
+                new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 1, At = _now });
+            var body = Assert.Single(wire.Sent).Body;
+            return (body.GetProperty("rule").GetProperty("measure").GetString(), body.GetProperty("message").GetString()!);
+        }
+        AlertRule Trace(AlertMeasureKind kind) => new()
+        {
+            Id = "t", Name = "t", Source = AlertSource.Trace, Filter = "{ status = error }", Measure = new AlertMeasure { Kind = kind },
+            Channels = [new WebhookChannel { Url = "https://webhook.invalid/hook" }],
+        };
+        AlertRule Metric(string aggregation, double? quantile = null) => new()
+        {
+            Id = "m", Name = "m", Source = AlertSource.Metric, Metric = "http_latency", Aggregation = aggregation, Quantile = quantile,
+            Channels = [new WebhookChannel { Url = "https://webhook.invalid/hook" }],
+        };
+
+        var p95 = await Sent(Trace(AlertMeasureKind.P95));
+        Assert.Equal("p95(duration)", p95.Measure);
+        Assert.Contains("measure: p95(duration)", p95.Message);
+        Assert.Equal("max(duration)", (await Sent(Trace(AlertMeasureKind.Max))).Measure);
+        Assert.Equal("avg(duration)", (await Sent(Trace(AlertMeasureKind.Avg))).Measure);
+        Assert.Equal("error rate %", (await Sent(Trace(AlertMeasureKind.ErrorRate))).Measure);
+        Assert.Equal("count", (await Sent(Trace(AlertMeasureKind.Count))).Measure);
+
+        Assert.Equal("quantile 0.99(http_latency)", (await Sent(Metric("Quantile", 0.99))).Measure);
+        Assert.Equal("max(http_latency)", (await Sent(Metric("MAX", 0.99))).Measure);
+        Assert.Equal("last(http_latency)", (await Sent(Metric("median"))).Measure);
+    }
+
     // ── Rules saved before measures existed ─────────────────────────────────────
 
     [Fact]
@@ -396,6 +435,41 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(2, reading.GroupsFound);
         Assert.Equal(80, reading.Values.Single(v => v.Group.Label == "/a").Value);   // the worst of its series
         Assert.Equal(60, reading.Values.Single(v => v.Group.Parts[0] is null).Value);
+    }
+
+    /// <summary>
+    /// A metric rule's groups belong to the rule as the engine reads it: an edit it does not read —
+    /// a quantile kept on a rule that is not a quantile, the aggregation's letter case — closes
+    /// nothing; another aggregation, or another quantile of a quantile rule, closes them.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_rules_groups_stay_through_an_edit_the_engine_does_not_read_and_close_on_one_it_does()
+    {
+        _metrics.Series = [Series(90, ("route", "/b"))];
+        var rule = MetricRule("edit");
+        AlertRule Edited(string aggregation, double? quantile) => Save(new AlertRule
+        {
+            Id = rule.Id, Name = rule.Name, Source = AlertSource.Metric, Metric = rule.Metric, Aggregation = aggregation, Quantile = quantile,
+            GroupBy = rule.GroupBy, PerGroup = true, Labels = rule.Labels, Threshold = rule.Threshold,
+            Window = rule.Window, For = rule.For, Cooldown = rule.Cooldown,
+        });
+        await Check();
+        Assert.Single(_sent, f => f.State == AlertState.Firing);
+
+        _sent.Clear();
+        Edited("MAX", 0.99);
+        await Check();
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, Assert.Single(State("edit").Groups!).State);
+
+        Edited("quantile", 0.99);
+        await Check();
+        Assert.Equal("/b", Assert.Single(Assert.Single(_sent, f => f.State == AlertState.Ok).Groups).Label);
+
+        _sent.Clear();
+        Edited("quantile", 0.5);
+        await Check();
+        Assert.Equal("/b", Assert.Single(Assert.Single(_sent, f => f.State == AlertState.Ok).Groups).Label);
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────────

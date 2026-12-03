@@ -32,6 +32,24 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
+    /// Where a trace rule's numbers come from — what its read does, so the editor can say so before
+    /// reading: a TraceQL rule's query decides (<see cref="AlertTraceQuery.ByStats"/>); a rule saved
+    /// before measures reads the statistics but for a mean (<see cref="LegacyReadsSpans"/>). Null for a
+    /// rule that is not a trace rule, or whose query does not build.
+    /// </summary>
+    public static AlertReadRoad? TraceRoadOf(AlertRule rule)
+    {
+        if (rule.Source != AlertSource.Trace) return null;
+        if (!rule.IsTraceQuery) return LegacyReadsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.Stats;
+        return AlertTraceQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var q, out _, out _)
+            ? q!.ByStats ? AlertReadRoad.Stats : AlertReadRoad.Spans
+            : null;
+    }
+
+    /// <summary>A trace rule saved before measures reads its spans for a mean only: the statistics keep no sum.</summary>
+    private static bool LegacyReadsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
+
+    /// <summary>
     /// A trace rule's reading: a TraceQL rule's (<see cref="TraceQueryAsync"/>), or a rule saved
     /// before measures existed (<see cref="TraceLegacyAsync"/>). Neither takes a search slot: the
     /// slots guard the log store, and a span read is bounded by its span limit and the rule's budget.
@@ -116,7 +134,7 @@ public sealed partial class AlertEvaluator
     private async Task<AlertReading> TraceLegacyAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
     {
-        if (rule.TraceMetric == TraceMetricKind.AvgDurationMs)
+        if (LegacyReadsSpans(rule))
         {
             SpanPredicate predicate = string.IsNullOrEmpty(rule.Service)
                 ? TruePredicate.Instance

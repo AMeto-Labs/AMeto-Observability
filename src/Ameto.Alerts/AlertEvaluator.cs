@@ -1223,12 +1223,19 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly record struct HeaderShape(bool HeaderOnly, HashSet<LogLevel>? Levels, string? Service);
 
+    /// <summary>
+    /// A metric rule's aggregation as the engine reads it — one it does not know is <c>last</c>, as it
+    /// always was: the request, the groups' definition and the notification all read it here.
+    /// </summary>
+    internal static MetricAggregation AggregationOf(AlertRule rule) =>
+        Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last;
+
     /// <summary>The metric engine's query for a rule: its metric, aggregation, label filter and keys.</summary>
     private static MetricQueryRequest MetricRequest(AlertRule rule, DateTimeOffset from, DateTimeOffset to) => new()
     {
         Metric = rule.Metric!,
         From = from, To = to,
-        Aggregation = Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last,
+        Aggregation = AggregationOf(rule),
         Quantile = rule.Quantile,
         GroupBy = rule.GroupBy,
         Filters = rule.Labels,

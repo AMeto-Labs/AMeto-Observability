@@ -51,7 +51,8 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// The rule's definition as far as its groups are concerned — what it reads, what it computes
     /// and what it groups by: a log rule's filter, measure and keys; a TraceQL rule's filter, measure
-    /// and keys; a metric rule's metric, aggregation, label filter and keys. Groups tracked under one
+    /// and keys; a metric rule's metric, aggregation (and its quantile, for a quantile — the engine reads
+    /// it for no other), label filter and keys, as the engine reads them. Groups tracked under one
     /// definition mean nothing under another (see <see cref="EvaluateGroups"/>).
     /// </summary>
     private static string GroupDefinition(AlertRule rule)
@@ -61,8 +62,9 @@ public sealed partial class AlertEvaluator
         return rule.Source switch
         {
             AlertSource.Metric => string.Join('\u0001',
-                "metric", rule.Metric ?? "", rule.Aggregation?.ToLowerInvariant() ?? "",
-                rule.Quantile?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                "metric", rule.Metric ?? "", AggregationOf(rule).ToString(),
+                AggregationOf(rule) == Ameto.Metrics.MetricAggregation.Quantile
+                    ? rule.Quantile?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "" : "",
                 string.Join('\u0002', (rule.Labels ?? []).OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => l.Key + "=" + l.Value)),
                 keys),
             AlertSource.Trace => string.Join('\u0001',
