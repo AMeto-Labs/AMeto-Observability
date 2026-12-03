@@ -49,16 +49,28 @@ public sealed partial class AlertEvaluator
     private string? LogQueryError(AlertRule rule) => LogQueryOf(rule).Error;
 
     /// <summary>
-    /// The rule's definition as far as its groups are concerned: filter, measure and keys. Groups
-    /// tracked under one definition mean nothing under another (see <see cref="EvaluateGroups"/>).
+    /// The rule's definition as far as its groups are concerned — what it reads, what it computes
+    /// and what it groups by: a log rule's filter, measure and keys; a TraceQL rule's filter, measure
+    /// and keys; a metric rule's metric, aggregation, label filter and keys. Groups tracked under one
+    /// definition mean nothing under another (see <see cref="EvaluateGroups"/>).
     /// </summary>
     private static string GroupDefinition(AlertRule rule)
     {
         var m = rule.EffectiveMeasure;
-        return string.Join('\u0001',
-            rule.IsPlainLogCount ? "count" : "select",
-            rule.Filter ?? "", m.Kind.ToString(), m.Property ?? "",
-            string.Join('\u0002', rule.GroupBy ?? []));
+        string keys = string.Join('\u0002', rule.GroupBy ?? []);
+        return rule.Source switch
+        {
+            AlertSource.Metric => string.Join('\u0001',
+                "metric", rule.Metric ?? "", rule.Aggregation?.ToLowerInvariant() ?? "",
+                rule.Quantile?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                string.Join('\u0002', (rule.Labels ?? []).OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => l.Key + "=" + l.Value)),
+                keys),
+            AlertSource.Trace => string.Join('\u0001',
+                rule.IsTraceQuery ? "traceql" : "trace", rule.Filter ?? "", m.Kind.ToString(), keys),
+            _ => string.Join('\u0001',
+                rule.IsPlainLogCount ? "count" : "select",
+                rule.Filter ?? "", m.Kind.ToString(), m.Property ?? "", keys),
+        };
     }
 
     /// <summary>
@@ -113,22 +125,22 @@ public sealed partial class AlertEvaluator
     public static double RuleValue(AlertRule rule, AlertReading reading) => ValueOf(rule, reading);
 
     /// <summary>
-    /// The one value a rule that is not split compares: the legacy roads' only value, or a
-    /// <c>select</c>'s worst group. NaN when there is nothing to decide on — no finite value, or a
-    /// partial read that cannot decide the rule (<see cref="UsableOnPartial"/>). One rule for
-    /// partial reads on every log road: a plain count's scan cut short is a floor too, and a floor
-    /// of 0 no more proves "no event" for a dead-man's switch than it does for a select.
+    /// The one value a rule that is not split compares: the legacy roads' only value, or the worst
+    /// group of a reading by groups (<see cref="AlertRule.ReadsGroups"/>). NaN when there is nothing
+    /// to decide on — no finite value, or a partial read that cannot decide the rule
+    /// (<see cref="UsableOnPartial"/>). One rule for partial reads on every road: a plain count's scan
+    /// cut short is a floor too, and a floor of 0 no more proves "no event" for a dead-man's switch
+    /// than it does for a select; a trace rule's mean over the newest spans decides nothing either.
     /// </summary>
     private static double ValueOf(AlertRule rule, AlertReading reading)
     {
-        if (!rule.IsLogAggregation)
+        bool isCount = rule.CountsEvents;
+        if (!rule.ReadsGroups)
         {
             double value = reading.Values.Count > 0 ? reading.Values[0].Value : double.NaN;
-            return rule.Source == AlertSource.Log && reading.Partial && !UsableOnPartial(rule, isCount: true, value)
-                ? double.NaN : value;
+            return reading.Partial && !UsableOnPartial(rule, isCount, value) ? double.NaN : value;
         }
 
-        bool isCount = rule.EffectiveMeasure.IsCount;
         double worst = reading.Worst(rule);
         // A count by groups whose window held no group at all held no event: the count is zero.
         if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
@@ -286,10 +298,10 @@ public sealed partial class AlertEvaluator
         foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
-        DispatchGroups(rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit);
-        DispatchGroups(rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit);
-        DispatchGroups(rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit);
-        DispatchGroups(rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true);
+        DispatchGroups(rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
     }
 
     /// <summary>
@@ -329,7 +341,7 @@ public sealed partial class AlertEvaluator
         }
         rg.EvaluatedAt = now;
 
-        bool isCount = rule.EffectiveMeasure.IsCount;
+        bool isCount = rule.CountsEvents;
         var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
         foreach (var v in reading.Values) present[v.Group.Id] = v.Value;
 
@@ -681,6 +693,8 @@ public sealed partial class AlertEvaluator
                 stopped = "the server's search slots were busy";
                 break;
             }
+            // One window's span read ran out of the rule's budget: nothing to replay from there on.
+            if (r.OutOfTime) { stopped = BudgetRanOut; break; }
             if (r.Availability != QueryAvailability.Available)
             {
                 if (readings.Count == 0) return new AlertBacktest { Range = range, Step = step, Availability = r.Availability };
@@ -702,7 +716,7 @@ public sealed partial class AlertEvaluator
     private static AlertBacktest Replay(
         AlertRule rule, TimeSpan range, TimeSpan step, List<(DateTimeOffset At, AlertReading Reading)> readings, string? stopped)
     {
-        bool isCount = rule.EffectiveMeasure.IsCount;
+        bool isCount = rule.CountsEvents;
         int firings = 0, firingPoints = 0;
         var worst   = new double[readings.Count];
         var byGroup = new Dictionary<string, (AlertGroup Group, double Peak)>(StringComparer.Ordinal);
@@ -716,8 +730,8 @@ public sealed partial class AlertEvaluator
             var (at, r) = readings[i];
             if (r.Partial) partialReason ??= r.PartialReason;
 
-            double w = rule.IsLogAggregation ? r.Worst(rule) : r.Values.Count > 0 ? r.Values[0].Value : double.NaN;
-            if (double.IsNaN(w) && rule.IsLogAggregation && isCount && r.Values.Count == 0) w = 0;
+            double w = rule.ReadsGroups ? r.Worst(rule) : r.Values.Count > 0 ? r.Values[0].Value : double.NaN;
+            if (double.IsNaN(w) && rule.ReadsGroups && isCount && r.Values.Count == 0) w = 0;
             worst[i] = w;
 
             foreach (var v in r.Values)
@@ -763,7 +777,7 @@ public sealed partial class AlertEvaluator
                 double? v = null;
                 foreach (var gv in r.Values)
                     if (gv.Group.Id == drawn[k].Id) { v = double.IsFinite(gv.Value) ? gv.Value : null; break; }
-                values[k] = v ?? (isCount && rule.IsLogAggregation && !r.Partial ? 0 : null);
+                values[k] = v ?? (isCount && rule.ReadsGroups && !r.Partial ? 0 : null);
             }
             points.Add(new AlertBacktestPoint
             {

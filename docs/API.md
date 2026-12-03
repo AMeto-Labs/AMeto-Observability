@@ -718,7 +718,7 @@ A log rule is set by the same filter as the Logs page. Beside it, two optional f
 
 A rule with a measure, or with `groupBy` and `perGroup`, is read as the Logs page's own query — `select avg(Elapsed) where @l = 'Error' group by @service` — parsed by the page's parser and run by the page's executor, with its caps (2 000 000 events, 10 000 distinct groups). The select must parse back to the rule's filter, measure and keys: a free-text filter whose words would end the where-clause (`rate limit 5 exceeded`) is refused; write it as an expression. A rule with neither is the plain count every log rule was before, read as it always was — **including one saved before measures existed with a `groupBy`**: the field was accepted then and never read, and a `groupBy` with no measure and no `perGroup` still is not.
 
-`measure` and `perGroup` are for log rules; on a metric or trace rule they are refused.
+A trace rule takes a `measure` of its own kinds and a metric rule none (below); `perGroup` works for all three.
 
 **Groups.** A group's id is a hash of its key (16 hex digits). The groups a rule tracks are the ones it has seen; a group the window holds no event of counts **0** for `count`/`countOf` — so `noData` with `groupBy: ["@service"]` fires for the service that went quiet — and has **no value** for any other measure: it keeps its state, and after twice the window (at least 10 minutes) of checks that did not see it a firing one resolves with the note `no data since HH:mm UTC` and is forgotten. Time the server was down is not counted: after a restart the clock starts at the first check. A quiet count group not seen for a day is forgotten too. When `maxGroups` is reached, a new group past the threshold takes the slot of the quietest Ok group not past the threshold itself — a count group the window did not hold is at 0, so under `count < N` it is past the threshold and keeps its slot; the rest are counted in `groupsOverLimit`, and every group the check saw and does not track — past the threshold or not — in `groupsNotTracked`. Under `count < N` such a group is one whose silence the rule would not notice; raise `maxGroups` rather than trust the limit. A group under `count < N` that is gone for good keeps firing, and its slot, until it is silenced or the rule is edited.
 
@@ -734,12 +734,49 @@ A group is written to the database as it is taken in, with its acknowledgement a
 
 **A filter that no longer parses** — accepted by an older build — leaves the rule unevaluated: `GET …/state` carries the parser's message in `error`, and the server log says it once.
 
+### Trace rules: TraceQL, measure, groups
+
+A trace rule with a `measure` is set by the Traces page's TraceQL and read by its engine:
+
+| Field | Meaning |
+|-------|---------|
+| `filter` | A TraceQL span filter, as on the Traces page: `{ service = "checkout" && status = error }`. Empty: every span. Parsed by the page's own parser; one it refuses is refused here (`field: "filter"`). |
+| `measure` | `{ "kind": "count" \| "errorRate" \| "p50" \| "p95" \| "p99" \| "max" \| "avg" }` — of the spans the filter selects: how many, the percent of them with status `error`, a percentile, the longest and the mean duration in ms. No `property`: a trace measure reads the spans' durations. Responses write the kind `ErrorRate`, `P95`. |
+| `groupBy` | Up to 4 keys: `service`, `name`, `kind`, `status`, `.http.status_code`, or a span attribute written as in TraceQL — `.http.route`. Each key is read by the engine's parser (`field: "groupBy"`); `duration` is a measure, not a key. A span whose attribute is missing, or is an array or a map, falls in the group with no value for it — `(none)` — as in a log group. |
+| `perGroup` | One incident per group, as for a log rule; without it the rule compares its worst group. |
+
+A trace rule without `measure` is the rule every trace rule was before: `service` and `traceMetric` (`ErrorRatePct`, `SpanCount`, `P50Ms`, `P95Ms`, `P99Ms`, `AvgDurationMs`), from the per-service statistics, `0` for a window with no span. Such a rule takes no `filter`, `groupBy` or `perGroup`: they are refused (`field: "measure"`) rather than stored to be ignored.
+
+**Two roads.** A rule whose filter is every span or one service — `{}` or `{ service = "checkout" }` — whose keys are none or `service`, and whose measure is not `avg` is read from the per-service statistics: the figures of the Traces page's service table and Latency tab, with no span limit. Like those figures they count a stored segment (about 5 minutes of spans) whole when it overlaps the window. Every other rule reads the window's spans, newest first, up to **10 000** — `avg` among them, since the statistics keep no sum. Percentiles come from the duration histogram the Traces page draws (between the bounds of its buckets), `max` and `avg` are exact.
+
+**A read that stops at 10 000 spans** is partial, as a log read cut short: its count is a floor and decides what a floor can; its error rate, percentiles, max and mean decide nothing at that check. Where it does decide, the message and the webhook say `by the newest 10,000 spans of the window`. A span read runs under the rule's budget (10 s); one that runs out of it passes the rule by — `skipped: { "reason": "budget" }`, said in the server log once a minute.
+
+**Cost.** Trace rules take no search slot: the slots guard the log store, and a span read is bounded by its span limit and the rule's budget.
+
+> **Changed in this release — trace rules saved before measures.** Two corrections, nothing else: a rule with no `service` read the first service the statistics listed — whichever that was — and now reads every service of the window; and `AvgDurationMs` was the spans' median — it is now their mean, read from the spans (up to 10 000; a window with more decides nothing). A rule of either kind may fire, or resolve, at the first check after the upgrade on the same data. The rest read as they did — the same statistics, the same service match (any case), `0` for an empty window.
+
+> **Rolling back** to a build before this one: it reads a trace rule with a `measure` as a rule of the old kind with no service — the first service's error rate — whatever its filter. Disable trace rules with a `measure` before rolling back.
+
+### Metric rules: labels, groups
+
+| Field | Meaning |
+|-------|---------|
+| `metric` | The metric's name. |
+| `aggregation` | One of the metric engine's: `none`, `rate`, `increase`, `avg`, `min`, `max`, `last`, `sum`, `quantile` (any case). Absent: `last`. |
+| `quantile` | With `aggregation: "quantile"`: above 0 and up to 1 — `0.95`. |
+| `labels` | A label filter, compared by the metric engine as on the Metrics page: `{ "env": "prod" }`, or alternatives — `{ "env": "prod\|staging" }`. A series without the label does not match. |
+| `groupBy` | Label keys. Without `perGroup` the rule compares its worst series over the window, as before; with it, one incident per combination of the keys' values — a series without a key is the group with no value for it, `(none)`. |
+
+The window is folded per series as it always was: the peak for `>`/`≥`, the trough for `<`/`≤`, points that are NaN or infinite skipped. A group whose window holds no series has no value: it keeps its state, as a log group with a measure does. Changing the metric, aggregation, quantile, label filter or keys of a split rule closes its groups (`rule changed`).
+
+> **Changed in this release — metric rules are checked on save.** An aggregation the engine does not have (`median`, `p95`) was stored and read as `last`; it is now refused (`field: "aggregation"`), and so are a quantile outside (0, 1] (`field: "quantile"`) and an unnamed label (`field: "labels"`) or key. A rule saved with one stays as it is, read as before, and can be edited — renamed, turned off — as long as its metric definition is not changed.
+
 ### `POST /api/alerts/validate`
 
 **Auth:** `admin`. Body: a rule, as for `POST /api/alerts`. Runs every check a save runs, whether or not the rule changed, and reads nothing.
 
 **Response `200 OK`:** `{ "ok": true, "query": "select count(*) where @l = 'Error' group by @service" }` — `query` is the Logs page query the rule reads, for a rule read as a select (see above).  
-**Response `400`:** `{ "error": "…", "field": "filter" | "measure" | "groupBy" | "channels" }` — the parser's own message, and the part of the rule it is about. `POST` and `PUT` answer a refused rule the same way.
+**Response `400`:** `{ "error": "…", "field": "filter" | "measure" | "groupBy" | "aggregation" | "quantile" | "labels" | "channels" }` — the parser's own message, and the part of the rule it is about. `POST` and `PUT` answer a refused rule the same way.
 
 ### `POST /api/alerts/draft`
 
@@ -757,15 +794,15 @@ A group is written to the database as it is taken in, with its acknowledgement a
 
 **Auth:** `admin`. Body: a rule, and optionally `"range": "1h" | "6h" | "24h" | "7d"`. Reads the rule's window now, exactly as a check reads it, under a search slot of its own.
 
-**Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`), `groupsFound` and `groupsPast` (how many of all the groups found are past the threshold); a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`.
+**Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`), `groupsFound` and `groupsPast` (how many of all the groups found are past the threshold); a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`. A trace rule adds `road`: `"stats"` (the per-service statistics) or `"spans"`, with `scanned` (spans read) — and `spansRead`, the N of "by the newest N spans", when the read stopped at its limit; with keys it adds `groups`, `groupsFound` and `groupsPast` as a select does. So does a metric rule split by labels (`perGroup`).
 
 With `range`, `history` replays the rule: its window is read at points `stepSeconds` apart — the window itself, or wider so that there are at most 144 — newest first, under one search slot and the server's search budget, and the rule's state machine is stepped over them oldest first. It carries `points` (`at`, `value`, and `groups` — values of the up to five `groups` listed beside them), `firings` (how many times the rule, or a group of it, would have fired), `firingSeconds`, `coveredSeconds` (less than the range when the budget ran out: the most recent part is the part read), `partial`, `partialReason`, `median`, `p95` and `peak` of the value, and `busy` or `error` when it could not run. A spike shorter than the step may fall between points.
 
-**Response `503`:** the store cannot answer (as before), or every search slot is busy (`Retry-After: 5`).
+**Response `503`:** the store cannot answer (as before), every search slot is busy (`Retry-After: 5`), or a trace rule's span read ran out of the rule's budget — a check would pass it by.
 
 ### State, acknowledgement, silences
 
-`GET …/state` keeps one row per rule. For a rule with `perGroup`, the rule's `state` is its worst group's (Firing, then Pending, then Ok), `lastValue` the worst group's value, `ackedAt` set only when every firing group is acknowledged, and it adds `groups` (each: `id`, `key`, `label`, `state`, `value` — `null` when the last check had none — `pendingSince`, `firingSince`, `lastFiredAt`, `lastSeen`, `ackedAt`, `ackedBy`), `groupsTotal`, `groupsFiring`, `groupsPending`, `groupsOverLimit` and `groupsNotTracked` (see Groups, above). Every rule may carry `error` (see above), and `skipped: { "reason": "busy" | "loading" | "degraded" | "closed", "since": "<time>" }` while the checks pass it by — every search slot busy, or its store unable to answer — `since` the first check of the run that did; it goes at the first check that reads the rule again. A rule that is not checked keeps its state and cannot fire.
+`GET …/state` keeps one row per rule. For a rule with `perGroup`, the rule's `state` is its worst group's (Firing, then Pending, then Ok), `lastValue` the worst group's value, `ackedAt` set only when every firing group is acknowledged, and it adds `groups` (each: `id`, `key`, `label`, `state`, `value` — `null` when the last check had none — `pendingSince`, `firingSince`, `lastFiredAt`, `lastSeen`, `ackedAt`, `ackedBy`), `groupsTotal`, `groupsFiring`, `groupsPending`, `groupsOverLimit` and `groupsNotTracked` (see Groups, above). Every rule may carry `error` (see above), and `skipped: { "reason": "busy" | "budget" | "loading" | "degraded" | "closed", "since": "<time>" }` while the checks pass it by — every search slot busy, a trace rule's span read out of its budget, or its store unable to answer — `since` the first check of the run that did; it goes at the first check that reads the rule again. A rule that is not checked keeps its state and cannot fire.
 
 **A group's key is data from the rule's source**, so `groups` is returned only to a user who may view that source (the Logs, Metrics or Traces view permission); anyone else gets `groups: null` and the counts. In `…/history` and `…/silences` such a user sees a group's entry with `groupId: ""` and `group: "(a group)"`.
 
@@ -773,9 +810,9 @@ With `range`, `history` replays the rule: its window is read at points `stepSeco
 
 ### Notifications of a rule split by groups
 
-One message per rule and check, listing the groups that fired — or resolved, were re-sent, or escalated — together: the first five by name with their values, then a count of the rest, the number of other groups still firing, and the groups past the threshold that were not tracked. Template placeholders: `{{groups}}` (those lines), `{{group}}` (the worst group's label), `{{count}}` — a split rule's; in the template of any other rule they stay as written. A webhook body keeps its fields — `value` is the worst group's — and adds `rule` (`id`, `measure`, `groupBy`), `groups` (`id`, `key` as an object of group-by names, `label`, `value`, `note`), `otherFiring`, `groupsOverLimit` and `note` (why a rule as a whole resolved other than by its value, or `null`); **every rule's webhook body now carries these fields**, a rule not split with `groups: []`. PagerDuty gets one event per group, its `dedup_key` the rule's id and the group's, so each group opens and resolves its own incident.
+One message per rule and check, listing the groups that fired — or resolved, were re-sent, or escalated — together: the first five by name with their values, then a count of the rest, the number of other groups still firing, and the groups past the threshold that were not tracked. Template placeholders: `{{groups}}` (those lines), `{{group}}` (the worst group's label), `{{count}}` — a split rule's; in the template of any other rule they stay as written. A webhook body keeps its fields — `value` is the worst group's — and adds `rule` (`id`, `measure` — `"p95 ms"`, `"max(http_latency)"`, `"count"`, or `null` for a log count and a trace rule of the old kind — `groupBy`), `readNote` (`by the newest 10,000 spans of the window` when a trace rule decided on part of its window, else `null`), `groups` (`id`, `key` as an object of group-by names, `label`, `value`, `note`), `otherFiring`, `groupsOverLimit` and `note` (why a rule as a whole resolved other than by its value, or `null`); **every rule's webhook body now carries these fields**, a rule not split with `groups: []`. PagerDuty gets one event per group, its `dedup_key` the rule's id and the group's, so each group opens and resolves its own incident.
 
-A group's key values are thus sent to the rule's channels — data from the logs, set by whoever sent them (a request path, a user agent). In Slack, Discord and Teams a label or note is escaped for the chat's markup, so `<!channel>` or `[x](http://…)` in a key is shown as written, not acted on, and Discord is told to ping no one; a webhook's JSON, Telegram's and email's plain text carry it as it is.
+A group's key values are thus sent to the rule's channels — data from the logs, spans and metric labels, set by whoever sent them (a request path, a user agent, a span attribute). In Slack, Discord and Teams a label or note is escaped for the chat's markup, so `<!channel>` or `[x](http://…)` in a key is shown as written, not acted on, and Discord is told to ping no one; a webhook's JSON, Telegram's and email's plain text carry it as it is.
 
 An HTTP flow writes every `{{alert.*}}` value as text of the place it goes into: URL-encoded in the URL and in a `form` body, as a JSON string's content in a `json` body — so `"text": "{{alert.message}}"` is valid JSON, line breaks and all — as XML text in an `xml` body (a line break as `&#10;`, so it reads back the same in an attribute), and on one line in a header, where each control character becomes a space (a line break there kept the request from being sent at all). A `text` body takes the value as it is. Secrets (`{{secret.NAME}}`) and values captured from earlier steps go in as written: they are the admin's own, and may be a whole URL.
 

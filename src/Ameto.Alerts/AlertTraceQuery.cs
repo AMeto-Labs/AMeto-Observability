@@ -1,0 +1,86 @@
+using Ameto.Tracing.TraceQL;
+
+namespace Ameto.Alerts;
+
+/// <summary>
+/// A TraceQL rule as the Traces page would ask it: its filter parsed by the page's own parser
+/// (<see cref="TraceQLParser"/>), its keys read by the engine's (<see cref="SpanGroupKey.Parse"/>),
+/// its measure one of a trace rule's. Nothing here reads a filter or a key by rules of its own.
+/// Built by the save — a rule that does not build is refused — and by the check, where a rule
+/// saved under another build that no longer builds is an error in its state.
+/// </summary>
+public sealed class AlertTraceQuery
+{
+    private AlertTraceQuery(
+        SpanPredicate predicate, SpanGroupKey[] keys, AlertMeasureKind measure, bool byStats, string? statsService)
+    {
+        Predicate = predicate; Keys = keys; Measure = measure; ByStats = byStats; StatsService = statsService;
+    }
+
+    /// <summary>The filter, parsed: <see cref="TruePredicate"/> for an empty one, every span.</summary>
+    public SpanPredicate                Predicate    { get; }
+    public IReadOnlyList<SpanGroupKey>  Keys         { get; }
+    public AlertMeasureKind             Measure      { get; }
+
+    /// <summary>
+    /// Read from the per-service statistics — the figures the Traces page's service table and
+    /// Latency tab show — not from the spans: the filter is every span or one service, the keys
+    /// none or the service, and the measure one the statistics hold (not <see cref="AlertMeasureKind.Avg"/>:
+    /// they keep no sum). Such a read has no span limit, so a busy service's error rate and
+    /// percentiles are decided on every check; like those figures it counts a stored segment whole
+    /// when it overlaps the window. Every other rule reads its spans
+    /// (<see cref="TraceQLExecutor.AggregateAsync"/>), newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>.
+    /// </summary>
+    public bool                         ByStats      { get; }
+
+    /// <summary>With <see cref="ByStats"/>, the one service the filter names; null for every service.</summary>
+    public string?                      StatsService { get; }
+
+    /// <summary>
+    /// Builds the rule's query. False with the parser's message when it cannot be built;
+    /// <paramref name="field"/> then names the part at fault: <c>filter</c>, <c>measure</c> or <c>groupBy</c>.
+    /// </summary>
+    public static bool TryBuild(
+        string? filter, AlertMeasure? measure, string[]? groupBy,
+        out AlertTraceQuery? query, out string? error, out string? field)
+    {
+        query = null;
+        if (measure is null || !measure.IsTraceMeasure)
+            return Fail("A trace rule measures count, errorRate, p50, p95, p99, max or avg.", "measure", out error, out field);
+        if (!string.IsNullOrEmpty(measure.Property))
+            return Fail("A trace rule's measure reads the spans' durations: it names no property.", "measure", out error, out field);
+
+        SpanPredicate predicate;
+        try { predicate = string.IsNullOrWhiteSpace(filter) ? TruePredicate.Instance : TraceQLParser.Parse(filter); }
+        catch (TraceQLException ex) { return Fail(ex.Message, "filter", out error, out field); }
+
+        var keyTexts = groupBy ?? [];
+        if (keyTexts.Length > TraceQLExecutor.MaxAggregateKeys)
+            return Fail($"A trace rule groups by at most {TraceQLExecutor.MaxAggregateKeys} keys.", "groupBy", out error, out field);
+        var keys = new SpanGroupKey[keyTexts.Length];
+        for (int i = 0; i < keys.Length; i++)
+        {
+            try { keys[i] = SpanGroupKey.Parse(keyTexts[i]); }
+            catch (TraceQLException ex) { return Fail($"'{keyTexts[i]}': {ex.Message}", "groupBy", out error, out field); }
+        }
+        for (int i = 0; i < keys.Length; i++)
+            for (int j = 0; j < i; j++)
+                if (keys[i].Field == keys[j].Field && string.Equals(keys[i].Attribute, keys[j].Attribute, StringComparison.Ordinal))
+                    return Fail($"'{keyTexts[j]}' and '{keyTexts[i]}' are the same key.", "groupBy", out error, out field);
+
+        string? service = predicate is ServicePredicate { Op: TraceQLOp.Eq } sp ? sp.Value : null;
+        bool byStats = (predicate is TruePredicate || service is not null)
+            && measure.Kind != AlertMeasureKind.Avg
+            && (keys.Length == 0 || (keys.Length == 1 && keys[0].Field == SpanGroupField.Service));
+
+        query = new AlertTraceQuery(predicate, keys, measure.Kind, byStats, byStats ? service : null);
+        error = null; field = null;
+        return true;
+    }
+
+    private static bool Fail(string message, string part, out string? error, out string? field)
+    {
+        error = message; field = part;
+        return false;
+    }
+}

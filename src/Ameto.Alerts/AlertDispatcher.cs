@@ -150,7 +150,8 @@ public sealed class AlertDispatcher
                 sb.AppendLine($"{Plural(fired.OtherFiring, "other group")} still firing");
             if (fired.GroupsOverLimit > 0)
                 sb.AppendLine($"+{Plural(fired.GroupsOverLimit, "group")} past the threshold not tracked (limit {r.MaxGroups})");
-            if (!string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
+            if (fired.ReadNote is not null) sb.AppendLine($"({fired.ReadNote})");
+            AppendWhat(sb, r);
             if (r.GroupBy is { Length: > 0 }) sb.AppendLine($"by: {string.Join(", ", r.GroupBy)}");
             sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
             return sb.ToString();
@@ -160,12 +161,31 @@ public sealed class AlertDispatcher
         if (fired.Note is not null) sb.AppendLine($"({fired.Note})");
         sb.AppendLine($"severity: {r.Severity.ToString().ToLowerInvariant()} · source: {r.Source.ToString().ToLowerInvariant()}");
         sb.AppendLine($"value {Fmt(fired.Value)} {Op(r.EffectiveComparator)} {Fmt(r.EffectiveThreshold)} (window {(int)r.Window.TotalSeconds}s)");
-        if (r.IsLogAggregation) sb.AppendLine($"measure: {Measure(r)}{(r.GroupBy is { Length: > 0 } g ? " · worst of " + string.Join(", ", g) : "")}");
-        if (r.Source == AlertSource.Log && !string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
-        if (r.Source == AlertSource.Metric && !string.IsNullOrEmpty(r.Metric)) sb.AppendLine($"metric: {r.Metric}");
-        if (r.Source == AlertSource.Trace && !string.IsNullOrEmpty(r.Service)) sb.AppendLine($"service: {r.Service} · {r.TraceMetric}");
+        if (fired.ReadNote is not null) sb.AppendLine($"({fired.ReadNote})");
+        if (r.IsLogAggregation || r.IsTraceQuery)
+            sb.AppendLine($"measure: {Measure(r)}{(r.GroupBy is { Length: > 0 } g ? " · worst of " + string.Join(", ", g) : "")}");
+        AppendWhat(sb, r);
+        if (r.Source == AlertSource.Metric && r.GroupBy is { Length: > 0 } mg) sb.AppendLine($"worst of: {string.Join(", ", mg)}");
+        if (r.Source == AlertSource.Trace && !r.IsTraceQuery && !string.IsNullOrEmpty(r.Service)) sb.AppendLine($"service: {r.Service} · {r.TraceMetric}");
         sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// What the rule reads, as its author wrote it: a log or TraceQL rule's filter; a metric rule's
+    /// metric, aggregation and label filter. The rule's own text, not data from the window — so not
+    /// escaped, as a log rule's filter never was.
+    /// </summary>
+    private static void AppendWhat(StringBuilder sb, AlertRule r)
+    {
+        if (r.Source == AlertSource.Metric)
+        {
+            if (!string.IsNullOrEmpty(r.Metric)) sb.AppendLine($"metric: {r.Metric}");
+            if (r.Labels is { Count: > 0 } labels)
+                sb.AppendLine($"labels: {string.Join(", ", labels.OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => $"{l.Key}={l.Value}"))}");
+            return;
+        }
+        if ((r.Source == AlertSource.Log || r.IsTraceQuery) && !string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
     }
 
     /// <summary>One line per group — "• payments-api — 96", with a resolve's note — the first <see cref="ListedGroups"/>, then a count of the rest.</summary>
@@ -221,10 +241,30 @@ public sealed class AlertDispatcher
         return sb.ToString();
     }
 
-    /// <summary>What a log rule computes, as the Logs page would write it: <c>count</c>, <c>avg(Elapsed)</c>.</summary>
+    /// <summary>
+    /// What a rule computes: a log rule's as the Logs page would write it — <c>count</c>,
+    /// <c>avg(Elapsed)</c>; a trace rule's over its spans' durations — <c>count</c>, <c>error rate %</c>,
+    /// <c>p95 ms</c>; a metric rule's as its aggregation of the metric — <c>rate(http_requests_total)</c>.
+    /// </summary>
     private static string Measure(AlertRule r)
     {
+        if (r.Source == AlertSource.Metric)
+        {
+            // As the engine reads it (AlertEvaluator.MetricRequest): an aggregation it does not know is "last".
+            string agg = Enum.TryParse<Ameto.Metrics.MetricAggregation>(r.Aggregation, true, out var a) ? a.ToString().ToLowerInvariant() : "last";
+            if (agg == "quantile" && r.Quantile is { } q) agg = $"quantile {q.ToString("0.###", CultureInfo.InvariantCulture)}";
+            return $"{agg}({r.Metric})";
+        }
         var m = r.EffectiveMeasure;
+        if (r.Source == AlertSource.Trace)
+            return m.Kind switch
+            {
+                AlertMeasureKind.Count     => "count",
+                AlertMeasureKind.ErrorRate => "error rate %",
+                AlertMeasureKind.Max       => "max duration ms",
+                AlertMeasureKind.Avg       => "avg duration ms",
+                _                          => $"{m.Kind.ToString().ToLowerInvariant()} ms",   // p50, p95, p99
+            };
         return m.Kind switch
         {
             AlertMeasureKind.Count   => "count",
@@ -415,7 +455,12 @@ public sealed class AlertDispatcher
                 window    = (int)fired.Rule.Window.TotalSeconds,
                 at        = fired.At.ToString("O"),
                 message   = RenderMessage(fired),
-                rule      = new { id = fired.Rule.Id, measure = fired.Rule.IsLogAggregation ? Measure(fired.Rule) : null, groupBy = fired.Rule.GroupBy },
+                rule      = new
+                {
+                    id = fired.Rule.Id,
+                    measure = fired.Rule.IsLogAggregation || fired.Rule.IsTraceQuery || fired.Rule.Source == AlertSource.Metric ? Measure(fired.Rule) : null,
+                    groupBy = fired.Rule.GroupBy,
+                },
                 groups    = fired.Groups.Select(g => new
                 {
                     id    = g.Id,
@@ -427,6 +472,7 @@ public sealed class AlertDispatcher
                 otherFiring     = fired.OtherFiring,
                 groupsOverLimit = fired.GroupsOverLimit,
                 note            = fired.Note,
+                readNote        = fired.ReadNote,
             };
             var content = new StringContent(JsonSerializer.Serialize(payload, _json), Encoding.UTF8, "application/json");
 

@@ -174,6 +174,12 @@ public static class AlertEndpointMapper
                 return StoreCannotAnswer(ctx, rule, reading.Availability);
             if (reading.Busy) return Busy(ctx);
             if (reading.Error is { } readError) return Results.BadRequest(new { error = readError, field = "filter" });
+            // A span read past the rule's budget: a check would pass the rule by (skipped: budget).
+            if (reading.OutOfTime)
+                return Results.Json(
+                    new { error = "Reading the rule's spans took longer than a check may spend on one rule. "
+                                + "A narrower filter or a shorter window reads fewer spans." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
 
             // Available, and value null: the window holds no finite value, so there is no verdict —
             // as the evaluator, which leaves such a rule's state alone (#92). The client prints "no data".
@@ -214,26 +220,35 @@ public static class AlertEndpointMapper
                 ["threshold"] = rule.EffectiveThreshold,
                 ["wouldFire"] = fires,
             };
+            // The groups of a rule that reads them: a log or TraceQL rule with keys, a metric rule split by its labels.
+            if (rule.GroupBy is { Length: > 0 } && (rule.IsLogAggregation || rule.IsTraceQuery || rule.IsPerGroup))
+            {
+                answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select(g => new
+                {
+                    id        = g.Group.Id,
+                    key       = g.Group.Parts,
+                    label     = g.Group.Label,
+                    value     = double.IsFinite(g.Value) ? g.Value : (double?)null,
+                    wouldFire = double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold),
+                }).ToArray();
+                answer["groupsFound"] = reading.GroupsFound;
+                // Of ALL the groups found, not only the ones listed: "3 of 40 past the threshold".
+                answer["groupsPast"]  = reading.Values.Count(g =>
+                    double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold));
+            }
             if (rule.IsLogAggregation)
             {
-                if (rule.GroupBy is { Length: > 0 })
-                {
-                    answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select(g => new
-                    {
-                        id        = g.Group.Id,
-                        key       = g.Group.Parts,
-                        label     = g.Group.Label,
-                        value     = double.IsFinite(g.Value) ? g.Value : (double?)null,
-                        wouldFire = double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold),
-                    }).ToArray();
-                    answer["groupsFound"] = reading.GroupsFound;
-                    // Of ALL the groups found, not only the ones listed: "3 of 40 past the threshold".
-                    answer["groupsPast"]  = reading.Values.Count(g =>
-                        double.IsFinite(g.Value) && Compare(g.Value, rule.EffectiveComparator, rule.EffectiveThreshold));
-                }
                 answer["scanned"] = reading.Scanned;
                 if (AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _))
                     answer["query"] = text;
+            }
+            // A trace rule's road: the per-service statistics, or its spans — how many were read, and
+            // when the read stopped at its limit, the N of "by the newest N spans of the window".
+            if (reading.Road is { } road)
+            {
+                answer["road"] = road == AlertReadRoad.Spans ? "spans" : "stats";
+                if (road == AlertReadRoad.Spans) answer["scanned"] = reading.Scanned;
+                if (reading.SpansRead is { } spansRead) answer["spansRead"] = spansRead;
             }
             if (reading.Partial)
             {
@@ -386,46 +401,10 @@ public static class AlertEndpointMapper
     {
         field = null;
 
-        // A rule is only as good as the query it counts. An unparseable filter was accepted,
-        // stored, and then failed on every tick from then on — the evaluator logs a warning
-        // per rule and carries on, so a rule that can NEVER fire is indistinguishable from
-        // one that simply has not fired yet. Refuse it while someone is looking at it.
-        //
-        // Only when the filter CHANGED, though: a rule saved before this check exists and no
-        // longer compiles must still be editable, and the first thing anyone will want to do
-        // with it is turn it off. Refusing the whole upsert would leave it stuck on, firing
-        // nothing, with no way to reach it but the database.
-        bool filterChanged = validateAll || !string.Equals(req.Filter ?? "", existing?.Filter ?? "", StringComparison.Ordinal);
-        if (filterChanged && Ameto.Query.Filtering.AggregationParser.LooksLikeAggregation(req.Filter))
-        {
-            // An aggregation is a table, and a rule compares one value with a threshold. The
-            // evaluator would read this as free text, match nothing, and give back a rule that
-            // can never fire — which looks exactly like one that has not fired yet. Its parts
-            // have places of their own: the where-clause here, the column in the measure, the
-            // keys in the group-by (the draft endpoint takes a select apart into them).
-            rule  = null!;
-            error = "A rule's filter is the where-part of a query, so it cannot be an aggregation. " +
-                    "Put the filter here and choose the measure and the group-by beside it.";
-            field = "filter";
-            return false;
-        }
-        if (filterChanged && !string.IsNullOrWhiteSpace(req.Filter))
-        {
-            try { Ameto.Query.Filtering.CompiledFilter.Compile(req.Filter); }
-            catch (Exception ex)
-            {
-                rule  = null!;
-                error = $"Invalid filter: {ex.Message}";
-                field = "filter";
-                return false;
-            }
-        }
-
-        // The measure and the groups. A log rule with either is read as the Logs page's select,
-        // so it is held to the page's parser — the select it builds must parse, and parse back to
-        // this filter, measure and keys (AlertLogQuery.TryBuild). Like the filter, only when the
-        // definition changed: a stored rule must stay editable even if a later parser refuses it.
         var source = ParseEnum(req.Source, AlertSource.Log);
+        bool filterChanged = validateAll || existing is null || existing.Source != source
+            || !string.Equals(req.Filter ?? "", existing.Filter ?? "", StringComparison.Ordinal);
+
         AlertMeasure? measure = null;
         if (req.Measure is { } m)
         {
@@ -433,47 +412,32 @@ public static class AlertEndpointMapper
                 || int.TryParse(m.Kind, out _))
             {
                 rule  = null!;
-                error = $"Unknown measure '{m.Kind}' — it is one of count, countOf, sum, min, max and avg.";
+                error = source == AlertSource.Trace
+                    ? $"Unknown measure '{m.Kind}' — it is one of count, errorRate, p50, p95, p99, max and avg."
+                    : $"Unknown measure '{m.Kind}' — it is one of count, countOf, sum, min, max and avg.";
                 field = "measure";
                 return false;
             }
             measure = new AlertMeasure { Kind = kind, Property = string.IsNullOrWhiteSpace(m.Property) ? null : m.Property.Trim() };
         }
-        if (source != AlertSource.Log && (measure is not null || req.PerGroup))
+
+        // A stored rule must stay editable even if a later parser refuses it — the first thing anyone
+        // will want to do with it is turn it off. So a filter, measure and keys are held to the parser
+        // only when they changed (or for the editor's validate call and the preview, which act on the
+        // rule as sent).
+        bool definitionChanged = filterChanged || existing is null || !SameMeasure(existing.Measure, measure)
+            || !SameKeys(existing.GroupBy, req.GroupBy) || existing.PerGroup != req.PerGroup;
+
+        bool ok = source switch
         {
-            rule  = null!;
-            error = "A measure and a split by groups are for log rules.";
-            field = "measure";
+            AlertSource.Trace  => TraceDefinitionHolds(req, measure, definitionChanged, out error, out field),
+            AlertSource.Metric => MetricDefinitionHolds(req, existing, measure, validateAll, out error, out field),
+            _                  => LogDefinitionHolds(req, existing, measure, validateAll, filterChanged, out error, out field),
+        };
+        if (!ok)
+        {
+            rule = null!;
             return false;
-        }
-        if (source == AlertSource.Log)
-        {
-            var probe = new AlertRule
-            {
-                Id = "probe", Name = "probe", Source = AlertSource.Log, Filter = req.Filter, Measure = measure, GroupBy = req.GroupBy,
-                PerGroup = req.PerGroup,
-            };
-            // A rule that starts to be read as a select — a measure or a split added to keys it
-            // already had — is new to the parser even when its filter, measure and keys are not.
-            bool definitionChanged = validateAll || existing is null || filterChanged || existing.Source != AlertSource.Log
-                || !SameMeasure(existing.Measure, measure) || !SameKeys(existing.GroupBy, req.GroupBy)
-                || existing.IsLogAggregation != probe.IsLogAggregation;
-            if (probe.IsLogAggregation && definitionChanged
-                && !AlertLogQuery.TryBuild(req.Filter, measure, req.GroupBy, out _, out _, out var queryError, out var queryField))
-            {
-                rule  = null!;
-                error = queryError;
-                field = queryField;
-                return false;
-            }
-            if (req.NoData && measure is { IsCount: false })
-            {
-                rule  = null!;
-                error = "The dead-man's switch fires when no event arrives, so its value is a count. "
-                      + "Choose a count, or turn the switch off.";
-                field = "measure";
-                return false;
-            }
         }
 
         var prev = existing?.Channels ?? [];
@@ -551,6 +515,132 @@ public static class AlertEndpointMapper
         && (a is null || (a.Kind == b!.Kind && string.Equals(a.Property ?? "", b.Property ?? "", StringComparison.Ordinal)));
 
     private static bool SameKeys(string[]? a, string[]? b) => (a ?? []).SequenceEqual(b ?? [], StringComparer.Ordinal);
+
+    private static bool SameLabels(Dictionary<string, string>? a, Dictionary<string, string>? b) =>
+        (a?.Count ?? 0) == (b?.Count ?? 0)
+        && (a is null || a.All(kv => b!.TryGetValue(kv.Key, out var v) && string.Equals(v, kv.Value, StringComparison.Ordinal)));
+
+    /// <summary>
+    /// A log rule: its filter compiles, and with a measure or groups its <c>select</c> parses
+    /// (<see cref="AlertLogQuery.TryBuild"/>) — the Logs page's parser, held to the letter.
+    /// </summary>
+    private static bool LogDefinitionHolds(
+        AlertRuleUpsertRequest req, AlertRule? existing, AlertMeasure? measure, bool validateAll, bool filterChanged,
+        out string? error, out string? field)
+    {
+        // A rule is only as good as the query it counts. An unparseable filter was accepted,
+        // stored, and then failed on every tick from then on — the evaluator logs a warning
+        // per rule and carries on, so a rule that can NEVER fire is indistinguishable from
+        // one that simply has not fired yet. Refuse it while someone is looking at it.
+        //
+        // Only when the filter CHANGED, though: a rule saved before this check exists and no
+        // longer compiles must still be editable, and the first thing anyone will want to do
+        // with it is turn it off. Refusing the whole upsert would leave it stuck on, firing
+        // nothing, with no way to reach it but the database.
+        if (filterChanged && AggregationParser.LooksLikeAggregation(req.Filter))
+        {
+            // An aggregation is a table, and a rule compares one value with a threshold. The
+            // evaluator would read this as free text, match nothing, and give back a rule that
+            // can never fire — which looks exactly like one that has not fired yet. Its parts
+            // have places of their own: the where-clause here, the column in the measure, the
+            // keys in the group-by (the draft endpoint takes a select apart into them).
+            return Refuse("A rule's filter is the where-part of a query, so it cannot be an aggregation. " +
+                          "Put the filter here and choose the measure and the group-by beside it.", "filter", out error, out field);
+        }
+        if (filterChanged && !string.IsNullOrWhiteSpace(req.Filter))
+        {
+            try { CompiledFilter.Compile(req.Filter); }
+            catch (Exception ex) { return Refuse($"Invalid filter: {ex.Message}", "filter", out error, out field); }
+        }
+
+        // The measure and the groups. A log rule with either is read as the Logs page's select,
+        // so it is held to the page's parser — the select it builds must parse, and parse back to
+        // this filter, measure and keys (AlertLogQuery.TryBuild).
+        var probe = new AlertRule
+        {
+            Id = "probe", Name = "probe", Source = AlertSource.Log, Filter = req.Filter, Measure = measure, GroupBy = req.GroupBy,
+            PerGroup = req.PerGroup,
+        };
+        // A rule that starts to be read as a select — a measure or a split added to keys it
+        // already had — is new to the parser even when its filter, measure and keys are not.
+        bool definitionChanged = validateAll || existing is null || filterChanged || existing.Source != AlertSource.Log
+            || !SameMeasure(existing.Measure, measure) || !SameKeys(existing.GroupBy, req.GroupBy)
+            || existing.IsLogAggregation != probe.IsLogAggregation;
+        if (probe.IsLogAggregation && definitionChanged
+            && !AlertLogQuery.TryBuild(req.Filter, measure, req.GroupBy, out _, out _, out error, out field))
+            return false;
+        if (req.NoData && measure is { IsCount: false })
+            return Refuse("The dead-man's switch fires when no event arrives, so its value is a count. "
+                        + "Choose a count, or turn the switch off.", "measure", out error, out field);
+
+        error = null; field = null;
+        return true;
+    }
+
+    /// <summary>
+    /// A trace rule. With a measure it is a TraceQL rule: its filter parsed by the Traces page's
+    /// parser, its keys by the engine's, its measure one of a trace rule's (<see cref="AlertTraceQuery.TryBuild"/>).
+    /// Without one it is the rule every trace rule was before — a service and a statistic — and a
+    /// filter, keys or a split, which it would not read, are refused rather than stored to be ignored.
+    /// </summary>
+    private static bool TraceDefinitionHolds(
+        AlertRuleUpsertRequest req, AlertMeasure? measure, bool definitionChanged, out string? error, out string? field)
+    {
+        if (!definitionChanged) { error = null; field = null; return true; }
+        if (measure is null)
+        {
+            if (!string.IsNullOrWhiteSpace(req.Filter) || req.GroupBy is { Length: > 0 } || req.PerGroup)
+                return Refuse("A trace rule with a filter, keys or a split by groups has a measure: "
+                            + "count, errorRate, p50, p95, p99, max or avg.", "measure", out error, out field);
+            error = null; field = null;
+            return true;
+        }
+        return AlertTraceQuery.TryBuild(req.Filter, measure, req.GroupBy, out _, out error, out field);
+    }
+
+    /// <summary>
+    /// A metric rule: an aggregation the metric engine has, a quantile in (0, 1] for a quantile,
+    /// and every label and key named. The label filter's values are the engine's to compare
+    /// (<c>MetricReader.LabelValueMatches</c>), as on the Metrics page; nothing here reads them.
+    /// A measure is a log or trace rule's: a metric rule's is its aggregation.
+    /// </summary>
+    private static bool MetricDefinitionHolds(
+        AlertRuleUpsertRequest req, AlertRule? existing, AlertMeasure? measure, bool validateAll,
+        out string? error, out string? field)
+    {
+        bool changed = validateAll || existing is null || existing.Source != AlertSource.Metric
+            || measure is not null
+            || !string.Equals(req.Metric ?? "", existing.Metric ?? "", StringComparison.Ordinal)
+            || !string.Equals(req.Aggregation ?? "", existing.Aggregation ?? "", StringComparison.OrdinalIgnoreCase)
+            || req.Quantile != existing.Quantile || req.PerGroup != existing.PerGroup
+            || !SameKeys(existing.GroupBy, req.GroupBy) || !SameLabels(existing.Labels, req.Labels);
+        if (!changed) { error = null; field = null; return true; }
+
+        if (measure is not null)
+            return Refuse("A metric rule measures by its aggregation — rate, avg, max and the rest — not by a measure.",
+                "measure", out error, out field);
+        var agg = Ameto.Metrics.MetricAggregation.Last;
+        if (!string.IsNullOrWhiteSpace(req.Aggregation)
+            && (!Enum.TryParse(req.Aggregation, ignoreCase: true, out agg) || !Enum.IsDefined(agg) || int.TryParse(req.Aggregation, out _)))
+            return Refuse($"Unknown aggregation '{req.Aggregation}' — it is one of "
+                        + string.Join(", ", Enum.GetNames<Ameto.Metrics.MetricAggregation>().Select(n => n.ToLowerInvariant())) + ".",
+                "aggregation", out error, out field);
+        if (agg == Ameto.Metrics.MetricAggregation.Quantile && req.Quantile is not (> 0 and <= 1))
+            return Refuse("A quantile is a number above 0 and up to 1 — 0.95 for p95.", "quantile", out error, out field);
+        if (req.Labels is { } labels && labels.Keys.Any(string.IsNullOrWhiteSpace))
+            return Refuse("Each label of the filter is named.", "labels", out error, out field);
+        if (req.GroupBy is { } keys && keys.Any(string.IsNullOrWhiteSpace))
+            return Refuse("Each label to group by is named.", "groupBy", out error, out field);
+
+        error = null; field = null;
+        return true;
+    }
+
+    private static bool Refuse(string message, string part, out string? error, out string? field)
+    {
+        error = message; field = part;
+        return false;
+    }
 
     // ── Preview helpers ─────────────────────────────────────────────────────────
 

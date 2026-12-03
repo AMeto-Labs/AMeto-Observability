@@ -44,6 +44,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly StorageEngine         _storage;
     private readonly IMetricAggregator     _metrics;
     private readonly ITraceStatsProvider   _traceStats;
+    /// <summary>The span store a TraceQL rule reads; null only for a host without one (a test).</summary>
+    private readonly ITraceProvider?       _traces;
     private readonly ILogger<AlertEvaluator> _logger;
 
     /// <summary>
@@ -98,15 +100,17 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <param name="searchGate">The server's search slots; a rule's read of the log store takes one
     /// (a check cycle holds one for all of its rules). Null — a test, or a host without a query
     /// guard — reads without a limit.</param>
+    /// <param name="traces">The span store TraceQL rules read. Null: <paramref name="traceStats"/>, when it is one.</param>
     public AlertEvaluator(
         AlertRuleStore store, AlertDispatcher dispatcher, AlertPersistence persist,
         IQueryExecutor logQuery, StorageEngine storage,
         IMetricAggregator metrics, ITraceStatsProvider traceStats,
         ILogger<AlertEvaluator> logger, TimeProvider? time = null, AlertEvaluatorOptions? options = null,
-        IAlertSearchGate? searchGate = null)
+        IAlertSearchGate? searchGate = null, ITraceProvider? traces = null)
     {
         _store = store; _dispatcher = dispatcher; _persist = persist;
         _logQuery = logQuery; _storage = storage; _metrics = metrics; _traceStats = traceStats;
+        _traces = traces ?? traceStats as ITraceProvider;
         _logger = logger;
         _time   = time ?? TimeProvider.System;
         _evaluateOnDegraded = options?.EvaluateOnDegradedStore ?? false;
@@ -468,6 +472,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     NoteSkipped(rule, "busy", now);
                     continue;
                 }
+
+                // A span read that ran out of the rule's budget (WarnOutOfTime has said so): passed by
+                // the same way — nothing was read to act on.
+                if (reading.OutOfTime)
+                {
+                    NoteSkipped(rule, "budget", now);
+                    continue;
+                }
                 _skipped.TryRemove(rule.Id, out _);   // read: checked again
 
                 if (rule.IsPerGroup)
@@ -487,7 +499,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // resolve it. A SEPARATE test from the ones above — NaN is never the availability test.
                 if (double.IsNaN(value)) continue;
 
-                Transition(rule, value, now);
+                Transition(rule, value, now, reading.ReadNote);
             }
             catch (OperationCanceledException) when (IsStopping)
             {
@@ -594,17 +606,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         PersistState(ruleId, st);
     }
 
-    private void Transition(AlertRule rule, double value, DateTimeOffset now)
+    /// <param name="readNote">The reading's <see cref="AlertReading.ReadNote"/>: said in what this check sends.</param>
+    private void Transition(AlertRule rule, double value, DateTimeOffset now, string? readNote = null)
     {
         var st = _states.GetOrAdd(rule.Id, _ => new MutableState());
         var o  = Step(rule, st, value, now, PreviousTick(now));
 
         // In the order the state machine has always acted in: a resolve, or a first notification;
         // then a re-send; then an escalation; then the write.
-        if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(rule, AlertState.Ok, value, now); }
-        if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(rule, AlertState.Firing, value, now); }
-        if (o.Renotify) Dispatch(rule, AlertState.Firing, value, now);
-        if (o.Escalate) Dispatch(rule, AlertState.Firing, value, now, escalation: true);
+        if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(rule, AlertState.Ok, value, now, readNote: readNote); }
+        if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(rule, AlertState.Firing, value, now, readNote: readNote); }
+        if (o.Renotify) Dispatch(rule, AlertState.Firing, value, now, readNote: readNote);
+        if (o.Escalate) Dispatch(rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
 
         if (o.StateChanged) PersistState(rule.Id, st);
         else                PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
@@ -716,11 +729,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         st.PersistedEvaluatedAt = evaluated;
     }
 
-    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null)
+    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
     {
         if (IsSilenced(rule.Id)) return;
         if (IsInMaintenance(rule, now)) return;
-        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note };
+        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
         _onDispatchForTest?.Invoke(fired);
         _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
     }
@@ -733,7 +746,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     private void DispatchGroups(
         AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
-        int firing, int overLimit, bool escalation = false)
+        int firing, int overLimit, bool escalation = false, string? readNote = null)
     {
         if (groups.Count == 0) return;
         if (IsSilenced(rule.Id)) return;
@@ -749,6 +762,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             Groups = audible,
             OtherFiring = Math.Max(0, firing - (state == AlertState.Ok ? 0 : audible.Count)),
             GroupsOverLimit = overLimit,
+            ReadNote = readNote,
         };
         _onDispatchForTest?.Invoke(fired);
         _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
@@ -871,8 +885,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         {
             reading = rule.Source switch
             {
+                AlertSource.Metric when rule.IsPerGroup => await MetricGroupsAsync(rule, from, to, ct, preview),
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
-                AlertSource.Trace            => AlertReading.Single(await TraceValueAsync(rule, from, to, ct)),
+                AlertSource.Trace            => await TraceReadingAsync(rule, from, to, ct, preview),
                 _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview),
                 _                            => await LogCountAsync(rule, from, to, ct, preview),
             };
@@ -1208,38 +1223,28 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly record struct HeaderShape(bool HeaderOnly, HashSet<LogLevel>? Levels, string? Service);
 
+    /// <summary>The metric engine's query for a rule: its metric, aggregation, label filter and keys.</summary>
+    private static MetricQueryRequest MetricRequest(AlertRule rule, DateTimeOffset from, DateTimeOffset to) => new()
+    {
+        Metric = rule.Metric!,
+        From = from, To = to,
+        Aggregation = Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last,
+        Quantile = rule.Quantile,
+        GroupBy = rule.GroupBy,
+        Filters = rule.Labels,
+    };
+
     private async Task<double> MetricValueAsync(AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
     {
         if (string.IsNullOrWhiteSpace(rule.Metric)) return 0;
-        var series = await _metrics.QueryAsync(new MetricQueryRequest
-        {
-            Metric = rule.Metric,
-            From = from, To = to,
-            Aggregation = Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last,
-            Quantile = rule.Quantile,
-            GroupBy = rule.GroupBy,
-            Filters = rule.Labels,
-        }, ct);
+        var series = await _metrics.QueryAsync(MetricRequest(rule, from, to), ct);
 
         // Reduce over the whole window (not just the last point — a quiet final
         // interval would read 0 and miss the spike). For ">" thresholds take the
         // peak; for "<" thresholds take the trough.
-        //
-        // A NaN or ±Infinity point is SKIPPED (#92): it is no measurement — an exporter's division
-        // by zero, an empty histogram's mean — and the panel shows it as a gap (the JSON writes it
-        // as null). Folded in, it did damage both ways: Math.Max(acc, NaN) is NaN, which reset the
-        // reduction and dropped the peak before it, and a NaN last in the window came out as 0 —
-        // resolving a firing ">" rule, or firing a "<" rule, with nothing in the log.
-        bool wantMax = rule.FiresAbove;
         double acc = double.NaN;
         int skipped = 0;
-        foreach (var s in series)
-            foreach (var p in s.Points)
-            {
-                if (!double.IsFinite(p.Value)) { skipped++; continue; }
-                if (double.IsNaN(acc)) acc = p.Value;
-                else acc = wantMax ? Math.Max(acc, p.Value) : Math.Min(acc, p.Value);
-            }
+        foreach (var s in series) acc = Fold(acc, s.Points, rule.FiresAbove, ref skipped);
 
         if (skipped > 0 && !preview) WarnNonFinite(rule, skipped, undetermined: double.IsNaN(acc));
 
@@ -1248,6 +1253,69 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // to leave the rule's state as it is (see EvaluateAllAsync).
         if (double.IsNaN(acc)) return skipped > 0 ? double.NaN : 0;
         return acc;
+    }
+
+    /// <summary>
+    /// Folds a series' points into <paramref name="acc"/>: the peak for a rule that fires above its
+    /// threshold, the trough below — over the whole window, not its last point.
+    ///
+    /// <para>A NaN or ±Infinity point is SKIPPED (#92): it is no measurement — an exporter's division
+    /// by zero, an empty histogram's mean — and the panel shows it as a gap (the JSON writes it as
+    /// null). Folded in, it did damage both ways: Math.Max(acc, NaN) is NaN, which reset the reduction
+    /// and dropped the peak before it, and a NaN last in the window came out as 0 — resolving a firing
+    /// "&gt;" rule, or firing a "&lt;" rule, with nothing in the log.</para>
+    /// </summary>
+    private static double Fold(double acc, IReadOnlyList<MetricDataPoint> points, bool wantMax, ref int skipped)
+    {
+        foreach (var p in points)
+        {
+            if (!double.IsFinite(p.Value)) { skipped++; continue; }
+            if (double.IsNaN(acc)) acc = p.Value;
+            else acc = wantMax ? Math.Max(acc, p.Value) : Math.Min(acc, p.Value);
+        }
+        return acc;
+    }
+
+    /// <summary>
+    /// A metric rule split by its label keys: the metric engine groups the series itself
+    /// (<see cref="MetricQueryRequest.GroupBy"/> — one series per combination of the keys' values,
+    /// the label filter applied first), and each group's series is folded over the window as a rule
+    /// that is not split folds them all (<see cref="Fold"/>). A group whose every point is NaN or
+    /// infinite has no value; a group the window holds no series of is not in the reading — no value,
+    /// as for any measure that is not a count.
+    /// </summary>
+    private async Task<AlertReading> MetricGroupsAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+    {
+        if (string.IsNullOrWhiteSpace(rule.Metric)) return new AlertReading();
+        var series = await _metrics.QueryAsync(MetricRequest(rule, from, to), ct);
+
+        var keys    = rule.GroupBy!;
+        var byGroup = new Dictionary<string, AlertGroupValue>(series.Count, StringComparer.Ordinal);
+        int skipped = 0;
+        foreach (var s in series)
+        {
+            var group = AlertGroup.Of(LabelValues(s.Labels, keys));
+            double acc = byGroup.TryGetValue(group.Id, out var known) ? known.Value : double.NaN;
+            byGroup[group.Id] = new AlertGroupValue(group, Fold(acc, s.Points, rule.FiresAbove, ref skipped));
+        }
+
+        var values = byGroup.Values.ToList();
+        if (skipped > 0 && !preview) WarnNonFinite(rule, skipped, undetermined: values.TrueForAll(v => double.IsNaN(v.Value)));
+        SortWorstFirst(values, rule);
+        return new AlertReading { Values = values, GroupsFound = values.Count };
+    }
+
+    /// <summary>A series' values of <paramref name="keys"/>, in order — null for a key it does not carry.</summary>
+    private static string?[] LabelValues(LabelSet labels, string[] keys)
+    {
+        var parts = new string?[keys.Length];
+        foreach (var (key, value) in labels)
+        {
+            int i = Array.IndexOf(keys, key);
+            if (i >= 0) parts[i] = value;
+        }
+        return parts;
     }
 
     /// <summary>
@@ -1282,25 +1350,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly ConcurrentDictionary<(string RuleId, bool Undetermined), byte> _nonFiniteWarned = new();
     private const int MaxNonFiniteWarned = 512;
-
-    private async Task<double> TraceValueAsync(AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
-    {
-        var stats = await _traceStats.GetAggregateStatsAsync(from, to, ct);
-        var svc = stats.FirstOrDefault(s =>
-            string.IsNullOrEmpty(rule.Service) ||
-            s.ServiceName.Equals(rule.Service, StringComparison.OrdinalIgnoreCase));
-        if (svc is null) return 0;
-
-        return rule.TraceMetric switch
-        {
-            TraceMetricKind.ErrorRatePct => svc.SpanCount > 0 ? (double)svc.ErrorCount / svc.SpanCount * 100.0 : 0,
-            TraceMetricKind.SpanCount    => svc.SpanCount,
-            TraceMetricKind.P50Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.50),
-            TraceMetricKind.P95Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.95),
-            TraceMetricKind.P99Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.99),
-            _                            => HistogramBuckets.Percentile(svc.Buckets, 0.50),
-        };
-    }
 
     private static bool Compare(double value, AlertComparator cmp, double threshold) => cmp switch
     {

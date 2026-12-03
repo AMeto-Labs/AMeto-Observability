@@ -63,6 +63,15 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
     public override string ToString() => Label;
 }
 
+/// <summary>Where a trace rule's numbers came from.</summary>
+public enum AlertReadRoad
+{
+    /// <summary>The per-service statistics: no span limit; a stored segment counts whole when it overlaps the window.</summary>
+    Stats,
+    /// <summary>The window's spans, newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>.</summary>
+    Spans,
+}
+
 /// <summary>One group's value in a reading. NaN: the window held nothing to compute it from.</summary>
 public readonly record struct AlertGroupValue(AlertGroup Group, double Value);
 
@@ -79,7 +88,7 @@ public sealed class AlertReading
     public QueryAvailability Availability { get; init; } = QueryAvailability.Available;
 
     /// <summary>The store answered and the reading may be acted on (see <see cref="Busy"/>, <see cref="Error"/>).</summary>
-    public bool IsAvailable => Availability == QueryAvailability.Available && !Busy && Error is null;
+    public bool IsAvailable => Availability == QueryAvailability.Available && !Busy && !OutOfTime && Error is null;
 
     /// <summary>The values the window held, worst first. A group of a split rule that is absent here had no event in the window.</summary>
     public IReadOnlyList<AlertGroupValue> Values { get; init; } = [];
@@ -95,6 +104,12 @@ public sealed class AlertReading
     /// <summary>No search slot was free: the server is at its search limit. Nothing was read.</summary>
     public bool    Busy          { get; init; }
 
+    /// <summary>
+    /// A span read ran out of the rule's budget and was abandoned: nothing to act on. A check passes
+    /// the rule by, as one with no search slot, and says so in its state (<c>skipped: budget</c>).
+    /// </summary>
+    public bool    OutOfTime     { get; init; }
+
     /// <summary>The rule could not be read at all — its filter does not parse. The message is the parser's.</summary>
     public string? Error         { get; init; }
 
@@ -104,8 +119,25 @@ public sealed class AlertReading
     /// <summary>Distinct groups the window held — which can exceed <see cref="Values"/> once a rule's limit applied.</summary>
     public int     GroupsFound   { get; init; }
 
+    /// <summary>
+    /// A trace rule's read stopped at its span limit: the N of "by the newest N spans of the window",
+    /// which the editor and a notification say. Null when the read was whole, or not a span read.
+    /// </summary>
+    public int?    SpansRead     { get; init; }
+
+    /// <summary>Where a trace rule's numbers came from; null for a log or metric rule.</summary>
+    public AlertReadRoad? Road   { get; init; }
+
+    /// <summary>
+    /// What a notification says of a partial read: "by the newest N spans of the window" for a span
+    /// read that stopped at its limit, the reason for any other. Null when the read was whole.
+    /// </summary>
+    public string? ReadNote => SpansRead is { } n ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
+        : Partial ? $"part of the window: {PartialReason}" : null;
+
     public static AlertReading Unavailable(QueryAvailability why) => new() { Availability = why };
     public static AlertReading Refused()                         => new() { Busy = true };
+    public static AlertReading Expired()                         => new() { OutOfTime = true };
     public static AlertReading Failed(string error)              => new() { Error = error };
 
     public static AlertReading Single(double value) => new() { Values = [new AlertGroupValue(AlertGroup.None, value)], GroupsFound = 1 };
@@ -154,6 +186,8 @@ public static class AlertLogQuery
         query = null; error = null; field = null;
         text  = "";
 
+        if (!m.IsLogMeasure)
+            return Fail("A log rule measures count, countOf, sum, min, max or avg.", "measure", out error, out field);
         string? property = m.Property?.Trim();
         if (m.Kind == AlertMeasureKind.Count && !string.IsNullOrEmpty(property))
             return Fail("A count of events takes no property — choose \"count with a property\" to count the events that carry one.", "measure", out error, out field);

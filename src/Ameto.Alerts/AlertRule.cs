@@ -25,32 +25,55 @@ public enum AlertState { Ok, Pending, Firing, NoData }
 public enum TraceMetricKind { ErrorRatePct, P50Ms, P95Ms, P99Ms, AvgDurationMs, SpanCount }
 
 /// <summary>
-/// What a log rule computes over its window — the aggregates of <c>select</c> on the Logs page,
-/// and no others: a function the alert has is a function the page has.
+/// What a rule computes over its window. A log rule's are the aggregates of <c>select</c> on the
+/// Logs page, and no others — a function the alert has is a function the page has: <see cref="Count"/>,
+/// <see cref="CountOf"/>, <see cref="Sum"/>, <see cref="Min"/>, <see cref="Max"/>, <see cref="Avg"/>.
+/// A trace rule's are over its spans' durations, as the Traces page's latency figures: <see cref="Count"/>,
+/// <see cref="ErrorRate"/>, <see cref="P50"/>, <see cref="P95"/>, <see cref="P99"/>, <see cref="Max"/>,
+/// <see cref="Avg"/>.
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum AlertMeasureKind
 {
-    /// <summary><c>count(*)</c>: the events the filter matches.</summary>
+    /// <summary><c>count(*)</c>: the events — or spans — the filter matches.</summary>
     Count,
     /// <summary><c>count(P)</c>: the matching events that carry <see cref="AlertMeasure.Property"/>.</summary>
     CountOf,
     Sum,
     Min,
+    /// <summary>The largest value of the property — of a trace rule, the longest span, in ms.</summary>
     Max,
+    /// <summary>The mean of the property — of a trace rule, of the spans' durations, in ms.</summary>
     Avg,
+    /// <summary>A trace rule's: of the matching spans, the percentage whose status is error.</summary>
+    ErrorRate,
+    /// <summary>A trace rule's: the spans' duration percentiles, in ms, from the duration histogram (<c>HistogramBuckets</c>).</summary>
+    P50,
+    P95,
+    P99,
 }
 
-/// <summary>The value a log rule compares with its threshold. Null on a rule means <see cref="AlertMeasureKind.Count"/>.</summary>
+/// <summary>The value a rule compares with its threshold. Null on a log rule means <see cref="AlertMeasureKind.Count"/>.</summary>
 public sealed class AlertMeasure
 {
     public AlertMeasureKind Kind     { get; init; } = AlertMeasureKind.Count;
 
     /// <summary>
     /// The property it reads, spelled as on the Logs page (<c>Elapsed</c>, <c>Headers['X-Id']</c>).
-    /// Null for <see cref="AlertMeasureKind.Count"/>, required for every other kind.
+    /// Null for <see cref="AlertMeasureKind.Count"/>, required for every other kind of a log rule;
+    /// always null on a trace rule, whose measures read the spans' durations.
     /// </summary>
     public string?          Property { get; init; }
+
+    /// <summary>A measure a trace rule may have.</summary>
+    [JsonIgnore]
+    public bool IsTraceMeasure => Kind is AlertMeasureKind.Count or AlertMeasureKind.ErrorRate
+        or AlertMeasureKind.P50 or AlertMeasureKind.P95 or AlertMeasureKind.P99 or AlertMeasureKind.Max or AlertMeasureKind.Avg;
+
+    /// <summary>A measure a log rule may have — a <c>select</c> aggregate of the Logs page.</summary>
+    [JsonIgnore]
+    public bool IsLogMeasure => Kind is AlertMeasureKind.Count or AlertMeasureKind.CountOf or AlertMeasureKind.Sum
+        or AlertMeasureKind.Min or AlertMeasureKind.Max or AlertMeasureKind.Avg;
 
     /// <summary>
     /// A count, for which a group the window holds no event of IS a value — 0 — rather than no
@@ -91,7 +114,11 @@ public sealed class AlertRule
     public TimeSpan               EscalateAfter  { get; init; } = TimeSpan.Zero;
 
     // ── Log source ────────────────────────────────────────────────────────────
-    /// <summary>Seq filter expression — the Logs page's; value = count of matching events in the window, or <see cref="Measure"/>.</summary>
+    /// <summary>
+    /// A log rule's: the Logs page's filter expression; value = count of matching events in the
+    /// window, or <see cref="Measure"/>. A trace rule's, with a <see cref="Measure"/>: the Traces
+    /// page's TraceQL filter, <c>{ status = error &amp;&amp; .http.route = "/pay" }</c>.
+    /// </summary>
     public string?                Filter     { get; init; }
     /// <summary>
     /// When true, the rule fires on the ABSENCE of matching events (dead-man's switch): its
@@ -101,15 +128,17 @@ public sealed class AlertRule
     public bool                   NoData     { get; init; }
 
     /// <summary>
-    /// What a log rule computes; null is <see cref="AlertMeasureKind.Count"/> — the rule as every
-    /// rule was before measures existed.
+    /// What the rule computes. On a log rule null is <see cref="AlertMeasureKind.Count"/> — the rule
+    /// as every rule was before measures existed. On a trace rule a measure makes it a TraceQL rule
+    /// (<see cref="IsTraceQuery"/>); null is the rule every trace rule was before: <see cref="Service"/>
+    /// and <see cref="TraceMetric"/>.
     /// </summary>
     public AlertMeasure?          Measure    { get; init; }
 
     /// <summary>
-    /// With <see cref="GroupBy"/> on a log rule: one incident per group — its own state,
-    /// notification, acknowledgement and silence. False: one value for the rule, the worst
-    /// group's (what a metric rule with a group-by has always done).
+    /// With <see cref="GroupBy"/>: one incident per group — its own state, notification,
+    /// acknowledgement and silence. False: one value for the rule, the worst group's (what a
+    /// metric rule with a group-by has always done).
     /// </summary>
     public bool                   PerGroup   { get; init; }
 
@@ -127,9 +156,14 @@ public sealed class AlertRule
     public double?                Quantile    { get; init; }
     /// <summary>
     /// Metric rules: label keys the series are grouped by. Log rules: properties, as in
-    /// <c>group by</c> on the Logs page.
+    /// <c>group by</c> on the Logs page. TraceQL rules: span fields and attributes, as TraceQL
+    /// names them — <c>service</c>, <c>name</c>, <c>kind</c>, <c>status</c>, <c>.http.route</c>.
     /// </summary>
     public string[]?              GroupBy     { get; init; }
+    /// <summary>
+    /// Metric rules: the label filter, as on the Metrics page — label → value, or <c>a|b</c> for
+    /// either; compared by the metric engine (<c>MetricReader.LabelValueMatches</c>).
+    /// </summary>
     public Dictionary<string,string>? Labels  { get; init; }
 
     // ── Trace source ──────────────────────────────────────────────────────────
@@ -183,9 +217,39 @@ public sealed class AlertRule
     [JsonIgnore]
     public bool IsLogAggregation => Source == AlertSource.Log && !IsPlainLogCount;
 
-    /// <summary>A rule with one incident per group.</summary>
+    /// <summary>
+    /// A trace rule set by a TraceQL <see cref="Filter"/> and a <see cref="Measure"/>, as the Traces
+    /// page filters. A trace rule without a measure is the rule every trace rule was before —
+    /// <see cref="Service"/> and <see cref="TraceMetric"/>, read from the window's per-service
+    /// statistics — and its <see cref="Filter"/> and <see cref="GroupBy"/>, which nothing read then,
+    /// are not read now either.
+    /// </summary>
     [JsonIgnore]
-    public bool IsPerGroup => IsLogAggregation && PerGroup && GroupBy is { Length: > 0 };
+    public bool IsTraceQuery => Source == AlertSource.Trace && Measure is not null;
+
+    /// <summary>A rule with one incident per group: a log rule read as a select, a TraceQL rule, or a metric rule, split by its keys.</summary>
+    [JsonIgnore]
+    public bool IsPerGroup => PerGroup && GroupBy is { Length: > 0 }
+        && (IsLogAggregation || IsTraceQuery || Source == AlertSource.Metric);
+
+    /// <summary>
+    /// The reading's values are groups, and the rule compares the worst of them: a log select, a
+    /// TraceQL rule, or any rule split by groups. Every other rule reads one value, as it always has.
+    /// </summary>
+    [JsonIgnore]
+    public bool ReadsGroups => IsLogAggregation || IsTraceQuery || IsPerGroup;
+
+    /// <summary>
+    /// The rule's value is a count of what the window holds — events, spans — so a group the window
+    /// holds none of is at 0, and a count read in part is a floor. A metric's value never is.
+    /// </summary>
+    [JsonIgnore]
+    public bool CountsEvents => Source switch
+    {
+        AlertSource.Log   => EffectiveMeasure.IsCount,
+        AlertSource.Trace => Measure is { } m ? m.Kind == AlertMeasureKind.Count : TraceMetric == TraceMetricKind.SpanCount,
+        _                 => false,
+    };
 
     /// <summary>The measure, defaulted: what the rule computes.</summary>
     [JsonIgnore]
@@ -484,6 +548,12 @@ public sealed class AlertFiredEvent
     /// (<see cref="AlertGroupNotice.Note"/>).
     /// </summary>
     public string?                 Note { get; init; }
+
+    /// <summary>
+    /// The value was read from part of the window — "by the newest 10,000 spans of the window": a
+    /// count is then a floor, and nothing else is decided on such a read. Null when the read was whole.
+    /// </summary>
+    public string?                 ReadNote { get; init; }
 }
 
 /// <summary>One group in a notification.</summary>

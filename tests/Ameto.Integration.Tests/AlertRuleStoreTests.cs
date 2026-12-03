@@ -179,6 +179,68 @@ public sealed class AlertRuleStoreTests : IDisposable
     }
 
     /// <summary>
+    /// Trace and metric rows as the build before trace measures (42f09136) wrote them — copied from
+    /// a database that build wrote through its own API — read as the rules they were: a trace rule
+    /// of a service and a statistic, not a TraceQL one; a metric rule's aggregation, quantile,
+    /// label filter and keys as saved, an aggregation the engine reads as <c>last</c> included.
+    /// </summary>
+    [Fact]
+    public void Trace_and_metric_rows_written_before_trace_measures_read_as_the_rules_they_were()
+    {
+        NewStore();   // creates the table
+        string[] rows =
+        [
+            """{"Id":"275b8b4e","Name":"legacy count, no service","Enabled":true,"Severity":"Warning","Source":"Trace","Comparator":"GreaterOrEqual","Threshold":41,"WindowSeconds":1800,"ForSeconds":0,"CooldownSeconds":60,"RepeatSeconds":0,"EscalateSeconds":0,"NoData":false,"PerGroup":false,"MaxGroups":20,"TraceMetric":"SpanCount","Channels":[]}""",
+            """{"Id":"f00af6ab","Name":"legacy avg checkout","Enabled":true,"Severity":"Warning","Source":"Trace","Comparator":"GreaterOrEqual","Threshold":50,"WindowSeconds":1800,"ForSeconds":0,"CooldownSeconds":60,"RepeatSeconds":0,"EscalateSeconds":0,"NoData":false,"PerGroup":false,"MaxGroups":20,"Service":"checkout","TraceMetric":"AvgDurationMs","Channels":[]}""",
+            """{"Id":"b3cc818e","Name":"metric worst route, prod","Enabled":true,"Severity":"Warning","Source":"Metric","Comparator":"GreaterOrEqual","Threshold":50,"WindowSeconds":1800,"ForSeconds":0,"CooldownSeconds":60,"RepeatSeconds":0,"EscalateSeconds":0,"NoData":false,"PerGroup":false,"MaxGroups":20,"Metric":"http_latency","Aggregation":"max","GroupBy":["route"],"Labels":{"env":"prod"},"TraceMetric":"ErrorRatePct","Channels":[]}""",
+            """{"Id":"ad26f7e8","Name":"metric quantile","Enabled":true,"Severity":"Warning","Source":"Metric","Comparator":"GreaterOrEqual","Threshold":50,"WindowSeconds":1800,"ForSeconds":0,"CooldownSeconds":60,"RepeatSeconds":0,"EscalateSeconds":0,"NoData":false,"PerGroup":false,"MaxGroups":20,"Metric":"http_latency","Aggregation":"quantile","Quantile":0.95,"TraceMetric":"ErrorRatePct","Channels":[]}""",
+            """{"Id":"ad7b165a","Name":"metric odd aggregation","Enabled":true,"Severity":"Warning","Source":"Metric","Comparator":"GreaterOrEqual","Threshold":50,"WindowSeconds":1800,"ForSeconds":0,"CooldownSeconds":60,"RepeatSeconds":0,"EscalateSeconds":0,"NoData":false,"PerGroup":false,"MaxGroups":20,"Metric":"http_latency","Aggregation":"median","TraceMetric":"ErrorRatePct","Channels":[]}""",
+        ];
+        using (var conn = new SqliteConnection($"Data Source={Path.Combine(_dir, "Ameto.db")}"))
+        {
+            conn.Open();
+            foreach (var row in rows)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT INTO alert_rules (id, data, updated_at) VALUES (@id, @data, @ts)";
+                cmd.Parameters.AddWithValue("@id", System.Text.Json.JsonDocument.Parse(row).RootElement.GetProperty("Id").GetString());
+                cmd.Parameters.AddWithValue("@data", row);
+                cmd.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        var rules = NewStore().GetAll().ToDictionary(r => r.Id);
+        Assert.Equal(5, rules.Count);
+
+        var all = rules["275b8b4e"];
+        Assert.Equal((AlertSource.Trace, (string?)null, TraceMetricKind.SpanCount), (all.Source, all.Service, all.TraceMetric));
+        var avg = rules["f00af6ab"];
+        Assert.Equal(("checkout", TraceMetricKind.AvgDurationMs), (avg.Service, avg.TraceMetric));
+        foreach (var t in new[] { all, avg })
+        {
+            Assert.Null(t.Measure);
+            Assert.Null(t.Filter);
+            Assert.False(t.IsTraceQuery);
+            Assert.False(t.IsPerGroup);
+            Assert.False(t.ReadsGroups);
+        }
+
+        var worst = rules["b3cc818e"];
+        Assert.Equal(("http_latency", "max"), (worst.Metric, worst.Aggregation));
+        Assert.Equal(new[] { "route" }, worst.GroupBy);
+        Assert.Equal(new Dictionary<string, string> { ["env"] = "prod" }, worst.Labels);
+        Assert.Equal(("quantile", 0.95), (rules["ad26f7e8"].Aggregation, rules["ad26f7e8"].Quantile));
+        Assert.Equal("median", rules["ad7b165a"].Aggregation);
+        foreach (var m in new[] { worst, rules["ad26f7e8"], rules["ad7b165a"] })
+        {
+            Assert.Null(m.Measure);
+            Assert.False(m.PerGroup);
+            Assert.False(m.IsPerGroup);
+        }
+    }
+
+    /// <summary>
     /// Every property of a rule survives the store — written, then read by a fresh store. The rule
     /// is mapped onto a DTO and back field by field, so a property added to one side and not the
     /// other would be lost silently; this asks every public property, not a list of them.
