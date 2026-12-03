@@ -124,6 +124,40 @@ public sealed class AlertDispatcherTests
         Assert.All(resolved["events.pagerduty.com"], e => Assert.Equal("resolve", e.GetProperty("event_action").GetString()));
     }
 
+    [Fact]
+    public async Task An_http_flow_gets_a_groups_label_and_the_message_as_text_of_its_json_body()
+    {
+        var rule = new AlertRule
+        {
+            Id = "split", Name = "Errors by path", Source = AlertSource.Log, Filter = "@l = 'Error'",
+            GroupBy = ["RequestPath"], PerGroup = true, Threshold = 3, Window = TimeSpan.FromMinutes(5),
+            Channels =
+            [
+                new HttpFlowChannel { Steps =
+                [
+                    new HttpFlowStep { Method = "POST", Url = "https://flow.invalid/x", BodyType = "json",
+                        Body = "{\"group\":\"{{alert.group}}\",\"groups\":\"{{alert.groups}}\",\"text\":\"{{alert.message}}\"}" },
+                ] },
+            ],
+        };
+        var label = "\"}, \"injected\": {\"a\": \"" + Hostile;
+        var fired = new AlertFiredEvent
+        {
+            Rule = rule, State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow,
+            Groups = [ new AlertGroupNotice { Id = "g1", Key = [label], Label = label, Value = 9 } ],
+        };
+
+        var sent = await SendAsync(fired);
+
+        // The body parses (the recorder reads it as JSON) and holds the template's three fields, the
+        // label in each as it was — the multi-line message too, which no JSON string could hold before.
+        var body = Assert.Single(sent["flow.invalid"]);
+        Assert.Equal(["group", "groups", "text"], body.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(label, body.GetProperty("group").GetString());
+        Assert.Contains("• " + label + " — 9", body.GetProperty("groups").GetString());
+        Assert.Contains("• " + label + " — 9\n", body.GetProperty("text").GetString()!.ReplaceLineEndings("\n"));
+    }
+
     /// <summary>Answers every request 200 and keeps its host and JSON body.</summary>
     private sealed class Recorder : HttpMessageHandler
     {

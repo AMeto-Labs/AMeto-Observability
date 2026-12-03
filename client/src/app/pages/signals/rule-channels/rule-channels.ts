@@ -20,7 +20,7 @@ export class RuleChannelsComponent {
   readonly channels = model<ChannelDraft[]>([]);
 
   // Documented literally (interpolation emits the {{…}} as text) — not evaluated as template expressions.
-  readonly hfVarsHint = 'Substitute anywhere with {{var}}. Built-in: {{alert.name}} {{alert.value}} {{alert.severity}} {{alert.state}} {{alert.threshold}} {{alert.message}} {{alert.at}} {{alert.groups}} {{alert.group}} {{alert.count}}. Secret vars: {{secret.NAME}}.';
+  readonly hfVarsHint = 'Substitute anywhere with {{var}}. Built-in: {{alert.name}} {{alert.value}} {{alert.severity}} {{alert.state}} {{alert.threshold}} {{alert.message}} {{alert.at}} {{alert.groups}} {{alert.group}} {{alert.count}} — escaped for where they go (URL, header, JSON, XML, form). Secret vars: {{secret.NAME}}, and captured ones, as written.';
 
   readonly types: { type: ChannelType; label: string }[] = [
     { type: 'telegram', label: 'Telegram' }, { type: 'slack', label: 'Slack' }, { type: 'discord', label: 'Discord' },
