@@ -8,7 +8,7 @@
       <span class="crumb-sep" aria-hidden="true">/</span>
       <h1 class="crumb-title">{{ title() }}</h1>
       <span class="pill acc">{{ kindLabel() }}</span>
-      @if (fromLogs()) { <span class="pill">from Logs</span> }
+      @if (fromPage(); as page) { <span class="pill">from {{ page }}</span> }
     </div>
     <div class="hdr-actions">
       <a class="btn-secondary" routerLink="/signals">Cancel</a>
@@ -87,13 +87,19 @@
             <input type="checkbox" [ngModel]="draft().noData" (ngModelChange)="setNoData($event)" />
             Fire when no event arrives — the dead-man's switch: the condition becomes <code>count &lt; 1</code>
           </label>
-        } @else if (draft().source === 'Metric') {
+        } @else if (isMetric()) {
           <div class="row-2">
             <label class="fld grow"><span>Metric</span>
-              <input [ngModel]="draft().metric" (ngModelChange)="patch({ metric: $event })" placeholder="http.server.request.duration" spellcheck="false" /></label>
+              <span class="metric-in">
+                <input [ngModel]="draft().metric" (ngModelChange)="patch({ metric: $event })" [appSuggestInput]="metricNames()"
+                       (suggestSubmit)="runPreview()" placeholder="http.server.request.duration" spellcheck="false" autocomplete="off" />
+                @if (metricInfo(); as mi) { <span class="pill kind">{{ mi.type.toLowerCase() }}</span> }
+              </span></label>
             <label class="fld"><span>Aggregation</span>
-              <select [ngModel]="draft().aggregation" (ngModelChange)="patch({ aggregation: $event })">
+              <select [ngModel]="draft().aggregation" (ngModelChange)="patch({ aggregation: $event })" [class.bad]="aggregationError()">
                 @for (a of aggregations; track a) { <option [value]="a">{{ a }}</option> }
+                <!-- A stored rule's aggregation the editor does not offer is shown as it is, not replaced. -->
+                @if (!aggregations.includes(draft().aggregation)) { <option [value]="draft().aggregation">{{ draft().aggregation }}</option> }
               </select></label>
             @if (draft().aggregation === 'quantile') {
               <label class="fld"><span>Quantile</span>
@@ -103,21 +109,65 @@
                 </select></label>
             }
           </div>
-          @if (labelsText() || draft().groupBy.length) {
-            <p class="hint">
-              @if (labelsText()) { Label filters: <code>{{ labelsText() }}</code>. }
-              @if (draft().groupBy.length) { Grouped by <code>{{ draft().groupBy.join(', ') }}</code>; the rule takes the worst series. }
-              Kept as they are; editing them comes with metric rules by filter.
-            </p>
+          @if (aggregationError() ?? quantileError(); as err) {
+            <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
           }
-        } @else {
+          <div class="fld">
+            <div class="lbl-row"><span>Filters (key=value, …)</span><span class="hint">As on the Metrics page · <code>a|b</code> for either · Ctrl+Space suggests this metric's labels</span></div>
+            <div class="filter-frame" [class.bad]="labelsError()">
+              <lucide-icon name="sliders-horizontal" [size]="13" class="filter-icon" />
+              <input class="frame-input" [ngModel]="labelsInput()" (ngModelChange)="setLabels($event)" [appSuggestInput]="labelKeys()"
+                     (suggestSubmit)="runPreview()" placeholder="service.name=checkout, http.route=/orders" aria-label="Label filters"
+                     [attr.aria-invalid]="labelsError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              <span class="kbd-hint">Ctrl+Space</span>
+            </div>
+            @if (labelsError(); as err) {
+              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
+            } @else if (metricInfo(); as mi) {
+              <p class="field-msg ok"><lucide-icon name="check" [size]="12" />
+                {{ fmtNum(mi.cardinality) }} series in all · labels: {{ mi.labelKeys.length ? mi.labelKeys.join(', ') : 'none' }}</p>
+            } @else if (catalog() && draft().metric.trim()) {
+              <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> No metric of this name has been seen yet: the rule reads nothing until it arrives.</p>
+            }
+          </div>
+        } @else if (draft().legacyTrace) {
           <div class="row-2">
             <label class="fld grow"><span>Service</span>
-              <input [ngModel]="draft().service" (ngModelChange)="patch({ service: $event })" placeholder="checkout" spellcheck="false" /></label>
+              <input [ngModel]="draft().service" (ngModelChange)="patch({ service: $event })" placeholder="every service" spellcheck="false" /></label>
             <label class="fld"><span>Trace metric</span>
               <select [ngModel]="draft().traceMetric" (ngModelChange)="patch({ traceMetric: $event })">
-                @for (t of traceMetrics; track t) { <option [value]="t">{{ t }}</option> }
+                @for (t of traceMetrics; track t.v) { <option [value]="t.v">{{ t.label }}</option> }
               </select></label>
+          </div>
+          <p class="field-msg note legacy-note"><lucide-icon name="info" [size]="12" />
+            <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, read as it was.
+              @if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups; a window with no span then has no value, where this rule reads 0. }</span></p>
+        } @else {
+          <div class="fld">
+            <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
+            <div class="filter-frame" [class.bad]="filterError()">
+              <lucide-icon name="braces" [size]="13" class="filter-icon" />
+              <input class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
+                     (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
+                     [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              <span class="kbd-hint">Ctrl+Space</span>
+            </div>
+            <div class="chips examples">
+              <span class="hint">Examples:</span>
+              @for (x of traceExamples; track x) { <button type="button" class="chip" (click)="useExample(x)"><code>{{ x }}</code></button> }
+            </div>
+            @if (filterError(); as err) {
+              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
+            } @else if (check().state === 'checking') {
+              <p class="field-msg">Checking…</p>
+            } @else if (check().state === 'ok') {
+              <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
+            }
+            @if (inexactName(); as n) {
+              <p class="field-msg warn inexact" role="note"><lucide-icon name="triangle-alert" [size]="12" />
+                <span>The Traces filter matched span names <b>containing</b> “{{ n }}”, in any case; TraceQL compares a name exactly —
+                  check <code>name = "{{ n }}"</code>.</span></p>
+            }
           </div>
         }
       </section>
@@ -146,21 +196,50 @@
           </div>
           @if (measureError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
         </section>
-
+      } @else if (isTraceQL()) {
         <section class="sec">
-          <div class="sec-hdr"><span class="sct">Split by</span><span class="hint">A property, as in <code>group by</code> · up to 4</span></div>
-          <div class="chips">
-            @for (k of draft().groupBy; track k) {
-              <span class="chip on"><code>{{ k }}</code>
-                <button type="button" class="chip-x" (click)="removeKey(k)" [attr.aria-label]="'Stop splitting by ' + k"><lucide-icon name="x" [size]="11" /></button>
-              </span>
-            }
-            @if (draft().groupBy.length < 4) {
-              <input class="key-input" [ngModel]="newKey()" (ngModelChange)="newKey.set($event)"
-                     [appSuggestInput]="keySuggestions()" (suggestSubmit)="addKey()" (blur)="addKey()"
-                     placeholder="+ add a property (Enter)" aria-label="Split by a property" spellcheck="false" autocomplete="off" />
-            }
+          <div class="sec-hdr"><span class="sct">Value</span><span class="hint">Of the matching spans in the window, as the Traces page's latency figures</span></div>
+          <div class="row-2">
+            <label class="fld"><span>Measure</span>
+              <select [ngModel]="draft().measureKind" (ngModelChange)="setMeasure($event)">
+                @for (m of traceMeasures; track m.kind) { <option [value]="m.kind">{{ m.label }}</option> }
+              </select></label>
           </div>
+          @if (measureError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
+        </section>
+      }
+
+      @if (isLog() || isTraceQL() || isMetric()) {
+        <section class="sec">
+          <div class="sec-hdr"><span class="sct">Split by</span>
+            <span class="hint">
+              @if (isLog()) { A property, as in <code>group by</code> · up to 4 }
+              @else if (isTraceQL()) { <code>service</code> · <code>name</code> · <code>kind</code> · <code>status</code> · <code>.http.status_code</code> · <code>.attribute</code> · up to 4 }
+              @else { This metric's labels, like the group-by chips on the Metrics page }
+            </span></div>
+          @if (isMetric() && splitChoices().length) {
+            <div class="chips" role="group" aria-label="Split by a label">
+              @for (k of splitChoices(); track k) {
+                <button type="button" class="chip" [class.on]="draft().groupBy.includes(k)" [attr.aria-pressed]="draft().groupBy.includes(k)"
+                        (click)="toggleKey(k)"><code>{{ k }}</code></button>
+              }
+            </div>
+          } @else {
+            <div class="chips">
+              @for (k of draft().groupBy; track k) {
+                <span class="chip on"><code>{{ k }}</code>
+                  <button type="button" class="chip-x" (click)="removeKey(k)" [attr.aria-label]="'Stop splitting by ' + k"><lucide-icon name="x" [size]="11" /></button>
+                </span>
+              }
+              @if (draft().groupBy.length < 4) {
+                <input class="key-input" [ngModel]="newKey()" (ngModelChange)="newKey.set($event)"
+                       [appSuggestInput]="splitSuggestions()" (suggestSubmit)="addKey()" (blur)="addKey()"
+                       [placeholder]="isLog() ? '+ add a property (Enter)' : isTraceQL() ? '+ add a field or .attribute (Enter)' : '+ add a label (Enter)'"
+                       [attr.aria-label]="isLog() ? 'Split by a property' : isTraceQL() ? 'Split by a span field or attribute' : 'Split by a label'"
+                       spellcheck="false" autocomplete="off" />
+              }
+            </div>
+          }
           @if (groupByError(); as err) { <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p> }
           @if (isSplit()) {
             <div class="radios" role="radiogroup" aria-label="How the groups alert">
@@ -170,7 +249,7 @@
               </label>
               <label class="rad">
                 <input type="radio" name="per-group" [checked]="!draft().perGroup" (change)="patch({ perGroup: false })" />
-                <span><b>One alert — the worst group</b><small>The value of the group furthest past the threshold</small></span>
+                <span><b>One alert — the worst group</b><small>The value of the group furthest past the threshold@if (isMetric()) { — what rules saved before this change do }</small></span>
               </label>
             </div>
             @if (draft().perGroup) {
@@ -178,13 +257,35 @@
                 <label for="max-groups">Track up to</label>
                 <input id="max-groups" type="number" min="1" [max]="maxGroupsLimit" class="num-sm"
                        [ngModel]="draft().maxGroups" (ngModelChange)="setMaxGroups($event)" />
-                <span class="hint">groups (at most {{ maxGroupsLimit }}). Firing and pending groups are always kept; a group with no events counts as 0 for a count.</span>
+                <span class="hint">groups (at most {{ maxGroupsLimit }}). Firing and pending groups are always kept@if (countsEvents()) {; a group with none in the window counts as 0 }.</span>
               </div>
+            }
+            @if (isMetric()) {
+              <p class="field-msg note"><lucide-icon name="info" [size]="12" />
+                Each group's window is reduced on its own: the {{ firesAbove() ? 'peak' : 'trough' }}, since the rule fires {{ firesAbove() ? 'above' : 'below' }} the threshold. Points that are NaN or infinite are skipped.</p>
             }
             @if (keysCarryData()) {
               <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> The values of these keys go into the notifications this rule sends.</p>
             }
           }
+        </section>
+      }
+
+      @if (isTrace()) {
+        <section class="sec">
+          <span class="sct">How the value is read</span>
+          <div class="road" [class.on]="road() === 'spans'">
+            <span class="road-dot" aria-hidden="true"></span>
+            <span><b>From the spans</b> · the window's newest 10 000 spans — the limit of a search on the Traces page. A service, status,
+              duration or HTTP status code the filter requires narrows them; an attribute or a name is tested among them.
+              A window with more decides only a count, which is then a floor; the preview and the notification say so.</span>
+          </div>
+          <div class="road" [class.on]="road() === 'stats'">
+            <span class="road-dot" aria-hidden="true"></span>
+            <span><b>From the per-service statistics</b> · a filter of one service or none, split by service or not, measured by a count,
+              error rate or percentile: the whole window, exact, nearly free.</span>
+          </div>
+          @if (road(); as r) { <span class="hint">This rule is read {{ r === 'stats' ? 'from the per-service statistics' : 'from its spans' }}.</span> }
         </section>
       }
 
@@ -197,6 +298,7 @@
           </select>
           <input type="number" class="num" [ngModel]="draft().threshold" (ngModelChange)="patch({ threshold: $event })"
                  [disabled]="isLog() && draft().noData" aria-label="Threshold" />
+          @if (unit()) { <span>{{ unit() }}</span> }
           <span>in the last</span>
           <select [ngModel]="draft().windowSeconds" (ngModelChange)="patch({ windowSeconds: +$event })" aria-label="Window">
             @for (s of durationsFor(draft().windowSeconds, false); track s) { <option [ngValue]="s">{{ fmtDuration(s) }}</option> }
@@ -260,9 +362,15 @@
             <p class="field-msg warn">The rule has changed since this preview — <button type="button" class="link" (click)="runPreview()">read it again</button></p>
           }
           <p class="pv-now" [class.fires]="p.wouldFire">
-            Now: value <b>{{ fmtNum(p.value) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ fmtThreshold(p.threshold) }} → {{ verdict(p) }}
+            Now: value <b>{{ withUnit(fmtNum(p.value)) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ withUnit(fmtThreshold(p.threshold)) }} → {{ verdict(p) }}
           </p>
-          @if (p.partial) { <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p> }
+          @if (p.spansRead != null) {
+            <p class="field-msg warn spans-read"><lucide-icon name="info" [size]="12" />
+              <span>By the newest {{ fmtNum(p.spansRead) }} spans of the window: it held more.
+                @if (countsEvents()) { The count read this way is a floor. } @else { An error rate, percentile, max or average read this way decides nothing: no verdict. }</span></p>
+          } @else if (p.partial) {
+            <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p>
+          }
 
           @if (chart(); as c) {
             <div class="chart-box">
@@ -281,7 +389,7 @@
             </div>
             <div class="legend">
               @for (s of c.series; track $index) { <span class="lg"><i [style.background]="s.color"></i>{{ s.label }}</span> }
-              <span class="lg"><i class="lg-thr"></i>threshold {{ fmtThreshold(effectiveThreshold()) }}</span>
+              <span class="lg"><i class="lg-thr"></i>threshold {{ withUnit(fmtThreshold(effectiveThreshold())) }}</span>
               <span class="lg"><i class="lg-band"></i>past it</span>
             </div>
           }
@@ -321,7 +429,7 @@
               @for (g of p.groups; track g.id) {
                 <div class="g-row" role="row">
                   <span role="cell" class="g-key">{{ g.label }}</span>
-                  <span role="cell" class="num-col">{{ fmtNum(g.value) }}</span>
+                  <span role="cell" class="num-col">{{ withUnit(fmtNum(g.value)) }}</span>
                   <span role="cell">@if (g.wouldFire) { <span class="pill bad">past</span> }</span>
                 </div>
               }
@@ -337,6 +445,29 @@
                   <lucide-icon name="external-link" [size]="11" /> Open in Logs</a></div>
               <code class="q">{{ q }}</code>
               @if (p.scanned != null) { <span class="hint">{{ fmtNum(p.scanned) }} events read for this window.</span> }
+            </div>
+          }
+          @if (tracesQuery(); as q) {
+            <div class="q-box">
+              <div class="lbl-row"><span>The same search on the Traces page</span>
+                <a [routerLink]="['/traces']" [queryParams]="{ ql: q }" target="_blank" rel="noopener" class="open-link">
+                  <lucide-icon name="external-link" [size]="11" /> Open in Traces</a></div>
+              <code class="q">{{ q }}</code>
+              @if (p.road === 'stats') {
+                <span class="hint">Read from the per-service statistics: the whole window.</span>
+              } @else if (p.scanned != null) {
+                <span class="hint">Read {{ fmtNum(p.scanned) }} spans for this window{{ p.spansRead != null ? ' (capped)' : '' }}.</span>
+              }
+            </div>
+          } @else if (isTraceQL() && check().state !== 'checking' && check().state !== 'error') {
+            <p class="hint">The filter is empty: every span of the window. {{ p.road === 'stats' ? 'Read from the per-service statistics.' : '' }}</p>
+          }
+          @if (metricsQuery(); as q) {
+            <div class="q-box">
+              <div class="lbl-row"><span>The same query on the Metrics page</span>
+                <a [routerLink]="['/metrics']" [queryParams]="metricsParams()" target="_blank" rel="noopener" class="open-link">
+                  <lucide-icon name="external-link" [size]="11" /> Open in Metrics</a></div>
+              <code class="q">{{ q }}</code>
             </div>
           }
         } @else if (!canSave()) {

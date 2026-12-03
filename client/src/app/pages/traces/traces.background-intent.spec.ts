@@ -1,9 +1,11 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
 import { Observable, Subscriber, NEVER, of } from 'rxjs';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import { TraceRowDto } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 
@@ -135,6 +137,8 @@ describe('traces list — who asked decides who owns the failure', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
+        // The Alert button asks whether the user is an admin; these pages are read as a viewer.
+        { provide: AuthService, useValue: { isAdmin: signal(false) } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

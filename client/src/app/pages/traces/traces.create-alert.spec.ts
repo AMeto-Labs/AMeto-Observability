@@ -1,0 +1,102 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { Router, provideRouter } from '@angular/router';
+import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
+import { NEVER, of } from 'rxjs';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { TracesComponent } from './traces';
+import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
+
+/**
+ * The Traces page's Alert button hands the rule editor the search on screen: in TraceQL mode the
+ * query as typed, in Filter mode its fields spelled as TraceQL — with the span name, which the bar
+ * matched as a part of a name and TraceQL compares whole, passed on to be marked.
+ */
+
+class NoopResizeObserver {
+  observe(): void { /* no layout in jsdom */ }
+  unobserve(): void { /* no-op */ }
+  disconnect(): void { /* no-op */ }
+}
+(globalThis as any).ResizeObserver ??= NoopResizeObserver;
+
+describe('the Traces page\'s Alert button', () => {
+  function boot(admin: boolean) {
+    const api: Partial<ApiService> = {
+      streamTraceList:  () => NEVER as any,
+      streamTraceQuery: () => NEVER as any,
+      getTraceStats:    () => NEVER as any,
+      getServiceNames:  () => of([]) as any,
+      getSearchHistory: () => NEVER as any,
+      recordSearch:     () => NEVER as any,
+      getTrace:         () => NEVER as any,
+      getTraceLogs:     () => NEVER as any,
+    };
+    TestBed.configureTestingModule({
+      imports: [TracesComponent],
+      providers: [
+        { provide: AuthService, useValue: { isAdmin: signal(admin) } },
+        provideRouter([]),
+        { provide: ApiService, useValue: api },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
+      ],
+    });
+    const fixture = TestBed.createComponent(TracesComponent);
+    fixture.detectChanges();
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    /** What the button asked for — the page's own address updates go through navigate too. */
+    const toEditor = () => navigate.mock.calls.filter(c => (c[0] as unknown[])[0] === '/signals/rules/new').map(c => c[1]);
+    return { fixture, c: fixture.componentInstance as any, el: fixture.nativeElement as HTMLElement, toEditor };
+  }
+
+  afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+
+  it('is there for an admin only: rules are an admin\'s to make', () => {
+    expect(boot(false).el.querySelector('.btn-alert')).toBeNull();
+    TestBed.resetTestingModule();
+    expect(boot(true).el.querySelector('.btn-alert')).not.toBeNull();
+  });
+
+  it('hands over the Filter mode\'s search as TraceQL, and the name it matched as a part', () => {
+    const { fixture, c, el, toEditor } = boot(true);
+    c.filterService = 'checkout';
+    c.filterName = 'pay';
+    c.filterStatus = 'Error';
+    c.filterHttpStatus = '5xx';
+    fixture.detectChanges();
+    (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+
+    expect(toEditor()).toEqual([{ queryParams: {
+      from: 'traces',
+      q: '{ service = "checkout" && status = error && name = "pay" && .http.status_code >= 500 && .http.status_code < 600 }',
+      inexact: 'pay',
+    } }]);
+  });
+
+  it('hands over a TraceQL search as typed', () => {
+    const { fixture, c, el, toEditor } = boot(true);
+    c.toggleTraceQL();
+    c.traceqlInput = '  { .http.route = "/pay" && duration > 2s }  ';
+    fixture.detectChanges();
+    (el.querySelector('.traceql-bar .btn-alert') as HTMLButtonElement).click();
+
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', q: '{ .http.route = "/pay" && duration > 2s }', inexact: null } }]);
+  });
+
+  it('hands over no search when none is set: the rule starts from every span', () => {
+    const { el, toEditor } = boot(true);
+    (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', q: null, inexact: null } }]);
+  });
+
+  it('records a search in the history in the spelling the Alert button gives it', () => {
+    const recorded: string[] = [];
+    const { c } = boot(true);
+    TestBed.inject(ApiService).recordSearch = ((q: string) => { recorded.push(q); return NEVER; }) as any;
+    c.filterService = 'check"out';   // TraceQL has no escapes: another quote, not a quote dropped
+    c.filterMinDurationMs = 0;
+    c.applyFilters();
+    expect(recorded).toEqual([`{ service = 'check"out' && duration >= 0ms }`]);
+  });
+});

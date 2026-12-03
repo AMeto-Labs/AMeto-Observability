@@ -1,0 +1,22 @@
+/**
+ * The Metrics page's label filter as it is written — <code>key=value, key2=a|b</code> — and back:
+ * one spelling for the page and for a metric alert rule. The values are the metric engine's to
+ * compare (an exact value, or <code>a|b</code> for either); nothing here reads them.
+ */
+
+/** <code>key=value, …</code> as label → value; pairs without a key or a value are left out. Undefined for none. */
+export function parseMetricFilters(raw: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const pair of (raw || '').split(',')) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const k = pair.slice(0, eq).trim(), v = pair.slice(eq + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Label → value as the Metrics page writes it: <code>key=value, key2=value2</code>. */
+export function metricFiltersText(labels: Record<string, string> | null | undefined): string {
+  return Object.entries(labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
+}

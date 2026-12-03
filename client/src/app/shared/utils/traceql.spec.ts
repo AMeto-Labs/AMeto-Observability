@@ -1,0 +1,54 @@
+import { describe, it, expect } from 'vitest';
+
+import { TRACEQL_KEYS, TraceFilterFields, tqlString, traceqlFromFilters } from './traceql';
+
+const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
+
+/**
+ * The Traces page's Filter mode, handed to an alert rule as TraceQL: each field as the server
+ * matches it on the page (SpanReader.Matches), so the rule counts what the page showed.
+ */
+describe('a Traces filter as TraceQL', () => {
+  it('is empty for no field: every span', () => {
+    expect(traceqlFromFilters(none)).toEqual({ query: '', inexactName: null });
+    expect(traceqlFromFilters({ ...none, service: '  ', name: ' ', http: ' ' })).toEqual({ query: '', inexactName: null });
+  });
+
+  it('writes every field in the bar\'s order, joined by &&: durations inclusive, an HTTP class as its range', () => {
+    const r = traceqlFromFilters({ service: ' checkout ', name: 'GET /pay', status: 'Error', minMs: 200, maxMs: 900, http: '5xx' });
+    expect(r.query).toBe(
+      '{ service = "checkout" && status = error && name = "GET /pay" && duration >= 200ms && duration <= 900ms'
+      + ' && .http.status_code >= 500 && .http.status_code < 600 }');
+  });
+
+  it('writes one HTTP code as an equality, a class in either case, and leaves out what is neither', () => {
+    expect(traceqlFromFilters({ ...none, http: '404' }).query).toBe('{ .http.status_code = 404 }');
+    expect(traceqlFromFilters({ ...none, http: '2XX' }).query).toBe('{ .http.status_code >= 200 && .http.status_code < 300 }');
+    expect(traceqlFromFilters({ ...none, http: 'teapot' }).query).toBe('');
+  });
+
+  it('keeps a zero duration: no lower limit is not the same as a limit of 0', () => {
+    expect(traceqlFromFilters({ ...none, minMs: 0 }).query).toBe('{ duration >= 0ms }');
+  });
+
+  it('marks the name: the bar matched a part of it in any case, TraceQL compares it whole', () => {
+    expect(traceqlFromFilters({ ...none, name: ' pay ' })).toEqual({ query: '{ name = "pay" }', inexactName: 'pay' });
+    expect(traceqlFromFilters({ ...none, service: 'web' }).inexactName).toBeNull();
+  });
+
+  it('quotes a text with a quote it does not hold — the lexer has no escapes — and none for a text that holds all three', () => {
+    expect(tqlString('plain')).toBe('"plain"');
+    expect(tqlString('say "hi"')).toBe(`'say "hi"'`);
+    expect(tqlString(`it's "x"`)).toBe('`it\'s "x"`');
+    expect(tqlString('a"b\'c`d')).toBeNull();
+    // A name no quote can hold is left out, not written wrong.
+    expect(traceqlFromFilters({ ...none, name: 'a"b\'c`d', status: 'Ok' })).toEqual({ query: '{ status = ok }', inexactName: null });
+  });
+
+  it('offers the span\'s fields and attributes as split keys, not the duration a measure reads', () => {
+    expect(TRACEQL_KEYS.slice(0, 4)).toEqual(['service', 'name', 'kind', 'status']);
+    expect(TRACEQL_KEYS).toContain('.http.route');
+    expect(TRACEQL_KEYS).not.toContain('duration');
+    expect(TRACEQL_KEYS.every(k => !['error', '&&', 'ms'].includes(k))).toBe(true);
+  });
+});

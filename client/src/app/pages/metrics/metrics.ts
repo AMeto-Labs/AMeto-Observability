@@ -23,6 +23,8 @@ import { SuggestInputDirective } from '../../shared/suggest/suggest-input.direct
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { ScopedSearchHistory, SearchHistoryService } from '../../core/services/search-history.service';
 import { SearchScope } from '../../core/models/search-history.model';
+import { AuthService } from '../../core/services/auth.service';
+import { parseMetricFilters } from '../../shared/utils/metric-filters';
 
 const PRESETS: readonly [string, number][] = [
   ['15m', 0.25], ['30m', 0.5], ['1h', 1], ['3h', 3], ['6h', 6], ['12h', 12], ['24h', 24],
@@ -56,6 +58,8 @@ export class MetricsComponent implements OnInit, OnDestroy {
   private router         = inject(Router);
   private route          = inject(ActivatedRoute);
   private historyService = inject(SearchHistoryService);
+  /** Rules are an admin's to write: the Alert button is theirs. */
+  readonly canCreateAlert = inject(AuthService).isAdmin;
   /** The one place this page names its scope; the template binds [scope]="historyScope",
    *  so the component and the panel cannot quietly disagree. */
   readonly historyScope: SearchScope = 'metrics';
@@ -305,7 +309,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
     this.syncUrl();
 
     const from = this.fromIso(), to = this.toIso(), step = this.stepStr();
-    const filters = this.parseFilters(this.filtersRaw());
+    const filters = parseMetricFilters(this.filtersRaw());
     const histogram = m.type === 'Histogram';
     const noGroup   = this.groupBy().length === 0;
 
@@ -367,7 +371,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
 
     const from = this.fromIso(), to = this.toIso(), step = this.stepStr();
     const side = (s: ExprSide): MetricQueryRequest =>
-      ({ metric: s.metric, from, to, step, aggregation: s.agg, filters: this.parseFilters(s.filters) });
+      ({ metric: s.metric, from, to, step, aggregation: s.agg, filters: parseMetricFilters(s.filters) });
 
     this.api.queryMetricExpr({
       left: side(this.exprLeft), right: side(this.exprRight),
@@ -390,6 +394,25 @@ export class MetricsComponent implements OnInit, OnDestroy {
   runAndRecord(): void {
     this.recordHistory();
     this.runQuery();
+  }
+
+  /**
+   * A rule from the builder's query (design canvas, «Алерты», entry points): the metric, its
+   * aggregation and quantile, the label filter as written and the group-by go over as they are, in
+   * the names this page's own address uses. The expression mode has none to give: it sums each
+   * side to one series, so it cannot split by group.
+   */
+  createAlert(): void {
+    const m = this.selected();
+    if (this.mode() !== 'query' || !m) return;
+    void this.router.navigate(['/signals/rules/new'], { queryParams: {
+      from:    'metrics',
+      metric:  m.name,
+      agg:     this.aggregation(),
+      q:       this.aggregation() === 'quantile' ? String(this.quantile()) : null,
+      gb:      this.groupBy().length ? this.groupBy().join(',') : null,
+      filters: this.filtersRaw().trim() || null,
+    } });
   }
 
   private recordHistory(): void {
@@ -491,16 +514,6 @@ export class MetricsComponent implements OnInit, OnDestroy {
   }
   private toIso(): string | undefined {
     return this.preset() === 'custom' ? (localToIso(this.customTo) || undefined) : undefined;
-  }
-  private parseFilters(raw: string): Record<string, string> | undefined {
-    const out: Record<string, string> = {};
-    for (const pair of (raw || '').split(',')) {
-      const eq = pair.indexOf('=');
-      if (eq <= 0) continue;
-      const k = pair.slice(0, eq).trim(), v = pair.slice(eq + 1).trim();
-      if (k && v) out[k] = v;
-    }
-    return Object.keys(out).length ? out : undefined;
   }
 
   // ── Chart ─────────────────────────────────────────────────────────────────

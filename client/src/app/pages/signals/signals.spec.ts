@@ -149,4 +149,42 @@ describe('the alert rules list', () => {
     fixture.detectChanges();
     expect(el.querySelector('.groups')).toBeNull();
   });
+  it('writes a TraceQL rule as its measure over its filter, with its unit; a metric rule with its label filter; an old trace rule as it was', () => {
+    const tql: AlertRule = {
+      ...base, id: 't', name: 'Slow payments', source: 'Trace', filter: '{ status = error }',
+      measure: { kind: 'P95', property: null }, groupBy: ['.http.route'], perGroup: true, threshold: 500,
+    };
+    // Saved before TraceQL rules, with keys the API took and never read.
+    const legacy: AlertRule = { ...base, id: 'l', name: 'Old', source: 'Trace', service: 'checkout', traceMetric: 'P95Ms', groupBy: ['service'], perGroup: true, threshold: 300 };
+    const metric: AlertRule = {
+      ...base, id: 'm', name: 'Latency', source: 'Metric', metric: 'http_latency', aggregation: 'max',
+      labels: { env: 'prod|staging' }, groupBy: ['route'], perGroup: true, threshold: 50,
+    };
+    const { el } = setup({ rules: [tql, legacy, metric] });
+    const cards = [...el.querySelectorAll('.rule-card')];
+    const cond = (i: number) => cards[i].querySelector('.rule-cond')!.textContent!.replace(/\s+/g, ' ').trim();
+
+    expect(cond(0)).toContain('p95(duration) where { status = error }');
+    expect(cond(0)).toContain('by .http.route');
+    expect(cards[0].querySelector('.cond-op')?.textContent?.trim()).toBe('≥ 500 ms');
+    expect(cards[0].querySelector('.split-pill')).not.toBeNull();
+
+    expect(cond(1)).toContain('checkout · P95Ms');
+    expect(cards[1].querySelector('.by')).toBeNull();
+    expect(cards[1].querySelector('.cond-op')?.textContent?.trim()).toBe('≥ 300');
+    expect(cards[1].querySelector('.split-pill')).toBeNull();
+
+    expect(cond(2)).toContain('max(http_latency) where env=prod|staging');
+    expect(cond(2)).toContain('by route');
+    expect(cards[2].querySelector('.split-pill')).not.toBeNull();
+  });
+
+  it('says a trace rule is passed by when reading its spans outruns its share of a check, and what reads fewer', () => {
+    const since = new Date(Date.now() - 2 * 60_000).toISOString();
+    const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ status = error }', measure: { kind: 'Count', property: null } };
+    const { el } = setup({ rules: [tql], states: [{ ruleId: 't', state: 'Ok', lastValue: 0, evaluatedAt: since, skipped: { reason: 'budget', since } }] });
+    const text = el.querySelector('.rule-error')?.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(text).toContain('Not checked for 2 min: reading its spans takes longer than a check may spend on one rule');
+    expect(text).toContain('a narrower filter or a shorter window reads fewer');
+  });
 });

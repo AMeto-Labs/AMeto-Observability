@@ -33,7 +33,7 @@
   @if (tab() === 'rules') {
     @if (!rules().length && !loading()) {
       @if (canWrite()) {
-        <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs page to start from a filter.</div>
+        <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs, Traces or Metrics page to start from what it shows.</div>
       } @else {
         <div class="panel-empty">No alert rules yet. Rules are created by an admin.</div>
       }

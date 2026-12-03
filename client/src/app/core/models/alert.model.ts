@@ -15,10 +15,18 @@ export interface MaintenanceWindow {
 }
 export type TraceMetricKind = 'ErrorRatePct' | 'P50Ms' | 'P95Ms' | 'P99Ms' | 'AvgDurationMs' | 'SpanCount';
 
-/** What a log rule computes — the aggregates of `select` on the Logs page. */
-export type AlertMeasureKind = 'Count' | 'CountOf' | 'Sum' | 'Min' | 'Max' | 'Avg';
+/**
+ * What a rule computes. A log rule's are the aggregates of `select` on the Logs page: Count, CountOf,
+ * Sum, Min, Max, Avg. A trace rule's are over its spans' durations: Count, ErrorRate, P50, P95, P99,
+ * Max, Avg.
+ */
+export type AlertMeasureKind = 'Count' | 'CountOf' | 'Sum' | 'Min' | 'Max' | 'Avg' | 'ErrorRate' | 'P50' | 'P95' | 'P99';
 
-/** A log rule's value; absent on a rule means `Count`. Every kind but `Count` names a property. */
+/**
+ * A rule's value. Absent on a log rule means `Count`, and every kind but `Count` names a property;
+ * a trace rule's names none. A trace rule with a measure is a TraceQL rule; one without is a rule
+ * saved before them — a service and a `traceMetric`.
+ */
 export interface AlertMeasure {
   kind:      AlertMeasureKind;
   property?: string | null;
@@ -120,7 +128,8 @@ export interface AlertStateSnapshot {
 
 /** Why a rule has not been checked, and since when. */
 export interface AlertSkip {
-  reason: 'busy' | 'loading' | 'degraded' | 'closed';
+  /** busy: no search slot; budget: a span read took longer than a check may spend on one rule. */
+  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget';
   since:  string;
 }
 
@@ -199,6 +208,10 @@ export interface AlertPreviewResult {
   scanned?:       number;
   /** The Logs page query the rule reads. */
   query?:         string;
+  /** A trace rule's: read from the per-service statistics, or from its spans. */
+  road?:          AlertReadRoad;
+  /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
+  spansRead?:     number;
   partial?:       boolean;
   partialReason?: string | null;
   history?:       AlertPreviewHistory;
@@ -207,7 +220,22 @@ export interface AlertPreviewResult {
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */
 export interface AlertRuleError {
   error: string;
-  field?: 'filter' | 'measure' | 'groupBy' | 'channels' | 'range' | null;
+  field?: 'filter' | 'measure' | 'groupBy' | 'aggregation' | 'quantile' | 'labels' | 'channels' | 'range' | null;
+}
+
+/**
+ * Where a trace rule's numbers come from: the per-service statistics (the whole window, no span
+ * limit), or the window's spans, the newest 10 000.
+ */
+export type AlertReadRoad = 'stats' | 'spans';
+
+/** What `POST /api/alerts/validate` says of a rule it accepts. */
+export interface AlertValidation {
+  ok: true;
+  /** A log rule read as a select: the Logs page query. */
+  query?: string | null;
+  /** A trace rule's road. */
+  road?: AlertReadRoad | null;
 }
 
 /** A Logs page query taken apart by the server's own parser. */

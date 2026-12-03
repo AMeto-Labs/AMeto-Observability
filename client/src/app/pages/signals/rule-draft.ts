@@ -2,6 +2,7 @@ import {
   AlertChannel, AlertComparator, AlertMeasureKind, AlertPreviewResult, AlertRule, AlertRuleUpsertRequest, AlertSeverity,
   AlertSource, TraceMetricKind,
 } from '../../core/models/alert.model';
+import { metricFiltersText } from '../../shared/utils/metric-filters';
 
 /** What a stored secret comes back as: the server keeps the stored value when it gets this back. */
 export const SECRET_MASK = '********';
@@ -53,12 +54,13 @@ export interface RuleDraft {
   cooldownSeconds: number;
   repeatSeconds: number;
   escalateSeconds: number;
-  // Log
+  // Log, and a TraceQL rule
+  /** A log rule's filter, in the Logs page language; a TraceQL rule's, in TraceQL. */
   filter: string;
   noData: boolean;
   measureKind: AlertMeasureKind;
   measureProperty: string;
-  /** Log rules: the split keys. Metric rules: the label keys their series are grouped by. */
+  /** Log rules: the split keys. TraceQL rules: span fields and attributes. Metric rules: label keys. */
   groupBy: string[];
   perGroup: boolean;
   maxGroups: number;
@@ -68,6 +70,11 @@ export interface RuleDraft {
   quantile: number;
   labels: Record<string, string> | null;
   // Trace
+  /**
+   * A trace rule saved before TraceQL rules: a service (or every one) and a statistic, kept as it is.
+   * Every other trace rule is a TraceQL rule — a filter, a measure and keys.
+   */
+  legacyTrace: boolean;
   service: string;
   traceMetric: TraceMetricKind;
   // Notification
@@ -86,7 +93,7 @@ export function blankDraft(): RuleDraft {
     filter: '', noData: false, measureKind: 'Count', measureProperty: '',
     groupBy: [], perGroup: true, maxGroups: DEFAULT_MAX_GROUPS,
     metric: '', aggregation: 'quantile', quantile: 0.95, labels: null,
-    service: '', traceMetric: 'ErrorRatePct',
+    legacyTrace: false, service: '', traceMetric: 'ErrorRatePct',
     template: '', channels: [],
   };
 }
@@ -108,13 +115,16 @@ export function ruleToDraft(r: AlertRule): RuleDraft {
     measureKind: r.measure?.kind ?? 'Count', measureProperty: r.measure?.property ?? '',
     // A log rule's group-by splits it only with a measure or a split (the server's rule): keys a
     // rule saved before measures existed carries, and never read, are not shown as a split — and
-    // go when it is saved, which changes nothing it does.
-    groupBy: r.source === 'Log' && !r.measure && !r.perGroup ? [] : [...(r.groupBy ?? [])],
+    // go when it is saved, which changes nothing it does. A trace rule saved before TraceQL rules
+    // reads no keys at all.
+    groupBy: (r.source === 'Log' && !r.measure && !r.perGroup) || (r.source === 'Trace' && !r.measure)
+      ? [] : [...(r.groupBy ?? [])],
     // A rule saved before groups existed has none to split; a split is on by default for new ones.
     perGroup: r.perGroup ?? false,
     maxGroups: r.maxGroups ?? DEFAULT_MAX_GROUPS,
     metric: r.metric ?? '', aggregation: r.aggregation ?? 'last', quantile: r.quantile ?? 0.95,
     labels: r.labels ? { ...r.labels } : null,
+    legacyTrace: r.source === 'Trace' && !r.measure,
     service: r.service ?? '', traceMetric: r.traceMetric,
     template: r.template ?? '',
     channels: r.channels.map(channelToDraft),
@@ -126,29 +136,39 @@ export function isPlainCount(d: RuleDraft): boolean {
   return d.measureKind === 'Count' && !d.measureProperty.trim() && d.groupBy.length === 0;
 }
 
+/** A trace rule set by a TraceQL filter and a measure — every trace rule but one saved before them. */
+export function isTraceQuery(d: RuleDraft): boolean {
+  return d.source === 'Trace' && !d.legacyTrace;
+}
+
 export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
   const log = d.source === 'Log';
+  const tql = isTraceQuery(d);
+  const legacyTrace = d.source === 'Trace' && d.legacyTrace;
+  /** The rules a group-by splits: a log rule, a TraceQL rule, a metric rule. */
+  const keyed = (log || tql || d.source === 'Metric') && d.groupBy.length > 0;
   return {
     id: d.id, name: d.name, enabled: d.enabled, severity: d.severity, source: d.source,
     comparator: d.comparator, threshold: +d.threshold,
     windowSeconds: +d.windowSeconds, forSeconds: +d.forSeconds, cooldownSeconds: +d.cooldownSeconds,
     repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
-    filter: log ? d.filter : undefined,
+    filter: log || tql ? d.filter : undefined,
     noData: log ? d.noData : undefined,
     // Sent for every split, a count's included: on a log rule a group-by takes effect with a
-    // measure (or a per-group split), so "the worst group's count" says Count explicitly.
-    measure: log && !isPlainCount(d)
-      ? { kind: d.measureKind, property: d.measureProperty.trim() || null }
+    // measure (or a per-group split), so "the worst group's count" says Count explicitly. A
+    // TraceQL rule always has one: it is what makes it one.
+    measure: log && !isPlainCount(d) ? { kind: d.measureKind, property: d.measureProperty.trim() || null }
+      : tql ? { kind: d.measureKind, property: null }
       : undefined,
-    groupBy: (log || d.source === 'Metric') && d.groupBy.length ? [...d.groupBy] : undefined,
-    perGroup: log && d.groupBy.length > 0 ? d.perGroup : undefined,
-    maxGroups: log && d.groupBy.length > 0 ? clampGroups(d.maxGroups) : undefined,
+    groupBy: keyed ? [...d.groupBy] : undefined,
+    perGroup: keyed ? d.perGroup : undefined,
+    maxGroups: keyed ? clampGroups(d.maxGroups) : undefined,
     metric: d.source === 'Metric' ? d.metric : undefined,
     aggregation: d.source === 'Metric' ? d.aggregation : undefined,
     quantile: d.source === 'Metric' && d.aggregation === 'quantile' ? +d.quantile : undefined,
     labels: d.source === 'Metric' && d.labels ? { ...d.labels } : undefined,
-    service: d.source === 'Trace' ? d.service : undefined,
-    traceMetric: d.source === 'Trace' ? d.traceMetric : undefined,
+    service: legacyTrace ? d.service : undefined,
+    traceMetric: legacyTrace ? d.traceMetric : undefined,
     template: d.template || undefined,
     channels: d.channels.map(draftToChannel),
   };
@@ -255,6 +275,40 @@ function draftToChannel(c: ChannelDraft): AlertChannel {
       from: c.from, to: c.to, ...esc,
     } as AlertChannel;
   }
+}
+
+/** What a trace rule may compute, over the matching spans: the editor's choices, in its words. */
+export const TRACE_MEASURES: readonly { kind: AlertMeasureKind; label: string }[] = [
+  { kind: 'Count', label: 'count of spans' }, { kind: 'ErrorRate', label: 'error rate, %' },
+  { kind: 'P50', label: 'p50 duration' }, { kind: 'P95', label: 'p95 duration' }, { kind: 'P99', label: 'p99 duration' },
+  { kind: 'Max', label: 'max duration' }, { kind: 'Avg', label: 'average duration' },
+];
+
+/** A trace rule's measure as the rule list and the notifications write it: `count`, `error rate %`, `p95(duration)`. */
+export function traceMeasureText(kind: AlertMeasureKind | undefined): string {
+  switch (kind ?? 'Count') {
+    case 'Count':     return 'count';
+    case 'ErrorRate': return 'error rate %';
+    default:          return `${(kind ?? 'Count').toLowerCase()}(duration)`;
+  }
+}
+
+/** The unit of a trace rule's value: ms for a duration, % for an error rate, none for a count. */
+export function traceMeasureUnit(kind: AlertMeasureKind | undefined): string {
+  return kind === 'ErrorRate' ? '%' : !kind || kind === 'Count' ? '' : 'ms';
+}
+
+/**
+ * A metric rule's query as the Metrics page would show it — metric, aggregation, label filter and
+ * group-by: `kafka.consumer.lag · max · topic=payments · group by partition`.
+ */
+export function metricQueryText(d: Pick<RuleDraft, 'metric' | 'aggregation' | 'quantile' | 'labels' | 'groupBy'>): string {
+  const agg = d.aggregation === 'quantile' ? `p${Math.round(d.quantile * 100)}` : d.aggregation;
+  const parts = [d.metric, agg];
+  const labels = metricFiltersText(d.labels);
+  if (labels) parts.push(labels);
+  if (d.groupBy.length) parts.push(`group by ${d.groupBy.join(', ')}`);
+  return parts.join(' · ');
 }
 
 /** What a log rule computes, as the Logs page writes it: `count`, `avg(Elapsed)`. */

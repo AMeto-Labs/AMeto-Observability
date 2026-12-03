@@ -137,6 +137,11 @@
               <button class="b-run" (click)="runAndRecord()">
                 <lucide-icon name="play" [size]="13" /> Run
               </button>
+              @if (canCreateAlert()) {
+                <button class="b-alert" (click)="createAlert()" title="Create an alert rule from this query">
+                  <lucide-icon name="bell-plus" [size]="13" /> Alert
+                </button>
+              }
               <button class="ex-reset" (click)="resetZoom()" title="Reset zoom">
                 <lucide-icon name="zoom-out" [size]="13" />
               </button>

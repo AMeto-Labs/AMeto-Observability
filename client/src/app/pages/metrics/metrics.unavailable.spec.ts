@@ -1,3 +1,4 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { HttpErrorResponse } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
@@ -5,6 +6,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { Observable, of, throwError } from 'rxjs';
 import { MetricsComponent } from './metrics';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import { HeatmapDto, MetricCatalogDto } from '../../core/models/metric.model';
 
 /**
@@ -36,6 +38,8 @@ describe('MetricsComponent — a 503 in heatmap mode', () => {
     TestBed.configureTestingModule({
       imports: [MetricsComponent],
       providers: [
+        // The Alert button asks whether the user is an admin; these pages are read as a viewer.
+        { provide: AuthService, useValue: { isAdmin: signal(false) } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
