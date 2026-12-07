@@ -50,7 +50,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         return d;
     }
 
-    private static void Write(TraceStorageEngine e, ulong id, long startNano)
+    internal static void Write(TraceStorageEngine e, ulong id, long startNano)
         => e.WriteSpan(new SpanIngestItem
         {
             TraceId  = new TraceId(0, id), SpanId = new SpanId(id), ParentSpanId = default,
@@ -60,7 +60,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         });
 
     /// <summary>One segment of <paramref name="count"/> one-span traces a millisecond apart, written and flushed by an engine that is then closed; its path.</summary>
-    private static string WriteSegment(string dir, ulong idBase, long firstNano, int count)
+    internal static string WriteSegment(string dir, ulong idBase, long firstNano, int count)
     {
         var before = Directory.GetFiles(dir, "*.trc").ToHashSet(StringComparer.Ordinal);
         using (var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance))
@@ -71,14 +71,14 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         return Directory.GetFiles(dir, "*.trc").Single(f => !before.Contains(f));
     }
 
-    private static Task<TraceListPage> ListAsync(TraceStorageEngine e, long fromNano, long toNano) =>
+    internal static Task<TraceListPage> ListAsync(TraceStorageEngine e, long fromNano, long toNano) =>
         e.GetTraceListAsync(
             DateTimeOffset.FromUnixTimeMilliseconds(fromNano / Ms),
             DateTimeOffset.FromUnixTimeMilliseconds(toNano   / Ms),
             serviceName: null, spanName: null, status: null,
             minDurationNanos: null, maxDurationNanos: null, limit: 1000);
 
-    private static async Task<(int Spans, bool Unreadable)> SearchAsync(TraceStorageEngine e, long fromNano, long toNano)
+    internal static async Task<(int Spans, bool Unreadable)> SearchAsync(TraceStorageEngine e, long fromNano, long toNano)
     {
         var floor = new SpanScanFloor();
         int n = 0;
@@ -103,21 +103,21 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         return (page.Unreadable, search.Unreadable, page.Rows.Count, search.Spans);
     }
 
-    private static void Patch(string path, int offset, ReadOnlySpan<byte> bytes)
+    internal static void Patch(string path, int offset, ReadOnlySpan<byte> bytes)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Write);
         fs.Seek(offset, SeekOrigin.Begin);
         fs.Write(bytes);
     }
 
-    private static byte[] Int64(long v)  { var b = new byte[8]; BinaryPrimitives.WriteInt64LittleEndian(b, v);  return b; }
-    private static byte[] UInt16(ushort v) { var b = new byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(b, v); return b; }
+    internal static byte[] Int64(long v)  { var b = new byte[8]; BinaryPrimitives.WriteInt64LittleEndian(b, v);  return b; }
+    internal static byte[] UInt16(ushort v) { var b = new byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(b, v); return b; }
 
     /// <summary>
     /// A segment from a newer build, named as every build names one, whose header — in a layout this
     /// build does not know — claims a window two hours later: where the readable segment is.
     /// </summary>
-    private static string MakeNewer(string trc, long headerMin, long headerMax)
+    internal static string MakeNewer(string trc, long headerMin, long headerMax)
     {
         Patch(trc, 4,  UInt16((ushort)(SpanReader.MaxKnownVersion + 5)));
         Patch(trc, 10, Int64(headerMin));
@@ -127,7 +127,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     }
 
     /// <summary>Damaged past reading anything: the footer magic (what a v1 file fails on) and the header magic.</summary>
-    private static string MakeHeaderless(string trc)
+    internal static string MakeHeaderless(string trc)
     {
         using (var fs = new FileStream(trc, FileMode.Open, FileAccess.Write))
         {
@@ -220,14 +220,20 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         var far = await ReadAsync(e, _baseNano + 30 * 24 * Hour, _baseNano + 31 * 24 * Hour, "a month later");
         Assert.True(far.List);
         Assert.True(far.Search);
+
+        // Nothing rescans: Degraded (#94) for the rest of the process, whatever a retry pass does.
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
     }
 
     /// <summary>
     /// A SEGMENT HELD THROUGH THE SCAN IS RETRIED, AND JOINS THE TIER WHEN IT READS. Held by a handle
     /// opened without sharing — a sharing violation on Windows, .NET's advisory lock on Linux — for as
     /// long as the test holds it. While held: its window is unreadable on both paths and the rest is
-    /// whole; a retry changes nothing. Released: the next retry reads it, with the catalog id its
-    /// flush gave it, and its window is served and whole. The store stays Degraded, as before (#94).
+    /// whole; a retry changes nothing; the store is Degraded (#94). Released: the next retry reads it,
+    /// with the catalog id its flush gave it, its window is served and whole — and the store is no
+    /// longer Degraded, with no restart: its load is finished.
     /// </summary>
     [Fact]
     public async Task A_segment_held_at_startup_is_unreadable_over_its_window_until_a_retry_reads_it()
@@ -244,6 +250,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
             Assert.Equal(1, e.ColdSegmentCountForTest);
             Assert.Equal(1, e.DeferredColdSegmentCountForTest);
             Assert.False(e.ColdTierIncompleteForTest, "a held file whose name declares its window made every window unreadable");
+            Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);   // a load left unfinished (#94)
 
             var over = await ReadAsync(e, _baseNano - Second, _baseNano + Second, "held: over the file");
             Assert.True(over.List);
@@ -258,6 +265,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
             Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());          // still held: nothing joins
             Assert.Equal(1, e.DeferredColdSegmentCountForTest);
             Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+            Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
         }
 
         Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());              // released: it reads, and joins
@@ -277,7 +285,9 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         Assert.NotEqual(0UL, joined.SegmentId);
         Assert.Equal(2, e.CatalogCountsForTest.Segments);
 
-        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);   // unchanged (#94): until a restart
+        // The last deferred file has joined: the load is finished, and the alert evaluator may read
+        // the store again — without a restart.
+        Assert.Equal(Ameto.Core.QueryAvailability.Available, e.Availability);
 
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());              // nothing left to retry
         Assert.Equal(2, e.ColdSegmentCountForTest);
@@ -330,7 +340,8 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     /// <summary>
     /// THE RANGE GOES AFTER THE PUBLISH. At the instant a retry has read the file and not yet put it
     /// in the snapshot, a read over its window must find it either unreadable or served — never
-    /// neither, which is a window read out and labelled complete without the file.
+    /// neither, which is a window read out and labelled complete without the file. And the store is
+    /// still Degraded then: a caller that sees Available and then reads must find the segment.
     /// </summary>
     [Fact]
     public async Task A_read_between_a_retry_and_its_publish_still_finds_the_window_unreadable()
@@ -349,8 +360,10 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         holding = false;
         bool asked   = false;
         var  between = default(TraceListPage);
+        var  status  = Ameto.Core.QueryAvailability.Closed;
         e._beforeDeferredPublishForTest = () =>
         {
+            status  = e.Availability;
             between = Task.Run(() => ListAsync(e, _baseNano - Second, _baseNano + Second)).GetAwaiter().GetResult();
             asked   = true;
         };
@@ -358,10 +371,92 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());
 
         Assert.True(asked);
-        _out.WriteLine($"between: rows={between.Rows.Count} unreadable={between.Unreadable}");
+        _out.WriteLine($"between: rows={between.Rows.Count} unreadable={between.Unreadable} availability={status}");
         Assert.True(between.Unreadable || between.Rows.Count == 20,
             "a read between the retry and its publish found the window neither unreadable nor served");
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, status);     // not Available before the segment is served
         Assert.False((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+        Assert.Equal(Ameto.Core.QueryAvailability.Available, e.Availability);
+    }
+
+    /// <summary>
+    /// …AND AFTER THE PUBLISH, BEFORE THE RANGE GOES. The segment is in the snapshot and its range is
+    /// still recorded: both reads find the window served (and may call it unreadable as well, which
+    /// over-reports for an instant and loses nothing). A range removed before the publish — even under
+    /// the write lock, before the swap — leaves the span search, which takes its snapshot without that
+    /// lock, a window that is neither.
+    /// </summary>
+    [Fact]
+    public async Task A_read_between_a_retry_s_publish_and_its_range_removal_finds_the_window_served()
+    {
+        string dir  = Dir("after-publish");
+        string busy = WriteSegment(dir, 15_000, _baseNano, count: 20);
+
+        using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        bool holding = true;
+        e._readColdSegmentInfoForTest = path => holding && path == busy
+            ? throw new IOException("busy")
+            : SpanReader.ReadSegmentInfo(path);
+        e.LoadColdSegments();
+
+        holding = false;
+        bool inSnapshot = false, stillRecorded = false;
+        var  page   = default(TraceListPage);
+        var  search = default((int Spans, bool Unreadable));
+        e._afterDeferredPublishForTest = () =>
+        {
+            inSnapshot    = e.ColdSegmentsForTest.Any(s => s.FilePath == busy);
+            stillRecorded = e.ColdRangeUnreadableForTest(_baseNano, _baseNano + 19 * Ms);
+            page   = Task.Run(() => ListAsync(e, _baseNano - Second, _baseNano + Second)).GetAwaiter().GetResult();
+            search = Task.Run(() => SearchAsync(e, _baseNano - Second, _baseNano + Second)).GetAwaiter().GetResult();
+        };
+
+        Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());
+
+        _out.WriteLine($"after publish: inSnapshot={inSnapshot} recorded={stillRecorded} "
+                     + $"list rows={page.Rows?.Count} search spans={search.Spans}");
+        Assert.True(inSnapshot, "the seam ran before the segment was published");
+        Assert.True(stillRecorded, "the range was removed before the segment was published");
+        Assert.NotNull(page.Rows);
+        Assert.Equal(20, page.Rows.Count);
+        Assert.Equal(20, search.Spans);
+        Assert.False(e.ColdRangeUnreadableForTest(_baseNano, _baseNano + 19 * Ms));   // and gone right after
+    }
+
+    /// <summary>
+    /// THE SEARCH ASKS BEFORE ITS SNAPSHOT, as the list does. A search that took its cold snapshot
+    /// before a retry published the segment walks a tier without it; had it asked about the file's
+    /// range after that — after the retry also removed it — it would have called the window complete
+    /// with none of the file's spans. The retry runs here from the search's own hook, right after its
+    /// snapshot.
+    /// </summary>
+    [Fact]
+    public async Task A_search_whose_snapshot_predates_a_retry_still_reports_the_window_unreadable()
+    {
+        string dir  = Dir("search-snapshot");
+        string busy = WriteSegment(dir, 16_000, _baseNano, count: 20);
+
+        using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        bool holding = true;
+        e._readColdSegmentInfoForTest = path => holding && path == busy
+            ? throw new IOException("busy")
+            : SpanReader.ReadSegmentInfo(path);
+        e.LoadColdSegments();
+
+        holding = false;
+        int joined = -1;
+        e._searchSnapshotTakenForTest = () => { if (joined < 0) joined = e.RetryDeferredColdSegmentsForTest(); };
+
+        var search = await SearchAsync(e, _baseNano - Second, _baseNano + Second);
+        _out.WriteLine($"retry joined {joined}; search spans={search.Spans} unreadable={search.Unreadable}");
+
+        Assert.Equal(1, joined);
+        Assert.True(search.Unreadable || search.Spans == 20,
+            "a search whose snapshot predates the retry called the window complete without the file's spans");
+        e._searchSnapshotTakenForTest = null;
+        var again = await SearchAsync(e, _baseNano - Second, _baseNano + Second);
+        Assert.False(again.Unreadable);
+        Assert.Equal(20, again.Spans);
     }
 
     /// <summary>
@@ -437,7 +532,10 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     /// <summary>
     /// GONE BEFORE A RETRY COULD READ IT. Nothing in the engine deletes a file that is not in its
     /// snapshot, so a deferred file that vanishes was moved aside by somebody — and what it held was
-    /// never served by this process. Its window stays unreadable; it is not retried again.
+    /// never served by this process. Its window stays unreadable; it is not retried again; its catalog
+    /// entry goes, as the next start's reconcile would drop it; and the store stays Degraded until a
+    /// restart — the one way a deferred file keeps it so (the reviewer's rule for #183). The directory
+    /// still holds the log this engine has open, so this is a file gone, not a volume.
     /// </summary>
     [Fact]
     public async Task A_deferred_segment_gone_before_its_retry_leaves_its_window_unreadable()
@@ -452,6 +550,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
             : SpanReader.ReadSegmentInfo(path);
         e.LoadColdSegments();
         Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(1, e.CatalogCountsForTest.Segments);
 
         holding = false;
         File.Delete(busy);
@@ -459,9 +558,14 @@ public sealed class ColdUnreadableRangeTests : IDisposable
 
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.Equal(0, e.ColdSegmentCountForTest);
+        Assert.Equal(0, e.CatalogCountsForTest.Segments);
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
         var over = await ReadAsync(e, _baseNano - Second, _baseNano + Second, "gone: over the file");
         Assert.True(over.List,   "a file that went before it was ever read left its window complete on the list");
         Assert.True(over.Search, "a file that went before it was ever read left its window complete on the search");
+
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
     }
 
     /// <summary>
@@ -488,9 +592,68 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     }
 
     /// <summary>
+    /// …AND KEEPS ONE THE CUTOFF FALLS INSIDE. A file whose window began two days ago and ended twelve
+    /// hours ago, under a day's TTL: retention has taken the older half of that window from every
+    /// answer, but the newer half is still asked for, and the file still holds it. Only a range WHOLLY
+    /// older than the cutoff is forgotten.
+    /// </summary>
+    [Fact]
+    public async Task Retention_keeps_an_unreadable_window_the_cutoff_falls_inside()
+    {
+        string dir    = Dir("straddle");
+        long   now    = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * Ms;
+        long   oldest = now - 48 * Hour, newest = now - 12 * Hour;
+        using (var w = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance))
+        {
+            Write(w, 17_000, oldest);
+            Write(w, 17_001, newest);
+            w.FlushHotTier();
+        }
+        string trc = MakeNewer(Directory.GetFiles(dir, "*.trc").Single(), oldest, newest);
+        Assert.True(SpanWriter.TryParseSegmentName(trc, out long named, out long namedMax));
+        Assert.Equal((oldest, newest), (named, namedMax));
+
+        using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        e.LoadColdSegments();
+        Assert.Equal(1, e.UnreadableFileCountForTest);
+
+        await e.PruneAsync(TimeSpan.FromDays(1));
+
+        Assert.Equal(1, e.UnreadableFileCountForTest);
+        var recent = await ReadAsync(e, now - 13 * Hour, now - 11 * Hour, "after retention: the window's newer half");
+        Assert.True(recent.List,   "retention forgot a window whose newer half is still asked for (list)");
+        Assert.True(recent.Search, "retention forgot a window whose newer half is still asked for (search)");
+        Assert.True(File.Exists(trc));
+    }
+
+    /// <summary>
+    /// A MERGED SEGMENT'S NAME DECLARES ITS WINDOW TOO. The unreadable range of a file this build
+    /// cannot read is read back from its name, and a merge writes the name of its own output: the
+    /// window it declares is the one the merged header holds — the first source's first span to the
+    /// last source's last.
+    /// </summary>
+    [Fact]
+    public void A_merged_segment_s_name_declares_the_window_its_header_holds()
+    {
+        string dir = Dir("merged-name");
+        var a = SpanReader.ReadSegmentInfo(WriteSegment(dir, 18_000, _baseNano, count: 10));
+        var b = SpanReader.ReadSegmentInfo(WriteSegment(dir, 19_000, _baseNano + Hour, count: 10));
+
+        var merged = SpanWriter.WriteMerged(dir, [a, b], TraceStorageEngine.MergeLimitsFor(24L * 1024 * 1024)).Info;
+        _out.WriteLine($"merged: {Path.GetFileName(merged.FilePath)}");
+
+        Assert.True(SpanWriter.TryParseSegmentName(merged.FilePath, out long min, out long max));
+        Assert.Equal((merged.MinStartNano, merged.MaxStartNano), (min, max));
+        Assert.Equal((_baseNano, _baseNano + Hour + 9 * Ms), (min, max));
+        Assert.True(UnreadableRegionLog.TryClaimedRange(merged.FilePath, out min, out max));
+        Assert.Equal((_baseNano, _baseNano + Hour + 9 * Ms), (min, max));
+    }
+
+    /// <summary>
     /// NAME AND HEADER, JOINED. A deferred file whose header this build can read (a known version) and
-    /// whose name claims a different window: both windows are unreadable, and nothing between or
-    /// around them is — the union, never the intersection and never one of the two alone.
+    /// whose name claims a different window: both windows are unreadable, and so is everything between
+    /// them — one range, their union — while nothing around them is. Never the intersection, never one
+    /// of the two alone.
     /// </summary>
     [Fact]
     public async Task A_deferred_file_whose_name_and_header_disagree_is_unreadable_over_both()
@@ -601,5 +764,50 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         Assert.False(log.Overlaps(0, 999));
         Assert.True(log.Overlaps(1_050, 1_050));
         Assert.Equal(1, log.Count);
+
+        Assert.Equal(0, log.Forget(1_050));                     // c straddles this cutoff: kept whole
+        Assert.Equal(1, log.Count);
+        Assert.True(log.Overlaps(1_000, 1_000));
+        Assert.True(log.Overlaps(1_100, 1_100));
+        Assert.Equal(0, log.Forget(1_100));                     // ends AT the cutoff: not wholly older
+        Assert.Equal(1, log.Forget(1_101));
+        Assert.False(log.Overlaps(long.MinValue, long.MaxValue));
+    }
+
+    /// <summary>
+    /// ONE REBUILD PER CHANGE OF MANY. Every change rebuilds the merged array reads see; a batch
+    /// rebuilds once, when it ends, and what it recorded is invisible until then. A removal of many
+    /// paths is one change.
+    /// </summary>
+    [Fact]
+    public void The_log_rebuilds_once_for_a_batch_and_once_for_a_removal_of_many()
+    {
+        var log = new UnreadableRegionLog();
+        int start = log.PublishesForTest;
+
+        using (log.Batch())
+        {
+            log.Record("a", 100, 200);
+            log.Record("b", 300, 400);
+            using (log.Batch()) log.Record("c", 500, 600);     // nested: the outer one decides
+            Assert.Equal(start, log.PublishesForTest);
+            Assert.False(log.Overlaps(0, long.MaxValue));      // recorded, not yet published
+            Assert.Equal(3, log.Count);
+        }
+        Assert.Equal(start + 1, log.PublishesForTest);
+        Assert.True(log.Overlaps(150, 150));
+        Assert.True(log.Overlaps(550, 550));
+
+        using (log.Batch()) { }                                 // nothing changed: nothing rebuilt
+        Assert.Equal(start + 1, log.PublishesForTest);
+
+        Assert.Equal(2, log.RemoveAll(["a", "c", "nope"]));
+        Assert.Equal(start + 2, log.PublishesForTest);
+        Assert.False(log.Overlaps(150, 150));
+        Assert.True(log.Overlaps(350, 350));
+        Assert.False(log.Overlaps(550, 550));
+
+        Assert.Equal(0, log.RemoveAll(["a", "nope"]));          // nothing removed: nothing rebuilt
+        Assert.Equal(start + 2, log.PublishesForTest);
     }
 }

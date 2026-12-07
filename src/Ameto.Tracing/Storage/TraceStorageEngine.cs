@@ -167,9 +167,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// segments it could not reach stay missing for the life of the process either way, and
     /// holding "loading" for ever would only stop every trace alert from ever being evaluated.</para>
     ///
-    /// <para><see cref="QueryAvailability.Degraded"/> instead of Available when that scan ended short
-    /// — failed as a whole, or left a segment it could not reach on disk (see
-    /// <see cref="_coldScanShort"/>) — for the rest of the process (#94).</para>
+    /// <para><see cref="QueryAvailability.Degraded"/> instead of Available while that scan's answer is
+    /// short (#94; see <see cref="_coldScanShort"/>): for the rest of the process when it failed as a
+    /// whole, and while a segment it could not open waits for the retry that reads it.</para>
     ///
     /// <para>At most three volatile reads, no lock, no allocation — cheap enough to ask on every request.</para>
     /// </summary>
@@ -180,22 +180,42 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
       :                                          QueryAvailability.Available;
 
     /// <summary>
-    /// 1 once the startup cold scan has left segments on disk that a restart would load (#94): the
-    /// scan failed as a whole, or a segment stayed unreadable through its retries for a reason that
-    /// is not its bytes. Written once, before <see cref="_coldLoaded"/> completes, and never cleared —
-    /// not even by a background retry that reads such a segment later
-    /// (<see cref="RetryDeferredColdSegments()"/>): that narrows what reads report, and the state the
-    /// alert evaluator was told about stays until a restart, as before. Not raised by a segment of a
-    /// NEWER format, or one damaged past reading its header, which reads report as unreadable all the
-    /// same (<see cref="_unreadable"/>, <see cref="_coldTierIncomplete"/>) — those are what the disk
-    /// holds for this build, not a load left unfinished, and a restart would not change them.
+    /// 1 while the startup cold scan's answer is short of what is on disk (#94) — what
+    /// <see cref="Availability"/> reads, so one volatile int. Republished under
+    /// <see cref="_deferredGate"/> from its three reasons (<see cref="PublishColdScanShortLocked"/>):
+    /// <list type="bullet">
+    /// <item>the scan failed as a whole (<see cref="_coldScanFailed"/>) — until a restart: nothing
+    /// rescans;</item>
+    /// <item>a segment it could not open for a reason that is not its bytes is waiting for a retry
+    /// (<see cref="_deferredCold"/>) — until the retry that reads it has PUBLISHED it
+    /// (<see cref="RetryDeferredColdSegments()"/>), so a caller that sees Available and then reads
+    /// finds it. A file held by an antivirus for twenty seconds used to keep every trace alert rule
+    /// silent until a manual restart; the reads it made unreadable came back by themselves, the
+    /// rules did not;</item>
+    /// <item>such a segment was gone before a retry could read it (<see cref="_deferredLost"/>) —
+    /// until a restart: what it held was never served, and its window stays unreadable.</item>
+    /// </list>
+    /// Not raised by a segment of a NEWER format, or one damaged — at startup or found so by a retry —
+    /// which reads report as unreadable all the same (<see cref="_unreadable"/>,
+    /// <see cref="_coldTierIncomplete"/>, <see cref="_vanished"/>): those are what the disk holds for
+    /// this build, not a load left unfinished, and a restart would not change them.
     /// </summary>
     private int _coldScanShort;
+
+    /// <summary>The cold scan failed as a whole. Under <see cref="_deferredGate"/>; see <see cref="_coldScanShort"/>.</summary>
+    private bool _coldScanFailed;
+
+    /// <summary>A deferred segment was gone before a retry read it. Under <see cref="_deferredGate"/>; see <see cref="_coldScanShort"/>.</summary>
+    private bool _deferredLost;
 
     /// <summary>Completed when the background cold scan has ended, however it ended. See <see cref="Availability"/>.</summary>
     private readonly TaskCompletionSource _coldLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Test hook: completes once <see cref="LoadColdSegments"/> has ended.</summary>
+    /// <summary>
+    /// Completes once <see cref="LoadColdSegments"/> has ended: what the index worker waits for rather
+    /// than sleeping through a scan that may yet defer a segment (<c>TraceIndexBackfillWorker</c>), and
+    /// what a test awaits.
+    /// </summary>
     internal Task ColdLoadCompleted => _coldLoaded.Task;
 
     /// <summary>
@@ -461,6 +481,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>Test hook: how many files the engine holds an unreadable range for.</summary>
     internal int UnreadableFileCountForTest => _unreadable.Count;
+
+    /// <summary>Test hook: how many times <see cref="_unreadable"/> has rebuilt the ranges reads see.</summary>
+    internal int UnreadablePublishesForTest => _unreadable.PublishesForTest;
 
     /// <summary>Test hook: how many vanished-segment ranges the engine currently remembers.</summary>
     internal int VanishedRegionCountForTest => _vanished.CountForTest;
@@ -2416,6 +2439,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // where the array is built, so this no longer clones every segment on the box and re-sorts
         // it on every page of every stream.
         var ordered = _coldSegments;
+        _searchSnapshotTakenForTest?.Invoke();
 
         bool Relevant(SpanSegmentInfo s) =>
             s.MaxStartNano >= fromNano && s.MinStartNano <= toNano &&
@@ -3058,7 +3082,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         catch (Exception ex)
         {
             _coldTierIncomplete = true;
-            Volatile.Write(ref _coldScanShort, 1);   // Degraded, from the end of the load (#94)
+            lock (_deferredGate)                     // Degraded, from the end of the load (#94)
+            {
+                _coldScanFailed = true;
+                PublishColdScanShortLocked();
+            }
             LogColdScanFailed(_logger, ex, _dataDir);
         }
     }
@@ -3114,6 +3142,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         var sw     = System.Diagnostics.Stopwatch.StartNew();
         var loaded = new List<SpanSegmentInfo>();
+        // The unreadable ranges this listing records are rebuilt ONCE, when it ends — before the
+        // publish below and before the load completes (UnreadableRegionLog.Batch): a volume gone
+        // mid-listing records every file after it, and a rebuild per file is quadratic in them.
+        using (_unreadable.Batch())
         foreach (var file in Directory.EnumerateFiles(_dataDir, "*.trc").OrderBy(f => f))
         {
             // A flush that has renamed its segment into place but not yet published it owns
@@ -3196,6 +3228,21 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // succeeds against an open handle, the .trc goes too. The query path was taught in
                 // this same change that a sharing violation is not damage; the startup path was
                 // still answering it with destruction.
+                //
+                // UNLESS THIS PROCESS ALREADY SERVES IT. A segment this engine's own flush published
+                // before the listing is in the snapshot (the flush's publish checks the path against
+                // it for exactly that reason), and an antivirus scanning the fresh file can hold it
+                // through every retry above. Deferred, its window read as unreadable and the store
+                // as Degraded for nothing — and if a merge took it before the retry, the window
+                // stayed unreadable until a restart while the merge served every span in it. A read
+                // that meets the held file has the request path's answer: transient, ask again.
+                if (InColdSnapshot(file))
+                {
+                    _logger.LogDebug(last,
+                        "Cold segment {File} could not be opened by the scan, but this process already "
+                      + "serves it: its own flush published it before the listing", file);
+                    continue;
+                }
                 DeferColdSegment(file, last);
                 continue;
             }
@@ -3355,7 +3402,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         public string Path     { get; } = path;
         /// <summary>Failed retries so far; the next waits <see cref="DeferredRetryDelayMs"/> of it.</summary>
         public int    Failures { get; set; }
-        /// <summary><see cref="Environment.TickCount64"/> from which the next attempt may run.</summary>
+        /// <summary>The engine's clock (<see cref="NowMs"/>) from which the next attempt may run.</summary>
         public long   DueMs    { get; set; } = dueMs;
     }
 
@@ -3371,13 +3418,55 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// at most ten minutes. A handle an antivirus holds is gone in seconds and a backup agent's in
     /// minutes; a volume that stays away costs one failed open every ten minutes.
     /// </summary>
-    private static long DeferredRetryDelayMs(int failures) =>
+    internal static long DeferredRetryDelayMs(int failures) =>
         Math.Min(10_000L << Math.Min(failures, 6), 600_000L);
+
+    /// <summary>
+    /// A retry pass stops OPENING files once it has run this long, by the engine's clock
+    /// (<see cref="NowMs"/>). A pass is one tick of the index worker: adoption, the backfill and the
+    /// index merge of that tick wait behind it, and so does a shutdown. The files it did not reach keep
+    /// their due time, so the next tick takes them first.
+    /// </summary>
+    private const long DeferredPassBudgetMs = 5_000;
+
+    /// <summary>
+    /// A retry pass also stops after this many failures IN A ROW that are not about a file's bytes. A
+    /// volume that dropped during the scan defers every file after it with one due time, and every
+    /// open on it fails — often slowly. The cause is shared; the rest are not opened to learn it again
+    /// on this tick, and keep their due time as the budget's leftovers do.
+    /// </summary>
+    internal const int DeferredPassFailureRun = 8;
+
+    /// <summary>
+    /// Test seam: the clock deferred segments are due by, and a retry pass spends its budget by, in
+    /// milliseconds, in place of <see cref="Environment.TickCount64"/> — so a test can say "not yet",
+    /// "now" and "out of time" without waiting seconds for any of them. Null in production.
+    /// </summary>
+    internal Func<long>? _clockMsForTest;
+
+    /// <summary>The clock deferred segments are due by, and a retry pass's budget is spent by.</summary>
+    private long NowMs() => _clockMsForTest?.Invoke() ?? Environment.TickCount64;
 
     /// <summary>Whether a segment startup could not open is still waiting for a retry.</summary>
     internal bool HasDeferredColdSegments
     {
         get { lock (_deferredGate) return _deferredCold.Count > 0; }
+    }
+
+    /// <summary>
+    /// How long until the earliest deferred segment is due — zero when one is due now — or null when
+    /// none is waiting: what the index worker sleeps by (<c>TraceIndexBackfillWorker</c>).
+    /// </summary>
+    internal TimeSpan? NextDeferredRetryIn()
+    {
+        long now = NowMs();
+        lock (_deferredGate)
+        {
+            if (_deferredCold.Count == 0) return null;
+            long due = long.MaxValue;
+            foreach (var d in _deferredCold) due = Math.Min(due, d.DueMs);
+            return TimeSpan.FromMilliseconds(Math.Max(0L, due - now));
+        }
     }
 
     /// <summary>Test hook: how many segments startup could not open are still waiting for a retry.</summary>
@@ -3387,7 +3476,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     }
 
     /// <summary>Test hook: a retry pass with every deferred segment due, whatever its backoff says.</summary>
-    internal int RetryDeferredColdSegmentsForTest() => RetryDeferredColdSegments(long.MaxValue);
+    internal int RetryDeferredColdSegmentsForTest() => RetryDeferredColdSegments(NowMs(), everyOne: true);
+
+    /// <summary>Test hook: a retry pass as the worker's tick runs it, at <paramref name="nowMs"/> on the engine's clock.</summary>
+    internal int RetryDeferredColdSegmentsAt(long nowMs) => RetryDeferredColdSegments(nowMs, everyOne: false);
 
     /// <summary>
     /// Test seam: called by a retry pass on its own thread after the deferred segments it read are
@@ -3398,24 +3490,41 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     internal Action? _beforeDeferredPublishForTest;
 
     /// <summary>
+    /// Test seam: called by a retry pass after the segments it read are IN the snapshot and BEFORE their
+    /// ranges are removed — the instant both are true. A range removed any earlier, even under the
+    /// write lock before the swap, leaves a span search (which takes the snapshot without that lock)
+    /// a window that is neither unreadable nor served. Null in production.
+    /// </summary>
+    internal Action? _afterDeferredPublishForTest;
+
+    /// <summary>
+    /// Test seam: called by a span search right after it has taken the cold snapshot it walks, on the
+    /// searching thread and outside any lock. A retry that publishes a deferred segment and removes its
+    /// range HERE is the race the search's early question to <see cref="_unreadable"/> exists for: the
+    /// walk has no segment, and by its end the range is gone too. Null in production.
+    /// </summary>
+    internal Action? _searchSnapshotTakenForTest;
+
+    /// <summary>
     /// The scan's verdict on a segment it could not open, for a reason that is not its bytes. See
     /// <see cref="DeferredColdSegment"/>.
     /// </summary>
     private void DeferColdSegment(string file, Exception last)
     {
-        // Degraded as before (#94): the store says the load was left unfinished, and the alert
-        // evaluator skips it, until a restart — a retry that reads the file narrows what reads
-        // report, it does not end the state the evaluator was told about.
-        Volatile.Write(ref _coldScanShort, 1);
-
         // The range BEFORE the queue entry: a retry can only ever remove a range that is there.
         // A file whose window nothing names is every window — recorded BY PATH all the same, not as
         // the process-wide flag: the retry that reads it has to be able to take it back, and a flag
         // cannot tell whether this file was the only reason it went up.
         bool ranged = UnreadableRegionLog.TryClaimedRange(file, out long minNano, out long maxNano);
         _unreadable.Record(file, ranged ? minNano : long.MinValue, ranged ? maxNano : long.MaxValue);
+
+        // Degraded (#94) while it waits: the store says its load is unfinished and the alert evaluator
+        // skips it — until a retry has read the file and published it (see _coldScanShort).
         lock (_deferredGate)
-            _deferredCold.Add(new DeferredColdSegment(file, Environment.TickCount64 + DeferredRetryDelayMs(0)));
+        {
+            _deferredCold.Add(new DeferredColdSegment(file, NowMs() + DeferredRetryDelayMs(0)));
+            PublishColdScanShortLocked();
+        }
 
         if (ranged)
             _logger.LogError(last,
@@ -3423,7 +3532,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "but it is missing from the cold tier until a background retry reads it, so every trace "
               + "query over the window it claims, [{MinNano}, {MaxNano}], reports an unreadable "
               + "region on the list and span-search paths until then, and the trace store reports itself "
-              + "Degraded until a restart: trace alert rules are not evaluated on the partial data (unless "
+              + "Degraded until then: trace alert rules are not evaluated on the partial data (unless "
               + "Ameto:Alerts:EvaluateOnDegradedStore is set). If the retries never read it, or a restart "
               + "names the same file again, the failure is not transient — check the file's permissions "
               + "and its volume, or move it aside", file, minNano, maxNano);
@@ -3433,7 +3542,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "but it is missing from the cold tier until a background retry reads it, and its name "
               + "does not say which window it holds, so every trace query reports an unreadable region "
               + "on the list and span-search paths until then, and the trace store reports itself "
-              + "Degraded until a restart: trace alert rules are not evaluated on the partial data (unless "
+              + "Degraded until then: trace alert rules are not evaluated on the partial data (unless "
               + "Ameto:Alerts:EvaluateOnDegradedStore is set). If the retries never read it, or a restart "
               + "names the same file again, the failure is not transient — check the file's permissions "
               + "and its volume, or move it aside", file);
@@ -3446,9 +3555,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// (<c>TraceIndexBackfillWorker</c>) whatever the backfill mode is; one lock and nothing else on
     /// an engine with nothing deferred.
     /// </summary>
-    internal int RetryDeferredColdSegments() => RetryDeferredColdSegments(Environment.TickCount64);
+    internal int RetryDeferredColdSegments() => RetryDeferredColdSegments(NowMs(), everyOne: false);
 
-    private int RetryDeferredColdSegments(long nowMs)
+    private int RetryDeferredColdSegments(long nowMs, bool everyOne)
     {
         if (!HasDeferredColdSegments) return 0;
         // The scan publishes what it read at its end; a retry landing before that would race it
@@ -3458,98 +3567,141 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         try
         {
             if (!TryBeginHeavyPhase()) return 0;
-            try { return RetryDeferredColdSegmentsCore(nowMs); }
+            try { return RetryDeferredColdSegmentsCore(nowMs, everyOne); }
             finally { EndHeavyPhase(); }
         }
         finally { _deferredRetryGate.Exit(); }
     }
 
-    private int RetryDeferredColdSegmentsCore(long nowMs)
+    private int RetryDeferredColdSegmentsCore(long nowMs, bool everyOne)
     {
         var due = new List<DeferredColdSegment>();
         lock (_deferredGate)
             foreach (var d in _deferredCold)
-                if (d.DueMs <= nowMs) due.Add(d);
+                if (everyOne || d.DueMs <= nowMs) due.Add(d);
         if (due.Count == 0) return 0;
 
-        var read = new List<SpanSegmentInfo>(due.Count);
+        var  read    = new List<SpanSegmentInfo>(due.Count);
+        long started = NowMs();
+        int  inARow  = 0;
         foreach (var d in due)
         {
+            // A PASS ENDS BY ITSELF: when the engine closes — nothing read is published, nothing is
+            // settled — and, short of that, after its budget or a run of failures with one cause. What
+            // it did not reach keeps its due time and its recorded range; nothing is given up on.
+            if (Volatile.Read(ref _writesClosed) != 0) return 0;
+            if (NowMs() - started >= DeferredPassBudgetMs || inARow >= DeferredPassFailureRun) break;
+
             string file = d.Path;
             try
             {
                 var info = ReadColdSegmentInfo(file);
                 NoteSuspectHeaderRange(info);
                 read.Add(info);
+                inARow = 0;
+            }
+            catch (FileNotFoundException ex) when (DataVolumeLooksAbsent())
+            {
+                // NOT GONE: NOT THERE TO LOOK AT. The request path does not believe a missing file
+                // either while the data directory is missing, or holds no segment file and not even
+                // the log this engine has open (MeetMissingSegmentFile) — a volume unmounted, or back
+                // empty for a moment. Given up on here, every deferred file of a blip was "gone" at
+                // once, and nothing tried them when the data came back.
+                RescheduleDeferred(d, nowMs, ex);
+                inARow++;
             }
             catch (FileNotFoundException ex)
             {
                 // GONE BEFORE IT COULD BE READ — and not a handover, as it is in the scan: nothing in
-                // this engine merges, expires or deletes a file that is not in its snapshot. Somebody
-                // moved it aside. What it held was never served by this process, so its window stays
-                // unreadable until a restart, which will not list it.
-                SettleDeferred(d);
+                // this engine merges, expires or deletes a file that is not in its snapshot, and the
+                // scan no longer defers one that is. Somebody moved it aside — an antivirus that
+                // quarantined what it was holding, say. What it held was never served by this
+                // process, so its window stays unreadable, and the store Degraded, until a restart.
                 _logger.LogWarning(ex,
                     "Cold segment {File}, unreadable since startup, is gone from disk before a retry could "
                   + "read it. The window recorded for it at startup — every window, if neither its name nor "
-                  + "its header said one — stays reported as unreadable until the service is restarted", file);
+                  + "its header said one — stays reported as unreadable, and the trace store Degraded, until "
+                  + "the service is restarted", file);
+                DropCatalogEntryOfGoneFile(file);
+                SettleDeferred(d, lost: true);
+                inARow = 0;
             }
             catch (NewerSpanFormatException ex)
             {
-                SettleDeferred(d);
+                // What the disk holds for this build — kept, its window unreadable — and, as at startup,
+                // no reason to stay Degraded.
                 MeetNewerColdSegment(file, ex);
+                SettleDeferred(d, lost: false);
+                inARow = 0;
             }
             catch (Exception ex) when (FileBounds.DescribesContent(ex))
             {
-                SettleDeferred(d);
+                // Damage, as at startup: deleted with its window recorded when its header says one,
+                // kept with the window its name declares when not — and the catalog entry of a file
+                // that went with it dropped, as the startup's reconcile drops it.
                 MeetDamagedColdSegment(file, ex);
+                DropCatalogEntryOfGoneFile(file);
+                SettleDeferred(d, lost: false);
+                inARow = 0;
             }
             catch (Exception ex)
             {
-                int failures;
-                lock (_deferredGate)
-                {
-                    failures = ++d.Failures;
-                    d.DueMs  = Environment.TickCount64 + DeferredRetryDelayMs(failures);
-                }
-                _logger.LogDebug(ex,
-                    "Cold segment {File} is still unreadable on retry {Attempt}; trying again later", file, failures);
+                RescheduleDeferred(d, nowMs, ex);
+                inARow++;
             }
         }
-        if (read.Count == 0) return 0;
+        if (read.Count == 0 || Volatile.Read(ref _writesClosed) != 0) return 0;
 
         // The catalog step of the load, for these files only: the id the catalog already gave the
         // path, or a new one. Before the publish, as at startup — a compaction can claim a segment
         // only once it is in the snapshot, and it must find it named.
-        read = NameColdSegmentsOrUnnamed(read);
+        read = NameRetriedSegments(read);
         _beforeDeferredPublishForTest?.Invoke();
 
         // A PATH THE SNAPSHOT ALREADY HOLDS IS NOT ADDED AGAIN, decided under the write lock against
         // the array being replaced, as the scan's own publish decides it. Nothing but this pass
         // publishes a deferred path, and one pass runs at a time — but a second copy of a segment
-        // counts every span in it twice, in every aggregate, for the life of the process.
+        // counts every span in it twice, in every aggregate, for the life of the process. By a set of
+        // the paths read, so the check is one walk of the snapshot, not one per file: ingest and
+        // every reader wait on this lock.
+        var pending = new HashSet<string>(read.Count, StringComparer.Ordinal);
+        foreach (var s in read) pending.Add(s.FilePath);
         var joined = new List<SpanSegmentInfo>(read.Count);
         _lock.EnterWriteLock();
         try
         {
             var current = _coldSegments;
+            foreach (var c in current)
+                if (pending.Remove(c.FilePath) && pending.Count == 0) break;
             foreach (var s in read)
-                if (!Array.Exists(current, c => string.Equals(c.FilePath, s.FilePath, StringComparison.Ordinal)))
-                    joined.Add(s);
+                if (pending.Contains(s.FilePath)) joined.Add(s);
             if (joined.Count > 0) _coldSegments = SortedByMaxStartDesc([.. current, .. joined]);
         }
         finally { _lock.ExitWriteLock(); }
+        _afterDeferredPublishForTest?.Invoke();
 
         // THE RANGE GOES AFTER THE PUBLISH, never before. Both read paths ask _unreadable before they
         // take their snapshot, so a read that finds no range here finds the segment there; the other
         // order left an instant in which a window was neither served nor unreadable — read out, and
-        // labelled complete, without the file.
-        foreach (var s in read)
+        // labelled complete, without the file. One removal for all of them: one rebuild.
+        var readPaths = new HashSet<string>(read.Count, StringComparer.Ordinal);
+        foreach (var s in read) readPaths.Add(s.FilePath);
+        _unreadable.RemoveAll(readPaths);
+
+        // The queue entries last: the one that empties the queue ends Degraded, and a caller that sees
+        // Available and then reads must find the segment in the snapshot (see _coldScanShort).
+        lock (_deferredGate)
         {
-            foreach (var d in due)
-                if (string.Equals(d.Path, s.FilePath, StringComparison.Ordinal)) SettleDeferred(d);
-            _unreadable.Remove(s.FilePath);
+            _deferredCold.RemoveAll(d => readPaths.Contains(d.Path));
+            PublishColdScanShortLocked();
         }
+
+        // One the catalog would not name is queryable, and queued for the index worker's adoption — as
+        // a flush queues one whose registration failed — after the publish, which adoption looks it up in.
+        foreach (var s in joined)
+            if (s.SegmentId == 0)
+                lock (_unnamedSegments) _unnamedSegments.Add(s.FilePath);
+
         foreach (var s in joined)
             _logger.LogInformation(
                 "Cold segment {File}, unreadable at startup, was read by a retry and has joined the cold "
@@ -3558,9 +3710,73 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         return joined.Count;
     }
 
-    private void SettleDeferred(DeferredColdSegment d)
+    /// <summary>A failed attempt: the next one waits <see cref="DeferredRetryDelayMs"/> of the failures so far.</summary>
+    private void RescheduleDeferred(DeferredColdSegment d, long nowMs, Exception ex)
     {
-        lock (_deferredGate) _deferredCold.Remove(d);
+        int  failures;
+        long delayMs;
+        lock (_deferredGate)
+        {
+            failures = ++d.Failures;
+            delayMs  = DeferredRetryDelayMs(failures);
+            d.DueMs  = nowMs + delayMs;
+        }
+        _logger.LogDebug(ex,
+            "Cold segment {File} is still unreadable on retry {Attempt}; trying again in {Seconds:N0} s",
+            d.Path, failures, delayMs / 1_000);
+    }
+
+    /// <summary>
+    /// Takes <paramref name="d"/> off the queue — found to be something no retry will read — and says
+    /// whether the store stays short for it (<see cref="_coldScanShort"/>).
+    /// </summary>
+    private void SettleDeferred(DeferredColdSegment d, bool lost)
+    {
+        lock (_deferredGate)
+        {
+            _deferredCold.Remove(d);
+            if (lost) _deferredLost = true;
+            PublishColdScanShortLocked();
+        }
+    }
+
+    /// <summary>Republishes <see cref="_coldScanShort"/> from its three reasons. Under <see cref="_deferredGate"/>.</summary>
+    private void PublishColdScanShortLocked() =>
+        Volatile.Write(ref _coldScanShort, _coldScanFailed || _deferredLost || _deferredCold.Count > 0 ? 1 : 0);
+
+    /// <summary>Whether the snapshot holds <paramref name="path"/>. A walk of every cold segment: not for a per-request path.</summary>
+    private bool InColdSnapshot(string path) =>
+        Array.Exists(_coldSegments, s => string.Equals(s.FilePath, path, StringComparison.Ordinal));
+
+    /// <summary>
+    /// The evidence <see cref="MeetMissingSegmentFile"/> asks for before it believes a file is gone,
+    /// for a file the snapshot does not hold: true when the data directory is not there, or holds no
+    /// segment file and not even the log this engine opened — a volume unmounted, or one back empty
+    /// for a moment, not a file moved aside.
+    /// </summary>
+    private bool DataVolumeLooksAbsent() =>
+        !Directory.Exists(_dataDir) || (NoSegmentFilesLeft(_dataDir) && !WalFileStillThere());
+
+    /// <summary>
+    /// What <see cref="ReconcileCatalog"/> does at startup for an entry whose file is gone, for one file
+    /// a retry has just seen go — deleted as damaged, or moved aside: the entry dropped, its index runs
+    /// retired, rather than left naming the file until the next start. Only when the file system says
+    /// the file is gone; a manifest that will not take the write leaves it to that start.
+    /// </summary>
+    private void DropCatalogEntryOfGoneFile(string path)
+    {
+        if (FileLook.Of(path) != FilePresence.Gone) return;
+        try
+        {
+            List<ulong>? ids = null;
+            foreach (var (id, entry) in _manifest.Segments)
+                if (string.Equals(entry.FilePath, path, StringComparison.Ordinal)) (ids ??= []).Add(id);
+            if (ids is not null) RetireDroppedRuns(_manifest.RemoveSegments(ids));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Trace catalog could not drop the entry of {File}; the next start reconciles it", path);
+        }
     }
 
     /// <summary>The <c>.tix</c> that sits beside a segment: same base name, different extension.</summary>
@@ -4071,6 +4287,20 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     private List<SpanSegmentInfo> NameColdSegments(List<SpanSegmentInfo> loaded, out int adopted)
     {
+        var (named, unknown, drafts) = SplitByCatalog(loaded);
+        var fresh = _manifest.AdoptSegments(drafts);
+        for (int i = 0; i < unknown.Count; i++) named.Add(unknown[i].WithSegmentId(fresh[i]));
+        adopted = unknown.Count;
+        return named;
+    }
+
+    /// <summary>
+    /// Each segment with the id the catalog already gave its path (<c>Named</c>), and the ones it has
+    /// not named (<c>Unknown</c>) with the entries that would adopt them (<c>Drafts</c>).
+    /// </summary>
+    private (List<SpanSegmentInfo> Named, List<SpanSegmentInfo> Unknown, List<TraceSegmentEntry> Drafts)
+        SplitByCatalog(List<SpanSegmentInfo> loaded)
+    {
         var byPath = new Dictionary<string, ulong>(StringComparer.Ordinal);
         foreach (var (id, entry) in _manifest.Segments) byPath[entry.FilePath] = id;
 
@@ -4091,37 +4321,41 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             drafts.Add(new TraceSegmentEntry(
                 0, seg.FilePath, seg.MinStartNano, seg.MaxStartNano, seg.SpanCount));
         }
-
-        var fresh = _manifest.AdoptSegments(drafts);
-        for (int i = 0; i < unknown.Count; i++) named.Add(unknown[i].WithSegmentId(fresh[i]));
-        adopted = unknown.Count;
-        return named;
+        return (named, unknown, drafts);
     }
 
     /// <summary>
-    /// The catalog step for segments a retry read after startup (<see cref="RetryDeferredColdSegments()"/>):
-    /// <see cref="NameColdSegments"/>, with <see cref="ReconcileCatalog"/>'s answer to a manifest that
-    /// will not take the write — the segments join unnamed, queryable and scanned. Not the rest of the
-    /// reconcile: dropping entries for files that are gone is the startup's sweep of the whole catalog,
-    /// and nothing about one late file asks for it.
+    /// The catalog step for segments a retry read after startup (<see cref="RetryDeferredColdSegments()"/>).
+    /// Never throws. A path the catalog already names keeps its id — that needs no write, and a manifest
+    /// that will not take one is no reason to lose it. The others are adopted in one write; when the
+    /// manifest refuses it they join with id 0, queryable and scanned, and the caller queues them for
+    /// <see cref="AdoptUnnamedSegments"/>, as a flush queues a segment whose registration failed.
+    /// (Returning every segment unnamed, as the load's reconcile does, left the named ones without
+    /// their ids and the rest out of the adoption queue: unnamed and unindexed until a restart.) Not
+    /// the rest of the reconcile: dropping entries for files that are gone is the startup's sweep of
+    /// the whole catalog, and one late file does not ask for it.
     /// </summary>
-    private List<SpanSegmentInfo> NameColdSegmentsOrUnnamed(List<SpanSegmentInfo> loaded)
+    private List<SpanSegmentInfo> NameRetriedSegments(List<SpanSegmentInfo> read)
     {
+        var (named, unknown, drafts) = SplitByCatalog(read);
+        if (unknown.Count == 0) return named;
         try
         {
-            var named = NameColdSegments(loaded, out int adopted);
-            if (adopted > 0)
-                _logger.LogInformation(
-                    "Trace catalog adopted {Adopted} segment(s) that startup could not open", adopted);
-            return named;
+            _beforeCatalogRegistrationForTest?.Invoke();   // test seam: a manifest write that fails
+            var fresh = _manifest.AdoptSegments(drafts);
+            for (int i = 0; i < unknown.Count; i++) named.Add(unknown[i].WithSegmentId(fresh[i]));
+            _logger.LogInformation(
+                "Trace catalog adopted {Adopted} segment(s) that startup could not open", unknown.Count);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
-                "Trace catalog could not name {Count} segment(s) a retry read — they are queryable and "
-              + "unnamed for this run, and the trace-id index will not be consulted for them", loaded.Count);
-            return loaded;
+                "Trace catalog could not name {Count} segment(s) a retry read — they are queryable, and "
+              + "the trace-id index is not consulted for them until the index worker adopts them",
+                unknown.Count);
+            named.AddRange(unknown);
         }
+        return named;
     }
 
     /// <summary>Test hook: how many passes the last <see cref="CompactSmallSegments"/> run made (MaxPasses = 500 is the safety valve).</summary>

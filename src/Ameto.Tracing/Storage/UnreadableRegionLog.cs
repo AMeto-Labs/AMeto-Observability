@@ -46,8 +46,18 @@ internal sealed class UnreadableRegionLog
 
     private readonly record struct Region(long Min, long Max);
 
+    /// <summary>Open <see cref="Batch"/> scopes. Under <see cref="_gate"/>.</summary>
+    private int  _batchDepth;
+    /// <summary>A change made inside a batch and not published yet. Under <see cref="_gate"/>.</summary>
+    private bool _dirty;
+    /// <summary>How many times <see cref="_merged"/> has been rebuilt. Under <see cref="_gate"/>.</summary>
+    private int  _publishes;
+
     /// <summary>How many files have a range here.</summary>
     public int Count { get { lock (_gate) return _byPath.Count; } }
+
+    /// <summary>Test hook: how many times the merged ranges have been rebuilt.</summary>
+    internal int PublishesForTest { get { lock (_gate) return _publishes; } }
 
     /// <summary>
     /// Records <paramref name="path"/>'s claim. A second claim for the same path WIDENS the first —
@@ -64,7 +74,7 @@ internal sealed class UnreadableRegionLog
                 maxNano = Math.Max(maxNano, had.Max);
             }
             _byPath[path] = (minNano, maxNano);
-            PublishLocked();
+            ChangedLocked();
         }
     }
 
@@ -72,14 +82,60 @@ internal sealed class UnreadableRegionLog
     /// Forgets <paramref name="path"/>'s range. Called only once the segment is IN the snapshot, so
     /// that no read can find the window neither unreadable nor served.
     /// </summary>
-    public bool Remove(string path)
+    public bool Remove(string path) => RemoveAll([path]) > 0;
+
+    /// <summary>
+    /// <see cref="Remove"/> for many files, with ONE rebuild of the merged ranges: a retry that reads a
+    /// volume's worth of files back rebuilt them once per file — a sort of every range each time.
+    /// Returns how many of the paths had a range.
+    /// </summary>
+    public int RemoveAll(IReadOnlyCollection<string> paths)
     {
         lock (_gate)
         {
-            if (!_byPath.Remove(path)) return false;
-            PublishLocked();
-            return true;
+            int removed = 0;
+            foreach (string path in paths)
+                if (_byPath.Remove(path)) removed++;
+            if (removed > 0) ChangedLocked();
+            return removed;
         }
+    }
+
+    /// <summary>
+    /// ONE REBUILD FOR MANY RECORDS. Every change rebuilds the merged ranges — a sort of all of them —
+    /// so a cold scan that met a volume gone mid-listing and recorded its files one by one did
+    /// O(N² log N) work for it (twenty thousand files: some 6·10⁹ comparisons). Inside a batch the
+    /// changes go to <see cref="_byPath"/> and the merged ranges are rebuilt once, when the last open
+    /// batch ends.
+    ///
+    /// <para>Until then <see cref="Overlaps"/> answers from the ranges as they were, so a range
+    /// recorded in the batch is not reported yet. The cold scan is the one batch: it ends before the
+    /// scan publishes what it read and before the store leaves Loading — and a read during Loading
+    /// sees none of what the scan has read either. Nothing that removes a range batches: a removal
+    /// must be seen right after the publish that makes it safe (<see cref="RemoveAll"/>).</para>
+    /// </summary>
+    public BatchScope Batch()
+    {
+        lock (_gate) _batchDepth++;
+        return new BatchScope(this);
+    }
+
+    /// <summary>Ends a <see cref="Batch"/>. A struct holding only its log: disposing it allocates nothing.</summary>
+    public readonly struct BatchScope(UnreadableRegionLog log) : IDisposable
+    {
+        public void Dispose() => log?.EndBatch();
+    }
+
+    private void EndBatch()
+    {
+        lock (_gate)
+            if (--_batchDepth == 0 && _dirty) PublishLocked();
+    }
+
+    private void ChangedLocked()
+    {
+        if (_batchDepth > 0) _dirty = true;
+        else                 PublishLocked();
     }
 
     /// <summary>
@@ -115,13 +171,15 @@ internal sealed class UnreadableRegionLog
                 if (range.Max < cutoffNano) (old ??= []).Add(path);
             if (old is null) return 0;
             foreach (string path in old) _byPath.Remove(path);
-            PublishLocked();
+            ChangedLocked();
             return old.Count;
         }
     }
 
     private void PublishLocked()
     {
+        _dirty = false;
+        _publishes++;
         if (_byPath.Count == 0) { _merged = []; return; }
 
         var all = new Region[_byPath.Count];

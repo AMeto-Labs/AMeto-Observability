@@ -39,7 +39,33 @@ public enum TraceIndexBackfillMode
 }
 
 /// <summary>The mode, boxed once so the container can hold it — DI has no home for a bare enum.</summary>
-internal sealed record TraceIndexOptions(TraceIndexBackfillMode Backfill);
+internal sealed record TraceIndexOptions(TraceIndexBackfillMode Backfill)
+{
+    /// <summary>How the index worker paces itself. Not configuration: the production values, which a test shrinks.</summary>
+    internal TraceWorkerPacing Pacing { get; init; } = TraceWorkerPacing.Default;
+}
+
+/// <summary>
+/// The pauses of <see cref="TraceIndexBackfillWorker"/>. Fixed in production; a record so that a test
+/// can run the real worker in milliseconds instead of asserting on a copy of its loop.
+/// </summary>
+/// <param name="StartDelay">Before the first tick: gives the cold scan a head start; it is the thing that produces the work.</param>
+/// <param name="IdlePause">Between segments. Long enough that the disk is somebody else's most of the time.</param>
+/// <param name="EagerPause">Between segments when the operator asked for speed — still a yield, not a spin.</param>
+/// <param name="Quiet">When there is nothing to do. Segments only appear here after a restart.</param>
+/// <param name="DeferredMin">The shortest sleep while a segment startup could not open waits for its retry.</param>
+/// <param name="DeferredMax">The longest such sleep: the engine's backoff reaches ten minutes, and a tick in between costs one lock.</param>
+internal sealed record TraceWorkerPacing(
+    TimeSpan StartDelay, TimeSpan IdlePause, TimeSpan EagerPause, TimeSpan Quiet, TimeSpan DeferredMin, TimeSpan DeferredMax)
+{
+    public static readonly TraceWorkerPacing Default = new(
+        StartDelay:  TimeSpan.FromSeconds(20),
+        IdlePause:   TimeSpan.FromSeconds(5),
+        EagerPause:  TimeSpan.FromMilliseconds(100),
+        Quiet:       TimeSpan.FromMinutes(5),
+        DeferredMin: TimeSpan.FromSeconds(10),
+        DeferredMax: TimeSpan.FromMinutes(5));
+}
 
 public static class TracingServiceExtensions
 {
@@ -149,17 +175,11 @@ internal sealed class TraceIndexBackfillWorker(
     ILogger<TraceIndexBackfillWorker> logger) : BackgroundService
 {
     private readonly TraceIndexBackfillMode mode = options.Backfill;
+    private readonly TraceWorkerPacing      pace = options.Pacing;
+    private int _ticks;
 
-    /// <summary>Between segments. Long enough that the disk is somebody else's most of the time.</summary>
-    private static readonly TimeSpan IdlePause  = TimeSpan.FromSeconds(5);
-    /// <summary>Between segments when the operator asked for speed — still a yield, not a spin.</summary>
-    private static readonly TimeSpan EagerPause = TimeSpan.FromMilliseconds(100);
-    /// <summary>When there is nothing to do. Segments only appear here after a restart.</summary>
-    private static readonly TimeSpan Quiet      = TimeSpan.FromMinutes(5);
-    /// <summary>When there is nothing to do but a segment startup could not open is waiting for a retry.</summary>
-    private static readonly TimeSpan DeferredPause = TimeSpan.FromSeconds(10);
-    /// <summary>Gives the cold scan a head start; it is the thing that produces the work.</summary>
-    private static readonly TimeSpan StartDelay = TimeSpan.FromSeconds(20);
+    /// <summary>Test hook: how many ticks have run to the end of their work.</summary>
+    internal int TicksForTest => Volatile.Read(ref _ticks);
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -175,8 +195,8 @@ internal sealed class TraceIndexBackfillWorker(
               + "scanning path. New segments are still indexed as they are flushed, and their runs "
               + "are still merged");
 
-        var pause = mode == TraceIndexBackfillMode.Eager ? EagerPause : IdlePause;
-        try { await Task.Delay(StartDelay, ct).ConfigureAwait(false); }
+        var pause = mode == TraceIndexBackfillMode.Eager ? pace.EagerPause : pace.IdlePause;
+        try { await Task.Delay(pace.StartDelay, ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
 
         bool announced = false;
@@ -241,14 +261,54 @@ internal sealed class TraceIndexBackfillWorker(
                     covered, total);
                 announced = false;
             }
+            Interlocked.Increment(ref _ticks);
 
-            // Quiet is five minutes because new work here only came from a restart. A segment waiting
-            // for a retry is work that comes back by itself, usually within seconds, so the tick does
-            // not sleep through it: the engine's own backoff decides how often a file is opened.
-            var idle = engine.HasDeferredColdSegments ? DeferredPause : Quiet;
-            try { await Task.Delay(worked ? pause : idle, ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
+            if (worked)
+            {
+                try { await Task.Delay(pause, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
+            else if (!await IdleAsync(ct).ConfigureAwait(false)) return;
         }
+    }
+
+    /// <summary>
+    /// Sleeps while there is nothing to do, for as long as nothing is what is coming; false when the
+    /// host is stopping.
+    /// <list type="bullet">
+    /// <item>The cold scan still running can defer a segment at any moment, due for its first retry ten
+    /// seconds later — so the worker does not sleep Quiet through it but wakes when the load ends. It
+    /// used to choose Quiet whenever nothing was deferred YET: on a data directory whose scan outlasted
+    /// the start delay, a file deferred a second after the first tick waited five minutes for a retry
+    /// documented as coming within ten seconds.</item>
+    /// <item>A segment waiting for its retry wakes it when the earliest one is due — no sooner than
+    /// <see cref="TraceWorkerPacing.DeferredMin"/>, no later than <see cref="TraceWorkerPacing.DeferredMax"/>
+    /// — rather than every ten seconds for ever, for a file that never reads (permissions). The
+    /// engine's backoff decides how often a file is opened; this only decides when to ask.</item>
+    /// <item>Otherwise Quiet: new work here only comes from a restart.</item>
+    /// </list>
+    /// </summary>
+    private async Task<bool> IdleAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (!engine.ColdLoadCompleted.IsCompleted)
+            {
+                // The load's end or Quiet, whichever is first; the delay is cancelled with the wait,
+                // so a load that ends first leaves no timer behind.
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                await Task.WhenAny(engine.ColdLoadCompleted, Task.Delay(pace.Quiet, wake.Token)).ConfigureAwait(false);
+                await wake.CancelAsync().ConfigureAwait(false);
+                return !ct.IsCancellationRequested;
+            }
+
+            var idle = engine.NextDeferredRetryIn() is { } due
+                ? TimeSpan.FromTicks(Math.Clamp(due.Ticks, pace.DeferredMin.Ticks, pace.DeferredMax.Ticks))
+                : pace.Quiet;
+            await Task.Delay(idle, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) { return false; }
     }
 }
 
