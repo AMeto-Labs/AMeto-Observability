@@ -490,6 +490,61 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         }
     }
 
+    // ── What a filter may ask of a hidden value ───────────────────────────────
+
+    [Fact]
+    public async Task AFilter_NeverOrdersAHiddenValue_NorMeetsItsTokenWhereValuesAreShownAsStored()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        await McpTraceTesting.RuleAsync(admin, new { field = "http.response.status_code", action = "hash", services = new[] { service } });
+        await McpTraceTesting.RuleAsync(admin, new { field = "guard.customer", action = "hash", services = new[] { service } });
+
+        var trace = McpTraceTesting.NewTraceId();
+        McpTraceTesting.Write(host, new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "POST /guarded", McpTraceTesting.Ago(TimeSpan.FromMinutes(11)))
+        {
+            HttpStatus = 503,
+            Attributes = [("http.response.status_code", 503L), ("http.route", "/guarded"), ("guard.customer", "cust-guarded")],
+        });
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "guarded", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+
+        // The promoted HTTP status is a copy of the attribute: hidden there, it is not ordered
+        // under either of its names — and is still found by the value one already has.
+        foreach (string ordered in (string[])["{ .http.response.status_code >= 500 }", "{ .http.status_code > 400 }"])
+        {
+            var (text, isError) = await Call(client, "traces_search", ("filter", ordered));
+            Assert.True(isError, $"{ordered}: {text}");
+            Assert.Contains("is hidden", text);
+        }
+        var (equal, equalError) = await Call(client, "traces_search", ("filter", "{ .http.response.status_code = 503 }"));
+        Assert.False(equalError, equal);
+        Assert.Contains(trace.ToString(), equal);
+
+        var (tree, _) = await Call(client, "traces_get", ("trace", trace.ToString()));
+        Assert.DoesNotContain("cust-guarded", tree);
+        McpTraceTesting.TokenOf(tree, "http.response.status_code");
+        string token = McpTraceTesting.TokenOf(tree, "guard.customer");
+
+        // A token compared with what an answer shows as stored would find the value in the open:
+        // an attribute no rule hides, the span's name, the service.
+        foreach (string open in (string[])[$"{{ .http.route = \"{token}\" }}", $"{{ name = \"{token}\" }}"])
+        {
+            var (text, isError) = await Call(client, "traces_search", ("filter", open));
+            Assert.True(isError, $"{open}: {text}");
+            Assert.Contains("token for a hidden value", text);
+        }
+        var (onService, onServiceError) = await Call(client, "traces_search", ("filter", $"{{ service = \"{token}\" }}"));
+        Assert.True(onServiceError, onService);
+        Assert.Contains("built-in part of a span", onService);
+
+        var (byToken, byTokenError) = await Call(client, "traces_search", ("filter", $"{{ .guard.customer = \"{token}\" }}"));
+        Assert.False(byTokenError, byToken);
+        Assert.Contains(trace.ToString(), byToken);
+    }
+
     // ── Strict mode, and a keep written for logs ──────────────────────────────
 
     [Fact]
