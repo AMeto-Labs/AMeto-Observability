@@ -172,7 +172,12 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
 
         Assert.Equal(4, attempts);                                       // the first and three retries
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
-        Assert.True(e.ColdTierIncompleteForTest);
+        // Short over the window the file's name declares — the name is what the listing left to go
+        // by — and retried on the maintenance tick (ColdUnreadableRangeTests).
+        Assert.False(e.ColdTierIncompleteForTest);
+        Assert.True(SpanWriter.TryParseSegmentName(trc, out long min, out long max));
+        Assert.True(e.ColdRangeUnreadableForTest(min, max));
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
         var error = Assert.Single(logger.Entries, static x => x.Level == LogLevel.Error);
         Assert.IsType<DirectoryNotFoundException>(error.Error);
         Assert.Contains(trc, error.Message, StringComparison.Ordinal);
@@ -234,7 +239,10 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
 
         Assert.Equal(2, attempts);                                       // one retry: the future is not retried again
         Assert.True(File.Exists(trc), "a segment a newer build wrote was deleted");
-        Assert.True(e.ColdTierIncompleteForTest);                        // queries report the window short
+        Assert.False(e.ColdTierIncompleteForTest);                       // not every window: the one its name declares,
+        Assert.True(SpanWriter.TryParseSegmentName(trc, out long min, out long max));
+        Assert.True(e.ColdRangeUnreadableForTest(min, max));             // where queries report the window short
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // and no retry: no restart of this build reads it
         Assert.Equal(QueryAvailability.Available, e.Availability);
         Assert.Contains(logger.Entries, static x => x.Level == LogLevel.Error && x.Message.Contains("NEWER format"));
     }

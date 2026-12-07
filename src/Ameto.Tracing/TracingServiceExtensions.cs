@@ -156,6 +156,8 @@ internal sealed class TraceIndexBackfillWorker(
     private static readonly TimeSpan EagerPause = TimeSpan.FromMilliseconds(100);
     /// <summary>When there is nothing to do. Segments only appear here after a restart.</summary>
     private static readonly TimeSpan Quiet      = TimeSpan.FromMinutes(5);
+    /// <summary>When there is nothing to do but a segment startup could not open is waiting for a retry.</summary>
+    private static readonly TimeSpan DeferredPause = TimeSpan.FromSeconds(10);
     /// <summary>Gives the cold scan a head start; it is the thing that produces the work.</summary>
     private static readonly TimeSpan StartDelay = TimeSpan.FromSeconds(20);
 
@@ -194,6 +196,13 @@ internal sealed class TraceIndexBackfillWorker(
                 // when the backfill is adding to it.
                 worked = await Task.Run(() =>
                 {
+                    // A SEGMENT STARTUP COULD NOT OPEN — held by an antivirus or a backup agent when
+                    // the cold scan's retries ran out — is retried here, on its own backoff, rather
+                    // than left until a restart; its window reads as unreadable until then. Not an
+                    // index operation either, so outside the mode gate, and first: a segment that
+                    // joins this tick can be adopted and indexed in the same one.
+                    engine.RetryDeferredColdSegments();
+
                     // ADOPTION IS NOT AN INDEX OPERATION, and it lived inside BackfillNextSegment,
                     // which is behind the mode gate. So `Off` — an option documented as changing
                     // nothing but speed — silently switched off the repair for a segment stuck at
@@ -233,7 +242,11 @@ internal sealed class TraceIndexBackfillWorker(
                 announced = false;
             }
 
-            try { await Task.Delay(worked ? pause : Quiet, ct).ConfigureAwait(false); }
+            // Quiet is five minutes because new work here only came from a restart. A segment waiting
+            // for a retry is work that comes back by itself, usually within seconds, so the tick does
+            // not sleep through it: the engine's own backoff decides how often a file is opened.
+            var idle = engine.HasDeferredColdSegments ? DeferredPause : Quiet;
+            try { await Task.Delay(worked ? pause : idle, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
         }
     }

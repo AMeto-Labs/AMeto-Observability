@@ -1,0 +1,171 @@
+namespace Ameto.Tracing.Storage;
+
+/// <summary>
+/// THE COLD DATA THIS PROCESS CANNOT READ BUT HAS NOT LOST — the start-time ranges of segment files
+/// the cold scan found on disk and left out of the snapshot: a format newer than this build reads,
+/// damage that left no header to read, a file still held open when the scan's retries ran out. A read
+/// whose window overlaps one of them reports an unreadable region; a window clear of all of them is
+/// whole, because outside them the scan read every file there is.
+///
+/// <para>WHY NOT ONE FLAG. Each of those used to raise the engine's process-wide
+/// <c>_coldTierIncomplete</c>, so one segment of a newer build — left behind by a rollback — made
+/// every window on the install Unreadable until a roll-forward, and one file an antivirus held at
+/// startup did the same until a restart: the trace list and the span search answered "part of this
+/// window is unreadable" over the last five minutes because of a file from last week.</para>
+///
+/// <para>WHY NOT <see cref="VanishedRegionLog"/>. That one remembers data that is GONE: it clamps a
+/// claim to the clock and coalesces past a cap, which is right only for a range nothing will ever
+/// re-read. These files are still there, and one held at startup comes back
+/// (<c>TraceStorageEngine.RetryDeferredColdSegments</c>), so its range is kept BY PATH and removed
+/// the moment the segment is in the snapshot — and nothing here makes a range narrower than the
+/// file's own claim: no clamp, no cap, and the merge below only joins ranges that overlap.</para>
+///
+/// <para>WHAT A RANGE IS: see <see cref="TryClaimedRange"/>. A file with no range at all that
+/// nothing will read again (a newer format, damage) is not recorded here; its caller raises the
+/// process-wide flag instead. One held at startup is recorded as every window,
+/// <c>[long.MinValue, long.MaxValue]</c> — by its path, so that the retry that reads it takes it
+/// back.</para>
+///
+/// <para>READ ON EVERY TRACE LIST AND SPAN SEARCH, so <see cref="Overlaps"/> takes no lock and
+/// allocates nothing: it searches an immutable array of disjoint ranges that every change rebuilds,
+/// and changes happen only at startup and on the maintenance tick.</para>
+/// </summary>
+internal sealed class UnreadableRegionLog
+{
+    private readonly Lock _gate = new();
+
+    /// <summary>Each file's claim, by path. Under <see cref="_gate"/>.</summary>
+    private readonly Dictionary<string, (long Min, long Max)> _byPath = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The union of <see cref="_byPath"/>: sorted by Min, overlapping ranges joined, so the ranges are
+    /// disjoint and their Max ascends too. Replaced whole under <see cref="_gate"/>, never mutated
+    /// once published — a reader takes the field once and walks it without a lock.
+    /// </summary>
+    private volatile Region[] _merged = [];
+
+    private readonly record struct Region(long Min, long Max);
+
+    /// <summary>How many files have a range here.</summary>
+    public int Count { get { lock (_gate) return _byPath.Count; } }
+
+    /// <summary>
+    /// Records <paramref name="path"/>'s claim. A second claim for the same path WIDENS the first —
+    /// it never replaces it with something narrower.
+    /// </summary>
+    public void Record(string path, long minNano, long maxNano)
+    {
+        if (minNano > maxNano) (minNano, maxNano) = (maxNano, minNano);
+        lock (_gate)
+        {
+            if (_byPath.TryGetValue(path, out var had))
+            {
+                minNano = Math.Min(minNano, had.Min);
+                maxNano = Math.Max(maxNano, had.Max);
+            }
+            _byPath[path] = (minNano, maxNano);
+            PublishLocked();
+        }
+    }
+
+    /// <summary>
+    /// Forgets <paramref name="path"/>'s range. Called only once the segment is IN the snapshot, so
+    /// that no read can find the window neither unreadable nor served.
+    /// </summary>
+    public bool Remove(string path)
+    {
+        lock (_gate)
+        {
+            if (!_byPath.Remove(path)) return false;
+            PublishLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether <c>[fromNano, toNano]</c> overlaps any recorded range, bounds inclusive — the rule a
+    /// cold walk opens a segment by. No lock, no allocation.
+    /// </summary>
+    public bool Overlaps(long fromNano, long toNano)
+    {
+        var merged = _merged;
+        // Disjoint and sorted, so the first range ending at or after `from` is the only one that can
+        // reach back into the window: every range before it ends below `from`, every one after it
+        // starts above its start.
+        int lo = 0, hi = merged.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (merged[mid].Max < fromNano) lo = mid + 1;
+            else                            hi = mid;
+        }
+        return lo < merged.Length && merged[lo].Min <= toNano;
+    }
+
+    /// <summary>
+    /// Drops every range wholly older than <paramref name="cutoffNano"/> — retention's cutoff, as for
+    /// <see cref="VanishedRegionLog.Forget"/>: a window that old is outside what may be asked for.
+    /// </summary>
+    public int Forget(long cutoffNano)
+    {
+        lock (_gate)
+        {
+            List<string>? old = null;
+            foreach (var (path, range) in _byPath)
+                if (range.Max < cutoffNano) (old ??= []).Add(path);
+            if (old is null) return 0;
+            foreach (string path in old) _byPath.Remove(path);
+            PublishLocked();
+            return old.Count;
+        }
+    }
+
+    private void PublishLocked()
+    {
+        if (_byPath.Count == 0) { _merged = []; return; }
+
+        var all = new Region[_byPath.Count];
+        int n = 0;
+        foreach (var (min, max) in _byPath.Values) all[n++] = new Region(min, max);
+        Array.Sort(all, static (a, b) => a.Min.CompareTo(b.Min));
+
+        int last = 0;
+        for (int i = 1; i < all.Length; i++)
+        {
+            if (all[i].Min <= all[last].Max)
+            {
+                if (all[i].Max > all[last].Max) all[last] = all[last] with { Max = all[i].Max };
+            }
+            else all[++last] = all[i];
+        }
+        _merged = all[..(last + 1)];
+    }
+
+    /// <summary>
+    /// The start-time range a segment file CLAIMS to hold, from the two places that say it: its name
+    /// (<see cref="SpanWriter.TryParseSegmentName"/>) and its 27-byte header — the header only when
+    /// its version is one this build knows, since a newer layout may have put anything at offsets 10
+    /// and 18. When both answer, the UNION: the two are written from the same values, so they differ
+    /// only when one of them is wrong, and the wider one is the one that cannot hide a span.
+    /// False when neither answers: the window is unknown, which is every window.
+    /// </summary>
+    public static bool TryClaimedRange(string trcPath, out long minNano, out long maxNano)
+    {
+        bool named = SpanWriter.TryParseSegmentName(trcPath, out minNano, out maxNano);
+        if (named && minNano > maxNano) (minNano, maxNano) = (maxNano, minNano);
+
+        if (SpanReader.TryReadHeaderRange(trcPath, out long headMin, out long headMax, out ushort version)
+            && version is >= 1 and <= SpanReader.MaxKnownVersion)
+        {
+            if (headMin > headMax) (headMin, headMax) = (headMax, headMin);
+            if (!named)
+            {
+                (minNano, maxNano) = (headMin, headMax);
+                return true;
+            }
+            minNano = Math.Min(minNano, headMin);
+            maxNano = Math.Max(maxNano, headMax);
+        }
+        return named;
+    }
+}

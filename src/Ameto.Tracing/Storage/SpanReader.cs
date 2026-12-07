@@ -190,9 +190,19 @@ internal static class SpanReader
     /// False when the file cannot be read, is too short, or is not a <c>.trc</c> at all — the
     /// caller must then treat the loss as unquantifiable, NOT as nothing.
     /// </returns>
-    public static bool TryReadHeaderRange(string filePath, out long minNano, out long maxNano)
+    public static bool TryReadHeaderRange(string filePath, out long minNano, out long maxNano) =>
+        TryReadHeaderRange(filePath, out minNano, out maxNano, out _);
+
+    /// <summary>
+    /// The same, with the header's version, which <see cref="TryReadHeaderRange(string, out long, out long)"/>
+    /// deliberately ignores. A caller that will KEEP the file and narrow a claim with the range wants it:
+    /// offsets 10 and 18 are a timestamp only in a layout this build knows, and a newer one may have moved
+    /// them (<c>UnreadableRegionLog.TryClaimedRange</c>).
+    /// </summary>
+    public static bool TryReadHeaderRange(string filePath, out long minNano, out long maxNano, out ushort version)
     {
         minNano = maxNano = 0;
+        version = 0;
         try
         {
             using var fs = OpenRead(filePath);
@@ -201,6 +211,7 @@ internal static class SpanReader
 
             if (BinaryPrimitives.ReadUInt32LittleEndian(head) != Magic) return false;
 
+            version = BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
             minNano = BinaryPrimitives.ReadInt64LittleEndian(head[10..]);
             maxNano = BinaryPrimitives.ReadInt64LittleEndian(head[18..]);
             return true;
