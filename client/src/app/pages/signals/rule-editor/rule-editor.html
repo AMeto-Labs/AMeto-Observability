@@ -501,11 +501,10 @@
           }
           @if (metricsQuery(); as q) {
             <div class="q-box">
-              @let cannot = labelsUnwritable();
-              @if (cannot.length) {
+              @if (metricsUnlinked(); as cannot) {
                 <div class="lbl-row"><span>The query, as the Metrics page writes it</span></div>
                 <code class="q">{{ q }}</code>
-                <span class="hint metrics-unlinked">Not opened on the Metrics page: its label filter cannot hold {{ cannot.join('; ') }}
+                <span class="hint metrics-unlinked">Not opened on the Metrics page: {{ cannot }}
                   as the rule reads it, so it would show another query.</span>
               } @else {
                 <div class="lbl-row"><span>The same query on the Metrics page</span>

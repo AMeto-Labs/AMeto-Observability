@@ -513,6 +513,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         await ev.EvaluateOnceAsync(_now);
         Assert.Equal("/a", Assert.Single(Assert.Single(_sent).Groups).Label);
 
+        await ev.EvaluateOnceAsync(_now.AddMinutes(11));   // a window on: ten minutes of its absence
         var later = _now.AddMinutes(21);
         Spans(3, durationMs: 5, attrs: [("http.route", "/b")], agoMs: -20 * 60_000);
         _sent.Clear();
@@ -723,7 +724,11 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal("partial", State("huge").Skipped?.Reason);
         Assert.Null(State("rate").Skipped);
 
-        // 21 minutes on — past two windows — the newest 10 000 spans are all /b's: /a is not among them.
+        // Eleven minutes on, and ten more — two windows, a check at the end of each — the newest
+        // 10 000 spans are all /b's: /a is not among them.
+        Spans(AlertEvaluator.MaxTraceSpans + 50, status: SpanStatusCode.Error, attrs: [("http.route", "/b")], agoMs: -10 * 60_000);
+        await _evaluator.EvaluateOnceAsync(_now.AddMinutes(11));
+        Assert.DoesNotContain(_sent, f => f.State == AlertState.Ok);
         var later = _now.AddMinutes(21);
         Spans(AlertEvaluator.MaxTraceSpans + 50, status: SpanStatusCode.Error, attrs: [("http.route", "/b")], agoMs: -20 * 60_000);
         _sent.Clear();
@@ -744,8 +749,9 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Null(waiting.Value);
         // Still no verdict on "at least 20 000", since the first check that had none.
         Assert.Equal(new AlertSkip("partial", _now), State("huge").Skipped);
-        // "Fewer than 5" decided /b by its floor and left /a without a verdict: one group of two, said.
-        Assert.Equal(new AlertSkip("partial", later, 1), State("quiet").Skipped);
+        // "Fewer than 5" decided /b by its floor and left /a without a verdict, since the check at 11:
+        // one group of two, said.
+        Assert.Equal(new AlertSkip("partial", _now.AddMinutes(11), 1), State("quiet").Skipped);
     }
 
     /// <summary>
@@ -782,6 +788,8 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         var watched = _now.AddMinutes(4);
         Spans(5, attrs: [("http.route", "/b")], agoMs: -230_000);
         await _evaluator.EvaluateOnceAsync(watched);
+        Spans(6, attrs: [("http.route", "/b")], agoMs: -830_000);
+        await _evaluator.EvaluateOnceAsync(watched.AddMinutes(10));
         var gone = watched.AddMinutes(20);
         Spans(6, attrs: [("http.route", "/b")], agoMs: -1_430_000);
         _sent.Clear();
@@ -865,8 +873,8 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// The checks a store that does not answer passes a rule by add no time to a group's absence, as
     /// the time the server was down adds none: seen at 0, the span store loading from 5 to 19, an
     /// empty window read whole at 20 — one minute of checks that could see it, not twenty: kept;
-    /// nineteen at 38 — kept; twenty at 39 — gone, "no data since" its last sighting. Counted, the
-    /// run closed it at 20, the first check after it.
+    /// eleven at 30, nineteen at 38 — kept; twenty at 39 — gone, "no data since" its last sighting.
+    /// Counted, the run closed it at 20, the first check after it.
     /// </summary>
     [Fact]
     public async Task Checks_a_store_that_does_not_answer_passes_a_rule_by_add_no_time_to_a_groups_absence()
@@ -891,6 +899,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         await ev.EvaluateOnceAsync(_now.AddMinutes(20));   // an empty window read whole: one minute
         Assert.Null(Of().Skipped);
         Assert.Empty(_sent);
+        await ev.EvaluateOnceAsync(_now.AddMinutes(30));   // eleven
         await ev.EvaluateOnceAsync(_now.AddMinutes(38));   // nineteen
         Assert.Empty(_sent);
         Assert.Equal(AlertState.Firing, Assert.Single(Of().Groups!, g => g.Label == "/slow").State);
@@ -1164,6 +1173,10 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(("Checkout", AlertState.Firing), (before.Label, before.State));
 
         Save(WithFilter(rule, "{ status = error && }"));   // as a build whose parser took it saved it
+        // A filter that no longer parses is the text the groups were tracked under, read by another
+        // parser: its rows say no other definition. Here the text is changed to stand for it, so the
+        // row the check wrote is made to say none — as a build before the definition hash wrote it.
+        ForgetDefinitionHashes(rule.Id);
         _persist.SaveGroupStates(rule.Id,
         [
             new AlertGroupStateRow("0123456789abcdef", ["Billing"], AlertState.Firing, 9,
@@ -1934,6 +1947,20 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         PerGroup = r.PerGroup, Comparator = r.Comparator, Threshold = r.Threshold, Window = r.Window,
         For = r.For, Cooldown = r.Cooldown,
     };
+
+    /// <summary>
+    /// Clears the definition the rule's rows were written under, as a build before the definition
+    /// hash wrote them: each is taken as tracked under the rule as the store holds it.
+    /// </summary>
+    private void ForgetDefinitionHashes(string ruleId)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE alert_group_state SET definition_hash = NULL WHERE rule_id = $rule";
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        Assert.True(cmd.ExecuteNonQuery() > 0);
+    }
 
     private static AlertRule WithWebhook(AlertRule r) => new()
     {

@@ -410,9 +410,10 @@ public sealed class AlertDispatcher
     /// <summary>
     /// A rule split by groups opens an incident per group, so each closes on its own: one event per
     /// group, its dedup key the rule's and the group's id. The groups are incidents apart, so they go
-    /// <see cref="PagerDutyGroupsAtOnce"/> at a time, each on its own — one that fails, or takes the
-    /// request's 15 seconds, keeps no other from its own. The notification after this one waits for
-    /// all of them (<see cref="SendInOrderAsync"/>): a group's resolve is answered before its trigger.
+    /// <see cref="PagerDutyGroupsAtOnce"/> at a time, each on its own — one that fails, or takes its
+    /// <see cref="PagerDutyBudget"/>, keeps no other from its own. The notification after this one
+    /// waits for all of them (<see cref="SendInOrderAsync"/>): a group's resolve is answered before
+    /// its trigger.
     /// </summary>
     private async Task SendPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired)
     {
@@ -426,18 +427,92 @@ public sealed class AlertDispatcher
         await PostPagerDutyAsync(ch, fired, "ameto-" + fired.Rule.Id, fired.Value, null, null);
     }
 
-    /// <summary>One PagerDuty event; its failure is logged, by the rule and the group's id — never its label, data from the source.</summary>
+    /// <summary>The Events API v2 endpoint every PagerDuty event goes to.</summary>
+    private const string PagerDutyEventsUrl = "https://events.pagerduty.com/v2/enqueue";
+
+    /// <summary>
+    /// How long one PagerDuty event may take, its retries included: a request's own limit, 15 s.
+    /// Internal and settable for tests.
+    /// </summary>
+    internal TimeSpan PagerDutyBudget { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>The wait before a PagerDuty event's first retry, doubled before each one after. Internal and settable for tests.</summary>
+    internal TimeSpan PagerDutyRetryDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// One PagerDuty event. PagerDuty takes it with a 2xx (202); an event it did not take is a failure
+    /// like a request that threw. One it may take later — 429, too many events; a 5xx; no answer — is
+    /// sent again while its <see cref="PagerDutyBudget"/> lasts, a wait that doubles between tries;
+    /// one it refused — any other 4xx: the body or the routing key — is not, as a retry gets the same
+    /// answer. An event that does not go is logged with the rule, the group's id — never its label,
+    /// data from the source — PagerDuty's last answer, and what the last try came to when it was not
+    /// that answer: "500 (InternalServerError), then no answer within 15 s".
+    /// </summary>
     private async Task PostPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group, string? groupId)
     {
-        try
+        string body = JsonSerializer.Serialize(PagerDutyBody(ch, fired, dedupKey, value, group), _json);
+        using var budget = new CancellationTokenSource(PagerDutyBudget);
+        var wait = PagerDutyRetryDelay;
+        int attempts = 0;
+        string? said = null;   // PagerDuty's last answer
+        string answer;         // what the last try came to
+        Exception? error = null;
+        while (true)
         {
-            await PostJsonAsync("https://events.pagerduty.com/v2/enqueue", PagerDutyBody(ch, fired, dedupKey, value, group), "PagerDuty");
+            attempts++;
+            try
+            {
+                using var content = new StringContent(body, Encoding.UTF8, "application/json");
+                using var resp = await _http.PostAsync(PagerDutyEventsUrl, content, budget.Token);
+                if (resp.IsSuccessStatusCode) return;
+                int status = (int)resp.StatusCode;
+                said = answer = $"{status} ({resp.StatusCode})";
+                error  = null;
+                if (status != 429 && status < 500) break;   // refused: sent again, it is refused again
+            }
+            catch (OperationCanceledException) when (budget.IsCancellationRequested)
+            {
+                answer = $"no answer within {PagerDutyBudget.TotalSeconds:0.#} s";
+                break;
+            }
+            catch (Exception ex)
+            {
+                answer = "the request failed";
+                error  = ex;
+            }
+            try { await Task.Delay(wait, budget.Token); }
+            catch (OperationCanceledException) { break; }   // no time left for another try
+            wait *= 2;
         }
-        catch (Exception ex)
-        {
-            if (groupId is null) _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}", fired.Rule.Name);
-            else                 _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}, group {Group}", fired.Rule.Name, groupId);
-        }
+
+        string told = said is null || said == answer ? answer : said + ", then " + answer;
+        if (groupId is null)
+            _logger.LogError(error, "PagerDuty did not take the event for rule {Rule}: {Answer}, after {Attempts} attempt(s)",
+                fired.Rule.Name, told, attempts);
+        else
+            _logger.LogError(error, "PagerDuty did not take the event for rule {Rule}, group {Group}: {Answer}, after {Attempts} attempt(s)",
+                fired.Rule.Name, groupId, told, attempts);
+    }
+
+    /// <summary>
+    /// The longest <c>payload.summary</c> PagerDuty takes: 1024 characters (Events API v2). An event
+    /// with a longer one is refused, and the incident is never opened.
+    /// </summary>
+    internal const int PagerDutySummaryLimit = 1024;
+
+    /// <summary>
+    /// The incident's title: the rule's name, the group's label, and the value against the threshold.
+    /// A name or a label long enough to pass <see cref="PagerDutySummaryLimit"/> is cut with an
+    /// ellipsis — not in a surrogate pair — and the value and threshold are kept.
+    /// </summary>
+    internal static string PagerDutySummary(AlertFiredEvent fired, string? group, double value)
+    {
+        string head = group is null ? fired.Rule.Name : fired.Rule.Name + " · " + group;
+        string tail = $": {Fmt(value)} {Op(fired.Rule.EffectiveComparator)} {Fmt(fired.Rule.EffectiveThreshold)}";
+        if (head.Length + tail.Length <= PagerDutySummaryLimit) return head + tail;
+        int keep = Math.Max(0, PagerDutySummaryLimit - tail.Length - 1);
+        if (keep > 0 && char.IsHighSurrogate(head[keep - 1])) keep--;
+        return string.Concat(head.AsSpan(0, keep), "…", tail);
     }
 
     private static Dictionary<string, object> PagerDutyBody(
@@ -453,8 +528,7 @@ public sealed class AlertDispatcher
         if (!resolved)
             body["payload"] = new
             {
-                summary  = $"{fired.Rule.Name}{(group is null ? "" : " · " + group)}: "
-                         + $"{Fmt(value)} {Op(fired.Rule.EffectiveComparator)} {Fmt(fired.Rule.EffectiveThreshold)}",
+                summary  = PagerDutySummary(fired, group, value),
                 source   = "ameto",
                 severity = fired.Rule.Severity switch
                 {
@@ -545,8 +619,17 @@ public sealed class AlertDispatcher
 
     // ── SMTP ──────────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// How long one email may take to hand to its mail server, connection included; past it, it is
+    /// given up and said. A mail server that does not answer would otherwise hold every notification
+    /// after it — the check's next ones on this channel, and the rule's next checks behind them.
+    /// Internal and settable for tests.
+    /// </summary>
+    internal TimeSpan SmtpTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     private async Task SendSmtpAsync(SmtpChannel ch, AlertFiredEvent fired)
     {
+        using var limit = new CancellationTokenSource(SmtpTimeout);
         try
         {
             bool resolved = fired.State == AlertState.Ok;
@@ -559,8 +642,13 @@ public sealed class AlertDispatcher
                 client.Credentials = new System.Net.NetworkCredential(ch.Username, ch.Password);
 
             using var msg = new MailMessage(ch.From, ch.To, subject, RenderMessage(fired)) { IsBodyHtml = false };
-            await client.SendMailAsync(msg);
+            await client.SendMailAsync(msg, limit.Token);
         }
-        catch (Exception ex) { _logger.LogError(ex, "SMTP dispatch to {To} failed", ch.To); }
+        catch (Exception) when (limit.IsCancellationRequested)
+        {
+            _logger.LogError("SMTP dispatch to {To} for rule {Rule} was given up: the mail server did not take the email within {Limit} s",
+                ch.To, fired.Rule.Name, SmtpTimeout.TotalSeconds);
+        }
+        catch (Exception ex) { _logger.LogError(ex, "SMTP dispatch to {To} for rule {Rule} failed", ch.To, fired.Rule.Name); }
     }
 }

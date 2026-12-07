@@ -240,6 +240,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     }
     const store = r.source === 'Metric' ? 'Metrics' : r.source === 'Trace' ? 'Traces' : 'Logs';
     const why = s.reason === 'busy'     ? 'every search slot of the server is busy'
+              : s.reason === 'failed'   ? 'its check fails each time — the server\'s log says why'
               : s.reason === 'budget'   ? 'reading its spans takes longer than a check may spend on one rule — a narrower filter or a shorter window reads fewer'
               : s.reason === 'loading'  ? `the ${store} store is still loading`
               : s.reason === 'degraded' ? `the ${store} store could not load everything at startup`

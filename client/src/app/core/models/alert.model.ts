@@ -131,9 +131,10 @@ export interface AlertSkip {
   /**
    * busy: no search slot; budget: a span read took longer than a check may spend on one rule;
    * partial: the check read only part of the window, and that part left the rule — or, for a rule
-   * split by groups, some of the groups it tracks — with no verdict.
+   * split by groups, some of the groups it tracks — with no verdict; failed: the check failed, and
+   * the server's log says why.
    */
-  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget' | 'partial';
+  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget' | 'partial' | 'failed';
   since:  string;
   /**
    * For `partial` on a rule split by groups: how many of the groups it tracks the last check left

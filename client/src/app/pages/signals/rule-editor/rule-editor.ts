@@ -359,8 +359,8 @@ export class RuleEditorComponent implements MayLeave {
   });
   /**
    * A metric rule's query as the Metrics page shows it, and the page's own address for it. The editor
-   * links to that address only while the label filter holds no pair the Metrics page cannot hold as
-   * the rule reads it (labelsUnwritable): with one, the link would open another query.
+   * links to that address only while the page can hold the rule as the rule reads it (metricsUnlinked):
+   * otherwise the link would open another query.
    */
   readonly metricsQuery = computed(() => this.isMetric() && this.draft().metric.trim() ? metricQueryText(this.draft()) : null);
   readonly metricsParams = computed(() => {
@@ -371,6 +371,21 @@ export class RuleEditorComponent implements MayLeave {
       gb: d.groupBy.length ? d.groupBy.join(',') : null,
       filters: metricFiltersText(d.labels) || null,
     };
+  });
+  /**
+   * What the Metrics page cannot hold of a metric rule as the rule reads it, said where the link would
+   * be; null when it holds all of it. The label filter's pairs the field cannot write (labelsUnwritable),
+   * and a key to group by with a comma in it: the page's address joins the keys with commas and splits
+   * them at every comma, so such a key comes back as two.
+   */
+  readonly metricsUnlinked = computed(() => {
+    if (!this.isMetric()) return null;
+    const why: string[] = [];
+    const pairs = this.labelsUnwritable();
+    if (pairs.length) why.push(`its label filter cannot hold ${pairs.join('; ')}`);
+    const keys = this.draft().groupBy.filter(k => k.includes(','));
+    if (keys.length) why.push(`its group by cannot hold ${keys.join('; ')}`);
+    return why.length ? why.join(', and ') : null;
   });
   /**
    * Where a trace rule's numbers come from, as the server decides it: what the preview's read took —

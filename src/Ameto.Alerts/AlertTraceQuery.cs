@@ -47,7 +47,7 @@ public sealed class AlertTraceQuery
 
     /// <summary>
     /// For each of <see cref="Keys"/>, whether its part folds case in a group's identity
-    /// (<see cref="AlertGroup.Of"/>): the service's, as the engine keys a service in any case. Empty
+    /// (<see cref="AlertGroup.OfTrace"/>): the service's, as the engine keys a service in any case. Empty
     /// when no key is the service. The read and a restart's restore of a group fold the same parts.
     /// </summary>
     public bool[]                       Folded       { get; }
@@ -86,7 +86,7 @@ public sealed class AlertTraceQuery
 
         SpanPredicate predicate;
         try { predicate = string.IsNullOrWhiteSpace(filter) ? TruePredicate.Instance : TraceQLParser.Parse(filter); }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { return Fail(ex.Message, "filter", out error, out field); }
+        catch (TraceQLException ex) { return Fail(ex.Message, "filter", out error, out field); }
 
         var keyTexts = groupBy ?? [];
         if (keyTexts.Length > TraceQLExecutor.MaxAggregateKeys)
@@ -94,8 +94,9 @@ public sealed class AlertTraceQuery
         var keys = new SpanGroupKey[keyTexts.Length];
         for (int i = 0; i < keys.Length; i++)
         {
-            try { keys[i] = SpanGroupKey.Parse(keyTexts[i]); }
-            catch (Exception ex) when (ex is not OutOfMemoryException) { return Fail($"'{keyTexts[i]}': {ex.Message}", "groupBy", out error, out field); }
+            if (keyTexts[i] is not { } text) return Fail("Each key to group by is named: a key is null.", "groupBy", out error, out field);
+            try { keys[i] = SpanGroupKey.Parse(text); }
+            catch (TraceQLException ex) { return Fail($"'{text}': {ex.Message}", "groupBy", out error, out field); }
         }
         for (int i = 0; i < keys.Length; i++)
             for (int j = 0; j < i; j++)

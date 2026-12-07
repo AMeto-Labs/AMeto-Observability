@@ -190,6 +190,16 @@ describe('the alert rules list', () => {
     expect(text).toContain('a narrower filter or a shorter window reads fewer');
   });
 
+  it('says a rule whose check fails is passed by, and that the server log says why — not that its store is closed', () => {
+    const since = new Date(Date.now() - 3 * 60_000).toISOString();
+    const metric: AlertRule = { ...base, id: 'm', source: 'Metric', metric: 'http_latency', aggregation: 'max' };
+    const { el } = setup({ rules: [metric], states: [{ ruleId: 'm', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since } }] });
+    const text = el.querySelector('.rule-error')?.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(text).toContain("Not checked for 3 min: its check fails each time — the server's log says why.");
+    expect(text).toContain('The rule keeps its state and cannot fire until it is checked again.');
+    expect(text).not.toContain('closed');
+  });
+
   it('says since when the checks read a rule in part and could not decide it, and that it keeps its state', () => {
     const since = new Date(Date.now() - 5 * 60_000).toISOString();
     const skipped = { reason: 'partial' as const, since };

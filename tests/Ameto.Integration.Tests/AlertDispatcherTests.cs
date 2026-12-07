@@ -202,7 +202,8 @@ public sealed class AlertDispatcherTests
 
     /// <summary>
     /// PagerDuty gets each group's event on its own: one that fails — the receiver out of reach for
-    /// it — keeps no other group of the notification from its own, before it or after it.
+    /// it, at every try until its time is up — keeps no other group of the notification from its
+    /// own, before it or after it.
     /// </summary>
     [Fact]
     public async Task PagerDuty_gets_each_groups_event_on_its_own_and_one_that_fails_keeps_no_other_from_its_own()
@@ -214,10 +215,15 @@ public sealed class AlertDispatcherTests
         };
         var wire = new FailsFor("ameto-split-g2");
 
-        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+        var dispatcher = new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire)
+        {
+            PagerDutyBudget = TimeSpan.FromMilliseconds(500), PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10),
+        };
+        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Equal(new[] { "ameto-split-g1", "ameto-split-g3", "ameto-split-g4", "ameto-split-g5", "ameto-split-g6" }, wire.Answered.Order());
-        Assert.Equal(new[] { "ameto-split-g2" }, wire.Failed);
+        Assert.NotEmpty(wire.Failed);
+        Assert.All(wire.Failed, key => Assert.Equal("ameto-split-g2", key));
     }
 
     /// <summary>
@@ -233,7 +239,7 @@ public sealed class AlertDispatcherTests
         var trigger = new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
         var wire = new FourAtOnce();
 
-        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([resolve, trigger]).WaitAsync(TimeSpan.FromSeconds(60));
+        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([resolve, trigger]).WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Equal(4, AlertDispatcher.PagerDutyGroupsAtOnce);
         Assert.Equal(4, wire.MostAtOnce);
@@ -242,6 +248,113 @@ public sealed class AlertDispatcherTests
         Assert.All(answered[..8], e => Assert.Equal("resolve", e.Action));
         Assert.Equal(Enumerable.Range(1, 8).Select(i => "ameto-split-g" + i), answered[..8].Select(e => e.Key).Order());
         Assert.Equal(("trigger", "ameto-split-g1"), answered[8]);
+    }
+
+    /// <summary>
+    /// PagerDuty's answer decides a retry: an event it may take later — 429, a 5xx — is sent again,
+    /// and taken then, with nothing in the log; one it refused — any other 4xx — is not sent again,
+    /// and the log says so: the rule, the group's id, PagerDuty's answer.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError, true)]
+    [InlineData(HttpStatusCode.ServiceUnavailable,  true)]
+    [InlineData(HttpStatusCode.TooManyRequests,     true)]
+    [InlineData(HttpStatusCode.BadRequest,          false)]
+    [InlineData(HttpStatusCode.NotFound,            false)]
+    public async Task PagerDuty_gets_again_an_event_it_may_take_later_and_not_one_it_refused(HttpStatusCode first, bool again)
+    {
+        var log = new Lines();
+        var wire = new PagerDutyAnswers(first, HttpStatusCode.Accepted);
+        var dispatcher = new AlertDispatcher(log, wire) { PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10) };
+        var fired = new AlertFiredEvent { Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
+
+        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(again ? 2 : 1, wire.Asked);
+        if (again) Assert.Empty(log.Said);
+        else Assert.Equal($"PagerDuty did not take the event for rule Errors by path, group g1: {(int)first} ({first}), after 1 attempt(s)", Assert.Single(log.Said));
+    }
+
+    /// <summary>
+    /// An event PagerDuty keeps answering 500 is sent again until its time is up, then given up, and
+    /// the log says so: the rule, the group's id — not its label, data from the source — PagerDuty's
+    /// answer, and how many times it was sent.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_gives_an_event_up_when_its_time_is_up_and_the_log_says_so()
+    {
+        var log = new Lines();
+        var wire = new PagerDutyAnswers(HttpStatusCode.InternalServerError);
+        var dispatcher = new AlertDispatcher(log, wire)
+        {
+            PagerDutyBudget = TimeSpan.FromMilliseconds(500), PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10),
+        };
+        var fired = new AlertFiredEvent { Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
+
+        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+
+        string line = Assert.Single(log.Said);
+        Assert.StartsWith("PagerDuty did not take the event for rule Errors by path, group g1: 500 (InternalServerError)", line);
+        var attempts = System.Text.RegularExpressions.Regex.Match(line, @"after (\d+) attempt\(s\)$");
+        Assert.True(attempts.Success && int.Parse(attempts.Groups[1].Value) >= 2, line);
+        Assert.True(wire.Asked >= 2);
+        Assert.DoesNotContain("/p1", line);
+    }
+
+    /// <summary>
+    /// PagerDuty takes a summary of 1 024 characters at most, and refuses an event with a longer one:
+    /// a group's label long enough to pass it is cut — with an ellipsis, not inside a surrogate pair —
+    /// and the value and threshold after it are kept.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_gets_a_summary_cut_to_its_limit_with_the_value_kept()
+    {
+        // "Errors by path · " is 17 characters and ": 9 ≥ 3" 7, so the cut falls at the label's 999th:
+        // the emoji's low half, which goes with its high half.
+        string label = new string('x', 998) + "\uD83D\uDE00" + new string('y', 50);
+        var wire = new Recorder();
+        var fired = new AlertFiredEvent
+        {
+            Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow,
+            Groups = [new AlertGroupNotice { Id = "g1", Key = [label], Label = label, Value = 9 }],
+        };
+
+        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([fired]);
+
+        string summary = Assert.Single(wire.Sent).Body.GetProperty("payload").GetProperty("summary").GetString()!;
+        Assert.InRange(summary.Length, 1, AlertDispatcher.PagerDutySummaryLimit);
+        Assert.StartsWith("Errors by path · xxx", summary);
+        Assert.EndsWith("x…: 9 ≥ 3", summary);
+        Assert.DoesNotContain(summary, char.IsSurrogate);
+    }
+
+    /// <summary>
+    /// A mail server that takes the connection and never answers holds an email no longer than its
+    /// limit: the email is given up, and the log says so.
+    /// </summary>
+    [Fact]
+    public async Task An_email_to_a_mail_server_that_does_not_answer_is_given_up_at_its_limit()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var log = new Lines();
+            var dispatcher = new AlertDispatcher(log) { SmtpTimeout = TimeSpan.FromMilliseconds(300) };
+            var rule = new AlertRule
+            {
+                Id = "mail", Name = "mail", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1,
+                Channels = [new SmtpChannel { Host = "127.0.0.1", Port = port, UseSsl = false, From = "ameto@example.invalid", To = "ops@example.invalid" }],
+            };
+
+            await dispatcher.DispatchAsync(new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 1, At = DateTimeOffset.UtcNow })
+                .WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal("SMTP dispatch to ops@example.invalid for rule mail was given up: the mail server did not take the email within 0.3 s",
+                Assert.Single(log.Said));
+        }
+        finally { listener.Stop(); }
     }
 
     /// <summary>
@@ -322,8 +435,10 @@ public sealed class AlertDispatcherTests
     }
 
     /// <summary>
-    /// Answers PagerDuty's requests once four are on the wire at once — or after 3 s, which a
-    /// dispatcher sending them one by one waits out for each — and keeps the most it saw at once.
+    /// Answers PagerDuty's requests once four are on the wire at once, and keeps the most it saw at
+    /// once. A dispatcher that sends fewer at a time gets no answer — each request ends at the
+    /// dispatcher's own limit — and the test fails at its time limit: no clock of the handler's races
+    /// a slow machine.
     /// </summary>
     private sealed class FourAtOnce : HttpMessageHandler
     {
@@ -339,8 +454,7 @@ public sealed class AlertDispatcherTests
             for (int most = Volatile.Read(ref _most); now > most; most = Volatile.Read(ref _most))
                 if (Interlocked.CompareExchange(ref _most, now, most) == most) break;
             if (now >= 4) _four.TrySetResult();
-            try { await _four.Task.WaitAsync(TimeSpan.FromSeconds(3), ct); }
-            catch (TimeoutException) { }
+            await _four.Task.WaitAsync(ct);
             Answered.Enqueue((body.GetProperty("event_action").GetString()!, body.GetProperty("dedup_key").GetString()!));
             Interlocked.Decrement(ref _onTheWire);
             return new HttpResponseMessage(HttpStatusCode.OK);
@@ -392,6 +506,32 @@ public sealed class AlertDispatcherTests
                 if (Webhook.Count == 2) WebhookHasBoth.SetResult();
             }
             return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    /// <summary>Answers PagerDuty's requests in the order given — the last answer to every request after them — and counts them.</summary>
+    private sealed class PagerDutyAnswers(params HttpStatusCode[] answers) : HttpMessageHandler
+    {
+        private int _asked;
+        public int Asked => Volatile.Read(ref _asked);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            int i = Interlocked.Increment(ref _asked) - 1;
+            return Task.FromResult(new HttpResponseMessage(answers[Math.Min(i, answers.Length - 1)]));
+        }
+    }
+
+    /// <summary>The dispatcher's errors, in order — not the notification lines it logs as warnings.</summary>
+    private sealed class Lines : Microsoft.Extensions.Logging.ILogger<AlertDispatcher>
+    {
+        public readonly ConcurrentQueue<string> Said = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= Microsoft.Extensions.Logging.LogLevel.Error) Said.Enqueue(formatter(state, exception));
         }
     }
 

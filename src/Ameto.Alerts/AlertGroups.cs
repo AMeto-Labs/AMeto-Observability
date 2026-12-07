@@ -12,8 +12,10 @@ namespace Ameto.Alerts;
 /// <para>The identity is <see cref="Composite"/> — the parts joined the way the aggregation joins
 /// them (U+0001 between parts, U+0002 for a part the event did not carry), so <c>['a','b']</c> and
 /// <c>['ab']</c> stay apart and "absent" never meets the empty string. <see cref="Id"/> is a short
-/// hash of it: what the API, an acknowledgement, a silence and a PagerDuty dedup key name, since
-/// the composite holds control characters no URL or chat message should carry.</para>
+/// hash: of the composite — save for a log or a metric group with a part cut, whose id is the hash
+/// of its whole key and whose composite carries that id after its cut parts (below). The id is what
+/// the API, an acknowledgement, a silence and a PagerDuty dedup key name, since the composite holds
+/// control characters no URL or chat message should carry.</para>
 ///
 /// <para><b>A long part is cut</b> where a person or a receiver meets it (<see cref="Shorten"/>): a
 /// key's value is data — an attribute or a property of any length, a label — and a group's parts go

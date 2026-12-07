@@ -49,7 +49,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         await _engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
 
         _store     = new AlertRuleStore(alertDir, new NoopProtector(), NullLogger<AlertRuleStore>.Instance);
-        _persist   = new AlertPersistence(alertDir, NullLogger<AlertPersistence>.Instance);
+        _persist   = new AlertPersistence(alertDir, _log);
         _evaluator = NewEvaluator();
     }
 
@@ -79,14 +79,15 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     private AlertEvaluator NewEvaluator(
-        IAlertSearchGate? gate = null, Ameto.Tracing.ITraceStatsProvider? traces = null, AlertDispatcher? dispatcher = null)
+        IAlertSearchGate? gate = null, Ameto.Tracing.ITraceStatsProvider? traces = null, AlertDispatcher? dispatcher = null,
+        TimeProvider? time = null)
     {
         AlertEvaluator.NoTimedLoopForTest.Value = true;
         var ev = new AlertEvaluator(
             _store, dispatcher ?? new AlertDispatcher(NullLogger<AlertDispatcher>.Instance), _persist, _query, _engine,
             AlertHeaderCountTests.ThrowingProxy.For<Ameto.Metrics.IMetricAggregator>(),
             traces ?? AlertHeaderCountTests.ThrowingProxy.For<Ameto.Tracing.ITraceStatsProvider>(),
-            _log, time: null, options: null, searchGate: gate);
+            _log, time: time, options: null, searchGate: gate);
         ev._onDispatchForTest = _sent.Enqueue;
         return ev;
     }
@@ -129,6 +130,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     private sealed class AlertRuleBuilder
     {
         public required string Id;
+        public bool            Enabled    = true;
         public double          Threshold;
         public string?         Filter     = "@l = 'Error'";
         public AlertMeasure?   Measure;
@@ -146,7 +148,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
 
         public AlertRule Build() => new()
         {
-            Id = Id, Name = Id, Source = AlertSource.Log, Filter = Filter, Measure = Measure, GroupBy = GroupBy,
+            Id = Id, Name = Id, Enabled = Enabled, Source = AlertSource.Log, Filter = Filter, Measure = Measure, GroupBy = GroupBy,
             PerGroup = PerGroup, MaxGroups = MaxGroups, NoData = NoData, Comparator = Comparator, Threshold = Threshold,
             Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate, Channels = Channels,
         };
@@ -462,7 +464,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Null(kept.Value);
         Assert.Empty(_sent);
 
-        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(20));   // ten minutes past its last sighting: gone
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(20));   // a window counted at each check: ten minutes, gone
         Assert.Empty(StateOf(rule).Groups!);
         var resolved = Assert.Single(_sent);
         Assert.Equal(AlertState.Ok, resolved.State);
@@ -627,15 +629,18 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal(AlertState.Firing, restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Single().State);
         Assert.Empty(_sent);
 
-        await restarted.EvaluateOnceAsync(_t0.AddMinutes(31));   // ten minutes of checks that did not see it
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(25));   // five minutes of checks that did not see it
+        Assert.Empty(_sent);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(30));   // ten
         var resolved = Assert.Single(_sent);
         Assert.Equal($"no data since {_t0.AddMinutes(3):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
     }
 
     /// <summary>
     /// A read cut short may have missed a group, as the time a server was down may: its check adds no
-    /// time to the group's absence. A whole read seven minutes after it — eleven since the group was
-    /// seen — keeps the group; one ten minutes after it resolves it, "no data since" its last sighting.
+    /// time to the group's absence. Whole reads after it, at 10 and at 14 — nine minutes since it,
+    /// thirteen since the group was seen — keep the group; the one at 15, ten minutes after it,
+    /// resolves it, "no data since" its last sighting.
     /// </summary>
     [Fact]
     public async Task A_read_cut_short_adds_no_time_to_a_groups_absence()
@@ -657,7 +662,8 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal("partial", StateOf(rule).Skipped?.Reason);
         _evaluator.RuleEvaluationBudget = budget;
 
-        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(12));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(10));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(14));
         Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
         Assert.Empty(_sent);
 
@@ -708,9 +714,9 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     /// out of its budget, a filter that no longer parses and a check that failed pass it by the same
     /// way — add no time to a group's absence, as the time the server was down adds none. Seen at 1
     /// and at 4, passed by from 6 to 14, read whole at 15: one minute of checks that could see it, not
-    /// eleven — kept; nine at 23 — kept; ten at 24 — gone, "no data since" its last sighting. Counted,
-    /// the run closed it at 15, the first check after it; moved on from the first sighting, at 23;
-    /// held for the check at 15 too, it was still kept at 24.
+    /// eleven — kept; six at 20, nine at 23 — kept; ten at 24 — gone, "no data since" its last
+    /// sighting. Counted, the run closed it at 15, the first check after it; moved on from the first
+    /// sighting, at 23; held for the check at 15 too, it was still kept at 24.
     /// </summary>
     [Fact]
     public async Task Checks_that_pass_a_rule_by_add_no_time_to_a_groups_absence()
@@ -742,6 +748,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         await ev.EvaluateOnceAsync(_t0.AddMinutes(15));   // read whole: one minute
         Assert.Null(State().Skipped);
         Assert.Empty(_sent);
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(20));   // six
         await ev.EvaluateOnceAsync(_t0.AddMinutes(23));   // nine
         Assert.Empty(_sent);
         Assert.Equal(AlertState.Firing, GroupsOf(State())["payments"].State);
@@ -783,8 +790,8 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     /// time since the check before it, but no earlier than the watch began. After a restart the
     /// first check passes the rule by (no search slot), and the next is cut short: the watch begins
     /// there, at 22, and nothing is held — not the two minutes since the check before, which the
-    /// watch did not yet hold. Gone after ten minutes of checks that could see it: kept at 31, gone
-    /// at 33, "no data since" its last sighting.
+    /// watch did not yet hold. Gone after ten minutes of checks that could see it: kept at 27 and at
+    /// 31, gone at 33, "no data since" its last sighting.
     /// </summary>
     [Fact]
     public async Task A_restored_group_first_read_by_a_check_cut_short_is_gone_ten_minutes_after_it()
@@ -812,12 +819,367 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal("partial", restarted.GetStates().Single(s => s.RuleId == rule.Id).Skipped?.Reason);
         restarted.RuleEvaluationBudget = budget;
 
-        await restarted.EvaluateOnceAsync(_t0.AddMinutes(31));   // nine minutes since 22
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(27));   // five minutes since 22
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(31));   // nine
         Assert.Empty(_sent);
 
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(33));   // eleven
         var resolved = Assert.Single(_sent);
         Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
+    /// <summary>
+    /// One check adds no more than its window to a group's absence: a pause of the process — here
+    /// the ten minutes that make a group gone, between two checks — counts as the five its window
+    /// covers, and the group is kept. The checks after it count their stretches in full: nine
+    /// minutes at 15 — kept; ten at 16 — gone, "no data since" its last sighting.
+    /// </summary>
+    [Fact]
+    public async Task A_pause_between_two_checks_adds_no_more_than_a_window_to_a_groups_absence()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("paused", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));    // fires: seen for the last time
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(11));   // ten minutes on in one step: five counted
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(15));   // nine
+        Assert.Empty(_sent);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(16));   // ten
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
+    // ── Rows ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// An acknowledgement made while a check writes the rule's rows waits for that write and goes
+    /// after it: the check's row of the group, taken before the acknowledgement, does not overwrite
+    /// it, and a restart finds the group acknowledged.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_made_while_a_check_writes_is_written_after_it()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("ack-in-check", 3, b => b.For = TimeSpan.FromMinutes(1)));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // Pending
+        var pending = GroupsOf(StateOf(rule))["payments"];
+        Assert.Equal(AlertState.Pending, pending.State);
+
+        Task<bool>? ack = null;
+        _evaluator._onCheckRowsTakenForTest = _ =>
+        {
+            _evaluator._onCheckRowsTakenForTest = null;
+            ack = Task.Run(() => _evaluator.Acknowledge(rule.Id, "ops", pending.Id));
+            ack.Wait(TimeSpan.FromMilliseconds(500));   // one not held back writes its row now, before the check's
+        };
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // Firing: its row taken, and it is acknowledged
+        Assert.True(await ack!.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        var group = Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((AlertState.Firing, "ops"), (group.State, group.AckedBy));
+    }
+
+    /// <summary>
+    /// A check that comes while an acknowledgement writes waits for it: the check — the rule edited
+    /// so that its window no longer holds the group — resolves the group "rule changed" and deletes
+    /// its row after the acknowledgement wrote it. No row brings the group back after a restart, and
+    /// nothing closes it a second time.
+    /// </summary>
+    [Fact]
+    public async Task A_check_that_comes_while_an_acknowledgement_writes_deletes_the_row_after_it()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("ack-then-close", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        string id = GroupsOf(StateOf(rule))["payments"].Id;
+        _sent.Clear();
+
+        Save(SplitRule("ack-then-close", 3, b => b.Filter = "@l = 'Error' and @service = 'nowhere'"));
+        Task? check = null;
+        _evaluator._onAckRowsTakenForTest = _ =>
+        {
+            check = Task.Run(() => _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2)));
+            check.Wait(TimeSpan.FromMilliseconds(500));   // one not held back deletes the row now, before the acknowledgement writes it
+        };
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops", id));
+        _evaluator._onAckRowsTakenForTest = null;
+        await check!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "rule changed"), (closed.State, Assert.Single(closed.Groups).Note));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Empty(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+    }
+
+    /// <summary>
+    /// An acknowledgement that found the rule's groups before a cycle dropped them — the rule
+    /// disabled — and comes to write after the drop writes nothing: it answers that there was
+    /// nothing to acknowledge, and no row of the disabled rule comes back.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_that_comes_after_the_rules_groups_were_dropped_writes_nothing()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("ack-after-drop", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        string id = GroupsOf(StateOf(rule))["payments"].Id;
+
+        Save(SplitRule("ack-after-drop", 3, b => b.Enabled = false));
+        _evaluator._onAckGroupsFoundForTest = _ =>
+        {
+            _evaluator._onAckGroupsFoundForTest = null;
+            // The cycle runs on another thread and this one waits for it: it drops the groups and
+            // deletes their rows before the acknowledgement takes the rule's writer's turn.
+            Assert.True(Task.Run(() => _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2))).Wait(TimeSpan.FromSeconds(10)));
+        };
+        Assert.False(_evaluator.Acknowledge(rule.Id, "ops", id));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// An acknowledgement whose write did not go through is in effect all the same — it answers as
+    /// one that was written — and the log says that a restart before the rule's next check loses
+    /// it. That check writes the group whole, its state unchanged, and a restart after it finds the
+    /// group acknowledged.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_whose_write_failed_is_written_by_the_next_check()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("ack-unwritten", 3));
+        AlertGroupStateRow StoredRow() => Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        string id = GroupsOf(StateOf(rule))["payments"].Id;
+
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops", id));   // its write cannot go through
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            $"Alert rule {rule.Id}: the acknowledgement of 1 group(s) could not be written. It is in effect; the rule's next "
+          + "check writes it, and a restart before then loses it", StringComparison.Ordinal));
+        Assert.Equal("ops", GroupsOf(StateOf(rule))["payments"].AckedBy);
+        Assert.Null(StoredRow().AckedBy);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // no change of state: written all the same
+        Assert.Equal("ops", StoredRow().AckedBy);
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        Assert.Equal("ops", Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!).AckedBy);
+    }
+
+    /// <summary>
+    /// A check's write that did not go through is written again by the next check — every group it
+    /// wrote, not only one whose row was not there yet: a group gone from Pending to Firing, whose
+    /// row still says Pending, is written Firing by the next check, and a restart after it does not
+    /// fire the group again.
+    /// </summary>
+    [Fact]
+    public async Task A_change_of_state_whose_write_failed_is_written_by_the_next_check()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("rewritten", 3, b => b.For = TimeSpan.FromMinutes(1)));
+        AlertGroupStateRow StoredRow() => Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // Pending: its row written
+        Assert.Equal(AlertState.Pending, StoredRow().State);
+
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // Firing; its row cannot be written
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+        Assert.Equal(AlertState.Pending, StoredRow().State);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));   // no change of state: written all the same
+        Assert.Equal(AlertState.Firing, StoredRow().State);
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!).State);
+    }
+
+    /// <summary>
+    /// A delete that did not go through is done by the next check: the row of a group an edit of the
+    /// rule closed while the store refused the write goes with the next check, which has nothing of
+    /// its own to write, and a restart after it does not close the group a second time.
+    /// </summary>
+    [Fact]
+    public async Task A_delete_whose_write_failed_is_done_by_the_next_check()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("undeleted", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        _sent.Clear();
+
+        Save(SplitRule("undeleted", 3, b => b.Filter = "@l = 'Error' and @service = 'nowhere'"));
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // closed, "rule changed"; its row cannot be deleted
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+        Assert.Equal("rule changed", Assert.Single(Assert.Single(_sent).Groups).Note);
+        Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// A group a check writes and forgets — a count group resolved by the check that finds it quiet
+    /// for a day — leaves no row: the check deletes it and does not write it back, its key short or
+    /// longer than 256 characters.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_group_resolved_and_forgotten_by_one_check_leaves_no_row(bool longKey)
+    {
+        string service = longKey ? "svc-" + new string('x', 300) : "payments";
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule("resolved-and-forgotten", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1).AddHours(24));   // 0, and quiet for a day: resolved and forgotten
+        Assert.Equal(AlertState.Ok, Assert.Single(_sent).State);
+        Assert.Empty(StateOf(rule).Groups!);
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// An edit of a rule no check saw before a restart is not taken for the definition its groups
+    /// were tracked under: each row says its own, and the restart holds the groups of another — and
+    /// says so — for the first check to close: the firing one resolved "rule changed", the quiet one
+    /// dropped too, and no row is left of either.
+    /// </summary>
+    [Fact]
+    public async Task An_edit_no_check_saw_before_a_restart_closes_the_groups_tracked_before_it()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "orders", 1);
+        var rule = Save(SplitRule("edited-while-down", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires, orders is Ok: both written
+        Assert.Equal(2, _persist.LoadGroupStates().Count(r => r.RuleId == rule.Id));
+        _sent.Clear();
+
+        Save(SplitRule("edited-while-down", 3, b => b.Filter = "@l = 'Error' and @service = 'nowhere'"));
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        Assert.Single(_log.Lines, l => l.Contains("edited-while-down: 2 group(s), 1 of them firing", StringComparison.Ordinal)
+                                    && l.Contains("2 tracked under its definition before an edit no check saw", StringComparison.Ordinal));
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        var group = Assert.Single(closed.Groups);
+        Assert.Equal((AlertState.Ok, "payments", "rule changed"), (closed.State, group.Label, group.Note));
+        Assert.Empty(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A row whose key cannot be read is skipped by the restart, which names its rule and group, and
+    /// left on disk; the check that takes the group in again — firing again, its state unknown —
+    /// replaces the row whole, key and all, and a restart after it restores the group from it.
+    /// </summary>
+    [Fact]
+    public async Task A_row_whose_key_cannot_be_read_is_said_and_replaced_by_the_groups_next_write()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("unreadable-key", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        string id = IdBefore("payments");
+        SetKeyJson(rule.Id, id, "{not json");
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        Assert.Single(_log.Lines, l => l.Contains($"Alert rule unreadable-key: the stored state of its group {id} cannot be read", StringComparison.Ordinal));
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var fired = Assert.Single(_sent);
+        Assert.Equal((AlertState.Firing, id), (fired.State, Assert.Single(fired.Groups).Id));
+        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        Assert.Equal((id, AlertState.Firing), (row.GroupId, row.State));
+        Assert.Equal(new[] { "payments" }, row.Key);
+        _sent.Clear();
+
+        var again = NewEvaluator();
+        _more.Add(again);
+        await again.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Equal(id, Assert.Single(again.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+    }
+
+    /// <summary>
+    /// A rule disabled while the store refuses the delete of its groups' rows has them deleted by
+    /// the next cycle.
+    /// </summary>
+    [Fact]
+    public async Task The_rows_a_disabled_rule_could_not_delete_go_with_the_next_cycle()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("disabled", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        Save(SplitRule("disabled", 3, b => b.Enabled = false));
+
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // its groups dropped; their rows cannot be deleted
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+        Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A rule enabled again — under another filter — before a refused delete of its rows went
+    /// through: the first write of the groups it tracks anew deletes every old row first, so only
+    /// the groups it tracks now have rows, and a restart closes none of the old ones.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_enabled_again_before_its_rows_could_be_deleted_drops_them_with_its_first_write()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "orders", 5);
+        var rule = Save(SplitRule("re-enabled", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // both fire: two rows
+        Save(SplitRule("re-enabled", 3, b => b.Enabled = false));
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // dropped; the delete fails
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+
+        Save(SplitRule("re-enabled", 3, b => b.Filter = "@l = 'Error' and @service = 'payments'"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));   // payments, tracked anew: its write drops the old rows first
+        Assert.Equal(IdBefore("payments"), Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row.GroupId);
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.Empty(_sent);
     }
 
     // ── Search slots ─────────────────────────────────────────────────────────────
@@ -966,7 +1328,8 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     /// in its row, firing, acknowledged, and silenced on its own. This build goes on under that id:
     /// firing and acknowledged, shown with its key cut, and nothing is sent. Once its value resolves
     /// it — silenced, so nothing is sent then either — the check writes its row, which keeps the
-    /// whole key: a row's key is written once.
+    /// whole key: a row's key is written once. The definition the group is tracked under, which a
+    /// row 42f09136 wrote does not say, is written with it.
     /// </summary>
     [Fact]
     public async Task A_group_42f09136_tracked_under_a_long_key_goes_on_under_its_id_acknowledged_and_silenced()
@@ -1002,6 +1365,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
         Assert.Equal((oldId, AlertState.Ok), (row.GroupId, row.State));
         Assert.Equal(new[] { service }, row.Key);
+        Assert.NotNull(row.Definition);
     }
 
     /// <summary>
@@ -1317,6 +1681,19 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     private static string IdBefore(params string?[] parts) =>
         AlertGroup.IdOf(string.Join('\u0001', parts.Select(p => p ?? "\u0002")));
 
+    /// <summary>Overwrites the key of one group's row in the alert store, as a damaged row has it.</summary>
+    private void SetKeyJson(string ruleId, string groupId, string keyJson)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE alert_group_state SET key_json = $key WHERE rule_id = $rule AND group_id = $group";
+        cmd.Parameters.AddWithValue("$key", keyJson);
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        cmd.Parameters.AddWithValue("$group", groupId);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
     /// <summary>Renames a table of the alert store under the evaluator: a write to the old name then fails.</summary>
     private void RenameGroupTable(string from, string to)
     {
@@ -1369,7 +1746,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Write(_t0, "payments", 5);
         Save(SplitRule("changed", 3, b => b.Channels = hook));
         await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
-        await wire.Reached(1).WaitAsync(TimeSpan.FromSeconds(10));   // checks are not ordered with one another: this one's is in
+        await wire.Reached(1).WaitAsync(TimeSpan.FromSeconds(10));
 
         Save(SplitRule("changed", 3, b => { b.Filter = "@l = 'Error' and @service = 'payments'"; b.Channels = hook; }));
         await ev.EvaluateOnceAsync(_t0.AddMinutes(2));
@@ -1377,6 +1754,59 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
 
         Assert.Equal(new[] { ("firing", (string?)null), ("resolved", "rule changed"), ("firing", null) }, wire.Got.ToArray());
         Assert.True(wire.SentAfterTheAnswerBefore(2), "the trigger went out before the resolve before it was answered");
+    }
+
+    /// <summary>
+    /// A rule's notifications go one check after another: the resolve a check decides does not
+    /// overtake, at a receiver slow to answer, the trigger of the check before it — it is sent once
+    /// that trigger was answered.
+    /// </summary>
+    [Fact]
+    public async Task A_checks_notifications_go_after_the_ones_of_the_check_before_it()
+    {
+        var wire = new WebhookStates(hold: TimeSpan.FromSeconds(1));
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire));
+        _more.Add(ev);
+        AlertChannel[] hook = [new WebhookChannel { Url = "https://hooks.invalid/x" }];
+        Write(_t0, "payments", 5);
+        Save(SplitRule("in-turn", 3, b => b.Channels = hook));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: the trigger is held a second at the receiver
+
+        Save(SplitRule("in-turn", 3, b => { b.Filter = "@l = 'Error' and @service = 'nowhere'"; b.Channels = hook; }));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));   // closed, "rule changed", while the trigger is held
+        await wire.Reached(2).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(new[] { ("firing", (string?)null), ("resolved", "rule changed") }, wire.Got.ToArray());
+        Assert.True(wire.SentAfterTheAnswerBefore(1), "the resolve went out before the trigger before it was answered");
+    }
+
+    /// <summary>
+    /// Behind a receiver that does not answer, a rule's batches wait no more than so many deep
+    /// (MaxWaitingBatches): the next one goes at once, and the log says the order was not kept.
+    /// </summary>
+    [Fact]
+    public async Task A_batch_past_the_ones_that_may_wait_goes_at_once_and_the_log_says_so()
+    {
+        var wire = new SlowWebhook(Timeout.InfiniteTimeSpan);
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire));
+        _more.Add(ev);
+        ev.MaxWaitingBatches = 1;
+        ev.SendDrainLimit = TimeSpan.FromMilliseconds(100);
+        Write(_t0, "payments", 5);
+        Save(SplitRule("overflow", 3, b =>
+        {
+            b.Repeat = TimeSpan.FromMinutes(1);
+            b.Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }];
+        }));
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: on the wire, not answered
+        await wire.Reached(1).WaitAsync(TimeSpan.FromSeconds(10));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));   // re-sent: waits for the first
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(3));   // re-sent: one waits already, so this one goes at once
+        await wire.Reached(2).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, wire.Requests);
+        Assert.Single(_log.Lines, l => l.Contains("Alert rule overflow: 1 of its checks' notifications already wait", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -1407,6 +1837,35 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A rule whose check fails is passed by — its state says "failed", since the first failure —
+    /// and said in the log at most once a minute, with how many of its checks failed since the last
+    /// such line.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_check_fails_is_passed_by_and_said_at_most_once_a_minute()
+    {
+        var time = new ManualTimeProvider();
+        var ev = NewEvaluator(time: time);
+        _more.Add(ev);
+        var rule = Save(new AlertRule
+        {
+            Id = "throws", Name = "throws", Source = AlertSource.Metric, Metric = "m", Threshold = 1,
+            Window = TimeSpan.FromMinutes(5),
+        });
+        List<string> Said() => [.. _log.Lines.Where(l => l.StartsWith("Failed to evaluate alert rule throws", StringComparison.Ordinal))];
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));   // the metric store throws
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Contains("(skipped: failed). 0 more of its checks failed", Assert.Single(Said()));
+        Assert.Equal(new AlertSkip("failed", _t0.AddMinutes(1)), ev.GetStates().Single(s => s.RuleId == rule.Id).Skipped);
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Equal(2, Said().Count);
+        Assert.Contains("(skipped: failed). 1 more of its checks failed", Said()[1]);
+    }
+
+    /// <summary>
     /// A stop waits a little for what the last check handed to the channels: a notification still on
     /// the wire when the stop comes reaches its receiver.
     /// </summary>
@@ -1427,27 +1886,31 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// A receiver that does not answer holds the stop no longer than its limit, and the log says
-    /// what was not waited for.
+    /// A receiver that does not answer holds the stop for its limit, on the clock, and no longer;
+    /// the log says what was not waited for — how many batches, of which rules.
     /// </summary>
     [Fact]
     public async Task A_stop_waits_for_a_receiver_that_does_not_answer_no_longer_than_its_limit()
     {
+        var time = new ManualTimeProvider();
         var wire = new SlowWebhook(Timeout.InfiniteTimeSpan);
-        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire));
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire), time: time);
         _more.Add(ev);
-        ev.SendDrainLimit = TimeSpan.FromMilliseconds(300);
         Write(_t0, "payments", 5);
         Save(SplitRule("stuck", 3, b => b.Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }]));
         await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
-        await wire.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await wire.Reached(1).WaitAsync(TimeSpan.FromSeconds(10));
 
-        var watch = Stopwatch.StartNew();
-        await ev.DisposeAsync();
+        var stop = ev.DisposeAsync().AsTask();
+        Assert.True(SpinWait.SpinUntil(() => time.ActiveTimers > 0, TimeSpan.FromSeconds(10)), "the stop does not wait on its clock");
+        time.Advance(ev.SendDrainLimit - TimeSpan.FromTicks(1));
+        Assert.False(stop.IsCompleted);
+        time.Advance(TimeSpan.FromTicks(1));
+        await stop.WaitAsync(TimeSpan.FromSeconds(10));
 
-        Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(10));
         Assert.Equal(0, Volatile.Read(ref wire.Answered));
-        Assert.Contains(_log.Lines, l => l.Contains("not waited for past", StringComparison.Ordinal));
+        Assert.Single(_log.Lines, l => l.Contains(
+            "not waited for past 5s — 1 batch(es), one per check, sent or waiting their turn, of 1 rule(s): stuck.", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -1954,8 +2417,11 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         }
     }
 
-    /// <summary>Answers a webhook 200 and keeps each request's state and its first group's note, in order.</summary>
-    private sealed class WebhookStates : HttpMessageHandler
+    /// <summary>
+    /// Answers a webhook 200 after a hold — 100 ms, or <paramref name="hold"/> — and keeps each
+    /// request's state and its first group's note, in order.
+    /// </summary>
+    private sealed class WebhookStates(TimeSpan? hold = null) : HttpMessageHandler
     {
         public readonly ConcurrentQueue<(string State, string? Note)> Got = new();
         private readonly ConcurrentDictionary<int, TaskCompletionSource> _waits = new();
@@ -1989,28 +2455,44 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
             Got.Enqueue((body.GetProperty("state").GetString()!, groups.GetArrayLength() > 0 ? groups[0].GetProperty("note").GetString() : null));
             foreach (var (n, done) in _waits)
                 if (Got.Count >= n) done.TrySetResult();
-            await Task.Delay(100, ct);
+            await Task.Delay(hold ?? TimeSpan.FromMilliseconds(100), ct);
             Volatile.Write(ref _answered[i], Stopwatch.GetTimestamp());
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 
-    /// <summary>Answers a webhook after <paramref name="hold"/> — never, for an infinite one — and counts what it answered.</summary>
+    /// <summary>Answers a webhook after <paramref name="hold"/> — never, for an infinite one — and counts what it was asked and answered.</summary>
     private sealed class SlowWebhook(TimeSpan hold) : HttpMessageHandler
     {
         public int Answered;
         public readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ConcurrentDictionary<int, TaskCompletionSource> _waits = new();
+        private int _requests;
+
+        public int Requests => Volatile.Read(ref _requests);
+
+        /// <summary>Done once <paramref name="n"/> requests have come.</summary>
+        public Task Reached(int n)
+        {
+            var done = _waits.GetOrAdd(n, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (Requests >= n) done.TrySetResult();
+            return done.Task;
+        }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            int n = Interlocked.Increment(ref _requests);
             Asked.TrySetResult();
+            foreach (var (at, done) in _waits)
+                if (n >= at) done.TrySetResult();
             await Task.Delay(hold, ct);
             Interlocked.Increment(ref Answered);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 
-    private sealed class WarningLog : ILogger<AlertEvaluator>
+    /// <summary>The warnings and errors of the evaluator and of its store, in order.</summary>
+    private sealed class WarningLog : ILogger<AlertEvaluator>, ILogger<AlertPersistence>
     {
         public readonly ConcurrentQueue<string> Lines = new();
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;

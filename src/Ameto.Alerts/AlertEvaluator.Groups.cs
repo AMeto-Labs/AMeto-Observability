@@ -238,19 +238,28 @@ public sealed partial class AlertEvaluator
         public AlertGroup     Group { get; } = group.Tracked;
         public MutableState   State { get; init; } = new();
         /// <summary>
-        /// The key the group's row is written with until a write of it has gone through: its values
-        /// whole (<see cref="AlertGroup.Whole"/>) for a log or a metric group with a part cut, which a
-        /// restart hashes back to its id; null once the row holds it — a row's key is written once,
-        /// when the row is (<see cref="AlertPersistence.SaveGroupStates"/>) — and for any other group,
-        /// whose row holds <see cref="AlertGroup.Parts"/>.
+        /// The key the group's row is written with until a check's write of it has gone through: its
+        /// values whole (<see cref="AlertGroup.Whole"/>) for a log or a metric group with a part cut,
+        /// which a restart hashes back to its id; null once the row holds it — a row's key is written
+        /// once, when the row is (<see cref="AlertPersistence.SaveGroupStates"/>) — and for any other
+        /// group, whose row holds <see cref="AlertGroup.Parts"/>.
         /// </summary>
         public IReadOnlyList<string?>? WrittenKey { get; set; } = group.Whole;
         /// <summary>
-        /// Restored from a row whose key does not give the id it was tracked by under the rule as it
-        /// is now — its keys, or the way they fold, changed while the server was down — and held
-        /// under that id: the rule's first check closes it ("rule changed") and drops its row.
+        /// Restored from a row that no longer stands for a group of the rule as it is now, and held
+        /// under the row's id: its key does not give the id it was tracked by — the rule's keys, or
+        /// the way they fold, changed while the server was down — or it was tracked under another
+        /// definition (<see cref="DefinitionHash"/>) — an edit no check saw before the stop. The
+        /// rule's first check closes it ("rule changed") and drops its row.
         /// </summary>
         public bool           Stale { get; init; }
+        /// <summary>
+        /// The hash of the definition the group is tracked under (<see cref="RuleGroups.DefinitionHash"/>),
+        /// written with its row, so a restart that finds the rule's definition another knows it was
+        /// edited while no check saw it. A stale group keeps the one its row had; a row an earlier
+        /// build wrote has none, and its group is taken as tracked under the rule as it is stored.
+        /// </summary>
+        public string?        DefinitionHash { get; init; }
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
@@ -266,9 +275,12 @@ public sealed partial class AlertEvaluator
         /// <summary>Whether the last check had a value for it — false for a measure whose group held no event.</summary>
         public bool            Valued;
         /// <summary>
-        /// Admitted and not written yet. A group's row is written when it is admitted, not only when
-        /// its state changes: a group that is always Ok had no row, and after a restart a split
-        /// dead-man's switch no longer knew a service it should miss.
+        /// Its row may not hold its state, and the rule's next check writes it whole. Admitted and not
+        /// written yet: a group's row is written when it is admitted, not only when its state changes —
+        /// a group that is always Ok had no row, and after a restart a split dead-man's switch no
+        /// longer knew a service it should miss. Or a write of it did not go through — a check's, whose
+        /// change of state would otherwise reach the disk only with the group's next change, or an
+        /// acknowledgement's.
         /// </summary>
         public bool            Unwritten;
     }
@@ -306,56 +318,124 @@ public sealed partial class AlertEvaluator
         if (now > from) gs.WatchedSince = since + (now - from);
     }
 
+    /// <summary>
+    /// The most one check adds to a group's absence: the time its window covers — or the check
+    /// interval, when the window is shorter, so that checks that follow each other count in full. A
+    /// check that does not find a group shows that it had no event over the check's window, not over
+    /// all the time since the check before: after a pause of the process — a virtual machine paused,
+    /// a host asleep, a cycle as long as <see cref="GroupGoneAfter"/> — the stretch no window
+    /// covered is not counted, as the time the server was down is not (<see cref="UnseenSince"/>)
+    /// and the cycles that passed the rule by are not. A history check's points are a window or more
+    /// apart, and it passes its step: each point adds what it always did.
+    /// </summary>
+    private static TimeSpan AbsenceCap(AlertRule rule, TimeSpan interval) =>
+        rule.Window > interval ? rule.Window : interval;
+
+    /// <summary>
+    /// A check that may show a group gone adds no more than <paramref name="cap"/> to its absence
+    /// (<see cref="AbsenceCap"/>): what its own stretch of time — since the check before it, or since
+    /// the absence began when that is later — holds past the cap moves the absence's start on, as
+    /// <see cref="HoldAbsence"/> moves it by all of it.
+    /// </summary>
+    private static void CapAbsence(GroupState gs, DateTimeOffset now, DateTimeOffset previousTick, TimeSpan cap)
+    {
+        var since = UnseenSince(gs);
+        var from  = previousTick > since ? previousTick : since;   // this check's own stretch
+        var over  = now - from - cap;
+        if (over > TimeSpan.Zero) gs.WatchedSince = since + over;
+    }
+
     /// <summary>How often a firing group's last sighting is written while it is seen.</summary>
     private static readonly TimeSpan SeenPersistInterval = TimeSpan.FromMinutes(1);
 
     private static bool SeenDue(GroupState gs, DateTimeOffset now) =>
         gs.PersistedSeen is not { } last || now - last >= SeenPersistInterval || now < last;
 
-    /// <summary>The groups one rule tracks. Mutated by the check under <see cref="Gate"/>, which the API's readers take too.</summary>
+    /// <summary>
+    /// The groups one rule tracks. Mutated by the check under <see cref="Gate"/>, which the API's
+    /// readers take too; the rule's rows are written under <see cref="SaveGate"/>.
+    /// </summary>
     private sealed class RuleGroups
     {
+        /// <summary>
+        /// One writer of the rule's rows at a time, held from the rows it takes to the end of their
+        /// write: a check (<see cref="TransitionGroups"/>), an acknowledgement or its withdrawal
+        /// (<see cref="ChangeGroups"/>), the drop of them all (<see cref="DropGroupsOf"/>,
+        /// <see cref="CloseGroupsOf"/>). So the writes reach the disk in the order their rows were
+        /// taken: an acknowledgement taken while a check writes is not overwritten by the check's
+        /// older row, and one taken before a check that forgets its group does not bring the group's
+        /// row back after the check deleted it. Taken before <see cref="Gate"/>, never after it.
+        /// </summary>
+        public readonly Lock SaveGate = new();
         public readonly Lock Gate = new();
         public readonly Dictionary<string, GroupState> Groups = new(StringComparer.Ordinal);
-        /// <summary>The <see cref="GroupDefinition"/> the groups were tracked under; null until the first check after a restart adopts the rule's.</summary>
-        public string?        Definition;
+        /// <summary>
+        /// The <see cref="GroupDefinition"/> the groups are tracked under: the rule's as the store
+        /// holds it at a restart, or as its first check reads it (<see cref="SetDefinition"/>).
+        /// </summary>
+        public string?        Definition { get; private set; }
+        /// <summary>The hash of <see cref="Definition"/>, written with each group's row (<see cref="GroupState.DefinitionHash"/>).</summary>
+        public string?        DefinitionHash { get; private set; }
         public int            OverLimit;
         public int            NotTracked;
         public DateTimeOffset EvaluatedAt;
+        /// <summary>
+        /// Rows a check deleted in a write that did not go through — groups it forgot, rows it
+        /// replaced: the next check deletes them with its own write. Under <see cref="SaveGate"/>.
+        /// </summary>
+        public readonly HashSet<string> Undeleted = new(StringComparer.Ordinal);
+        /// <summary>
+        /// The groups whose row a restart could not read (<see cref="AlertPersistence.LoadGroupStates"/>):
+        /// a check that takes one in again replaces its row whole, key and all — the row a write
+        /// updates keeps its key. Under <see cref="Gate"/>.
+        /// </summary>
+        public readonly HashSet<string> Unreadable = new(StringComparer.Ordinal);
+        /// <summary>
+        /// The rule's rows were dropped while its groups were tracked anew before that write went
+        /// through (<see cref="_undroppedRules"/>): its first write that goes through deletes every
+        /// row of the rule first. Under <see cref="SaveGate"/>.
+        /// </summary>
+        public bool           DropPending;
+        /// <summary>
+        /// The groups were dropped (<see cref="DropGroupsOf"/>, <see cref="CloseGroupsOf"/>): nothing
+        /// of them is written any more. Under <see cref="SaveGate"/>.
+        /// </summary>
+        public bool           Dropped;
 
-        /// <summary>Acknowledges firing groups — one, or all — and gives back their rows to write.</summary>
-        public List<AlertGroupStateRow> Acknowledge(string? groupId, DateTimeOffset at, string? by)
+        public void SetDefinition(string definition)
         {
-            lock (Gate)
-            {
-                var changed = new List<AlertGroupStateRow>();
-                foreach (var g in Groups.Values)
-                {
-                    if (groupId is not null && g.Group.Id != groupId) continue;
-                    if (g.State.State != AlertState.Firing) continue;
-                    g.State.AckedAt = at;
-                    g.State.AckedBy = by;
-                    changed.Add(Row(g));
-                }
-                return changed;
-            }
+            Definition     = definition;
+            DefinitionHash = AlertGroup.IdOf(definition);
         }
 
-        public List<AlertGroupStateRow> Unacknowledge(string? groupId)
+        /// <summary>Acknowledges firing groups — one, or all — and gives them back. Under <see cref="Gate"/>.</summary>
+        public List<GroupState> Acknowledge(string? groupId, DateTimeOffset at, string? by)
         {
-            lock (Gate)
+            var changed = new List<GroupState>();
+            foreach (var g in Groups.Values)
             {
-                var changed = new List<AlertGroupStateRow>();
-                foreach (var g in Groups.Values)
-                {
-                    if (groupId is not null && g.Group.Id != groupId) continue;
-                    if (g.State.AckedAt is null) continue;
-                    g.State.AckedAt = null;
-                    g.State.AckedBy = null;
-                    changed.Add(Row(g));
-                }
-                return changed;
+                if (groupId is not null && g.Group.Id != groupId) continue;
+                if (g.State.State != AlertState.Firing) continue;
+                g.State.AckedAt = at;
+                g.State.AckedBy = by;
+                changed.Add(g);
             }
+            return changed;
+        }
+
+        /// <summary>Withdraws acknowledgements — of one group, or all — and gives the groups back. Under <see cref="Gate"/>.</summary>
+        public List<GroupState> Unacknowledge(string? groupId)
+        {
+            var changed = new List<GroupState>();
+            foreach (var g in Groups.Values)
+            {
+                if (groupId is not null && g.Group.Id != groupId) continue;
+                if (g.State.AckedAt is null) continue;
+                g.State.AckedAt = null;
+                g.State.AckedBy = null;
+                changed.Add(g);
+            }
+            return changed;
         }
 
         public string? Label(string groupId)
@@ -371,10 +451,13 @@ public sealed partial class AlertEvaluator
         public readonly List<AlertGroupNotice>   Resolved   = [];
         public readonly List<AlertGroupNotice>   Renotified = [];
         public readonly List<AlertGroupNotice>   Escalated  = [];
+        /// <summary>The rows of the groups the check keeps and wrote — none of one it forgot.</summary>
         public readonly List<AlertGroupStateRow> Rows       = [];
-        /// <summary>The groups among <see cref="Rows"/> whose row is written for the first time — with its key.</summary>
-        public readonly List<GroupState>         FirstRows  = [];
+        /// <summary>The groups <see cref="Rows"/> are of, in the same order: settled by the write (<see cref="WriteStep"/>).</summary>
+        public readonly List<GroupState>         Written    = [];
         public readonly List<string>             Forgotten  = [];
+        /// <summary>Groups taken in again whose row a restart could not read (<see cref="RuleGroups.Unreadable"/>): the row is replaced whole.</summary>
+        public readonly List<string>             Replaced   = [];
         /// <summary>Groups firing after the check.</summary>
         public int Firing;
         /// <summary>Groups the check had a value for — 0 on a partial read that decided none (<c>skipped: partial</c>).</summary>
@@ -403,23 +486,19 @@ public sealed partial class AlertEvaluator
     /// <c>For</c> — reaches each receiver closed before it is opened again.</param>
     private (int Decided, int Undecided) TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now, List<AlertFiredEvent> outbox)
     {
-        var rg = _groups.GetOrAdd(rule.Id, static _ => new RuleGroups());
+        var rg = _groups.GetOrAdd(rule.Id,
+            static (id, undropped) => new RuleGroups { DropPending = undropped.ContainsKey(id) }, _undroppedRules);
         GroupStep step;
-        lock (rg.Gate) step = EvaluateGroups(rule, rg, reading, now, PreviousTick(now));
+        // One writer of the rule's rows from the rows taken to the end of their write (SaveGate): an
+        // acknowledgement is written before this check takes its rows, or after its write.
+        lock (rg.SaveGate)
+        {
+            lock (rg.Gate) step = EvaluateGroups(rule, rg, reading, now, PreviousTick(now), _evalInterval);
+            _onCheckRowsTakenForTest?.Invoke(rule.Id);
+            WriteStep(rule.Id, rg, step);
+        }
 
-        // Outside the lock: the writes, the history and the channels.
-        if (step.Forgotten.Count > 0) _persist.DeleteGroupStates(rule.Id, step.Forgotten);
-        bool saved = _persist.SaveGroupStates(rule.Id, step.Rows);
-        if (step.FirstRows.Count > 0)
-            lock (rg.Gate)
-                foreach (var gs in step.FirstRows)
-                {
-                    // A row holds the key it was first written with: a group's whole key is let go
-                    // once its row holds it, and a row that did not go through is written again —
-                    // with that key — by the next check.
-                    if (saved) gs.WrittenKey = null;
-                    else       gs.Unwritten  = true;
-                }
+        // Outside the locks: the history and the channels.
         foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
@@ -428,6 +507,41 @@ public sealed partial class AlertEvaluator
         DispatchGroups(outbox, rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         DispatchGroups(outbox, rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
         return (step.Decided, step.Undecided);
+    }
+
+    /// <summary>
+    /// Writes what one check did to a rule's rows, as one transaction
+    /// (<see cref="AlertPersistence.ApplyGroupStates"/>): the rows of the groups it forgot go — with
+    /// the ones a write that did not go through left (<see cref="RuleGroups.Undeleted"/>), and the
+    /// unreadable ones it replaces — and then every row it took is written. A write that does not go
+    /// through leaves every one of its groups to be written again, whole, and its deletes to be done,
+    /// by the next check: a change of state that did not reach the disk is not left to the group's
+    /// next change, and a restart after the next check neither fires a group again nor resolves it
+    /// twice. Under <see cref="RuleGroups.SaveGate"/>.
+    /// </summary>
+    private void WriteStep(string ruleId, RuleGroups rg, GroupStep step)
+    {
+        var deletes = new HashSet<string>(rg.Undeleted, StringComparer.Ordinal);
+        deletes.UnionWith(step.Forgotten);
+        deletes.UnionWith(step.Replaced);
+        bool dropAll = rg.DropPending;
+        bool saved = (deletes.Count == 0 && step.Rows.Count == 0 && !dropAll)
+                  || _persist.ApplyGroupStates(ruleId, deletes, step.Rows, deleteAll: dropAll);
+        lock (rg.Gate)
+            foreach (var gs in step.Written)
+            {
+                // A row holds the key it was first written with: a group's whole key is let go once
+                // its row holds it.
+                if (saved) gs.WrittenKey = null;
+                else       gs.Unwritten  = true;
+            }
+        if (!saved) { rg.Undeleted.UnionWith(deletes); return; }
+        rg.Undeleted.Clear();
+        if (dropAll)
+        {
+            rg.DropPending = false;
+            _undroppedRules.TryRemove(ruleId, out _);
+        }
     }
 
     /// <summary>
@@ -455,29 +569,36 @@ public sealed partial class AlertEvaluator
     /// threshold, a log read cut short — adds no time to its absence (<see cref="HoldAbsence"/>), nor
     /// do the cycles that passed the rule by since its last check, nor the time the server was down
     /// (<see cref="UnseenSince"/>): the checks that could have seen it are the ones its absence is
-    /// counted over.</item>
+    /// counted over. And one check adds no more than its window covers (<see cref="AbsenceCap"/>): a
+    /// pause of the process between two checks is not counted either.</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
-    /// <item><b>A group restored from a row its key does not give the id of</b>
-    /// (<see cref="GroupState.Stale"/>) is closed the same way by the rule's first check: a firing
-    /// one is resolved — "rule changed" — and its row is dropped.</item>
+    /// <item><b>A group restored from a row that no longer stands for a group of the rule</b>
+    /// (<see cref="GroupState.Stale"/>) — its key does not give its id, or it was tracked under a
+    /// definition edited while no check saw it — is closed the same way by the rule's first check: a
+    /// firing one is resolved — "rule changed" — and its row is dropped, whatever its state.</item>
     /// </list>
+    ///
+    /// <para>The rows it gives are those of the groups it keeps: a group forgotten after a change of
+    /// it — quiet for a day after its resolve — has its row deleted, not written back.</para>
     /// </summary>
+    /// <param name="interval">How far apart the checks are meant to be: the live check's interval, a
+    /// history check's step (<see cref="AbsenceCap"/>).</param>
     private static GroupStep EvaluateGroups(
-        AlertRule rule, RuleGroups rg, AlertReading reading, DateTimeOffset now, DateTimeOffset previousTick)
+        AlertRule rule, RuleGroups rg, AlertReading reading, DateTimeOffset now, DateTimeOffset previousTick, TimeSpan interval)
     {
         var step = new GroupStep();
 
         string definition = GroupDefinition(rule);
-        if (rg.Definition is null) rg.Definition = definition;
+        if (rg.Definition is null) rg.SetDefinition(definition);
         else if (rg.Definition != definition)
         {
             foreach (var gs in rg.Groups.Values)
                 if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
             step.Forgotten.AddRange(rg.Groups.Keys);
             rg.Groups.Clear();
-            rg.Definition = definition;
+            rg.SetDefinition(definition);
         }
         foreach (var gs in rg.Groups.Values.Where(static g => g.Stale).ToList())
         {
@@ -508,7 +629,7 @@ public sealed partial class AlertEvaluator
             if (rg.Groups.ContainsKey(v.Group.Id)) continue;
             if (rg.Groups.Count < rule.MaxGroups)
             {
-                rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
+                Admit(v.Group);
                 continue;
             }
             // Past the threshold by the value the step would act on — a partial read's floor
@@ -523,14 +644,16 @@ public sealed partial class AlertEvaluator
             if (victim is null) { step.OverLimit++; step.NotTracked++; continue; }
             rg.Groups.Remove(victim.Group.Id);
             step.Forgotten.Add(victim.Group.Id);
-            rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
+            Admit(v.Group);
         }
         rg.OverLimit   = step.OverLimit;
         rg.NotTracked  = step.NotTracked;
 
         var goneAfter = GroupGoneAfter(rule);
+        var absenceCap = AbsenceCap(rule, interval);
         bool canGo    = CanGoUnseen(rule, isCount);
         bool tells    = MayBeGone(rule, reading, isCount);
+        var toWrite   = new List<GroupState>();
         foreach (var gs in rg.Groups.Values.ToList())
         {
             var st = gs.State;
@@ -546,6 +669,9 @@ public sealed partial class AlertEvaluator
 
             if (!gs.Valued)
             {
+                // What this check adds to the absence is what its window covers, at most: a pause
+                // of the process between two checks is not a time the group was seen missing.
+                if (!here && tells) CapAbsence(gs, now, previousTick, absenceCap);
                 bool gone = !here && tells && now - UnseenSince(gs) >= goneAfter;
                 if (gone)
                 {
@@ -593,15 +719,29 @@ public sealed partial class AlertEvaluator
 
         foreach (var gs in rg.Groups.Values)
             if (gs.State.State == AlertState.Firing) step.Firing++;
-        return step;
 
-        void Write(GroupState gs)
+        // The rows are those of the groups the check keeps: a group forgotten after it was changed —
+        // quiet for a day after its resolve — has its row deleted, and not written back after the
+        // delete with its key cut.
+        foreach (var gs in toWrite)
         {
+            if (!rg.Groups.TryGetValue(gs.Group.Id, out var kept) || !ReferenceEquals(kept, gs)) continue;
             step.Rows.Add(Row(gs));
-            if (gs.Unwritten || gs.WrittenKey is not null) step.FirstRows.Add(gs);
+            step.Written.Add(gs);
             gs.State.PersistedEvaluatedAt = gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt;
             gs.PersistedSeen = gs.LastSeen;
             gs.Unwritten = false;
+        }
+        return step;
+
+        void Write(GroupState gs) => toWrite.Add(gs);
+
+        // A group the rule now tracks, under its definition, to be written: a restart must know it.
+        // One whose row a restart could not read gets a row of its own, key and all.
+        void Admit(AlertGroup group)
+        {
+            rg.Groups[group.Id] = new GroupState(group) { LastSeen = now, Unwritten = true, DefinitionHash = rg.DefinitionHash };
+            if (rg.Unreadable.Remove(group.Id)) step.Replaced.Add(group.Id);
         }
     }
 
@@ -671,15 +811,60 @@ public sealed partial class AlertEvaluator
     private static AlertGroupStateRow Row(GroupState gs) => new(
         gs.Group.Id, gs.WrittenKey ?? gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
-        gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated);
+        gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated, gs.DefinitionHash);
 
-    /// <summary>An acknowledgement changed groups: their rows are written at once, so a restart keeps it.</summary>
-    private bool SaveChanged(string ruleId, List<AlertGroupStateRow> rows)
+    /// <summary>
+    /// An acknowledgement, or its withdrawal, of a rule's groups (<paramref name="change"/>, under
+    /// <see cref="RuleGroups.Gate"/>), written at once so a restart keeps it — under
+    /// <see cref="RuleGroups.SaveGate"/> from the rows taken to the end of their write, so no check's
+    /// write of the same groups lands between them. A write that does not go through leaves the
+    /// change in effect and its groups to the rule's next check, which writes them whole; the log
+    /// says that a restart before then loses it. False when no group changed: none firing, none
+    /// acknowledged — or the rule's groups dropped meanwhile.
+    /// </summary>
+    private bool ChangeGroups(string ruleId, RuleGroups rg, string what, Func<RuleGroups, List<GroupState>> change)
     {
-        if (rows.Count == 0) return false;
-        _persist.SaveGroupStates(ruleId, rows);
-        return true;
+        _onAckGroupsFoundForTest?.Invoke(ruleId);
+        lock (rg.SaveGate)
+        {
+            if (rg.Dropped) return false;
+            List<GroupState> changed;
+            var rows = new List<AlertGroupStateRow>();
+            lock (rg.Gate)
+            {
+                changed = change(rg);
+                foreach (var gs in changed) rows.Add(Row(gs));
+            }
+            if (changed.Count == 0) return false;
+            _onAckRowsTakenForTest?.Invoke(ruleId);
+            if (_persist.SaveGroupStates(ruleId, rows)) return true;
+
+            lock (rg.Gate)
+                foreach (var gs in changed) gs.Unwritten = true;
+            _logger.LogWarning(
+                "Alert rule {Rule}: the {What} of {Groups} group(s) could not be written. It is in effect; the rule's next "
+              + "check writes it, and a restart before then loses it", ruleId, what, changed.Count);
+            return true;
+        }
     }
+
+    /// <summary>
+    /// Test seam: an acknowledgement, or its withdrawal, has found the rule's groups and not taken the
+    /// rule's <see cref="RuleGroups.SaveGate"/> yet — on the caller's thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onAckGroupsFoundForTest;
+
+    /// <summary>
+    /// Test seam: an acknowledgement, or its withdrawal, has taken its rows and not written them yet
+    /// — under the rule's <see cref="RuleGroups.SaveGate"/>, on the caller's thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onAckRowsTakenForTest;
+
+    /// <summary>
+    /// Test seam: a check of a rule split by groups has taken its rows and not written them yet —
+    /// under the rule's <see cref="RuleGroups.SaveGate"/>, on the evaluating thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onCheckRowsTakenForTest;
 
     private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
     {
@@ -693,7 +878,8 @@ public sealed partial class AlertEvaluator
     /// </summary>
     private void DropGroupsOf(string ruleId)
     {
-        if (_groups.TryRemove(ruleId, out _)) _persist.DeleteGroupStates(ruleId);
+        if (!_groups.TryRemove(ruleId, out var rg)) return;
+        lock (rg.SaveGate) DropRows(ruleId, rg);
     }
 
     /// <summary>
@@ -705,12 +891,46 @@ public sealed partial class AlertEvaluator
     {
         if (!_groups.TryRemove(rule.Id, out var rg)) return;
         var closed = new List<AlertGroupNotice>();
-        lock (rg.Gate)
-            foreach (var gs in rg.Groups.Values)
-                if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, RuleChanged));
-        _persist.DeleteGroupStates(rule.Id);
+        lock (rg.SaveGate)
+        {
+            lock (rg.Gate)
+                foreach (var gs in rg.Groups.Values)
+                    if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+            DropRows(rule.Id, rg);
+        }
         foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         DispatchGroups(outbox, rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
+    }
+
+    /// <summary>
+    /// Every row of a rule whose groups were dropped goes, and nothing of the groups is written after
+    /// it (<see cref="RuleGroups.Dropped"/>). A delete that does not go through is done again: at the
+    /// end of every cycle while the rule tracks no groups (<see cref="RetryDrops"/>), or by the first
+    /// write of the groups it tracks anew (<see cref="RuleGroups.DropPending"/>) — a restart before
+    /// then finds the rows, and the rule's first check drops or closes them again. Under
+    /// <see cref="RuleGroups.SaveGate"/>.
+    /// </summary>
+    private void DropRows(string ruleId, RuleGroups rg)
+    {
+        rg.Dropped = true;
+        if (_persist.DeleteGroupStates(ruleId)) _undroppedRules.TryRemove(ruleId, out _);
+        else                                    _undroppedRules[ruleId] = 0;
+    }
+
+    /// <summary>The rules whose rows a drop could not delete (<see cref="DropRows"/>), by id. Read and written by the evaluating thread.</summary>
+    private readonly ConcurrentDictionary<string, byte> _undroppedRules = new();
+
+    /// <summary>
+    /// Once a cycle: the rows a drop could not delete are deleted again — for a rule that tracks no
+    /// groups now; one that tracks them anew deletes them with its first write that goes through.
+    /// </summary>
+    private void RetryDrops()
+    {
+        foreach (var ruleId in _undroppedRules.Keys)
+        {
+            if (_groups.ContainsKey(ruleId)) continue;
+            if (_persist.DeleteGroupStates(ruleId)) _undroppedRules.TryRemove(ruleId, out _);
+        }
     }
 
     /// <summary>
@@ -972,7 +1192,7 @@ public sealed partial class AlertEvaluator
 
             if (rule.IsPerGroup)
             {
-                var g = EvaluateGroups(rule, rg, r, at, previous ?? at);
+                var g = EvaluateGroups(rule, rg, r, at, previous ?? at, step);
                 firings += g.Fired.Count;
                 if (g.Firing > 0) firingPoints++;
             }

@@ -724,6 +724,34 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(el.querySelector('.metrics-unlinked')).toBeNull();
   });
 
+  it('opens no Metrics page for a key to group by with a comma in it, which the page\'s address would split in two', async () => {
+    const rule: AlertRule = {
+      ...LEGACY, id: 'r4', source: 'Metric', service: undefined, metric: 'http_latency', aggregation: 'max',
+      groupBy: ['region,zone', 'route'], perGroup: true,
+    };
+    const { fixture, ed, el } = setup({ id: 'r4' }, {}, { rule });
+    await fixture.whenStable();
+    await wait(0);
+    fixture.detectChanges();
+    const link = () => [...el.querySelectorAll('.q-box a')].find(a => text(a).includes('Open in Metrics')) ?? null;
+    expect(link()).toBeNull();
+    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
+      'Not opened on the Metrics page: its group by cannot hold region,zone as the rule reads it, so it would show another query.');
+
+    // With a label pair the field cannot write as well: both said, in one note.
+    ed.patch({ labels: { tags: 'a,b' } });
+    fixture.detectChanges();
+    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
+      'Not opened on the Metrics page: its label filter cannot hold tags=a,b, and its group by cannot hold region,zone as the rule '
+      + 'reads it, so it would show another query.');
+
+    // Keys without a comma: the link again.
+    ed.patch({ labels: {}, groupBy: ['region', 'route'] });
+    fixture.detectChanges();
+    expect(link()).not.toBeNull();
+    expect(el.querySelector('.metrics-unlinked')).toBeNull();
+  });
+
   // ── Leaving, refusals, and the rules of the old kind ──────────────────────
 
   it('asks before leaving a stored trace or metric rule only once something in it changed', async () => {
