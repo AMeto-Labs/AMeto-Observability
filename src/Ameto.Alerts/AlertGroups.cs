@@ -13,11 +13,22 @@ namespace Ameto.Alerts;
 /// <c>['ab']</c> stay apart and "absent" never meets the empty string. <see cref="Id"/> is a short
 /// hash of it: what the API, an acknowledgement, a silence and a PagerDuty dedup key name, since
 /// the composite holds control characters no URL or chat message should carry.</para>
+///
+/// <para><b>A long part is cut</b> (<see cref="Shorten"/>): a key's value is data — an attribute or
+/// a property of any length, a label — and a group's parts go into the store, the API and every
+/// notification. A group none of whose parts is longer than <see cref="MaxPartLength"/> is named
+/// and hashed as it always was.</para>
 /// </summary>
 public sealed class AlertGroup : IEquatable<AlertGroup>
 {
     private const char Separator = '\u0001';
     private const char Absent    = '\u0002';
+
+    /// <summary>The longest part a group keeps as it is; a longer one is cut (<see cref="Shorten"/>).</summary>
+    public const int MaxPartLength = 256;
+
+    /// <summary>The characters of a longer part a group keeps, before the hash of the whole part.</summary>
+    public const int KeptPrefixLength = 200;
 
     /// <summary>The one group of a rule that has none.</summary>
     public static readonly AlertGroup None = new([], "", "", "");
@@ -34,19 +45,71 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
         Parts = parts; Composite = composite; Id = id; Label = label;
     }
 
+    /// <summary>The group of these key values, each part as <see cref="Shorten"/> keeps it.</summary>
     public static AlertGroup Of(IReadOnlyList<string?> parts)
     {
         if (parts.Count == 0) return None;
+        var kept = new string?[parts.Count];
+        for (int i = 0; i < parts.Count; i++) kept[i] = Shorten(parts[i]);
+        string c = CompositeOf(kept);
+        return new AlertGroup(kept, c, IdOf(c), LabelOf(kept));
+    }
+
+    /// <summary>
+    /// A part as a group keeps it: as it is, up to <see cref="MaxPartLength"/> characters; past
+    /// that, its first <see cref="KeptPrefixLength"/>, an ellipsis and 16 hex digits of the SHA-256 of
+    /// the whole part — <c>"&lt;its first 200 characters&gt;… #3f2a9c0d11e4b5a6"</c>. Two long values that
+    /// share their first 200 characters stay two groups, and one value is one group from a check to
+    /// the next and after a restart: a part cut is itself short enough to be kept as it is, so the
+    /// row a restart reads back gives the same id. A surrogate pair is not split at the cut.
+    /// </summary>
+    public static string? Shorten(string? part)
+    {
+        if (part is null || part.Length <= MaxPartLength) return part;
+        int cut = char.IsHighSurrogate(part[KeptPrefixLength - 1]) ? KeptPrefixLength - 1 : KeptPrefixLength;
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(Encoding.UTF8.GetBytes(part), hash);
+        return string.Concat(part.AsSpan(0, cut), "… #", Convert.ToHexStringLower(hash[..8]));
+    }
+
+    /// <summary>
+    /// The group a row written before parts were cut stands for — a key with a part longer than
+    /// <see cref="MaxPartLength"/>, under the id of the whole key, as <see cref="Of"/> hashed it then —
+    /// shown as <see cref="Of"/> shows it now, under the id it was tracked by: so the incident a
+    /// receiver holds open under that id can be closed by it. Null when the row is not one: no part
+    /// is that long, or the whole key does not hash to the row's id either.
+    /// </summary>
+    public static AlertGroup? WrittenWhole(IReadOnlyList<string?> key, string id)
+    {
+        bool cut = false;
+        foreach (var p in key) cut |= p is { Length: > MaxPartLength };
+        if (!cut) return null;
+        string whole = CompositeOf(key);
+        if (!string.Equals(IdOf(whole), id, StringComparison.Ordinal)) return null;
+        var shown = Of(key);
+        return new AlertGroup(shown.Parts, whole, id, shown.Label);
+    }
+
+    private static string CompositeOf(IReadOnlyList<string?> parts)
+    {
         var composite = new StringBuilder();
-        var label     = new StringBuilder();
         for (int i = 0; i < parts.Count; i++)
         {
-            if (i > 0) { composite.Append(Separator); label.Append(" · "); }
-            if (parts[i] is { } p) { composite.Append(p); label.Append(p); }
-            else                   { composite.Append(Absent); label.Append("(none)"); }
+            if (i > 0) composite.Append(Separator);
+            if (parts[i] is { } p) composite.Append(p); else composite.Append(Absent);
         }
-        string c = composite.ToString();
-        return new AlertGroup(parts.ToArray(), c, IdOf(c), label.ToString());
+        return composite.ToString();
+    }
+
+    private static string LabelOf(IReadOnlyList<string?> parts)
+    {
+        var label = new StringBuilder();
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (i > 0) label.Append(" · ");
+            label.Append(parts[i] ?? "(none)");
+        }
+        return label.ToString();
     }
 
     /// <summary>The id of a composite — the same function for a group read now and one restored from disk.</summary>

@@ -768,6 +768,55 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A group whose key holds a value longer than 256 characters, tracked before such a value was
+    /// cut — under the id of its whole key, as a store an earlier build wrote holds it — is closed
+    /// once by the first check after the upgrade, "group key shortened", so the incident a receiver
+    /// holds open under that id is closed. The group goes on under the id of its cut key, announced
+    /// anew; the old row leaves the store, and the next restart closes nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_group_tracked_under_a_long_key_written_whole_is_closed_once_and_goes_on_under_its_cut_key()
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule("long-key", 3));
+        string oldId = AlertGroup.IdOf(service);
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], AlertState.Firing, 5,
+                PendingSince: null, LastFiredAt: _t0, EvaluatedAt: _t0, FiringSince: _t0, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        var restored = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((oldId, AlertState.Firing), (restored.Id, restored.State));
+        Assert.Equal(219, restored.Label.Length);   // shown cut, as the group is from now on
+
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        string newId = AlertGroup.Of([service]).Id;
+        var sent = _sent.ToArray();
+        Assert.Equal(2, sent.Length);
+        var closed = Assert.Single(sent[0].Groups);
+        Assert.Equal((AlertState.Ok, oldId, "group key shortened"), (sent[0].State, closed.Id, closed.Note));
+        var fired = Assert.Single(sent[1].Groups);
+        Assert.Equal((AlertState.Firing, newId), (sent[1].State, fired.Id));
+        Assert.Equal(closed.Label, fired.Label);
+
+        var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((newId, AlertState.Firing), (group.Id, group.State));
+        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+
+        _sent.Clear();
+        var again = NewEvaluator();
+        _more.Add(again);
+        await again.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Empty(_sent);
+        Assert.Equal(newId, Assert.Single(again.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+    }
+
+    /// <summary>
     /// A read that ran out of its budget is partial, and a partial count is a floor: it may keep a
     /// "≥" group firing, never resolve it. Here the second check reads nothing at all — every group
     /// absent, a 0 that would have resolved them — and the groups stay as they were.
@@ -1093,6 +1142,33 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
         Assert.Equal((AlertState.Ok, DateTimeOffset.MinValue), (StateOf(rule).State, StateOf(rule).EvaluatedAt));
         Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(1)), StateOf(rule).Skipped);   // and says so
+    }
+
+    /// <summary>
+    /// A rule by its smallest count decides nothing on a read cut short: the group with the fewest
+    /// events is the one a read is least likely to reach, so the groups it reached prove no recovery.
+    /// Here the read stops at the aggregation's cap on distinct groups — 10 000 services of two
+    /// errors each, newer than the one error of "auth", which a newest-first read never reaches — and
+    /// the rule stays firing, where the smallest count read (2, not below 2) would have resolved it.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_by_its_smallest_count_decides_nothing_on_a_read_that_missed_groups()
+    {
+        Write(_t0, "auth", 1);
+        var rule = Save(SplitRule("fewest", 2, b =>
+        {
+            b.PerGroup = false; b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Count }; b.Comparator = AlertComparator.LessThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Assert.Equal((AlertState.Firing, 1d), (StateOf(rule).State, StateOf(rule).LastValue));
+        _sent.Clear();
+
+        for (int i = 0; i < AggregationParser.MaxGroups; i++) Write(_t0.AddMinutes(2).AddMilliseconds(i), $"svc-{i}", 2);
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+
+        Assert.Equal((AlertState.Firing, 1d), (StateOf(rule).State, StateOf(rule).LastValue));
+        Assert.Empty(_sent);
+        Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(3)), StateOf(rule).Skipped);
     }
 
     /// <summary>

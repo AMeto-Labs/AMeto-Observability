@@ -155,9 +155,19 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         {
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
             var group = AlertGroup.Of(row.Key);
-            if (group.Id != row.GroupId) continue;   // a key that no longer hashes to its id: not ours to trust
+            bool retired = false;
+            if (group.Id != row.GroupId)
+            {
+                // A row written before a key's long part was cut: the reading names the group by
+                // another id now. It is kept under the id it was tracked by, for the first check to
+                // close (EvaluateGroups) — any other key that does not hash to its id is not ours to trust.
+                if (AlertGroup.WrittenWhole(row.Key, row.GroupId) is not { } before) continue;
+                group = before;
+                retired = true;
+            }
             rg.Groups[group.Id] = new GroupState(group)
             {
+                Retired = retired,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,

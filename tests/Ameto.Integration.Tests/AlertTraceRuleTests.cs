@@ -909,17 +909,18 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
     /// <summary>
     /// A metric rule's groups belong to the rule as the engine reads it: an edit it does not read —
-    /// a quantile kept on a rule that is not a quantile, the aggregation's letter case — closes
-    /// nothing; another aggregation, or another quantile of a quantile rule, closes them.
+    /// a quantile kept on a rule that is not a quantile, the aggregation's letter case, the metric
+    /// name's (the engine finds a metric by its name in any case) — closes nothing; another
+    /// aggregation, or another quantile of a quantile rule, closes them.
     /// </summary>
     [Fact]
     public async Task A_metric_rules_groups_stay_through_an_edit_the_engine_does_not_read_and_close_on_one_it_does()
     {
         _metrics.Series = [Series(90, ("route", "/b"))];
         var rule = MetricRule("edit");
-        AlertRule Edited(string aggregation, double? quantile) => Save(new AlertRule
+        AlertRule Edited(string aggregation, double? quantile, string? metric = null) => Save(new AlertRule
         {
-            Id = rule.Id, Name = rule.Name, Source = AlertSource.Metric, Metric = rule.Metric, Aggregation = aggregation, Quantile = quantile,
+            Id = rule.Id, Name = rule.Name, Source = AlertSource.Metric, Metric = metric ?? rule.Metric, Aggregation = aggregation, Quantile = quantile,
             GroupBy = rule.GroupBy, PerGroup = true, Labels = rule.Labels, Threshold = rule.Threshold,
             Window = rule.Window, For = rule.For, Cooldown = rule.Cooldown,
         });
@@ -928,6 +929,11 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         _sent.Clear();
         Edited("MAX", 0.99);
+        await Check();
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, Assert.Single(State("edit").Groups!).State);
+
+        Edited("MAX", 0.99, metric: "HTTP_Latency");
         await Check();
         Assert.Empty(_sent);
         Assert.Equal(AlertState.Firing, Assert.Single(State("edit").Groups!).State);

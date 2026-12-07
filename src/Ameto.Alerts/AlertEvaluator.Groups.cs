@@ -51,9 +51,10 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// The rule's definition as far as its groups are concerned — what it reads, what it computes
     /// and what it groups by: a log rule's filter, measure and keys; a TraceQL rule's filter, measure
-    /// and keys; a metric rule's metric, aggregation (and its quantile, for a quantile — the engine reads
-    /// it for no other), label filter and keys, as the engine reads them. Groups tracked under one
-    /// definition mean nothing under another (see <see cref="EvaluateGroups"/>).
+    /// and keys; a metric rule's metric (in any case: the engine finds a metric by its name in any
+    /// case), aggregation (and its quantile, for a quantile — the engine reads it for no other),
+    /// label filter and keys, as the engine reads them. Groups tracked under one definition mean
+    /// nothing under another (see <see cref="EvaluateGroups"/>).
     /// </summary>
     private static string GroupDefinition(AlertRule rule)
     {
@@ -62,7 +63,7 @@ public sealed partial class AlertEvaluator
         return rule.Source switch
         {
             AlertSource.Metric => string.Join('\u0001',
-                "metric", rule.Metric ?? "", AggregationOf(rule).ToString(),
+                "metric", (rule.Metric ?? "").ToUpperInvariant(), AggregationOf(rule).ToString(),
                 AggregationOf(rule) == Ameto.Metrics.MetricAggregation.Quantile
                     ? rule.Quantile?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "" : "",
                 string.Join('\u0002', (rule.Labels ?? []).OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => l.Key + "=" + l.Value)),
@@ -158,10 +159,11 @@ public sealed partial class AlertEvaluator
         if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
         if (!reading.Partial) return worst;
 
-        // A sample's smallest count is no floor on the window's smallest: the group with the fewest
-        // spans is the one least likely to be among the newest, so the group that would be worst
-        // under "<" may be the one the sample missed — and no recovery is proven by the rest.
-        if (reading.Sampled && isCount && !rule.FiresAbove && rule.GroupBy is { Length: > 0 }) return double.NaN;
+        // The smallest count a partial read holds is no floor on the window's smallest — a span read
+        // that stopped at its limit, or a log read cut short: the group with the fewest events is the
+        // one least likely to be among those read, so the group that would be worst under "<" may be
+        // the one the read missed, and no recovery is proven by the rest.
+        if (isCount && !rule.FiresAbove && rule.GroupBy is { Length: > 0 }) return double.NaN;
         return UsableOnPartial(rule, reading, isCount, worst) ? worst : double.NaN;
     }
 
@@ -213,6 +215,11 @@ public sealed partial class AlertEvaluator
     {
         public AlertGroup     Group { get; } = group;
         public MutableState   State { get; init; } = new();
+        /// <summary>
+        /// Restored from a row written before a key's long part was cut (<see cref="AlertGroup.WrittenWhole"/>):
+        /// tracked under an id the reading no longer gives. The first check closes it.
+        /// </summary>
+        public bool           Retired { get; init; }
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
@@ -235,6 +242,13 @@ public sealed partial class AlertEvaluator
 
     /// <summary>The note a group's resolve carries when it ended because the rule did, not its value.</summary>
     private const string RuleChanged = "rule changed";
+
+    /// <summary>
+    /// The note a group's resolve carries when its key had a part longer than
+    /// <see cref="AlertGroup.MaxPartLength"/>, written whole before such a part was cut: the group
+    /// goes on under the id of its cut key, and this closes the one it was tracked by.
+    /// </summary>
+    private const string KeyShortened = "group key shortened";
 
     /// <summary>
     /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
@@ -381,6 +395,9 @@ public sealed partial class AlertEvaluator
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
+    /// <item><b>A group under the id of a key written whole</b> (<see cref="GroupState.Retired"/>):
+    /// closed the same way — "group key shortened" — and forgotten; the reading admits the group
+    /// again under the id of its cut key.</item>
     /// </list>
     /// </summary>
     private static GroupStep EvaluateGroups(
@@ -397,6 +414,12 @@ public sealed partial class AlertEvaluator
             step.Forgotten.AddRange(rg.Groups.Keys);
             rg.Groups.Clear();
             rg.Definition = definition;
+        }
+        foreach (var gs in rg.Groups.Values.Where(static g => g.Retired).ToList())
+        {
+            if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, KeyShortened));
+            rg.Groups.Remove(gs.Group.Id);
+            step.Forgotten.Add(gs.Group.Id);
         }
         rg.EvaluatedAt = now;
 
