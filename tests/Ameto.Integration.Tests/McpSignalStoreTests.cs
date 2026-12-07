@@ -146,18 +146,24 @@ public sealed class McpSignalStoreTests : IDisposable
         Assert.Equal(["logs_context"], snapshot.Settings.DisabledTools);
         Assert.Equal(DateTimeOffset.Parse("2026-11-01T00:00:00Z", CultureInfo.InvariantCulture), store.SecretCreatedAt);
 
-        // A rule that hides applies to every signal; a keep to logs alone; one on @name to traces.
+        // A rule that hides applies to every signal; a keep to logs alone. By its action, not its
+        // field: the rule on @name was one for logs too.
         var rules = snapshot.Rules.ToDictionary(static r => r.Id);
         Assert.Equal(5, rules.Count);   // an upgrade adds no rule: the pack is a new installation's
         Assert.Equal(McpSignals.All,    rules["r-hash"].Signals);
         Assert.Equal(McpSignals.All,    rules["r-remove"].Signals);
         Assert.Equal(McpSignals.All,    rules["r-last4"].Signals);
         Assert.Equal(McpSignals.Logs,   rules["r-keep"].Signals);
-        Assert.Equal(McpSignals.Traces, rules["r-name"].Signals);
+        Assert.Equal(McpSignals.All,    rules["r-name"].Signals);
 
         // So a keep written for a log property opens nothing of a span: Strict hides the attribute.
         Assert.True(snapshot.Policy(McpMaskingMode.Strict, McpSignals.Traces).HidesField("Pan", []));
         Assert.False(snapshot.Policy(McpMaskingMode.Strict, McpSignals.Logs).HidesField("Pan", []));
+
+        // And the rule on @name still hides the log property stored under that name, as it did
+        // there — CLEF takes such a key as a property — and in a span, the span's name.
+        Assert.True(snapshot.Policy(McpMaskingMode.Standard, McpSignals.Logs).HidesField("@name", []));
+        Assert.True(snapshot.Policy(McpMaskingMode.Standard, McpSignals.Traces).HidesField(McpMaskRule.SpanName, []));
     }
 
     [Fact]

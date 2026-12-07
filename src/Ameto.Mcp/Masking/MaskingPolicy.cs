@@ -216,8 +216,12 @@ public sealed class MaskingPolicy
         _vault     = vault;
 
         var mine = rules.Where(r => !string.IsNullOrWhiteSpace(r.Field) && (r.Signals & signal) != 0).ToList();
-        _rules     = [.. mine.Where(static r => !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
-        _nameRules = signal == McpSignals.Traces
+        // In a span, @name is the span's name, which no attribute's path spells (AttributePath).
+        // Anywhere else it is the path of a property stored under that name, as it always was:
+        // a rule on it an earlier build wrote for logs keeps hiding that property.
+        bool spans = signal == McpSignals.Traces;
+        _rules     = [.. mine.Where(r => !spans || !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
+        _nameRules = spans
             ? [.. mine.Where(static r => McpMaskRule.IsSpanName(r.Field)).Select(ToRule)]
             : [];
         _serviceKinds = [null, .. _rules.Concat(_nameRules).SelectMany(static r => r.Services).Distinct(StringComparer.OrdinalIgnoreCase)];

@@ -582,8 +582,11 @@ public sealed class McpStore
                     Field    = field,
                     Services = List(services),
                     Action   = action,
-                    Signals  = McpMaskRule.IsSpanName(field) ? McpSignals.Traces
-                             : signals == McpSignals.None ? McpMaskRule.DefaultSignals(action, field) : signals,
+                    // A row with no signals of this build's was a rule for logs, and keeps the
+                    // signals of its action — the field is not asked: a rule on @name the
+                    // earlier build wrote hid the log property stored under that name, and still
+                    // does. Only a rule made here on @name is for traces alone (UpsertRule).
+                    Signals  = signals != McpSignals.None ? signals : McpMaskRule.DefaultSignals(action),
                 });
             }
         }

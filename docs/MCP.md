@@ -428,8 +428,12 @@ names none gets those of its kind:
 | `keep` | `logs` alone: a `keep` written for a log property must not send a span attribute of the same name as stored, in Strict mode least of all |
 | on `@name` | `traces`, whatever it does and whatever it is given |
 
-So it is with every rule made before rules had signals: on an upgrade a hiding rule starts to hide
-in spans too, and a `keep` stays a `keep` for logs. A `PUT` of a rule replaces it whole, so one
+So it is with every rule made before rules had signals, by its action alone: on an upgrade a
+hiding rule starts to hide in spans too, and a `keep` stays a `keep` for logs. A rule on `@name`
+among them was a rule for logs as well — for the property stored under that name, which CLEF
+takes as a property like any other — and stays one, so in logs it goes on hiding that property;
+in spans, a hiding one hides the span's name. Only a rule made since on `@name` is for traces
+alone; saved again, an earlier one becomes such a rule. A `PUT` of a rule replaces it whole, so one
 that leaves `signals` out is given those of its kind again. Metrics have no tools yet; a rule for
 them waits for the tools.
 
@@ -718,10 +722,11 @@ write the record of a call that was never made. Nothing is dropped; the name say
 **Upgrading to the build with trace tools** changes nothing a profile can do by itself. A profile
 keeps its list of tools — the log tools — and is offered a trace tool only when an admin switches
 it on. The rules keep their fields, services and actions, and are read with the signals of their
-kind ([Signals](#signals)): a `hash`, `remove` or `keepLast4` hides in spans as well; a `keep`
+action ([Signals](#signals)): a `hash`, `remove` or `keepLast4` hides in spans as well; a `keep`
 stays a `keep` for logs, so a profile in Strict mode is not shown a span attribute by a rule written
-for a log property. No rule is added: the personal-data pack is a new installation's. The server's
-name for clients is `Ameto` (it was `Ameto logs`).
+for a log property. A rule on `@name` goes on hiding the log property of that name. No rule is
+added: the personal-data pack is a new installation's. The server's name for clients is `Ameto`
+(it was `Ameto logs`).
 
 **Rolling back to the build before** keeps every log rule as it was. The rules that apply to logs
 — alone or with other signals — are kept where that build reads them, and it reads them as rules
@@ -735,7 +740,7 @@ ordinary events, and trace calls stay in it. Three things to know:
   `PUT /api/mcp/profiles/{id}` with `tools` — before rolling back, or with that build's API after.
 - A rule that build edits — its field, its services or its action — loses the signals it was
   given: when this build is back, it reads the rule as one that names none, with the signals of
-  its kind. A `keep` edited there is a `keep` for logs alone. A rule that build adds names none
+  its action. A `keep` edited there is a `keep` for logs alone. A rule that build adds names none
   either.
 - The personal-data pack of a new installation is rules like any other: that build reads them as
   rules for logs, where they hide `user.*`, `url.full` and the rest in log events as well.
