@@ -82,6 +82,16 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         Assert.Equal(["traces", "metrics"],         await PutAsync(new { field = "settings.traced.renamed", action = "keep" }));
         Assert.Equal(["logs", "traces", "metrics"], await PutAsync(new { field = "settings.traced", action = "hash" }));
         Assert.Equal(["logs"],                       await PutAsync(new { field = "settings.traced", action = "keep" }));
+
+        // Moved onto the span's name with the signals it has on its field, it is refused as any
+        // rule on @name that claims logs: only a rule an earlier build wrote on @name is sent back
+        // with such signals, as GET gave them.
+        using (var moved = await admin.PutAsJsonAsync($"/api/mcp/rules/{id}", new { field = "@name", action = "keep", signals = new[] { "logs" } }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, moved.StatusCode);
+            Assert.Contains("applies to traces only", (await moved.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+        }
+
         Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep", signals = new[] { "traces" } }));
         Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep" }));
 
@@ -152,6 +162,7 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         var span  = McpTraceTesting.NewSpanId();
         McpTraceTesting.Write(host, new McpTraceTesting.Span(trace, span, service, "GET /invoice/42", McpTraceTesting.Ago(TimeSpan.FromMinutes(2)))
         {
+            Kind = SpanKind.Client, Status = SpanStatusCode.Error, Duration = 37 * McpTraceTesting.Ms,
             Attributes = [("preview.account", "acct-77-value"), ("preview.contact", "anna@example.com"), ("preview.plain", "plain-value"),
                           ("preview.count", 7L), ("preview.password", "hunter2")],
         });
@@ -168,6 +179,8 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         static JsonElement Attribute(JsonElement preview, string key) =>
             preview.GetProperty("attributes").EnumerateArray().Single(a => a.GetProperty("key").GetString() == key);
         static string[] By(JsonElement element) => [.. element.GetProperty("by").EnumerateArray().Select(static b => b.GetString()!)];
+        var stored = (await admin.GetFromJsonAsync<JsonElement>($"/api/traces/{trace}")).EnumerateArray()
+                                                                                    .Single(s => s.GetProperty("spanId").GetString() == span.ToString());
 
         // Found by a TraceQL query, as Settings asks it; and by its ids.
         foreach (object body in (object[])[
@@ -179,6 +192,12 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
             Assert.False(preview.GetProperty("partial").GetBoolean(), preview.ToString());
             Assert.Equal(trace.ToString(), preview.GetProperty("traceId").GetString());
             Assert.Equal(span.ToString(), preview.GetProperty("spanId").GetString());
+
+            // What tells the span apart in its trace while its name is hidden, as the traces API gives it.
+            Assert.Equal("Client", preview.GetProperty("kind").GetString());
+            Assert.Equal(37 * McpTraceTesting.Ms, preview.GetProperty("durationNanos").GetInt64());
+            foreach (string field in (string[])["startTimeUnixNano", "durationNanos", "kind", "status"])
+                Assert.Equal(stored.GetProperty(field).GetRawText(), preview.GetProperty(field).GetRawText());
 
             var name = preview.GetProperty("name");
             Assert.Equal("GET /invoice/42", name.GetProperty("stored").GetString());
@@ -220,6 +239,13 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
 
         using var metrics = await admin.PostAsJsonAsync("/api/mcp/preview", new { signal = "metrics" });
         Assert.Equal(HttpStatusCode.BadRequest, metrics.StatusCode);
+
+        // A query that does not parse: refused in the parser's own words, as Settings shows them.
+        using var unparsable = await admin.PostAsJsonAsync("/api/mcp/preview", new { signal = "traces", query = "{ duration > \"2s\" }" });
+        Assert.Equal(HttpStatusCode.BadRequest, unparsable.StatusCode);
+        var refusal = await unparsable.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Invalid TraceQL: duration requires a number or duration literal", refusal.GetProperty("error").GetString());
+        Assert.Equal("query", refusal.GetProperty("field").GetString());
     }
 
     [Fact]

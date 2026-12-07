@@ -196,13 +196,50 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         await using var listening = client.RegisterNotificationHandler(
             ModelContextProtocol.Protocol.NotificationMethods.ToolListChangedNotification,
             (_, _) => { told.TrySetResult(); return default; });
-        Assert.Equal(5, (await client.ListToolsAsync()).Count);   // the server meets the session on its first request
+        Assert.Equal(5, (await client.ListToolsAsync()).Count);
+
+        // What a busy server does at any moment: a garbage collection between the client's last
+        // request and the change. The session was once held, weakly, by the server object that
+        // request was handed, which is the request's own: a collection here lost the session, and
+        // the client was never told — which a full run of the suite hit now and then.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
 
         string name = NewName("announced");
         await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { profile } });
 
+        // The notification comes at once or never; the bound only ends a test that would hang.
         await told.Task.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Contains(await client.ListToolsAsync(), t => t.Name == name);
+    }
+
+    [Fact]
+    public async Task ASession_IsHeldFromItsHandshake_UntilItEnds()
+    {
+        var admin = await _host.AdminAsync();
+        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "held" });
+        var sessions = _host.Services.GetRequiredService<McpSessions>();
+
+        var client = await McpTesting.ConnectAsync(_host, key, McpTesting.Handshake);
+        string id = client.SessionId!;
+        Assert.True(sessions.Holds(id));   // from `initialize` on, before any other request
+
+        // Held while it runs, and let go when it ends: what is told of a change is the sessions
+        // there are, not every one there ever was.
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action<string> onReleased = ended => { if (ended == id) released.TrySetResult(); };
+        sessions.Released += onReleased;
+        try
+        {
+            await client.DisposeAsync();   // DELETE: the client ends its session
+            if (sessions.Holds(id)) await released.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            sessions.Released -= onReleased;
+        }
+        Assert.False(sessions.Holds(id));
     }
 
     [Fact]
@@ -406,11 +443,58 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
             var plain = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools")).GetProperty("published").EnumerateArray()
                                                                                      .Where(t => t.GetProperty("id").GetString() != older.Id);
             Assert.All(plain, static t => Assert.False(t.GetProperty("sharesBuiltInName").GetBoolean()));
+
+            // Renamed, the tool no longer has the name the earlier build's record gives. The record
+            // is then in `calls` alone — not the tool's, and not the built-in tool's whose name it
+            // is now: that build had no trace tools. A record by the name of a tool that build had
+            // built in, a log tool, is that tool's.
+            using (var renamed = await admin.PutAsJsonAsync($"/api/mcp/tools/{older.Id}", new
+            {
+                name = "older_checkout_errors", description = "Checkout errors.", filter = $"@service = '{service}' and @l = 'Error'",
+                published = true, profiles = new[] { granted },
+            }))
+                Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+            _host.Services.GetRequiredService<McpAudit>().Record(
+                store.Current.FindProfile(granted)!, "logs_search", "{}", new ToolResult { Text = "" }, TimeSpan.Zero, client: null);
+            var usedRenamed = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+            Assert.Equal(1, Used(usedRenamed, "published", older.Id));
+            Assert.Equal(Used(used, "builtIn", "traces_search"), Used(usedRenamed, "builtIn", "traces_search"));
+            Assert.Equal(Used(usedLater, "calls", "traces_search"), Used(usedRenamed, "calls", "traces_search"));
+            Assert.Equal(1, Used(usedRenamed, "builtIn", "logs_search") - Used(usedLater, "builtIn", "logs_search"));
         }
         finally
         {
             store.DeleteTool(older.Id);
         }
+    }
+
+    [Fact]
+    public async Task ACallToANameNoToolHad_IsRecordedSo_AndIsNotCountedForAToolPublishedUnderThatNameLater()
+    {
+        var admin = await _host.AdminAsync();
+        var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = "asks for what is not there" });
+        string name = NewName("not_there_yet");
+        await using (var client = await McpTesting.ConnectAsync(_host, key))
+        {
+            var (answer, error) = await McpTesting.CallAsync(client, name, Args());
+            Assert.True(error, answer);
+            Assert.Contains("is not offered to this profile", answer);
+        }
+
+        // The record says no tool had the name: neither a published tool's call nor a built-in one's.
+        var call = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profile}")).GetProperty("calls").EnumerateArray());
+        Assert.Equal(name, call.GetProperty("tool").GetString());
+        Assert.Equal(JsonValueKind.Null, call.GetProperty("toolId").ValueKind);
+        Assert.False(call.GetProperty("builtIn").GetBoolean());
+
+        // A tool published under the name since is not counted the call made before it was; the
+        // name alone still counts it, as an earlier build counted every call.
+        var saved = await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { profile } });
+        string id = saved.GetProperty("id").GetString()!;
+        var usage = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+        Assert.False(usage.GetProperty("published").TryGetProperty(id, out var counted), $"counted for the tool: {counted}");
+        Assert.False(usage.GetProperty("published").TryGetProperty(McpAudit.NoTool, out _));
+        Assert.Equal(1, usage.GetProperty("calls").GetProperty(name).GetInt64());
     }
 
     [Fact]

@@ -23,7 +23,7 @@ namespace Ameto.Mcp;
 /// </summary>
 internal sealed class McpToolHost(
     McpStore store, LogTools tools, TraceTools traces, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
-    StorageEngine storage, McpSessions sessions, ILogger<McpToolHost> logger)
+    StorageEngine storage, ILogger<McpToolHost> logger)
 {
     /// <summary>
     /// The signals this server keeps, and so the ones a built-in tool may be offered for: logs
@@ -128,7 +128,6 @@ internal sealed class McpToolHost(
 
     public ValueTask<ListToolsResult> ListAsync(RequestContext<ListToolsRequestParams> request, CancellationToken ct)
     {
-        sessions.Track(request.Server);
         var snapshot = store.Current;
         var profile  = ProfileOf(request.User, snapshot);
         var list = new List<Tool>();
@@ -152,7 +151,6 @@ internal sealed class McpToolHost(
 
     public async ValueTask<CallToolResult> CallAsync(RequestContext<CallToolRequestParams> request, CancellationToken ct)
     {
-        sessions.Track(request.Server);
         var snapshot = store.Current;
         var profile  = ProfileOf(request.User, snapshot);
         string name  = request.Params?.Name ?? "";
@@ -215,10 +213,11 @@ internal sealed class McpToolHost(
     /// <summary>
     /// Which tool a call by <paramref name="name"/> was to, as the record keeps it: the published
     /// tool the profile was granted under that name, else the built-in tool of that name, else a
-    /// published one the profile was not granted. Null for a name no tool has.
+    /// published one the profile was not granted, else <see cref="McpAudit.NoTool"/> — never
+    /// nothing, which is a record an earlier build wrote.
     /// </summary>
-    internal static string? ToolIdOf(string name, McpPublishedTool? published, McpSnapshot snapshot) =>
-        published?.Id ?? (BuiltInTools.Find(name) is not null ? McpAudit.BuiltInTool : snapshot.FindTool(name)?.Id);
+    internal static string ToolIdOf(string name, McpPublishedTool? published, McpSnapshot snapshot) =>
+        published?.Id ?? (BuiltInTools.Find(name) is not null ? McpAudit.BuiltInTool : snapshot.FindTool(name)?.Id ?? McpAudit.NoTool);
 
     /// <summary>Who called: the client's name and version as it gives them, and the protocol revision it speaks.</summary>
     private static string? ClientOf(McpServer? server)
@@ -347,43 +346,54 @@ internal sealed class McpToolHost(
 /// on the 2026-07-28 revision has none: its list carries a time to live instead, and it asks
 /// again when that runs out.</para>
 ///
-/// <para>Sessions are held weakly — this registry must not be what keeps an ended session's
-/// server alive — and a notification that cannot be delivered removes its session from it.</para>
+/// <para>A session is held here from its <c>initialize</c> to its end, by the server the SDK runs
+/// it with (<see cref="RunAsync"/>). Not by the server a request is handed: that one is the
+/// request's own, and nothing keeps it once the request is answered — a registry that held the
+/// first one a session's requests were handed, weakly, lost the session at the first garbage
+/// collection after that request, and its client missed the changes that followed.</para>
 /// </summary>
 internal sealed class McpSessions
 {
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, WeakReference<McpServer>> _sessions =
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, McpServer> _sessions =
         new(StringComparer.Ordinal);
 
     public McpSessions(McpStore store) => store.ToolListsChanged += NotifyAll;
 
-    /// <summary>Remembers the session a request came on; a request without one is not tracked.</summary>
-    public void Track(McpServer? server)
+    /// <summary>
+    /// Runs one session, and holds it while it runs. A request of the 2026-07-28 revision is run
+    /// here too, once per request, and has no session to hold.
+    /// </summary>
+    public async Task RunAsync(McpServer server, CancellationToken ct)
     {
-        if (server?.SessionId is not { } id || _sessions.ContainsKey(id)) return;
-        if (_sessions.Count >= SweepAt) Sweep();
-        _sessions[id] = new WeakReference<McpServer>(server);
-    }
-
-    /// <summary>Entries past which the sessions that have ended are dropped before another is added.</summary>
-    private const int SweepAt = 512;
-
-    private void Sweep()
-    {
-        foreach (var (id, reference) in _sessions)
-            if (!reference.TryGetTarget(out _)) _sessions.TryRemove(id, out _);
-    }
-
-    private void NotifyAll()
-    {
-        foreach (var (id, reference) in _sessions)
+        if (server.SessionId is not { } id)
         {
-            if (reference.TryGetTarget(out var server)) _ = NotifyAsync(id, server);
-            else _sessions.TryRemove(id, out _);
+            await server.RunAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        _sessions[id] = server;
+        try
+        {
+            await server.RunAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_sessions.TryRemove(new KeyValuePair<string, McpServer>(id, server))) Released?.Invoke(id);
         }
     }
 
-    private async Task NotifyAsync(string id, McpServer server)
+    /// <summary>Whether the session of this id is held: for the tests.</summary>
+    internal bool Holds(string sessionId) => _sessions.ContainsKey(sessionId);
+
+    /// <summary>Raised with a session's id once it has ended and is held no more: for the tests.</summary>
+    internal event Action<string>? Released;
+
+    private void NotifyAll()
+    {
+        foreach (var (_, server) in _sessions) _ = NotifyAsync(server);
+    }
+
+    private static async Task NotifyAsync(McpServer server)
     {
         try
         {
@@ -392,8 +402,9 @@ internal sealed class McpSessions
         }
         catch (Exception)
         {
-            // The session has ended, or its client is not listening: it will list again when it reconnects.
-            _sessions.TryRemove(id, out _);
+            // The session is ending, or its client does not read what it is sent: it lists again
+            // when it reconnects. It stays held until it ends, so a client slow this once is told
+            // of the next change.
         }
     }
 }

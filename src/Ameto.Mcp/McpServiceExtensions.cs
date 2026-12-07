@@ -139,6 +139,16 @@ public static class McpServiceExtensions
                             options.ServerInstructions = context.RequestServices.GetRequiredService<McpToolHost>().InstructionsFor(profile, snapshot);
                         return Task.CompletedTask;
                     };
+
+                    // A session is held from its `initialize` to its end by the server it runs
+                    // with, which is what its client is told of a changed tool list through. This
+                    // hook is the one place the SDK hands out a session's own server: a request
+                    // is handed one of its own, gone once the request is answered. The SDK marks
+                    // it experimental; should it change, the build says so here.
+#pragma warning disable MCPEXP002
+                    transport.RunSessionHandler = static (context, server, ct) =>
+                        context.RequestServices.GetRequiredService<McpSessions>().RunAsync(server, ct);
+#pragma warning restore MCPEXP002
                 })
                 .WithListToolsHandler(static (request, ct) =>
                     Host(request).ListAsync(request, ct))

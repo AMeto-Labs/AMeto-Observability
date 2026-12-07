@@ -66,6 +66,12 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
     /// </summary>
     public const string BuiltInTool = "built-in";
 
+    /// <summary>
+    /// The <see cref="Fields.ToolId"/> of a call to a name no tool had: not read by its name, so
+    /// that a tool published under that name later is not counted the calls made before it was.
+    /// </summary>
+    public const string NoTool = "none";
+
     /// <summary>A refusal's kind as the record spells it.</summary>
     public static string NameOf(RefusalKind kind) => kind switch
     {
@@ -99,7 +105,7 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
     /// refusal is stamped with <paramref name="at"/>, the instant its minute was counted by, so
     /// that the records of one minute's refusals are the records of one minute — which is what
     /// the summary adds them up by. <paramref name="toolId"/> is which tool of that name the call
-    /// was to (<see cref="BuiltInTool"/> or a published tool's id), when the name is one.
+    /// was to: <see cref="BuiltInTool"/>, a published tool's id, or <see cref="NoTool"/>.
     /// </summary>
     public void Record(
         McpProfile profile, string tool, string argumentsJson, ToolResult result, TimeSpan elapsed, string? client,

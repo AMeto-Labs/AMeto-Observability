@@ -102,8 +102,10 @@ public sealed class McpTraceGuardTests
     public void TheEngineIsHintedTheCallsServiceOrTheScopes_NeverOneTheFilterNames()
     {
         // The engine reads the first `service =` of the && chain through that service's index. A
-        // filter asking for B ahead of the scope would have it scan B's spans for a profile that
-        // does not see B, and B's spans would decide how long the search took and where it stopped.
+        // filter asking for B ahead of the scope would have the scan read B's spans for a profile
+        // that does not see B, and B's spans would decide where its pages stopped. The hint keeps
+        // the scan on A's; each trace it meets is still read whole, every service's spans of it,
+        // so how long a search takes is not A's spans alone (docs/MCP.md, Limits).
         var filter = TraceQLParser.Parse("{ service = \"B\" }");
         var one    = new McpProfile { Id = "p", Name = "one", KeyHash = "k", Services = ["A"] };
         Assert.Equal("A", TraceQLExecutor.ExtractHints(TraceGuard.Compose(filter, one, service: null)).ServiceName);

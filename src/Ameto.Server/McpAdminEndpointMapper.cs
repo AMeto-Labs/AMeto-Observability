@@ -74,6 +74,13 @@ internal static class McpAdminEndpointMapper
     /// <summary>The events one page of the log preview reads: enough that the AI's own records rarely take two.</summary>
     private const int PreviewPage = 100;
 
+    /// <summary>
+    /// The built-in tools of the builds that recorded no tool id with a call: the log tools. Only
+    /// these can own such a record by its name; a built-in tool added since cannot.
+    /// </summary>
+    private static readonly string[] EarlierBuiltInTools =
+        [BuiltInTools.Overview, BuiltInTools.Search, BuiltInTools.Aggregate, BuiltInTools.Context, BuiltInTools.Fields];
+
     public static void MapMcpAdminEndpoints(this WebApplication app)
     {
         var read  = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyManager);
@@ -207,16 +214,17 @@ internal static class McpAdminEndpointMapper
 
         // A new rule without `signals` gets McpMaskRule.DefaultSignals; a PUT without them keeps the
         // rule's own while its action stays, and gives those of the new kind when it changes — a
-        // keep for traces saved again must not become a keep for logs (McpStore.UpsertRule).
+        // keep for traces saved again must not become a keep for logs (McpStore.UpsertRule). A rule
+        // on @name sent back with the signals GET gave it is saved as one sent without them.
         write.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
-            ToRule(body, out var action, out var signals) is { } invalid
+            ToRule(body, existing: null, out var action, out var signals) is { } invalid
                 ? invalid
                 : Results.Ok(RuleDto(store.UpsertRule(null, body.Field!, body.Services, action, signals))));
 
         write.MapPut("/rules/{id}", (string id, McpRuleRequest body, McpStore store) =>
         {
-            if (!store.Current.Rules.Any(r => r.Id == id)) return Results.NotFound();
-            return ToRule(body, out var action, out var signals) is { } invalid
+            if (store.Current.Rules.FirstOrDefault(r => r.Id == id) is not { } existing) return Results.NotFound();
+            return ToRule(body, existing, out var action, out var signals) is { } invalid
                 ? invalid
                 : Results.Ok(RuleDto(store.UpsertRule(id, body.Field!, body.Services, action, signals)));
         });
@@ -334,13 +342,20 @@ internal static class McpAdminEndpointMapper
                     switch (row.Key[1])
                     {
                         case McpAudit.BuiltInTool: Add(builtIn, name, calls); break;
+                        // A name no tool had: no tool's call, whatever tool has the name since.
+                        case McpAudit.NoTool:      break;
                         case { } id:               Add(published, id, calls); break;
-                        // Written by an earlier build, which kept no id: read by the name, as that
-                        // build read it. A name was then never both a built-in and a published
-                        // tool, and a published tool keeps the name it was saved under.
+                        // Written by an earlier build, which kept no id — this one always writes
+                        // one: read by the name, as that build read it. A name was then never both
+                        // a built-in and a published tool, so a record by the name of one of ITS
+                        // built-in tools is a call to that tool, and any other a call to a
+                        // published one — counted for the tool that has the name now, if one does.
+                        // A published tool can be renamed (PUT /tools/{id}) or deleted, and a
+                        // built-in tool may since have taken the name it had (the traces_* tools):
+                        // such a record is in `calls` alone.
                         default:
-                            if (snapshot.FindTool(name) is { } tool) Add(published, tool.Id, calls);
-                            else if (BuiltInTools.Find(name) is not null) Add(builtIn, name, calls);
+                            if (EarlierBuiltInTools.Contains(name)) Add(builtIn, name, calls);
+                            else if (snapshot.FindTool(name) is { } tool) Add(published, tool.Id, calls);
                             break;
                     }
                 }
@@ -381,10 +396,23 @@ internal static class McpAdminEndpointMapper
             MaskingPolicy policy = asProfile is not null ? snapshot.PolicyFor(asProfile)
                                  : strict ? snapshot.Strict : snapshot.Standard;
 
-            if (!string.IsNullOrWhiteSpace(body.Filter))
+            string? filter = string.IsNullOrWhiteSpace(body.Filter) ? null : body.Filter;
+            if (filter is not null)
             {
-                try { CompiledFilter.Compile(body.Filter); }
+                try { CompiledFilter.Compile(filter); }
                 catch (Exception e) { return Results.BadRequest(new { error = $"Invalid filter: {e.Message}", field = "filter" }); }
+            }
+            // As a profile, an event its answers could hold: of a service it reads. Read under the
+            // scope its tools run under, so that only those services are read; a filter the scope
+            // cannot be written into is read as given, and each event judged as it comes.
+            if (asProfile is not null)
+            {
+                try
+                {
+                    var node = filter is null ? null : FilterParser.Parse(filter);
+                    filter = FilterGuard.Compose(node is MatchAllNode ? null : node, asProfile);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException) { }
             }
 
             using var slot = await gate.TryEnterAsync(ctx.RequestAborted);
@@ -399,8 +427,8 @@ internal static class McpAdminEndpointMapper
             {
                 // Page by page down the day, each going on below the last event the one before it
                 // read, until an event that is not the AI's own audit trail — what nobody wants to
-                // preview a rule on — or a page the day ran out in. However many calls the AI made
-                // since the event, they cannot hide it.
+                // preview a rule on — and, as a profile, is of a service it reads; or a page the
+                // day ran out in. However many calls the AI made since the event, they cannot hide it.
                 var  from       = DateTimeOffset.UtcNow.AddDays(-1);
                 long? afterTicks = null;
                 Ameto.Core.EventId? afterId = null;
@@ -410,7 +438,7 @@ internal static class McpAdminEndpointMapper
                     LogEvent? last = null;
                     await foreach (var ev in executor.ExecuteAsync(new QueryRequest
                     {
-                        Filter              = string.IsNullOrWhiteSpace(body.Filter) ? null : body.Filter,
+                        Filter              = filter,
                         FromUtc             = from,
                         Count               = PreviewPage,
                         Direction           = QueryDirection.Backward,
@@ -421,6 +449,7 @@ internal static class McpAdminEndpointMapper
                         read++;
                         last = ev;
                         if (string.Equals(ev.ServiceName, FilterGuard.AuditService, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (asProfile is not null && !FilterGuard.InScope(asProfile, ev)) continue;
                         found = ev;
                         break;
                     }
@@ -430,6 +459,10 @@ internal static class McpAdminEndpointMapper
                 }
             }
             catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
+            // The log store's executor ends a read whose token is cancelled without a word, so a
+            // page the deadline cut reads like the day's last one: the deadline says which it was.
+            // An event found before it fell is found, whatever came after.
+            if (found is null && deadline.IsCancellationRequested && !ctx.RequestAborted.IsCancellationRequested) partial = true;
 
             var buffer = new ArrayBufferWriter<byte>(1024);
             using (var w = new Utf8JsonWriter(buffer))
@@ -535,9 +568,10 @@ internal static class McpAdminEndpointMapper
                         // Ticks pass 2^53, so the cursor travels as text.
                         afterTs   = ev.Timestamp.UtcTicks.ToString(CultureInfo.InvariantCulture),
                         tool      = Text(p, McpAudit.Fields.Tool),
-                        // Which tool of that name: a published one's id, or a built-in one. Both
-                        // null on a record an earlier build wrote, which kept only the name.
-                        toolId    = Text(p, McpAudit.Fields.ToolId) is { } id && id != McpAudit.BuiltInTool ? id : null,
+                        // Which tool of that name: a published one's id, or a built-in one; no id
+                        // and not built in for a name no tool had. Both null on a record an
+                        // earlier build wrote, which kept only the name.
+                        toolId    = Text(p, McpAudit.Fields.ToolId) is { } id && id != McpAudit.BuiltInTool && id != McpAudit.NoTool ? id : null,
                         builtIn   = Text(p, McpAudit.Fields.ToolId) is { } kept ? kept == McpAudit.BuiltInTool : (bool?)null,
                         signal    = SignalOf(p),
                         profile   = Text(p, McpAudit.Fields.Profile),
@@ -902,7 +936,11 @@ internal static class McpAdminEndpointMapper
         return null;
     }
 
-    private static IResult? ToRule(McpRuleRequest body, out MaskAction action, out McpSignals? signals)
+    /// <summary>
+    /// The rule a request describes, or why it cannot be one. <paramref name="existing"/> is the
+    /// rule a <c>PUT</c> replaces; null for a new one.
+    /// </summary>
+    private static IResult? ToRule(McpRuleRequest body, McpMaskRule? existing, out MaskAction action, out McpSignals? signals)
     {
         action  = MaskAction.Hash;
         signals = null;
@@ -921,9 +959,17 @@ internal static class McpAdminEndpointMapper
             }
             if (named == McpSignals.None) return Invalid("A rule applies to at least one of logs, traces and metrics.", "signals");
             // The span's name is a part of a span only: a rule on it that claimed logs or metrics
-            // would say in Settings what it does not do.
+            // would say in Settings what it does not do. Except the rule an earlier build wrote on
+            // @name — the path of a log property there — which GET gives with the signals of its
+            // kind, logs among them: sent back as they came, they ask for no change, and the rule
+            // is saved as one sent without signals, still hiding that log property while it hides
+            // (McpStore.SpanNameSignals). Read as "traces", they would open the property; refused,
+            // a client that sends a rule back as it got it could not save it at all.
             if (McpMaskRule.IsSpanName(body.Field) && named != McpSignals.Traces)
+            {
+                if (existing is not null && McpMaskRule.IsSpanName(existing.Field) && named == existing.Signals) return null;
                 return Invalid($"A rule on {McpMaskRule.SpanName} hides the span name, and applies to traces only.", "signals");
+            }
             signals = named;
         }
         return null;
@@ -1077,6 +1123,12 @@ internal static class McpAdminEndpointMapper
                 w.WriteString("traceId", span.TraceId.ToString());
                 w.WriteString("spanId", span.SpanId.ToString());
                 w.WriteString("service", span.ServiceName);
+                // As the traces API gives them (TraceQueryEndpointMapper.WriteSpan), and as no
+                // rule changes them: what tells the span apart in its trace while its name is hidden.
+                w.WriteNumber("startTimeUnixNano", span.StartTimeUnixNano);
+                w.WriteNumber("durationNanos", span.DurationNanos);
+                w.WriteString("kind", span.Kind.ToString());
+                w.WriteString("status", span.Status.ToString());
 
                 var nameStats = new MaskStats();
                 w.WriteStartObject("name");

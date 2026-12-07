@@ -758,6 +758,46 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         Assert.False(none.GetProperty("partial").GetBoolean(), none.ToString());
     }
 
+    [Fact]
+    public async Task Preview_AsAProfile_FindsOnlyAnEventOfAServiceItReads()
+    {
+        // The newest event of the filter is of a service the profile does not read, the one under
+        // it of a service it does. As the profile, the preview finds that one — its answers could
+        // hold no other — whether the scope can be written into the filter or not (into toLower it
+        // cannot, and each event is judged as it comes); and none for a profile that reads neither.
+        var admin = await _host.AdminAsync();
+        string seen = McpTesting.NewService(), unseen = McpTesting.NewService();
+        string batch = "Batch-" + Guid.NewGuid().ToString("N")[..8];
+        var now = DateTimeOffset.UtcNow;
+        await McpTesting.IngestAsync(admin,
+            new McpTesting.Event(seen,   "Older {Batch}") { Properties = { ["Batch"] = batch }, At = now.AddMinutes(-2) },
+            new McpTesting.Event(unseen, "Newer {Batch}") { Properties = { ["Batch"] = batch }, At = now.AddMinutes(-1) });
+        var (profileId, _) = await McpTesting.CreateProfileAsync(admin, new { name = "reads one service", services = new[] { seen } });
+        var (elsewhere, _) = await McpTesting.CreateProfileAsync(admin, new { name = "reads another", services = new[] { McpTesting.NewService() } });
+
+        async Task<JsonElement> Preview(object body)
+        {
+            using var response = await admin.PostAsJsonAsync("/api/mcp/preview", body);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        static string? ServiceOf(JsonElement preview) =>
+            preview.GetProperty("found").GetBoolean() ? preview.GetProperty("stored").GetProperty("@service").GetString() : null;
+
+        foreach (string filter in (string[])[$"Batch = '{batch}'", $"toLower(Batch) = '{batch.ToLowerInvariant()}'"])
+        {
+            Assert.Equal(unseen, ServiceOf(await Preview(new { filter })));
+
+            var asProfile = await Preview(new { filter, profileId });
+            Assert.Equal(seen, ServiceOf(asProfile));
+            Assert.False(asProfile.GetProperty("partial").GetBoolean(), asProfile.ToString());
+
+            var none = await Preview(new { filter, profileId = elsewhere });
+            Assert.Null(ServiceOf(none));
+            Assert.False(none.GetProperty("partial").GetBoolean(), none.ToString());
+        }
+    }
+
     // ── A profile's tools, from the profile's side ────────────────────────────
 
     [Fact]
