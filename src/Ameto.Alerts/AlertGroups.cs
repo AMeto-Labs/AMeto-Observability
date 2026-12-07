@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using Ameto.Core;
@@ -14,23 +15,35 @@ namespace Ameto.Alerts;
 /// hash of it: what the API, an acknowledgement, a silence and a PagerDuty dedup key name, since
 /// the composite holds control characters no URL or chat message should carry.</para>
 ///
-/// <para><b>A part that folds case</b> — a span's service, which the trace engine keys and
-/// compares in any case (<see cref="StringComparer.OrdinalIgnoreCase"/>) — is in the identity in
-/// upper case (<see cref="string.ToUpperInvariant"/>, the casing that comparison uses), and in
-/// <see cref="Parts"/> and <see cref="Label"/> as it was read. So a service is one group whichever
-/// of its spellings a read meets — <c>Checkout</c> while the window holds it, <c>checkout</c> once it
-/// does not — and the row a restart reads back gives the same id when its part is folded again.
-/// No other part folds: a log group's or a metric group's identity is its text.</para>
+/// <para><b>A long part is cut</b> where a person or a receiver meets it (<see cref="Shorten"/>): a
+/// key's value is data — an attribute or a property of any length, a label — and a group's parts go
+/// into the API, the history and every notification. A log or a metric group's id is still the hash
+/// of its whole key, as it was before parts were cut (<see cref="Of"/>), and its row holds the whole
+/// key, written once; a trace group's id is the hash of its cut key (<see cref="OfTrace"/>) — no
+/// trace rule was split before parts were cut. A group none of whose parts is longer than
+/// <see cref="MaxPartLength"/> is named and hashed as it always was.</para>
 ///
-/// <para><b>A long part is cut</b> (<see cref="Shorten"/>): a key's value is data — an attribute or
-/// a property of any length, a label — and a group's parts go into the store, the API and every
-/// notification. A group none of whose parts is longer than <see cref="MaxPartLength"/> is named
-/// and hashed as it always was.</para>
+/// <para><b>A part that folds case</b> — a trace group's service, which the trace engine keys and
+/// compares in any case (<see cref="StringComparer.OrdinalIgnoreCase"/>) — is in the identity in
+/// upper case (<see cref="string.ToUpperInvariant"/>), and in <see cref="Parts"/> and
+/// <see cref="Label"/> as it was read. So a service is one group whichever of its spellings a read
+/// meets — <c>Checkout</c> while the window holds it, <c>checkout</c> once it does not — and the row a
+/// restart reads back gives the same id when its part is folded again. The two foldings agree on
+/// every letter but a rare few. The long ſ upper-cases to S while the engine's comparison keeps it
+/// apart from s: services the engine tells apart by such a letter alone are one group here. And
+/// upper-casing follows the host's ICU, while the comparison has a table of its own: on a host whose
+/// ICU lacks a mapping the table has — a few recent letters — a service spelled with one could change
+/// its group with the spelling a read meets. No other part folds: a log group's or a metric group's
+/// identity is its text.</para>
 /// </summary>
 public sealed class AlertGroup : IEquatable<AlertGroup>
 {
     private const char Separator = '\u0001';
     private const char Absent    = '\u0002';
+    /// <summary>In <see cref="Composite"/>, between a cut key and the id of the whole key.</summary>
+    private const char WholeId   = '\u0003';
+    /// <summary>In <see cref="Composite"/>, before the id of a group a row stands for (<see cref="Held"/>).</summary>
+    private const char HeldId    = '\u0004';
 
     /// <summary>The longest part a group keeps as it is; a longer one is cut (<see cref="Shorten"/>).</summary>
     public const int MaxPartLength = 256;
@@ -39,26 +52,71 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
     public const int KeptPrefixLength = 200;
 
     /// <summary>The one group of a rule that has none.</summary>
-    public static readonly AlertGroup None = new([], "", "", "");
+    public static readonly AlertGroup None = new([], "", "", "", null);
 
+    /// <summary>The key's values as a person and a receiver see them: each one cut (<see cref="Shorten"/>).</summary>
     public IReadOnlyList<string?> Parts     { get; }
+    /// <summary>
+    /// What two groups are one by: the parts as the id reads them — and, for a log or a metric group
+    /// with a cut part, its cut parts with the id of the whole key, so that two keys that cut alike
+    /// stay two groups.
+    /// </summary>
     public string                 Composite { get; }
-    /// <summary>16 hex characters of SHA-256 over <see cref="Composite"/>.</summary>
+    /// <summary>16 hex characters of SHA-256 over the key the group's kind hashes (<see cref="Of"/>, <see cref="OfTrace"/>).</summary>
     public string                 Id        { get; }
     /// <summary>The parts for a person: joined by " · ", an absent one shown as "(none)".</summary>
     public string                 Label     { get; }
+    /// <summary>
+    /// A log or a metric group read with a part longer than <see cref="MaxPartLength"/>: the key's
+    /// values whole, as read — the key its id is the hash of, and what its row is written with when
+    /// the rule first tracks it. Null for any other group, and for one a rule tracks
+    /// (<see cref="Tracked"/>): it holds its cut parts alone.
+    /// </summary>
+    public IReadOnlyList<string?>? Whole    { get; }
 
-    private AlertGroup(IReadOnlyList<string?> parts, string composite, string id, string label)
+    private AlertGroup(IReadOnlyList<string?> parts, string composite, string id, string label, IReadOnlyList<string?>? whole)
     {
-        Parts = parts; Composite = composite; Id = id; Label = label;
+        Parts = parts; Composite = composite; Id = id; Label = label; Whole = whole;
+    }
+
+    /// <summary>This group without its <see cref="Whole"/> key: the one a rule keeps in memory.</summary>
+    public AlertGroup Tracked => Whole is null ? this : new AlertGroup(Parts, Composite, Id, Label, null);
+
+    /// <summary>
+    /// The group of a log or a metric rule's key values: each part cut as <see cref="Shorten"/> cuts it,
+    /// and the id the hash of the whole key — the id the group has had since rules were first split,
+    /// so a group tracked by an earlier release goes on under it, and its row, written with the
+    /// whole key, gives it back after a restart in any release. A value that is itself the cut form
+    /// of a longer one is a group of its own, shown as the longer one is.
+    /// </summary>
+    public static AlertGroup Of(IReadOnlyList<string?> parts)
+    {
+        if (parts.Count == 0) return None;
+        var kept = new string?[parts.Count];
+        bool cut = false;
+        for (int i = 0; i < parts.Count; i++)
+        {
+            kept[i] = Shorten(parts[i], fold: false);
+            cut |= !ReferenceEquals(kept[i], parts[i]);
+        }
+        if (!cut)
+        {
+            string c = CompositeOf(kept);
+            return new AlertGroup(kept, c, IdOf(c), LabelOf(kept), null);
+        }
+        // A single part is the whole composite: its cut form ends in the hash its id is.
+        string id = parts.Count == 1 ? kept[0]![^16..] : WholeIdOf(parts);
+        return new AlertGroup(kept, string.Concat(CompositeOf(kept), WholeId.ToString(), id), id, LabelOf(kept), parts.ToArray());
     }
 
     /// <summary>
-    /// The group of these key values, each part as <see cref="Shorten"/> keeps it.
+    /// The group of a trace rule's key values: each part cut as <see cref="Shorten"/> cuts it, and the
+    /// id the hash of the cut key — a part that folds case upper-cased in it (see the class remarks).
+    /// A value that is the cut form of a longer one names the group the longer one does.
     /// </summary>
-    /// <param name="folded">For each part, whether it folds case — a span's service (see the class
-    /// remarks). Shorter than <paramref name="parts"/>, or empty: the rest do not.</param>
-    public static AlertGroup Of(IReadOnlyList<string?> parts, ReadOnlySpan<bool> folded = default)
+    /// <param name="folded">For each part, whether it folds case — a span's service. Shorter than
+    /// <paramref name="parts"/>, or empty: the rest do not.</param>
+    public static AlertGroup OfTrace(IReadOnlyList<string?> parts, ReadOnlySpan<bool> folded = default)
     {
         if (parts.Count == 0) return None;
         var kept = new string?[parts.Count];
@@ -72,16 +130,27 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
         if (identity is not null)
             for (int i = 0; i < parts.Count; i++) identity[i] ??= kept[i];
         string c = CompositeOf(identity ?? kept);
-        return new AlertGroup(kept, c, IdOf(c), LabelOf(kept));
+        return new AlertGroup(kept, c, IdOf(c), LabelOf(kept), null);
     }
 
     /// <summary>
-    /// A part as a group keeps it: as it is, up to <see cref="MaxPartLength"/> characters; past
+    /// The group a stored row stands for when its key does not give the id it was tracked by under
+    /// the rule as it is now: held under that id, shown by its key cut, until the rule's first check
+    /// closes it.
+    /// </summary>
+    public static AlertGroup Held(string id, IReadOnlyList<string?> key)
+    {
+        var kept = new string?[key.Count];
+        for (int i = 0; i < kept.Length; i++) kept[i] = Shorten(key[i], fold: false);
+        return new AlertGroup(kept, string.Concat(HeldId.ToString(), id), id, LabelOf(kept), null);
+    }
+
+    /// <summary>
+    /// A part as a group shows it: as it is, up to <see cref="MaxPartLength"/> characters; past
     /// that, its first <see cref="KeptPrefixLength"/>, an ellipsis and 16 hex digits of the SHA-256 of
     /// the whole part — <c>"&lt;its first 200 characters&gt;… #3f2a9c0d11e4b5a6"</c>. Two long values that
-    /// share their first 200 characters stay two groups, and one value is one group from a check to
-    /// the next and after a restart: a part cut is itself short enough to be kept as it is, so the
-    /// row a restart reads back gives the same id. A surrogate pair is not split at the cut.
+    /// share their first 200 characters are shown apart. A part cut is itself short enough to be kept
+    /// as it is. A surrogate pair is not split at the cut.
     /// </summary>
     public static string? Shorten(string? part) => Shorten(part, fold: false);
 
@@ -99,21 +168,25 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
     }
 
     /// <summary>
-    /// The group a row written before parts were cut stands for — a key with a part longer than
-    /// <see cref="MaxPartLength"/>, under the id of the whole key, as <see cref="Of"/> hashed it then —
-    /// shown as <see cref="Of"/> shows it now, under the id it was tracked by: so the incident a
-    /// receiver holds open under that id can be closed by it. Null when the row is not one: no part
-    /// is that long, or the whole key does not hash to the row's id either.
+    /// <see cref="IdOf"/> of the whole key's composite, hashed part by part: the composite of a key
+    /// with a long part is not built. Each part's UTF-8 is the composite's: the separators are
+    /// characters of their own, so no surrogate pair spans two parts.
     /// </summary>
-    public static AlertGroup? WrittenWhole(IReadOnlyList<string?> key, string id)
+    private static string WholeIdOf(IReadOnlyList<string?> parts)
     {
-        bool cut = false;
-        foreach (var p in key) cut |= p is { Length: > MaxPartLength };
-        if (!cut) return null;
-        string whole = CompositeOf(key);
-        if (!string.Equals(IdOf(whole), id, StringComparison.Ordinal)) return null;
-        var shown = Of(key);
-        return new AlertGroup(shown.Parts, whole, id, shown.Label);
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        ReadOnlySpan<byte> separator = [(byte)Separator], absent = [(byte)Absent];
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (i > 0) sha.AppendData(separator);
+            if (parts[i] is not { } p) { sha.AppendData(absent); continue; }
+            byte[] utf8 = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(p));
+            try { sha.AppendData(utf8, 0, Encoding.UTF8.GetBytes(p, utf8)); }
+            finally { ArrayPool<byte>.Shared.Return(utf8); }
+        }
+        Span<byte> hash = stackalloc byte[32];
+        sha.GetHashAndReset(hash);
+        return Convert.ToHexStringLower(hash[..8]);
     }
 
     private static string CompositeOf(IReadOnlyList<string?> parts)

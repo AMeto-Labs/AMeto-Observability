@@ -123,13 +123,13 @@ public sealed partial class AlertEvaluator
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —
         // so two engine groups can be one alert group: their figures are summed before measuring.
-        // A service is one group in any spelling, whichever this read met (q.Folded).
+        // So are a service's spellings (q.Folded), and a value and the cut form of it (AlertGroup.OfTrace).
         var merged = new Dictionary<AlertGroup, SpanFigures>();
         foreach (var g in agg.Groups)
         {
             var parts = new string?[g.Key.Count];
             for (int i = 0; i < parts.Length; i++) parts[i] = g.Key[i].Kind == SpanKeyKind.Value ? g.Key[i].Text : null;
-            var group = AlertGroup.Of(parts, q.Folded);
+            var group = AlertGroup.OfTrace(parts, q.Folded);
             if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
             figures.Add(g);
         }
@@ -167,16 +167,20 @@ public sealed partial class AlertEvaluator
         }
         else
         {
+            // A service's spellings are one group, their figures summed before measuring — as the
+            // span road sums the engine's groups of one alert group.
             var spelled = ServiceSpellings(read);
+            var merged  = new Dictionary<AlertGroup, SpanFigures>();
             foreach (var s in stats)
             {
                 if (s.SpanCount == 0) continue;
                 if (q.StatsService is not null && !s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase)) continue;
-                var one = new SpanFigures();
-                one.Add(s);
                 string name = spelled is not null && spelled.TryGetValue(s.ServiceName, out var seen) ? seen : s.ServiceName;
-                values.Add(new AlertGroupValue(AlertGroup.Of([name], AlertTraceQuery.ServiceFolded), one.Measure(q.Measure)));
+                var group = AlertGroup.OfTrace([name], AlertTraceQuery.ServiceFolded);
+                if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
+                figures.Add(s);
             }
+            foreach (var (group, figures) in merged) values.Add(new AlertGroupValue(group, figures.Measure(q.Measure)));
         }
         SortWorstFirst(values, rule);
         return new AlertReading { Values = values, GroupsFound = values.Count, Road = AlertReadRoad.Stats };
@@ -263,8 +267,8 @@ public sealed partial class AlertEvaluator
     ///
     /// <para>A scan that stopped short at a segment it could not open right now (<see cref="AskAgain"/>)
     /// is read once more, under the same budget: the store's answer to such a segment is "ask me
-    /// again", and the next read usually opens it. When the second read runs out of the budget, the
-    /// first one stands.</para>
+    /// again", and the next read usually opens it. When the second read runs out of the budget, or
+    /// fails, the first one stands; a failure is said in the log.</para>
     /// </summary>
     private async Task<SpanAggregation?> AggregateSpansAsync(
         AlertRule rule, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to,
@@ -276,7 +280,17 @@ public sealed partial class AlertEvaluator
         try
         {
             read = await Aggregate(budget.Token).ConfigureAwait(false);
-            if (AskAgain(read)) read = await Aggregate(budget.Token).ConfigureAwait(false);
+            if (AskAgain(read))
+            {
+                try { read = await Aggregate(budget.Token).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    if (!preview)
+                        _logger.LogWarning(ex,
+                            "Alert rule {Rule}: its span read stopped at trace data it could not open, and asked again; "
+                          + "the second read failed, so the first one is read — with that data unread", rule.Id);
+                }
+            }
             return read;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)

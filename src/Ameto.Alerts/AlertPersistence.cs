@@ -289,11 +289,14 @@ public sealed class AlertPersistence
     /// <summary>
     /// Writes the given groups' states of one rule in one transaction — a check writes every group
     /// it changed (and every Pending one, for its <c>For</c> credit across a restart) at once, not a
-    /// connection per group.
+    /// connection per group. A row's key is written with the row, and not again: a group's row holds
+    /// the key it was first written with — a log or a metric group's whole, which its id is the hash
+    /// of (<see cref="AlertGroup.Of"/>) — whatever key a later write of the group gives. False when
+    /// the write failed (the error is logged).
     /// </summary>
-    public void SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows)
+    public bool SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows)
     {
-        if (rows.Count == 0) return;
+        if (rows.Count == 0) return true;
         lock (_lock)
         try
         {
@@ -305,7 +308,7 @@ public sealed class AlertPersistence
                 INSERT INTO alert_group_state (rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks,
                                                evaluated_ticks, firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated)
                 VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc)
-                ON CONFLICT(rule_id, group_id) DO UPDATE SET key_json=excluded.key_json, state=excluded.state,
+                ON CONFLICT(rule_id, group_id) DO UPDATE SET state=excluded.state,
                     last_value=excluded.last_value, pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
                     evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
                     seen_ticks=excluded.seen_ticks, acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by,
@@ -342,8 +345,9 @@ public sealed class AlertPersistence
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();
+            return true;
         }
-        catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert group states"); }
+        catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert group states"); return false; }
 
         static object Ticks(DateTimeOffset? t) => (object?)t?.UtcTicks ?? DBNull.Value;
     }

@@ -26,7 +26,7 @@ public sealed class AlertTraceQuery
     /// <summary>
     /// <see cref="Folded"/> of a rule's keys, read by themselves — the filter plays no part in it, so
     /// a restart folds the rows of a rule whose filter no longer parses as its read folded them. A key
-    /// that does not parse folds nothing.
+    /// that does not parse folds nothing. It does not throw: a restart reads it as it starts.
     /// </summary>
     public static bool[] FoldedOf(string[]? groupBy)
     {
@@ -35,7 +35,7 @@ public sealed class AlertTraceQuery
         for (int i = 0; i < keys.Length; i++)
         {
             try { keys[i] = texts[i] is { } text ? SpanGroupKey.Parse(text) : null; }
-            catch (TraceQLException) { keys[i] = null; }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { keys[i] = null; }
         }
         return FoldedOf(keys);
     }
@@ -86,7 +86,7 @@ public sealed class AlertTraceQuery
 
         SpanPredicate predicate;
         try { predicate = string.IsNullOrWhiteSpace(filter) ? TruePredicate.Instance : TraceQLParser.Parse(filter); }
-        catch (TraceQLException ex) { return Fail(ex.Message, "filter", out error, out field); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return Fail(ex.Message, "filter", out error, out field); }
 
         var keyTexts = groupBy ?? [];
         if (keyTexts.Length > TraceQLExecutor.MaxAggregateKeys)
@@ -95,7 +95,7 @@ public sealed class AlertTraceQuery
         for (int i = 0; i < keys.Length; i++)
         {
             try { keys[i] = SpanGroupKey.Parse(keyTexts[i]); }
-            catch (TraceQLException ex) { return Fail($"'{keyTexts[i]}': {ex.Message}", "groupBy", out error, out field); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return Fail($"'{keyTexts[i]}': {ex.Message}", "groupBy", out error, out field); }
         }
         for (int i = 0; i < keys.Length; i++)
             for (int j = 0; j < i; j++)

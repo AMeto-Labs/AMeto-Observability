@@ -117,7 +117,7 @@ public sealed class AlertDispatcherTests
     {
         var fired = await SendAsync(Fired(SplitRule()));
         Assert.Equal(new[] { "ameto-split-g1", "ameto-split-g2" },
-            fired["events.pagerduty.com"].Select(e => e.GetProperty("dedup_key").GetString()));
+            fired["events.pagerduty.com"].Select(e => e.GetProperty("dedup_key").GetString()).Order());   // side by side: in any order
         Assert.All(fired["events.pagerduty.com"], e => Assert.Equal("trigger", e.GetProperty("event_action").GetString()));
 
         var resolved = await SendAsync(Fired(SplitRule(), AlertState.Ok));
@@ -189,6 +189,175 @@ public sealed class AlertDispatcherTests
         Assert.Equal(new[] { "resolve", "trigger" }, wire.PagerDuty.ToArray());
         Assert.True(wire.TriggerCameAfterTheResolvesAnswer);
         Assert.Equal(new[] { "resolved", "firing" }, wire.Webhook.ToArray());
+    }
+
+    private static AlertRule PagerDutyRule() => new()
+    {
+        Id = "split", Name = "Errors by path", Source = AlertSource.Log, Filter = "@l = 'Error'",
+        GroupBy = ["RequestPath"], PerGroup = true, Threshold = 3, Window = TimeSpan.FromMinutes(5),
+        Channels = [new PagerDutyChannel { RoutingKey = "rk" }],
+    };
+
+    private static AlertGroupNotice Group(int i) => new() { Id = "g" + i, Key = ["/p" + i], Label = "/p" + i, Value = 9 };
+
+    /// <summary>
+    /// PagerDuty gets each group's event on its own: one that fails — the receiver out of reach for
+    /// it — keeps no other group of the notification from its own, before it or after it.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_gets_each_groups_event_on_its_own_and_one_that_fails_keeps_no_other_from_its_own()
+    {
+        var fired = new AlertFiredEvent
+        {
+            Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow,
+            Groups = [.. Enumerable.Range(1, 6).Select(Group)],
+        };
+        var wire = new FailsFor("ameto-split-g2");
+
+        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(new[] { "ameto-split-g1", "ameto-split-g3", "ameto-split-g4", "ameto-split-g5", "ameto-split-g6" }, wire.Answered.Order());
+        Assert.Equal(new[] { "ameto-split-g2" }, wire.Failed);
+    }
+
+    /// <summary>
+    /// PagerDuty gets a notification's groups four at a time — incidents apart, so none waits for
+    /// another's answer, and the receiver is not flooded — and the next notification only once every
+    /// group of this one has been answered: a group's trigger never overtakes its resolve.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_gets_a_notifications_groups_four_at_a_time_and_the_next_notification_after_all_of_them()
+    {
+        var rule = PagerDutyRule();
+        var resolve = new AlertFiredEvent { Rule = rule, State = AlertState.Ok, Value = 9, At = DateTimeOffset.UtcNow, Groups = [.. Enumerable.Range(1, 8).Select(Group)] };
+        var trigger = new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
+        var wire = new FourAtOnce();
+
+        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([resolve, trigger]).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(4, AlertDispatcher.PagerDutyGroupsAtOnce);
+        Assert.Equal(4, wire.MostAtOnce);
+        var answered = wire.Answered.ToArray();
+        Assert.Equal(9, answered.Length);
+        Assert.All(answered[..8], e => Assert.Equal("resolve", e.Action));
+        Assert.Equal(Enumerable.Range(1, 8).Select(i => "ameto-split-g" + i), answered[..8].Select(e => e.Key).Order());
+        Assert.Equal(("trigger", "ameto-split-g1"), answered[8]);
+    }
+
+    /// <summary>
+    /// A channel that answers one of a check's notifications with an error still gets the ones after
+    /// it, in their order: the second of three answered 500, the third is sent.
+    /// </summary>
+    [Fact]
+    public async Task A_channel_that_answers_one_notification_with_an_error_still_gets_the_ones_after_it()
+    {
+        var rule = new AlertRule
+        {
+            Id = "split", Name = "Errors by path", Source = AlertSource.Log, Filter = "@l = 'Error'",
+            GroupBy = ["RequestPath"], PerGroup = true, Threshold = 3, Window = TimeSpan.FromMinutes(5),
+            Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }],
+        };
+        AlertFiredEvent Notice(AlertState state, int group) =>
+            new() { Rule = rule, State = state, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(group)] };
+        var wire = new AnswersWith(second: HttpStatusCode.InternalServerError);
+
+        await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire)
+            .DispatchAsync([Notice(AlertState.Ok, 1), Notice(AlertState.Firing, 2), Notice(AlertState.Firing, 3)]).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(new[] { ("resolved", "g1"), ("firing", "g2"), ("firing", "g3") }, wire.Got.ToArray());
+    }
+
+    /// <summary>
+    /// Which channel takes a notification: a test, every channel; any other, a channel whose least
+    /// severity the rule's meets, and of its tier — an escalation goes to the escalation channels, a
+    /// first notification or a re-send to the others, a resolve to both.
+    /// </summary>
+    [Theory]
+    //          escalation channel, its least severity,  the rule's,             state,             escalation, test,  taken
+    [InlineData(false, null,                      AlertSeverity.Info,     AlertState.Firing, false, false, true)]
+    [InlineData(false, null,                      AlertSeverity.Info,     AlertState.Firing, true,  false, false)]
+    [InlineData(true,  null,                      AlertSeverity.Info,     AlertState.Firing, false, false, false)]
+    [InlineData(true,  null,                      AlertSeverity.Info,     AlertState.Firing, true,  false, true)]
+    [InlineData(true,  null,                      AlertSeverity.Info,     AlertState.Ok,     false, false, true)]
+    [InlineData(false, null,                      AlertSeverity.Info,     AlertState.Ok,     false, false, true)]
+    [InlineData(false, AlertSeverity.Warning,     AlertSeverity.Info,     AlertState.Firing, false, false, false)]
+    [InlineData(false, AlertSeverity.Warning,     AlertSeverity.Warning,  AlertState.Firing, false, false, true)]
+    [InlineData(false, AlertSeverity.Warning,     AlertSeverity.Critical, AlertState.Firing, false, false, true)]
+    [InlineData(true,  AlertSeverity.Critical,    AlertSeverity.Warning,  AlertState.Firing, true,  false, false)]
+    [InlineData(true,  AlertSeverity.Critical,    AlertSeverity.Warning,  AlertState.Ok,     false, false, false)]
+    [InlineData(true,  AlertSeverity.Critical,    AlertSeverity.Info,     AlertState.Firing, false, true,  true)]
+    public async Task A_channel_takes_a_notification_by_its_tier_and_its_least_severity(
+        bool escalationOnly, AlertSeverity? least, AlertSeverity severity, AlertState state, bool escalation, bool test, bool taken)
+    {
+        var rule = new AlertRule
+        {
+            Id = "r", Name = "r", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1, Severity = severity,
+            Channels = [new WebhookChannel { Url = "https://hooks.invalid/x", EscalationOnly = escalationOnly, MinSeverity = least }],
+        };
+        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = 1, At = DateTimeOffset.UtcNow, IsEscalation = escalation, IsTest = test };
+
+        foreach (bool batch in new[] { false, true })   // one notification on its own, and a check's
+        {
+            var wire = new Recorder();
+            var dispatcher = new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire);
+            await (batch ? dispatcher.DispatchAsync([fired]) : dispatcher.DispatchAsync(fired));
+            Assert.Equal(taken ? 1 : 0, wire.Sent.Count);
+        }
+    }
+
+    /// <summary>Throws for PagerDuty's event of one dedup key, as an unreachable receiver does; holds the others a moment, then answers 200.</summary>
+    private sealed class FailsFor(string failing) : HttpMessageHandler
+    {
+        public readonly ConcurrentQueue<string> Answered = new();
+        public readonly ConcurrentQueue<string> Failed   = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string key = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement.GetProperty("dedup_key").GetString()!;
+            if (key == failing) { Failed.Enqueue(key); throw new HttpRequestException("unreachable"); }
+            await Task.Delay(200, ct);   // the failure comes while the others are on the wire
+            Answered.Enqueue(key);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    /// <summary>
+    /// Answers PagerDuty's requests once four are on the wire at once — or after 3 s, which a
+    /// dispatcher sending them one by one waits out for each — and keeps the most it saw at once.
+    /// </summary>
+    private sealed class FourAtOnce : HttpMessageHandler
+    {
+        private int _onTheWire, _most;
+        private readonly TaskCompletionSource _four = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int MostAtOnce => Volatile.Read(ref _most);
+        public readonly ConcurrentQueue<(string Action, string Key)> Answered = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement;
+            int now = Interlocked.Increment(ref _onTheWire);
+            for (int most = Volatile.Read(ref _most); now > most; most = Volatile.Read(ref _most))
+                if (Interlocked.CompareExchange(ref _most, now, most) == most) break;
+            if (now >= 4) _four.TrySetResult();
+            try { await _four.Task.WaitAsync(TimeSpan.FromSeconds(3), ct); }
+            catch (TimeoutException) { }
+            Answered.Enqueue((body.GetProperty("event_action").GetString()!, body.GetProperty("dedup_key").GetString()!));
+            Interlocked.Decrement(ref _onTheWire);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    /// <summary>Answers a webhook's second request with <paramref name="second"/>, every other 200, and keeps each one's state and group, in order.</summary>
+    private sealed class AnswersWith(HttpStatusCode second) : HttpMessageHandler
+    {
+        public readonly ConcurrentQueue<(string State, string Group)> Got = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement;
+            Got.Enqueue((body.GetProperty("state").GetString()!, body.GetProperty("groups")[0].GetProperty("id").GetString()!));
+            return new HttpResponseMessage(Got.Count == 2 ? second : HttpStatusCode.OK);
+        }
     }
 
     /// <summary>Holds PagerDuty's resolve until <see cref="Release"/>; answers everything else at once, 200.</summary>

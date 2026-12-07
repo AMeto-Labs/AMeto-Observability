@@ -104,7 +104,7 @@ public sealed partial class AlertEvaluator
             values.Add(new AlertGroupValue(
                 AlertGroup.Of(row.Key),
                 row.Values.Length > 0 && row.Values[0] is { } v ? v : double.NaN));
-        int merged = SortWorstFirst(values, rule);   // a group two keys name is found once
+        SortWorstFirst(values, rule);
 
         if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason, sampled: false);
         return new AlertReading
@@ -113,19 +113,16 @@ public sealed partial class AlertEvaluator
             Partial       = result.Partial,
             PartialReason = result.PartialReason,
             Scanned       = result.Scanned,
-            GroupsFound   = result.GroupsFound - merged,
+            GroupsFound   = result.GroupsFound,
         };
     }
 
     /// <summary>
     /// Worst first — the largest for a rule that fires above its threshold, the smallest below — and
-    /// no value last; and each group once, at its worst. Two keys can name one group: a value that is
-    /// itself the cut form of a longer one (<see cref="AlertGroup.Shorten"/>) names the group the
-    /// longer one does. The group is as bad as the worse of the two, so a key written to match a cut
-    /// one cannot bring a group's value down — and the check, the history and the preview each meet
-    /// the group once. Returns how many values that left out.
+    /// no value last. Every road names a group once: a log or a metric group by the hash of its whole
+    /// key (<see cref="AlertGroup.Of"/>), a trace group by its figures summed before they are measured.
     /// </summary>
-    private static int SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
+    private static void SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
     {
         bool above = rule.FiresAbove;
         values.Sort((a, b) =>
@@ -134,9 +131,6 @@ public sealed partial class AlertEvaluator
             if (na || nb) return na == nb ? 0 : na ? 1 : -1;
             return above ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value);
         });
-        if (values.Count < 2) return 0;
-        var seen = new HashSet<string>(values.Count, StringComparer.Ordinal);
-        return values.RemoveAll(v => !seen.Add(v.Group.Id));
     }
 
     /// <summary>
@@ -240,21 +234,23 @@ public sealed partial class AlertEvaluator
     /// <summary>A group of a <see cref="AlertRule.IsPerGroup"/> rule, with the same state machine a rule has.</summary>
     private sealed class GroupState(AlertGroup group)
     {
-        public AlertGroup     Group { get; } = group;
+        /// <summary>The group, its parts cut (<see cref="AlertGroup.Tracked"/>).</summary>
+        public AlertGroup     Group { get; } = group.Tracked;
         public MutableState   State { get; init; } = new();
         /// <summary>
-        /// For a group restored from a row written before a key's long part was cut
-        /// (<see cref="AlertGroup.WrittenWhole"/>), the key that row holds — whole, as it was written.
-        /// The group goes on under the id it was tracked by, and its row is written with this key,
-        /// not the cut one <see cref="Group"/> shows: a row is known by its key and its id together,
-        /// and under the cut key a restart would find no group of that id to restore.
+        /// The key the group's row is written with until a write of it has gone through: its values
+        /// whole (<see cref="AlertGroup.Whole"/>) for a log or a metric group with a part cut, which a
+        /// restart hashes back to its id; null once the row holds it — a row's key is written once,
+        /// when the row is (<see cref="AlertPersistence.SaveGroupStates"/>) — and for any other group,
+        /// whose row holds <see cref="AlertGroup.Parts"/>.
         /// </summary>
-        public IReadOnlyList<string?>? WrittenKey { get; init; }
+        public IReadOnlyList<string?>? WrittenKey { get; set; } = group.Whole;
         /// <summary>
-        /// For a group with a <see cref="WrittenKey"/>, the id a reading names it by now: its cut
-        /// key's (<see cref="AlertGroup.Of"/>). A value read under that id is this group's.
+        /// Restored from a row whose key does not give the id it was tracked by under the rule as it
+        /// is now — its keys, or the way they fold, changed while the server was down — and held
+        /// under that id: the rule's first check closes it ("rule changed") and drops its row.
         /// </summary>
-        public string?        ReadAs { get; init; }
+        public bool           Stale { get; init; }
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
@@ -372,6 +368,8 @@ public sealed partial class AlertEvaluator
         public readonly List<AlertGroupNotice>   Renotified = [];
         public readonly List<AlertGroupNotice>   Escalated  = [];
         public readonly List<AlertGroupStateRow> Rows       = [];
+        /// <summary>The groups among <see cref="Rows"/> whose row is written for the first time — with its key.</summary>
+        public readonly List<GroupState>         FirstRows  = [];
         public readonly List<string>             Forgotten  = [];
         /// <summary>Groups firing after the check.</summary>
         public int Firing;
@@ -407,7 +405,17 @@ public sealed partial class AlertEvaluator
 
         // Outside the lock: the writes, the history and the channels.
         if (step.Forgotten.Count > 0) _persist.DeleteGroupStates(rule.Id, step.Forgotten);
-        _persist.SaveGroupStates(rule.Id, step.Rows);
+        bool saved = _persist.SaveGroupStates(rule.Id, step.Rows);
+        if (step.FirstRows.Count > 0)
+            lock (rg.Gate)
+                foreach (var gs in step.FirstRows)
+                {
+                    // A row holds the key it was first written with: a group's whole key is let go
+                    // once its row holds it, and a row that did not go through is written again —
+                    // with that key — by the next check.
+                    if (saved) gs.WrittenKey = null;
+                    else       gs.Unwritten  = true;
+                }
         foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
@@ -445,13 +453,9 @@ public sealed partial class AlertEvaluator
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
-    /// <item><b>A group under the id of a key written whole</b> — tracked before a key's long part was
-    /// cut (<see cref="GroupState.ReadAs"/>) — goes on under that id: the value the reading gives
-    /// under its cut key's id is its value, and no new group is admitted for it. The same group
-    /// tracked under the cut key's id too — a rollback to a release that did not cut keys read it
-    /// whole again, beside the row this one wrote under its cut key — is let go: at once, without a
-    /// word, unless it fires; a firing one reads the group's value until that resolves it, so the
-    /// incident a receiver holds open under its id is closed by a value, as any other.</item>
+    /// <item><b>A group restored from a row its key does not give the id of</b>
+    /// (<see cref="GroupState.Stale"/>) is closed the same way by the rule's first check: a firing
+    /// one is resolved — "rule changed" — and its row is dropped.</item>
     /// </list>
     /// </summary>
     private static GroupStep EvaluateGroups(
@@ -469,24 +473,21 @@ public sealed partial class AlertEvaluator
             rg.Groups.Clear();
             rg.Definition = definition;
         }
+        foreach (var gs in rg.Groups.Values.Where(static g => g.Stale).ToList())
+        {
+            if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+            rg.Groups.Remove(gs.Group.Id);
+            step.Forgotten.Add(gs.Group.Id);
+        }
         rg.EvaluatedAt = now;
-
-        // The id of the group tracked under the id of its whole key, by the id the reading gives it.
-        Dictionary<string, string>? wholeOf = null;
-        foreach (var gs in rg.Groups.Values)
-            if (gs.ReadAs is { } cut) (wholeOf ??= new(StringComparer.Ordinal))[cut] = gs.Group.Id;
 
         bool isCount = rule.CountsEvents;
         var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
-        foreach (var v in reading.Values)   // each group once, at its worst (SortWorstFirst)
-        {
-            present[v.Group.Id] = v.Value;
-            if (wholeOf is not null && wholeOf.TryGetValue(v.Group.Id, out var whole)) present[whole] = v.Value;
-        }
+        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;
 
         foreach (var v in reading.Values)
         {
-            if (rg.Groups.ContainsKey(v.Group.Id) || wholeOf?.ContainsKey(v.Group.Id) == true) continue;
+            if (rg.Groups.ContainsKey(v.Group.Id)) continue;
             if (rg.Groups.Count < rule.MaxGroups)
             {
                 rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
@@ -515,14 +516,6 @@ public sealed partial class AlertEvaluator
         foreach (var gs in rg.Groups.Values.ToList())
         {
             var st = gs.State;
-            // The same group as one tracked under the id of its whole key (above): let go, unless it fires.
-            bool twin = wholeOf?.ContainsKey(gs.Group.Id) == true;
-            if (twin && st.State != AlertState.Firing)
-            {
-                rg.Groups.Remove(gs.Group.Id);
-                step.Forgotten.Add(gs.Group.Id);
-                continue;
-            }
             gs.WatchedSince ??= now;
             bool here = present.TryGetValue(gs.Group.Id, out var read);
             if (here) gs.LastSeen = now;
@@ -567,14 +560,6 @@ public sealed partial class AlertEvaluator
             if (o.Renotify) step.Renotified.Add(Notice(gs, value));
             if (o.Escalate) step.Escalated.Add(Notice(gs, value));
 
-            if (twin && st.State != AlertState.Firing)
-            {
-                // Its value resolved it: the incident open under its id is closed, and it goes.
-                rg.Groups.Remove(gs.Group.Id);
-                step.Forgotten.Add(gs.Group.Id);
-                continue;
-            }
-
             // Written too: a group just admitted (a restart must know it), and an escalation (a restart
             // must not escalate it again).
             if (o.StateChanged || gs.Unwritten || o.Escalate
@@ -595,6 +580,7 @@ public sealed partial class AlertEvaluator
         void Write(GroupState gs)
         {
             step.Rows.Add(Row(gs));
+            if (gs.Unwritten || gs.WrittenKey is not null) step.FirstRows.Add(gs);
             gs.State.PersistedEvaluatedAt = gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt;
             gs.PersistedSeen = gs.LastSeen;
             gs.Unwritten = false;

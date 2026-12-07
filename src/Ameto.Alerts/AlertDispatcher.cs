@@ -59,10 +59,21 @@ public sealed class AlertDispatcher
         await Task.WhenAll(sends);
     }
 
-    /// <summary>One channel's part of a check: each send waits for the one before it. A send logs its own failure and never throws.</summary>
+    /// <summary>
+    /// One channel's part of a check: each send waits for the one before it. A send logs its own
+    /// failure; one that throws all the same is said here, and the sends after it still go.
+    /// </summary>
     private async Task SendInOrderAsync(AlertChannel channel, List<AlertFiredEvent> events)
     {
-        foreach (var e in events) await DispatchOneAsync(channel, e);
+        foreach (var e in events)
+        {
+            try { await DispatchOneAsync(channel, e); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Alert dispatch to a {Channel} channel failed for rule {Rule}; the notifications after it still go",
+                    channel.GetType().Name, e.Rule.Name);
+            }
+        }
     }
 
     private void LogEvent(AlertFiredEvent fired)
@@ -393,24 +404,40 @@ public sealed class AlertDispatcher
 
     // ── PagerDuty (Events API v2) ───────────────────────────────────────────────
 
+    /// <summary>How many of one notification's groups go to PagerDuty at once.</summary>
+    internal const int PagerDutyGroupsAtOnce = 4;
+
+    /// <summary>
+    /// A rule split by groups opens an incident per group, so each closes on its own: one event per
+    /// group, its dedup key the rule's and the group's id. The groups are incidents apart, so they go
+    /// <see cref="PagerDutyGroupsAtOnce"/> at a time, each on its own — one that fails, or takes the
+    /// request's 15 seconds, keeps no other from its own. The notification after this one waits for
+    /// all of them (<see cref="SendInOrderAsync"/>): a group's resolve is answered before its trigger.
+    /// </summary>
     private async Task SendPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired)
+    {
+        if (fired.Groups.Count > 0)
+        {
+            await Parallel.ForEachAsync(fired.Groups, new ParallelOptions { MaxDegreeOfParallelism = PagerDutyGroupsAtOnce },
+                async (g, _) => await PostPagerDutyAsync(ch, fired, "ameto-" + fired.Rule.Id + "-" + g.Id, g.Value, g.Label, g.Id));
+            return;
+        }
+        // dedup_key ties trigger↔resolve to the same incident.
+        await PostPagerDutyAsync(ch, fired, "ameto-" + fired.Rule.Id, fired.Value, null, null);
+    }
+
+    /// <summary>One PagerDuty event; its failure is logged, by the rule and the group's id — never its label, data from the source.</summary>
+    private async Task PostPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group, string? groupId)
     {
         try
         {
-            // A rule split by groups opens an incident per group, so each closes on its own: one
-            // event per group, its dedup key the rule's and the group's id.
-            if (fired.Groups.Count > 0)
-            {
-                foreach (var g in fired.Groups)
-                    await PostJsonAsync("https://events.pagerduty.com/v2/enqueue",
-                        PagerDutyBody(ch, fired, "ameto-" + fired.Rule.Id + "-" + g.Id, g.Value, g.Label), "PagerDuty");
-                return;
-            }
-            // dedup_key ties trigger↔resolve to the same incident.
-            await PostJsonAsync("https://events.pagerduty.com/v2/enqueue",
-                PagerDutyBody(ch, fired, "ameto-" + fired.Rule.Id, fired.Value, null), "PagerDuty");
+            await PostJsonAsync("https://events.pagerduty.com/v2/enqueue", PagerDutyBody(ch, fired, dedupKey, value, group), "PagerDuty");
         }
-        catch (Exception ex) { _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}", fired.Rule.Name); }
+        catch (Exception ex)
+        {
+            if (groupId is null) _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}", fired.Rule.Name);
+            else                 _logger.LogError(ex, "PagerDuty dispatch failed for rule {Rule}, group {Group}", fired.Rule.Name, groupId);
+        }
     }
 
     private static Dictionary<string, object> PagerDutyBody(

@@ -153,47 +153,36 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // (RuleGroups.Definition) — what they were tracked under, unless it was edited after its
         // last check before the stop — so an edit after the restart is a new definition, as any
         // edit is, even one made before a check reads the rule, which a filter that no longer
-        // parses keeps every check from doing. A row's key is folded as the rule's read folds it — a
-        // trace rule's service, kept as it was read and hashed in upper case — or the id it was
-        // tracked by would not come back; which part is the service, the keys alone say, so a rule
-        // whose filter no longer parses keeps its groups too.
-        var folds = new Dictionary<string, bool[]>(StringComparer.Ordinal);
+        // parses keeps every check from doing. A row's key gives back the id it was tracked by as
+        // the rule's kind hashes a key (KeyOf): a log or a metric group's whole, as every release
+        // writes it; a trace group's as its read cuts and folds it — the service, kept as it was
+        // read, hashed in upper case; which part is the service, the keys alone say, so a rule
+        // whose filter no longer parses keeps its groups too. A row whose key does not give its id
+        // — the rule's keys changed while the server was down — is held under that id, and the
+        // first check that reads the rule's window closes it (GroupState.Stale).
+        var kinds = new Dictionary<string, (bool Trace, bool[] Folded)>(StringComparer.Ordinal);
+        var stale = new Dictionary<string, (int Rows, int Firing)>(StringComparer.Ordinal);
         foreach (var (ruleId, row) in _persist.LoadGroupStates())
         {
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
-            if (!folds.TryGetValue(ruleId, out var folded))
+            if (!kinds.TryGetValue(ruleId, out var kind))
             {
                 var rule = _store.GetById(ruleId);
-                folds[ruleId] = folded = rule is { IsTraceQuery: true } ? AlertTraceQuery.FoldedOf(rule.GroupBy) : [];
+                kinds[ruleId] = kind = KeyOf(rule);
                 rg.Definition ??= rule is null ? null : GroupDefinition(rule);
             }
-            var group = AlertGroup.Of(row.Key, folded);
-            IReadOnlyList<string?>? writtenKey = null;
-            string? readAs = null;
-            if (group.Id != row.GroupId)
+            var group = kind.Trace ? AlertGroup.OfTrace(row.Key, kind.Folded) : AlertGroup.Of(row.Key);
+            bool held = group.Id != row.GroupId;
+            if (held)
             {
-                // A row written before a key's long part was cut: the reading names the group by its
-                // cut key's id now. It goes on under the id it was tracked by — the one a receiver, a
-                // silence and an acknowledgement know it by — and reads the value given under the cut
-                // key's id (EvaluateGroups); with the key it was written with, for its row to keep.
-                // Any other key that does not hash to its id is not ours to trust.
-                if (AlertGroup.WrittenWhole(row.Key, row.GroupId) is not { } before)
-                {
-                    if (row.State == AlertState.Firing)
-                        _logger.LogWarning(
-                            "Alert rule {Rule}: the firing group {Group} ({Label}) was not restored — its key does not give "
-                          + "the id it was tracked by. Nothing closes the incident a channel holds open under that id",
-                            ruleId, row.GroupId, group.Label);
-                    continue;
-                }
-                readAs = group.Id;
-                group = before;
-                writtenKey = row.Key;
+                group = AlertGroup.Held(row.GroupId, row.Key);
+                stale.TryGetValue(ruleId, out var n);
+                stale[ruleId] = (n.Rows + 1, n.Firing + (row.State == AlertState.Firing ? 1 : 0));
             }
             rg.Groups[group.Id] = new GroupState(group)
             {
-                WrittenKey = writtenKey,
-                ReadAs     = readAs,
+                WrittenKey = null,   // the row is there, with its key
+                Stale      = held,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,
@@ -208,7 +197,23 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 PersistedSeen = row.LastSeen,
             };
         }
+        foreach (var (ruleId, n) in stale)
+            _logger.LogWarning(
+                "Alert rule {Rule}: {Rows} group(s), {Firing} of them firing, restored from rows whose key does not give the id "
+              + "they were tracked by under the rule's keys as they are now; the rule's first check resolves the firing ones "
+              + "(\"rule changed\") and drops them all", ruleId, n.Rows, n.Firing);
     }
+
+    /// <summary>
+    /// How a restart hashes a rule's stored keys back to their ids: by the rule's source — a trace
+    /// rule's cut and folded as its read folds them (<see cref="AlertGroup.OfTrace"/>), by its keys
+    /// alone, a key that does not parse folding nothing (<see cref="AlertTraceQuery.FoldedOf(string[])"/>,
+    /// which does not throw); any other's whole (<see cref="AlertGroup.Of"/>), a rule that is gone's too.
+    /// </summary>
+    private static (bool Trace, bool[] Folded) KeyOf(AlertRule? rule) =>
+        rule is { Source: AlertSource.Trace }
+            ? (true, rule.IsTraceQuery ? AlertTraceQuery.FoldedOf(rule.GroupBy) : [])
+            : (false, []);
 
     // ── Public API (read by endpoints) ─────────────────────────────────────────
 
@@ -551,7 +556,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
             finally
             {
-                Send(outbox);   // what was decided is sent, as each notice was the moment it was decided before
+                // What was decided is sent, as each notice was the moment it was decided before. A
+                // failure to hand it over is said, and does not end the tick: the rules after this
+                // one are still checked.
+                try { Send(outbox); }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Alert rule {Rule}: what its check decided to send could not be handed to its channels", rule.Id);
+                }
             }
         }
 
@@ -795,8 +807,22 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         if (outbox.Count == 0) return;
         var batch = outbox.ToArray();
         _onSendForTest?.Invoke(batch);
-        _ = Task.Run(() => _dispatcher.DispatchAsync(batch));
+        var sending = Task.Run(() => _dispatcher.DispatchAsync(batch));
+        _sending.TryAdd(sending, 0);
+        _ = sending.ContinueWith(
+            static (t, all) => ((ConcurrentDictionary<Task, byte>)all!).TryRemove(t, out _), _sending,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
+
+    /// <summary>What the checks have handed to the channels and the channels have not all answered yet (<see cref="Send"/>).</summary>
+    private readonly ConcurrentDictionary<Task, byte> _sending = new();
+
+    /// <summary>
+    /// How long a stop waits for what the last checks handed to the channels (<see cref="DisposeAsync"/>):
+    /// a resolve cut off by the stop leaves an incident open at its receiver. Short — a channel that
+    /// does not answer must not hold the server's stop, whose whole budget is the host's.
+    /// </summary>
+    internal TimeSpan SendDrainLimit { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// Test seam: what one check of one rule hands to the channels as one (<see cref="Send"/>), on the
@@ -1465,8 +1491,31 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 catch (Exception) { /* the line is lost; the teardown is not */ }
             }
             _cts.Dispose();
+            await DrainSendsAsync().ConfigureAwait(false);
         }
         finally { _disposeCompleted.TrySetResult(); }
+    }
+
+    /// <summary>
+    /// Waits, up to <see cref="SendDrainLimit"/>, for what the checks handed to the channels before
+    /// the stop: the loop has ended, so nothing more is handed over. What is still unanswered then is
+    /// said in the log, and left — each send logs its own failure.
+    /// </summary>
+    private async Task DrainSendsAsync()
+    {
+        var sending = _sending.Keys.ToArray();
+        if (sending.Length == 0) return;
+        try { await Task.WhenAll(sending).WaitAsync(SendDrainLimit).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            try
+            {
+                _logger.LogWarning("Alert notifications still being sent at the stop were not waited for past {Limit}s: "
+                    + "a receiver may not have got them", SendDrainLimit.TotalSeconds);
+            }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
+        }
+        catch (Exception) { /* a send logs its own failure */ }
     }
 
     private sealed class MutableState
