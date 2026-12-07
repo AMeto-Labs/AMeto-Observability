@@ -245,8 +245,18 @@ export class RuleEditorComponent implements MayLeave {
     return condition && this.draft().filter.includes(condition) ? { name, condition } : null;
   });
 
-  /** The metric named, as the store has seen it: its kind, series and label keys. Null for one it has not. */
-  readonly metricInfo = computed(() => this.catalog()?.find(m => m.name === this.draft().metric.trim()) ?? null);
+  /**
+   * The metric named, as the store has seen it: its kind, series and label keys. Null for one it has
+   * not. Found in any case, as the engine finds a metric by its name — the spelling the catalog holds
+   * first, when it holds more than one.
+   */
+  readonly metricInfo = computed(() => {
+    const name = this.draft().metric.trim();
+    const catalog = this.catalog();
+    if (!name || !catalog) return null;
+    const upper = name.toUpperCase();
+    return catalog.find(m => m.name === name) ?? catalog.find(m => m.name.toUpperCase() === upper) ?? null;
+  });
   readonly metricNames = computed(() => (this.catalog() ?? []).map(m => m.name));
   /** This metric's label keys: the filter's suggestions and the split's choices. */
   readonly labelKeys = computed(() => this.metricInfo()?.labelKeys ?? []);
@@ -596,12 +606,24 @@ export class RuleEditorComponent implements MayLeave {
   useExample(q: string): void { this.patch({ filter: q }); }
 
   /**
+   * A rule of the old kind whose service no TraceQL string can hold (<code>tqlString</code>): it
+   * holds all three kinds of quotes, or ends in an odd run of backslashes. It stays in its own form —
+   * written as TraceQL, its filter would be empty, every service.
+   */
+  readonly serviceUnquotable = computed(() => {
+    const service = this.draft().service.trim();
+    return !!service && tqlString(service) === null;
+  });
+
+  /**
    * A trace rule saved before TraceQL rules, written as one: its service as the filter, its
    * statistic as the measure that reads the same figure. Saved, it is read as every TraceQL rule is
    * — a window with no span has no duration or error rate then, where the old rule read 0; a count
    * is 0 either way. The button goes with the old form, and the focus to the filter that replaces it.
+   * Nothing for a service no TraceQL string can hold (<code>serviceUnquotable</code>).
    */
   rewriteAsTraceQL(): void {
+    if (this.serviceUnquotable()) return;
     const d = this.draft();
     const service = d.service.trim();
     const quoted = service ? tqlString(service) : null;

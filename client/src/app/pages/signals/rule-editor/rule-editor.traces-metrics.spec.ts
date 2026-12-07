@@ -383,6 +383,21 @@ describe('the rule editor, for trace and metric rules', () => {
     expect([req.service, req.traceMetric]).toEqual([undefined, undefined]);
   });
 
+  it('keeps a trace rule of the old kind in its form when no TraceQL string can hold its service, and says why', async () => {
+    for (const service of [`a"b'c\`d`, 'checkout\\']) {
+      const { fixture, ed, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, service } });
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      expect(text(el.querySelector('.legacy-note'))).toContain(
+        'It stays in this form: no TraceQL string can hold this service\'s name — it holds all three kinds of quotes, or ends in an odd number of backslashes.');
+      expect([...el.querySelectorAll('.legacy-note button')].some(b => b.textContent?.includes('Write it as TraceQL'))).toBe(false);
+      ed.rewriteAsTraceQL();   // and asked anyway, writes no empty filter in its place
+      expect([ed.draft().legacyTrace, ed.draft().service, ed.draft().filter]).toEqual([true, service, '']);
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('says nothing of a value lost when a span count is written as TraceQL: a count of no spans is 0 either way', async () => {
     const { fixture, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, traceMetric: 'SpanCount' } });
     await fixture.whenStable();
@@ -563,6 +578,18 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(text(el.querySelector('.metric-unseen'))).toBe('No metric of this name has been seen yet: until it arrives, the rule has no groups.');
     await wait(400);
     expect(validated.at(-1)).toMatchObject({ source: 'Metric', metric: 'http_latency_typo' });
+  });
+
+  it('finds a metric the store has seen by its name in any case, as the engine reads it', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'metrics' });
+    await fixture.whenStable();
+    ed.patch({ metric: ' HTTP_Latency ' });
+    fixture.detectChanges();
+
+    expect(el.querySelector('.metric-unseen')).toBeNull();
+    expect(text(el.querySelector('.field-msg.ok'))).toContain('labels: route, env, pod');
+    const chips = el.querySelector('div[role="group"][aria-label="Split by a label"]');
+    expect([...chips!.querySelectorAll('button')].map(text)).toEqual(['route', 'env', 'pod']);
   });
 
   it('shows a stored metric rule\'s label filter as the Metrics page writes it', async () => {
