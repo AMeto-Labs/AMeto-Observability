@@ -254,15 +254,25 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   run of more than 32 at one instant is passed over, and so may be a part of the window a page's
   scan stepped over; either is said, by that answer and by every one after it, so an answer never
   says `end of results` over a window it did not read. An answer cut by the size budget goes on
-  after the last row it sent.
+  after the last row it sent. A trace is sent once, but for a trace whose matching spans straddle
+  the cursor: the next answer can send it again, as a row made of its spans below the cursor, or
+  pass it over, when a matching span starts before the trace's root (the clocks of its services
+  disagree) and the root less than a millisecond above the cursor.
+- **`traces_overview`** adds up the totals the trace store keeps with each stored segment, so a
+  segment that overlaps the window is counted whole: the counts by service and of the calls
+  between services may hold spans from just outside the window, and the answer says so. Spans not
+  yet written to a segment are counted by their start, and the number of traces counts the traces
+  that start in the window.
 - **`traces_get`** writes every span on a line — its id, service, kind, offset from the trace's
   start, duration, status and name — indented by depth, and then attributes: with `auto` (the
   default) the root's and the failed spans' first, then the others' while the budget lasts; with
   `all` every span's in order; with `none` no span's. A tree cut by the budget says how many spans
   it left out and how many of those failed; `span` shows any one of them with all of its
-  attributes. It reads up to 10 000 spans of one trace.
+  attributes. It reads up to 10 000 spans of one trace. A call whose time ran out before it read
+  the trace, or the span asked for, says so (`Timed out`), and not that there is no such trace.
 - **`traces_fields`** reads up to the 1 000 most recent spans of the window the profile sees and
-  lists the 60 most frequent attributes.
+  lists the 60 most frequent attributes. Out of time, it lists what the spans read until then hold,
+  says so, and is recorded as `Timed out`.
 
 **A trace call takes no search slot.** The Traces page takes none of the log store's slots, and
 neither does a trace tool: it holds one of the AI places and runs under the search time budget, as
@@ -768,5 +778,5 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `POST /api/mcp/tools`, `PUT /api/mcp/tools/{id}`, `DELETE /api/mcp/tools/{id}` | A [published tool](#published-tools). A definition that cannot work is a `400` with `error` and the `field` it is about. |
 | `POST /api/mcp/tools/test` | `{ tool, profileId, arguments, id? }` → `{ text, isError, status, filter, events, masked, maskedBy, tokens, elapsedMs, definition }`, `maskedBy` in the three groups of the record of calls. Saves nothing. |
 | `GET /api/mcp/tools/usage` | Calls by tool over the last `days` (7 by default), from the record of calls. |
-| `POST /api/mcp/preview` | The most recent event matching `filter`, as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, traceId, spanId, service, name, attributes, masked }`: `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
+| `POST /api/mcp/preview` | The most recent event matching `filter`, as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, name, attributes, masked }`: `partial` is true when the time budget, or a stored file that would not read, stopped the search or the read of the trace before its end, so that `found: false` is then no answer that there is no such span; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
 | `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them. |

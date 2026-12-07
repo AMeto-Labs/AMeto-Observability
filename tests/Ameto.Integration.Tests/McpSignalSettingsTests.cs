@@ -163,6 +163,7 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         {
             var preview = await Preview(body);
             Assert.True(preview.GetProperty("found").GetBoolean(), preview.ToString());
+            Assert.False(preview.GetProperty("partial").GetBoolean(), preview.ToString());
             Assert.Equal(trace.ToString(), preview.GetProperty("traceId").GetString());
             Assert.Equal(span.ToString(), preview.GetProperty("spanId").GetString());
 
@@ -202,8 +203,56 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         var (other, _) = await McpTraceTesting.ProfileAsync(admin, "preview elsewhere", ["preview-other-" + service]);
         var unseen = await Preview(new { signal = "traces", profileId = other, trace = trace.ToString() });
         Assert.False(unseen.GetProperty("found").GetBoolean());
+        Assert.False(unseen.GetProperty("partial").GetBoolean(), unseen.ToString());
 
         using var metrics = await admin.PostAsJsonAsync("/api/mcp/preview", new { signal = "metrics" });
         Assert.Equal(HttpStatusCode.BadRequest, metrics.StatusCode);
+    }
+
+    [Fact]
+    public async Task ThePreviewOfASpanByQuery_ReadsTheDayPageByPage_SoNewerSpansDoNotHideIt()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string one = McpTesting.NewService(), two = McpTesting.NewService();
+        string marker = "deep-" + Guid.NewGuid().ToString("N")[..8];
+        var trace = McpTraceTesting.NewTraceId();
+        var span  = McpTraceTesting.NewSpanId();
+        long at   = McpTraceTesting.Ago(TimeSpan.FromMinutes(30));
+        McpTraceTesting.Write(host, new McpTraceTesting.Span(trace, span, two, "deep", at) { Attributes = [("deep.marker", marker)] });
+
+        // More newer spans than one page of the search reads (2 000), none of them a match: a page
+        // ends without a row, and only a page below it reaches the span.
+        var newer = new McpTraceTesting.Span[2_100];
+        for (int i = 0; i < newer.Length; i++)
+            newer[i] = new(McpTraceTesting.NewTraceId(), McpTraceTesting.NewSpanId(), i % 2 == 0 ? one : two, "newer", at + (i + 1) * McpTraceTesting.Ms)
+            {
+                Attributes = [("newer.index", (long)i)],
+            };
+        McpTraceTesting.Write(host, newer);
+
+        async Task<JsonElement> Preview(object body)
+        {
+            using var response = await admin.PostAsJsonAsync("/api/mcp/preview", body);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        // No service named: the store has no index to read an attribute of its newest spans by.
+        var byAttribute = await Preview(new { signal = "traces", query = $".deep.marker = \"{marker}\"" });
+        Assert.True(byAttribute.GetProperty("found").GetBoolean(), byAttribute.ToString());
+        Assert.False(byAttribute.GetProperty("partial").GetBoolean(), byAttribute.ToString());
+        Assert.Equal(span.ToString(), byAttribute.GetProperty("spanId").GetString());
+
+        // As a profile of two services: its scope is an OR of the two, which no index answers either.
+        var (profileId, _) = await McpTraceTesting.ProfileAsync(admin, "preview of two", [one, two]);
+        var asProfile = await Preview(new { signal = "traces", profileId, query = ".deep.marker != nil" });
+        Assert.True(asProfile.GetProperty("found").GetBoolean(), asProfile.ToString());
+        Assert.Equal(span.ToString(), asProfile.GetProperty("spanId").GetString());
+
+        // A filter no span meets reads the day out: not found, and known not to be there.
+        var none = await Preview(new { signal = "traces", query = $".deep.marker = \"absent-{marker}\"" });
+        Assert.False(none.GetProperty("found").GetBoolean(), none.ToString());
+        Assert.False(none.GetProperty("partial").GetBoolean(), none.ToString());
     }
 }

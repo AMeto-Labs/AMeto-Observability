@@ -89,6 +89,17 @@ internal sealed class TraceTools
             : null;
     }
 
+    /// <summary>
+    /// A call whose time ran out before it had anything to show: a timed-out call, said to be one —
+    /// never "not found", which nothing read can tell.
+    /// </summary>
+    private static ToolResult OutOfTime(string what) => new()
+    {
+        Text    = $"The call ran out of its time budget {what}. Call again: a busy trace store answers more slowly.",
+        IsError = true,
+        Status  = ToolResult.TimedOut,
+    };
+
     // ── traces_overview ───────────────────────────────────────────────────────
 
     private async Task<ToolResult> OverviewAsync(ToolCall call, CancellationToken ct)
@@ -126,7 +137,7 @@ internal sealed class TraceTools
         sb.Append("traces ").Append(from.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" … ")
           .Append(to.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" UTC (")
           .Append(TimeWindow.Describe(to - from)).Append(") · ").Append(spans).Append(spans == 1 ? " span" : " spans")
-          .Append(" · ").Append(errors).Append(errors == 1 ? " with an error" : " with an error");
+          .Append(" · ").Append(errors).Append(" with an error");
         if (service is not null) sb.Append(" · ").Append(service);
         sb.Append('\n');
         if (volume is { TotalTraces: > 0 })
@@ -134,6 +145,10 @@ internal sealed class TraceTools
               .Append(Percent(volume.ErrorTraces, volume.TotalTraces)).Append('\n');
         if (windowNote is not null) sb.Append("note: ").Append(windowNote).Append('\n');
         if (profile.Services.Count > 0) sb.Append("note: only the services this profile sees are counted.\n");
+        // The engine adds up a stored segment's totals whole when it overlaps the window, for the
+        // services and for the calls between them alike: a short window says more than it held.
+        // The number of traces is not among them: it counts the traces that start in the window.
+        sb.Append("note: the counts by service and of the calls from one service to another include whole stored segments that overlap the window, so they may hold spans from just outside it.\n");
         NoteAvailability(sb);
         if (call.TimedOut()) sb.Append("note: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n");
 
@@ -395,6 +410,46 @@ internal sealed class TraceTools
         return min;
     }
 
+    /// <summary>The page the newest match is looked for in: the size the TraceQL stream pages at.</summary>
+    private const int NewestMatchPage = 200;
+
+    /// <summary>
+    /// The newest trace of the window with a span <paramref name="predicate"/> matches — or none,
+    /// and whether that is known. One page of the executor is not the window: it reads
+    /// <c>limit × 10</c> spans by the hints alone (none for an attribute in the hot tier, none for an
+    /// OR of services) and filters only those, so a page without a row says nothing of what lies
+    /// under its scan floor. Pages down the window as <see cref="PageAsync"/> does, until a row, a
+    /// page that read its window out, or <paramref name="ct"/>. <c>Partial</c>: it stopped before
+    /// the window was read — out of time, at a floor that would not move, or past a file it could
+    /// not read — and "none" is then no answer.
+    /// </summary>
+    internal static async Task<(TraceRowDto? Row, bool Partial)> NewestMatchAsync(
+        ITraceProvider traces, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
+    {
+        long fromNano   = from.ToUnixTimeMilliseconds() * 1_000_000L;
+        long cursorNano = to.ToUnixTimeMilliseconds() * 1_000_000L;
+        bool unreadable = false;
+        try
+        {
+            while (true)
+            {
+                if (!TryCeilToMillisecond(cursorNano, out var pageTo)) return (null, true);
+                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate, from, pageTo, NewestMatchPage, ct).ConfigureAwait(false);
+                unreadable |= page.Unreadable;
+
+                // Newest first, and every band above this page was read without a match.
+                if (page.Rows.Count > 0) return (page.Rows[0], false);
+                if (!page.Capped || page.ScanFloorNano <= fromNano) return (null, unreadable);
+                if (page.ScanFloorNano >= cursorNano) return (null, true);
+                cursorNano = page.ScanFloorNano;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (null, true);
+        }
+    }
+
     /// <summary>The millisecond a page is asked up to: the lowest one the cursor does not sit above.</summary>
     private static bool TryCeilToMillisecond(long nano, out DateTimeOffset ceiling)
     {
@@ -440,6 +495,11 @@ internal sealed class TraceTools
         }
         catch (OperationCanceledException) when (call.TimedOut()) { }
 
+        // Out of time before a span the profile sees came: whether the trace is there is not known.
+        // The same for a trace of other services and for none — what the call read is not said.
+        if (spans.Count == 0 && call.TimedOut())
+            return OutOfTime("before it read a span of this trace, so whether the trace is there is not known");
+
         // A trace none of whose spans the profile sees is, to the profile, one that does not exist.
         if (spans.Count == 0)
             return ToolResult.Refused(RefusalKind.Scope,
@@ -477,8 +537,10 @@ internal sealed class TraceTools
         if (only is { } spanId)
         {
             if (tree.Find(spanId) is not { } span)
-                return ToolResult.Refused(RefusalKind.Scope,
-                    $"The trace has no span {spanId} among the spans this profile sees. Span ids are the bracketed ones of a traces_get line.");
+                return call.TimedOut()
+                    ? OutOfTime($"before it reached span {spanId}, so whether the trace holds it is not known")
+                    : ToolResult.Refused(RefusalKind.Scope,
+                        $"The trace has no span {spanId} among the spans this profile sees. Span ids are the bracketed ones of a traces_get line.");
             sb.Append('\n');
             AppendSpanLine(sb, span, start, depth: 0, policy, stats);
             if (!span.ParentSpanId.IsEmpty && tree.Find(span.ParentSpanId) is not null)
@@ -517,17 +579,22 @@ internal sealed class TraceTools
         StringBuilder sb, SpanTree tree, long start, string mode, MaskingPolicy policy, MaskStats stats, int budget)
     {
         var order = tree.DepthFirst();
-        var lines = new string[order.Count];
-        var lineStats = new MaskStats[order.Count];
-        int used = sb.Length, fit = 0;
+        var lines = new List<string>(Math.Min(order.Count, 256));
+        var lineStats = new List<MaskStats>(lines.Capacity);
+        int used = sb.Length;
+        // A line is written — and the name in it masked — only while the lines fit: the first that
+        // does not ends the walk, and the spans after it are only counted.
         for (int i = 0; i < order.Count; i++)
         {
             var line = new StringBuilder(160);
-            lineStats[i] = new MaskStats();
-            AppendSpanLine(line, order[i].Span, start, order[i].Depth, policy, lineStats[i]);
-            lines[i] = line.ToString();
-            if (fit == i && (i == 0 || used + lines[i].Length <= budget)) { used += lines[i].Length; fit++; }
+            var own  = new MaskStats();
+            AppendSpanLine(line, order[i].Span, start, order[i].Depth, policy, own);
+            if (i > 0 && used + line.Length > budget) break;
+            used += line.Length;
+            lines.Add(line.ToString());
+            lineStats.Add(own);
         }
+        int fit = lines.Count;
 
         // Which of the spans shown get their attributes, in the order of who comes first.
         var blocks = new string?[fit];
@@ -747,9 +814,15 @@ internal sealed class TraceTools
         if (windowNote is not null) sb.Append("note: ").Append(windowNote).Append('\n');
         if (unreadable > 0) sb.Append("note: ").Append(unreadable).Append(unreadable == 1 ? " span's attributes" : " spans' attributes").Append(" could not be read.\n");
         NoteAvailability(sb);
+        // Out of time, the spans read are a part of the window's, and none read is not "none there".
+        bool timedOut = call.TimedOut();
+        if (timedOut)
+            sb.Append("note: the call ran out of its time budget; what is below comes from the spans read before it did. Narrow the window or name a service.\n");
 
         if (fields.Count == 0)
-            sb.Append(spans.Count == 0 ? "No attributes: there are no spans in this window.\n" : "No attributes on these spans.\n");
+            sb.Append(spans.Count > 0 ? "No attributes on these spans.\n"
+                      : timedOut       ? "No attributes: no span was read before the time ran out.\n"
+                      :                  "No attributes: there are no spans in this window.\n");
         else
         {
             var ordered = fields.OrderByDescending(static f => f.Value.Count).ThenBy(static f => f.Key, StringComparer.Ordinal).ToList();
@@ -791,7 +864,7 @@ internal sealed class TraceTools
         return new ToolResult
         {
             Text   = sb.ToString(),
-            Status = call.TimedOut() ? ToolResult.TimedOut : ToolResult.Ok,
+            Status = timedOut ? ToolResult.TimedOut : ToolResult.Ok,
             Events = spans.Count,
             Stats  = stats,
         };

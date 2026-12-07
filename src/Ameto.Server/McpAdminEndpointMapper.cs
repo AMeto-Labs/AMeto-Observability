@@ -969,15 +969,20 @@ internal static class McpAdminEndpointMapper
 
         using var deadline = Deadline(gate, ctx.RequestAborted);
         SpanRecord? span = null;
+        // A read the budget (or a file that would not read) stopped before its end: then "not
+        // found" is not known, and the answer says so.
+        bool partial = false;
         try
         {
             if (predicate is not null)
             {
-                var now  = DateTimeOffset.UtcNow;
-                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate, now.AddDays(-1), now, 1, deadline.Token);
-                if (page.Rows.Count > 0
-                    && TraceId.TryParseHex(page.Rows[0].TraceId, out traceId)
-                    && SpanId.TryParseHex(page.Rows[0].SpanId, out var matched))
+                // Paged down the day: one page of the executor is not the window.
+                var now = DateTimeOffset.UtcNow;
+                var (row, cut) = await TraceTools.NewestMatchAsync(traces, predicate, now.AddDays(-1), now, deadline.Token);
+                partial = cut;
+                if (row is not null
+                    && TraceId.TryParseHex(row.TraceId, out traceId)
+                    && SpanId.TryParseHex(row.SpanId, out var matched))
                     wanted = matched;
             }
             if (!traceId.IsEmpty)
@@ -993,7 +998,7 @@ internal static class McpAdminEndpointMapper
                     if (span is null || (s.ParentSpanId.IsEmpty && !span.ParentSpanId.IsEmpty)) span = s;
                 }
         }
-        catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { /* the budget: nothing found in time */ }
+        catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
         // A store that shut down while it was read answers empty: "not found" would be untrue.
         if (traces.Availability == QueryAvailability.Closed) return TraceStoreClosed();
 
@@ -1003,6 +1008,7 @@ internal static class McpAdminEndpointMapper
             w.WriteStartObject();
             w.WriteString("signal", McpSignalNames.Traces);
             w.WriteBoolean("found", span is not null);
+            w.WriteBoolean("partial", partial);
             if (span is not null)
             {
                 var total = new MaskStats();

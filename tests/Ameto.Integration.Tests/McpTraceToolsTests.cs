@@ -9,6 +9,7 @@ using Ameto.Core;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using MessagePack;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Client;
 
@@ -408,6 +409,8 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         NothingForeign(overview);
         Assert.Matches($@"(?m)^{a}\s+1\s+0\s+0%\s", overview);
         Assert.DoesNotContain("calls between services", overview);
+        // A sidecar is a segment's whole: the answer says that its counts may reach past the window.
+        Assert.Contains("include whole stored segments that overlap the window", overview);
     }
 
     [Fact]
@@ -957,5 +960,145 @@ public sealed class McpClosedTraceStoreTests
 
         using var preview = await admin.PostAsJsonAsync("/api/mcp/preview", new { signal = "traces" });
         Assert.Equal(HttpStatusCode.ServiceUnavailable, preview.StatusCode);
+    }
+}
+
+/// <summary>
+/// A trace store slower than the call's time budget: what was not read is never said not to be
+/// there. traces_get says it ran out of time, not "no such trace"; traces_fields says its list
+/// comes from the spans read until then; the preview says it is partial; each call is recorded
+/// as timed out, never as refused.
+/// </summary>
+public sealed class McpStalledTraceStoreTests(McpStalledTraceStoreTests.Host host) : IClassFixture<McpStalledTraceStoreTests.Host>
+{
+    public sealed class Host : AmetoWebAppFactory
+    {
+        /// <summary>Short, so a call that waits on the store runs out of it soon; long enough for a trace's first span to come.</summary>
+        protected override QueryOptions ConfiguredQuery => new() { Timeout = TimeSpan.FromSeconds(1) };
+
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            // Registered last: the ITraceProvider the trace tools and the preview are given.
+            builder.ConfigureTestServices(static services =>
+                services.AddSingleton<ITraceProvider>(static sp => new StallingTraces(sp.GetRequiredService<TraceStorageEngine>())));
+        }
+    }
+
+    /// <summary>
+    /// The store as a busy disk makes it: a trace's first span comes, then nothing more, and a
+    /// search finds nothing, until the caller gives up.
+    /// </summary>
+    private sealed class StallingTraces(ITraceProvider inner) : ITraceProvider
+    {
+        public QueryAvailability Availability => inner.Availability;
+
+        public async IAsyncEnumerable<SpanRecord> GetTraceAsync(
+            TraceId traceId, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (var span in inner.GetTraceAsync(traceId, ct))
+            {
+                yield return span;
+                break;
+            }
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+
+        public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
+            SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null,
+            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            yield break;
+        }
+    }
+
+    /// <summary>A trace of two spans: the root, which the store hands over, and its child, which it never does.</summary>
+    private (TraceId Trace, SpanId Child, string Service) WriteTrace(string name)
+    {
+        string service = McpTesting.NewService();
+        var trace = McpTraceTesting.NewTraceId();
+        var root  = McpTraceTesting.NewSpanId();
+        var child = McpTraceTesting.NewSpanId();
+        long t0   = McpTraceTesting.Ago(TimeSpan.FromMinutes(2));
+        McpTraceTesting.Write(host,
+            new McpTraceTesting.Span(trace, root, service, name, t0) { Attributes = [("slow.key", "slow-value")] },
+            new McpTraceTesting.Span(trace, child, service, "SELECT slow", t0 + McpTraceTesting.Ms) { Parent = root, Kind = SpanKind.Client });
+        return (trace, child, service);
+    }
+
+    [Fact]
+    public async Task ACallWhoseTimeRunsOut_SaysSo_AndNeverThatThereIsNoSuchTrace()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        var (trace, child, service) = WriteTrace("GET /slow");
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "stalled", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+
+        // Not one span before the time ran out: whether the trace is there is not known.
+        var (unknown, unknownError) = await McpTraceTesting.Call(client, "traces_get", ("trace", McpTraceTesting.NewTraceId().ToString()));
+        Assert.True(unknownError, unknown);
+        Assert.Contains("ran out of its time budget before it read a span of this trace", unknown);
+        Assert.DoesNotContain("There is no trace", unknown);
+
+        // The root came and the child did not: the tree may be incomplete, and the child is not "not there".
+        var (tree, treeError) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()));
+        Assert.False(treeError, tree);
+        Assert.Contains("GET /slow", tree);
+        Assert.Contains("the trace above may be incomplete", tree);
+        var (bySpan, bySpanError) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()), ("span", child.ToString()));
+        Assert.True(bySpanError, bySpan);
+        Assert.Contains($"before it reached span {child}", bySpan);
+        Assert.DoesNotContain("has no span", bySpan);
+
+        // No span read: no attributes to list, and not "no spans in this window".
+        var (fields, fieldsError) = await McpTraceTesting.Call(client, "traces_fields");
+        Assert.False(fieldsError, fields);
+        Assert.Contains("the call ran out of its time budget", fields);
+        Assert.Contains("No attributes: no span was read before the time ran out.", fields);
+        Assert.DoesNotContain("there are no spans in this window", fields);
+
+        var activity = await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profileId}");
+        var calls = activity.GetProperty("calls").EnumerateArray().ToList();
+        Assert.Equal(4, calls.Count);
+        Assert.All(calls, static c =>
+        {
+            Assert.Equal("Timed out", c.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Null, c.GetProperty("refusalKind").ValueKind);
+        });
+    }
+
+    [Fact]
+    public async Task APreviewWhoseTimeRunsOut_SaysItIsPartial()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        var (trace, child, service) = WriteTrace("GET /slow-preview");
+
+        async Task<JsonElement> Preview(object body)
+        {
+            using var response = await admin.PostAsJsonAsync("/api/mcp/preview", body);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        // By a query: the search read nothing before the time ran out, so "not found" is no answer.
+        var byQuery = await Preview(new { signal = "traces", query = $"service = \"{service}\"" });
+        Assert.False(byQuery.GetProperty("found").GetBoolean(), byQuery.ToString());
+        Assert.True(byQuery.GetProperty("partial").GetBoolean(), byQuery.ToString());
+
+        // By its ids: the child never came.
+        var byChild = await Preview(new { signal = "traces", trace = trace.ToString(), span = child.ToString() });
+        Assert.False(byChild.GetProperty("found").GetBoolean(), byChild.ToString());
+        Assert.True(byChild.GetProperty("partial").GetBoolean(), byChild.ToString());
+
+        // The trace's root came, and is shown — from a read that was cut.
+        var byTrace = await Preview(new { signal = "traces", trace = trace.ToString() });
+        Assert.True(byTrace.GetProperty("found").GetBoolean(), byTrace.ToString());
+        Assert.True(byTrace.GetProperty("partial").GetBoolean(), byTrace.ToString());
+        Assert.Equal("GET /slow-preview", byTrace.GetProperty("name").GetProperty("stored").GetString());
     }
 }
