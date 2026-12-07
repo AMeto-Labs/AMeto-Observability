@@ -124,7 +124,8 @@ public static class BuiltInTools
 
         new(TracesSearch, "Search traces",
             "Traces with at least one span matching a TraceQL filter, newest first. Each trace is one row, made of all its spans in the window " +
-            "that match: its 'ref' for traces_get, the start, service, name and duration of its root span (or of its earliest matching span " +
+            "that match (a note says when a stored file that could not be read left some out): " +
+            "its 'ref' for traces_get, the start, service, name and duration of its root span (or of its earliest matching span " +
             "when the root does not match), its status, how many spans matched, and their services. " +
             "Filter examples: { status = error }, { .http.route = \"/pay\" && duration > 500ms }, { service = \"api\" && name = \"GET /users\" }. " +
             "Values replaced by tokens (h:…) can be filtered on by the token with = or !=. " +
@@ -135,7 +136,7 @@ public static class BuiltInTools
                     {{TimeProperties}},
                     "service": { "type": "string", "description": "Only spans of this service." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Most traces to return. Default 20." },
-                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it." }
+                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it. Without from and to, the call goes on in the window the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window." }
                 } }
                 """))
             { Signal = McpSignals.Traces, TakesFreeFilter = true },

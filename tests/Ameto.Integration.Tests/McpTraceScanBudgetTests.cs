@@ -207,4 +207,47 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         Assert.Equal([high.Trace.ToString(), low.Trace.ToString()], Refs(next));
         Assert.EndsWith("\nend of results\n", next);
     }
+
+    [Fact]
+    public async Task ATraceWhoseReadIsShortInTheCallAfterOneThatRanOutOfTime_IsNamed_NotTakenAsSent()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(135));
+        // T's root at 600.5 ms past t0 and its child at 530; spans that do not match at 600.2, and
+        // 498 a millisecond apart from 601 up; a row a call. The first page reads 500 spans, down
+        // to 600.2: it meets T by its root and reads it whole, placed at its child, under the
+        // page's floor — the next page sends it. That page waits past the 3 s the call has: the
+        // call hands on the floor, 600.2, under T's root, as its cursor.
+        //   The next call's page meets T by both spans, and T's read now leaves the child out: one
+        // match of the two the page met, at the root, above the cursor. Taken by its read, T was
+        // sent; it never was. The read is short, and T is named.
+        var t    = McpTraceTesting.NewTraceId();
+        var root = McpTraceTesting.NewSpanId();
+        McpTraceTesting.Write(host,
+            new McpTraceTesting.Span(t, root, service, "match", t0 + 600 * Ms + Ms / 2),
+            new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", t0 + 530 * Ms) { Parent = root },
+            One(service, "noise", t0 + 600 * Ms + Ms / 5));
+        McpTraceTesting.Write(host, Noise(service, t0 + 601 * Ms, 498));
+        host.Engine.Before(service, page: 1, _ => host.Engine.Slow(service, TimeSpan.FromSeconds(5)));
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "short after a cut", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 1));
+        var (first, firstError) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(firstError, first);
+        Assert.Empty(Refs(first));
+        Assert.Contains("note: the search ran out of its time budget", first);
+        string cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n$").Groups[1].Value;
+        Assert.StartsWith($"t1.{t0 + 600 * Ms + Ms / 5}.", cursor);
+
+        host.Engine.Slow(service, TimeSpan.Zero);
+        host.Engine.LeaveOut(t, t0 + 530 * Ms);
+        var (next, nextError) = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", cursor)]);
+        Assert.False(nextError, next);
+        Assert.Empty(Refs(next));
+        Assert.Contains(NamedNote(t), next);
+        Assert.EndsWith("\nend of results\n", next);
+    }
 }

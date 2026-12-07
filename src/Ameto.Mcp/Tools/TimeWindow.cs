@@ -64,12 +64,21 @@ internal static class TimeWindow
             error = "'from' is later than 'to'.";
             return false;
         }
-        if (toUtc - fromUtc > max)
-        {
-            fromUtc = toUtc - max;
-            note = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
-        }
+        Hold(ref fromUtc, toUtc, max, out note);
         return true;
+    }
+
+    /// <summary>
+    /// A window no wider than <paramref name="max"/>: a wider one is narrowed to its most recent
+    /// part, and <paramref name="note"/> says so. Every window a call reads is held so — one resolved
+    /// from its arguments, and one a cursor carries, which a forged cursor could make of any width.
+    /// </summary>
+    public static void Hold(ref DateTimeOffset fromUtc, DateTimeOffset toUtc, TimeSpan max, out string? note)
+    {
+        note = null;
+        if (toUtc - fromUtc <= max) return;
+        fromUtc = toUtc - max;
+        note    = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
     }
 
     /// <summary>Null for an absent value; false for one that is neither a timestamp nor relative.</summary>

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Ameto.Core;
 using Ameto.Mcp.Tools;
 using Ameto.Storage;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -23,8 +24,15 @@ namespace Ameto.Mcp;
 /// </summary>
 internal sealed class McpToolHost(
     McpStore store, LogTools tools, TraceTools traces, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
-    StorageEngine storage, ILogger<McpToolHost> logger)
+    StorageEngine storage, [FromKeyedServices(McpToolHost.ClockKey)] TimeProvider clock, ILogger<McpToolHost> logger)
 {
+    /// <summary>
+    /// The key of the clock a call takes its "now" from — the instant a relative time window is
+    /// resolved against, and the one the call is recorded and counted at: <see cref="TimeProvider.System"/>,
+    /// and in tests a clock they set.
+    /// </summary>
+    public const string ClockKey = "ameto-mcp-clock";
+
     /// <summary>
     /// The signals this server keeps, and so the ones a built-in tool may be offered for: logs
     /// always, traces unless tracing is switched off (<c>Ameto:Tracing:Enabled</c>).
@@ -160,7 +168,7 @@ internal sealed class McpToolHost(
             foreach (var (key, value) in sent) arguments[key] = value;
 
         long started = Stopwatch.GetTimestamp();
-        var  now     = DateTimeOffset.UtcNow;
+        var  now     = clock.GetUtcNow();
 
         // A name is a published tool the profile was granted, or else a built-in one it has
         // switched on: the tool a call runs is the one its list showed under that name.
@@ -238,7 +246,7 @@ internal sealed class McpToolHost(
     /// </summary>
     public Task<ToolResult> TestAsync(
         McpPublishedTool tool, McpProfile profile, Dictionary<string, JsonElement> arguments, CancellationToken ct) =>
-        RunAsync(tool.Name, tool, profile, store.Current, arguments, DateTimeOffset.UtcNow, ct);
+        RunAsync(tool.Name, tool, profile, store.Current, arguments, clock.GetUtcNow(), ct);
 
     /// <summary>What a call is told when the store of its signal has shut down.</summary>
     private static string ClosedStore(McpSignals signal) => signal == McpSignals.Traces

@@ -62,8 +62,12 @@ public sealed class McpTraceBandTests(Host host) : IClassFixture<Host>
 
         // A band that settled nothing is asked a quarter as wide, and a band read is widened again:
         // the pages are a few dozen, not one a few seconds of a two-hour window.
-        int pages = host.Engine.AskedFor(service).Count;
-        Assert.True(pages <= 40, $"{pages} pages");
+        var asked = host.Engine.AskedFor(service);
+        Assert.True(asked.Count <= 40, $"{asked.Count} pages");
+        // And the crowd was there to pass: a page was asked at the largest size, and over a band
+        // narrower than the window — not only pages a store with fewer spans would read through.
+        Assert.Contains(asked, static a => a.Limit == 10_000);
+        Assert.Contains(asked, a => a.From > asked[0].From);
     }
 
     /// <summary>
@@ -107,8 +111,12 @@ public sealed class McpTraceBandTests(Host host) : IClassFixture<Host>
         else
             Assert.DoesNotContain("note:", answer);
         Assert.EndsWith("\nend of results\n", answer);
-        int pages = host.Engine.AskedFor(service).Count;
-        Assert.True(pages <= 40, $"{pages} pages");
+        var asked = host.Engine.AskedFor(service);
+        Assert.True(asked.Count <= 40, $"{asked.Count} pages");
+        // And the crowd was there to pass: a page was asked at the largest size, and over a band
+        // narrower than the window — not only pages a store with fewer spans would read through.
+        Assert.Contains(asked, static a => a.Limit == 10_000);
+        Assert.Contains(asked, a => a.From > asked[0].From);
     }
 
     /// <summary>
@@ -137,7 +145,11 @@ public sealed class McpTraceBandTests(Host host) : IClassFixture<Host>
         Assert.True(preview.GetProperty("found").GetBoolean(), preview.ToString());
         Assert.False(preview.GetProperty("partial").GetBoolean(), preview.ToString());
         Assert.Equal(atT.Trace.ToString(), preview.GetProperty("traceId").GetString());
-        int pages = host.Engine.AskedFor(service).Count;
-        Assert.True(pages <= 40, $"{pages} pages");
+        var asked = host.Engine.AskedFor(service);
+        Assert.True(asked.Count <= 40, $"{asked.Count} pages");
+        // And the crowd was there to pass: a page was asked at the largest size, and over a band
+        // narrower than the window — not only pages a store with fewer spans would read through.
+        Assert.Contains(asked, static a => a.Limit == 10_000);
+        Assert.Contains(asked, a => a.From > asked[0].From);
     }
 }
