@@ -54,9 +54,8 @@ public static partial class TraceQLExecutor
     /// <param name="spanLimit">The most spans read, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>
     /// <param name="groupLimit">The most groups returned (at least 1); <see cref="SpanAggregation.GroupsFound"/> says how many there were.</param>
     /// <param name="ct">The caller's time budget. Cancelled, the read throws <see cref="OperationCanceledException"/>
-    /// and answers nothing — not a floor, as a log count cut short is: the scan keeps the window's newest
-    /// spans in a bounded heap and hands them over only once it has read every block, so before then
-    /// there is no newest part to speak for.</param>
+    /// and answers nothing — not a floor, as a log count cut short is: a cancelled scan leaves no
+    /// <see cref="SpanScanFloor"/>, so nothing says how far down the window it had read.</param>
     public static async Task<SpanAggregation> AggregateAsync(
         ITraceProvider              provider,
         SpanPredicate               predicate,
@@ -360,17 +359,15 @@ internal sealed class SpanGroupFolder : IDisposable
         EndValue(at, n);
     }
 
-    /// <summary>The number's text, as <c>AttributePredicate</c> formats it: invariant, shortest round-trip.</summary>
+    /// <summary>
+    /// The number's text, as <c>AttributePredicate</c> formats it: invariant, shortest round-trip.
+    /// 32 chars always hold it — the longest is 24 (<c>-1.7976931348623157E+308</c>) — so the format
+    /// cannot run out of room, and there is no road for one that did.
+    /// </summary>
     private void WriteFloat(double value)
     {
         int at = BeginValue(32);
-        if (!value.TryFormat(_buf.AsSpan(at), out int n, default, CultureInfo.InvariantCulture))
-        {
-            string text = value.ToString(CultureInfo.InvariantCulture);
-            Ensure(3 + text.Length);
-            text.AsSpan().CopyTo(_buf.AsSpan(at));
-            n = text.Length;
-        }
+        value.TryFormat(_buf.AsSpan(at), out int n, default, CultureInfo.InvariantCulture);
         EndValue(at, n);
     }
 

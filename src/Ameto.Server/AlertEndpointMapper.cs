@@ -223,9 +223,9 @@ public static class AlertEndpointMapper
             // The groups of a rule that reads them: a log or TraceQL rule with keys, a metric rule split by its labels.
             if (rule.GroupBy is { Length: > 0 } && (rule.IsLogAggregation || rule.IsTraceQuery || rule.IsPerGroup))
             {
-                // Each group as a check acts on it, as `value` is for the rule: a read that stopped
-                // short of the window has a count's floor where the floor decides, and no value where
-                // it cannot decide — the newest spans' p95 is no group's p95, nor past anything.
+                // Each group as a check acts on it, as `value` is for the rule: a span read that stopped
+                // at its limit has a count's floor where the floor decides, the newest spans' p95 as
+                // read, and no value where it cannot decide.
                 var acted = reading.Values.Select(g => AlertEvaluator.GroupCheckValue(rule, reading, g.Value)).ToArray();
                 answer["groups"] = reading.Values.Take(AlertRule.DefaultMaxGroups).Select((g, i) => new
                 {
@@ -247,12 +247,16 @@ public static class AlertEndpointMapper
                     answer["query"] = text;
             }
             // A trace rule's road: the per-service statistics, or its spans — how many were read, and
-            // when the read stopped at its limit, the N of "by the newest N spans of the window".
+            // when the read stopped at its limit, the N of "by the newest N spans of the window", how
+            // much of the window they cover ("its last 42 s"), and whether a rule on span durations
+            // has a threshold no span among them can have run (AlertEvaluator.SampleCannotReach).
             if (reading.Road is { } road)
             {
                 answer["road"] = road == AlertReadRoad.Spans ? "spans" : "stats";
                 if (road == AlertReadRoad.Spans) answer["scanned"] = reading.Scanned;
                 if (reading.SpansRead is { } spansRead) answer["spansRead"] = spansRead;
+                if (reading.SampleCovers is { } covers) answer["spansCoverSeconds"] = Math.Round(covers.TotalSeconds, 3);
+                if (AlertEvaluator.SampleCannotReach(rule, reading)) answer["spansShorterThanThreshold"] = true;
             }
             if (reading.Partial)
             {
@@ -507,8 +511,11 @@ public static class AlertEndpointMapper
             Measure     = measure,
             PerGroup    = req.PerGroup,
             MaxGroups   = Math.Clamp(req.MaxGroups ?? AlertRule.DefaultMaxGroups, 1, AlertRule.MaxGroupsLimit),
-            Metric      = req.Metric,
-            Aggregation = req.Aggregation,
+            // Stored as the evaluator reads them: a metric's name without the spaces around it, an
+            // aggregation in lower case — the editor's choices are lower case, and a rule saved through
+            // the API as "Quantile" would otherwise come back to it as no choice at all.
+            Metric      = req.Metric?.Trim(),
+            Aggregation = req.Aggregation?.Trim().ToLowerInvariant(),
             Quantile    = req.Quantile,
             GroupBy     = req.GroupBy,
             Labels      = req.Labels,
@@ -621,7 +628,7 @@ public static class AlertEndpointMapper
     {
         bool changed = validateAll || existing is null || existing.Source != AlertSource.Metric
             || measure is not null
-            || !string.Equals(req.Metric ?? "", existing.Metric ?? "", StringComparison.Ordinal)
+            || !string.Equals(req.Metric?.Trim() ?? "", existing.Metric ?? "", StringComparison.Ordinal)
             || !string.Equals(req.Aggregation ?? "", existing.Aggregation ?? "", StringComparison.OrdinalIgnoreCase)
             || req.Quantile != existing.Quantile || req.PerGroup != existing.PerGroup
             || !SameKeys(existing.GroupBy, req.GroupBy) || !SameLabels(existing.Labels, req.Labels);
@@ -630,6 +637,10 @@ public static class AlertEndpointMapper
         if (measure is not null)
             return Refuse("A metric rule measures by its aggregation — rate, avg, max and the rest — not by a measure.",
                 "measure", out error, out field);
+        // A rule saved with no metric before this was checked keeps being toggled: only a new or
+        // changed definition is held to it.
+        if (string.IsNullOrWhiteSpace(req.Metric))
+            return Refuse("A metric rule names the metric it reads.", "metric", out error, out field);
         var agg = Ameto.Metrics.MetricAggregation.Last;
         if (!string.IsNullOrWhiteSpace(req.Aggregation)
             && (!Enum.TryParse(req.Aggregation, ignoreCase: true, out agg) || !Enum.IsDefined(agg) || int.TryParse(req.Aggregation, out _)))

@@ -54,18 +54,21 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     {
         foreach (var e in _more) await e.DisposeAsync();
         await _evaluator.DisposeAsync();
+        foreach (var t in _moreTraces) await t.DisposeAsync();
         await _traces.DisposeAsync();
         TestDataDirectory.Delete(_root);   // clears the pool the alert stores' connections to Ameto.db are parked in
     }
 
-    private AlertEvaluator NewEvaluator(IAlertSearchGate? gate = null)
+    private readonly List<TraceStorageEngine> _moreTraces = [];
+
+    private AlertEvaluator NewEvaluator(IAlertSearchGate? gate = null, TraceStorageEngine? traces = null)
     {
         AlertEvaluator.NoTimedLoopForTest.Value = true;
         var ev = new AlertEvaluator(
             _store, new AlertDispatcher(NullLogger<AlertDispatcher>.Instance), _persist,
             AlertHeaderCountTests.ThrowingProxy.For<IQueryExecutor>(),
             null!,   // the log engine: no rule here reads it
-            _metrics, _traces, _log, searchGate: gate);
+            _metrics, traces ?? _traces, _log, searchGate: gate);
         ev._onDispatchForTest = _sent.Enqueue;
         return ev;
     }
@@ -136,36 +139,309 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_read_that_stops_at_its_span_limit_decides_only_what_a_floor_can_and_says_so()
+    public async Task A_read_that_stops_at_its_span_limit_decides_by_the_newest_spans_both_ways_and_says_so()
     {
         Spans(AlertEvaluator.MaxTraceSpans + 50, name: "GET /x", status: SpanStatusCode.Error);
         TraceRule("floor", "{ name = \"GET /x\" }", AlertMeasureKind.Count, 5_000);
+        TraceRule("past",  "{ name = \"GET /x\" }", AlertMeasureKind.Count, 20_000);
         TraceRule("below", "{ name = \"GET /x\" }", AlertMeasureKind.Count, 20_000, cmp: AlertComparator.LessThan);
         var rate = TraceRule("rate", "{ name = \"GET /x\" }", AlertMeasureKind.ErrorRate, 50);
 
         await Check();
 
-        // A floor of 10 000 is past 5 000; it proves nothing about "below 20 000", nor does an error
-        // rate of the newest spans say what the window's is.
-        var fired = Assert.Single(_sent);
-        Assert.Equal("floor", fired.Rule.Id);
-        Assert.Equal("by the newest 10,000 spans of the window", fired.ReadNote);
-        Assert.Equal(AlertState.Ok, State("below").State);
-        Assert.Equal(AlertState.Ok, State("rate").State);
+        // The newest 10 000 spans are all errors: the rate fires on them, and a floor of 10 000 is past
+        // 5 000. The floor proves nothing about "at least 20 000" or "below 20 000": no verdict on
+        // either, which their state says — not a rule that looks checked and Ok.
+        Assert.Equal(["floor", "rate"], _sent.Select(f => f.Rule.Id).Order().ToArray());
+        // The newest 10 000 started 60 s to 70 s before the check: they cover the window's last 1 min 10 s.
+        Assert.All(_sent, f => Assert.Equal("by the newest 10,000 spans of the window — its last 1 min 10 s", f.ReadNote));
+        var fired = _sent.Single(f => f.Rule.Id == "rate");
+        Assert.Equal(100, fired.Value);
+        foreach (var id in new[] { "past", "below" })
+        {
+            Assert.Equal(AlertState.Ok, State(id).State);
+            Assert.Equal(new AlertSkip("partial", _now), State(id).Skipped);
+        }
+        Assert.Null(State("rate").Skipped);
+        Assert.Null(State("floor").Skipped);
 
         var reading = await Read(rate);
         Assert.True(reading.Partial);
+        Assert.True(reading.Sampled);
         Assert.Equal(AlertEvaluator.MaxTraceSpans, reading.SpansRead);
-        Assert.Equal(100, reading.Values.Single().Value);                     // the number is there,
-        Assert.True(double.IsNaN(AlertEvaluator.RuleValue(rate, reading)));   // and decides nothing
+        Assert.Equal(100, AlertEvaluator.RuleValue(rate, reading));
+        // From where the read stopped — the oldest span read, or the first one not read, started 70 s
+        // before the check — to the window's end; a span read can have run no longer, since it ended by the read.
+        Assert.InRange(reading.SampleCovers!.Value.TotalMilliseconds, 70_000, 70_002);
+        Assert.Equal(reading.SampleCovers.Value.TotalMilliseconds, reading.SampleLongestMs);
 
-        // The message and the webhook say it too.
+        // The message and the webhook say how it was read.
         var wire = new Recorder();
         await new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync(
             new AlertFiredEvent { Rule = WithWebhook(fired.Rule), State = fired.State, Value = fired.Value, At = fired.At, ReadNote = fired.ReadNote });
         var body = Assert.Single(wire.Sent).Body;
-        Assert.Equal("by the newest 10,000 spans of the window", body.GetProperty("readNote").GetString());
-        Assert.Contains("(by the newest 10,000 spans of the window)", body.GetProperty("message").GetString());
+        Assert.Equal("by the newest 10,000 spans of the window — its last 1 min 10 s", body.GetProperty("readNote").GetString());
+        Assert.Contains("(by the newest 10,000 spans of the window — its last 1 min 10 s)", body.GetProperty("message").GetString());
+
+        // Newer spans without an error: the newest 10 000 are theirs now, and the rate resolves on them.
+        _sent.Clear();
+        Spans(AlertEvaluator.MaxTraceSpans + 50, name: "GET /x", agoMs: 30_000);
+        await Check();
+        var resolved = Assert.Single(_sent, f => f.Rule.Id == "rate");
+        Assert.Equal((AlertState.Ok, 0.0), (resolved.State, resolved.Value));
+        Assert.Equal("by the newest 10,000 spans of the window — its last 50 s", resolved.ReadNote);
+        Assert.Equal(AlertState.Firing, State("floor").State);
+    }
+
+    [Fact]
+    public async Task A_store_with_a_segment_it_cannot_read_decides_by_the_spans_it_can_and_says_so()
+    {
+        // A segment of a newer format in the data directory: this build leaves it on disk, and every span
+        // read over any window says part of the trace data could not be read. The store stays available —
+        // a restart would not read it either — so the rules are checked, on what can be read.
+        string dir = Path.Combine(_root, "traces-newer");
+        Directory.CreateDirectory(dir);
+        WriteNewerFormatSegment(dir);
+        var traces = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        _moreTraces.Add(traces);
+        traces.LoadColdSegments();
+        Assert.True(traces.ColdTierIncompleteForTest);
+        Assert.Equal(QueryAvailability.Available, traces.Availability);
+
+        var ev = NewEvaluator(traces: traces);
+        _more.Add(ev);
+        Spans(20, durationMs: 300, into: traces);
+        TraceRule("slow", "{ name = \"GET /pay\" }", AlertMeasureKind.P95, 100);
+        TraceRule("some", "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 10);
+        TraceRule("dead", "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 100, cmp: AlertComparator.LessThan);
+
+        await ev.EvaluateOnceAsync(_now);
+
+        // The p95 of the spans read fires, and so does a floor of 20 past 10, both saying how they were read.
+        Assert.Equal(["slow", "some"], _sent.Select(f => f.Rule.Id).Order().ToArray());
+        Assert.All(_sent, f => Assert.Equal("part of the window's trace data could not be read", f.ReadNote));
+        // "Fewer than 100" is not proven by the 20 that could be read: not decided, and the state says so.
+        var dead = ev.GetStates().Single(s => s.RuleId == "dead");
+        Assert.Equal(AlertState.Ok, dead.State);
+        Assert.Equal("partial", dead.Skipped?.Reason);
+    }
+
+    /// <summary>A segment whose header names a format newer than this build reads — one it keeps on disk, unread.</summary>
+    private static void WriteNewerFormatSegment(string dir)
+    {
+        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 3_600_000L) * 1_000_000L;
+        var spans = new List<SpanRecord>();
+        for (int i = 0; i < 10; i++)
+            spans.Add(new SpanRecord
+            {
+                TraceId = new TraceId(7, (ulong)i + 1), SpanId = new SpanId((ulong)i + 1), ParentSpanId = default,
+                StartTimeUnixNano = start + i * 1_000_000L, DurationNanos = 1_000_000L,
+                Name = "GET /old", ServiceName = "billing", Kind = SpanKind.Server, Status = SpanStatusCode.Ok,
+            });
+        string path = SpanWriter.Write(dir, spans).FilePath;
+        byte[] raw = File.ReadAllBytes(path);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(4), 9);
+        File.WriteAllBytes(path, raw);
+    }
+
+    [Fact]
+    public async Task A_sample_proves_no_recovery_of_a_rule_whose_worst_group_is_its_smallest_count()
+    {
+        // Whole: 5 000 spans of GET /x and 3 of GET /rare — the fewest, 3, is below 5, and it fires.
+        Spans(5_000, name: "GET /x");
+        Spans(3, name: "GET /rare", agoMs: 120_000);
+        TraceRule("fewest", "{}", AlertMeasureKind.Count, 5, groupBy: ["name"], cmp: AlertComparator.LessThan);
+        TraceRule("none", "{ name = \"GET /none\" }", AlertMeasureKind.P95, 1);
+        await Check();
+        Assert.Equal(AlertState.Firing, State("fewest").State);
+        Assert.Equal(3, State("fewest").LastValue);
+        Assert.Null(State("none").Skipped);   // a whole read with no span to compute from is no skip
+
+        // 5 050 newer spans of GET /x: the read stops at the newest 10 000, and GET /rare is not among
+        // them. The smallest count read, 10 000, says nothing of GET /rare's: no recovery, no verdict.
+        _sent.Clear();
+        Spans(5_050, name: "GET /x", agoMs: 30_000);
+        await Check();
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, State("fewest").State);
+        Assert.Equal("partial", State("fewest").Skipped?.Reason);
+    }
+
+    [Fact]
+    public async Task On_a_sample_a_group_unseen_for_two_windows_is_gone_unless_its_absence_is_what_the_rule_watches_for()
+    {
+        // Now: 10 050 error spans of /a, read to the newest 10 000.
+        Spans(AlertEvaluator.MaxTraceSpans + 50, status: SpanStatusCode.Error, attrs: [("http.route", "/a")]);
+        TraceRule("rate",  "{ status = error }", AlertMeasureKind.ErrorRate, 50, groupBy: [".http.route"], perGroup: true);
+        TraceRule("many",  "{ status = error }", AlertMeasureKind.Count, 5_000, groupBy: [".http.route"], perGroup: true);
+        TraceRule("quiet", "{ status = error }", AlertMeasureKind.Count, 5, groupBy: [".http.route"], perGroup: true,
+            cmp: AlertComparator.LessThan);
+        TraceRule("huge",  "{ status = error }", AlertMeasureKind.Count, 20_000, groupBy: [".http.route"], perGroup: true);
+        await Check();
+        Assert.Equal(AlertState.Firing, Assert.Single(State("rate").Groups!).State);
+        Assert.Equal(AlertState.Firing, Assert.Single(State("many").Groups!).State);
+        Assert.Equal(AlertState.Ok,     Assert.Single(State("quiet").Groups!).State);   // a floor of 10 000 is not below 5
+        // No group of "at least 20 000" decided by a floor of 10 000: the rule says so.
+        Assert.Equal("partial", State("huge").Skipped?.Reason);
+        Assert.Null(State("rate").Skipped);
+
+        // 21 minutes on — past two windows — the newest 10 000 spans are all /b's: /a is not among them.
+        var later = _now.AddMinutes(21);
+        Spans(AlertEvaluator.MaxTraceSpans + 50, status: SpanStatusCode.Error, attrs: [("http.route", "/b")], agoMs: -20 * 60_000);
+        _sent.Clear();
+        await _evaluator.EvaluateOnceAsync(later);
+
+        // Gone, for a measure and for "at least 5 000": each resolves, saying what was not seen.
+        foreach (var id in new[] { "rate", "many" })
+        {
+            var closed = Assert.Single(_sent, f => f.Rule.Id == id && f.State == AlertState.Ok);
+            var g = Assert.Single(closed.Groups);
+            Assert.Equal("/a", g.Label);
+            Assert.Equal($"not among the newest spans read since {_now:HH:mm} UTC", g.Note);
+            Assert.DoesNotContain(State(id).Groups!, x => x.Label == "/a");
+        }
+        // Not for "fewer than 5": /a's absence is what it watches for, and a sample cannot show it.
+        var waiting = Assert.Single(State("quiet").Groups!, x => x.Label == "/a");
+        Assert.Equal(AlertState.Ok, waiting.State);
+        Assert.Null(waiting.Value);
+        // Still no verdict on "at least 20 000", since the first check that had none.
+        Assert.Equal(new AlertSkip("partial", _now), State("huge").Skipped);
+        // "Fewer than 5" decided /b by its floor and left /a without a verdict: one group of two, said.
+        Assert.Equal(new AlertSkip("partial", later, 1), State("quiet").Skipped);
+    }
+
+    [Fact]
+    public async Task A_partial_read_that_decides_some_groups_and_not_others_says_how_many_it_left()
+    {
+        // Read whole: ten services, ten spans each — "fewer than 1 span per service" is Ok for all ten.
+        for (int i = 0; i < 10; i++) Spans(10, service: $"svc-{i}", agoMs: 300_000);
+        TraceRule("dead", "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 1, groupBy: ["service"], perGroup: true,
+            cmp: AlertComparator.LessThan);
+        await Check();
+        Assert.Equal(10, State("dead").GroupsTotal);
+        Assert.Null(State("dead").Skipped);
+
+        // Newer, 10 053 spans of nine of them: the read stops at the newest 10 000, and svc-9 is not
+        // among them. Nine floors of at least 1 decide "not fewer than 1"; svc-9's absence is what the
+        // rule watches for, and a sample cannot show it: one group of the ten has no verdict, and the
+        // state says so — the rule is not checked whole while one of its groups is not.
+        for (int i = 0; i < 9; i++) Spans(1_117, service: $"svc-{i}");
+        await Check();
+        Assert.Empty(_sent);
+        Assert.Equal(new AlertSkip("partial", _now, 1), State("dead").Skipped);
+        Assert.Equal(10, State("dead").GroupsTotal);
+        Assert.All(State("dead").Groups!, g => Assert.Equal(AlertState.Ok, g.State));
+
+        // Newer still, 1 200 more of svc-0: the newest 10 000 leave out svc-8 as well — two of ten now.
+        Spans(1_200, service: "svc-0", agoMs: 30_000);
+        await Check();
+        Assert.Equal(new AlertSkip("partial", _now, 2), State("dead").Skipped);
+    }
+
+    [Fact]
+    public async Task A_sample_that_holds_no_span_as_long_as_a_duration_threshold_decides_it_only_by_a_value_past_it()
+    {
+        // Read whole: 20 spans of 200 s on /slow — the rules on their longest span fire, but the one below.
+        Spans(20, name: "GET /slow", durationMs: 200_000, attrs: [("http.route", "/slow")], agoMs: 300_000);
+        // A filter on the name: the spans road, which a sample is read by — the statistics are read whole.
+        const string both = "{ name = \"GET /slow\" || name = \"GET /fast\" }";
+        var longest = TraceRule("long",  both, AlertMeasureKind.Max, 100_000);
+        var shorter = TraceRule("short", both, AlertMeasureKind.Max, 10_000);
+        TraceRule("fast",   both, AlertMeasureKind.Max, 100_000, cmp: AlertComparator.LessThan);
+        TraceRule("routes", both, AlertMeasureKind.Max, 100_000, groupBy: [".http.route"], perGroup: true);
+        await Check();
+        Assert.Equal(["long", "routes", "short"], _sent.Select(f => f.Rule.Id).Order().ToArray());
+        Assert.Equal(AlertState.Ok, State("fast").State);
+
+        // 21 minutes on, the window holds 20 more of them — started 12 minutes on, long ended — and,
+        // newer, 10 050 spans of 5 ms on /fast. The read stops at the newest 10 000, all fast: they
+        // cover the window's last 1 min 10 s, and none of them can have run longer.
+        var later = _now.AddMinutes(21);
+        Spans(20, name: "GET /slow", durationMs: 200_000, attrs: [("http.route", "/slow")], agoMs: -12 * 60_000);
+        Spans(AlertEvaluator.MaxTraceSpans + 50, name: "GET /fast", attrs: [("http.route", "/fast")], agoMs: -20 * 60_000);
+        _sent.Clear();
+        await _evaluator.EvaluateOnceAsync(later);
+
+        // Under 10 s the sample decides: its longest span, 5 ms, resolves the rule. At 100 s it cannot:
+        // 5 ms says nothing of the slow spans before it — no resolution, and no firing of "below
+        // 100 s" either, which every span it holds is. Nor is /slow gone for not being among spans
+        // that could not have been as slow: it stays firing, and /fast, short of 100 s, is no verdict.
+        var resolved = Assert.Single(_sent);
+        Assert.Equal(("short", AlertState.Ok), (resolved.Rule.Id, resolved.State));
+        Assert.Equal("by the newest 10,000 spans of the window — its last 1 min 10 s", resolved.ReadNote);
+        Assert.Equal(AlertState.Firing, State("long").State);
+        Assert.Equal(AlertState.Ok, State("fast").State);
+        Assert.Equal(AlertState.Firing, Assert.Single(State("routes").Groups!, g => g.Label == "/slow").State);
+        foreach (var id in new[] { "long", "fast", "routes" })
+            Assert.Equal(new AlertSkip("partial", later), State(id).Skipped);
+        Assert.Null(State("short").Skipped);
+
+        // The bound runs to the read. Read an hour on, the same spans could have run an hour and
+        // more, and the same sample decides the same rule.
+        using var slot = new AlertSearchSlot(null);
+        var live = await _evaluator.ReadAsync(longest, later - longest.Window, later, slot, CancellationToken.None, preview: true);
+        Assert.InRange(live.SampleLongestMs!.Value, 70_040, 70_042);
+        Assert.True(AlertEvaluator.SampleCannotReach(longest, live));
+        Assert.False(AlertEvaluator.SampleCannotReach(shorter, live));
+        Assert.True(double.IsNaN(AlertEvaluator.RuleValue(longest, live)));
+        var replayed = await _evaluator.ReadAsync(
+            longest, later - longest.Window, later, slot, CancellationToken.None, preview: true, readAt: later.AddHours(1));
+        Assert.Equal(live.SampleCovers, replayed.SampleCovers);
+        Assert.False(AlertEvaluator.SampleCannotReach(longest, replayed));
+        Assert.Equal(5, AlertEvaluator.RuleValue(longest, replayed));
+
+        // A span that runs past the check — a client whose clock is ahead of the server's — is among
+        // the newest, at 200 s: past the threshold, which fires as on a whole read.
+        Spans(1, name: "GET /fast", durationMs: 200_000, attrs: [("http.route", "/fast")], agoMs: -20 * 60_000 - 10_000);
+        var skewed = await _evaluator.ReadAsync(longest, later - longest.Window, later, slot, CancellationToken.None, preview: true);
+        Assert.True(AlertEvaluator.SampleCannotReach(longest, skewed));
+        Assert.Equal(200_000, AlertEvaluator.RuleValue(longest, skewed));
+    }
+
+    [Fact]
+    public void Only_a_rule_on_span_durations_has_a_threshold_a_sample_can_fall_short_of()
+    {
+        // 10 000 spans in the last 40 ms: none of them can have run 40 ms or more.
+        var sample = new AlertReading
+        {
+            Partial = true, Sampled = true, SampleLongestMs = 40, Values = [new AlertGroupValue(AlertGroup.None, 20)],
+        };
+        static AlertRule On(AlertMeasureKind kind, double threshold, AlertSource source = AlertSource.Trace) => new()
+        {
+            Id = "r", Name = "r", Source = source, Threshold = threshold,
+            Measure = new AlertMeasure { Kind = kind, Property = source == AlertSource.Log ? "Elapsed" : null },
+        };
+        static AlertRule Legacy(TraceMetricKind metric) => new()
+        {
+            Id = "r", Name = "r", Source = AlertSource.Trace, TraceMetric = metric, Threshold = 50,
+        };
+
+        foreach (var kind in new[] { AlertMeasureKind.P50, AlertMeasureKind.P95, AlertMeasureKind.P99, AlertMeasureKind.Max, AlertMeasureKind.Avg })
+            Assert.True(AlertEvaluator.SampleCannotReach(On(kind, 50), sample));
+        Assert.True(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.P95, 40), sample));    // at the bound: no span reached it
+        Assert.False(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.P95, 39), sample));   // under it: one may have
+        Assert.False(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.ErrorRate, 50), sample));   // a percentage
+        Assert.False(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.Count, 50), sample));
+        Assert.False(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.Max, 50, AlertSource.Log), sample));
+        Assert.True(AlertEvaluator.SampleCannotReach(Legacy(TraceMetricKind.AvgDurationMs), sample));
+        Assert.True(AlertEvaluator.SampleCannotReach(Legacy(TraceMetricKind.P95Ms), sample));
+        Assert.False(AlertEvaluator.SampleCannotReach(Legacy(TraceMetricKind.ErrorRatePct), sample));
+        Assert.False(AlertEvaluator.SampleCannotReach(Legacy(TraceMetricKind.SpanCount), sample));
+        // Unreadable data alone covers no time: no bound, and nothing it cannot reach.
+        Assert.False(AlertEvaluator.SampleCannotReach(On(AlertMeasureKind.P95, 50), new AlertReading { Partial = true, Sampled = true }));
+    }
+
+    [Fact]
+    public async Task A_history_point_reads_its_sample_up_to_the_replay_and_decides_what_a_check_then_could_not()
+    {
+        // Fifteen minutes back, 10 050 spans of 5 ms: the history's point ten minutes back reads its
+        // window to the newest 10 000 of them, its last 5 min 10 s. A check at that point could not
+        // have held a span of 10 minutes among them; the replay, 15 minutes on, could, and decides.
+        Spans(AlertEvaluator.MaxTraceSpans + 50, name: "GET /x", agoMs: 15 * 60_000);
+        var rule = TraceRule("ten", "{ name = \"GET /x\" }", AlertMeasureKind.Max, 600_000);
+        var b = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
+        Assert.Equal(5, Assert.Single(b.Points, p => p.Value is not null).Value);
+        Assert.Equal(0, b.Firings);
     }
 
     [Fact]
@@ -564,17 +840,22 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Channels = [new WebhookChannel { Url = "https://webhook.invalid/hook" }],
     };
 
-    /// <summary><paramref name="count"/> spans a millisecond apart, starting a minute before <see cref="_now"/>.</summary>
+    /// <summary>
+    /// <paramref name="count"/> spans a millisecond apart, the newest starting <paramref name="agoMs"/>
+    /// before <see cref="_now"/> (a minute) — each call's a little older than the last call's at the same
+    /// <paramref name="agoMs"/> — into <see cref="_traces"/> or <paramref name="into"/>.
+    /// </summary>
     private void Spans(
         int count, string service = "checkout", string name = "GET /pay", SpanStatusCode status = SpanStatusCode.Unset,
-        int durationMs = 5, (string Key, string Value)[]? attrs = null, byte[]? blob = null)
+        int durationMs = 5, (string Key, string Value)[]? attrs = null, byte[]? blob = null, long agoMs = 60_000,
+        TraceStorageEngine? into = null)
     {
         blob ??= attrs is null ? [] : Blob(attrs);
-        long start = (_now.ToUnixTimeMilliseconds() - 60_000L) * 1_000_000L;
+        long start = (_now.ToUnixTimeMilliseconds() - agoMs) * 1_000_000L;
         for (int i = 0; i < count; i++)
         {
             ulong id = ++_nextId;
-            Assert.True(_traces.WriteSpan(new SpanIngestItem
+            Assert.True((into ?? _traces).WriteSpan(new SpanIngestItem
             {
                 TraceId = new TraceId(0, id), SpanId = new SpanId(id),
                 StartTimeUnixNano = start - (long)id * 1_000_000L,

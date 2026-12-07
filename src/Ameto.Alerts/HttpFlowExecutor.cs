@@ -19,7 +19,8 @@ namespace Ameto.Alerts;
 /// set by whoever sent it — so each value is written as text of the place it lands in: URL-encoded in
 /// the URL and in a <c>form</c> body, a JSON string's content in a <c>json</c> body, entities in an
 /// <c>xml</c> body, and with no control characters in a header (a line break there stops the request
-/// from going out at all). A <c>text</c> body takes it as it is. Secrets and the values captured from
+/// from going out at all) — URL-encoded there when it holds a character outside ASCII, which a header
+/// cannot carry. A <c>text</c> body takes it as it is. Secrets and the values captured from
 /// earlier steps go in as written: they are the admin's own, and may be a whole URL or a ready-made
 /// fragment.</para>
 /// </summary>
@@ -132,11 +133,27 @@ internal static partial class HttpFlowExecutor
     internal static string Escape(string value, Place place) => place switch
     {
         Place.Url or Place.FormBody => Uri.EscapeDataString(value),
-        Place.Header                => OneLine(value),
+        Place.Header                => HeaderText(value),
         Place.JsonBody              => JsonStringContent(value),
         Place.XmlBody               => XmlText(value),
         _                           => value,
     };
+
+    /// <summary>
+    /// A header value is one line of ASCII — anything else and the request does not go out at all.
+    /// A CR or LF ends the line, so every control character becomes a space (<see cref="OneLine"/>).
+    /// A character outside ASCII is one the handler will not send ("Request headers must contain only
+    /// ASCII characters"), and a rule's name, a service or a route may well hold one; so a value that
+    /// does goes URL-encoded as a whole, as in a URL — its UTF-8 percent-encoded, '%' included — which
+    /// decodes back to exactly the value. A value of ASCII only goes as it is, as it always did.
+    /// </summary>
+    private static string HeaderText(string s)
+    {
+        s = OneLine(s);
+        foreach (char c in s)
+            if (c > '\u007f') return Uri.EscapeDataString(s);
+        return s;
+    }
 
     /// <summary>
     /// A header value is one line: a CR or LF in it makes the request fail to send. Every control

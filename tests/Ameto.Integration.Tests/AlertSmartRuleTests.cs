@@ -1092,6 +1092,44 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         _evaluator.RuleEvaluationBudget = TimeSpan.Zero;
         await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
         Assert.Equal((AlertState.Ok, DateTimeOffset.MinValue), (StateOf(rule).State, StateOf(rule).EvaluatedAt));
+        Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(1)), StateOf(rule).Skipped);   // and says so
+    }
+
+    /// <summary>
+    /// A log read cut short is no sample of its window, as a trace rule's span read is: an average of
+    /// the events it reached decides nothing — on a rule split by groups or not — and the state says
+    /// the check decided nothing. Cut short here by the aggregation's cap on distinct groups, with a
+    /// value for every group it kept, each past the threshold. A whole read clears that.
+    /// </summary>
+    [Fact]
+    public async Task A_log_measure_read_in_part_decides_nothing_and_the_state_says_so()
+    {
+        // One service more than an aggregation keeps groups for: the read is partial, and has values.
+        for (int i = 0; i <= AggregationParser.MaxGroups; i++) Write(_t0.AddMilliseconds(i), $"svc-{i}", elapsed: 900);
+        var split = Save(SplitRule("avg-split", 100, b => b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Avg, Property = "Elapsed" }));
+        var worst = Save(SplitRule("avg-worst", 100, b =>
+        {
+            b.PerGroup = false;
+            b.Measure  = new AlertMeasure { Kind = AlertMeasureKind.Avg, Property = "Elapsed" };
+        }));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Empty(_sent);
+        foreach (var rule in new[] { split, worst })
+        {
+            Assert.Equal(AlertState.Ok, StateOf(rule).State);
+            Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(1)), StateOf(rule).Skipped);
+        }
+
+        // A window past those events, with one service in it: read whole, decided, no longer skipped.
+        for (int i = 0; i < 5; i++) Write(_t0.AddMinutes(9).AddSeconds(i), "payments", elapsed: 900);
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(10));
+        Assert.All(new[] { split, worst }, rule =>
+        {
+            Assert.Equal(AlertState.Firing, StateOf(rule).State);
+            Assert.Null(StateOf(rule).Skipped);
+        });
     }
 
     /// <summary>

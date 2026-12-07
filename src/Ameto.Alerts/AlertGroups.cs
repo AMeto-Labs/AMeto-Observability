@@ -95,11 +95,22 @@ public sealed class AlertReading
 
     /// <summary>
     /// The numbers are not the whole window's: the read ran out of time, reached its event cap, or
-    /// met more distinct groups than an aggregation keeps. A count is then a floor; any other
-    /// measure is a value over part of the window.
+    /// met more distinct groups than an aggregation keeps — or, a span read, stopped at its span
+    /// limit or met trace data it could not read (<see cref="Sampled"/>). A count is then a floor;
+    /// any other measure is a value over part of the window.
     /// </summary>
     public bool    Partial       { get; init; }
     public string? PartialReason { get; init; }
+
+    /// <summary>
+    /// A partial read that is a SAMPLE of the window rather than a scan cut short: a span read that
+    /// stopped at its span limit — the window's newest spans, every one after the point it stopped
+    /// at — or that met trace data it could not read. Its error rate, percentiles, max and mean are
+    /// those of the spans it read and decide, firing and resolving, with <see cref="ReadNote"/>
+    /// saying how they were read; its count is still a floor. A log read cut short is never one:
+    /// what it holds of the window is no measure of the rest.
+    /// </summary>
+    public bool    Sampled       { get; init; }
 
     /// <summary>No search slot was free: the server is at its search limit. Nothing was read.</summary>
     public bool    Busy          { get; init; }
@@ -125,15 +136,52 @@ public sealed class AlertReading
     /// </summary>
     public int?    SpansRead     { get; init; }
 
+    /// <summary>
+    /// A span read that stopped at its limit: how much of the window those spans cover — from the
+    /// point the read stopped at to the window's end, "its last 42 s". Null when the read was whole,
+    /// or not a span read; a read that met unreadable data alone covers no time of its own.
+    /// </summary>
+    public TimeSpan? SampleCovers { get; init; }
+
+    /// <summary>
+    /// A span read that stopped at its limit: no span it read can have run this long, in ms. Each one
+    /// started after the point the read stopped at and had ended by the read — a span is stored once
+    /// it ends — so the bound is the time from that point to the read: to the window's end for a
+    /// check, to the moment of the replay for a history point, whose window is in the past and whose
+    /// long spans have long since ended. A rule on span durations whose threshold is at least this
+    /// cannot see it passed in such a sample (see <c>AlertEvaluator.SampleCannotReach</c>).
+    /// </summary>
+    public double? SampleLongestMs { get; init; }
+
     /// <summary>Where a trace rule's numbers came from; null for a log or metric rule.</summary>
     public AlertReadRoad? Road   { get; init; }
 
     /// <summary>
-    /// What a notification says of a partial read: "by the newest N spans of the window" for a span
-    /// read that stopped at its limit, the reason for any other. Null when the read was whole.
+    /// What a notification says of a partial read: "by the newest N spans of the window — its last
+    /// 42 s" for a span read that stopped at its limit, its reason for any other span read ("part of
+    /// the window's trace data could not be read"), "part of the window: …" for a log read. Null when
+    /// the read was whole.
     /// </summary>
-    public string? ReadNote => SpansRead is { } n ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
+    public string? ReadNote => SpansRead is { } n
+        ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
+          + (SampleCovers is { } c ? $" — its last {Duration(c)}" : "")
+        : Sampled ? PartialReason
         : Partial ? $"part of the window: {PartialReason}" : null;
+
+    /// <summary>
+    /// A time as a notification says it: "40 ms", "4.2 s", "42 s", "3 min 20 s", "2 h 5 min" —
+    /// rounded down, so a sample is never said to cover more than it does.
+    /// </summary>
+    public static string Duration(TimeSpan t)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (t < TimeSpan.FromSeconds(1)) return $"{Math.Max(1, (long)t.TotalMilliseconds).ToString(inv)} ms";
+        if (t < TimeSpan.FromSeconds(10)) return $"{(Math.Floor(t.TotalSeconds * 10) / 10).ToString("0.#", inv)} s";
+        if (t < TimeSpan.FromMinutes(1)) return $"{((long)t.TotalSeconds).ToString(inv)} s";
+        if (t < TimeSpan.FromHours(1))
+            return t.Seconds > 0 ? $"{((long)t.TotalMinutes).ToString(inv)} min {t.Seconds.ToString(inv)} s" : $"{((long)t.TotalMinutes).ToString(inv)} min";
+        return t.Minutes > 0 ? $"{((long)t.TotalHours).ToString(inv)} h {t.Minutes.ToString(inv)} min" : $"{((long)t.TotalHours).ToString(inv)} h";
+    }
 
     public static AlertReading Unavailable(QueryAvailability why) => new() { Availability = why };
     public static AlertReading Refused()                         => new() { Busy = true };

@@ -97,7 +97,7 @@ public sealed partial class AlertEvaluator
                 row.Values.Length > 0 && row.Values[0] is { } v ? v : double.NaN));
         SortWorstFirst(values, rule);
 
-        if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason);
+        if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason, sampled: false);
         return new AlertReading
         {
             Values        = values,
@@ -129,8 +129,9 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// The value a preview shows for one group the window held: what a check acts on for it
     /// (<see cref="GroupValue"/>) — NaN where a partial read cannot decide, as <see cref="RuleValue"/>
-    /// is for the rule. A group's p95 over the newest spans of a window that held more is no
-    /// verdict, and is not shown as one.
+    /// is for the rule: a count's floor that proves nothing, or any measure of a log read cut short.
+    /// A group's p95 over the newest spans of a window that held more is that much of the window's
+    /// p95, and is shown, as a check acts on it.
     /// </summary>
     public static double GroupCheckValue(AlertRule rule, AlertReading reading, double read) =>
         GroupValue(rule, reading, rule.CountsEvents, here: true, read);
@@ -141,7 +142,7 @@ public sealed partial class AlertEvaluator
     /// to decide on — no finite value, or a partial read that cannot decide the rule
     /// (<see cref="UsableOnPartial"/>). One rule for partial reads on every road: a plain count's scan
     /// cut short is a floor too, and a floor of 0 no more proves "no event" for a dead-man's switch
-    /// than it does for a select; a trace rule's mean over the newest spans decides nothing either.
+    /// than it does for a select.
     /// </summary>
     private static double ValueOf(AlertRule rule, AlertReading reading)
     {
@@ -149,26 +150,61 @@ public sealed partial class AlertEvaluator
         if (!rule.ReadsGroups)
         {
             double value = reading.Values.Count > 0 ? reading.Values[0].Value : double.NaN;
-            return reading.Partial && !UsableOnPartial(rule, isCount, value) ? double.NaN : value;
+            return reading.Partial && !UsableOnPartial(rule, reading, isCount, value) ? double.NaN : value;
         }
 
         double worst = reading.Worst(rule);
         // A count by groups whose window held no group at all held no event: the count is zero.
         if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
-        if (reading.Partial && !UsableOnPartial(rule, isCount, worst)) return double.NaN;
-        return worst;
+        if (!reading.Partial) return worst;
+
+        // A sample's smallest count is no floor on the window's smallest: the group with the fewest
+        // spans is the one least likely to be among the newest, so the group that would be worst
+        // under "<" may be the one the sample missed — and no recovery is proven by the rest.
+        if (reading.Sampled && isCount && !rule.FiresAbove && rule.GroupBy is { Length: > 0 }) return double.NaN;
+        return UsableOnPartial(rule, reading, isCount, worst) ? worst : double.NaN;
     }
 
     /// <summary>
-    /// What a partial read may decide. A count read in part is a FLOOR: the true count is at least
-    /// it. So a floor past a "&gt;" threshold proves the breach and may fire, and a floor at or above
-    /// a "&lt;" threshold proves there is none and may resolve — while the opposite verdicts would
-    /// rest on events nobody read, and wait for a whole read. Any other measure over part of a
-    /// window is no bound on the whole, and decides nothing.
+    /// What a partial read may decide.
+    /// <list type="bullet">
+    /// <item>A count read in part is a FLOOR: the true count is at least it. So a floor past a
+    /// "&gt;" threshold proves the breach and may fire, and a floor at or above a "&lt;" threshold
+    /// proves there is none and may resolve — while the opposite verdicts would rest on events
+    /// nobody read, and wait for a whole read.</item>
+    /// <item>Any other measure decides, both ways, over a sample (<see cref="AlertReading.Sampled"/>):
+    /// a span read that stopped at its limit read every span of the window after the point it
+    /// stopped at, so its p95 is the p95 of that newest part of the window — what the note on the
+    /// value says. Over a log read cut short it is no bound on the whole, and decides nothing.</item>
+    /// <item>Save over a sample that cannot reach the threshold of a rule on span durations
+    /// (<see cref="SampleCannotReach"/>): no span it holds can have run that long, so a value short
+    /// of the threshold says nothing of the window's spans that started earlier and ran longer, and
+    /// decides nothing; a value past it fires, as on a whole read. A rule that fires below such a
+    /// threshold is decided by no value: every span the sample holds is below it.</item>
+    /// </list>
     /// </summary>
-    private static bool UsableOnPartial(AlertRule rule, bool isCount, double value) =>
-        isCount && double.IsFinite(value)
-        && rule.FiresAbove == Compare(value, rule.EffectiveComparator, rule.EffectiveThreshold);
+    private static bool UsableOnPartial(AlertRule rule, AlertReading reading, bool isCount, double value) =>
+        double.IsFinite(value) && (isCount
+            ? rule.FiresAbove == Compare(value, rule.EffectiveComparator, rule.EffectiveThreshold)
+            : reading.Sampled && (!SampleCannotReach(rule, reading)
+                || rule.FiresAbove && Compare(value, rule.EffectiveComparator, rule.EffectiveThreshold)));
+
+    /// <summary>
+    /// A sample that cannot show a rule on span durations past its threshold: the read stopped at its
+    /// span limit, and the threshold is at least <see cref="AlertReading.SampleLongestMs"/> — every
+    /// span read started after the point the read stopped at and had ended by the read, so none can
+    /// have run that long, and its p95, max or mean stays short of the threshold whatever the
+    /// window's earlier spans did. A history point's bound runs to the replay, not to its window's
+    /// end: its window is in the past, and its long spans have had time to end and be read.
+    /// </summary>
+    public static bool SampleCannotReach(AlertRule rule, AlertReading reading) =>
+        reading.SampleLongestMs is { } longest && MeasuresSpanTime(rule) && rule.EffectiveThreshold >= longest;
+
+    /// <summary>A trace rule whose value is a span duration, in ms: a percentile, the longest, the mean.</summary>
+    private static bool MeasuresSpanTime(AlertRule rule) =>
+        rule.Source == AlertSource.Trace && (rule.Measure is { } m
+            ? m.Kind is AlertMeasureKind.P50 or AlertMeasureKind.P95 or AlertMeasureKind.P99 or AlertMeasureKind.Max or AlertMeasureKind.Avg
+            : rule.TraceMetric is TraceMetricKind.P50Ms or TraceMetricKind.P95Ms or TraceMetricKind.P99Ms or TraceMetricKind.AvgDurationMs);
 
     // ── Groups ───────────────────────────────────────────────────────────────────
 
@@ -281,6 +317,10 @@ public sealed partial class AlertEvaluator
         public readonly List<string>             Forgotten  = [];
         /// <summary>Groups firing after the check.</summary>
         public int Firing;
+        /// <summary>Groups the check had a value for — 0 on a partial read that decided none (<c>skipped: partial</c>).</summary>
+        public int Decided;
+        /// <summary>Tracked groups a partial read left with no value, and kept: said in <c>skipped: partial</c> beside the ones decided.</summary>
+        public int Undecided;
         public int OverLimit;
         /// <summary>Groups the window held that the rule does not track — past the threshold or not.</summary>
         public int NotTracked;
@@ -295,9 +335,10 @@ public sealed partial class AlertEvaluator
 
     /// <summary>
     /// A rule split by groups, at one check: the reading's groups admitted, every tracked group
-    /// stepped through the rule's own state machine, the notifications batched.
+    /// stepped through the rule's own state machine, the notifications batched. Returns the groups
+    /// the check had a value for, and the tracked groups a partial read left with none.
     /// </summary>
-    private void TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now)
+    private (int Decided, int Undecided) TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now)
     {
         var rg = _groups.GetOrAdd(rule.Id, static _ => new RuleGroups());
         GroupStep step;
@@ -313,6 +354,7 @@ public sealed partial class AlertEvaluator
         DispatchGroups(rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         DispatchGroups(rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         DispatchGroups(rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
+        return (step.Decided, step.Undecided);
     }
 
     /// <summary>
@@ -330,6 +372,12 @@ public sealed partial class AlertEvaluator
     /// no value: the group keeps its state and earns no <c>For</c> credit, as a rule over a store
     /// that cannot answer; after <see cref="GroupGoneAfter"/> it is gone — a firing one resolves,
     /// "no data since …" — and forgotten.</item>
+    /// <item><b>A group a partial read did not hold</b> has no value: a count is no longer known to
+    /// be 0. Over a sample — a span read that stopped at its limit, or met trace data it could not
+    /// read — it is gone after <see cref="GroupGoneAfter"/> as above, for a measure and for a count
+    /// under "&gt;"; a count under "&lt;" waits for a whole read (<see cref="MayBeGone"/>). Every
+    /// tracked group a partial read leaves with no value and keeps is counted
+    /// (<see cref="GroupStep.Undecided"/>), and the rule's state says how many (<c>skipped: partial</c>).</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
@@ -393,17 +441,21 @@ public sealed partial class AlertEvaluator
 
             if (!gs.Valued)
             {
-                bool gone = !here && !isCount && !reading.Partial && now - UnseenSince(gs) >= goneAfter;
+                bool gone = !here && MayBeGone(rule, reading, isCount) && now - UnseenSince(gs) >= goneAfter;
                 if (gone)
                 {
+                    // On a sample the group was not among the spans read, which is not "no span at all".
+                    string unseen = reading.Sampled ? "not among the newest spans read" : "no data";
                     if (st.State == AlertState.Firing)
                         step.Resolved.Add(Notice(gs, st.LastValue,
-                            gs.LastSeen is { } at ? $"no data since {at:HH:mm} UTC" : "no data"));
+                            gs.LastSeen is { } at ? $"{unseen} since {at:HH:mm} UTC" : unseen));
                     rg.Groups.Remove(gs.Group.Id);
                     step.Forgotten.Add(gs.Group.Id);
                 }
+                else if (reading.Partial) step.Undecided++;
                 continue;
             }
+            step.Decided++;
 
             var o = Step(rule, st, value, now, previousTick);
             if (o.Resolved) step.Resolved.Add(Notice(gs, value));
@@ -447,8 +499,24 @@ public sealed partial class AlertEvaluator
     {
         double value = here ? read : isCount ? 0 : double.NaN;
         if (!double.IsFinite(value)) return double.NaN;
-        return reading.Partial && !UsableOnPartial(rule, isCount, value) ? double.NaN : value;
+        return reading.Partial && !UsableOnPartial(rule, reading, isCount, value) ? double.NaN : value;
     }
+
+    /// <summary>
+    /// Whether a group the reading did not hold may be gone, once unseen for <see cref="GroupGoneAfter"/>.
+    /// <list type="bullet">
+    /// <item>A measure's group, on a whole read — and on a sample, which is the window as measured:
+    /// a group with no span among the newest for two windows has nothing left that could keep it
+    /// firing, and on a server whose every read is a sample it would otherwise never close.</item>
+    /// <item>A count's group under "&gt;", on a sample only: on a whole read it is at 0, and decided.</item>
+    /// <item>Never a count's group under "&lt;": its absence is what the rule watches for, and only a
+    /// whole read can show it. Nor any group of a log read cut short, which may have missed it; nor
+    /// one of a sample that cannot reach the threshold (<see cref="SampleCannotReach"/>), which holds
+    /// no span as long as it, and so none of a group whose spans all run that long.</item>
+    /// </list>
+    /// </summary>
+    private static bool MayBeGone(AlertRule rule, AlertReading reading, bool isCount) =>
+        isCount ? reading.Sampled && rule.FiresAbove : !reading.Partial || reading.Sampled && !SampleCannotReach(rule, reading);
 
     /// <summary>
     /// The Ok group furthest from the threshold that is not past it now — a group with no value
@@ -618,9 +686,25 @@ public sealed partial class AlertEvaluator
     /// minute. The time is the first skip of the run: a rule blind for an hour says an hour, whatever
     /// the reason was at each check.
     /// </summary>
-    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now) =>
-        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now),
-            static (_, old, a) => old.Reason == a.Reason ? old : old with { Reason = a.Reason }, (Reason: reason, Now: now));
+    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null) =>
+        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups),
+            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups ? old : old with { Reason = a.Reason, Groups = a.Groups },
+            (Reason: reason, Now: now, Groups: groups));
+
+    /// <summary>
+    /// After a check that read the rule: no longer skipped — unless the read was partial and left the
+    /// rule, or any of its tracked groups, with no verdict. That is a check passed by, as one with no
+    /// slot or no time is: <c>skipped: partial</c>, since its first such check, with the number of
+    /// groups left undecided when others were decided (<paramref name="undecided"/>). A count's
+    /// floor below a "&gt;" threshold and any floor under "&lt;" decide nothing, so a firing
+    /// "count &gt; N" over a window that is always read in part stays firing until a whole read —
+    /// and says so here. A whole read with nothing to compute from is no skip: it read the window.
+    /// </summary>
+    private void NoteChecked(AlertRule rule, AlertReading reading, bool decided, DateTimeOffset now, int undecided = 0)
+    {
+        if (reading.Partial && (!decided || undecided > 0)) NoteSkipped(rule, "partial", now, decided ? undecided : null);
+        else                                                _skipped.TryRemove(rule.Id, out _);
+    }
 
     private int     _busySkipped;
     private long    _busyWarnedAt;
@@ -650,15 +734,21 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>Says once a minute per rule that a read covered only part of its window.</summary>
-    private void WarnPartialRead(AlertRule rule, string? why)
+    private void WarnPartialRead(AlertRule rule, string? why, bool sampled)
     {
         var now = DateTimeOffset.UtcNow;
         if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
         _partialWarned[rule.Id] = now;
-        _logger.LogWarning(
-            "Alert rule {Rule} read only part of its window — {Why}. A count read so is a floor and decides only "
-          + "what a floor can; any other measure is left undecided at that check",
-            rule.Id, why);
+        if (sampled)
+            _logger.LogWarning(
+                "Alert rule {Rule} read only part of its window — {Why}. A count read so is a floor and decides only "
+              + "what a floor can; an error rate, percentile, max or average is that of the spans read, and decides",
+                rule.Id, why);
+        else
+            _logger.LogWarning(
+                "Alert rule {Rule} read only part of its window — {Why}. A count read so is a floor and decides only "
+              + "what a floor can; any other measure is left undecided at that check",
+                rule.Id, why);
     }
 
     // ── History check ────────────────────────────────────────────────────────────
@@ -694,7 +784,7 @@ public sealed partial class AlertEvaluator
             if (deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
             var at = now - step * i;
             AlertReading r;
-            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true).ConfigureAwait(false); }
+            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now).ConfigureAwait(false); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
 
             if (r.Error is not null) return new AlertBacktest { Range = range, Step = step, Error = r.Error };
@@ -742,8 +832,9 @@ public sealed partial class AlertEvaluator
             if (r.Partial) partialReason ??= r.PartialReason;
 
             // What a check would have compared, as the preview's "now": a read that stopped at its
-            // limit draws a count's floor where the floor decides, and nothing for a measure it cannot
-            // decide — no line, no peak, no part of the median or of the threshold suggested from it.
+            // limit draws a count's floor where the floor decides and its other measures as read, and
+            // nothing where it cannot decide — no line, no peak, no part of the median or of the
+            // threshold suggested from it.
             worst[i] = ValueOf(rule, r);
 
             foreach (var v in r.Values)

@@ -104,6 +104,16 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
         Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ status = }", measure = new { kind = "count" } }));
         Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "status = error", measure = new { kind = "count" } }));
+        // A string the filter ends inside — right after an escaping backslash too, which threw past
+        // the end of the text and answered 500 — is the parser's refusal, as any other.
+        Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ .a = \"x\\", measure = new { kind = "count" } }));
+        Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ .a = \"x }", measure = new { kind = "count" } }));
+        var (saved, savedBody) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "unclosed", source = "Trace", filter = "{ .a = \"x\\", measure = new { kind = "count" },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, saved);
+        Assert.Contains("is not closed", savedBody.GetProperty("error").GetString());
         Assert.Equal("measure", await FieldOf(new { source = "Trace", measure = new { kind = "countOf" } }));   // a log rule's
         Assert.Equal("measure", await FieldOf(new { source = "Trace", measure = new { kind = "median" } }));
         Assert.Equal("measure", await FieldOf(new { source = "Trace", measure = new { kind = "p95", property = "duration" } }));
@@ -146,6 +156,8 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("labels",      await FieldOf(new { source = "Metric", metric = "m", labels = new Dictionary<string, string> { [" "] = "x" } }));
         Assert.Equal("groupBy",     await FieldOf(new { source = "Metric", metric = "m", groupBy = new[] { "route", "" }, perGroup = true }));
         Assert.Equal("measure",     await FieldOf(new { source = "Metric", metric = "m", measure = new { kind = "avg" } }));
+        Assert.Equal("metric",      await FieldOf(new { source = "Metric", aggregation = "max" }));
+        Assert.Equal("metric",      await FieldOf(new { source = "Metric", metric = "  ", aggregation = "max" }));
 
         Assert.Null(await FieldOf(new { source = "Metric", metric = "m", aggregation = "quantile", quantile = 0.95 }));
         Assert.Null(await FieldOf(new
@@ -174,6 +186,48 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
         var changed = await admin.PutAsJsonAsync("/api/alerts/odd-agg", new { name = "odd", source = "Metric", metric = "m2", aggregation = "median" });
         Assert.Equal(HttpStatusCode.BadRequest, changed.StatusCode);
+    }
+
+    /// <summary>
+    /// A metric rule saved before a save named its metric — a rule that reads nothing — can still
+    /// be turned off and renamed; a definition that changes names one.
+    /// </summary>
+    [Fact]
+    public async Task A_saved_metric_rule_with_no_metric_stays_editable_and_a_changed_one_names_it()
+    {
+        var store = _factory.Services.GetRequiredService<AlertRuleStore>();
+        store.Upsert(new AlertRule { Id = "no-metric", Name = "none", Source = AlertSource.Metric, Aggregation = "max" });
+
+        var admin = As();
+        var resp = await admin.PutAsJsonAsync("/api/alerts/no-metric", new
+        {
+            name = "none, renamed", source = "Metric", aggregation = "max", enabled = false,
+        });
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        var changed = await admin.PutAsJsonAsync("/api/alerts/no-metric", new { name = "none", source = "Metric", aggregation = "avg" });
+        Assert.Equal(HttpStatusCode.BadRequest, changed.StatusCode);
+        Assert.Equal("metric", (await changed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("field").GetString());
+    }
+
+    /// <summary>
+    /// A metric rule is stored as the evaluator reads it and the editor offers it: the aggregation
+    /// in lower case — "Quantile" from the API came back to the editor as no choice at all, and a
+    /// save of it from the rule list lost its quantile — and the metric's name without spaces around it.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_rules_aggregation_is_stored_in_lower_case_and_its_metric_trimmed()
+    {
+        var admin = As();
+        var (status, created) = await PostAsync(admin, "/api/alerts", new
+        {
+            name = "case", source = "Metric", metric = " http_latency ", aggregation = "Quantile", quantile = 0.9, threshold = 1.0,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        var back = await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{created.GetProperty("id").GetString()}");
+        Assert.Equal("quantile",     back.GetProperty("aggregation").GetString());
+        Assert.Equal(0.9,            back.GetProperty("quantile").GetDouble());
+        Assert.Equal("http_latency", back.GetProperty("metric").GetString());
     }
 
     [Fact]
@@ -261,7 +315,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     }
 
     [Fact]
-    public async Task The_preview_of_a_read_stopped_at_its_limit_says_by_how_many_spans_and_decides_only_a_floor()
+    public async Task The_preview_of_a_read_stopped_at_its_limit_says_by_how_many_spans_and_decides_by_them()
     {
         await SeedSpans("pv-many", AlertEvaluator.MaxTraceSpans + 20, name: "GET /many", error: true);
 
@@ -280,8 +334,40 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             source = "Trace", filter = "{ service = \"pv-many\" && name = \"GET /many\" }", measure = new { kind = "errorRate" },
             threshold = 50.0, windowSeconds = 600,
         });
-        Assert.Equal(JsonValueKind.Null, rate.GetProperty("value").ValueKind);   // the newest spans' rate is not the window's
-        Assert.False(rate.GetProperty("wouldFire").GetBoolean());
+        // The error rate of the newest 10 000 spans: a value, and a verdict on it — said how it was read.
+        Assert.Equal(100, rate.GetProperty("value").GetDouble());
+        Assert.True(rate.GetProperty("wouldFire").GetBoolean());
+        Assert.Equal(AlertEvaluator.MaxTraceSpans, rate.GetProperty("spansRead").GetInt32());
+        // How much of the window they cover: from the first span not read, 70 s before the seeding, to now.
+        Assert.InRange(rate.GetProperty("spansCoverSeconds").GetDouble(), 70, 600);
+        Assert.False(rate.TryGetProperty("spansShorterThanThreshold", out _));   // an error rate is no duration
+
+        // None of them can have run 10 minutes: their p95 short of that is no verdict, and the answer
+        // says why. Past 1 ms it is one, as any sample's p95.
+        var (_, slow) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Trace", filter = "{ service = \"pv-many\" && name = \"GET /many\" }", measure = new { kind = "p95" },
+            threshold = 600_000.0, windowSeconds = 600,
+        });
+        Assert.True(slow.GetProperty("spansShorterThanThreshold").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, slow.GetProperty("value").ValueKind);
+        Assert.False(slow.GetProperty("wouldFire").GetBoolean());
+        var (_, quick) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Trace", filter = "{ service = \"pv-many\" && name = \"GET /many\" }", measure = new { kind = "p95" },
+            threshold = 1.0, windowSeconds = 600,
+        });
+        Assert.False(quick.TryGetProperty("spansShorterThanThreshold", out _));
+        Assert.True(quick.GetProperty("wouldFire").GetBoolean());
+
+        // A floor of 10 000 proves nothing about "at least 20 000": no value, and no verdict.
+        var (_, unproven) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Trace", filter = "{ service = \"pv-many\" && name = \"GET /many\" }", measure = new { kind = "count" },
+            threshold = 20_000.0, windowSeconds = 600,
+        });
+        Assert.Equal(JsonValueKind.Null, unproven.GetProperty("value").ValueKind);
+        Assert.False(unproven.GetProperty("wouldFire").GetBoolean());
     }
 
     [Fact]
@@ -309,22 +395,26 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         static string[] Drawn(JsonElement p) =>
             p.GetProperty("history").GetProperty("groups").EnumerateArray().Select(g => g.GetProperty("label").GetString()!).ToArray();
 
-        // The newest spans' p95 is no route's p95: no value and past nothing — now, and in the history,
-        // which neither draws it nor makes a peak, a median or a threshold of it. The older window, read
-        // whole, is a value: /a's p95 there (about 490 ms, where the newest spans' is about 975).
+        // The newest spans' p95 is each route's p95 over them (about 975 ms): a value, past "> 1 ms" —
+        // now, and at the history's newest point, which draws both routes. The older window, read
+        // whole, has /a's p95 there (about 490 ms). Each route fired once: /a at the older window,
+        // /b at the newest — /a, absent from the empty window between, was not yet gone.
         var p95 = await Preview("p95", 1.0);
-        Assert.Equal(JsonValueKind.Null, p95.GetProperty("value").ValueKind);
+        Assert.InRange(p95.GetProperty("value").GetDouble(), 500, 1_000);
         Assert.All(p95.GetProperty("groups").EnumerateArray(), g =>
         {
-            Assert.Equal(JsonValueKind.Null, g.GetProperty("value").ValueKind);
-            Assert.False(g.GetProperty("wouldFire").GetBoolean());
+            Assert.InRange(g.GetProperty("value").GetDouble(), 500, 1_000);
+            Assert.True(g.GetProperty("wouldFire").GetBoolean());
         });
-        Assert.Equal(0, p95.GetProperty("groupsPast").GetInt32());
-        Assert.Equal(["/a"], Drawn(p95));
-        Assert.Equal(JsonValueKind.Null, Newest(p95).GetProperty("value").ValueKind);
-        Assert.Equal(JsonValueKind.Null, Assert.Single(Newest(p95).GetProperty("groups").EnumerateArray()).ValueKind);
-        Assert.InRange(p95.GetProperty("history").GetProperty("peak").GetDouble(), 250, 500);
-        Assert.Equal(1, p95.GetProperty("history").GetProperty("firings").GetInt32());   // the older window's /a; the newest decides nothing
+        Assert.Equal(2, p95.GetProperty("groupsPast").GetInt32());
+        Assert.Equal(["/a", "/b"], Drawn(p95).Order().ToArray());
+        Assert.InRange(Newest(p95).GetProperty("value").GetDouble(), 500, 1_000);
+        Assert.All(Newest(p95).GetProperty("groups").EnumerateArray(), v => Assert.InRange(v.GetDouble(), 500, 1_000));
+        Assert.InRange(p95.GetProperty("history").GetProperty("peak").GetDouble(), 500, 1_000);
+        var older = p95.GetProperty("history").GetProperty("points").EnumerateArray()
+            .Single(p => p.GetProperty("value").ValueKind == JsonValueKind.Number && p.GetProperty("value").GetDouble() < 500);
+        Assert.InRange(older.GetProperty("value").GetDouble(), 250, 500);
+        Assert.Equal(2, p95.GetProperty("history").GetProperty("firings").GetInt32());
 
         // A count's floor past "> 1000" proves the breach: each route's floor is shown, and past.
         var past = await Preview("count", 1000.0);

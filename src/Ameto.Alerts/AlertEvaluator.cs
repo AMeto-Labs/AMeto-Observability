@@ -480,12 +480,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     NoteSkipped(rule, "budget", now);
                     continue;
                 }
-                _skipped.TryRemove(rule.Id, out _);   // read: checked again
 
                 if (rule.IsPerGroup)
                 {
                     CloseRuleState(rule, now);   // split now: the state it had as a whole is closed
-                    TransitionGroups(rule, reading, now);
+                    var (decided, undecided) = TransitionGroups(rule, reading, now);
+                    NoteChecked(rule, reading, decided > 0, now, undecided);
                     continue;
                 }
                 CloseGroupsOf(rule, now);   // no longer split: its groups are closed
@@ -497,7 +497,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // nothing to compute from, or a partial read that cannot decide the rule. The rule
                 // keeps its state: a comparison against NaN is false, and "not breached" would
                 // resolve it. A SEPARATE test from the ones above — NaN is never the availability test.
-                if (double.IsNaN(value)) continue;
+                bool hasValue = !double.IsNaN(value);
+                NoteChecked(rule, reading, hasValue, now);
+                if (!hasValue) continue;
 
                 Transition(rule, value, now, reading.ReadNote);
             }
@@ -857,8 +859,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     /// <param name="preview">The editor's preview, not an evaluation: says nothing in the log (see
     /// <see cref="WarnNonFinite"/>).</param>
+    /// <param name="readAt">When the read is made — <paramref name="to"/> for a check and a preview, the
+    /// moment of the replay for a history point. A span read that stops at its limit holds no span
+    /// longer than from where it stopped to this (<see cref="AlertReading.SampleLongestMs"/>).</param>
     internal async ValueTask<AlertReading> ReadAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false,
+        DateTimeOffset? readAt = null)
     {
         IQueryAvailability? store = rule.Source switch
         {
@@ -887,7 +893,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             {
                 AlertSource.Metric when rule.IsPerGroup => await MetricGroupsAsync(rule, from, to, ct, preview),
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
-                AlertSource.Trace            => await TraceReadingAsync(rule, from, to, ct, preview),
+                AlertSource.Trace            => await TraceReadingAsync(rule, from, to, readAt ?? to, ct, preview),
                 _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview),
                 _                            => await LogCountAsync(rule, from, to, ct, preview),
             };

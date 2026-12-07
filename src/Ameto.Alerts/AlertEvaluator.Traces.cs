@@ -56,18 +56,19 @@ public sealed partial class AlertEvaluator
     /// slots guard the log store, and a span read is bounded by its span limit and the rule's budget.
     /// </summary>
     private Task<AlertReading> TraceReadingAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview) =>
-        rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, ct, preview) : TraceLegacyAsync(rule, from, to, ct, preview);
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview) =>
+        rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, readAt, ct, preview) : TraceLegacyAsync(rule, from, to, readAt, ct, preview);
 
     /// <summary>
     /// A TraceQL rule: its spans' measure, per group. From the per-service statistics when the rule
     /// asks nothing they do not hold (<see cref="AlertTraceQuery.ByStats"/>), else from the window's
-    /// newest <see cref="MaxTraceSpans"/> spans. A read that stopped there is partial: its count is a
-    /// floor and decides what a floor can; its error rate, percentiles, max and mean decide nothing
-    /// (<see cref="UsableOnPartial"/>).
+    /// newest <see cref="MaxTraceSpans"/> spans. A read that stopped there is a sample
+    /// (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor can; its
+    /// error rate, percentiles, max and mean are those of the spans read, and decide
+    /// (<see cref="UsableOnPartial"/>), "by the newest N spans of the window".
     /// </summary>
     private async Task<AlertReading> TraceQueryAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview)
     {
         var built = TraceQueryOf(rule);
         if (built.Query is not { } q) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
@@ -117,7 +118,7 @@ public sealed partial class AlertEvaluator
         foreach (var (group, figures) in merged) groupValues.Add(new AlertGroupValue(group, figures.Measure(q.Measure)));
         SortWorstFirst(groupValues, rule);
 
-        return SpanReading(rule, groupValues, merged.Count + (agg.GroupsFound - agg.Groups.Count), agg, preview);
+        return SpanReading(rule, groupValues, merged.Count + (agg.GroupsFound - agg.Groups.Count), agg, to, readAt, preview);
     }
 
     /// <summary>
@@ -129,11 +130,12 @@ public sealed partial class AlertEvaluator
     /// the statistics listed, whichever that was;</item>
     /// <item><see cref="TraceMetricKind.AvgDurationMs"/> is the mean of the spans' durations — it
     /// was their median. The statistics keep no sum, so the mean is read from the spans: up to
-    /// <see cref="MaxTraceSpans"/> of them, and a window with more is partial and decides nothing.</item>
+    /// <see cref="MaxTraceSpans"/> of them, and in a window with more it is the mean of the newest
+    /// that many, as the notification says.</item>
     /// </list>
     /// </summary>
     private async Task<AlertReading> TraceLegacyAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview)
     {
         if (LegacyReadsSpans(rule))
         {
@@ -146,7 +148,7 @@ public sealed partial class AlertEvaluator
             var figures = new SpanFigures();
             foreach (var g in agg.Groups) figures.Add(g);
             double mean = figures.Count > 0 ? figures.Measure(AlertMeasureKind.Avg) : 0;   // an empty window: 0, as it always was
-            return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, mean)], 1, agg, preview);
+            return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, mean)], 1, agg, to, readAt, preview);
         }
 
         var stats = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
@@ -196,23 +198,42 @@ public sealed partial class AlertEvaluator
         }
     }
 
-    /// <summary>The reading of a span read: partial when the scan stopped at its limit or met data it could not read.</summary>
+    /// <summary>
+    /// The reading of a span read: a sample (<see cref="AlertReading.Sampled"/>) when the scan stopped
+    /// at its limit — every span of the window after the point it stopped at — or met trace data it
+    /// could not read; its measures are those of the spans read, and its count a floor. A scan that
+    /// stopped at its limit says how much of the window it covers, from that point to <paramref name="to"/>
+    /// (<see cref="AlertReading.SampleCovers"/>), and how long a span it read can have run: from that
+    /// point to <paramref name="readAt"/>, when the read was made (<see cref="AlertReading.SampleLongestMs"/>).
+    /// </summary>
     private AlertReading SpanReading(
-        AlertRule rule, List<AlertGroupValue> values, int groupsFound, SpanAggregation agg, bool preview)
+        AlertRule rule, List<AlertGroupValue> values, int groupsFound, SpanAggregation agg,
+        DateTimeOffset to, DateTimeOffset readAt, bool preview)
     {
+        TimeSpan? covers = null, longest = null;
+        if (agg.Truncated)
+        {
+            var floor = DateTimeOffset.UnixEpoch.AddTicks(agg.ScanFloorNano / TimeSpan.NanosecondsPerTick);
+            covers  = to - floor     > TimeSpan.Zero ? to - floor     : TimeSpan.Zero;
+            longest = readAt - floor > TimeSpan.Zero ? readAt - floor : TimeSpan.Zero;
+        }
         string? why = agg.Truncated
             ? $"only the newest {agg.SpansRead.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window were read"
             : agg.Unreadable ? "part of the window's trace data could not be read" : null;
-        if (why is not null && !preview) WarnPartialRead(rule, why);
+        if (why is not null && !preview)
+            WarnPartialRead(rule, covers is { } c ? $"{why} — its last {AlertReading.Duration(c)}" : why, sampled: true);
         return new AlertReading
         {
-            Values        = values,
-            Partial       = why is not null,
-            PartialReason = why,
-            SpansRead     = agg.Truncated ? agg.SpansRead : null,
-            Scanned       = agg.SpansRead,
-            GroupsFound   = groupsFound,
-            Road          = AlertReadRoad.Spans,
+            Values          = values,
+            Partial         = why is not null,
+            Sampled         = why is not null,
+            PartialReason   = why,
+            SpansRead       = agg.Truncated ? agg.SpansRead : null,
+            SampleCovers    = covers,
+            SampleLongestMs = longest?.TotalMilliseconds,
+            Scanned         = agg.SpansRead,
+            GroupsFound     = groupsFound,
+            Road            = AlertReadRoad.Spans,
         };
     }
 

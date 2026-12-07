@@ -414,16 +414,21 @@ public sealed class AlertStateSnapshot
     public string?                 Error        { get; init; }
 
     /// <summary>
-    /// The checks have been passing the rule by — no search slot was free, or its store could not
-    /// answer — and since when; null once a check reads it again. Said here, and not only in the
-    /// server log once a minute: a rule that is not checked cannot fire, and that is the
-    /// operator's to know.
+    /// The checks have been passing the rule by — no search slot was free, its store could not
+    /// answer, its span read ran out of time, or a read of part of its window decided nothing — and
+    /// since when; null once a check reads it and decides. Said here, and not only in the server log
+    /// once a minute: a rule that is not checked cannot fire, and that is the operator's to know.
     /// </summary>
     public AlertSkip?              Skipped      { get; init; }
 }
 
-/// <summary>Why the checks pass a rule by — <c>busy</c>, <c>loading</c>, <c>degraded</c>, <c>closed</c> — and since when.</summary>
-public sealed record AlertSkip(string Reason, DateTimeOffset Since);
+/// <summary>
+/// Why the checks pass a rule by — <c>busy</c>, <c>budget</c>, <c>partial</c>, <c>loading</c>,
+/// <c>degraded</c>, <c>closed</c> — and since when. <paramref name="Groups"/>: of a rule split by
+/// groups, <c>partial</c> for some of them — how many tracked groups the last check left with no
+/// verdict while it decided the others; null when it decided none, or the rule is not split.
+/// </summary>
+public sealed record AlertSkip(string Reason, DateTimeOffset Since, int? Groups = null);
 
 /// <summary>One group of a rule split by groups, as the state endpoint shows it.</summary>
 public sealed class AlertGroupStateSnapshot
@@ -551,7 +556,8 @@ public sealed class AlertFiredEvent
 
     /// <summary>
     /// The value was read from part of the window — "by the newest 10,000 spans of the window": a
-    /// count is then a floor, and nothing else is decided on such a read. Null when the read was whole.
+    /// count is then a floor, and an error rate, percentile, max or average is that of the spans
+    /// read. Null when the read was whole.
     /// </summary>
     public string?                 ReadNote { get; init; }
 }

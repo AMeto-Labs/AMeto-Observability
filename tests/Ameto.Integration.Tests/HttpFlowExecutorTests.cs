@@ -102,6 +102,76 @@ public sealed class HttpFlowExecutorTests
     }
 
     [Fact]
+    public async Task A_header_value_outside_ascii_goes_out_url_encoded_and_one_of_ascii_as_it_was()
+    {
+        // Over a real socket: "a header holds ASCII only" is the handler's rule, met as it writes the
+        // request, so a mock handler never sees it — before, the step failed and the flow stopped.
+        using var server = new OneRequestServer();
+        var ch = new HttpFlowChannel { Steps =
+        [
+            new HttpFlowStep { Name = "hook", Method = "GET", Url = $"http://127.0.0.1:{server.Port}/hook",
+                Headers =
+                [
+                    new HttpHeader { Key = "X-Group", Value = "{{alert.group}}" },
+                    new HttpHeader { Key = "X-Rule",  Value = "Rule: {{alert.name}}" },
+                ] },
+        ] };
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        await HttpFlowExecutor.RunAsync(ch,
+            new Dictionary<string, string> { ["alert.group"] = "касса · 5%\r\nX-Evil: 1", ["alert.name"] = "Pay 5% errors" },
+            http, NullLogger.Instance, default);
+
+        var headers = await server.Headers.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("касса · 5%  X-Evil: 1", Uri.UnescapeDataString(headers["X-Group"]));   // decodes back, one line
+        Assert.DoesNotContain("X-Evil", headers.Keys);
+        Assert.All(headers["X-Group"], c => Assert.True(c is > ' ' and < '\u007f', $"'{c}' in {headers["X-Group"]}"));
+        Assert.Equal("Rule: Pay 5% errors", headers["X-Rule"]);   // ASCII only: as it was, '%' and all
+    }
+
+    /// <summary>
+    /// Takes one HTTP/1.1 request over a loopback socket, keeps its headers as the bytes said them
+    /// (Latin-1, so a byte past ASCII would show), and answers 200 <c>{}</c>.
+    /// </summary>
+    private sealed class OneRequestServer : IDisposable
+    {
+        private readonly System.Net.Sockets.TcpListener _listener = new(IPAddress.Loopback, 0);
+        public int Port { get; }
+        public Task<Dictionary<string, string>> Headers { get; }
+
+        public OneRequestServer()
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            Headers = ServeAsync();
+        }
+
+        private async Task<Dictionary<string, string>> ServeAsync()
+        {
+            using var client = await _listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var buf = new byte[64 * 1024];
+            int len = 0, end;
+            while ((end = buf.AsSpan(0, len).IndexOf("\r\n\r\n"u8)) < 0)
+            {
+                int n = await stream.ReadAsync(buf.AsMemory(len));
+                if (n == 0) throw new IOException("The connection closed before the request's headers ended.");
+                len += n;
+            }
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var line in Encoding.Latin1.GetString(buf, 0, end).Split("\r\n").Skip(1))
+            {
+                int colon = line.IndexOf(':');
+                if (colon > 0) headers[line[..colon]] = line[(colon + 1)..].Trim();
+            }
+            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"u8.ToArray());
+            return headers;
+        }
+
+        public void Dispose() => _listener.Stop();
+    }
+
+    [Fact]
     public async Task Secrets_and_captured_values_go_in_as_written()
     {
         var h = new MockHandler(req => req.RequestUri!.AbsolutePath == "/token"
