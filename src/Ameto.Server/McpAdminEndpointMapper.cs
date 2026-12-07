@@ -185,7 +185,9 @@ internal static class McpAdminEndpointMapper
                 {
                     name        = t.Name,
                     description = t.Description,
-                    builtIn     = BuiltInTools.Find(t.Name) is not null,
+                    // By the definition offered, not by its name: a published tool saved under a
+                    // name a built-in tool took later is offered in the built-in one's place.
+                    builtIn     = ReferenceEquals(t, BuiltInTools.Find(t.Name)),
                     inputSchema = t.InputSchema,
                 }),
             });
@@ -365,6 +367,9 @@ internal static class McpAdminEndpointMapper
             using var deadline = Deadline(gate, ctx.RequestAborted);
 
             LogEvent? found = null;
+            // A read the budget stopped before its end: then "not found" is not known, and the
+            // answer says so — in the same field as a span's.
+            bool partial = false;
             try
             {
                 await foreach (var ev in executor.ExecuteAsync(new QueryRequest
@@ -381,13 +386,14 @@ internal static class McpAdminEndpointMapper
                     break;
                 }
             }
-            catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { /* the budget: nothing found in time */ }
+            catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
 
             var buffer = new ArrayBufferWriter<byte>(1024);
             using (var w = new Utf8JsonWriter(buffer))
             {
                 w.WriteStartObject();
                 w.WriteBoolean("found", found is not null);
+                w.WriteBoolean("partial", partial);
                 if (found is not null)
                 {
                     var stats  = new MaskStats();

@@ -704,6 +704,7 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
 
         Assert.True(body.GetProperty("found").GetBoolean());
+        Assert.False(body.GetProperty("partial").GetBoolean());
         Assert.Equal("4111111111111111", body.GetProperty("stored").GetProperty("props").GetProperty("CardNumber").GetString());
         var sent = body.GetProperty("sent").GetProperty("properties").EnumerateArray()
                        .ToDictionary(static p => p.GetProperty("name").GetString()!, static p => p.GetProperty("value").GetString()!);
@@ -718,6 +719,12 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         var strictSent = (await strict.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sent").GetProperty("properties")
                              .EnumerateArray().ToDictionary(static p => p.GetProperty("name").GetString()!, static p => p.GetProperty("value").GetString()!);
         Assert.Matches("^h:[0-9a-f]{12}$", strictSent["Amount"]);
+
+        // A read that went to its end and met nothing: not found, and nothing cut short.
+        using var none = await admin.PostAsJsonAsync("/api/mcp/preview", new { filter = $"@service = '{McpTesting.NewService()}'" });
+        var nothing = await none.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(nothing.GetProperty("found").GetBoolean(), nothing.ToString());
+        Assert.False(nothing.GetProperty("partial").GetBoolean(), nothing.ToString());
     }
 
     // ── A profile's tools, from the profile's side ────────────────────────────

@@ -414,8 +414,10 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         NothingForeign(overview);
         Assert.Matches($@"(?m)^{a}\s+1\s+0\s+0%\s", overview);
         Assert.DoesNotContain("calls between services", overview);
-        // A sidecar is a segment's whole: the answer says that its counts may reach past the window.
+        // A sidecar is a segment's whole: the answer says that its counts may reach past the window,
+        // and how far — a merged segment covers up to a day.
         Assert.Contains("include whole stored segments that overlap the window", overview);
+        Assert.Contains("up to a day once small segments are merged", overview);
     }
 
     [Fact]

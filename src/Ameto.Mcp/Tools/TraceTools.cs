@@ -147,8 +147,12 @@ internal sealed class TraceTools
         if (profile.Services.Count > 0) sb.Append("note: only the services this profile sees are counted.\n");
         // The engine adds up a stored segment's totals whole when it overlaps the window, for the
         // services and for the calls between them alike: a short window says more than it held.
+        // How much more is the time a segment covers: the hot tier is written after five minutes
+        // with 500 spans (HotTierFlushAge), else after an hour (MaxHotAge), and compaction merges
+        // segments older than an hour (CompactionMinAge) into ones that cover up to a day (the
+        // 24 h window of SelectStreamingBatch and SelectCompactionBatch).
         // The number of traces is not among them: it counts the traces that start in the window.
-        sb.Append("note: the counts by service and of the calls from one service to another include whole stored segments that overlap the window, so they may hold spans from just outside it.\n");
+        sb.Append("note: the counts by service and of the calls from one service to another include whole stored segments that overlap the window, so they may hold spans from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet server's, and up to a day once small segments are merged.\n");
         NoteAvailability(sb);
         if (call.TimedOut()) sb.Append("note: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n");
 

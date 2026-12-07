@@ -345,6 +345,13 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
                 Assert.False(error, answer);
             }
 
+            // Settings' list of a profile's tools tells them apart by the tool offered, not by its name.
+            async Task<bool> OffersTheBuiltInOne(string profile) =>
+                Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/profiles/{profile}/tools")).GetProperty("tools").EnumerateArray(),
+                              static t => t.GetProperty("name").GetString() == "traces_search").GetProperty("builtIn").GetBoolean();
+            Assert.False(await OffersTheBuiltInOne(granted));
+            Assert.True(await OffersTheBuiltInOne(other));
+
             // Each call is recorded as the tool it ran: the saved log filter, and the trace search.
             async Task<string?> SignalOfTheCall(string profile) =>
                 Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profile}"))
