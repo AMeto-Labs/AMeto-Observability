@@ -1067,8 +1067,9 @@ public static class TraceQueryEndpointMapper
 
         // The two skip causes are deliberately different sentences, because the ADVICE is
         // opposite. A segment the walk had no budget left to open comes back when the window is
-        // narrower; a segment that will not open does not come back at all, and telling that user
-        // to narrow their window sends them round a loop that cannot help them.
+        // narrower; a segment that will not open does not come back for any window — it comes back
+        // by itself if a background retry reads it (a file held at startup), or not at all — and
+        // telling that user to narrow their window sends them round a loop that cannot help them.
         StreamEnd.RegionSkipped => SafeErrorAsync(sse,
             "Results are truncated: part of this window sits inside a storage segment the search "
           + "ran out of room to open before it had to move on, so the traces it holds are missing "
@@ -1100,7 +1101,9 @@ public static class TraceQueryEndpointMapper
     /// can have, and no promise that the loss is for good: a file held open at startup comes back by
     /// itself once a background retry reads it, and one a newer build wrote is neither deleted nor
     /// damaged — the sentence used to say "it was deleted or damaged" of both. Copied verbatim to the
-    /// client (<c>traces.ts</c>, <c>LOSS_SENTENCE</c>) for the <c>done</c> frame, which carries only the code.
+    /// client (<c>client/src/app/pages/traces/traces.ts</c>, <c>LOSS_SENTENCE</c>) for the <c>done</c>
+    /// frame, which carries only the code, and to that page's spec (<c>traces.header-claims.spec.ts</c>,
+    /// <c>UNREADABLE</c>); <c>TraceStreamPagingFloorTests</c> holds all three to the same words.
     /// </summary>
     internal const string UnreadableSegmentSentence =
         "Results are truncated: a storage segment inside this window could not be read, so the "

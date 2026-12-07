@@ -403,20 +403,25 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         bool inSnapshot = false, stillRecorded = false;
         var  page   = default(TraceListPage);
         var  search = default((int Spans, bool Unreadable));
+        var  status = Ameto.Core.QueryAvailability.Closed;
         e._afterDeferredPublishForTest = () =>
         {
             inSnapshot    = e.ColdSegmentsForTest.Any(s => s.FilePath == busy);
             stillRecorded = e.ColdRangeUnreadableForTest(_baseNano, _baseNano + 19 * Ms);
+            status        = e.Availability;
             page   = Task.Run(() => ListAsync(e, _baseNano - Second, _baseNano + Second)).GetAwaiter().GetResult();
             search = Task.Run(() => SearchAsync(e, _baseNano - Second, _baseNano + Second)).GetAwaiter().GetResult();
         };
 
         Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());
 
-        _out.WriteLine($"after publish: inSnapshot={inSnapshot} recorded={stillRecorded} "
+        _out.WriteLine($"after publish: inSnapshot={inSnapshot} recorded={stillRecorded} availability={status} "
                      + $"list rows={page.Rows?.Count} search spans={search.Spans}");
         Assert.True(inSnapshot, "the seam ran before the segment was published");
         Assert.True(stillRecorded, "the range was removed before the segment was published");
+        // Degraded ends with the queue entry, LAST — after the publish and after the range: the store says
+        // Available only once a read is sure to find the segment, and the alert evaluator acts on that word.
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, status);
         Assert.NotNull(page.Rows);
         Assert.Equal(20, page.Rows.Count);
         Assert.Equal(20, search.Spans);
@@ -530,12 +535,15 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     }
 
     /// <summary>
-    /// GONE BEFORE A RETRY COULD READ IT. Nothing in the engine deletes a file that is not in its
-    /// snapshot, so a deferred file that vanishes was moved aside by somebody — and what it held was
-    /// never served by this process. Its window stays unreadable; it is not retried again; its catalog
-    /// entry goes, as the next start's reconcile would drop it; and the store stays Degraded until a
-    /// restart — the one way a deferred file keeps it so (the reviewer's rule for #183). The directory
-    /// still holds the log this engine has open, so this is a file gone, not a volume.
+    /// GONE BEFORE A RETRY COULD READ IT. Nothing in the engine deletes a file that was not in its
+    /// snapshot, so a deferred file that vanishes was, as a rule, moved aside by somebody — an
+    /// antivirus's quarantine, the operator's own cure for a file that will not read — and what it held
+    /// was never served by this process. Its window stays unreadable; it is not retried again; its
+    /// catalog entry goes, as the next start's reconcile would drop it. And the store is NOT Degraded
+    /// for it (#183 review 2): the load has reached what the disk holds, and a restart would not find
+    /// the file either — held Degraded until one, every trace alert rule stayed silent for the life of
+    /// the process over a window reported unreadable anyway. The directory still holds the log this
+    /// engine has open, so this is a file gone, not a volume.
     /// </summary>
     [Fact]
     public async Task A_deferred_segment_gone_before_its_retry_leaves_its_window_unreadable()
@@ -559,13 +567,13 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.Equal(0, e.ColdSegmentCountForTest);
         Assert.Equal(0, e.CatalogCountsForTest.Segments);
-        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(Ameto.Core.QueryAvailability.Available, e.Availability);
         var over = await ReadAsync(e, _baseNano - Second, _baseNano + Second, "gone: over the file");
         Assert.True(over.List,   "a file that went before it was ever read left its window complete on the list");
         Assert.True(over.Search, "a file that went before it was ever read left its window complete on the search");
 
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
-        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(Ameto.Core.QueryAvailability.Available, e.Availability);
     }
 
     /// <summary>

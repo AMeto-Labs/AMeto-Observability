@@ -556,7 +556,10 @@ public static class AlertEndpointMapper
 
     private static IResult StoreCannotAnswer(HttpContext ctx, AlertRule rule, QueryAvailability availability)
     {
-        // Retry-After only for Loading, which ends by itself; Degraded and Closed end with a restart.
+        // Retry-After only for Loading, which ends by itself. Closed ends with a restart, and so does
+        // a log or metric store's Degraded; a trace store's ends once its background retries have read
+        // what its load could not (#183), tried 10 s to 10 min apart — no time can be promised, so
+        // none is.
         if (availability == QueryAvailability.Loading)
             ctx.Response.Headers.RetryAfter = "5";
         string source = rule.Source.ToString().ToLowerInvariant();
@@ -565,6 +568,11 @@ public static class AlertEndpointMapper
             {
                 QueryAvailability.Loading =>
                     $"The {source} store is still loading its data, so the rule cannot be previewed yet. Try again in a moment.",
+                QueryAvailability.Degraded when rule.Source == AlertSource.Trace =>
+                    "The trace store could not load all of its data at startup, so the rule's value would be partial "
+                  + "and rules over it are not evaluated. It tries the files it could not read again in the background, "
+                  + "and its rules are evaluated again once none is left — with no restart, unless its startup read "
+                  + "failed as a whole (see Ameto:Alerts:EvaluateOnDegradedStore).",
                 QueryAvailability.Degraded =>
                     $"The {source} store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts (see Ameto:Alerts:EvaluateOnDegradedStore).",

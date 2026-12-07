@@ -810,15 +810,16 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// one. The store is asked instead of the answer being guessed at. A degraded store's answer is
     /// acted on only when <see cref="AlertEvaluatorOptions.EvaluateOnDegradedStore"/> says so.
     ///
-    /// <para><b>Asked twice, around the read, and each question catches one state.</b> Availability
-    /// only moves forward — Loading → Available or Degraded → Closed, and a store is Degraded from the
-    /// end of its load or never — so:</para>
+    /// <para><b>Asked twice, around the read, and each question catches one state.</b> The partial
+    /// states are a prefix of a store's life — Loading, then Degraded from the end of its load or
+    /// never; a trace store's Degraded can end in Available once its background retries have read
+    /// what its load could not (#183), and nothing goes back to a partial state — so:</para>
     /// <list type="bullet">
     /// <item>BEFORE the read catches <see cref="QueryAvailability.Loading"/> and
     /// <see cref="QueryAvailability.Degraded"/>. A read that ran while the store was partial began
     /// while it was, so this question, asked earlier still, saw it too. Asked only AFTER, it would
-    /// miss a load that finished during the read — the read's snapshot of the cold tier was taken
-    /// before it.</item>
+    /// miss a load — or a trace store's retry — that finished during the read: the read's snapshot
+    /// of the cold tier was taken before it.</item>
     /// <item>AFTER the read catches <see cref="QueryAvailability.Closed"/>. A read that met a closed
     /// door is followed by this question, which sees the same door. Asked only BEFORE, it misses the
     /// tick that began open and read after the close — the race #84 closed for the host stop.</item>
@@ -920,8 +921,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// line; and each line counts every evaluation its slot skipped since its last line — the ticks
     /// it was held back included — so the rules it does not name are accounted for.
     ///
-    /// <para>A Degraded line says what Loading's need not: that it will not end by itself, and the
-    /// setting that evaluates the rules anyway.</para>
+    /// <para>A Degraded line says what Loading's need not: how it ends — a log or metric store's at a
+    /// restart; a trace store's once its background retries have read what its load could not
+    /// (#183), unless that load failed as a whole — and the setting that evaluates the rules anyway.
+    /// The trace store's line is in the past tense: held for up to a minute, it can be said after the
+    /// store has become Available.</para>
     /// </summary>
     private void FlushUnavailableWarnings()
     {
@@ -938,7 +942,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             var why     = StateOfSlot(i % StatesPerSource);
             var source  = (AlertSource)(i / StatesPerSource);
             string? rule = Volatile.Read(ref _unavailableLastRule[i]);
-            if (why == QueryAvailability.Degraded)
+            if (why == QueryAvailability.Degraded && source == AlertSource.Trace)
+                _logger.LogWarning(
+                    "Alert rule {Rule} was not evaluated: the {Source} store was {Availability} (its startup "
+                  + "read did not reach everything on disk; the files it could not read are tried again in "
+                  + "the background, and once none is left the store is whole again, with no restart — only "
+                  + "a startup read that failed as a whole lasts until a restart), so its answer would have "
+                  + "been {Answer}, not a value — {Skipped} rule evaluation(s) skipped for this reason since "
+                  + "the last such line. Rules keep their state and nothing is sent; set "
+                  + "Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what the store has instead. "
+                  + "Said at most once a minute per source and state",
+                    rule, source, why, "partial", skipped);
+            else if (why == QueryAvailability.Degraded)
                 _logger.LogWarning(
                     "Alert rule {Rule} was not evaluated: the {Source} store is {Availability} (it could not "
                   + "load everything on disk at startup, and stays partial until a restart), so its answer "

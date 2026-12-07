@@ -16,10 +16,13 @@ namespace Ameto.Core;
 /// <see cref="Closed"/>, or <see cref="Loading"/> → <see cref="Degraded"/> → <see cref="Closed"/> —
 /// or straight from <see cref="Loading"/> to <see cref="Closed"/>, for a store whose teardown
 /// began while it was still loading: the load it cut short is neither a load that finished nor
-/// one that ended short.
+/// one that ended short. The trace store has one more edge, <see cref="Degraded"/> →
+/// <see cref="Available"/>: it reads the files its load left behind again in the background, and
+/// is whole once none is left (#183).
 /// A store is Degraded from the instant its load ends, or never — never after it has been
-/// Available — so the two PARTIAL states are a prefix of its life. That is what makes the question
-/// answerable around an asynchronous read with two volatile reads and no lock: an answer taken
+/// Available — so the two PARTIAL states are a prefix of its life, that edge included. That is
+/// what makes the question answerable around an asynchronous read with two volatile reads and no
+/// lock: an answer taken
 /// while the store was partial was preceded by a <see cref="Loading"/> or <see cref="Degraded"/>
 /// answer to a question asked BEFORE the read, and an answer taken after the store closed is
 /// followed by a <see cref="Closed"/> answer to one asked AFTER it. A caller that asks both times
@@ -45,8 +48,11 @@ public enum QueryAvailability : byte
     /// The store has finished discovering what it holds and did NOT reach all of it (#94): its
     /// startup scan failed as a whole, or left a file behind that it could not read for a reason
     /// other than the file's own bytes — a file held open by another process, a network share that
-    /// dropped (#108). A read answers from what it has, a PART as while <see cref="Loading"/> —
-    /// and unlike Loading the part will not grow, because nothing scans again before a restart.
+    /// dropped (#108). A read answers from what it has, a PART as while <see cref="Loading"/>.
+    /// Unlike Loading, a log or metric store's part will not grow, because nothing scans again
+    /// before a restart. The trace store tries the files it left behind again in the background, at
+    /// intervals of ten seconds doubling to ten minutes, and is <see cref="Available"/> once none is
+    /// left (#183) — unless its scan failed as a whole, which only a restart repairs.
     ///
     /// <para>A file whose BYTES are bad is not this: one deleted or set aside as unreadable, with a
     /// log line of its own, is the store's data from then on, not a load left unfinished.</para>

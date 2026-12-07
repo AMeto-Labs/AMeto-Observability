@@ -18,7 +18,8 @@ namespace Ameto.Tracing.Storage;
 /// re-read. These files are still there, and one held at startup comes back
 /// (<c>TraceStorageEngine.RetryDeferredColdSegments</c>), so its range is kept BY PATH and removed
 /// the moment the segment is in the snapshot — and nothing here makes a range narrower than the
-/// file's own claim: no clamp, no cap, and the merge below only joins ranges that overlap.</para>
+/// file's own claim: no clamp, no cap, and the merge below only joins ranges that overlap.
+/// (<see cref="Replace"/> narrows every window to a claim the file makes later; never below it.)</para>
 ///
 /// <para>WHAT A RANGE IS: see <see cref="TryClaimedRange"/>. A file with no range at all that
 /// nothing will read again (a newer format, damage) is not recorded here; its caller raises the
@@ -73,6 +74,25 @@ internal sealed class UnreadableRegionLog
                 minNano = Math.Min(minNano, had.Min);
                 maxNano = Math.Max(maxNano, had.Max);
             }
+            _byPath[path] = (minNano, maxNano);
+            ChangedLocked();
+        }
+    }
+
+    /// <summary>
+    /// Sets <paramref name="path"/>'s range to what the file claims NOW, whatever was recorded before.
+    /// For a claim read later than the first one: a file held at startup whose name says nothing was
+    /// recorded as every window, its header unreadable behind the handle; once a retry can read the
+    /// header (<see cref="TryClaimedRange"/>), every window is no longer what the file says, and
+    /// <see cref="Record"/> would keep it — it only widens. Never narrower than the file's own claim: the
+    /// caller passes that claim. One change, under the gate: a reader sees the old range or the new one,
+    /// and the new one covers what the file says it holds.
+    /// </summary>
+    public void Replace(string path, long minNano, long maxNano)
+    {
+        if (minNano > maxNano) (minNano, maxNano) = (maxNano, minNano);
+        lock (_gate)
+        {
             _byPath[path] = (minNano, maxNano);
             ChangedLocked();
         }

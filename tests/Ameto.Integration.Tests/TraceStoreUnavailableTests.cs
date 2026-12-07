@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Ameto.Alerts;
@@ -223,6 +225,60 @@ public sealed class TraceStoreUnavailableTests
             Assert.Contains("\"error\":", body);
             Assert.Contains(req.Url.StartsWith("/api/alerts", StringComparison.Ordinal) ? "shut down" : "trace store has shut down", body);
             Assert.Null(res.Headers.RetryAfter);   // Closed is final: nothing to retry until a restart
+        }
+    }
+
+    /// <summary>
+    /// A DEGRADED TRACE STORE'S PREVIEW SAYS HOW IT ENDS (#183). A log or metric store stays degraded
+    /// until a restart, and its 503 says so; the trace store reads what its load could not again in
+    /// the background and is whole again with no restart — only a load that failed as a whole, as
+    /// here, waits for one. The trace store's sentence used to be theirs, and sent the operator of a
+    /// file an antivirus held for twenty seconds to restart a server that would have mended itself.
+    /// No Retry-After: the retries are ten seconds to ten minutes apart, so no time can be promised.
+    /// </summary>
+    [Fact]
+    public async Task A_degraded_trace_store_s_preview_says_its_rules_come_back_with_no_restart_and_promises_no_time()
+    {
+        using var factory = new FailedColdScanFactory();
+        var client = factory.CreateClient();
+        var engine = factory.Services.GetRequiredService<TraceStorageEngine>();
+        await engine.ColdLoadCompleted.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(QueryAvailability.Degraded, engine.Availability);
+
+        using var res = await client.PostAsJsonAsync("/api/alerts/preview", new
+        {
+            name = "preview", source = "Trace", service = "checkout", traceMetric = "SpanCount",
+            comparator = "GreaterThan", threshold = 1, windowSeconds = 3600,
+        });
+        string body = await res.Content.ReadAsStringAsync();
+
+        Assert.True(res.StatusCode == HttpStatusCode.ServiceUnavailable, $"{(int)res.StatusCode} — {body}");
+        string error = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("error").GetString()!;
+        Assert.Equal(
+            "The trace store could not load all of its data at startup, so the rule's value would be partial "
+          + "and rules over it are not evaluated. It tries the files it could not read again in the background, "
+          + "and its rules are evaluated again once none is left — with no restart, unless its startup read "
+          + "failed as a whole (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
+        Assert.Null(res.Headers.RetryAfter);
+    }
+
+    /// <summary>The host's trace store, made by the host's own factory, with its cold scan set to fail as a whole.</summary>
+    private sealed class FailedColdScanFactory : AmetoWebAppFactory
+    {
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureTestServices(static services =>
+            {
+                var made = services.Single(static s => s.ServiceType == typeof(TraceStorageEngine));
+                services.Remove(made);
+                services.AddSingleton(sp =>
+                {
+                    var engine = (TraceStorageEngine)made.ImplementationFactory!(sp);
+                    engine._failColdScanForTest = new IOException("injected: the data directory would not list");
+                    return engine;
+                });
+            });
         }
     }
 

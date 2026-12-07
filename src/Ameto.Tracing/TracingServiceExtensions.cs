@@ -163,8 +163,13 @@ public static class TracingServiceExtensions
 /// <para>Every decision here is about NOT being noticed. It starts only after the cold scan has
 /// run, because there is nothing to backfill until segments are known; it does one segment per
 /// tick and sleeps between them; and when there is nothing left it goes quiet for minutes rather
-/// than spinning — new segments are indexed by the flush that writes them, so the only work that
-/// ever appears here is a segment adopted from an older install.</para>
+/// than spinning — new segments are indexed by the flush that writes them, so the index work that
+/// appears here is a segment adopted from an older install.</para>
+///
+/// <para>Its tick also carries two repairs that are not index work and run whatever the mode is: the
+/// retry of a segment the cold scan could not open (held by an antivirus or a backup agent, on a volume
+/// that was remounting), and the adoption of a segment the catalog refused to name. A file waiting for
+/// its retry is the one thing that wakes it sooner than Quiet (<see cref="IdleFor"/>).</para>
 ///
 /// <para>It cannot fail anything. A segment it cannot index stays uncovered and queryable; the
 /// engine's own backfill step swallows and records that. The worker itself only paces.</para>
@@ -202,7 +207,7 @@ internal sealed class TraceIndexBackfillWorker(
         bool announced = false;
         while (!ct.IsCancellationRequested)
         {
-            bool worked;
+            bool worked, moreDue = false;
             try
             {
                 // Backfill first, merging second. Backfill is what makes lookups fast and merging
@@ -214,14 +219,16 @@ internal sealed class TraceIndexBackfillWorker(
                 // migrate that is hours with every per-segment run open and none consolidated,
                 // which is the 10x memory the compactor is there to prevent, at its worst exactly
                 // when the backfill is adding to it.
-                worked = await Task.Run(() =>
+                (worked, moreDue) = await Task.Run(() =>
                 {
                     // A SEGMENT STARTUP COULD NOT OPEN — held by an antivirus or a backup agent when
                     // the cold scan's retries ran out — is retried here, on its own backoff, rather
                     // than left until a restart; its window reads as unreadable until then. Not an
                     // index operation either, so outside the mode gate, and first: a segment that
-                    // joins this tick can be adopted and indexed in the same one.
-                    engine.RetryDeferredColdSegments();
+                    // joins this tick can be adopted and indexed in the same one. A pass its budget
+                    // stopped with more due brings the next tick round after the short pause, not the
+                    // floor: three thousand files back from a volume are read in passes a pause apart.
+                    var retry = engine.RetryDeferredColdSegments();
 
                     // ADOPTION IS NOT AN INDEX OPERATION, and it lived inside BackfillNextSegment,
                     // which is behind the mode gate. So `Off` — an option documented as changing
@@ -233,7 +240,7 @@ internal sealed class TraceIndexBackfillWorker(
 
                     bool backfilled = mode != TraceIndexBackfillMode.Off && engine.BackfillNextSegment(ct);
                     bool merged     = engine.CompactIndexOnce(ct);
-                    return backfilled || merged;
+                    return (backfilled || merged, retry.MoreDue);
                 }, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
@@ -263,7 +270,8 @@ internal sealed class TraceIndexBackfillWorker(
             }
             Interlocked.Increment(ref _ticks);
 
-            if (worked)
+            // The announcement above is about the index; the pause is about any work left due.
+            if (worked || moreDue)
             {
                 try { await Task.Delay(pause, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
@@ -302,14 +310,24 @@ internal sealed class TraceIndexBackfillWorker(
                 return !ct.IsCancellationRequested;
             }
 
-            var idle = engine.NextDeferredRetryIn() is { } due
-                ? TimeSpan.FromTicks(Math.Clamp(due.Ticks, pace.DeferredMin.Ticks, pace.DeferredMax.Ticks))
-                : pace.Quiet;
-            await Task.Delay(idle, ct).ConfigureAwait(false);
+            await Task.Delay(IdleFor(engine.NextDeferredRetryIn(), pace), ct).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException) { return false; }
     }
+
+    /// <summary>
+    /// The idle sleep once the load has ended: until the earliest deferred segment is due —
+    /// <paramref name="due"/> — clamped to [<see cref="TraceWorkerPacing.DeferredMin"/>,
+    /// <see cref="TraceWorkerPacing.DeferredMax"/>]; Quiet when nothing is deferred. The floor holds even
+    /// for a file already due — most often one a pass left behind after a run of failures with one
+    /// cause, where waiting is the point. A pass its budget stopped brings the worker back after its
+    /// pause instead, without asking this.
+    /// </summary>
+    internal static TimeSpan IdleFor(TimeSpan? due, TraceWorkerPacing pace) =>
+        due is { } d
+            ? TimeSpan.FromTicks(Math.Clamp(d.Ticks, pace.DeferredMin.Ticks, pace.DeferredMax.Ticks))
+            : pace.Quiet;
 }
 
 /// <summary>

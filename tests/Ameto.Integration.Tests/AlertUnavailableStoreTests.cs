@@ -198,10 +198,11 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
     // ── The degraded store ────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// A DEGRADED STORE IS A PART THAT WILL NOT GROW (#94): its startup scan ended without reaching
-    /// everything on disk — here, none of the 20 spans. Read as a value, that part resolves the
-    /// Firing "&gt;" rule and fires the "&lt;" one, over two ticks or two hundred: nothing loads the
-    /// rest before a restart. Both rules are left exactly as they were, and the store is not read.
+    /// A DEGRADED STORE IS A PART THAT DOES NOT GROW ON ITS OWN SCHEDULE (#94): its startup scan ended
+    /// without reaching everything on disk — here, none of the 20 spans. Read as a value, that part
+    /// resolves the Firing "&gt;" rule and fires the "&lt;" one, over two ticks or two hundred: a log
+    /// or metric store loads the rest only at a restart, a trace store only when a background retry
+    /// reads it (#183). Both rules are left exactly as they were, and the store is not read.
     /// </summary>
     [Fact]
     public async Task A_degraded_store_neither_resolves_a_firing_rule_nor_fires_a_less_than_rule()
@@ -227,32 +228,49 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
     /// <summary>
     /// DEGRADED IS ITS OWN LINE. A store whose load ENDS degraded, inside the minute of its Loading
     /// line, is reported Degraded at once — in the Loading slot it would wait out that minute and
-    /// then be called "Loading", which says "wait" about a store that will not finish before a
-    /// restart. The line says so, names the setting that evaluates anyway, and is said again a
+    /// then be called "Loading", which says "wait" about a store that waiting may not mend. The line
+    /// says how its Degraded ends, which differs by store (#183): a metric (or log) store's at a
+    /// restart; a trace store's by its own background retries, unless its load failed as a whole —
+    /// and that one in the past tense, since a line held for a minute can be said after the trace
+    /// store has become whole. Each names the setting that evaluates anyway, and is said again a
     /// minute later with the skips held back in between.
     /// </summary>
     [Fact]
     public async Task A_store_whose_load_ends_degraded_is_reported_degraded_at_once_and_once_a_minute()
     {
         TraceRule(AlertComparator.GreaterThan, 1);
+        _store.Upsert(new AlertRule
+        {
+            Id = "latency", Name = "latency", Source = AlertSource.Metric, Metric = "http.latency",
+            Aggregation = "max", Comparator = AlertComparator.GreaterThan, Threshold = 50,
+            Window = TimeSpan.FromMinutes(5), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
+        });
 
         _traces.Availability = QueryAvailability.Loading;
         await _evaluator.EvaluateOnceAsync();
-        _traces.Availability = QueryAvailability.Degraded;
+        _traces.Availability  = QueryAvailability.Degraded;
+        _metrics.Availability = QueryAvailability.Degraded;
         await _evaluator.EvaluateOnceAsync();
-        await _evaluator.EvaluateOnceAsync();   // held: the Degraded slot was said a tick ago
+        await _evaluator.EvaluateOnceAsync();   // held: the Degraded slots were said a tick ago
 
         Assert.Single(_log.Lines, l => l.Message.Contains("Trace store is Loading"));
-        var line = Assert.Single(_log.Lines, l => l.Message.Contains("Trace store is Degraded"));
+        var line = Assert.Single(_log.Lines, l => l.Message.Contains("Trace store was Degraded"));
         Assert.Equal(LogLevel.Warning, line.Level);
-        Assert.Contains("until a restart", line.Message);
+        Assert.Contains("the files it could not read are tried again in the background, and once none is left "
+                      + "the store is whole again, with no restart", line.Message);
+        Assert.Contains("only a startup read that failed as a whole lasts until a restart", line.Message);
         Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         Assert.Contains("— 1 rule evaluation(s) skipped", line.Message);
+
+        var metric = Assert.Single(_log.Lines, l => l.Message.Contains("Metric store is Degraded"));
+        Assert.Contains("stays partial until a restart", metric.Message);
+        Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", metric.Message);
+        Assert.Contains("— 1 rule evaluation(s) skipped", metric.Message);
 
         _clock.Advance(TimeSpan.FromMinutes(1));
         await _evaluator.EvaluateOnceAsync();
 
-        var lines = _log.Lines.Where(l => l.Message.Contains("Trace store is Degraded")).ToList();
+        var lines = _log.Lines.Where(l => l.Message.Contains("Trace store was Degraded")).ToList();
         Assert.Equal(2, lines.Count);
         Assert.Contains("— 2 rule evaluation(s) skipped", lines[1].Message);   // the held tick and this one
     }

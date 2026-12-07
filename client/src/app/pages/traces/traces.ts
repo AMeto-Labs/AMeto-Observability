@@ -122,7 +122,9 @@ export type ListEnding =
  *
  * <p>The two differ in ONE thing that matters to the reader, and it is not severity: it is
  * whether asking again differently can help. A segment the search ran out of room to open comes
- * back when the window is narrower; a segment that will not open does not come back at all.</p>
+ * back when the window is narrower; a segment that will not open comes back for no window the user
+ * can pick — by itself, if the server's background retry reads it (a file held at startup), or not
+ * at all.</p>
  */
 export type SegmentLoss = 'unread-segment' | 'unreadable-segment';
 
@@ -139,7 +141,9 @@ export type SegmentLoss = 'unread-segment' | 'unreadable-segment';
  * <p>So the page writes the sentence itself in that case, and writes the SAME one, so that what
  * the operator sees is decided by which segment vanished and not by how many rows happened to
  * fit above it. The copy is the cost: a re-worded sentence on the server drifts from this one
- * until someone copies it across. That is a wording drift, not a treatment drift — the loud
+ * until someone copies it across — and the server's tests fail until they do
+ * (`TraceStreamPagingFloorTests` reads the 'unreadable-segment' entry here and the spec's copy).
+ * That is a wording drift, not a treatment drift — the loud
  * screen is raised by the `truncatedBy` code either way — and the only thing that would remove
  * it is a machine-readable cause on the `query-error` frame, which is server work.</p>
  */
@@ -320,22 +324,18 @@ export class TracesComponent implements OnInit, OnDestroy {
   /**
    * Part of the window on screen is MISSING, and which kind of missing — null when nothing is.
    *
-   * <p>Separate from {@link listEnding} because it has a different lifetime, and that difference
-   * is the whole of it. An ending describes ONE READ: the next read replaces it, and a read that
-   * runs to the bottom of the window genuinely disproves the last one that did not. A lost
-   * segment describes the STORAGE, and no read can disprove it — nothing re-reads a file that is
-   * gone. The server says as much where it remembers them (VanishedRegionLog: "the consumer may
-   * never decide a later page has made the fault good").</p>
+   * <p>Separate from {@link listEnding} because it is a fact about the STORAGE, not about how one
+   * read ended — but a read reports it, and it belongs to the rows it arrived with: whichever
+   * stream publishes the rows on screen sets it, to null included (see the `complete` handler).
+   * The server is what keeps a real loss on screen: it remembers the holes it knows of (vanished
+   * segments, the ranges of files it could not read) and reports them on every read that covers
+   * them, so a permanent hole comes back with the very next answer. And a loss is not always
+   * permanent: a file held at startup is read again by the server's background retry (#183), and
+   * the first read after that reports the window whole, which takes the banner away.</p>
    *
-   * <p>Which is why nothing in the streaming path ever CLEARS this. A stream may only set it
-   * (see the `complete` handler); it goes back to null in exactly one place — a search the USER
-   * ran, emptying the list. Before that rule existed, a background tick was enough to retire the
-   * warning: end a user search with `{max-rows, unreadable-segment}`, restart the server so the
-   * in-process memory of the dead segment is gone, and the 15 s poll came back
-   * `{complete:true, exhausted}` and quietly relabelled a window with a permanent hole in it as
-   * whole — the same lie the server-side memory was built to kill, reached by waiting instead of
-   * by clicking. An unattended refresh may replace rows and may make the page LESS confident; it
-   * may not make it more confident than the user left it.</p>
+   * <p>It is also set by a stream that dies on a NAMED loss (the error branch of startStream),
+   * and cleared where the user empties the list — a search the USER ran, and the TraceQL ✕.
+   * It used to be raise-only, and why it no longer is: see the `complete` handler.</p>
    */
   readonly listLoss = signal<SegmentLoss | null>(null);
   /** The `max` the request behind the rows on screen actually carried, so the header names the
@@ -1320,14 +1320,11 @@ export class TracesComponent implements OnInit, OnDestroy {
       // background stream that DOES replace the list — the empty-list case — cannot want this
       // either: a capped list is 2000 rows, so it is never the empty one.
       this.listEnding.set(null);
-      // THE ONLY PLACE A LOSS IS EVER RETIRED, and the reason it is this place. A lost segment
-      // is not a claim a later read can test — nothing re-reads a file that is gone — so no
-      // stream is allowed to withdraw it by simply not mentioning it, which is exactly what a
-      // background tick does after the server has been restarted or retention has passed the
-      // range. What CAN retire it is the user asking again: this line runs beside the one that
-      // empties the list, so the warning leaves with the rows it was about and the next answer
-      // says for itself whether the hole is still there. That is also the whole recovery story
-      // for a window that genuinely came back — Refresh, Apply, or any range chip.
+      // The loss leaves with the rows it was about: this line runs beside the one that empties the
+      // list, and the next answer says for itself whether the hole is still there. Not the only
+      // place a loss is retired — any stream that completes sets the marker from its own answer
+      // (see the `complete` handler), so a window that came back, a file the server's background
+      // retry has read (#183), loses its banner with the next read, a background tick included.
       this.listLoss.set(null);
       // The user is driving again, so the background refresh starts from a clean slate: its
       // failure count and its backoff both describe a run of unattended ticks, and this is
@@ -1520,13 +1517,12 @@ export class TracesComponent implements OnInit, OnDestroy {
    *  list, and when any stream COMPLETES and publishes an answer of its own. Never anywhere
    *  else — a marker outlives everything except the rows it is about.
    *
-   *  IT DOES NOT TOUCH {@link listLoss}, and the omission is the guard. Both markers here are
-   *  statements about ONE READ: "the user stopped this one" and "this one died", each replaced
-   *  wholesale by the next read's account of itself. A lost segment is a statement about the
-   *  storage, which no read re-examines, so a stream that merely fails to mention it has
-   *  disproved nothing — and this method is reached by background streams, which is how a poll
-   *  tick after a server restart came to retire a permanent hole. Its retirement lives in
-   *  {@link startStream}, on the user's branch only. */
+   *  IT DOES NOT TOUCH {@link listLoss}. Both markers here are statements about ONE READ: "the
+   *  user stopped this one" and "this one died", each replaced wholesale by the next read's
+   *  account of itself. A loss is the storage's, reported by whichever read published the rows on
+   *  screen: set where those rows are published (the `complete` handler, right after this call,
+   *  from that stream's own answer) and cleared where the user empties the list
+   *  ({@link startStream}'s user branch, the TraceQL ✕). */
   private releaseList(): void {
     this.streamStopped.set(false);
     this.traceqlError.set('');
