@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Ameto.Mcp;
 using Ameto.Mcp.Tools;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Ameto.Integration.Tests;
 
@@ -194,13 +196,51 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         await using var listening = client.RegisterNotificationHandler(
             ModelContextProtocol.Protocol.NotificationMethods.ToolListChangedNotification,
             (_, _) => { told.TrySetResult(); return default; });
-        Assert.Equal(5, (await client.ListToolsAsync()).Count);   // the server meets the session on its first request
+        Assert.Equal(5, (await client.ListToolsAsync()).Count);
+
+        // What a busy server does at any moment: a garbage collection between the client's last
+        // request and the change. The session was once held, weakly, by the server object its
+        // first request was handed — here that one —, which is the request's own: a collection
+        // here lost the session, and the client was never told, which a full run of the suite
+        // hit now and then.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
 
         string name = NewName("announced");
         await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { profile } });
 
+        // The notification comes at once or never; the bound only ends a test that would hang.
         await told.Task.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Contains(await client.ListToolsAsync(), t => t.Name == name);
+    }
+
+    [Fact]
+    public async Task ASession_IsHeldFromItsHandshake_UntilItEnds()
+    {
+        var admin = await _host.AdminAsync();
+        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "held" });
+        var sessions = _host.Services.GetRequiredService<McpSessions>();
+
+        var client = await McpTesting.ConnectAsync(_host, key, McpTesting.Handshake);
+        string id = client.SessionId!;
+        Assert.True(sessions.Holds(id));   // from `initialize` on, before any other request
+
+        // Held while it runs, and let go when it ends: what is told of a change is the sessions
+        // there are, not every one there ever was.
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action<string> onReleased = ended => { if (ended == id) released.TrySetResult(); };
+        sessions.Released += onReleased;
+        try
+        {
+            await client.DisposeAsync();   // DELETE: the client ends its session
+            if (sessions.Holds(id)) await released.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            sessions.Released -= onReleased;
+        }
+        Assert.False(sessions.Holds(id));
     }
 
     [Fact]
