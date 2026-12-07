@@ -1,17 +1,18 @@
 import { describe, it, expect } from 'vitest';
 
-import { TRACEQL_KEYS, TraceFilterFields, tqlString, traceqlFromFilters } from './traceql';
+import { TRACEQL_KEYS, TraceFilterFields, nameCondition, tqlString, traceqlFromFilters } from './traceql';
 
 const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
 
 /**
- * The Traces page's Filter mode, handed to an alert rule as TraceQL: each field as the server
- * matches it on the page (SpanReader.Matches), so the rule counts what the page showed.
+ * The Traces page's Filter mode, handed to an alert rule as TraceQL: each field in TraceQL's words,
+ * as the page's search uses it. Not the page's set: the page lists traces — by their root span, and
+ * a service or an error on any span — and the query matches spans; the editor says so.
  */
 describe('a Traces filter as TraceQL', () => {
   it('is empty for no field: every span', () => {
-    expect(traceqlFromFilters(none)).toEqual({ query: '', inexactName: null });
-    expect(traceqlFromFilters({ ...none, service: '  ', name: ' ', http: ' ' })).toEqual({ query: '', inexactName: null });
+    expect(traceqlFromFilters(none)).toEqual({ query: '', inexactName: null, dropped: [] });
+    expect(traceqlFromFilters({ ...none, service: '  ', name: ' ', http: ' ' })).toEqual({ query: '', inexactName: null, dropped: [] });
   });
 
   it('writes every field in the bar\'s order, joined by &&: durations inclusive, an HTTP class as its range', () => {
@@ -27,12 +28,16 @@ describe('a Traces filter as TraceQL', () => {
     expect(traceqlFromFilters({ ...none, http: 'teapot' }).query).toBe('');
   });
 
-  it('keeps a zero duration: no lower limit is not the same as a limit of 0', () => {
-    expect(traceqlFromFilters({ ...none, minMs: 0 }).query).toBe('{ duration >= 0ms }');
+  it('writes a duration as the page\'s search uses it — whole milliseconds above 0 — and leaves out one it ignores', () => {
+    expect(traceqlFromFilters({ ...none, minMs: 1, maxMs: 2500 }).query).toBe('{ duration >= 1ms && duration <= 2500ms }');
+    // A Max of 0 is no limit there, not "none longer than 0 ms"; a fraction or a negative is no limit either.
+    for (const ms of [0, -5, 0.5, 12.5])
+      expect(traceqlFromFilters({ ...none, minMs: ms, maxMs: ms }).query).toBe('');
   });
 
   it('marks the name: the bar matched a part of it in any case, TraceQL compares it whole', () => {
-    expect(traceqlFromFilters({ ...none, name: ' pay ' })).toEqual({ query: '{ name = "pay" }', inexactName: 'pay' });
+    expect(traceqlFromFilters({ ...none, name: ' pay ' })).toEqual({ query: '{ name = "pay" }', inexactName: 'pay', dropped: [] });
+    expect(nameCondition('say "hi"')).toBe(`name = 'say "hi"'`);
     expect(traceqlFromFilters({ ...none, service: 'web' }).inexactName).toBeNull();
   });
 
@@ -41,8 +46,15 @@ describe('a Traces filter as TraceQL', () => {
     expect(tqlString('say "hi"')).toBe(`'say "hi"'`);
     expect(tqlString(`it's "x"`)).toBe('`it\'s "x"`');
     expect(tqlString('a"b\'c`d')).toBeNull();
-    // A name no quote can hold is left out, not written wrong.
-    expect(traceqlFromFilters({ ...none, name: 'a"b\'c`d', status: 'Ok' })).toEqual({ query: '{ status = ok }', inexactName: null });
+    // A backslash keeps the character after it: inside a text it is the text's own; at its end it
+    // takes the closing quote, and the string never closes — unless it is one of a pair.
+    expect(tqlString('a\\b')).toBe('"a\\b"');
+    expect(tqlString('a\\\\')).toBe('"a\\\\"');
+    for (const odd of ['\\', 'a\\', 'a\\\\\\', 'say "hi"\\'])
+      expect(tqlString(odd)).toBeNull();
+    // A name or a service no quote can hold is left out, not written wrong — and the fields left out are said.
+    expect(traceqlFromFilters({ ...none, name: 'a"b\'c`d', status: 'Ok' })).toEqual({ query: '{ status = ok }', inexactName: null, dropped: ['name'] });
+    expect(traceqlFromFilters({ ...none, service: 'svc\\', name: 'x' })).toEqual({ query: '{ name = "x" }', inexactName: 'x', dropped: ['service'] });
   });
 
   it('offers the span\'s fields and attributes as split keys, not the duration a measure reads', () => {

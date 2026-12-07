@@ -1,10 +1,12 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, inject, signal, viewChild, viewChildren,
+} from '@angular/core';
 import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
-import { Subject, catchError, concat, distinctUntilChanged, map, of, switchMap, timer } from 'rxjs';
+import { EMPTY, Subject, catchError, concat, distinctUntilChanged, map, of, switchMap, timer } from 'rxjs';
 
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
@@ -18,14 +20,14 @@ import {
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
-import { TRACEQL_KEYS, TRACEQL_TOKENS, tqlString } from '../../../shared/utils/traceql';
-import { metricFiltersText, parseMetricFilters } from '../../../shared/utils/metric-filters';
+import { TRACEQL_KEYS, TRACEQL_TOKENS, nameCondition, tqlString } from '../../../shared/utils/traceql';
+import { metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
 import {
-  MAX_GROUPS_LIMIT, RuleDraft, TRACE_MEASURES, blankDraft, clampGroups, definitionOnly, draftToRequest,
-  fmtThreshold as thresholdText, fmtValue, isTraceQuery, measureText, metricQueryText, previewVerdict, ruleToDraft,
-  traceMeasureText, traceMeasureUnit,
+  MAX_GROUPS_LIMIT, QUANTILES, RuleDraft, TRACE_MEASURES, blankDraft, clampGroups, definitionOnly, draftToRequest,
+  fmtCover as coverText, fmtThreshold as thresholdText, fmtValue, isTraceQuery, measureText, metricQueryText, previewVerdict,
+  quantileLabel as quantileText, ruleToDraft, traceMeasureText, traceMeasureUnit,
 } from '../rule-draft';
 import { RuleChart, ruleChart, suggestThreshold } from './rule-chart';
 
@@ -50,11 +52,16 @@ type FromPage = 'Logs' | 'Traces' | 'Metrics';
 /** What one source watches — a log filter is not TraceQL, a property is not a span attribute or a label. */
 type SourceFields = Pick<RuleDraft, 'filter' | 'measureKind' | 'measureProperty' | 'groupBy' | 'perGroup' | 'noData'>;
 
-/** Group-by keys a notification may carry without a second thought: the built-in fields, not a property's values. */
-const BUILTIN_KEYS = new Set([
-  '@service', 'ServiceName', 'service.name', '@l', 'Level',      // log
-  'service', 'name', 'span.name', 'kind', 'span.kind', 'status', // trace
-]);
+/**
+ * Group-by keys a notification may carry without a second thought: each source's built-in fields,
+ * not a property's, an attribute's or a label's values — a log property called <code>name</code>
+ * is not the span's name.
+ */
+const BUILTIN_KEYS: Record<AlertSource, ReadonlySet<string>> = {
+  Log:    new Set(['@service', 'ServiceName', 'service.name', '@l', 'Level']),
+  Trace:  new Set(['service', 'name', 'span.name', 'kind', 'span.kind', 'status']),
+  Metric: new Set(['service.name']),
+};
 
 /** Each comparison's opposite: what holds of a value the rule's condition does not hold of. */
 const OPPOSITE: Record<AlertComparator, AlertComparator> = {
@@ -97,6 +104,7 @@ export class RuleEditorComponent implements MayLeave {
   private readonly auth   = inject(AuthService);
   private readonly route  = inject(ActivatedRoute);
   private readonly router = inject(Router);
+  private readonly injector = inject(Injector);
   /**
    * Rules are an admin's to write, and so are the calls that read for one — validate, draft,
    * preview (the server keeps all of them to admins). Anyone else sees the rule as it is stored.
@@ -116,6 +124,7 @@ export class RuleEditorComponent implements MayLeave {
   ];
   readonly traceMeasures = TRACE_MEASURES;
   readonly aggregations = ['last', 'avg', 'min', 'max', 'sum', 'rate', 'increase', 'quantile'];
+  readonly quantiles = QUANTILES;
   readonly traceMetrics: { v: TraceMetricKind; label: string }[] = [
     { v: 'ErrorRatePct', label: 'error rate, %' }, { v: 'P50Ms', label: 'p50 duration' }, { v: 'P95Ms', label: 'p95 duration' },
     { v: 'P99Ms', label: 'p99 duration' }, { v: 'AvgDurationMs', label: 'average duration' }, { v: 'SpanCount', label: 'span count' },
@@ -139,9 +148,13 @@ export class RuleEditorComponent implements MayLeave {
   readonly fromPage   = signal<FromPage | null>(null);
   /**
    * The span name the Traces page's Filter mode matched as a PART of a name; the rule's TraceQL
-   * compares it exactly — marked under the filter, to check.
+   * compares the whole name — marked under the filter, to check, while the filter has its condition.
    */
   readonly inexactName = signal<string | null>(null);
+  /** From the Traces page's Filter mode: the page listed traces, the rule counts spans — said under the filter. */
+  readonly fromFilterMode = signal(false);
+  /** The Filter mode's fields TraceQL cannot spell, which the rule's filter leaves out. */
+  readonly droppedFields = signal<string[]>([]);
   /** A Logs table with several value columns: the ones the rule could watch. */
   readonly columns    = signal<AlertDraft['measures']>([]);
   readonly propNames  = signal<string[]>([]);
@@ -160,12 +173,19 @@ export class RuleEditorComponent implements MayLeave {
   private readonly previewed = signal<PreviewRun | null>(null);
   /** The read on its way; a new one replaces it, and the one before is cancelled. */
   private inFlight: PreviewRun | null = null;
-  private readonly previewRuns = new Subject<PreviewRun>();
+  /** Each read asked for — or null, which cancels the one on its way and asks for none. */
+  private readonly previewRuns = new Subject<PreviewRun | null>();
   /** What each source watched before the source was changed — given back on return. */
   private readonly stash = new Map<AlertSource, SourceFields>();
   readonly saving     = signal(false);
   readonly saveError  = signal<AlertRuleError | null>(null);
   readonly testStatus = signal('');
+
+  /** The TraceQL field, which takes the focus from the button that writes an old rule as TraceQL. */
+  private readonly tqlInput = viewChild<ElementRef<HTMLInputElement>>('tqlInput');
+  /** The field a split key is typed in, and the keys' remove buttons — where its focus goes when the fourth takes it away. */
+  private readonly keyInput = viewChild<ElementRef<HTMLInputElement>>('keyInput');
+  private readonly keyRemovers = viewChildren<ElementRef<HTMLButtonElement>>('keyRemove');
 
   /** What the filter field suggests: the language's words, then the properties the store has seen. */
   readonly suggestions = computed(() => [...BUILTIN_SUGGESTIONS, ...this.propNames()]);
@@ -197,8 +217,11 @@ export class RuleEditorComponent implements MayLeave {
     if (this.isTrace()) return d.traceMetric === 'ErrorRatePct' ? '%' : d.traceMetric === 'SpanCount' ? '' : 'ms';
     return '';
   });
-  /** Р4: a key's values go into the notifications; a key other than a built-in field is worth a word. */
-  readonly keysCarryData = computed(() => this.draft().groupBy.some(k => !BUILTIN_KEYS.has(k)));
+  /** Р4: a key's values go into the notifications; a key other than a built-in field of the rule's source is worth a word. */
+  readonly keysCarryData = computed(() => {
+    const builtIn = BUILTIN_KEYS[this.draft().source];
+    return this.draft().groupBy.some(k => !builtIn.has(k));
+  });
   /** The keys the split field suggests: the Logs store's properties, TraceQL's fields, or this metric's labels. */
   readonly splitSuggestions = computed(() =>
     this.isLog() ? this.keySuggestions() : this.isTrace() ? TRACEQL_KEYS as string[] : this.labelKeys());
@@ -209,6 +232,18 @@ export class RuleEditorComponent implements MayLeave {
   });
   /** The comparison the preview on screen was read with — not the draft's, which may have changed since. */
   readonly previewComparator = computed(() => this.previewed()?.comparator ?? this.effectiveComparator());
+  /** The preview on screen was read with a condition that fires above the threshold. */
+  readonly previewFiresAbove = computed(() => this.previewComparator() === 'GreaterThan' || this.previewComparator() === 'GreaterOrEqual');
+  /**
+   * The name the Filter mode matched as a part, and the condition it went over as — while the filter
+   * still has that condition: one fixed or removed needs no mark.
+   */
+  readonly inexactNote = computed(() => {
+    const name = this.inexactName();
+    if (!name) return null;
+    const condition = nameCondition(name);
+    return condition && this.draft().filter.includes(condition) ? { name, condition } : null;
+  });
 
   /** The metric named, as the store has seen it: its kind, series and label keys. Null for one it has not. */
   readonly metricInfo = computed(() => this.catalog()?.find(m => m.name === this.draft().metric.trim()) ?? null);
@@ -220,6 +255,8 @@ export class RuleEditorComponent implements MayLeave {
     const keys = this.labelKeys();
     return [...keys, ...this.draft().groupBy.filter(k => !keys.includes(k))];
   });
+  /** The label filter's pairs that are not key=value: left out of it, as the Metrics page leaves them out. */
+  readonly labelsLeftOut = computed(() => unparsedMetricFilters(this.labelsInput()));
 
   readonly fieldError = (field: string) => computed(() => {
     const c = this.check();
@@ -253,7 +290,10 @@ export class RuleEditorComponent implements MayLeave {
     if (!this.canSave()) return null;
     switch (d.source) {
       case 'Log':    return JSON.stringify([d.source, d.filter, d.measureKind, d.measureProperty, d.groupBy, d.noData]);
-      case 'Metric': return JSON.stringify([d.source, d.metric, d.aggregation, d.quantile, d.labels, d.groupBy, d.perGroup]);
+      // No metric named: nothing to check yet — the server refuses a rule with none, and a save says so.
+      case 'Metric': return d.metric.trim()
+        ? JSON.stringify([d.source, d.metric.trim(), d.aggregation, d.quantile, d.labels, d.groupBy, d.perGroup])
+        : null;
       default:       return d.legacyTrace
         ? JSON.stringify([d.source, 'legacy', d.service, d.traceMetric])
         : JSON.stringify([d.source, d.filter, d.measureKind, d.groupBy, d.perGroup]);
@@ -332,11 +372,11 @@ export class RuleEditorComponent implements MayLeave {
     ).subscribe(c => this.check.set(c));
 
     // One preview in flight. A new read — another range, Enter again, "read it again" — cancels
-    // the one before, and so does leaving the page: the request is aborted and the server stops
-    // reading, giving back the search slot a history check holds. An answer that arrives is
-    // always the answer to the last read asked for.
+    // the one before, and so do another source and leaving the page: the request is aborted and
+    // the server stops reading, giving back the search slot a history check holds. An answer that
+    // arrives is always the answer to the last read asked for.
     this.previewRuns.pipe(
-      switchMap(run => this.api.previewAlert(run.req).pipe(
+      switchMap(run => run === null ? EMPTY : this.api.previewAlert(run.req).pipe(
         map(p => ({ run, p, error: null as unknown })),
         catchError((e: unknown) => of({ run, p: null as AlertPreviewResult | null, error: e })))),
       takeUntilDestroyed(),
@@ -387,7 +427,7 @@ export class RuleEditorComponent implements MayLeave {
 
     const qp = this.route.snapshot.queryParamMap;
     switch (qp.get('from')) {
-      case 'traces':  this.fromTraces(qp.get('q') ?? '', qp.get('inexact')); return;
+      case 'traces':  this.fromTraces(qp); return;
       case 'metrics': this.fromMetrics(qp); return;
       case 'logs':    break;
       default:        this.ready(); return;
@@ -411,13 +451,16 @@ export class RuleEditorComponent implements MayLeave {
 
   /**
    * The Traces page's search: its TraceQL as typed — the server's parser reads it here as it does
-   * there — counted until another measure is chosen. A name the Filter mode matched as a part is
-   * marked to check.
+   * there — counted until another measure is chosen. From the Filter mode, the editor says that the
+   * page listed traces and the rule counts spans, marks a name the page matched as a part, and names
+   * a field TraceQL could not spell.
    */
-  private fromTraces(q: string, inexact: string | null): void {
+  private fromTraces(qp: { get(name: string): string | null }): void {
     this.fromPage.set('Traces');
-    this.inexactName.set(inexact?.trim() || null);
-    const filter = q.trim();
+    this.fromFilterMode.set(qp.get('mode') === 'filter');
+    this.inexactName.set(qp.get('inexact')?.trim() || null);
+    this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim()).filter(f => f === 'service' || f === 'name'));
+    const filter = (qp.get('q') ?? '').trim();
     this.patch({
       source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,
       name: nameFor(filter, null, [], 'all spans'),
@@ -432,7 +475,7 @@ export class RuleEditorComponent implements MayLeave {
   private fromMetrics(qp: { get(name: string): string | null }): void {
     this.fromPage.set('Metrics');
     const metric = (qp.get('metric') ?? '').trim();
-    const aggregation = qp.get('agg') || 'last';
+    const aggregation = (qp.get('agg') || 'last').toLowerCase();
     const quantile = Number(qp.get('q'));
     const groupBy = (qp.get('gb') ?? '').split(',').map(k => k.trim()).filter(Boolean);
     const filters = (qp.get('filters') ?? '').trim();
@@ -488,7 +531,8 @@ export class RuleEditorComponent implements MayLeave {
   /**
    * Another source: what the one before watched — its filter, measure and keys — is kept aside and
    * given back on return; the new one starts from what it had, or from nothing. A log filter is not
-   * TraceQL, and a property is neither a span attribute nor a label.
+   * TraceQL, and a property is neither a span attribute nor a label. A preview on its way is
+   * cancelled: its answer is the source's before.
    */
   setSource(source: AlertSource): void {
     const d = this.draft();
@@ -503,6 +547,10 @@ export class RuleEditorComponent implements MayLeave {
     });
     this.preview.set(null);
     this.previewError.set(null);
+    this.previewed.set(null);
+    this.inFlight = null;
+    this.previewing.set(false);
+    this.previewRuns.next(null);
   }
 
   /** The dead-man's switch counts: turned on, it takes the measure back to a count, which the server requires. */
@@ -531,7 +579,8 @@ export class RuleEditorComponent implements MayLeave {
   /**
    * A trace rule saved before TraceQL rules, written as one: its service as the filter, its
    * statistic as the measure that reads the same figure. Saved, it is read as every TraceQL rule is
-   * — a window with no span has no value then, where the old rule read 0.
+   * — a window with no span has no duration or error rate then, where the old rule read 0; a count
+   * is 0 either way. The button goes with the old form, and the focus to the filter that replaces it.
    */
   rewriteAsTraceQL(): void {
     const d = this.draft();
@@ -541,14 +590,22 @@ export class RuleEditorComponent implements MayLeave {
       legacyTrace: false, filter: quoted ? `{ service = ${quoted} }` : '',
       measureKind: LEGACY_MEASURE[d.traceMetric] ?? 'Count', measureProperty: '', groupBy: [], perGroup: true,
     });
+    afterNextRender(() => this.tqlInput()?.nativeElement.focus(), { injector: this.injector });
   }
 
+  /**
+   * The key typed, added. The fourth takes the field away: when the field had the focus, it goes to
+   * the last key's remove button, not to nowhere.
+   */
   addKey(): void {
     const k = this.newKey().trim();
     const keys = this.draft().groupBy;
     if (!k || keys.includes(k) || keys.length >= 4) return;
+    const focused = this.keyInput()?.nativeElement === document.activeElement;
     this.patch({ groupBy: [...keys, k] });
     this.newKey.set('');
+    if (focused && keys.length === 3)
+      afterNextRender(() => this.keyRemovers().at(-1)?.nativeElement.focus(), { injector: this.injector });
   }
 
   removeKey(k: string): void { this.patch({ groupBy: this.draft().groupBy.filter(x => x !== k) }); }
@@ -640,6 +697,16 @@ export class RuleEditorComponent implements MayLeave {
     if (s % 60 === 0) return `${s / 60} min`;
     return `${s} s`;
   }
+
+  /**
+   * A read stopped at its span limit, as the preview says it: by how many spans, and how much of the
+   * window they cover — as the notification writes it.
+   */
+  spansReadText(p: AlertPreviewResult): string {
+    const cover = p.spansCoverSeconds != null ? `, its last ${coverText(p.spansCoverSeconds)}` : '';
+    return `By the newest ${fmtValue(p.spansRead)} spans of the window${cover}: it held more.`;
+  }
+  quantileLabel(q: number): string { return quantileText(q); }
 
   fmtNum(v: number | null | undefined): string { return fmtValue(v); }
   fmtThreshold(v: number): string { return thresholdText(v); }

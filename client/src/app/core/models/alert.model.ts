@@ -126,11 +126,20 @@ export interface AlertStateSnapshot {
   skipped?:         AlertSkip | null;
 }
 
-/** Why a rule has not been checked, and since when. */
+/** Why a rule has not been checked, or not decided, and since when. */
 export interface AlertSkip {
-  /** busy: no search slot; budget: a span read took longer than a check may spend on one rule. */
-  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget';
+  /**
+   * busy: no search slot; budget: a span read took longer than a check may spend on one rule;
+   * partial: the check read only part of the window, and that part left the rule — or, for a rule
+   * split by groups, some of the groups it tracks — with no verdict.
+   */
+  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget' | 'partial';
   since:  string;
+  /**
+   * For `partial` on a rule split by groups: how many of the groups it tracks the last check left
+   * with no verdict while it decided the others. Null, or absent, when it decided none.
+   */
+  groups?: number | null;
 }
 
 export interface AlertGroupState {
@@ -212,6 +221,13 @@ export interface AlertPreviewResult {
   road?:          AlertReadRoad;
   /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
   spansRead?:     number;
+  /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
+  spansCoverSeconds?: number;
+  /**
+   * The rule is on span durations, and its threshold is one no span read can have reached — each
+   * started after the point where the read stopped. A value short of it is no verdict then (null).
+   */
+  spansShorterThanThreshold?: boolean;
   partial?:       boolean;
   partialReason?: string | null;
   history?:       AlertPreviewHistory;
@@ -220,7 +236,7 @@ export interface AlertPreviewResult {
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */
 export interface AlertRuleError {
   error: string;
-  field?: 'filter' | 'measure' | 'groupBy' | 'aggregation' | 'quantile' | 'labels' | 'channels' | 'range' | null;
+  field?: 'filter' | 'measure' | 'groupBy' | 'metric' | 'aggregation' | 'quantile' | 'labels' | 'channels' | 'range' | null;
 }
 
 /**

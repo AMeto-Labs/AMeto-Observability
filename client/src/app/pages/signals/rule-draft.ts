@@ -122,7 +122,8 @@ export function ruleToDraft(r: AlertRule): RuleDraft {
     // A rule saved before groups existed has none to split; a split is on by default for new ones.
     perGroup: r.perGroup ?? false,
     maxGroups: r.maxGroups ?? DEFAULT_MAX_GROUPS,
-    metric: r.metric ?? '', aggregation: r.aggregation ?? 'last', quantile: r.quantile ?? 0.95,
+    // The server stores an aggregation in lower case; one stored before it did reads as the same.
+    metric: r.metric ?? '', aggregation: (r.aggregation || 'last').toLowerCase(), quantile: r.quantile ?? 0.95,
     labels: r.labels ? { ...r.labels } : null,
     legacyTrace: r.source === 'Trace' && !r.measure,
     service: r.service ?? '', traceMetric: r.traceMetric,
@@ -163,7 +164,7 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     groupBy: keyed ? [...d.groupBy] : undefined,
     perGroup: keyed ? d.perGroup : undefined,
     maxGroups: keyed ? clampGroups(d.maxGroups) : undefined,
-    metric: d.source === 'Metric' ? d.metric : undefined,
+    metric: d.source === 'Metric' ? d.metric.trim() : undefined,
     aggregation: d.source === 'Metric' ? d.aggregation : undefined,
     quantile: d.source === 'Metric' && d.aggregation === 'quantile' ? +d.quantile : undefined,
     labels: d.source === 'Metric' && d.labels ? { ...d.labels } : undefined,
@@ -191,9 +192,10 @@ export function definitionOnly(req: AlertRuleUpsertRequest): AlertRuleUpsertRequ
 /**
  * The preview's verdict. A `null` value means there is nothing to decide on: the window holds no
  * finite value (every point NaN or infinite, #92) — "no data" — or a read that stopped short of
- * the window cannot decide the rule — a percentile of its newest spans, a count's floor that
- * proves nothing — "no verdict". Either way the server evaluates nothing and leaves the rule's
- * state alone, so the preview claims no verdict either — "ok" there read as "this rule would resolve".
+ * the window cannot decide the rule — a count's floor that proves nothing, a log measure read in
+ * part — "no verdict". Either way the server evaluates nothing and leaves the rule's state alone,
+ * so the preview claims no verdict either — "ok" there read as "this rule would resolve". A trace
+ * rule's measure over the newest spans read is a value, and decides.
  */
 export function previewVerdict(p: AlertPreviewResult): string {
   return p.value == null ? (p.partial ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
@@ -212,6 +214,31 @@ export function fmtValue(v: number | null | undefined): string {
 /** A threshold as it was written — never rounded: 0.005 is not 0.01. */
 export function fmtThreshold(v: number): string {
   return v.toLocaleString('en-US', { maximumFractionDigits: 20 });
+}
+
+/** The quantiles the editor offers. */
+export const QUANTILES: readonly number[] = [0.5, 0.9, 0.95, 0.99];
+
+/** A quantile by its percentile: p50, p95, p99.9 — not rounded to a whole one, which made 0.999 a p100. */
+export function quantileLabel(q: number): string {
+  return `p${+(q * 100).toFixed(4)}`;
+}
+
+/**
+ * How much of the window a span read covers — from the point where the read stopped to the
+ * window's end — as the notification writes it (AlertReading.Duration), rounded down: "40 ms",
+ * "4.2 s", "42 s", "3 min 20 s", "2 h 5 min".
+ */
+export function fmtCover(seconds: number): string {
+  if (seconds < 1) return `${Math.max(1, Math.floor(seconds * 1000))} ms`;
+  if (seconds < 10) return `${Math.floor(seconds * 10) / 10} s`;
+  if (seconds < 60) return `${Math.floor(seconds)} s`;
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60), s = Math.floor(seconds % 60);
+    return s ? `${m} min ${s} s` : `${m} min`;
+  }
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60);
+  return m ? `${h} h ${m} min` : `${h} h`;
 }
 
 export function clampGroups(n: number): number {
@@ -305,7 +332,7 @@ export function traceMeasureUnit(kind: AlertMeasureKind | undefined): string {
  * group-by: `kafka.consumer.lag · max · topic=payments · group by partition`.
  */
 export function metricQueryText(d: Pick<RuleDraft, 'metric' | 'aggregation' | 'quantile' | 'labels' | 'groupBy'>): string {
-  const agg = d.aggregation === 'quantile' ? `p${Math.round(d.quantile * 100)}` : d.aggregation;
+  const agg = d.aggregation === 'quantile' ? quantileLabel(d.quantile) : d.aggregation;
   const parts = [d.metric, agg];
   const labels = metricFiltersText(d.labels);
   if (labels) parts.push(labels);

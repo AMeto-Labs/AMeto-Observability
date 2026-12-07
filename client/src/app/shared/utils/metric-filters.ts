@@ -16,6 +16,14 @@ export function parseMetricFilters(raw: string): Record<string, string> | undefi
   return Object.keys(out).length ? out : undefined;
 }
 
+/** The pairs parseMetricFilters leaves out — no key, or no value — as they were written. */
+export function unparsedMetricFilters(raw: string): string[] {
+  return (raw || '').split(',').map(p => p.trim()).filter(p => {
+    const eq = p.indexOf('=');
+    return p !== '' && (eq <= 0 || !p.slice(0, eq).trim() || !p.slice(eq + 1).trim());
+  });
+}
+
 /** Label → value as the Metrics page writes it: <code>key=value, key2=value2</code>. */
 export function metricFiltersText(labels: Record<string, string> | null | undefined): string {
   return Object.entries(labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');

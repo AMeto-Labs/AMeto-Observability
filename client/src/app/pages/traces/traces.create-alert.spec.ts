@@ -10,8 +10,8 @@ import { AuthService } from '../../core/services/auth.service';
 
 /**
  * The Traces page's Alert button hands the rule editor the search on screen: in TraceQL mode the
- * query as typed, in Filter mode its fields spelled as TraceQL — with the span name, which the bar
- * matched as a part of a name and TraceQL compares whole, passed on to be marked.
+ * query as typed, in Filter mode its fields spelled as TraceQL — with the mode, the span name, which
+ * the bar matched as a part of a name and TraceQL compares whole, and the fields TraceQL cannot spell.
  */
 
 class NoopResizeObserver {
@@ -68,10 +68,20 @@ describe('the Traces page\'s Alert button', () => {
     (el.querySelector('.btn-alert') as HTMLButtonElement).click();
 
     expect(toEditor()).toEqual([{ queryParams: {
-      from: 'traces',
+      from: 'traces', mode: 'filter',
       q: '{ service = "checkout" && status = error && name = "pay" && .http.status_code >= 500 && .http.status_code < 600 }',
-      inexact: 'pay',
+      inexact: 'pay', dropped: null,
     } }]);
+  });
+
+  it('names the fields TraceQL cannot spell, which the query leaves out', () => {
+    const { fixture, c, el, toEditor } = boot(true);
+    c.filterService = 'a"b\'c`d';
+    c.filterName = 'pay\\';
+    c.filterStatus = 'Error';
+    fixture.detectChanges();
+    (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: '{ status = error }', inexact: null, dropped: 'service,name' } }]);
   });
 
   it('hands over a TraceQL search as typed', () => {
@@ -81,22 +91,28 @@ describe('the Traces page\'s Alert button', () => {
     fixture.detectChanges();
     (el.querySelector('.traceql-bar .btn-alert') as HTMLButtonElement).click();
 
-    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', q: '{ .http.route = "/pay" && duration > 2s }', inexact: null } }]);
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', q: '{ .http.route = "/pay" && duration > 2s }' } }]);
   });
 
   it('hands over no search when none is set: the rule starts from every span', () => {
     const { el, toEditor } = boot(true);
     (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', q: null, inexact: null } }]);
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: null, inexact: null, dropped: null } }]);
   });
 
   it('records a search in the history in the spelling the Alert button gives it', () => {
     const recorded: string[] = [];
     const { c } = boot(true);
     TestBed.inject(ApiService).recordSearch = ((q: string) => { recorded.push(q); return NEVER; }) as any;
-    c.filterService = 'check"out';   // TraceQL has no escapes: another quote, not a quote dropped
-    c.filterMinDurationMs = 0;
+    c.filterService = 'check"out';   // another quote, not a quote dropped
+    c.filterMinDurationMs = 0;       // no limit there, and none in the entry
+    c.filterMaxDurationMs = 900;
     c.applyFilters();
-    expect(recorded).toEqual([`{ service = 'check"out' && duration >= 0ms }`]);
+    expect(recorded).toEqual([`{ service = 'check"out' && duration <= 900ms }`]);
+
+    // A service TraceQL cannot spell: the query would be wider than the search — no entry.
+    c.filterService = 'a"b\'c`d';
+    c.applyFilters();
+    expect(recorded).toHaveLength(1);
   });
 });

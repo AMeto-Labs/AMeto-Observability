@@ -3,12 +3,14 @@ import { provideZonelessChangeDetection, signal } from '@angular/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
-import { Observable, of, throwError } from 'rxjs';
+import { Observable, Subject, finalize, of, throwError } from 'rxjs';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
-import { AlertPreviewResult, AlertRule, AlertRuleUpsertRequest, AlertValidation } from '../../../core/models/alert.model';
+import {
+  AlertMeasureKind, AlertPreviewResult, AlertRule, AlertRuleUpsertRequest, AlertValidation, TraceMetricKind,
+} from '../../../core/models/alert.model';
 import { MetricCatalogDto } from '../../../core/models/metric.model';
 import { RuleEditorComponent } from './rule-editor';
 
@@ -89,7 +91,7 @@ describe('the rule editor, for trace and metric rules', () => {
 
   it('takes the Traces page\'s search as typed, counts its spans and reads them at once', async () => {
     const q = '{ service = "checkout" && name = "GET /pay" }';
-    const { fixture, ed, el } = setup({}, { from: 'traces', q, inexact: 'GET /pay' });
+    const { fixture, ed, el } = setup({}, { from: 'traces', mode: 'filter', q, inexact: 'GET /pay' });
     await fixture.whenStable();
     fixture.detectChanges();
 
@@ -101,10 +103,35 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: q, measure: { kind: 'Count', property: null }, channels: [] });
     expect([previews[0].service, previews[0].traceMetric]).toEqual([undefined, undefined]);
 
-    // The Filter mode matched the name as a part, in any case; TraceQL compares it whole.
-    const warn = text(el.querySelector('.inexact'));
-    expect(warn).toContain('containing “GET /pay”');
-    expect(warn).toContain('name = "GET /pay"');
+    // The Filter mode matched the name as a part; TraceQL compares it whole — both in any case.
+    expect(text(el.querySelector('.inexact'))).toBe('The Traces filter matched span names containing “GET /pay”; '
+      + 'TraceQL compares the whole name, in any case — check name = "GET /pay".');
+    // The page listed traces, by their root span; the rule counts spans.
+    expect(text(el.querySelector('.filter-mode'))).toBe("The Traces page's filter lists traces — by their root span's name, duration and "
+      + 'HTTP code, and by a service or an error on any of their spans. This rule counts spans, each of which meets every condition on its own.');
+    expect(el.querySelector('.dropped')).toBeNull();
+
+    // The condition changed: nothing left to check. The page still listed traces.
+    type(tqlInput(el)!, '{ service = "checkout" && name = "GET /payment" }');
+    fixture.detectChanges();
+    expect(el.querySelector('.inexact')).toBeNull();
+    expect(el.querySelector('.filter-mode')).not.toBeNull();
+  });
+
+  it('marks a name in the quotes it went over in, and says which fields of the Traces filter TraceQL could not spell', async () => {
+    const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: `{ status = error && name = 'say "hi"' }`, inexact: 'say "hi"', dropped: 'service' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(text(el.querySelector('.inexact'))).toContain(`check name = 'say "hi"'.`);
+    expect(text(el.querySelector('.dropped'))).toBe("The Traces filter's service cannot be written as a TraceQL string, so this filter "
+      + 'leaves it out: the rule reads more than the page searched for.');
+
+    TestBed.resetTestingModule();
+    const two = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'service,name,bogus' });
+    two.fixture.detectChanges();
+    expect(text(two.el.querySelector('.dropped'))).toContain("The Traces filter's service and name cannot be written as a TraceQL string, "
+      + 'so this filter leaves them out');
+    expect(two.el.querySelector('.inexact')).toBeNull();
   });
 
   it('starts from every span when the Traces page had no search', async () => {
@@ -113,6 +140,7 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect([ed.draft().filter, ed.draft().name]).toEqual(['', 'all spans']);
     expect(el.querySelector('.inexact')).toBeNull();
+    expect(el.querySelector('.filter-mode')).toBeNull();   // a TraceQL search: the page's set and the rule's are the same spans
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null } });
     expect(el.textContent).toContain('The filter is empty: every span of the window. Read from the per-service statistics.');
   });
@@ -128,6 +156,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(validated.at(-1)).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null }, channels: [] });
     expect(on()).toHaveLength(1);
     expect(on()[0]).toContain('From the per-service statistics');
+    expect(on()[0]).toContain('measured by a count, error rate, percentile or max');
     expect(el.textContent).toContain('This rule is read from the per-service statistics.');
 
     type(tqlInput(el)!, TQL_BROKEN);
@@ -148,16 +177,15 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(ed.tracesQuery()).toBe('{ status = error }');
   });
 
-  it('says a read stopped at its span limit decides only what a floor can: a count, not an error rate', async () => {
+  it('says a read stopped at its span limit is a floor for a count, and for an error rate the value of the spans read', async () => {
     const capped: AlertPreviewResult = {
       value: 10_000, threshold: 5_000, wouldFire: true, road: 'spans', scanned: 10_000, spansRead: 10_000,
-      partial: true, partialReason: 'by the newest 10,000 spans of the window',
+      partial: true, partialReason: 'only the newest 10,000 spans of the window were read',
     };
+    let answer = (req: AlertRuleUpsertRequest): AlertPreviewResult =>
+      req.measure?.kind === 'Count' ? capped : { ...capped, value: 100, threshold: 50 };
     const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' }, { api: {
-      previewAlert: (req: AlertRuleUpsertRequest) => {
-        previews.push(req);
-        return of(req.measure?.kind === 'Count' ? capped : { ...capped, value: null, wouldFire: false });
-      },
+      previewAlert: (req: AlertRuleUpsertRequest) => { previews.push(req); return of(answer(req)); },
     } });
     fixture.detectChanges();
     const line = () => text(el.querySelector('.spans-read'));
@@ -168,23 +196,66 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect(el.textContent).toContain('Read 10,000 spans for this window (capped).');
 
+    // The error rate of the newest spans is a value, and a check decides by it — both ways.
     ed.setMeasure('ErrorRate');
     ed.runPreview();
     fixture.detectChanges();
     expect(previews.at(-1)!.measure).toEqual({ kind: 'ErrorRate', property: null });
-    expect(line()).toContain('decides nothing: no verdict');
-    expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');
+    expect(line()).toContain('The value is that of these spans, and a check decides by it.');
+    expect(line()).not.toContain('floor');
+    expect(text(el.querySelector('.pv-now'))).toContain('→ WOULD FIRE');
+
+    // Trace data the store could not read: the same, by the spans it could.
+    answer = () => ({ value: 40, threshold: 50, wouldFire: false, road: 'spans', scanned: 4_000,
+      partial: true, partialReason: "part of the window's trace data could not be read" });
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toBe("By the spans that could be read: part of the window's trace data could not be read. "
+      + 'The value is that of these spans, and a check decides by it.');
+    expect(text(el.querySelector('.pv-now'))).toContain('→ ok');
   });
 
-  it('shows a read stopped at its span limit as a check acts on it: no group past, a history read in part', () => {
+  it('says how much of the window the newest spans cover, and when none of them can have run as long as the threshold', () => {
+    let answer: AlertPreviewResult = {
+      value: 900, threshold: 500, wouldFire: true, road: 'spans', scanned: 10_000, spansRead: 10_000, spansCoverSeconds: 42.5,
+      partial: true, partialReason: 'only the newest 10,000 spans of the window were read',
+    };
+    const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' }, { api: {
+      previewAlert: (req: AlertRuleUpsertRequest) => { previews.push(req); return of(answer); },
+    } });
+    const line = () => text(el.querySelector('.spans-read'));
+    ed.setMeasure('P95');
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toBe('By the newest 10,000 spans of the window, its last 42 s: it held more. '
+      + 'The value is that of these spans, and a check decides by it.');
+
+    // A threshold of a minute: no span read can have run that long — a p95 short of it is no verdict.
+    ed.patch({ threshold: 60_000 });
+    answer = { ...answer, value: null, threshold: 60_000, wouldFire: false, spansShorterThanThreshold: true };
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toBe('By the newest 10,000 spans of the window, its last 42 s: it held more. None of them can have run 60,000 ms '
+      + "— each started after the point the read stopped at — so a value short of it decides nothing: a check keeps the rule's state.");
+    expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');
+
+    // Below such a threshold is every span read: they decide nothing.
+    ed.patch({ comparator: 'LessThan' });
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toContain("so they decide nothing: a check keeps the rule's state.");
+  });
+
+  it('shows a read stopped at its span limit as a check acts on it: a floor that proves nothing, a p95 of the spans read', () => {
     const reason = 'only the newest 10,000 spans of the window were read';
     const history = (coveredSeconds: number, partialReason: string): AlertPreviewResult['history'] => ({
       range: '24h', stepSeconds: 600, points: [], groups: [], firings: 0, firingSeconds: 0,
       coveredSeconds, partial: true, partialReason, busy: false, median: null, p95: null, peak: null,
     });
-    // As the server answers a p95 split by route over a window that held more than it read.
+    // As the server answers a count of at least 20 000 split by route, over a window that held more
+    // than it read: each group's floor is below 20 000, and proves nothing either way.
     let answer: AlertPreviewResult = {
-      value: null, threshold: 500, wouldFire: false, road: 'spans', scanned: 10_000, spansRead: 10_000,
+      value: null, threshold: 20_000, wouldFire: false, road: 'spans', scanned: 10_000, spansRead: 10_000,
       partial: true, partialReason: reason,
       groups: [
         { id: 'a', key: ['/a'], label: '/a', value: null, wouldFire: false },
@@ -214,11 +285,23 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(text(el.querySelector('.history-part'))).toBe('Covered 2 h of 24h — the search budget ran out.');
 
     // A count's floor past the threshold decides: its groups are past, as the server counted them.
-    answer = { ...answer, value: 6_000, wouldFire: true, groupsPast: 1,
+    answer = { ...answer, value: 6_000, threshold: 5_000, wouldFire: true, groupsPast: 1,
       groups: [{ id: 'a', key: ['/a'], label: '/a', value: 6_000, wouldFire: true }, { id: 'b', key: ['/b'], label: '/b', value: null, wouldFire: false }] };
     ed.runPreview();
     fixture.detectChanges();
     expect(tile()).toBe('Past the threshold now 1 of 2');
+    expect(el.querySelectorAll('.groups .pill.bad').length).toBe(1);
+
+    // A p95 of the spans read is each group's value, past the threshold or not.
+    ed.setMeasure('P95');
+    answer = { ...answer, value: 900, threshold: 500, wouldFire: true, groupsPast: 1,
+      groups: [{ id: 'a', key: ['/a'], label: '/a', value: 900, wouldFire: true }, { id: 'b', key: ['/b'], label: '/b', value: 300, wouldFire: false }] };
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(text(el.querySelector('.pv-now'))).toContain('→ WOULD FIRE');
+    expect(tile()).toBe('Past the threshold now 1 of 2');
+    expect([...el.querySelectorAll('.groups .g-row:not(.g-hdr)')].map(r => text(r.querySelector('.num-col'))))
+      .toEqual(['900 ms', '300 ms']);
     expect(el.querySelectorAll('.groups .pill.bad').length).toBe(1);
   });
 
@@ -236,9 +319,14 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(previews[0]).toMatchObject({ service: 'check"out', traceMetric: 'P95Ms' });
     expect(el.textContent).toContain('This rule is read from the per-service statistics.');
 
+    expect(text(el.querySelector('.legacy-note'))).toContain('a window with no span then has no value, where this rule reads 0.');
     const rewrite = [...el.querySelectorAll<HTMLButtonElement>('.legacy-note button')].find(b => b.textContent?.includes('Write it as TraceQL'))!;
+    rewrite.focus();
     rewrite.click();
     fixture.detectChanges();
+    await fixture.whenStable();
+    // The button went with the old form: the focus is in the filter that replaced it.
+    expect(document.activeElement).toBe(tqlInput(el));
     const d = ed.draft();
     // The service has a double quote: TraceQL has no escapes, so it is quoted with another quote.
     expect([d.legacyTrace, d.filter, d.measureKind, d.groupBy]).toEqual([false, `{ service = 'check"out' }`, 'P95', []]);
@@ -250,6 +338,73 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(id).toBe('r2');
     expect(req).toMatchObject({ source: 'Trace', filter: `{ service = 'check"out' }`, measure: { kind: 'P95', property: null } });
     expect([req.service, req.traceMetric]).toEqual([undefined, undefined]);
+  });
+
+  it('says nothing of a value lost when a span count is written as TraceQL: a count of no spans is 0 either way', async () => {
+    const { fixture, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, traceMetric: 'SpanCount' } });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const note = text(el.querySelector('.legacy-note'));
+    expect(note).toContain('Write it as TraceQL to filter it further or split it by groups.');
+    expect(note).not.toContain('no value');
+  });
+
+  it('keeps the focus in the split when the fourth key takes its field away, and leaves it where it went otherwise', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' });
+    fixture.detectChanges();
+    const field = () => el.querySelector('.key-input') as HTMLInputElement | null;
+    for (const k of ['service', 'name', '.http.route']) { ed.newKey.set(k); ed.addKey(); }
+    fixture.detectChanges();
+    field()!.focus();
+    ed.newKey.set('kind');
+    ed.addKey();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(field()).toBeNull();
+    const removers = () => [...el.querySelectorAll<HTMLButtonElement>('.chip-x')];
+    expect(removers()).toHaveLength(4);
+    expect(document.activeElement).toBe(removers()[3]);
+
+    // The fourth added as the field lost the focus: it went on, and stays where it went.
+    ed.removeKey('kind');
+    fixture.detectChanges();
+    (document.activeElement as HTMLElement).blur();
+    ed.newKey.set('kind');
+    ed.addKey();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('drops a preview still on its way when the source changes: its answer is the source\'s before', () => {
+    const answers = new Subject<AlertPreviewResult>();
+    let cancelled = 0;
+    const { fixture, ed, el } = setup({}, {}, { api: {
+      previewAlert: (req: AlertRuleUpsertRequest) => { previews.push(req); return answers.pipe(finalize(() => cancelled++)); },
+    } });
+    fixture.detectChanges();
+    expect([previews.length, ed.previewing()]).toEqual([1, true]);   // the log rule's read, asked on load
+
+    ed.setSource('Trace');
+    expect([ed.previewing(), cancelled]).toEqual([false, 1]);
+    answers.next({ value: 3, threshold: 1, wouldFire: true });
+    fixture.detectChanges();
+    expect(ed.preview()).toBeNull();
+    expect(el.querySelector('.pv-now')).toBeNull();
+  });
+
+  it('warns of the values a split sends by the built-in fields of the rule\'s own source', () => {
+    const { fixture, ed, el } = setup({}, {});
+    const warned = () => { fixture.detectChanges(); return el.textContent!.includes('The values of these keys go into the notifications'); };
+    ed.patch({ groupBy: ['@service', 'Level'] });   // a log rule's built-in fields
+    expect(warned()).toBe(false);
+    ed.patch({ groupBy: ['name'] });                // a log property called name: its values
+    expect(warned()).toBe(true);
+    ed.setSource('Trace');
+    ed.patch({ groupBy: ['service', 'name', 'status'] });   // a span's own fields
+    expect(warned()).toBe(false);
+    ed.patch({ groupBy: ['Level'] });               // no field of a span: an attribute's values
+    expect(warned()).toBe(true);
   });
 
   it('keeps what each source watched while another is tried, and gives it back on return', () => {
@@ -301,6 +456,40 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(ed.metricsParams()).toEqual({ metric: 'http_latency', agg: 'quantile', q: '0.99', gb: 'pod', filters: 'env=prod|staging' });
   });
 
+  it('splits a metric rule by keys typed, more than one, when the store has not seen the metric\'s labels', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'metrics', metric: 'not_in_catalog', agg: 'max' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const field = () => el.querySelector('input[aria-label="Split by a label"]') as HTMLInputElement | null;
+    for (const k of ['route', 'env']) {
+      expect(field()).not.toBeNull();
+      ed.newKey.set(k);
+      ed.addKey();
+      fixture.detectChanges();
+    }
+    expect(ed.draft().groupBy).toEqual(['route', 'env']);
+    expect(field()).not.toBeNull();   // a third may follow
+    expect(el.querySelector('div[role="group"][aria-label="Split by a label"]')).toBeNull();
+  });
+
+  it('shows a stored aggregation in any case, and a quantile the editor does not offer, as they are', async () => {
+    const rule: AlertRule = {
+      ...LEGACY, id: 'r3', source: 'Metric', service: undefined, metric: 'http_latency', aggregation: 'Quantile', quantile: 0.999,
+    };
+    const { fixture, ed, el } = setup({ id: 'r3' }, {}, { rule });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(ed.draft().aggregation).toBe('quantile');
+    const select = (label: string) => [...el.querySelectorAll('label.fld')]
+      .find(l => l.querySelector('span')?.textContent === label)!.querySelector('select') as HTMLSelectElement;
+    expect([...select('Aggregation').options].map(text)).toEqual(['last', 'avg', 'min', 'max', 'sum', 'rate', 'increase', 'quantile']);
+    expect(text(select('Aggregation').selectedOptions[0])).toBe('quantile');
+    expect([...select('Quantile').options].map(text)).toEqual(['p50', 'p90', 'p95', 'p99', 'p99.9']);
+    expect(text(select('Quantile').selectedOptions[0])).toBe('p99.9');
+    expect(previews[0]).toMatchObject({ aggregation: 'quantile', quantile: 0.999 });
+  });
+
   it('reads a label filter as the Metrics page does, keeps the text as typed, and checks what it parses to', async () => {
     const { fixture, ed, el } = setup({}, { from: 'metrics', metric: 'http_latency', agg: 'max' });
     await fixture.whenStable();
@@ -308,21 +497,29 @@ describe('the rule editor, for trace and metric rules', () => {
 
     type(el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement, ' env = prod , route=/a=b, junk');
     expect(ed.draft().labels).toEqual({ env: 'prod', route: '/a=b' });
+    fixture.detectChanges();
+    expect(text(el.querySelector('.labels-left-out'))).toBe('Left out of the filter — each one is key=value: junk');
     expect(ed.labelsInput()).toBe(' env = prod , route=/a=b, junk');
     await wait(400);
     expect(validated.at(-1)).toMatchObject({ source: 'Metric', metric: 'http_latency', aggregation: 'max', labels: { env: 'prod', route: '/a=b' } });
     expect(validated.at(-1)!.quantile).toBeUndefined();
   });
 
-  it('reads no metric rule before it names a metric, and says when the store has not seen the one named', async () => {
+  it('reads and checks no metric rule before it names a metric, and says what one the store has not seen reads', async () => {
     const { fixture, ed, el } = setup({}, { from: 'metrics' });
     await fixture.whenStable();
     fixture.detectChanges();
-    expect(previews).toEqual([]);
+    await wait(400);
+    expect([previews, validated]).toEqual([[], []]);   // the server refuses a rule with no metric; a save says so
 
     ed.patch({ metric: 'http_latency_typo' });
     fixture.detectChanges();
-    expect(el.textContent).toContain('No metric of this name has been seen yet');
+    expect(text(el.querySelector('.metric-unseen'))).toBe('No metric of this name has been seen yet: until it arrives, the rule reads 0.');
+    ed.patch({ groupBy: ['route'] });
+    fixture.detectChanges();
+    expect(text(el.querySelector('.metric-unseen'))).toBe('No metric of this name has been seen yet: until it arrives, the rule has no groups.');
+    await wait(400);
+    expect(validated.at(-1)).toMatchObject({ source: 'Metric', metric: 'http_latency_typo' });
   });
 
   it('shows a stored metric rule\'s label filter as the Metrics page writes it', async () => {
@@ -335,5 +532,100 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect((el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement).value).toBe('env=prod, route=/a');
     expect(previews[0]).toMatchObject({ labels: { env: 'prod', route: '/a' }, groupBy: ['pod'], perGroup: true });
+  });
+
+  // ── Leaving, refusals, and the rules of the old kind ──────────────────────
+
+  it('asks before leaving a stored trace or metric rule only once something in it changed', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const cases: [AlertRule, (ed: RuleEditorComponent) => void][] = [
+      [LEGACY, ed => ed.rewriteAsTraceQL()],
+      [{ ...LEGACY, filter: '{ status = error }', measure: { kind: 'P95', property: null }, groupBy: ['service'], perGroup: true },
+        ed => ed.patch({ groupBy: [] })],
+      // Stored before the server trimmed the metric and lowered the aggregation: read as the same rule.
+      [{ ...LEGACY, id: 'r3', source: 'Metric', service: undefined, metric: ' http_latency ', aggregation: 'Quantile', quantile: 0.999,
+         labels: { env: 'prod', route: '/pay' }, groupBy: ['route'], perGroup: true },
+        ed => ed.patch({ quantile: 0.99 })],
+    ];
+    for (const [rule, change] of cases) {
+      const { fixture, ed } = setup({ id: rule.id }, {}, { rule });
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect([rule.id, rule.source, ed.mayLeave()]).toEqual([rule.id, rule.source, true]);   // opened, nothing changed: nothing to ask
+      change(ed);
+      expect([rule.id, rule.source, ed.mayLeave()]).toEqual([rule.id, rule.source, false]);  // asked, and the answer was to stay
+      TestBed.resetTestingModule();
+    }
+    expect(confirm).toHaveBeenCalledTimes(cases.length);
+  });
+
+  it('shows the server\'s word when it refuses a preview, and no value of the read before', async () => {
+    const cases: [number, string | null, string][] = [
+      [503, null, 'The server cannot answer this right now (503). Try again shortly.'],
+      [503, 'Reading the rule\'s spans took longer than a check may spend on one rule. A narrower filter or a shorter window reads fewer spans.',
+            'Reading the rule\'s spans took longer than a check may spend on one rule. A narrower filter or a shorter window reads fewer spans.'],
+      [400, 'range is one of 1h, 6h, 24h and 7d.', 'range is one of 1h, 6h, 24h and 7d.'],
+    ];
+    for (const [status, said, shown] of cases) {
+      let calls = 0;
+      const previewAlert = (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
+        previews.push(req);
+        return ++calls === 1
+          ? of({ value: 3, threshold: 1, wouldFire: true, road: 'spans', scanned: 40 })
+          : throwError(() => new HttpErrorResponse({ status, error: said === null ? null : { error: said } }));
+      };
+      const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' }, { api: { previewAlert } });
+      await fixture.whenStable();
+      expect(ed.preview()?.value).toBe(3);
+
+      ed.runPreview();   // read it again: refused
+      fixture.detectChanges();
+      expect(previews).toHaveLength(2);
+      expect([...el.querySelectorAll('.field-msg.bad')].map(text)).toEqual([shown]);
+      expect(ed.preview()).toBeNull();   // the value before is not shown as this read's
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('shows the server\'s word on a definition under the field it names', async () => {
+    let field = '';
+    const validateAlert = (req: AlertRuleUpsertRequest): Observable<AlertValidation> => {
+      validated.push(req);
+      return throwError(() => new HttpErrorResponse({ status: 400, error: { error: `Refused: ${field}.`, field } }));
+    };
+    const metric = setup({}, { from: 'metrics', metric: 'http_latency', agg: 'quantile', q: '0.95', gb: 'route' }, { api: { validateAlert } });
+    await metric.fixture.whenStable();
+    const labelInput = () => metric.el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement;
+    for (const f of ['aggregation', 'quantile', 'labels', 'groupBy']) {
+      field = f;
+      metric.ed.patch({ metric: `http_latency_${f}` });   // another definition: checked again
+      await wait(400);
+      metric.fixture.detectChanges();
+      const ed = metric.ed;
+      expect({ aggregation: ed.aggregationError(), quantile: ed.quantileError(), labels: ed.labelsError(), groupBy: ed.groupByError() })
+        .toEqual({ aggregation: null, quantile: null, labels: null, groupBy: null, [f]: `Refused: ${f}.` });
+      expect([...metric.el.querySelectorAll('.field-msg.bad')].map(text)).toEqual([`Refused: ${f}.`]);
+      expect([f, labelInput().getAttribute('aria-invalid')]).toEqual([f, f === 'labels' ? 'true' : null]);
+    }
+    TestBed.resetTestingModule();
+
+    field = 'measure';
+    const trace = setup({}, { from: 'traces', q: '{ status = error }' }, { api: { validateAlert } });
+    await wait(400);
+    trace.fixture.detectChanges();
+    expect([trace.ed.measureError(), trace.ed.filterError(), trace.ed.groupByError()]).toEqual(['Refused: measure.', null, null]);
+    expect([...trace.el.querySelectorAll('.field-msg.bad')].map(text)).toEqual(['Refused: measure.']);
+  });
+
+  it('writes each statistic of a trace rule of the old kind as the measure that reads the same figure', () => {
+    const rows: [TraceMetricKind, AlertMeasureKind][] = [
+      ['ErrorRatePct', 'ErrorRate'], ['P50Ms', 'P50'], ['P95Ms', 'P95'], ['P99Ms', 'P99'], ['AvgDurationMs', 'Avg'], ['SpanCount', 'Count'],
+    ];
+    for (const [traceMetric, kind] of rows) {
+      const { ed } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, traceMetric } });
+      ed.rewriteAsTraceQL();
+      expect([traceMetric, ed.draft().measureKind, ed.draft().filter]).toEqual([traceMetric, kind, '{ service = \'check"out\' }']);
+      TestBed.resetTestingModule();
+    }
   });
 });

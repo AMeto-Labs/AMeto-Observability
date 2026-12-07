@@ -2,8 +2,8 @@ import { describe, it, expect } from 'vitest';
 
 import { AlertMeasureKind, AlertRule } from '../../core/models/alert.model';
 import {
-  blankDraft, definitionOnly, draftToRequest, fmtThreshold, fmtValue, isTraceQuery, metricQueryText, newChannel, ruleToDraft, ruleToRequest,
-  secondsOf, traceMeasureText, traceMeasureUnit,
+  QUANTILES, blankDraft, definitionOnly, draftToRequest, fmtCover, fmtThreshold, fmtValue, isTraceQuery, metricQueryText, newChannel,
+  quantileLabel, ruleToDraft, ruleToRequest, secondsOf, traceMeasureText, traceMeasureUnit,
 } from './rule-draft';
 
 /** One stored channel of every kind, as GET answers it — secrets masked, each with its place. */
@@ -187,5 +187,23 @@ describe('a trace or metric rule as a request', () => {
     expect(metricQueryText({ metric: 'http_latency', aggregation: 'quantile', quantile: 0.95, labels: { env: 'prod', route: '/a' }, groupBy: ['route'] }))
       .toBe('http_latency · p95 · env=prod, route=/a · group by route');
     expect(metricQueryText({ metric: 'q', aggregation: 'rate', quantile: 0.95, labels: null, groupBy: [] })).toBe('q · rate');
+  });
+
+  it('reads a stored aggregation in any case as the one the editor offers, and sends the metric trimmed', () => {
+    const d = ruleToDraft({ ...base, source: 'Metric', metric: ' http_latency ', aggregation: 'Quantile', quantile: 0.999 });
+    expect([d.aggregation, d.quantile]).toEqual(['quantile', 0.999]);
+    expect(draftToRequest(d)).toMatchObject({ metric: 'http_latency', aggregation: 'quantile', quantile: 0.999 });
+    expect(ruleToDraft({ ...base, source: 'Metric', metric: 'x' }).aggregation).toBe('last');
+  });
+
+  it('names a quantile by its percentile, not rounded to a whole one', () => {
+    expect(QUANTILES.map(quantileLabel)).toEqual(['p50', 'p90', 'p95', 'p99']);
+    expect([quantileLabel(0.999), quantileLabel(0.975)]).toEqual(['p99.9', 'p97.5']);
+    expect(metricQueryText({ metric: 'lat', aggregation: 'quantile', quantile: 0.999, labels: null, groupBy: [] })).toBe('lat · p99.9');
+  });
+
+  it('writes how much of a window a span read covers as the notification does, rounded down', () => {
+    expect([0.0004, 0.0405, 0.5, 4.25, 9.99, 42.9, 200, 3599.9, 7500, 7200].map(fmtCover))
+      .toEqual(['1 ms', '40 ms', '500 ms', '4.2 s', '9.9 s', '42 s', '3 min 20 s', '59 min 59 s', '2 h 5 min', '2 h']);
   });
 });

@@ -1648,7 +1648,10 @@ export class TracesComponent implements OnInit, OnDestroy {
     // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
-    return traceqlFromFilters(this.filterFields()).query;
+    // A service no quote can hold is left out of the query, which is then wider than the search:
+    // not recorded either.
+    const tql = traceqlFromFilters(this.filterFields());
+    return tql.dropped.length ? '' : tql.query;
   }
 
   /** The Filter mode's fields, as traceqlFromFilters reads them. */
@@ -1661,17 +1664,20 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   /**
    * A rule from the search on screen (design canvas, «Алерты», entry points): in TraceQL mode the
-   * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the span
-   * name — which the bar matches as a part of a name, and TraceQL exactly — passed on for the editor
-   * to mark. The server's parser reads the query there, as it reads it here.
+   * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
+   * — the editor says that the page lists traces and the rule counts spans — the span name, which
+   * the bar matches as a part of a name and TraceQL whole, to mark, and the fields TraceQL cannot
+   * spell, which the query leaves out. The server's parser reads the query there, as it reads it here.
    */
   createAlert(): void {
-    const from = this.traceqlMode()
-      ? { query: this.traceqlInput.trim(), inexactName: null }
-      : traceqlFromFilters(this.filterFields());
-    void this.router.navigate(['/signals/rules/new'], {
-      queryParams: { from: 'traces', q: from.query || null, inexact: from.inexactName },
-    });
+    if (this.traceqlMode()) {
+      void this.router.navigate(['/signals/rules/new'], { queryParams: { from: 'traces', q: this.traceqlInput.trim() || null } });
+      return;
+    }
+    const tql = traceqlFromFilters(this.filterFields());
+    void this.router.navigate(['/signals/rules/new'], { queryParams: {
+      from: 'traces', mode: 'filter', q: tql.query || null, inexact: tql.inexactName, dropped: tql.dropped.join(',') || null,
+    } });
   }
 
   toggleTraceQL() {

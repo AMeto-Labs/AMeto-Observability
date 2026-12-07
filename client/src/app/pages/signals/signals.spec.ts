@@ -187,4 +187,38 @@ describe('the alert rules list', () => {
     expect(text).toContain('Not checked for 2 min: reading its spans takes longer than a check may spend on one rule');
     expect(text).toContain('a narrower filter or a shorter window reads fewer');
   });
+
+  it('says since when the checks read a rule in part and could not decide it, and that it keeps its state', () => {
+    const since = new Date(Date.now() - 5 * 60_000).toISOString();
+    const skipped = { reason: 'partial' as const, since };
+    const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ status = error }', measure: { kind: 'Count', property: null }, threshold: 20_000 };
+    const log: AlertRule = { ...base, id: 'l', filter: "@l = 'Error'" };
+    const { el } = setup({ rules: [tql, log], states: [
+      { ruleId: 't', state: 'Firing', lastValue: 30_000, evaluatedAt: since, skipped },
+      { ruleId: 'l', state: 'Ok', lastValue: 0, evaluatedAt: since, skipped },
+    ] });
+    const [trace, logs] = [...el.querySelectorAll('.rule-error')].map(e => e.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+    expect(trace).toBe('No verdict for 5 min: each check read only part of the window, and that part cannot decide this rule. '
+      + 'It keeps its state until a check reads the window whole. A narrower filter or a shorter window reads fewer spans.');
+    expect(logs).toBe('No verdict for 5 min: each check read only part of the window, and that part cannot decide this rule. '
+      + 'It keeps its state until a check reads the window whole.');
+  });
+
+  it('says how many of its groups a rule\'s checks leave with no verdict while they decide the others', () => {
+    const since = new Date(Date.now() - 5 * 60_000).toISOString();
+    const dead: AlertRule = { ...base, id: 'd', source: 'Trace', filter: '{ name = "GET /pay" }', measure: { kind: 'Count', property: null },
+      comparator: 'LessThan', threshold: 1, groupBy: ['service'], perGroup: true };
+    const state = (ruleId: string, groups: number, groupsTotal?: number): AlertStateSnapshot =>
+      ({ ruleId, state: 'Ok', lastValue: 0, evaluatedAt: since, groupsTotal, skipped: { reason: 'partial', since, groups } });
+    const { el } = setup({ rules: [dead, { ...dead, id: 'm', name: 'many' }, { ...dead, id: 'u', name: 'untold' }],
+      states: [state('d', 1, 10), state('m', 3, 10), state('u', 1)] });
+    const texts = [...el.querySelectorAll('.rule-error')].map(e => e.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+    const read = 'for 5 min each check has read only part of the window, and that part cannot decide';
+    const fewer = ' A narrower filter or a shorter window reads fewer spans.';
+    expect(texts).toHaveLength(3);
+    expect(texts).toContain(`No verdict on 1 of 10 groups: ${read} it. It keeps its state until a check reads the window whole.${fewer}`);
+    expect(texts).toContain(`No verdict on 3 of 10 groups: ${read} them. They keep their state until a check reads the window whole.${fewer}`);
+    // A state without the number of groups the rule tracks: how many it left, and no "of".
+    expect(texts).toContain(`No verdict on 1 group: ${read} it. It keeps its state until a check reads the window whole.${fewer}`);
+  });
 });

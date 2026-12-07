@@ -28,15 +28,27 @@ export const TRACEQL_KEYS: readonly string[] = [
   'service', 'name', 'kind', 'status', ...TRACEQL_TOKENS.filter(t => t.startsWith('.')),
 ];
 
+/** A text that ends in an odd run of backslashes: one, three, … after a character that is none. */
+const ODD_BACKSLASHES_AT_END = /(^|[^\\])(\\\\)*\\$/;
+
 /**
  * A text as a TraceQL string: in double quotes, or in single quotes or backticks when it holds a
- * double quote — the lexer has no escapes (a backslash stays in the value), so a quote the text
- * does not hold is its only exact spelling. Null for a text that holds all three.
+ * double quote. The lexer keeps a backslash and the character after it as they are written — the
+ * pair is in the value — so a quote the text does not hold is its only exact spelling. Null for a
+ * text that holds all three, and for one that ends in an odd run of backslashes: the last one
+ * would take the closing quote for its own, and the string would never close.
  */
 export function tqlString(value: string): string | null {
+  if (ODD_BACKSLASHES_AT_END.test(value)) return null;
   for (const q of ['"', "'", '`'])
     if (!value.includes(q)) return q + value + q;
   return null;
+}
+
+/** A span name as a TraceQL condition — <code>name = "…"</code>, its quotes as tqlString picks them. Null for a name no quote can hold. */
+export function nameCondition(name: string): string | null {
+  const quoted = tqlString(name);
+  return quoted ? `name = ${quoted}` : null;
 }
 
 /** The Traces page's Filter mode, field by field, as its bar holds them. */
@@ -46,6 +58,7 @@ export interface TraceFilterFields {
   name: string;
   /** 'Ok' or 'Error'; '' for any. */
   status: string;
+  /** As the bar holds them; the search uses a whole number of milliseconds above 0, and ignores any other. */
   minMs: number | null;
   maxMs: number | null;
   /** A code ('500') or a class ('5xx'); '' for any. */
@@ -56,35 +69,55 @@ export interface TraceFilterFields {
 export interface TraceQLFromFilters {
   query: string;
   /**
-   * The bar's name, which it matches as a PART of a span's name in any case; TraceQL compares a
-   * name exactly — the editor marks it to check. Null when the bar had none.
+   * The bar's name, which it matches as a PART of a span's name; TraceQL compares the whole name —
+   * both in any case. The editor marks it to check. Null when the bar had none.
    */
   inexactName: string | null;
+  /**
+   * The fields the search had that TraceQL cannot spell — a service or a name no quote can hold —
+   * and the query leaves out: it is wider than the search by them.
+   */
+  dropped: ('service' | 'name')[];
 }
 
 /**
- * The Filter mode's search as TraceQL, field by field in the bar's order, as the server matches
- * each one (<code>SpanReader.Matches</code>): the service and the status as they are, the
- * durations inclusive, an HTTP class as the range of codes it stands for. The name goes over as
- * <code>name = "…"</code> and is returned in <code>inexactName</code>. '' when no field is set.
+ * The Filter mode's fields as TraceQL, in the bar's order: the service and the status as they are,
+ * the durations inclusive, an HTTP class as the range of codes it stands for, the name as
+ * <code>name = "…"</code> — returned in <code>inexactName</code>. A duration goes over as the
+ * search uses it, a whole number of milliseconds above 0; the search ignores any other, and so
+ * does the query. '' when no field is set.
+ *
+ * <p>Each field in TraceQL's words — not the page's set. The page lists TRACES: by their root
+ * span's name, duration and HTTP code, and by a service or an error on any of their spans. The
+ * query matches SPANS, each of which meets every condition on its own; the editor says so.</p>
  */
 export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   const parts: string[] = [];
+  const dropped: TraceQLFromFilters['dropped'] = [];
   let inexactName: string | null = null;
 
   const service = f.service.trim();
-  const svc = service ? tqlString(service) : null;
-  if (svc) parts.push(`service = ${svc}`);
+  if (service) {
+    const svc = tqlString(service);
+    if (svc) parts.push(`service = ${svc}`); else dropped.push('service');
+  }
   if (f.status) parts.push(`status = ${f.status.toLowerCase()}`);
   const name = f.name.trim();
-  const quoted = name ? tqlString(name) : null;
-  if (quoted) { parts.push(`name = ${quoted}`); inexactName = name; }
-  if (f.minMs != null) parts.push(`duration >= ${f.minMs}ms`);
-  if (f.maxMs != null) parts.push(`duration <= ${f.maxMs}ms`);
+  if (name) {
+    const condition = nameCondition(name);
+    if (condition) { parts.push(condition); inexactName = name; } else dropped.push('name');
+  }
+  if (searchedMs(f.minMs)) parts.push(`duration >= ${f.minMs}ms`);
+  if (searchedMs(f.maxMs)) parts.push(`duration <= ${f.maxMs}ms`);
   const http = f.http.trim();
   const cls = /^([1-5])xx$/i.exec(http);
   if (cls) parts.push(`.http.status_code >= ${cls[1]}00 && .http.status_code < ${+cls[1] + 1}00`);
   else if (/^\d+$/.test(http)) parts.push(`.http.status_code = ${http}`);
 
-  return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', inexactName };
+  return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', inexactName, dropped };
+}
+
+/** A duration bound the page's search uses: a whole number of milliseconds above 0 — any other it ignores. */
+function searchedMs(ms: number | null): boolean {
+  return ms != null && Number.isInteger(ms) && ms > 0;
 }

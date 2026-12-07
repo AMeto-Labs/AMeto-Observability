@@ -219,8 +219,25 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     return this.fmtNum(s?.lastValue);
   }
 
-  /** Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store is loading", "reading its spans took too long". */
+  /**
+   * Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store
+   * is loading", "reading its spans took too long" — or read it and decide nothing: a part of the
+   * window that cannot decide the rule, such as a count's floor below a "more than" threshold.
+   */
   skippedText(r: AlertRule, s: AlertSkip): string {
+    if (s.reason === 'partial') {
+      const fewer = r.source === 'Trace' ? ' A narrower filter or a shorter window reads fewer spans.' : '';
+      if (s.groups) {
+        // Some groups decided, some not: how many the last check left, of the groups the rule tracks.
+        const total = this.stateOf(r.id)?.groupsTotal;
+        const one = s.groups === 1;
+        return `No verdict on ${s.groups}${total ? ` of ${total}` : ''} ${one && !total ? 'group' : 'groups'}: for ${this.fmtAgo(s.since, false)} each `
+          + `check has read only part of the window, and that part cannot decide ${one ? 'it' : 'them'}. `
+          + `${one ? 'It keeps its' : 'They keep their'} state until a check reads the window whole.${fewer}`;
+      }
+      return `No verdict for ${this.fmtAgo(s.since, false)}: each check read only part of the window, and that part cannot decide `
+        + `this rule. It keeps its state until a check reads the window whole.${fewer}`;
+    }
     const store = r.source === 'Metric' ? 'Metrics' : r.source === 'Trace' ? 'Traces' : 'Logs';
     const why = s.reason === 'busy'     ? 'every search slot of the server is busy'
               : s.reason === 'budget'   ? 'reading its spans takes longer than a check may spend on one rule — a narrower filter or a shorter window reads fewer'

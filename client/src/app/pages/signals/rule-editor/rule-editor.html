@@ -104,8 +104,9 @@
             @if (draft().aggregation === 'quantile') {
               <label class="fld"><span>Quantile</span>
                 <select [ngModel]="draft().quantile" (ngModelChange)="patch({ quantile: +$event })">
-                  <option [ngValue]="0.5">p50</option><option [ngValue]="0.9">p90</option>
-                  <option [ngValue]="0.95">p95</option><option [ngValue]="0.99">p99</option>
+                  @for (q of quantiles; track q) { <option [ngValue]="q">{{ quantileLabel(q) }}</option> }
+                  <!-- A stored rule's quantile the editor does not offer is shown as it is, not replaced. -->
+                  @if (!quantiles.includes(draft().quantile)) { <option [ngValue]="draft().quantile">{{ quantileLabel(draft().quantile) }}</option> }
                 </select></label>
             }
           </div>
@@ -127,7 +128,11 @@
               <p class="field-msg ok"><lucide-icon name="check" [size]="12" />
                 {{ fmtNum(mi.cardinality) }} series in all · labels: {{ mi.labelKeys.length ? mi.labelKeys.join(', ') : 'none' }}</p>
             } @else if (catalog() && draft().metric.trim()) {
-              <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> No metric of this name has been seen yet: the rule reads nothing until it arrives.</p>
+              <p class="field-msg warn metric-unseen"><lucide-icon name="info" [size]="12" /> No metric of this name has been seen yet: until it arrives, {{ isSplit() ? 'the rule has no groups' : 'the rule reads 0' }}.</p>
+            }
+            @if (labelsLeftOut().length) {
+              <p class="field-msg warn labels-left-out"><lucide-icon name="info" [size]="12" />
+                <span>Left out of the filter — each one is <code>key=value</code>: <code>{{ labelsLeftOut().join(', ') }}</code></span></p>
             }
           </div>
         } @else if (draft().legacyTrace) {
@@ -141,13 +146,13 @@
           </div>
           <p class="field-msg note legacy-note"><lucide-icon name="info" [size]="12" />
             <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, read as it was.
-              @if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups; a window with no span then has no value, where this rule reads 0. }</span></p>
+              @if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups@if (draft().traceMetric !== 'SpanCount') {; a window with no span then has no value, where this rule reads 0}. }</span></p>
         } @else {
           <div class="fld">
             <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
             <div class="filter-frame" [class.bad]="filterError()">
               <lucide-icon name="braces" [size]="13" class="filter-icon" />
-              <input class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
+              <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
                      (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
                      [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
               <span class="kbd-hint">Ctrl+Space</span>
@@ -163,10 +168,20 @@
             } @else if (check().state === 'ok') {
               <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
             }
-            @if (inexactName(); as n) {
+            @if (fromFilterMode()) {
+              <p class="field-msg note filter-mode" role="note"><lucide-icon name="info" [size]="12" />
+                <span>The Traces page's filter lists traces — by their root span's name, duration and HTTP code, and by a service or
+                  an error on any of their spans. This rule counts spans, each of which meets every condition on its own.</span></p>
+            }
+            @if (droppedFields().length) {
+              <p class="field-msg warn dropped" role="note"><lucide-icon name="triangle-alert" [size]="12" />
+                <span>The Traces filter's {{ droppedFields().join(' and ') }} cannot be written as a TraceQL string, so this filter leaves
+                  {{ droppedFields().length > 1 ? 'them' : 'it' }} out: the rule reads more than the page searched for.</span></p>
+            }
+            @if (inexactNote(); as x) {
               <p class="field-msg warn inexact" role="note"><lucide-icon name="triangle-alert" [size]="12" />
-                <span>The Traces filter matched span names <b>containing</b> “{{ n }}”, in any case; TraceQL compares a name exactly —
-                  check <code>name = "{{ n }}"</code>.</span></p>
+                <span>The Traces filter matched span names <b>containing</b> “{{ x.name }}”; TraceQL compares the whole name, in any
+                  case — check <code>{{ x.condition }}</code>.</span></p>
             }
           </div>
         }
@@ -217,7 +232,7 @@
               @else if (isTraceQL()) { <code>service</code> · <code>name</code> · <code>kind</code> · <code>status</code> · <code>.http.status_code</code> · <code>.attribute</code> · up to 4 }
               @else { This metric's labels, like the group-by chips on the Metrics page }
             </span></div>
-          @if (isMetric() && splitChoices().length) {
+          @if (isMetric() && labelKeys().length) {
             <div class="chips" role="group" aria-label="Split by a label">
               @for (k of splitChoices(); track k) {
                 <button type="button" class="chip" [class.on]="draft().groupBy.includes(k)" [attr.aria-pressed]="draft().groupBy.includes(k)"
@@ -228,11 +243,11 @@
             <div class="chips">
               @for (k of draft().groupBy; track k) {
                 <span class="chip on"><code>{{ k }}</code>
-                  <button type="button" class="chip-x" (click)="removeKey(k)" [attr.aria-label]="'Stop splitting by ' + k"><lucide-icon name="x" [size]="11" /></button>
+                  <button #keyRemove type="button" class="chip-x" (click)="removeKey(k)" [attr.aria-label]="'Stop splitting by ' + k"><lucide-icon name="x" [size]="11" /></button>
                 </span>
               }
               @if (draft().groupBy.length < 4) {
-                <input class="key-input" [ngModel]="newKey()" (ngModelChange)="newKey.set($event)"
+                <input #keyInput class="key-input" [ngModel]="newKey()" (ngModelChange)="newKey.set($event)"
                        [appSuggestInput]="splitSuggestions()" (suggestSubmit)="addKey()" (blur)="addKey()"
                        [placeholder]="isLog() ? '+ add a property (Enter)' : isTraceQL() ? '+ add a field or .attribute (Enter)' : '+ add a label (Enter)'"
                        [attr.aria-label]="isLog() ? 'Split by a property' : isTraceQL() ? 'Split by a span field or attribute' : 'Split by a label'"
@@ -278,12 +293,13 @@
             <span class="road-dot" aria-hidden="true"></span>
             <span><b>From the spans</b> · the window's newest 10 000 spans — the limit of a search on the Traces page. A service, status,
               duration or HTTP status code the filter requires narrows them; an attribute or a name is tested among them.
-              A window with more decides only a count, which is then a floor; the preview and the notification say so.</span>
+              In a window with more, the value is that of the newest 10 000 — a count is then a floor — and the preview and the notification say so.</span>
           </div>
           <div class="road" [class.on]="road() === 'stats'">
             <span class="road-dot" aria-hidden="true"></span>
             <span><b>From the per-service statistics</b> · a filter of one service or none, split by service or not, measured by a count,
-              error rate or percentile: the whole window, exact, nearly free.</span>
+              error rate, percentile or max: the whole window with no span limit, nearly free. At the window's older edge a stored segment
+              counts whole, so a short window may read more than its own spans.</span>
           </div>
           @if (road(); as r) { <span class="hint">This rule is read {{ r === 'stats' ? 'from the per-service statistics' : 'from its spans' }}.</span> }
         </section>
@@ -364,10 +380,14 @@
           <p class="pv-now" [class.fires]="p.wouldFire">
             Now: value <b>{{ withUnit(fmtNum(p.value)) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ withUnit(fmtThreshold(p.threshold)) }} → {{ verdict(p) }}
           </p>
-          @if (p.spansRead != null) {
+          @if (p.spansRead != null || (p.partial && isTrace())) {
+            <!-- A span read in part is a sample of the window: its measures decide, its count is a floor. -->
             <p class="field-msg warn spans-read"><lucide-icon name="info" [size]="12" />
-              <span>By the newest {{ fmtNum(p.spansRead) }} spans of the window: it held more.
-                @if (countsEvents()) { The count read this way is a floor. } @else { An error rate, percentile, max or average read this way decides nothing: no verdict. }</span></p>
+              <span>@if (p.spansRead != null) { {{ spansReadText(p) }} }
+                @else { By the spans that could be read: {{ p.partialReason }}. }
+                @if (p.spansShorterThanThreshold) { None of them can have run {{ withUnit(fmtThreshold(p.threshold)) }} — each started after the point the read
+                  stopped at — so {{ previewFiresAbove() ? 'a value short of it decides nothing' : 'they decide nothing' }}: a check keeps the rule's state. }
+                @else if (countsEvents()) { The count read this way is a floor. } @else { The value is that of these spans, and a check decides by it. }</span></p>
           } @else if (p.partial) {
             <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p>
           }
