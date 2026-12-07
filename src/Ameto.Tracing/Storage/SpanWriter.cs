@@ -1107,7 +1107,7 @@ internal static class SpanWriter
     }
 
     /// <summary>Inline typed attribute map — no nested serializer, no per-span buffers.</summary>
-    private static void WriteAttributes(ref MessagePackWriter w, IReadOnlyDictionary<string, object?> attrs)
+    internal static void WriteAttributes(ref MessagePackWriter w, IReadOnlyDictionary<string, object?> attrs)
     {
         w.WriteMapHeader(attrs.Count);
         foreach (var (k, v) in attrs)

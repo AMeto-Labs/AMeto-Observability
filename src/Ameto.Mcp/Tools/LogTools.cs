@@ -67,6 +67,10 @@ internal sealed class ToolCall
     public required Func<bool> TimedOut { get; init; }
 
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
+
+    /// <summary>The policy of the traces rules: the hiding rules that apply to traces, and the span name's own.</summary>
+    public MaskingPolicy TracesPolicy => Snapshot.PolicyFor(Profile, McpSignals.Traces);
+
     public int           MaxEvents => Math.Min(Profile.MaxEvents, Snapshot.Settings.MaxEvents);
     public TimeSpan      MaxWindow => TimeSpan.FromMinutes(Math.Min(Profile.MaxWindowMinutes, Snapshot.Settings.MaxWindowMinutes));
 

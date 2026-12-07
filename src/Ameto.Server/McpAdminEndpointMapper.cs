@@ -9,6 +9,8 @@ using Ameto.Mcp.Tools;
 using Ameto.Query.Filtering;
 using Ameto.Server.Auth;
 using Ameto.Storage;
+using Ameto.Tracing;
+using Ameto.Tracing.TraceQL;
 
 namespace Ameto.Server;
 
@@ -75,9 +77,9 @@ internal static class McpAdminEndpointMapper
         var write = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         // ── The section ───────────────────────────────────────────────────────
-        read.MapGet("", (McpStore store) => Results.Ok(Describe(store)));
+        read.MapGet("", (McpStore store, McpToolHost host) => Results.Ok(Describe(store, host.Kept)));
 
-        write.MapPut("/settings", (McpSettingsRequest body, McpStore store) =>
+        write.MapPut("/settings", (McpSettingsRequest body, McpStore store, McpToolHost host) =>
         {
             var current = store.Current.Settings;
             var detectors = current.Detectors;
@@ -107,7 +109,7 @@ internal static class McpAdminEndpointMapper
                 CallsPerMinute       = body.CallsPerMinute       ?? current.CallsPerMinute,
                 MaxConcurrent        = body.MaxConcurrent        ?? current.MaxConcurrent,
             });
-            return Results.Ok(Describe(store));
+            return Results.Ok(Describe(store, host.Kept));
         });
 
         // The last day at a glance, read from the record of calls like everything else here:
@@ -173,13 +175,13 @@ internal static class McpAdminEndpointMapper
 
         // What the profile's key is offered — the list tools/list answers it with, built by the
         // same code, so that Settings never shows a list the client does not get.
-        read.MapGet("/profiles/{id}/tools", (string id, McpStore store) =>
+        read.MapGet("/profiles/{id}/tools", (string id, McpStore store, McpToolHost host) =>
         {
             var snapshot = store.Current;
             if (snapshot.FindProfile(id) is not { } profile) return Results.NotFound();
             return Results.Ok(new
             {
-                tools = McpToolHost.Offered(profile, snapshot).Select(static t => new
+                tools = McpToolHost.Offered(profile, snapshot, host.Kept).Select(static t => new
                 {
                     name        = t.Name,
                     description = t.Description,
@@ -198,26 +200,49 @@ internal static class McpAdminEndpointMapper
         // ── Field rules ───────────────────────────────────────────────────────
         read.MapGet("/rules", (McpStore store) => Results.Ok(store.Current.Rules.Select(RuleDto)));
 
+        // A rule without `signals` gets McpMaskRule.DefaultSignals — on PUT as on POST, since PUT
+        // replaces the rule whole: a hiding rule can only widen by it, a keep only narrow.
         write.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
-            ToRule(body, out var action) is { } invalid
+            ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
-                : Results.Ok(RuleDto(store.UpsertRule(null, body.Field!, body.Services, action))));
+                : Results.Ok(RuleDto(store.UpsertRule(null, body.Field!, body.Services, action, signals))));
 
         write.MapPut("/rules/{id}", (string id, McpRuleRequest body, McpStore store) =>
         {
             if (!store.Current.Rules.Any(r => r.Id == id)) return Results.NotFound();
-            return ToRule(body, out var action) is { } invalid
+            return ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
-                : Results.Ok(RuleDto(store.UpsertRule(id, body.Field!, body.Services, action)));
+                : Results.Ok(RuleDto(store.UpsertRule(id, body.Field!, body.Services, action, signals)));
         });
 
         write.MapDelete("/rules/{id}", (string id, McpStore store) =>
             store.DeleteRule(id) ? Results.NoContent() : Results.NotFound());
 
-        // ── Published tools ───────────────────────────────────────────────────
-        read.MapGet("/tools", (McpStore store) => Results.Ok(new
+        // The packs of rules Settings adds with one button, with the fields each would still add.
+        read.MapGet("/rules/packs", (McpStore store) =>
         {
-            builtIn   = BuiltInTools.All.Select(t => BuiltInDto(t, store.Current.Settings)),
+            var rules = store.Current.Rules;
+            return Results.Ok(McpRulePacks.All.Select(p => new
+            {
+                id          = p.Id,
+                name        = p.Name,
+                description = p.Description,
+                action      = Camel(p.Action.ToString()),
+                signals     = McpSignalNames.List(p.Signals),
+                fields      = p.Fields,
+                // The fields whose rule is not there yet: what adding the pack would add.
+                missing     = p.Fields.Where(f => !McpRulePacks.Holds(rules, p, f)),
+            }));
+        });
+
+        // Adds the pack's missing rules as ordinary rules, and answers with the ones it added.
+        write.MapPost("/rules/packs/{id}", (string id, McpStore store) =>
+            store.AddRulePack(id) is { } added ? Results.Ok(new { added = added.Select(RuleDto) }) : Results.NotFound());
+
+        // ── Published tools ───────────────────────────────────────────────────
+        read.MapGet("/tools", (McpStore store, McpToolHost host) => Results.Ok(new
+        {
+            builtIn   = BuiltInTools.All.Select(t => BuiltInDto(t, store.Current.Settings, host.Kept)),
             published = store.Current.Tools.Select(ToolDto),
         }));
 
@@ -312,14 +337,21 @@ internal static class McpAdminEndpointMapper
             HttpContext ctx, McpPreviewRequest body, McpStore store, IQueryExecutor executor, ISearchGate gate) =>
         {
             var snapshot = store.Current;
-            MaskingPolicy policy;
+            var signal   = McpSignals.Logs;
+            if (body.Signal is not null && (!McpSignalNames.TryParse(body.Signal, out signal) || signal == McpSignals.Metrics))
+                return Invalid("signal is logs or traces.", "signal");
+
+            McpProfile? asProfile = null;
             if (!string.IsNullOrEmpty(body.ProfileId))
             {
                 if (snapshot.FindProfile(body.ProfileId) is not { } profile) return Results.NotFound();
-                policy = snapshot.PolicyFor(profile);
+                asProfile = profile;
             }
-            else
-                policy = string.Equals(body.Mode, "strict", StringComparison.OrdinalIgnoreCase) ? snapshot.Strict : snapshot.Standard;
+            bool strict = string.Equals(body.Mode, "strict", StringComparison.OrdinalIgnoreCase);
+            if (signal == McpSignals.Traces) return await PreviewSpanAsync(ctx, body, snapshot, asProfile, strict, gate);
+
+            MaskingPolicy policy = asProfile is not null ? snapshot.PolicyFor(asProfile)
+                                 : strict ? snapshot.Strict : snapshot.Standard;
 
             if (!string.IsNullOrWhiteSpace(body.Filter))
             {
@@ -404,15 +436,24 @@ internal static class McpAdminEndpointMapper
         read.MapGet("/activity", async (
             HttpContext ctx, IQueryExecutor executor, ISearchGate gate, StorageEngine storage,
             string? profile = null, string? tool = null, string? status = null,
-            string? from = null, string? to = null, int count = 50, string? afterTs = null, string? afterId = null) =>
+            string? from = null, string? to = null, int count = 50, string? afterTs = null, string? afterId = null,
+            string? signal = null) =>
         {
             if (!TryInstant(from, out var fromUtc) || !TryInstant(to, out var toUtc))
                 return Results.BadRequest(new { error = "'from' and 'to' are ISO-8601 timestamps." });
+            var onlySignal = McpSignals.None;
+            if (!string.IsNullOrEmpty(signal) && !McpSignalNames.TryParse(signal, out onlySignal))
+                return Results.BadRequest(new { error = "'signal' is logs, traces or metrics." });
 
             string filter = "@service = " + FilterGuard.Quote(FilterGuard.AuditService);
             if (!string.IsNullOrEmpty(profile)) filter += $" and {McpAudit.Fields.ProfileId} = {FilterGuard.Quote(profile)}";
             if (!string.IsNullOrEmpty(tool))    filter += $" and {McpAudit.Fields.Tool} = {FilterGuard.Quote(tool)}";
             if (!string.IsNullOrEmpty(status))  filter += $" and {McpAudit.Fields.Status} = {FilterGuard.Quote(status)}";
+            // A record written before there were other signals carries none, and was a log call.
+            if (onlySignal == McpSignals.Logs)
+                filter += $" and ({McpAudit.Fields.Signal} = {FilterGuard.Quote(McpSignalNames.Logs)} or not has({McpAudit.Fields.Signal}))";
+            else if (onlySignal != McpSignals.None)
+                filter += $" and {McpAudit.Fields.Signal} = {FilterGuard.Quote(McpSignalNames.Of(onlySignal))}";
 
             if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
             using var slot = await gate.TryEnterAsync(ctx.RequestAborted);
@@ -444,6 +485,7 @@ internal static class McpAdminEndpointMapper
                         // Ticks pass 2^53, so the cursor travels as text.
                         afterTs   = ev.Timestamp.UtcTicks.ToString(CultureInfo.InvariantCulture),
                         tool      = Text(p, McpAudit.Fields.Tool),
+                        signal    = SignalOf(p),
                         profile   = Text(p, McpAudit.Fields.Profile),
                         profileId = Text(p, McpAudit.Fields.ProfileId),
                         status    = Text(p, McpAudit.Fields.Status),
@@ -477,13 +519,15 @@ internal static class McpAdminEndpointMapper
 
     // ── Shapes ────────────────────────────────────────────────────────────────
 
-    private static object Describe(McpStore store)
+    private static object Describe(McpStore store, McpSignals kept)
     {
         var settings = store.Current.Settings;
         return new
         {
             path            = McpAuth.Path,
             enabled         = settings.Enabled,
+            // The signals this server keeps: a tool of another one is offered to no profile.
+            signals         = McpSignalNames.List(kept),
             secretCreatedAt = store.SecretCreatedAt.ToString("O"),
             limits          = new
             {
@@ -494,16 +538,21 @@ internal static class McpAdminEndpointMapper
                 maxConcurrent        = settings.MaxConcurrent,
             },
             detectors = Detectors.Select(d => new { id = d.Id, name = d.Name, on = (settings.Detectors & d.Flag) != 0 }),
-            tools     = BuiltInTools.All.Select(t => BuiltInDto(t, settings)),
+            tools     = BuiltInTools.All.Select(t => BuiltInDto(t, settings, kept)),
         };
     }
 
-    private static object BuiltInDto(ToolDefinition t, McpSettings settings) => new
+    private static object BuiltInDto(ToolDefinition t, McpSettings settings, McpSignals kept) => new
     {
         name            = t.Name,
         title           = t.Title,
         description     = t.Description,
         takesFreeFilter = t.TakesFreeFilter,
+        signal          = McpSignalNames.Of(t.Signal),
+        // Switched on in a new profile — the log tools. The trace tools are each profile's own choice.
+        defaultOn       = t.DefaultOn,
+        // False when the server keeps no data of the tool's signal (tracing switched off).
+        available       = (t.Signal & kept) != 0,
         // Switched off here, a built-in tool is offered to no profile, whatever the profile says.
         enabled         = !settings.DisabledTools.Contains(t.Name, StringComparer.Ordinal),
     };
@@ -601,6 +650,7 @@ internal static class McpAdminEndpointMapper
     {
         private readonly HashSet<string> _profiles = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long> _statuses  = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long> _signals   = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long> _refusals  = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long> _rules     = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long> _detectors = new(StringComparer.Ordinal);
@@ -624,6 +674,7 @@ internal static class McpAdminEndpointMapper
             string? profile = Text(p, McpAudit.Fields.ProfileId);
             if (profile is { Length: > 0 }) _profiles.Add(profile);
             Bump(_statuses, Text(p, McpAudit.Fields.Status) ?? "", 1);
+            Bump(_signals, SignalOf(p), 1);
             if (Number(p, McpAudit.Fields.Repeats) is { } nth and > 0)
             {
                 var minute = (profile ?? "", ev.Timestamp.UtcTicks / TimeSpan.TicksPerMinute);
@@ -699,6 +750,8 @@ internal static class McpAdminEndpointMapper
                 masked       = _masked,
                 maskedBy     = new { rules = _byRules, strict = _byStrict, detectors = _byDetectors },
                 statuses     = _statuses,
+                // The calls by the signal they read: logs, traces, metrics.
+                signals      = _signals,
                 refusals     = _refusals,
                 // Hidden values by the rule that hid them (rule id) and by detector (detector id).
                 rules        = _rules,
@@ -737,6 +790,7 @@ internal static class McpAdminEndpointMapper
         field    = r.Field,
         services = r.Services,
         action   = Camel(r.Action.ToString()),
+        signals  = McpSignalNames.List(r.Signals),
     };
 
     /// <summary>
@@ -791,13 +845,30 @@ internal static class McpAdminEndpointMapper
         return null;
     }
 
-    private static IResult? ToRule(McpRuleRequest body, out MaskAction action)
+    private static IResult? ToRule(McpRuleRequest body, out MaskAction action, out McpSignals? signals)
     {
-        action = MaskAction.Hash;
+        action  = MaskAction.Hash;
+        signals = null;
         if (string.IsNullOrWhiteSpace(body.Field)) return Invalid("Field is required.", "field");
         if (body.Field.Length > 200)               return Invalid("Field is at most 200 characters.", "field");
         if (body.Action is not null && !TryName(body.Action, out action))
             return Invalid("action is hash, remove, keepLast4 or keep.", "action");
+
+        if (body.Signals is { } names)
+        {
+            var named = McpSignals.None;
+            foreach (string name in names)
+            {
+                if (!McpSignalNames.TryParse(name, out var one)) return Invalid($"'{name}' is not a signal: logs, traces or metrics.", "signals");
+                named |= one;
+            }
+            if (named == McpSignals.None) return Invalid("A rule applies to at least one of logs, traces and metrics.", "signals");
+            // The span's name is a part of a span only: a rule on it that claimed logs or metrics
+            // would say in Settings what it does not do.
+            if (McpMaskRule.IsSpanName(body.Field) && named != McpSignals.Traces)
+                return Invalid($"A rule on {McpMaskRule.SpanName} hides the span name, and applies to traces only.", "signals");
+            signals = named;
+        }
         return null;
     }
 
@@ -847,6 +918,180 @@ internal static class McpAdminEndpointMapper
     private static string? Text(Dictionary<string, object?>? properties, string key) =>
         properties is not null && properties.TryGetValue(key, out object? value) ? value?.ToString() : null;
 
+    /// <summary>The signal a recorded call read; a record from before there were other signals was a log call.</summary>
+    private static string SignalOf(Dictionary<string, object?>? properties) =>
+        Text(properties, McpAudit.Fields.Signal) is { Length: > 0 } signal ? signal : McpSignalNames.Logs;
+
+    // ── The span preview ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// One stored span next to the same span as a trace answer would carry it: its name and each
+    /// attribute — stored, sent, and what hid what was sent. For the profile chosen, its mode and
+    /// its services, or else for a mode. It returns the span as stored, so it is an admin's.
+    /// </summary>
+    private static async Task<IResult> PreviewSpanAsync(
+        HttpContext ctx, McpPreviewRequest body, McpSnapshot snapshot, McpProfile? profile, bool strict, ISearchGate gate)
+    {
+        if (ctx.RequestServices.GetService<ITraceProvider>() is not { } traces)
+            return Invalid("Tracing is switched off on this server, so there are no spans to preview.", "signal");
+        if (traces.Availability == QueryAvailability.Closed) return TraceStoreClosed();
+
+        var policy = profile is not null ? snapshot.PolicyFor(profile, McpSignals.Traces)
+                   : strict ? snapshot.TracesStrict : snapshot.TracesStandard;
+
+        TraceId traceId = default;
+        SpanId? wanted = null;
+        SpanPredicate? predicate = null;
+        if (!string.IsNullOrWhiteSpace(body.Trace))
+        {
+            if (!TraceId.TryParseHex(body.Trace.Trim(), out traceId) || traceId.IsEmpty)
+                return Invalid("trace is a trace id: 32 hex digits.", "trace");
+            if (!string.IsNullOrWhiteSpace(body.Span))
+            {
+                if (!SpanId.TryParseHex(body.Span.Trim(), out var spanId) || spanId.IsEmpty)
+                    return Invalid("span is a span id: 16 hex digits.", "span");
+                wanted = spanId;
+            }
+        }
+        else
+        {
+            predicate = TruePredicate.Instance;
+            if (!string.IsNullOrWhiteSpace(body.Query))
+            {
+                string text = body.Query.Trim();
+                if (!text.StartsWith('{')) text = string.Concat("{ ", text, " }");
+                try { predicate = TraceQLParser.Parse(text); }
+                catch (TraceQLException e) { return Invalid($"Invalid TraceQL: {e.Message}", "query"); }
+            }
+            // A span the profile's answers could hold: one of its services.
+            if (profile is not null) predicate = TraceGuard.Compose(predicate, profile, service: null);
+        }
+
+        using var deadline = Deadline(gate, ctx.RequestAborted);
+        SpanRecord? span = null;
+        try
+        {
+            if (predicate is not null)
+            {
+                var now  = DateTimeOffset.UtcNow;
+                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate, now.AddDays(-1), now, 1, deadline.Token);
+                if (page.Rows.Count > 0
+                    && TraceId.TryParseHex(page.Rows[0].TraceId, out traceId)
+                    && SpanId.TryParseHex(page.Rows[0].SpanId, out var matched))
+                    wanted = matched;
+            }
+            if (!traceId.IsEmpty)
+                await foreach (var s in traces.GetTraceAsync(traceId, deadline.Token))
+                {
+                    if (profile is not null && !FilterGuard.MaySee(profile, s.ServiceName)) continue;
+                    if (wanted is { } id)
+                    {
+                        if (s.SpanId.Equals(id)) { span = s; break; }
+                        continue;
+                    }
+                    // No span named: the trace's root, or else its first span.
+                    if (span is null || (s.ParentSpanId.IsEmpty && !span.ParentSpanId.IsEmpty)) span = s;
+                }
+        }
+        catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { /* the budget: nothing found in time */ }
+        // A store that shut down while it was read answers empty: "not found" would be untrue.
+        if (traces.Availability == QueryAvailability.Closed) return TraceStoreClosed();
+
+        var buffer = new ArrayBufferWriter<byte>(2048);
+        using (var w = new Utf8JsonWriter(buffer))
+        {
+            w.WriteStartObject();
+            w.WriteString("signal", McpSignalNames.Traces);
+            w.WriteBoolean("found", span is not null);
+            if (span is not null)
+            {
+                var total = new MaskStats();
+                w.WriteString("traceId", span.TraceId.ToString());
+                w.WriteString("spanId", span.SpanId.ToString());
+                w.WriteString("service", span.ServiceName);
+
+                var nameStats = new MaskStats();
+                w.WriteStartObject("name");
+                w.WriteString("stored", span.Name);
+                w.WriteString("sent", policy.MaskName(span.Name, span.ServiceName, nameStats));
+                WriteBy(w, nameStats);
+                w.WriteEndObject();
+                total.Merge(nameStats);
+
+                var entries = new List<SpanAttributeEntry>();
+                bool readable = SpanAttributeReading.TryReadEffective(SpanAttributeReading.BlobOf(span), entries);
+                if (!readable) w.WriteBoolean("attributesUnreadable", true);
+                w.WriteStartArray("attributes");
+                foreach (var entry in entries)
+                {
+                    var own   = new MaskStats();
+                    var cells = policy.MaskAttributes([entry], span.ServiceName, own);
+                    w.WriteStartObject();
+                    w.WriteString("key", entry.Key);
+                    w.WriteString("stored", StoredText(entry.Value));
+                    // Null for an attribute the answer leaves out (a remove rule).
+                    if (cells.Count > 0)
+                    {
+                        w.WriteString("name", cells[0].Name);
+                        w.WriteString("sent", cells[0].Value);
+                    }
+                    else
+                    {
+                        w.WriteNull("name");
+                        w.WriteNull("sent");
+                    }
+                    WriteBy(w, own);
+                    w.WriteEndObject();
+                    total.Merge(own);
+                }
+                w.WriteEndArray();
+
+                w.WriteStartObject("masked");
+                w.WriteNumber("total", total.Total);
+                WriteCounts(w, McpAudit.Fields.Rules,     total.ByRule);
+                WriteCounts(w, McpAudit.Fields.Strict,    total.ByStrict);
+                WriteCounts(w, McpAudit.Fields.Detectors, total.ByDetector);
+                w.WriteEndObject();
+            }
+            w.WriteEndObject();
+        }
+        return Results.Bytes(buffer.WrittenMemory, "application/json; charset=utf-8");
+    }
+
+    private static IResult TraceStoreClosed() => Results.Json(
+        new { error = "The trace store has shut down and cannot answer. Traces are available again once the server has restarted." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+
+    /// <summary>
+    /// What hid a sent value, each once: <c>rule:&lt;id&gt;</c>, <c>strict</c>, <c>detector:&lt;id&gt;</c>.
+    /// Empty when it went as stored. A map or a list can have parts hidden by more than one.
+    /// </summary>
+    private static void WriteBy(Utf8JsonWriter w, MaskStats stats)
+    {
+        w.WriteStartArray("by");
+        foreach (string id in stats.RuleHits.Keys) w.WriteStringValue("rule:" + id);
+        if (stats.ByRule.Count > 0 && stats.RuleHits.Count == 0) w.WriteStringValue("rule");
+        if (stats.ByStrict.Count > 0) w.WriteStringValue("strict");
+        foreach (string id in stats.ByDetector.Keys) w.WriteStringValue("detector:" + id);
+        w.WriteEndArray();
+    }
+
+    /// <summary>A stored attribute value as text: a string as itself, anything else as JSON.</summary>
+    private static string StoredText(ReadOnlyMemory<byte> value)
+    {
+        try
+        {
+            var reader = new MessagePack.MessagePackReader(value);
+            return reader.NextMessagePackType == MessagePack.MessagePackType.String
+                ? reader.ReadString() ?? ""
+                : MessagePack.MessagePackSerializer.ConvertToJson(value);
+        }
+        catch (Exception)
+        {
+            return "(unreadable)";
+        }
+    }
+
     private static long? Number(Dictionary<string, object?>? properties, string key) =>
         properties is not null && properties.TryGetValue(key, out object? value) ? value switch
         {
@@ -869,9 +1114,16 @@ internal sealed record McpProfileRequest(
     string[]? Services = null, string? MaskingMode = null, bool? FreeFilters = null,
     int? MaxEvents = null, int? MaxWindowMinutes = null, int? CallsPerMinute = null, string[]? PublishedTools = null);
 
-internal sealed record McpRuleRequest(string? Field = null, string[]? Services = null, string? Action = null);
+internal sealed record McpRuleRequest(string? Field = null, string[]? Services = null, string? Action = null, string[]? Signals = null);
 
-internal sealed record McpPreviewRequest(string? ProfileId = null, string? Mode = null, string? Filter = null);
+/// <summary>
+/// What to preview. Logs (the default <paramref name="Signal"/>): the newest event of a filter. Traces:
+/// a span of <paramref name="Trace"/> — <paramref name="Span"/>, or the trace's root — or else of the
+/// newest trace a TraceQL <paramref name="Query"/> finds.
+/// </summary>
+internal sealed record McpPreviewRequest(
+    string? ProfileId = null, string? Mode = null, string? Filter = null,
+    string? Signal = null, string? Query = null, string? Trace = null, string? Span = null);
 
 internal sealed record McpToolParameterRequest(
     string? Name = null, string? Type = null, bool? Required = null, string? Description = null,

@@ -48,7 +48,8 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
         public const string Tool = "Tool", Profile = "Profile", ProfileId = "ProfileId", Status = "Status",
                             Events = "Events", Masked = "Masked", MaskedBy = "MaskedBy", Tokens = "Tokens",
                             ElapsedMs = "ElapsedMs", Arguments = "Arguments", Refusal = "Refusal", Client = "Client",
-                            Filter = "Filter", RefusalKind = "RefusalKind", Repeats = "Repeats";
+                            Filter = "Filter", RefusalKind = "RefusalKind", Repeats = "Repeats",
+                            Signal = "Signal";
 
         /// <summary>
         /// The groups inside <see cref="MaskedBy"/>: what hid the values. The first three count
@@ -93,13 +94,16 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
     /// </summary>
     public void Record(
         McpProfile profile, string tool, string argumentsJson, ToolResult result, TimeSpan elapsed, string? client,
-        int repeats = 0, DateTimeOffset? at = null)
+        int repeats = 0, DateTimeOffset? at = null, McpSignals signal = McpSignals.Logs)
     {
         try
         {
-            var properties = new Dictionary<string, object?>(12)
+            var properties = new Dictionary<string, object?>(13)
             {
                 [Fields.Tool]      = tool,
+                // Which signal the call read: what the activity list filters by. A record written
+                // before there was more than one signal has none, and was a log call.
+                [Fields.Signal]    = McpSignalNames.Of(signal),
                 [Fields.Profile]   = profile.Name,
                 [Fields.ProfileId] = profile.Id,
                 [Fields.Status]    = result.Status,
