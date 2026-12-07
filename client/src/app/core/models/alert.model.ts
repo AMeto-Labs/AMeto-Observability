@@ -217,8 +217,8 @@ export interface AlertPreviewResult {
   scanned?:       number;
   /** The Logs page query the rule reads. */
   query?:         string;
-  /** A trace rule's: read from the per-service statistics, or from its spans. */
-  road?:          AlertReadRoad;
+  /** A trace rule's: what this read took — its spans, or the per-service statistics. */
+  road?:          Exclude<AlertReadRoad, 'spansOrStats'>;
   /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
   spansRead?:     number;
   /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
@@ -240,18 +240,21 @@ export interface AlertRuleError {
 }
 
 /**
- * Where a trace rule's numbers come from: the per-service statistics (the whole window, no span
- * limit), or the window's spans, the newest 10 000.
+ * Where a trace rule's numbers come from: `spans` — the window's spans, up to the newest 10 000 —
+ * or `stats` — the per-service statistics, with no span limit but every stored segment that overlaps
+ * the window counted whole, which a rule they can answer reads when its spans cannot all be read.
+ * `spansOrStats`, from the save check only: such a rule before a read — its spans when one read
+ * takes the whole window, else the statistics.
  */
-export type AlertReadRoad = 'stats' | 'spans';
+export type AlertReadRoad = 'stats' | 'spans' | 'spansOrStats';
 
 /** What `POST /api/alerts/validate` says of a rule it accepts. */
 export interface AlertValidation {
   ok: true;
   /** A log rule read as a select: the Logs page query. */
   query?: string | null;
-  /** A trace rule's road. */
-  road?: AlertReadRoad | null;
+  /** A trace rule's road: its spans, or — for a rule the statistics can answer — its spans or the statistics. */
+  road?: Exclude<AlertReadRoad, 'stats'> | null;
 }
 
 /** A Logs page query taken apart by the server's own parser. */

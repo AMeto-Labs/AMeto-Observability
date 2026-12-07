@@ -145,7 +145,7 @@
               </select></label>
           </div>
           <p class="field-msg note legacy-note"><lucide-icon name="info" [size]="12" />
-            <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, read as it was.
+            <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, as it was saved.
               @if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups@if (draft().traceMetric !== 'SpanCount') {; a window with no span then has no value, where this rule reads 0}. }</span></p>
         } @else {
           <div class="fld">
@@ -289,19 +289,22 @@
       @if (isTrace()) {
         <section class="sec">
           <span class="sct">How the value is read</span>
-          <div class="road" [class.on]="road() === 'spans'">
+          <div class="road" [class.on]="road() === 'spans' || road() === 'spansOrStats'">
             <span class="road-dot" aria-hidden="true"></span>
-            <span><b>From the spans</b> · the window's newest 10 000 spans — the limit of a search on the Traces page. A service, status,
-              duration or HTTP status code the filter requires narrows them; an attribute or a name is tested among them.
-              In a window with more, the value is that of the newest 10 000 — a count is then a floor — and the preview and the notification say so.</span>
+            <span><b>From the spans</b> · the window's spans, up to the newest 10 000 — the limit of a search on the Traces page. A service,
+              status, duration or HTTP status code the filter requires narrows them; an attribute or a name is tested among them. A window
+              read whole is exact at both of its edges. In a window with more, a rule the statistics below cannot answer takes the value of
+              the newest 10 000 — a count is then a floor — and the preview and the notification say so.</span>
           </div>
-          <div class="road" [class.on]="road() === 'stats'">
+          <div class="road" [class.on]="road() === 'stats' || road() === 'spansOrStats'">
             <span class="road-dot" aria-hidden="true"></span>
-            <span><b>From the per-service statistics</b> · a filter of one service or none, split by service or not, measured by a count,
-              error rate, percentile or max: the whole window with no span limit, nearly free. At the window's older edge a stored segment
-              counts whole, so a short window may read more than its own spans.</span>
+            <span><b>From the per-service statistics</b> · a rule they can answer — a filter of one service or none, split by service or not,
+              measured by a count, error rate, percentile or max — reads them when its spans cannot all be read: more than 10 000 in the
+              window, or data a read could not read. No span limit, nearly free; but every stored segment that overlaps the window counts
+              whole, and a segment holds 5 minutes of spans or more: a window not much longer than that may read several times its own
+              spans, most of all just after a segment is written.</span>
           </div>
-          @if (road(); as r) { <span class="hint">This rule is read {{ r === 'stats' ? 'from the per-service statistics' : 'from its spans' }}.</span> }
+          @if (roadNote(); as n) { <span class="hint road-note">{{ n }}</span> }
         </section>
       }
 
@@ -478,13 +481,14 @@
                   <lucide-icon name="external-link" [size]="11" /> Open in Traces</a></div>
               <code class="q">{{ q }}</code>
               @if (p.road === 'stats') {
-                <span class="hint">Read from the per-service statistics: the whole window.</span>
+                <span class="hint">Read from the per-service statistics, which count the stored segments at the window's edges whole: the value can run over the window's own.</span>
               } @else if (p.scanned != null) {
                 <span class="hint">Read {{ fmtNum(p.scanned) }} spans for this window{{ p.spansRead != null ? ' (capped)' : '' }}.</span>
               }
             </div>
           } @else if (isTraceQL() && check().state !== 'checking' && check().state !== 'error') {
-            <p class="hint">The filter is empty: every span of the window. {{ p.road === 'stats' ? 'Read from the per-service statistics.' : '' }}</p>
+            <p class="hint">The filter is empty: every span of the window. {{ p.road === 'stats'
+              ? 'Read from the per-service statistics, which count the stored segments at the window\'s edges whole.' : '' }}</p>
           }
           @if (metricsQuery(); as q) {
             <div class="q-box">

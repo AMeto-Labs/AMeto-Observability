@@ -337,16 +337,35 @@ export class RuleEditorComponent implements MayLeave {
     };
   });
   /**
-   * Where a trace rule's numbers come from — the per-service statistics or its spans — as the
-   * server decides it: its validate call says so for the rule as typed, a preview for the rule it
-   * read. Null for any other rule, or before either has answered.
+   * Where a trace rule's numbers come from, as the server decides it: what the preview's read took —
+   * its spans, or the per-service statistics — and before one, what the validate call says a read
+   * takes: its spans, or for a rule the statistics can answer, its spans or them
+   * (`spansOrStats`). Null for any other rule, or while the rule as typed is being checked or does
+   * not parse: the road of the text before is not this text's.
    */
   readonly road = computed<AlertReadRoad | null>(() => {
     if (!this.isTrace()) return null;
     const c = this.check();
-    if (c.state === 'ok' && c.road) return c.road;
     if (c.state === 'checking' || c.state === 'error') return null;
-    return this.previewStale() ? null : this.preview()?.road ?? null;
+    const read = this.previewStale() ? null : this.preview()?.road ?? null;
+    return read ?? (c.state === 'ok' ? c.road : null);
+  });
+  /** A trace rule the per-service statistics can answer: a read takes them when its spans cannot all be read. */
+  private readonly statsCanAnswer = computed(() => {
+    const c = this.check();
+    return c.state === 'ok' && c.road === 'spansOrStats';
+  });
+  /** The line under the roads: what this window's read took, or — before one — what a read takes. */
+  readonly roadNote = computed(() => {
+    switch (this.road()) {
+      case 'spans':        return this.statsCanAnswer()
+        ? 'This window was read from its spans: one read took every one of them.'
+        : 'This rule is read from its spans.';
+      case 'stats':        return 'This window was read from the per-service statistics: it held more than 10 000 spans, '
+        + 'or a read could not take them all.';
+      case 'spansOrStats': return 'This rule is read from its spans, or from the per-service statistics when the window holds more than 10 000.';
+      default:             return null;
+    }
   });
 
   /** What the draft was when it was loaded — what leaving the page would lose is the difference. */

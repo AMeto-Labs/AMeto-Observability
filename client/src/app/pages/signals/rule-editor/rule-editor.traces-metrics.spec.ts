@@ -48,7 +48,8 @@ describe('the rule editor, for trace and metric rules', () => {
       getPropertyNames: () => of([]),
       getMetricCatalog: () => of(CATALOG),
       getAlert: () => opts.rule ? of(opts.rule) : throwError(() => new HttpErrorResponse({ status: 404 })),
-      // The server names the road (AlertEvaluator.TraceRoadOf); here a filter of spans reads them.
+      // The server names the road (AlertEvaluator.TraceRoadOf): here a filter reads its spans, and no
+      // filter — a rule the statistics can answer — reads its spans or them; its preview read them.
       previewAlert: (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
         previews.push(req);
         return of({ value: 3, threshold: 1, wouldFire: true, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'stats') : undefined, scanned: 40 });
@@ -57,7 +58,7 @@ describe('the rule editor, for trace and metric rules', () => {
         validated.push(req);
         if (req.filter === TQL_BROKEN)
           return throwError(() => new HttpErrorResponse({ status: 400, error: { error: TQL_SAYS, field: 'filter' } }));
-        return of({ ok: true as const, query: null, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'stats') : null });
+        return of({ ok: true as const, query: null, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'spansOrStats') : null });
       },
       updateAlert: (id: string, req: AlertRuleUpsertRequest) => { updates.push([id, req]); return of(opts.rule!); },
       ...opts.api,
@@ -142,7 +143,8 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(el.querySelector('.inexact')).toBeNull();
     expect(el.querySelector('.filter-mode')).toBeNull();   // a TraceQL search: the page's set and the rule's are the same spans
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null } });
-    expect(el.textContent).toContain('The filter is empty: every span of the window. Read from the per-service statistics.');
+    expect(el.textContent).toContain('The filter is empty: every span of the window. '
+      + "Read from the per-service statistics, which count the stored segments at the window's edges whole.");
   });
 
   // ── TraceQL: the parser's word, and the road ─────────────────────────────────
@@ -154,10 +156,12 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
 
     expect(validated.at(-1)).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null }, channels: [] });
+    // Read at once, from the statistics: the road that read took.
     expect(on()).toHaveLength(1);
     expect(on()[0]).toContain('From the per-service statistics');
     expect(on()[0]).toContain('measured by a count, error rate, percentile or max');
-    expect(el.textContent).toContain('This rule is read from the per-service statistics.');
+    expect(on()[0]).toContain('every stored segment that overlaps the window counts whole, and a segment holds 5 minutes of spans or more');
+    expect(el.textContent).toContain('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
 
     type(tqlInput(el)!, TQL_BROKEN);
     fixture.detectChanges();
@@ -175,6 +179,45 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect(on()[0]).toContain('From the spans');
     expect(ed.tracesQuery()).toBe('{ status = error }');
+  });
+
+  it('says a rule the statistics can answer is read from its spans or from them, and after a read which one it took', async () => {
+    let road: 'spans' | 'stats' = 'spans';
+    const { fixture, ed, el } = setup({}, { from: 'traces' }, { api: {
+      previewAlert: (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
+        previews.push(req);
+        return of({ value: 3, threshold: 1, wouldFire: true, road, scanned: road === 'spans' ? 12 : undefined });
+      },
+      validateAlert: (req: AlertRuleUpsertRequest): Observable<AlertValidation> => {
+        validated.push(req);
+        return of({ ok: true as const, query: null, road: 'spansOrStats' as const });
+      },
+    } });
+    const on = () => [...el.querySelectorAll('.road.on b')].map(text);
+    const note = () => text(el.querySelector('.road-note'));
+    await wait(400);
+    fixture.detectChanges();
+
+    // Read at once: one read took every span of the window.
+    expect(on()).toEqual(['From the spans']);
+    expect(note()).toBe('This window was read from its spans: one read took every one of them.');
+
+    // Another filter, not read yet: either road, by how many spans the window holds.
+    type(tqlInput(el)!, '{ service = "checkout" }');
+    await wait(400);
+    fixture.detectChanges();
+    expect(ed.road()).toBe('spansOrStats');
+    expect(on()).toEqual(['From the spans', 'From the per-service statistics']);
+    expect(note()).toBe('This rule is read from its spans, or from the per-service statistics when the window holds more than 10 000.');
+
+    // Read: a window of more than 10 000 went to the statistics, and the preview says what they count.
+    road = 'stats';
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(on()).toEqual(['From the per-service statistics']);
+    expect(note()).toBe('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
+    expect(text(el.querySelector('.q-box .hint'))).toBe(
+      "Read from the per-service statistics, which count the stored segments at the window's edges whole: the value can run over the window's own.");
   });
 
   it('says a read stopped at its span limit is a floor for a count, and for an error rate the value of the spans read', async () => {
@@ -317,7 +360,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(validated.at(-1)).toMatchObject({ source: 'Trace', service: 'check"out', traceMetric: 'P95Ms' });
     expect(validated.at(-1)!.measure).toBeUndefined();
     expect(previews[0]).toMatchObject({ service: 'check"out', traceMetric: 'P95Ms' });
-    expect(el.textContent).toContain('This rule is read from the per-service statistics.');
+    expect(el.textContent).toContain('This window was read from the per-service statistics');
 
     expect(text(el.querySelector('.legacy-note'))).toContain('a window with no span then has no value, where this rule reads 0.');
     const rewrite = [...el.querySelectorAll<HTMLButtonElement>('.legacy-note button')].find(b => b.textContent?.includes('Write it as TraceQL'))!;
