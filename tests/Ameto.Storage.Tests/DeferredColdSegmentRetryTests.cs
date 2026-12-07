@@ -876,6 +876,57 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// A SHUTDOWN THAT BEGINS DURING AN ADOPTION PASS ENDS IT BEFORE ITS CATALOG WRITE. The host stops
+    /// once a pass has drafted what it would name: the pass writes nothing — no catalog write, no
+    /// snapshot replacement — so the shutdown, which waits for the pass, does not also wait behind a
+    /// rewrite and an fsync of the whole catalog. The paths stay queued, and the next start's reconcile
+    /// names them.
+    /// </summary>
+    [Fact]
+    public async Task A_shutdown_that_begins_during_an_adoption_pass_ends_it_before_its_catalog_write()
+    {
+        string dir   = Dir("adopt-close");
+        var    files = WriteSegments(dir, 3);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        var  e       = Open(dir, new Reads());
+        Task closing = Task.CompletedTask;
+        try
+        {
+            e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+            e.LoadColdSegments();
+            e._beforeCatalogRegistrationForTest = null;
+            Assert.Equal(3, e.UnnamedSegmentsForTest.Length);
+
+            int writes = 0;
+            e._beforeAdoptionRegistrationForTest = () => writes++;
+            e._adoptionDraftedForTest = () =>
+            {
+                closing = Task.Run(e.Dispose);                           // the host stops
+                SpinWait.SpinUntil(() => e.WritesClosedForTest, TimeSpan.FromSeconds(30));
+            };
+            e.AdoptUnnamedSegments();
+
+            Assert.True(e.WritesClosedForTest);
+            Assert.Equal(0, writes);
+            Assert.Equal(0, e.AdoptionSnapshotSwapsForTest);
+            Assert.Equal(files.Order(StringComparer.Ordinal), e.UnnamedSegmentsForTest.Order(StringComparer.Ordinal));
+            Assert.All(e.ColdSegmentsForTest, s => Assert.Equal(0UL, s.SegmentId));
+        }
+        finally
+        {
+            if (!e.WritesClosedForTest) e.Dispose();
+            await closing.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
+        using var next = Open(dir, new Reads());                         // the next start names them
+        next.LoadColdSegments();
+        Assert.Empty(next.UnnamedSegmentsForTest);
+        Assert.Equal(3, next.CatalogCountsForTest.Segments);
+        Assert.DoesNotContain(next.ColdSegmentsForTest, s => s.SegmentId == 0);
+    }
+
+    /// <summary>
     /// A RETRY THAT FINDS A FILE NEWER OR DAMAGED KEEPS IT, and the store is not Degraded for it: what
     /// the disk holds for this build is not a load left unfinished. A newer format is kept and its window
     /// unreadable, as at startup — one look: a version word is not a file half written. Damage is kept

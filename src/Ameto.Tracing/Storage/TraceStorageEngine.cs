@@ -4223,6 +4223,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     internal Action? _beforeAdoptionRegistrationForTest;
 
+    /// <summary>
+    /// Test seam: called by adoption under <see cref="_adoptionGate"/> once it has drafted the entries it
+    /// would write, before it asks whether a shutdown has begun. Null in production.
+    /// </summary>
+    internal Action? _adoptionDraftedForTest;
+
     /// <summary>Test hook: how many times adoption has replaced the cold snapshot to rename what it adopted.</summary>
     internal int AdoptionSnapshotSwapsForTest => Volatile.Read(ref _adoptionSnapshotSwaps);
     private int _adoptionSnapshotSwaps;
@@ -4282,6 +4288,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             }
             if (done is not null) lock (_unnamedSegments) _unnamedSegments.ExceptWith(done);
             if (drafts.Count == 0) return;
+            _adoptionDraftedForTest?.Invoke();
 
             // A shutdown has begun: the pass ends here, and the next start's reconcile names them.
             if (Volatile.Read(ref _writesClosed) != 0) return;
