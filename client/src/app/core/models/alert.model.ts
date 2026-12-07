@@ -224,6 +224,12 @@ export interface AlertPreviewResult {
   /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
   spansCoverSeconds?: number;
   /**
+   * A span read that left part of the window's data unread — a segment the store cannot read, or one
+   * it could not open on two asks — and went on to the older ones. Said beside `spansRead` when the
+   * read stopped at its limit too; alone, it is the read's `partialReason`.
+   */
+  unreadData?:    boolean;
+  /**
    * The rule is on span durations, and its threshold is one no span read can have reached — each
    * started after the point where the read stopped. A value short of it is no verdict then (null).
    */
@@ -243,8 +249,8 @@ export interface AlertRuleError {
  * Where a trace rule's numbers come from: `spans` — the window's spans, up to the newest 10 000 —
  * or `stats` — the per-service statistics, with no span limit but every stored segment that overlaps
  * the window counted whole, which a rule they can answer reads when its spans cannot all be read.
- * `spansOrStats`, from the save check only: such a rule before a read — its spans when one read
- * takes the whole window, else the statistics.
+ * `spansOrStats`, from the save check only: such a rule before a read — its spans, and the statistics
+ * when the read stops at its limit, meets data the store cannot read, or runs out of time.
  */
 export type AlertReadRoad = 'stats' | 'spans' | 'spansOrStats';
 

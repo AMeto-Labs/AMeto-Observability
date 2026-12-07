@@ -130,7 +130,7 @@
                   <div class="g-row" role="row">
                     <span class="rule-state" [class]="stateClass(g.state)" role="cell"></span>
                     <span class="g-state state-text" [class]="stateClass(g.state)" role="cell">{{ g.value === null && g.state !== 'Firing' ? 'no data' : g.state }}</span>
-                    <span class="g-key" role="cell">{{ g.label }}
+                    <span class="g-key" role="cell" [title]="g.label">{{ g.label }}
                       @if (g.ackedAt) { <span class="ack-badge">✓ ack{{ g.ackedBy ? ' · ' + g.ackedBy : '' }}</span> }</span>
                     <span class="g-val" role="cell">{{ fmtNum(g.value) }}</span>
                     <span class="g-since" role="cell">{{ groupSince(g) }}</span>

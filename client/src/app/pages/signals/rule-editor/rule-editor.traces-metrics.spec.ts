@@ -160,7 +160,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(on()).toHaveLength(1);
     expect(on()[0]).toContain('From the per-service statistics');
     expect(on()[0]).toContain('measured by a count, error rate, percentile or max');
-    expect(on()[0]).toContain('every stored segment that overlaps the window counts whole, and a segment holds 5 minutes of spans or more');
+    expect(on()[0]).toContain("every stored segment that overlaps the window counts whole, and a segment holds about 5 minutes of spans — less on a busy server, up to an hour's on a quiet one");
     expect(el.textContent).toContain('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
 
     type(tqlInput(el)!, TQL_BROKEN);
@@ -183,10 +183,14 @@ describe('the rule editor, for trace and metric rules', () => {
 
   it('says a rule the statistics can answer is read from its spans or from them, and after a read which one it took', async () => {
     let road: 'spans' | 'stats' = 'spans';
+    let unread = false;
     const { fixture, ed, el } = setup({}, { from: 'traces' }, { api: {
       previewAlert: (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
         previews.push(req);
-        return of({ value: 3, threshold: 1, wouldFire: true, road, scanned: road === 'spans' ? 12 : undefined });
+        return of({
+          value: 3, threshold: 1, wouldFire: true, road, scanned: road === 'spans' ? 12 : undefined,
+          ...(unread ? { partial: true, unreadData: true, partialReason: "part of the window's trace data could not be read" } : {}),
+        });
       },
       validateAlert: (req: AlertRuleUpsertRequest): Observable<AlertValidation> => {
         validated.push(req);
@@ -218,6 +222,14 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(note()).toBe('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
     expect(text(el.querySelector('.q-box .hint'))).toBe(
       "Read from the per-service statistics, which count the stored segments at the window's edges whole: the value can run over the window's own.");
+
+    // A read that could not open a segment on either ask stays on the spans: not "every one of them".
+    road = 'spans';
+    unread = true;
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(on()).toEqual(['From the spans']);
+    expect(note()).toBe('This window was read from its spans, all but a part of them that could not be read.');
   });
 
   it('says a read stopped at its span limit is a floor for a count, and for an error rate the value of the spans read', async () => {
@@ -282,11 +294,30 @@ describe('the rule editor, for trace and metric rules', () => {
       + "— each started after the point the read stopped at — so a value short of it decides nothing: a check keeps the rule's state.");
     expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');
 
+    // A value past such a threshold is a verdict: a check fires by it, as on a whole read.
+    answer = { ...answer, value: 61_500, wouldFire: true };
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toBe('By the newest 10,000 spans of the window, its last 42 s: it held more. None of them can have run 60,000 ms '
+      + '— each started after the point the read stopped at — so a value short of it would decide nothing; this one is past it, '
+      + 'and a check decides by it.');
+    expect(line()).not.toContain("keeps the rule's state");
+
     // Below such a threshold is every span read: they decide nothing.
+    answer = { ...answer, value: null, wouldFire: false };
     ed.patch({ comparator: 'LessThan' });
     ed.runPreview();
     fixture.detectChanges();
     expect(line()).toContain("so they decide nothing: a check keeps the rule's state.");
+
+    // The read stopped at its limit and left part of the window's data unread too: both said.
+    answer = { ...answer, spansShorterThanThreshold: undefined, unreadData: true,
+      partialReason: "only the newest 10,000 spans of the window were read; part of the window's trace data could not be read" };
+    ed.patch({ comparator: 'GreaterOrEqual', threshold: 500 });
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(line()).toBe('By the newest 10,000 spans of the window, its last 42 s: it held more, and part of its trace data could not be read. '
+      + 'The value is that of these spans, and a check decides by it.');
   });
 
   it('shows a read stopped at its span limit as a check acts on it: a floor that proves nothing, a p95 of the spans read', () => {
@@ -316,6 +347,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(tile()).toBe('Past the threshold now no verdict');
     expect([...el.querySelectorAll('.groups .g-row:not(.g-hdr)')].map(r => [text(r.querySelector('.g-key')), text(r.querySelector('.num-col'))]))
       .toEqual([['/a', '—'], ['/b', '—']]);
+    expect([...el.querySelectorAll('.groups .g-key')].map(k => k.getAttribute('title'))).toEqual(['/a', '/b']);
     expect(el.querySelectorAll('.groups .pill.bad').length).toBe(0);
     // Every window of the range was read: the history was not cut short, some windows were read in part.
     expect(text(el.querySelector('.history-part'))).toBe(
@@ -576,6 +608,10 @@ describe('the rule editor, for trace and metric rules', () => {
     ed.patch({ groupBy: ['route'] });
     fixture.detectChanges();
     expect(text(el.querySelector('.metric-unseen'))).toBe('No metric of this name has been seen yet: until it arrives, the rule has no groups.');
+    // By its worst group, the rule reads the metric as one: 0, as with no keys.
+    ed.patch({ perGroup: false });
+    fixture.detectChanges();
+    expect(text(el.querySelector('.metric-unseen'))).toBe('No metric of this name has been seen yet: until it arrives, the rule reads 0.');
     await wait(400);
     expect(validated.at(-1)).toMatchObject({ source: 'Metric', metric: 'http_latency_typo' });
   });
@@ -602,6 +638,34 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect((el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement).value).toBe('env=prod, route=/a');
     expect(previews[0]).toMatchObject({ labels: { env: 'prod', route: '/a' }, groupBy: ['pod'], perGroup: true });
+    expect(el.querySelector('.labels-left-out')).toBeNull();
+    expect(el.querySelector('.labels-unwritable')).toBeNull();
+  });
+
+  it('says a stored label filter holds what the field cannot write, reads it as saved, and lets an edit rewrite it', async () => {
+    const rule: AlertRule = {
+      ...LEGACY, id: 'r3', source: 'Metric', service: undefined, metric: 'http_latency', aggregation: 'max',
+      labels: { tags: 'a,b', env: '', route: '/a' },
+    };
+    const { fixture, ed, el } = setup({ id: 'r3' }, {}, { rule });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const input = el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement;
+
+    // Written back as the Metrics page writes it, which reads as other pairs: no pair was typed, none left out.
+    expect(input.value).toBe('tags=a,b, env=, route=/a');
+    expect(el.querySelector('.labels-left-out')).toBeNull();
+    expect([...el.querySelectorAll('.labels-unwritable code')].map(text)).toEqual(['tags=a,b', 'env=']);
+    expect(text(el.querySelector('.labels-unwritable'))).toBe(
+      'The saved filter holds what this field cannot write — tags=a,b; env= — and the rule reads it as saved; editing the field rewrites it.');
+    expect(previews[0]).toMatchObject({ labels: { tags: 'a,b', env: '', route: '/a' } });
+
+    // An edit: the field's own reading, and what it leaves out of what was typed.
+    type(input, 'tags=a,b, env=, route=/b');
+    fixture.detectChanges();
+    expect(ed.draft().labels).toEqual({ tags: 'a', route: '/b' });
+    expect(el.querySelector('.labels-unwritable')).toBeNull();
+    expect(text(el.querySelector('.labels-left-out'))).toBe('Left out of the filter — each one is key=value: b, env=');
   });
 
   // ── Leaving, refusals, and the rules of the old kind ──────────────────────

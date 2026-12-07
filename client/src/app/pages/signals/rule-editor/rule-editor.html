@@ -128,11 +128,17 @@
               <p class="field-msg ok"><lucide-icon name="check" [size]="12" />
                 {{ fmtNum(mi.cardinality) }} series in all · labels: {{ mi.labelKeys.length ? mi.labelKeys.join(', ') : 'none' }}</p>
             } @else if (catalog() && draft().metric.trim()) {
-              <p class="field-msg warn metric-unseen"><lucide-icon name="info" [size]="12" /> No metric of this name has been seen yet: until it arrives, {{ isSplit() ? 'the rule has no groups' : 'the rule reads 0' }}.</p>
+              <p class="field-msg warn metric-unseen"><lucide-icon name="info" [size]="12" /> No metric of this name has been seen yet: until it arrives, {{ isSplit() && draft().perGroup ? 'the rule has no groups' : 'the rule reads 0' }}.</p>
             }
             @if (labelsLeftOut().length) {
               <p class="field-msg warn labels-left-out"><lucide-icon name="info" [size]="12" />
                 <span>Left out of the filter — each one is <code>key=value</code>: <code>{{ labelsLeftOut().join(', ') }}</code></span></p>
+            }
+            @if (labelsUnwritable().length) {
+              <p class="field-msg warn labels-unwritable"><lucide-icon name="info" [size]="12" />
+                <span>The saved filter holds what this field cannot write —
+                  @for (pair of labelsUnwritable(); track pair; let last = $last) { <code>{{ pair }}</code>@if (!last) {; } }
+                  — and the rule reads it as saved; editing the field rewrites it.</span></p>
             }
           </div>
         } @else if (draft().legacyTrace) {
@@ -302,9 +308,9 @@
             <span class="road-dot" aria-hidden="true"></span>
             <span><b>From the per-service statistics</b> · a rule they can answer — a filter of one service or none, split by service or not,
               measured by a count, error rate, percentile or max — reads them when its spans cannot all be read: more than 10 000 in the
-              window, or data a read could not read. No span limit, nearly free; but every stored segment that overlaps the window counts
-              whole, and a segment holds 5 minutes of spans or more: a window not much longer than that may read several times its own
-              spans, most of all just after a segment is written.</span>
+              window, or data the store cannot read. No span limit, nearly free; but every stored segment that overlaps the window counts
+              whole, and a segment holds about 5 minutes of spans — less on a busy server, up to an hour's on a quiet one: a window not
+              much longer than that may read several times its own spans, most of all just after a segment is written.</span>
           </div>
           @if (roadNote(); as n) { <span class="hint road-note">{{ n }}</span> }
         </section>
@@ -391,7 +397,9 @@
               <span>@if (p.spansRead != null) { {{ spansReadText(p) }} }
                 @else { By the spans that could be read: {{ p.partialReason }}. }
                 @if (p.spansShorterThanThreshold) { None of them can have run {{ withUnit(fmtThreshold(p.threshold)) }} — each started after the point the read
-                  stopped at — so {{ previewFiresAbove() ? 'a value short of it decides nothing' : 'they decide nothing' }}: a check keeps the rule's state. }
+                  stopped at — so @if (!previewFiresAbove()) { they decide nothing: a check keeps the rule's state. }
+                  @else if (p.wouldFire) { a value short of it would decide nothing; this one is past it, and a check decides by it. }
+                  @else { a value short of it decides nothing: a check keeps the rule's state. } }
                 @else if (countsEvents()) { The count read this way is a floor. } @else { The value is that of these spans, and a check decides by it. }</span></p>
           } @else if (p.partial) {
             <p class="field-msg warn"><lucide-icon name="info" [size]="12" /> Read part of the window — {{ p.partialReason }}</p>
@@ -457,7 +465,7 @@
               <div class="g-row g-hdr" role="row"><span role="columnheader">Group</span><span role="columnheader" class="num-col">Now</span><span role="columnheader"></span></div>
               @for (g of p.groups; track g.id) {
                 <div class="g-row" role="row">
-                  <span role="cell" class="g-key">{{ g.label }}</span>
+                  <span role="cell" class="g-key" [title]="g.label">{{ g.label }}</span>
                   <span role="cell" class="num-col">{{ withUnit(fmtNum(g.value)) }}</span>
                   <span role="cell">@if (g.wouldFire) { <span class="pill bad">past</span> }</span>
                 </div>

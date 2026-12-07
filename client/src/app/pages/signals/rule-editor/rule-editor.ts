@@ -163,6 +163,8 @@ export class RuleEditorComponent implements MayLeave {
   readonly newKey     = signal('');
   /** A metric rule's label filter as it is typed; the rule holds what it parses to. */
   readonly labelsInput = signal('');
+  /** The label filter in the field was typed — here, or on the Metrics page — not written back from a saved rule. */
+  private readonly labelsTyped = signal(false);
 
   readonly check        = signal<CheckState>({ state: 'idle' });
   readonly range        = signal<PreviewRange>('24h');
@@ -265,8 +267,22 @@ export class RuleEditorComponent implements MayLeave {
     const keys = this.labelKeys();
     return [...keys, ...this.draft().groupBy.filter(k => !keys.includes(k))];
   });
-  /** The label filter's pairs that are not key=value: left out of it, as the Metrics page leaves them out. */
-  readonly labelsLeftOut = computed(() => unparsedMetricFilters(this.labelsInput()));
+  /**
+   * The label filter's pairs that are not key=value: left out of it, as the Metrics page leaves them
+   * out — of a filter typed, here or on the Metrics page. A saved rule's filter, written back into
+   * the field, holds no pair left out: what it holds is the next note's.
+   */
+  readonly labelsLeftOut = computed(() => this.labelsTyped() ? unparsedMetricFilters(this.labelsInput()) : []);
+  /**
+   * A saved rule's label filter pairs the field cannot write back as they are — a value with a comma
+   * in it, an empty value: the rule reads them as saved until the field is edited, which rewrites them.
+   */
+  readonly labelsUnwritable = computed(() => {
+    if (this.labelsTyped() || !this.isMetric()) return [];
+    const saved = this.draft().labels ?? {};
+    const back = parseMetricFilters(metricFiltersText(saved)) ?? {};
+    return Object.entries(saved).filter(([k, v]) => back[k] !== v).map(([k, v]) => `${k}=${v}`);
+  });
 
   readonly fieldError = (field: string) => computed(() => {
     const c = this.check();
@@ -368,9 +384,9 @@ export class RuleEditorComponent implements MayLeave {
   /** The line under the roads: what this window's read took, or — before one — what a read takes. */
   readonly roadNote = computed(() => {
     switch (this.road()) {
-      case 'spans':        return this.statsCanAnswer()
-        ? 'This window was read from its spans: one read took every one of them.'
-        : 'This rule is read from its spans.';
+      case 'spans':        return !this.statsCanAnswer() ? 'This rule is read from its spans.'
+        : this.preview()?.partial ? 'This window was read from its spans, all but a part of them that could not be read.'
+        : 'This window was read from its spans: one read took every one of them.';
       case 'stats':        return 'This window was read from the per-service statistics: it held more than 10 000 spans, '
         + 'or a read could not take them all.';
       case 'spansOrStats': return 'This rule is read from its spans, or from the per-service statistics when the window holds more than 10 000.';
@@ -438,7 +454,12 @@ export class RuleEditorComponent implements MayLeave {
     if (id) {
       this.isNew.set(false);
       this.api.getAlert(id).subscribe({
-        next: r => { this.draft.set(ruleToDraft(r)); this.labelsInput.set(metricFiltersText(r.labels)); this.ready(); },
+        next: r => {
+          this.draft.set(ruleToDraft(r));
+          this.labelsInput.set(metricFiltersText(r.labels));
+          this.labelsTyped.set(false);
+          this.ready();
+        },
         error: (e: unknown) => {
           this.loadError.set(serverSentence(e) ?? 'The rule could not be loaded.');
           this.loading.set(false);
@@ -509,6 +530,7 @@ export class RuleEditorComponent implements MayLeave {
     const groupBy = (qp.get('gb') ?? '').split(',').map(k => k.trim()).filter(Boolean);
     const filters = (qp.get('filters') ?? '').trim();
     this.labelsInput.set(filters);
+    this.labelsTyped.set(true);
     this.patch({
       source: 'Metric', metric, aggregation, quantile: quantile > 0 && quantile <= 1 ? quantile : 0.95,
       labels: parseMetricFilters(filters) ?? null, groupBy, perGroup: true,
@@ -599,6 +621,7 @@ export class RuleEditorComponent implements MayLeave {
   /** A metric rule's label filter as typed; the rule holds what it parses to — the Metrics page's own reading. */
   setLabels(text: string): void {
     this.labelsInput.set(text);
+    this.labelsTyped.set(true);
     this.patch({ labels: parseMetricFilters(text) ?? null });
   }
 
@@ -740,12 +763,14 @@ export class RuleEditorComponent implements MayLeave {
   }
 
   /**
-   * A read stopped at its span limit, as the preview says it: by how many spans, and how much of the
-   * window they cover — as the notification writes it.
+   * A read stopped at its span limit, as the preview says it: by how many spans, how much of the
+   * window they cover, and whether part of its data could not be read too — as the notification
+   * writes it.
    */
   spansReadText(p: AlertPreviewResult): string {
     const cover = p.spansCoverSeconds != null ? `, its last ${coverText(p.spansCoverSeconds)}` : '';
-    return `By the newest ${fmtValue(p.spansRead)} spans of the window${cover}: it held more.`;
+    const unread = p.unreadData ? ', and part of its trace data could not be read' : '';
+    return `By the newest ${fmtValue(p.spansRead)} spans of the window${cover}: it held more${unread}.`;
   }
   quantileLabel(q: number): string { return quantileText(q); }
 

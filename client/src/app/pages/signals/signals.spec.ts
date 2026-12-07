@@ -68,6 +68,8 @@ describe('the alert rules list', () => {
     const { el, api, button } = setup({ states: [firing([payments])] });
 
     expect(el.querySelector('.groups .g-key')?.textContent).toContain('payments');
+    // The cell cuts a long label at its width; the tooltip holds it whole — a cut key's "… #hash" tail tells two groups apart.
+    expect(el.querySelector('.groups .g-key')?.getAttribute('title')).toBe('payments');
     button('Acknowledge payments')!.click();
     expect(api.ackAlert).toHaveBeenCalledWith('split', 'g1');
 
