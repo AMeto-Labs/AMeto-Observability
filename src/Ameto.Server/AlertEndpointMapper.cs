@@ -246,10 +246,11 @@ public static class AlertEndpointMapper
                 if (AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _))
                     answer["query"] = text;
             }
-            // A trace rule's road: the per-service statistics, or its spans — how many were read, and
-            // when the read stopped at its limit, the N of "by the newest N spans of the window", how
-            // much of the window they cover ("its last 42 s"), and whether a rule on span durations
-            // has a threshold no span among them can have run (AlertEvaluator.SampleCannotReach).
+            // A trace rule's road, as this read took it: its spans — how many were read, and when the
+            // read stopped at its limit, the N of "by the newest N spans of the window", how much of
+            // the window they cover ("its last 42 s"), and whether a rule on span durations has a
+            // threshold no span among them can have run (AlertEvaluator.SampleCannotReach) — or the
+            // per-service statistics, which a rule they can answer reads when its spans cannot all be.
             if (reading.Road is { } road)
             {
                 answer["road"] = road == AlertReadRoad.Spans ? "spans" : "stats";
@@ -278,12 +279,14 @@ public static class AlertEndpointMapper
             string? query = rule.IsLogAggregation
                 && AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _)
                 ? text : null;
-            // A trace rule's road, as its read takes it: the editor says it before anything is read.
+            // A trace rule's road, as its read takes it: the editor says it before anything is read —
+            // its spans, or, for a rule the statistics can answer, its spans when one read takes the
+            // whole window and the statistics when it cannot (a preview then says which it took).
             string? road = AlertEvaluator.TraceRoadOf(rule) switch
             {
-                AlertReadRoad.Stats => "stats",
-                AlertReadRoad.Spans => "spans",
-                _                   => null,
+                AlertReadRoad.Spans        => "spans",
+                AlertReadRoad.SpansOrStats => "spansOrStats",
+                _                          => null,
             };
             return Results.Ok(new { ok = true, query, road });
         });

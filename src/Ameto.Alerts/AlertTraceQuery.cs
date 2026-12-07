@@ -23,13 +23,14 @@ public sealed class AlertTraceQuery
     public AlertMeasureKind             Measure      { get; }
 
     /// <summary>
-    /// Read from the per-service statistics — the figures the Traces page's service table and
-    /// Latency tab show — not from the spans: the filter is every span or one service, the keys
-    /// none or the service, and the measure one the statistics hold (not <see cref="AlertMeasureKind.Avg"/>:
-    /// they keep no sum). Such a read has no span limit, so a busy service's error rate and
-    /// percentiles are decided on every check; like those figures it counts a stored segment whole
-    /// when it overlaps the window. Every other rule reads its spans
-    /// (<see cref="TraceQLExecutor.AggregateAsync"/>), newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>.
+    /// A rule the per-service statistics — the figures the Traces page's service table and Latency
+    /// tab show — can answer: the filter is every span or one service, the keys none or the service,
+    /// and the measure one the statistics hold (not <see cref="AlertMeasureKind.Avg"/>: they keep no
+    /// sum). It reads its spans as every rule does (<see cref="TraceQLExecutor.AggregateAsync"/>,
+    /// newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>), exact at both edges of the
+    /// window, and the statistics only when that read cannot take the whole window: they have no
+    /// span limit, so a busy service's error rate and percentiles are still decided on every check,
+    /// but like the page's figures they count a stored segment whole when it overlaps the window.
     /// </summary>
     public bool                         ByStats      { get; }
 

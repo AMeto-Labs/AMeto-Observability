@@ -66,10 +66,20 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
 /// <summary>Where a trace rule's numbers came from.</summary>
 public enum AlertReadRoad
 {
-    /// <summary>The per-service statistics: no span limit; a stored segment counts whole when it overlaps the window.</summary>
+    /// <summary>
+    /// The per-service statistics, for a rule they can answer whose span read could not take the
+    /// whole window: no span limit, but a stored segment — some 5 minutes of spans, an hour's on a
+    /// quiet server — counts whole when it overlaps the window, so at the window's edges the numbers
+    /// run over the window's.
+    /// </summary>
     Stats,
     /// <summary>The window's spans, newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>.</summary>
     Spans,
+    /// <summary>
+    /// Before a read, of a rule the statistics can answer (<see cref="AlertEvaluator.TraceRoadOf"/>):
+    /// its spans when one read takes the whole window, else the statistics. A reading is never this.
+    /// </summary>
+    SpansOrStats,
 }
 
 /// <summary>One group's value in a reading. NaN: the window held nothing to compute it from.</summary>

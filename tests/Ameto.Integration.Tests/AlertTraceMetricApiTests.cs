@@ -249,7 +249,9 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
     /// <summary>
     /// The editor says where a trace rule's numbers come from as soon as the rule parses, before
-    /// its preview: the save check names the road a check reads it by, by the evaluator's own choice.
+    /// its preview: the save check names the road a check reads it by, by the evaluator's own choice —
+    /// its spans, or, for a rule the statistics can answer, its spans or the statistics, by how many
+    /// spans the window holds.
     /// </summary>
     [Fact]
     public async Task The_save_check_of_a_trace_rule_names_the_road_a_check_reads_it_by()
@@ -264,17 +266,17 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             return road.ValueKind == JsonValueKind.Null ? null : road.GetString();
         }
 
-        Assert.Equal("stats", await RoadOf(new { source = "Trace", measure = new { kind = "errorRate" } }));
-        Assert.Equal("stats", await RoadOf(new
+        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", measure = new { kind = "errorRate" } }));
+        Assert.Equal("spansOrStats", await RoadOf(new
         {
             source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "p95" }, groupBy = new[] { "service" }, perGroup = true,
         }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", filter = "{ status = error }", measure = new { kind = "count" } }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "avg" } }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", measure = new { kind = "count" }, groupBy = new[] { ".http.route" }, perGroup = true }));
-        // A rule of the old kind: its statistic decides, and only an average is read from spans.
-        Assert.Equal("stats", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "P95Ms" }));
-        Assert.Equal("stats", await RoadOf(new { source = "Trace", traceMetric = "SpanCount" }));
+        // A rule of the old kind: as a TraceQL rule the statistics can answer, but for an average, which only spans answer.
+        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "P95Ms" }));
+        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", traceMetric = "SpanCount" }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "AvgDurationMs" }));
         // Any other rule has no road.
         Assert.Null(await RoadOf(new { source = "Log", filter = "@l = 'Error'" }));
@@ -303,15 +305,17 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("/pay", group.GetProperty("label").GetString());
         Assert.True(group.GetProperty("wouldFire").GetBoolean());
 
-        var (_, stats) = await PostAsync(As(), "/api/alerts/preview", new
+        // A rule the statistics can answer: its ten spans, one read takes them all.
+        var (_, whole) = await PostAsync(As(), "/api/alerts/preview", new
         {
             source = "Trace", filter = "{ service = \"pv-checkout\" }", measure = new { kind = "errorRate" },
             threshold = 30.0, windowSeconds = 600,
         });
-        Assert.Equal("stats", stats.GetProperty("road").GetString());
-        Assert.False(stats.TryGetProperty("scanned", out _));
-        Assert.Equal(40, stats.GetProperty("value").GetDouble(), 9);
-        Assert.True(stats.GetProperty("wouldFire").GetBoolean());
+        Assert.Equal("spans", whole.GetProperty("road").GetString());
+        Assert.True(whole.TryGetProperty("scanned", out _));
+        Assert.False(whole.TryGetProperty("partial", out _));
+        Assert.Equal(40, whole.GetProperty("value").GetDouble(), 9);
+        Assert.True(whole.GetProperty("wouldFire").GetBoolean());
     }
 
     [Fact]
@@ -328,6 +332,20 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.True(count.GetProperty("partial").GetBoolean());
         Assert.Contains("newest 10,000 spans", count.GetProperty("partialReason").GetString());
         Assert.True(count.GetProperty("wouldFire").GetBoolean());
+
+        // A rule the statistics can answer takes their figures past the limit: every span of the
+        // window, read as a whole — no floor, no sample — and the preview says which road it took.
+        var (_, busy) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Trace", filter = "{ service = \"pv-many\" }", measure = new { kind = "count" },
+            threshold = 10_010.0, windowSeconds = 600,
+        });
+        Assert.Equal("stats", busy.GetProperty("road").GetString());
+        Assert.Equal(AlertEvaluator.MaxTraceSpans + 20, busy.GetProperty("value").GetDouble());
+        Assert.True(busy.GetProperty("wouldFire").GetBoolean());
+        Assert.False(busy.TryGetProperty("partial", out _));
+        Assert.False(busy.TryGetProperty("spansRead", out _));
+        Assert.False(busy.TryGetProperty("scanned", out _));
 
         var (_, rate) = await PostAsync(As(), "/api/alerts/preview", new
         {

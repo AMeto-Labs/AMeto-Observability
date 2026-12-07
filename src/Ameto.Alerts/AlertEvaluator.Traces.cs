@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.TraceQL;
@@ -6,14 +7,23 @@ using Ameto.Tracing.TraceQL;
 namespace Ameto.Alerts;
 
 /// <summary>
-/// Trace rules: a TraceQL rule — a filter, a measure, keys — read from its spans or from the
-/// per-service statistics, and a rule saved before measures existed, read as it always was but
-/// for the two corrections named on <see cref="TraceLegacyAsync"/>.
+/// Trace rules: a TraceQL rule — a filter, a measure, keys — read from its spans, or from the
+/// per-service statistics when it is one they can answer and its spans cannot all be read; and a
+/// rule saved before measures existed, read as it always was but for the corrections named on
+/// <see cref="TraceLegacyAsync"/>.
 /// </summary>
 public sealed partial class AlertEvaluator
 {
     /// <summary>The most spans one read of a trace rule takes, newest first: the N of "by the newest N spans".</summary>
     public const int MaxTraceSpans = 10_000;
+
+    /// <summary>
+    /// The span limit a read takes: <see cref="MaxTraceSpans"/>. Internal and settable for tests only,
+    /// as <see cref="RuleEvaluationBudget"/> is: a lower one sends a window of a few spans the way a
+    /// window of more than 10 000 goes — to the statistics, for a rule they can answer — without
+    /// writing 10 000 of them.
+    /// </summary>
+    internal int TraceSpanLimit { get; set; } = MaxTraceSpans;
 
     /// <summary>A TraceQL rule's query, built once per definition, or why it cannot be built.</summary>
     private sealed record BuiltTraceQuery(AlertTraceQuery? Query, string? Error);
@@ -34,21 +44,25 @@ public sealed partial class AlertEvaluator
 
     /// <summary>
     /// Where a trace rule's numbers come from — what its read does, so the editor can say so before
-    /// reading: a TraceQL rule's query decides (<see cref="AlertTraceQuery.ByStats"/>); a rule saved
-    /// before measures reads the statistics but for a mean (<see cref="LegacyReadsSpans"/>). Null for a
-    /// rule that is not a trace rule, or whose query does not build.
+    /// reading: a rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>,
+    /// or one saved before measures but for a mean) reads its spans, and the statistics when one read
+    /// cannot take the whole window (<see cref="AlertReadRoad.SpansOrStats"/>); any other rule reads
+    /// its spans. Null for a rule that is not a trace rule, or whose query does not build.
     /// </summary>
     public static AlertReadRoad? TraceRoadOf(AlertRule rule)
     {
         if (rule.Source != AlertSource.Trace) return null;
-        if (!rule.IsTraceQuery) return LegacyReadsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.Stats;
+        if (!rule.IsTraceQuery) return LegacyNeedsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.SpansOrStats;
         return AlertTraceQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var q, out _, out _)
-            ? q!.ByStats ? AlertReadRoad.Stats : AlertReadRoad.Spans
+            ? q!.ByStats ? AlertReadRoad.SpansOrStats : AlertReadRoad.Spans
             : null;
     }
 
-    /// <summary>A trace rule saved before measures reads its spans for a mean only: the statistics keep no sum.</summary>
-    private static bool LegacyReadsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
+    /// <summary>A trace rule saved before measures that only its spans can answer: a mean — the statistics keep no sum.</summary>
+    private static bool LegacyNeedsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
+
+    /// <summary>A span read that took its whole window: it did not stop at its limit, and met no data it could not read.</summary>
+    private static bool ReadWhole([NotNullWhen(true)] SpanAggregation? read) => read is { Truncated: false, Unreadable: false };
 
     /// <summary>
     /// A trace rule's reading: a TraceQL rule's (<see cref="TraceQueryAsync"/>), or a rule saved
@@ -60,12 +74,17 @@ public sealed partial class AlertEvaluator
         rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, readAt, ct, preview) : TraceLegacyAsync(rule, from, to, readAt, ct, preview);
 
     /// <summary>
-    /// A TraceQL rule: its spans' measure, per group. From the per-service statistics when the rule
-    /// asks nothing they do not hold (<see cref="AlertTraceQuery.ByStats"/>), else from the window's
-    /// newest <see cref="MaxTraceSpans"/> spans. A read that stopped there is a sample
-    /// (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor can; its
-    /// error rate, percentiles, max and mean are those of the spans read, and decide
-    /// (<see cref="UsableOnPartial"/>), "by the newest N spans of the window".
+    /// A TraceQL rule: its spans' measure, per group, read from the window's newest
+    /// <see cref="TraceSpanLimit"/> spans.
+    /// <list type="bullet">
+    /// <item>A rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>)
+    /// takes the spans' figures when the read took the whole window — exact at both of its edges —
+    /// and the statistics' when it could not (<see cref="StatsReadingAsync"/>).</item>
+    /// <item>Any other rule's read that stopped at its limit, or met data it could not read, is a
+    /// sample (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor
+    /// can; its error rate, percentiles, max and mean are those of the spans read, and decide
+    /// (<see cref="UsableOnPartial"/>), "by the newest N spans of the window".</item>
+    /// </list>
     /// </summary>
     private async Task<AlertReading> TraceQueryAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview)
@@ -73,34 +92,10 @@ public sealed partial class AlertEvaluator
         var built = TraceQueryOf(rule);
         if (built.Query is not { } q) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
-        if (q.ByStats)
-        {
-            var stats  = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
-            var values = new List<AlertGroupValue>();
-            if (q.Keys.Count == 0)
-            {
-                var all = new SpanFigures();
-                foreach (var s in stats)
-                    if (q.StatsService is null || s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase))
-                        all.Add(s);
-                if (all.Count > 0) values.Add(new AlertGroupValue(AlertGroup.None, all.Measure(q.Measure)));
-            }
-            else
-            {
-                foreach (var s in stats)
-                {
-                    if (s.SpanCount == 0) continue;
-                    if (q.StatsService is not null && !s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase)) continue;
-                    var one = new SpanFigures();
-                    one.Add(s);
-                    values.Add(new AlertGroupValue(AlertGroup.Of([s.ServiceName]), one.Measure(q.Measure)));
-                }
-            }
-            SortWorstFirst(values, rule);
-            return new AlertReading { Values = values, GroupsFound = values.Count, Road = AlertReadRoad.Stats };
-        }
-
-        var agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview).ConfigureAwait(false);
+        var agg = q.ByStats && _traces is null
+            ? null   // a host with no span store — a test's — has the statistics alone
+            : await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: q.ByStats).ConfigureAwait(false);
+        if (q.ByStats && !ReadWhole(agg)) return await StatsReadingAsync(rule, q, from, to, agg, ct).ConfigureAwait(false);
         if (agg is null) return AlertReading.Expired();
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —
@@ -122,14 +117,73 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
+    /// A rule the per-service statistics can answer, from them: its span read could not take the
+    /// whole window — the window held more spans than one read takes, or trace data the read could
+    /// not read, or the read ran out of the rule's budget. The statistics have no span limit, cost
+    /// next to nothing, and decide as a whole read does — no sample's caveats; but a stored segment
+    /// that overlaps the window counts whole, so at the window's edges their numbers run over the
+    /// window's (<see cref="AlertReadRoad.Stats"/>). A service's group keeps the spelling the span
+    /// read gave it — the statistics keep the first one they met — so a rule that changes roads
+    /// keeps its groups.
+    /// </summary>
+    /// <param name="read">The span read that could not take the window; null when it ran out of time.</param>
+    private async Task<AlertReading> StatsReadingAsync(
+        AlertRule rule, AlertTraceQuery q, DateTimeOffset from, DateTimeOffset to, SpanAggregation? read, CancellationToken ct)
+    {
+        var stats  = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
+        var values = new List<AlertGroupValue>();
+        if (q.Keys.Count == 0)
+        {
+            var all = new SpanFigures();
+            foreach (var s in stats)
+                if (q.StatsService is null || s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase))
+                    all.Add(s);
+            if (all.Count > 0) values.Add(new AlertGroupValue(AlertGroup.None, all.Measure(q.Measure)));
+        }
+        else
+        {
+            var spelled = ServiceSpellings(read);
+            foreach (var s in stats)
+            {
+                if (s.SpanCount == 0) continue;
+                if (q.StatsService is not null && !s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase)) continue;
+                var one = new SpanFigures();
+                one.Add(s);
+                string name = spelled is not null && spelled.TryGetValue(s.ServiceName, out var seen) ? seen : s.ServiceName;
+                values.Add(new AlertGroupValue(AlertGroup.Of([name]), one.Measure(q.Measure)));
+            }
+        }
+        SortWorstFirst(values, rule);
+        return new AlertReading { Values = values, GroupsFound = values.Count, Road = AlertReadRoad.Stats };
+    }
+
+    /// <summary>
+    /// The spelling a span read grouped each service under — the least it met, in ordinal order —
+    /// looked up in any case, as the read and the statistics both fold it. Null when there is none.
+    /// </summary>
+    private static Dictionary<string, string>? ServiceSpellings(SpanAggregation? read)
+    {
+        if (read is null || read.Groups.Count == 0) return null;
+        var spelled = new Dictionary<string, string>(read.Groups.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var g in read.Groups)
+            if (g.Key.Count > 0 && g.Key[0].Kind == SpanKeyKind.Value && g.Key[0].Text is { } name)
+                spelled[name] = name;
+        return spelled;
+    }
+
+    /// <summary>
     /// A trace rule saved before measures existed: <see cref="AlertRule.Service"/> and
-    /// <see cref="AlertRule.TraceMetric"/>, from the per-service statistics, an empty window 0 —
-    /// as it always was, but for two corrections:
+    /// <see cref="AlertRule.TraceMetric"/>, an empty window 0 — as it always was, but for three
+    /// corrections:
     /// <list type="bullet">
+    /// <item>it reads its spans, as a TraceQL rule the statistics can answer does
+    /// (<see cref="TraceQueryAsync"/>), and the per-service statistics it always read only when that
+    /// read cannot take the whole window: a window of up to <see cref="MaxTraceSpans"/> spans is exact
+    /// at both of its edges, where the statistics count a stored segment that overlaps it whole;</item>
     /// <item>a rule that names no service reads EVERY service of the window — it read the first one
     /// the statistics listed, whichever that was;</item>
     /// <item><see cref="TraceMetricKind.AvgDurationMs"/> is the mean of the spans' durations — it
-    /// was their median. The statistics keep no sum, so the mean is read from the spans: up to
+    /// was their median. The statistics keep no sum, so the mean is read from the spans alone: up to
     /// <see cref="MaxTraceSpans"/> of them, and in a window with more it is the mean of the newest
     /// that many, as the notification says.</item>
     /// </list>
@@ -137,18 +191,20 @@ public sealed partial class AlertEvaluator
     private async Task<AlertReading> TraceLegacyAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview)
     {
-        if (LegacyReadsSpans(rule))
-        {
-            SpanPredicate predicate = string.IsNullOrEmpty(rule.Service)
-                ? TruePredicate.Instance
-                : new ServicePredicate(TraceQLOp.Eq, rule.Service);
-            var agg = await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview).ConfigureAwait(false);
-            if (agg is null) return AlertReading.Expired();
+        bool needsSpans = LegacyNeedsSpans(rule);
+        SpanPredicate predicate = string.IsNullOrEmpty(rule.Service)
+            ? TruePredicate.Instance
+            : new ServicePredicate(TraceQLOp.Eq, rule.Service);
+        var agg = !needsSpans && _traces is null
+            ? null   // a host with no span store — a test's — has the statistics alone
+            : await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: !needsSpans).ConfigureAwait(false);
 
+        if (needsSpans || ReadWhole(agg))
+        {
+            if (agg is null) return AlertReading.Expired();
             var figures = new SpanFigures();
             foreach (var g in agg.Groups) figures.Add(g);
-            double mean = figures.Count > 0 ? figures.Measure(AlertMeasureKind.Avg) : 0;   // an empty window: 0, as it always was
-            return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, mean)], 1, agg, to, readAt, preview);
+            return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, LegacyValue(rule, figures))], 1, agg, to, readAt, preview);
         }
 
         var stats = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
@@ -156,29 +212,33 @@ public sealed partial class AlertEvaluator
         foreach (var s in stats)
             if (string.IsNullOrEmpty(rule.Service) || s.ServiceName.Equals(rule.Service, StringComparison.OrdinalIgnoreCase))
                 all.Add(s);
-
-        double value = rule.TraceMetric switch
-        {
-            TraceMetricKind.ErrorRatePct => all.Count > 0 ? (double)all.Errors / all.Count * 100.0 : 0,
-            TraceMetricKind.SpanCount    => all.Count,
-            TraceMetricKind.P95Ms        => HistogramBuckets.Percentile(all.Buckets, 0.95),
-            TraceMetricKind.P99Ms        => HistogramBuckets.Percentile(all.Buckets, 0.99),
-            _                            => HistogramBuckets.Percentile(all.Buckets, 0.50),   // P50Ms
-        };
         return new AlertReading
         {
-            Values = [new AlertGroupValue(AlertGroup.None, value)], GroupsFound = 1, Road = AlertReadRoad.Stats,
+            Values = [new AlertGroupValue(AlertGroup.None, LegacyValue(rule, all))], GroupsFound = 1, Road = AlertReadRoad.Stats,
         };
     }
 
+    /// <summary>A rule saved before measures: its statistic, in its unit, from the spans or the statistics alike; an empty window 0, as it always was.</summary>
+    private static double LegacyValue(AlertRule rule, SpanFigures f) => rule.TraceMetric switch
+    {
+        TraceMetricKind.ErrorRatePct  => f.Count > 0 ? (double)f.Errors / f.Count * 100.0 : 0,
+        TraceMetricKind.SpanCount     => f.Count,
+        TraceMetricKind.AvgDurationMs => f.Count > 0 ? f.Measure(AlertMeasureKind.Avg) : 0,
+        TraceMetricKind.P95Ms         => HistogramBuckets.Percentile(f.Buckets, 0.95),
+        TraceMetricKind.P99Ms         => HistogramBuckets.Percentile(f.Buckets, 0.99),
+        _                             => HistogramBuckets.Percentile(f.Buckets, 0.50),   // P50Ms
+    };
+
     /// <summary>
     /// The span read of a trace rule, under the rule's budget. Null when the budget ran out: the
-    /// read is then abandoned whole — a span scan says how far it got only when it stops by itself
-    /// — and the check passes the rule by, as one with no search slot (<see cref="AlertReading.OutOfTime"/>).
+    /// read is then abandoned whole — a span scan says how far it got only when it stops by itself.
+    /// A rule the statistics can answer reads them instead (<paramref name="statsAfter"/>), and
+    /// nothing is said; any other rule is passed by, as one with no search slot
+    /// (<see cref="AlertReading.OutOfTime"/>), and the log says so.
     /// </summary>
     private async Task<SpanAggregation?> AggregateSpansAsync(
         AlertRule rule, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to,
-        IReadOnlyList<SpanGroupKey> keys, CancellationToken ct, bool preview)
+        IReadOnlyList<SpanGroupKey> keys, CancellationToken ct, bool preview, bool statsAfter)
     {
         var traces = _traces ?? throw new InvalidOperationException("No trace store to read spans from.");
         using var budget = StartRuleBudget(ct);
@@ -189,11 +249,11 @@ public sealed partial class AlertEvaluator
             // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
             return await TraceQLExecutor.AggregateAsync(
                 traces, predicate, from, to, keys,
-                spanLimit: MaxTraceSpans, groupLimit: MaxTraceSpans, ct: budget.Token).ConfigureAwait(false);
+                spanLimit: TraceSpanLimit, groupLimit: TraceSpanLimit, ct: budget.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            if (!preview) WarnOutOfTime(rule);
+            if (!preview && !statsAfter) WarnOutOfTime(rule);
             return null;
         }
     }
