@@ -258,7 +258,9 @@ public sealed partial class AlertEvaluator
         /// <summary>
         /// The first check of THIS process that looked for the group. A group restored after a
         /// restart was not looked for while the server was down: its absence is counted from here,
-        /// not from its last sighting before the restart (see <see cref="UnseenSince"/>).
+        /// not from its last sighting before the restart (see <see cref="UnseenSince"/>). Moved on
+        /// past the time no check could see the group in: a check that could not show it gone
+        /// (<see cref="HoldAbsence"/>), and the cycles that passed the rule by (<see cref="EvaluateGroups"/>).
         /// </summary>
         public DateTimeOffset? WatchedSince;
         /// <summary>Whether the last check had a value for it — false for a measure whose group held no event.</summary>
@@ -278,7 +280,9 @@ public sealed partial class AlertEvaluator
     /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
     /// that came before this process began looking — the first check that looked. A restart adds no
     /// time to a group's absence, as it adds none to a Pending rule's <c>For</c> (#94): the windows
-    /// nobody read are not windows the group was missing from.
+    /// nobody read are not windows the group was missing from. Nor do the cycles that passed the
+    /// rule by, nor a check that could not show it gone: they move the watch's start on
+    /// (<see cref="GroupState.WatchedSince"/>).
     /// </summary>
     private static DateTimeOffset UnseenSince(GroupState gs)
     {
@@ -448,8 +452,10 @@ public sealed partial class AlertEvaluator
     /// tracked group a partial read leaves with no value and keeps is counted
     /// (<see cref="GroupStep.Undecided"/>), and the rule's state says how many (<c>skipped: partial</c>).
     /// A read that cannot show a group gone — a sample no span of which can be as long as the
-    /// threshold, a log read cut short — adds no time to its absence (<see cref="HoldAbsence"/>): the
-    /// checks that could have seen it are the ones its absence is counted over.</item>
+    /// threshold, a log read cut short — adds no time to its absence (<see cref="HoldAbsence"/>), nor
+    /// do the cycles that passed the rule by since its last check, nor the time the server was down
+    /// (<see cref="UnseenSince"/>): the checks that could have seen it are the ones its absence is
+    /// counted over.</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
@@ -478,6 +484,18 @@ public sealed partial class AlertEvaluator
             if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
             rg.Groups.Remove(gs.Group.Id);
             step.Forgotten.Add(gs.Group.Id);
+        }
+        // The cycles that passed the rule by since its last check — its store not answering, no
+        // search slot, a span read out of its budget, a filter that no longer parses, a check that
+        // failed — saw nothing of its groups, and add no time to their absence, as the time the
+        // server was down adds none (UnseenSince): the stretch from the rule's last check to the
+        // cycle before this one moves every group's absence on, as HeldPastUnobservedTicks moves a
+        // Pending rule's start. Consecutive checks move nothing: the last check WAS the cycle before.
+        if (rg.EvaluatedAt != default && previousTick > rg.EvaluatedAt)
+        {
+            var passedBy = previousTick - rg.EvaluatedAt;
+            foreach (var gs in rg.Groups.Values)
+                if (gs.WatchedSince is not null) gs.WatchedSince = UnseenSince(gs) + passedBy;
         }
         rg.EvaluatedAt = now;
 

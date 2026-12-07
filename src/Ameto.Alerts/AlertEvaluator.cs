@@ -487,7 +487,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // loading without having reached everything on disk (#94) — because the store says
                 // so itself. Nothing about the rule changes: not its state, not its last value, not
                 // its evaluation time. A skipped tick is a tick that did not happen, so it adds
-                // nothing to a Pending rule's For either (see HeldPastUnobservedTicks).
+                // nothing to a Pending rule's For either (see HeldPastUnobservedTicks), nor to the
+                // absence of a split rule's groups (EvaluateGroups).
                 if (reading.Availability != QueryAvailability.Available)
                 {
                     WarnUnavailable(rule, reading.Availability);

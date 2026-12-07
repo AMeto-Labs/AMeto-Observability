@@ -861,6 +861,45 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(("/slow", $"no data since {_now:HH:mm} UTC"), (closed.Label, closed.Note));
     }
 
+    /// <summary>
+    /// The checks a store that does not answer passes a rule by add no time to a group's absence, as
+    /// the time the server was down adds none: seen at 0, the span store loading from 5 to 19, an
+    /// empty window read whole at 20 — one minute of checks that could see it, not twenty: kept;
+    /// nineteen at 38 — kept; twenty at 39 — gone, "no data since" its last sighting. Counted, the
+    /// run closed it at 20, the first check after it.
+    /// </summary>
+    [Fact]
+    public async Task Checks_a_store_that_does_not_answer_passes_a_rule_by_add_no_time_to_a_groups_absence()
+    {
+        var store = new Unanswering(_traces);
+        var ev = NewEvaluator(traces: store, spans: _traces);
+        _more.Add(ev);
+        Spans(3, name: "GET /slow", durationMs: 200_000, attrs: [("http.route", "/slow")], agoMs: 300_000);
+        TraceRule("slow", "{ name = \"GET /slow\" }", AlertMeasureKind.Max, 100_000, groupBy: [".http.route"], perGroup: true);
+        AlertStateSnapshot Of() => ev.GetStates().Single(s => s.RuleId == "slow");
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal("/slow", Assert.Single(Assert.Single(_sent).Groups).Label);
+        _sent.Clear();
+
+        store.Availability = QueryAvailability.Loading;    // each check passes the rule by
+        foreach (int m in new[] { 5, 10, 15, 19 })
+            await ev.EvaluateOnceAsync(_now.AddMinutes(m));
+        Assert.Equal(new AlertSkip("loading", _now.AddMinutes(5)), Of().Skipped);
+        store.Availability = QueryAvailability.Available;
+
+        await ev.EvaluateOnceAsync(_now.AddMinutes(20));   // an empty window read whole: one minute
+        Assert.Null(Of().Skipped);
+        Assert.Empty(_sent);
+        await ev.EvaluateOnceAsync(_now.AddMinutes(38));   // nineteen
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, Assert.Single(Of().Groups!, g => g.Label == "/slow").State);
+
+        await ev.EvaluateOnceAsync(_now.AddMinutes(39));   // twenty
+        var closed = Assert.Single(Assert.Single(_sent).Groups);
+        Assert.Equal(("/slow", $"no data since {_now:HH:mm} UTC"), (closed.Label, closed.Note));
+    }
+
     [Fact]
     public async Task A_partial_read_that_decides_some_groups_and_not_others_says_how_many_it_left()
     {
@@ -1745,6 +1784,15 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     {
         public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<ServiceSegmentStats>>(stats);
+    }
+
+    /// <summary>The span store's statistics, its availability what the test sets: a store that does not answer.</summary>
+    private sealed class Unanswering(ITraceStatsProvider store) : ITraceStatsProvider
+    {
+        public QueryAvailability Availability { get; set; } = QueryAvailability.Available;
+
+        public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
+            => store.GetAggregateStatsAsync(from, to, ct);
     }
 
     /// <summary>

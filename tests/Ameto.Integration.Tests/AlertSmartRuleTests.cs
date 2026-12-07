@@ -704,6 +704,54 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Checks that pass a rule by — no search slot here; a store that does not answer, a span read
+    /// out of its budget, a filter that no longer parses and a check that failed pass it by the same
+    /// way — add no time to a group's absence, as the time the server was down adds none. Seen at 1
+    /// and at 4, passed by from 6 to 14, read whole at 15: one minute of checks that could see it, not
+    /// eleven — kept; nine at 23 — kept; ten at 24 — gone, "no data since" its last sighting. Counted,
+    /// the run closed it at 15, the first check after it; moved on from the first sighting, at 23;
+    /// held for the check at 15 too, it was still kept at 24.
+    /// </summary>
+    [Fact]
+    public async Task Checks_that_pass_a_rule_by_add_no_time_to_a_groups_absence()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        Write(_t0.AddMinutes(3), "payments", LogLevel.Information, 900);
+        var gate = new CountingGate(grant: true);
+        var ev = NewEvaluator(gate);
+        _more.Add(ev);
+        var rule = Save(SplitRule("passed-by", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        AlertStateSnapshot State() => ev.GetStates().Single(s => s.RuleId == rule.Id);
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        Assert.Equal(AlertState.Firing, GroupsOf(State())["payments"].State);
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(4));   // seen for the last time
+        _sent.Clear();
+
+        gate.Grant = false;                                // no slot: each check passes the rule by
+        foreach (int m in new[] { 6, 9, 12, 14 })
+            await ev.EvaluateOnceAsync(_t0.AddMinutes(m));
+        Assert.Equal(new AlertSkip("busy", _t0.AddMinutes(6)), State().Skipped);
+        gate.Grant = true;
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(15));   // read whole: one minute
+        Assert.Null(State().Skipped);
+        Assert.Empty(_sent);
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(23));   // nine
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, GroupsOf(State())["payments"].State);
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(24));   // ten
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(4):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
+    /// <summary>
     /// A quiet count group — Ok, and no longer in the window — is forgotten a day after it was last
     /// seen, the reads cut short in that day counted: a log count's absence is a 0 that a whole read
     /// decides, not an absence a read cut short could hide (CanGoUnseen), so such a read does not hold
@@ -1037,6 +1085,37 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         var group = Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
         Assert.Equal((id, AlertState.Firing), (group.Id, group.State));
+    }
+
+    /// <summary>
+    /// A restart between a first write that failed and the next one: no row stands for the group, so
+    /// nothing closes it "rule changed". The restarted server takes it in as it reads it — under the
+    /// id of its whole key, firing again, as any group whose state was never written is (its trigger
+    /// goes again, as in 42f09136) — and writes its row with the whole key.
+    /// </summary>
+    [Fact]
+    public async Task A_restart_after_a_failed_first_write_takes_the_group_in_again_under_its_id()
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule("first-write-restart", 3));
+        string id = IdBefore(service);
+
+        RenameGroupTable("alert_group_state", "alert_group_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // it fires; its row cannot be written
+        RenameGroupTable("alert_group_state_away", "alert_group_state");
+        Assert.Equal(id, Assert.Single(Assert.Single(_sent).Groups).Id);
+        _sent.Clear();
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var again = Assert.Single(_sent);
+        var g = Assert.Single(again.Groups);
+        Assert.Equal((AlertState.Firing, id, (string?)null), (again.State, g.Id, g.Note));
+        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        Assert.Equal((id, AlertState.Firing), (row.GroupId, row.State));
+        Assert.Equal(new[] { service }, row.Key);
     }
 
     /// <summary>
