@@ -358,9 +358,9 @@ export class RuleEditorComponent implements MayLeave {
     return this.draft().filter.trim();
   });
   /**
-   * A metric rule's query as the Metrics page shows it, and the page's own address for it — none
-   * while the label filter holds a pair that page cannot hold as the rule reads it
-   * (labelsUnwritable): it would open another query.
+   * A metric rule's query as the Metrics page shows it, and the page's own address for it. The editor
+   * links to that address only while the label filter holds no pair the Metrics page cannot hold as
+   * the rule reads it (labelsUnwritable): with one, the link would open another query.
    */
   readonly metricsQuery = computed(() => this.isMetric() && this.draft().metric.trim() ? metricQueryText(this.draft()) : null);
   readonly metricsParams = computed(() => {
