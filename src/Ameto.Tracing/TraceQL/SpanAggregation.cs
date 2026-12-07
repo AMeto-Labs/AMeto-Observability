@@ -6,8 +6,13 @@ namespace Ameto.Tracing.TraceQL;
 
 public static partial class TraceQLExecutor
 {
-    /// <summary>The most spans one <see cref="AggregateAsync"/> reads: a larger limit is taken down to it.</summary>
-    public const int MaxAggregateSpans = 20_000;
+    /// <summary>
+    /// The most spans one <see cref="AggregateAsync"/> reads: as many as a search on the Traces page
+    /// reads at most — its 1 000 traces × 10, the memory one request is known to hold (see
+    /// <see cref="ExecuteAsync(ITraceProvider, SpanPredicate, DateTimeOffset, DateTimeOffset, int, CancellationToken)"/>).
+    /// A larger limit is taken down to it.
+    /// </summary>
+    public const int MaxAggregateSpans = 10_000;
 
     /// <summary>The most keys one <see cref="AggregateAsync"/> groups by.</summary>
     public const int MaxAggregateKeys = 4;
@@ -31,15 +36,27 @@ public static partial class TraceQLExecutor
     /// <c>AttributePredicate</c> formats them (<see cref="SpanAttributeBlob.InvariantText"/>). Nothing is
     /// allocated per span but a new group.</para>
     ///
+    /// <para><b>A service in any case is one group</b>, as the engine reads a service everywhere —
+    /// <c>service = "x"</c> (<see cref="ServicePredicate"/>), the per-service statistics, the graph — so
+    /// a rule split by service finds the same groups whether it reads the spans or the statistics. The
+    /// group is named by the least of its spellings met, in ordinal order: one of the service's own
+    /// spellings, and the same from one call to the next while the window holds the same ones. The
+    /// name and the attributes are grouped by their exact text: they are data, told apart as
+    /// written.</para>
+    ///
     /// <para><b>The largest groups.</b> Every group the read meets is kept until the end — there are
     /// no more of them than spans read — and the <paramref name="groupLimit"/> with the most spans are
-    /// returned, so a group first met late is not lost to the early ones.</para>
+    /// returned, so a group first met late is not lost to the early ones. A caller that needs the
+    /// smallest — the worst groups of a rule that fires below its threshold — passes a group limit no
+    /// smaller than the span limit, which drops none, and picks them itself.</para>
     /// </summary>
     /// <param name="groupBy">Up to <see cref="MaxAggregateKeys"/> keys; none for one group of every matching span.</param>
     /// <param name="spanLimit">The most spans read, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>
     /// <param name="groupLimit">The most groups returned (at least 1); <see cref="SpanAggregation.GroupsFound"/> says how many there were.</param>
     /// <param name="ct">The caller's time budget. Cancelled, the read throws <see cref="OperationCanceledException"/>
-    /// and answers nothing: the scan says where it stopped only when it stops by itself.</param>
+    /// and answers nothing — not a floor, as a log count cut short is: the scan keeps the window's newest
+    /// spans in a bounded heap and hands them over only once it has read every block, so before then
+    /// there is no newest part to speak for.</param>
     public static async Task<SpanAggregation> AggregateAsync(
         ITraceProvider              provider,
         SpanPredicate               predicate,
@@ -110,6 +127,14 @@ internal sealed class SpanGroupFolder : IDisposable
     /// <summary>For each of <see cref="_keys"/>, its place in <see cref="_attrKeys"/>; -1 for a field.</summary>
     private readonly int[] _attrRank;
     private readonly SpanAttrValue[] _slots;
+    /// <summary>
+    /// Each spelling of a service met, to the spelling its groups are keyed by — the first met in any
+    /// case, as the engine compares a service (<see cref="StringComparer.OrdinalIgnoreCase"/>). Null when
+    /// no key is the service.
+    /// </summary>
+    private readonly Dictionary<string, string>? _serviceKeyedAs;
+    /// <summary>For each spelling groups are keyed by, the least spelling of that service met, in ordinal order: the name they are given.</summary>
+    private readonly Dictionary<string, string>? _serviceNamedAs;
     private readonly Dictionary<string, SpanGroupStats> _groups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SpanGroupStats>.AlternateLookup<ReadOnlySpan<char>> _lookup;
     private char[] _buf = ArrayPool<char>.Shared.Rent(256);
@@ -132,6 +157,11 @@ internal sealed class SpanGroupFolder : IDisposable
         _attrKeys = [.. attrs];
         _slots    = new SpanAttrValue[_attrKeys.Length];
         _lookup   = _groups.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (Array.Exists(_keys, static k => k.Field == SpanGroupField.Service))
+        {
+            _serviceKeyedAs = new(StringComparer.OrdinalIgnoreCase);
+            _serviceNamedAs = new(StringComparer.Ordinal);
+        }
     }
 
     public int GroupCount => _groups.Count;
@@ -157,7 +187,7 @@ internal sealed class SpanGroupFolder : IDisposable
         g.TotalDurationNanos += d;
     }
 
-    /// <summary>The <paramref name="limit"/> groups with the most spans, ties by key.</summary>
+    /// <summary>The <paramref name="limit"/> groups with the most spans, ties by key, each service part named by <see cref="_serviceNamedAs"/>.</summary>
     public IReadOnlyList<SpanGroupStats> Largest(int limit)
     {
         var all = new List<KeyValuePair<string, SpanGroupStats>>(_groups);
@@ -168,8 +198,23 @@ internal sealed class SpanGroupFolder : IDisposable
         });
         int n = Math.Min(limit, all.Count);
         var result = new SpanGroupStats[n];
-        for (int i = 0; i < n; i++) result[i] = all[i].Value;
+        for (int i = 0; i < n; i++)
+        {
+            var g = all[i].Value;
+            if (_serviceNamedAs is not null) NameServices(g);
+            result[i] = g;
+        }
         return result;
+    }
+
+    /// <summary>A group's service parts, keyed by the first spelling met, renamed to the least one met.</summary>
+    private void NameServices(SpanGroupStats g)
+    {
+        for (int k = 0; k < _keys.Length; k++)
+        {
+            if (_keys[k].Field != SpanGroupField.Service || g.Key[k] is not { Kind: SpanKeyKind.Value, Text: { } keyed }) continue;
+            if (_serviceNamedAs!.TryGetValue(keyed, out var name) && !string.Equals(name, keyed, StringComparison.Ordinal)) g.Rename(k, name);
+        }
     }
 
     public void Dispose()
@@ -197,7 +242,7 @@ internal sealed class SpanGroupFolder : IDisposable
     {
         switch (_keys[i].Field)
         {
-            case SpanGroupField.Service: WriteValue(s.ServiceName); break;
+            case SpanGroupField.Service: WriteValue(KeyedService(s.ServiceName)); break;
             case SpanGroupField.Name:    WriteValue(s.Name);        break;
             case SpanGroupField.Kind:    WriteValue(KindText(s.Kind));     break;
             case SpanGroupField.Status:  WriteValue(StatusText(s.Status)); break;
@@ -210,6 +255,25 @@ internal sealed class SpanGroupFolder : IDisposable
                 AttributePart(s, i, walked);
                 break;
         }
+    }
+
+    /// <summary>
+    /// The spelling a span's service is keyed by — the first met of it in any case — noting a spelling
+    /// that would name its groups before the one they have. Nothing is allocated for a spelling met
+    /// before: the lookups take the span's own string.
+    /// </summary>
+    private string KeyedService(string service)
+    {
+        if (!_serviceKeyedAs!.TryGetValue(service, out var keyed))
+        {
+            _serviceKeyedAs.Add(service, service);
+            _serviceNamedAs![service] = service;
+            return service;
+        }
+        if (!string.Equals(service, keyed, StringComparison.Ordinal)
+            && string.CompareOrdinal(service, _serviceNamedAs![keyed]) < 0)
+            _serviceNamedAs[keyed] = service;
+        return keyed;
     }
 
     private void AttributePart(SpanRecord s, int i, bool walked)
@@ -482,10 +546,17 @@ public readonly record struct SpanKeyPart(SpanKeyKind Kind, string? Text);
 /// <summary>One group of a span aggregation: its key and the matching spans' figures.</summary>
 public sealed class SpanGroupStats
 {
-    internal SpanGroupStats(SpanKeyPart[] key) => Key = key;
+    private readonly SpanKeyPart[] _key;
 
-    /// <summary>One part per group key, in the keys' order; empty when the aggregation has no keys.</summary>
-    public IReadOnlyList<SpanKeyPart> Key { get; }
+    internal SpanGroupStats(SpanKeyPart[] key) => _key = key;
+
+    /// <summary>
+    /// One part per group key, in the keys' order; empty when the aggregation has no keys. A service
+    /// part is the least of the service's spellings met, in ordinal order (<see cref="TraceQLExecutor.AggregateAsync"/>).
+    /// </summary>
+    public IReadOnlyList<SpanKeyPart> Key => _key;
+
+    internal void Rename(int part, string text) => _key[part] = _key[part] with { Text = text };
 
     /// <summary>The matching spans of the group.</summary>
     public long   Count              { get; internal set; }

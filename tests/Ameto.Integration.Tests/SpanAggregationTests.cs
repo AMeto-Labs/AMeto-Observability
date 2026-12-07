@@ -188,6 +188,64 @@ public sealed class SpanAggregationTests
         Assert.Equal(expected, g.Buckets);
     }
 
+    /// <summary>
+    /// A service in any case is one group, as the engine compares a service; the group is named by the
+    /// least of its spellings met, in ordinal order — the same name whichever spelling is met first.
+    /// </summary>
+    [Fact]
+    public async Task A_service_in_any_case_is_one_group_named_by_the_least_of_its_spellings()
+    {
+        var spans = new[]
+        {
+            Span(1, service: "checkout"),
+            Span(2, service: "Checkout"),
+            Span(3, service: "billing"),
+            Span(4, service: "CHECKOUT", name: "pay"),
+            Span(5, service: "checkout", name: "pay"),
+        };
+
+        var agg = await Aggregate(spans, "{}", ["service"]);
+        Assert.Equal(2, agg.GroupsFound);
+        Assert.Equal(new[] { "V:CHECKOUT" }, Parts(agg.Groups[0]));
+        Assert.Equal(4, agg.Groups[0].Count);
+        Assert.Equal(new[] { "V:billing" }, Parts(agg.Groups[1]));
+
+        var reversed = await Aggregate([.. Enumerable.Reverse(spans)], "{}", ["service"]);
+        Assert.Equal(new[] { "V:CHECKOUT" }, Parts(reversed.Groups[0]));
+
+        // With another key: the service folds, the name keeps its groups.
+        var byBoth = await Aggregate(spans, "{}", ["name", "service"]);
+        Assert.Equal(
+            new[] { "V:op|V:CHECKOUT", "V:op|V:billing", "V:pay|V:CHECKOUT" },
+            byBoth.Groups.Select(g => string.Join("|", Parts(g))).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    /// <summary>The name and the attributes are data: grouped by their exact text, not folded as the service is.</summary>
+    [Fact]
+    public async Task The_name_and_an_attribute_are_grouped_by_their_exact_text()
+    {
+        var spans = new[]
+        {
+            Span(1, name: "GET /pay", attrs: [("route", "/pay")]),
+            Span(2, name: "get /pay", attrs: [("route", "/PAY")]),
+        };
+        Assert.Equal(2, (await Aggregate(spans, "{}", ["name"])).GroupsFound);
+        Assert.Equal(2, (await Aggregate(spans, "{}", [".route"])).GroupsFound);
+    }
+
+    /// <summary>The most spans a call reads is what a search on the Traces page reads: 10 000, whatever the limit asked.</summary>
+    [Fact]
+    public async Task A_span_limit_above_ten_thousand_reads_ten_thousand()
+    {
+        Assert.Equal(10_000, TraceQLExecutor.MaxAggregateSpans);
+        var spans = Enumerable.Range(1, 10_001).Select(i => Span(i)).ToArray();
+
+        var agg = await Aggregate(spans, "{}", [], spanLimit: 50_000);
+
+        Assert.True(agg.Truncated);
+        Assert.Equal(10_000, agg.SpansRead);
+    }
+
     [Fact]
     public async Task A_read_that_stops_at_its_limit_says_so_and_how_many_spans_it_read()
     {
@@ -239,13 +297,15 @@ public sealed class SpanAggregationTests
     /// <summary>
     /// Nothing is allocated for a span folded into a group already met: ten times the spans, the
     /// same few groups, the same allocation. Each span carries its key as an attribute, so the key
-    /// is read from its bytes every time.
+    /// is read from its bytes every time, and its service in one of two spellings, so every other
+    /// span's service is folded into the group of the first.
     /// </summary>
     [Fact]
     public void Folding_a_span_into_a_group_it_has_met_allocates_nothing()
     {
-        var few  = Enumerable.Range(1, 1_000).Select(i => Span(i, attrs: [("route", "/r" + (i % 3))])).ToArray();
-        var many = Enumerable.Range(1, 10_000).Select(i => Span(i, attrs: [("route", "/r" + (i % 3))])).ToArray();
+        static SpanRecord Keyed(int i) => Span(i, service: i % 2 == 0 ? "svc" : "SVC", attrs: [("route", "/r" + (i % 3))]);
+        var few  = Enumerable.Range(1, 1_000).Select(Keyed).ToArray();
+        var many = Enumerable.Range(1, 10_000).Select(Keyed).ToArray();
         var keys = new[] { SpanGroupKey.Parse("service"), SpanGroupKey.Parse(".route") };
         var predicate = TraceQLParser.Parse("{ .route != \"/none\" }");
 

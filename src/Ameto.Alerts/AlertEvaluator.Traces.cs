@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
-using Ameto.Query.Filtering;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.TraceQL;
 
@@ -183,8 +182,12 @@ public sealed partial class AlertEvaluator
         using var budget = StartRuleBudget(ct);
         try
         {
+            // The group limit is the span limit, so no group is dropped: the engine keeps the largest,
+            // and a rule that fires below its threshold has its smallest for its worst. The worst are
+            // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
             return await TraceQLExecutor.AggregateAsync(
-                traces, predicate, from, to, keys, MaxTraceSpans, AggregationParser.MaxGroups, budget.Token).ConfigureAwait(false);
+                traces, predicate, from, to, keys,
+                spanLimit: MaxTraceSpans, groupLimit: MaxTraceSpans, ct: budget.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

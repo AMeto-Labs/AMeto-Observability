@@ -323,6 +323,52 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal("last(http_latency)", (await Sent(Metric("median"))).Measure);
     }
 
+    /// <summary>
+    /// A rule that fires below its threshold has its smallest groups for its worst: the span read
+    /// drops none of them — its group limit is its span limit — and the rule picks the worst itself.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_that_fires_below_its_threshold_finds_its_smallest_group()
+    {
+        Spans(5, attrs: [("http.route", "/pay")]);
+        Spans(3, attrs: [("http.route", "/cart")]);
+        Spans(1, attrs: [("http.route", "/rare")]);
+        TraceRule("below", "{}", AlertMeasureKind.Count, 2, groupBy: [".http.route"], perGroup: true, cmp: AlertComparator.LessThan);
+        var worst = TraceRule("below-worst", "{}", AlertMeasureKind.Count, 2, groupBy: [".http.route"], cmp: AlertComparator.LessThan);
+
+        await Check();
+
+        var fired = Assert.Single(_sent, f => f.Rule.Id == "below");
+        Assert.Equal("/rare", Assert.Single(fired.Groups).Label);
+        Assert.Equal(1, fired.Value);
+        Assert.Equal(1, ValueOf(worst, await Read(worst)));
+    }
+
+    /// <summary>
+    /// A service in any case is one group on either road — the statistics key it so, and so does the
+    /// span read — so a rule split by service finds the same groups whether its filter sends it to
+    /// the spans or not. The span read names it by the least of its spellings, in ordinal order.
+    /// </summary>
+    [Fact]
+    public async Task A_service_in_two_spellings_is_one_group_on_either_road()
+    {
+        Spans(4, service: "checkout", attrs: [("tenant", "a")]);
+        Spans(2, service: "Checkout", attrs: [("tenant", "a")]);
+        Spans(3, service: "billing",  attrs: [("tenant", "a")]);
+
+        var stats = await Read(TraceRule("by-service-stats", "{}", AlertMeasureKind.Count, 1, groupBy: ["service"], perGroup: true));
+        var spans = await Read(TraceRule("by-service-spans", "{ .tenant = \"a\" }", AlertMeasureKind.Count, 1, groupBy: ["service"], perGroup: true));
+
+        Assert.Equal(AlertReadRoad.Stats, stats.Road);
+        Assert.Equal(AlertReadRoad.Spans, spans.Road);
+        static string[] Groups(AlertReading r) =>
+            [.. r.Values.Select(v => $"{v.Group.Label.ToLowerInvariant()}={v.Value}").Order(StringComparer.Ordinal)];
+        Assert.Equal(new[] { "billing=3", "checkout=6" }, Groups(stats));
+        Assert.Equal(Groups(stats), Groups(spans));
+        Assert.Equal(2, spans.GroupsFound);
+        Assert.Equal("Checkout", spans.Values.Single(v => v.Value == 6).Group.Label);
+    }
+
     // ── Rules saved before measures existed ─────────────────────────────────────
 
     [Fact]
