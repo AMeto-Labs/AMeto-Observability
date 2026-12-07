@@ -282,30 +282,43 @@ public sealed class McpStore
     // ── Field rules ───────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Adds a rule, or replaces the one with <paramref name="id"/> — whole, as the request
-    /// describes it. Null <paramref name="signals"/> is <see cref="McpMaskRule.DefaultSignals"/>,
-    /// for a new rule and a replaced one alike; a rule on <see cref="McpMaskRule.SpanName"/>
-    /// applies to traces whatever it is given.
+    /// Adds a rule, or replaces the one with <paramref name="id"/> as the request describes it. A
+    /// rule on <see cref="McpMaskRule.SpanName"/> applies to traces whatever it is given. Null
+    /// <paramref name="signals"/> is <see cref="McpMaskRule.DefaultSignals"/> for a new rule and for
+    /// one given a new action; a rule replaced with its own action keeps its own signals — the
+    /// default of its kind would make a <c>keep</c> for traces a <c>keep</c> for logs, and show a
+    /// log property of that name in Strict mode.
     /// </summary>
     public McpMaskRule UpsertRule(string? id, string field, IReadOnlyList<string>? services, MaskAction action, McpSignals? signals = null)
     {
         action = Enum.IsDefined(action) ? action : MaskAction.Hash;
-        var rule = new McpMaskRule
-        {
-            Id       = string.IsNullOrEmpty(id) ? Guid.NewGuid().ToString("N") : id,
-            Field    = field.Trim(),
-            Services = Distinct(services),
-            Action   = action,
-            Signals  = McpMaskRule.IsSpanName(field) ? McpSignals.Traces
-                     : (signals ?? McpMaskRule.DefaultSignals(action, field)) & McpSignals.All,
-        };
-        if (rule.Signals == McpSignals.None) rule = rule with { Signals = McpMaskRule.DefaultSignals(action, field) };
         lock (_gate)
         {
+            var before = string.IsNullOrEmpty(id) ? null : _snapshot.Rules.FirstOrDefault(r => r.Id == id);
+            var rule = new McpMaskRule
+            {
+                Id       = string.IsNullOrEmpty(id) ? Guid.NewGuid().ToString("N") : id,
+                Field    = field.Trim(),
+                Services = Distinct(services),
+                Action   = action,
+                Signals  = SignalsOf(field, action, signals, before),
+            };
             Atomically(() => WriteRule(rule));
             _snapshot = Load();
+            return rule;
         }
-        return rule;
+    }
+
+    /// <summary>The signals a rule is saved with: see <see cref="UpsertRule"/>.</summary>
+    private static McpSignals SignalsOf(string field, MaskAction action, McpSignals? asked, McpMaskRule? before)
+    {
+        if (McpMaskRule.IsSpanName(field)) return McpSignals.Traces;
+        // A rule on the span's name had its signals by its field, not by choice: they are not its own to keep.
+        var signals = asked ?? (before is not null && before.Action == action && !McpMaskRule.IsSpanName(before.Field)
+            ? before.Signals
+            : McpMaskRule.DefaultSignals(action, field));
+        signals &= McpSignals.All;
+        return signals == McpSignals.None ? McpMaskRule.DefaultSignals(action, field) : signals;
     }
 
     public bool DeleteRule(string id)

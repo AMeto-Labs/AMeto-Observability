@@ -68,19 +68,32 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         var nameForLogs = await PostRuleAsync(admin, new { field = "@name", action = "hash", signals = new[] { "logs", "traces" } }, HttpStatusCode.BadRequest);
         Assert.Contains("applies to traces only", nameForLogs.GetProperty("error").GetString());
 
-        // A PUT replaces the rule whole: one without signals gets those of its kind again.
+        // A PUT without signals keeps the rule's own while its action stays — a keep for traces
+        // saved again must not become a keep for logs — and gives those of the new kind when the
+        // action changes.
         string id = forTraces.GetProperty("id").GetString()!;
-        using (var put = await admin.PutAsJsonAsync($"/api/mcp/rules/{id}", new { field = "settings.traced", action = "hash" }))
+        async Task<string[]> PutAsync(object rule)
         {
+            using var put = await admin.PutAsJsonAsync($"/api/mcp/rules/{id}", rule);
             Assert.Equal(HttpStatusCode.OK, put.StatusCode);
-            Assert.Equal(["logs", "traces", "metrics"], Signals(await put.Content.ReadFromJsonAsync<JsonElement>()));
+            return Signals(await put.Content.ReadFromJsonAsync<JsonElement>());
         }
-        using (var put = await admin.PutAsJsonAsync($"/api/mcp/rules/{id}", new { field = "settings.traced", action = "keep" }))
-            Assert.Equal(["logs"], Signals(await put.Content.ReadFromJsonAsync<JsonElement>()));
+        Assert.Equal(["traces", "metrics"],         await PutAsync(new { field = "settings.traced", action = "keep" }));
+        Assert.Equal(["traces", "metrics"],         await PutAsync(new { field = "settings.traced.renamed", action = "keep" }));
+        Assert.Equal(["logs", "traces", "metrics"], await PutAsync(new { field = "settings.traced", action = "hash" }));
+        Assert.Equal(["logs"],                       await PutAsync(new { field = "settings.traced", action = "keep" }));
+        Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep", signals = new[] { "traces" } }));
+        Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep" }));
+
+        // A rule on the span's name has traces by its field, not by choice: moved to another
+        // field, it gets the signals of its kind.
+        Assert.Equal(["traces"], await PutAsync(new { field = "@name", action = "keep" }));
+        Assert.Equal(["logs"],   await PutAsync(new { field = "settings.traced", action = "keep" }));
+        Assert.Equal(["traces"], await PutAsync(new { field = "settings.traced", action = "keep", signals = new[] { "traces" } }));
 
         var listed = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/rules")).EnumerateArray()
                                                                                 .Single(r => r.GetProperty("id").GetString() == id);
-        Assert.Equal(["logs"], Signals(listed));
+        Assert.Equal(["traces"], Signals(listed));
     }
 
     [Fact]

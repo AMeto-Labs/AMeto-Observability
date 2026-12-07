@@ -98,6 +98,16 @@ internal sealed class McpToolHost(
         && !settings.DisabledTools.Contains(tool.Name, StringComparer.Ordinal);
 
     /// <summary>
+    /// The published tool <paramref name="profile"/> was granted under <paramref name="name"/>, if
+    /// any. It wins over a built-in tool of the same name: a tool saved before a later build gave
+    /// its name to a built-in one (as the trace tools' names were given) was there first, and the
+    /// clients of the profiles granted it know it by that name. Such a profile is not offered the
+    /// built-in tool, so its list never holds one name twice, and a call runs the tool the list showed.
+    /// </summary>
+    internal static McpPublishedTool? PublishedUnder(string name, McpProfile profile, McpSnapshot snapshot) =>
+        snapshot.FindTool(name) is { } tool && tool.OfferedTo(profile) ? tool : null;
+
+    /// <summary>
     /// The tools a profile is offered, in the order they are listed: the built-in ones it has
     /// switched on, then the published ones it was granted. Built from the database rows as they
     /// are at this moment — which is all there is to a tool being "created dynamically".
@@ -105,7 +115,8 @@ internal sealed class McpToolHost(
     internal static IEnumerable<ToolDefinition> Offered(McpProfile profile, McpSnapshot snapshot, McpSignals kept)
     {
         foreach (var tool in BuiltInTools.All)
-            if (OffersBuiltIn(profile, tool, snapshot.Settings, kept)) yield return tool;
+            if (OffersBuiltIn(profile, tool, snapshot.Settings, kept) && PublishedUnder(tool.Name, profile, snapshot) is null)
+                yield return tool;
 
         foreach (var tool in snapshot.Tools)
             if (tool.OfferedTo(profile))
@@ -153,12 +164,12 @@ internal sealed class McpToolHost(
         long started = Stopwatch.GetTimestamp();
         var  now     = DateTimeOffset.UtcNow;
 
-        // A name is a built-in tool the profile has switched on, or a published one it was granted.
-        var builtIn   = BuiltInTools.Find(name);
-        var published = builtIn is null ? snapshot.FindTool(name) : null;
-        bool offered  = builtIn is not null
-            ? OffersBuiltIn(profile, builtIn, snapshot.Settings, Kept)
-            : published?.OfferedTo(profile) == true;
+        // A name is a published tool the profile was granted, or else a built-in one it has
+        // switched on: the tool a call runs is the one its list showed under that name.
+        var published = PublishedUnder(name, profile, snapshot);
+        var builtIn   = published is null ? BuiltInTools.Find(name) : null;
+        bool offered  = published is not null
+                     || builtIn is not null && OffersBuiltIn(profile, builtIn, snapshot.Settings, Kept);
 
         // The signal the call reads. A published tool is a saved log filter, and a name nobody
         // has is recorded with the logs, where every call was before there were other signals.

@@ -200,8 +200,9 @@ internal static class McpAdminEndpointMapper
         // ── Field rules ───────────────────────────────────────────────────────
         read.MapGet("/rules", (McpStore store) => Results.Ok(store.Current.Rules.Select(RuleDto)));
 
-        // A rule without `signals` gets McpMaskRule.DefaultSignals — on PUT as on POST, since PUT
-        // replaces the rule whole: a hiding rule can only widen by it, a keep only narrow.
+        // A new rule without `signals` gets McpMaskRule.DefaultSignals; a PUT without them keeps the
+        // rule's own while its action stays, and gives those of the new kind when it changes — a
+        // keep for traces saved again must not become a keep for logs (McpStore.UpsertRule).
         write.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
             ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
@@ -578,6 +579,9 @@ internal static class McpAdminEndpointMapper
         order                = t.OldestFirst ? "oldest" : "newest",
         published            = t.Published,
         profiles             = t.Profiles,
+        // Saved under a name a built-in tool has had since: a profile granted this tool is
+        // offered it, and not the built-in one (McpToolHost.PublishedUnder).
+        sharesBuiltInName    = BuiltInTools.Find(t.Name) is not null,
         createdBy            = t.CreatedBy,
         createdAt            = t.CreatedAt.ToString("O", CultureInfo.InvariantCulture),
         updatedAt            = t.UpdatedAt.ToString("O", CultureInfo.InvariantCulture),
@@ -963,8 +967,13 @@ internal static class McpAdminEndpointMapper
                 try { predicate = TraceQLParser.Parse(text); }
                 catch (TraceQLException e) { return Invalid($"Invalid TraceQL: {e.Message}", "query"); }
             }
-            // A span the profile's answers could hold: one of its services.
-            if (profile is not null) predicate = TraceGuard.Compose(predicate, profile, service: null);
+            // A span the profile's answers could hold: one of its services. A query on a service it
+            // does not see selects nothing, and is answered so without a read, as a search is.
+            if (profile is not null)
+            {
+                predicate = TraceGuard.Compose(predicate, profile, service: null);
+                if (TraceGuard.AsksForAnUnseenService(predicate, profile)) predicate = null;
+            }
         }
 
         using var deadline = Deadline(gate, ctx.RequestAborted);

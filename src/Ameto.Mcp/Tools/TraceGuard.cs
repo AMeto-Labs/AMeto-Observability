@@ -32,6 +32,13 @@ internal static class TraceGuard
     /// <summary>A filter judged: the predicate to run, or why it may not run.</summary>
     internal sealed record Prepared(SpanPredicate? Predicate, string? Error, RefusalKind Kind = RefusalKind.None)
     {
+        /// <summary>
+        /// The filter asks for a service the profile does not see, so beside the scope it selects
+        /// no span (<see cref="AsksForAnUnseenService"/>). The answer is "none", given without a
+        /// read of the store: the same words, and the same time, as for a service that is not there.
+        /// </summary>
+        public bool SelectsNothing { get; init; }
+
         public static Prepared Unreadable(string error) => new(null, error, RefusalKind.Input);
         public static Prepared Hidden(string error)     => new(null, error, RefusalKind.Masking);
     }
@@ -85,23 +92,41 @@ internal static class TraceGuard
         }
 
         var judge = new Judge(policy, vault, profile.Services);
-        return judge.Visit(written) is { } judged
-            ? new Prepared(Compose(judged, profile, service), null)
-            : judge.Refusal!;
+        if (judge.Visit(written) is not { } judged) return judge.Refusal!;
+        var predicate = Compose(judged, profile, service);
+        return new Prepared(predicate, null) { SelectsNothing = AsksForAnUnseenService(predicate, profile) };
     }
 
     /// <summary>
-    /// The predicate that runs: the judged filter, the service the call named, and the profile's
-    /// scope — its services, or, for a profile that sees every service, everything but the AI's
-    /// own audit trail. One chain of <c>&amp;&amp;</c> leaning left, so the filter's own conditions
-    /// come first where the engine takes its search hints from.
+    /// The predicate that runs: the service the call named, the profile's scope — its services, or,
+    /// for a profile that sees every service, everything but the AI's own audit trail — and the
+    /// judged filter, one chain of <c>&amp;&amp;</c> in that order. The engine takes its search hint
+    /// from the first <c>service =</c> of the chain, so the hint is the call's own service or the
+    /// scope's (a profile of one service is read through that service's index by construction), and
+    /// never one the filter names: <c>{ service = "B" }</c> first would have the engine scan B for a
+    /// profile that does not see it, and B's spans would decide how long the search took and where
+    /// its cursor stopped.
     /// </summary>
     public static SpanPredicate Compose(SpanPredicate filter, McpProfile profile, string? service)
     {
-        SpanPredicate node = filter;
-        if (service is not null) node = new AndPredicate(node, new ServicePredicate(TraceQLOp.Eq, service));
-        return new AndPredicate(node, Scope(profile));
+        SpanPredicate node = Scope(profile);
+        if (service is not null) node = new AndPredicate(new ServicePredicate(TraceQLOp.Eq, service), node);
+        return new AndPredicate(node, filter);
     }
+
+    /// <summary>
+    /// True when the <c>&amp;&amp;</c> chain of <paramref name="predicate"/> asks for
+    /// <c>service = X</c> with X a service the profile does not see. The scope is a link of the same
+    /// chain, so no span meets both, and the engine is not asked at all: for a profile of several
+    /// services the scope is an <c>||</c>, which gives no hint, and the engine would take X as its
+    /// hint and scan X's spans. Service names compare without regard to case, here as in the engine.
+    /// </summary>
+    public static bool AsksForAnUnseenService(SpanPredicate predicate, McpProfile profile) => predicate switch
+    {
+        AndPredicate and => AsksForAnUnseenService(and.Left, profile) || AsksForAnUnseenService(and.Right, profile),
+        ServicePredicate { Op: TraceQLOp.Eq } service => !FilterGuard.MaySee(profile, service.Value),
+        _ => false,
+    };
 
     /// <summary>
     /// The services a profile sees, as a predicate. An <c>||</c> of one equality per service,

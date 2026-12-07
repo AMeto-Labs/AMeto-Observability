@@ -60,4 +60,32 @@ public sealed class McpTraceGuardTests
         Assert.True(all.Evaluate(new SpanRecord { ServiceName = "anything" }));
         Assert.False(all.Evaluate(new SpanRecord { ServiceName = FilterGuard.AuditService }));
     }
+
+    [Fact]
+    public void TheEngineIsHintedTheCallsServiceOrTheScopes_NeverOneTheFilterNames()
+    {
+        // The engine reads the first `service =` of the && chain through that service's index. A
+        // filter asking for B ahead of the scope would have it scan B's spans for a profile that
+        // does not see B, and B's spans would decide how long the search took and where it stopped.
+        var filter = TraceQLParser.Parse("{ service = \"B\" }");
+        var one    = new McpProfile { Id = "p", Name = "one", KeyHash = "k", Services = ["A"] };
+        Assert.Equal("A", TraceQLExecutor.ExtractHints(TraceGuard.Compose(filter, one, service: null)).ServiceName);
+        Assert.Equal("A", TraceQLExecutor.ExtractHints(TraceGuard.Compose(filter, one, service: "a")).ServiceName.ToUpperInvariant());
+        var two = new McpProfile { Id = "q", Name = "two", KeyHash = "k", Services = ["A", "C"] };
+        Assert.Equal("C", TraceQLExecutor.ExtractHints(TraceGuard.Compose(filter, two, service: "C")).ServiceName);
+
+        // The scope of several services is an || and gives no hint: such a filter is caught before
+        // the engine is asked, and so is one for the AI's own audit trail on a profile of every service.
+        Assert.True(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(filter, one, null), one));
+        Assert.True(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(filter, two, null), two));
+        var all = new McpProfile { Id = "r", Name = "all", KeyHash = "k" };
+        var audit = TraceQLParser.Parse($"{{ service = \"{FilterGuard.AuditService}\" && status = error }}");
+        Assert.True(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(audit, all, null), all));
+
+        // A service the profile sees, in any case of its letters, asks for something; and so does a
+        // service under || or ! — no span of it is selected outside the scope anyway.
+        foreach (string seen in (string[])["{ service = \"a\" }", "{ service = \"B\" || status = error }", "{ !(service = \"B\") }", "{ service != \"B\" }"])
+            Assert.False(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(TraceQLParser.Parse(seen), two, null), two), seen);
+        Assert.False(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(filter, all, null), all));
+    }
 }

@@ -220,7 +220,11 @@ internal sealed class TraceTools
                 "'cursor' is not a cursor from an earlier answer. Pass it exactly as the answer gave it, or leave it out to start again.", asWritten);
 
         int limit = Math.Clamp(call.Int("limit") ?? 20, 1, call.MaxEvents);
-        var found = await PageAsync(predicate, from, to, resume, limit, call, ct).ConfigureAwait(false);
+        // A filter on a service the profile does not see selects nothing: said without a read, so
+        // that the store's spans of that service decide neither the answer nor how long it took.
+        var found = prepared.SelectsNothing
+            ? new Found([], null, resume.Skipped, resume.Unreadable, Stalled: false)
+            : await PageAsync(predicate, from, to, resume, limit, call, ct).ConfigureAwait(false);
 
         // Rows into the answer in the order the pages gave them, until the budget is spent. Each is
         // masked as it is taken, so nothing is counted that was not sent.
@@ -275,8 +279,10 @@ internal sealed class TraceTools
         {
             sb.Append('\n');
             EventTable.WriteGrid(sb, ["ref", "start (UTC)", "duration", "service", "name", "status", "spans", "services"], grid);
-            sb.Append("(ref is the trace id for traces_get; start, duration, service and name are those of the trace's first matching span; " +
-                      "spans counts the matching ones)\n");
+            // A row is made of the matching spans one page of the scan read, not of the whole trace.
+            sb.Append("(ref is the trace id for traces_get; start, duration, service and name are those of the trace's first matching span " +
+                      "among the spans read, and spans counts the matching spans read: a trace whose matching spans lie far apart in time " +
+                      "can come again further on, with the same ref)\n");
         }
 
         sb.Append('\n');
@@ -286,7 +292,10 @@ internal sealed class TraceTools
         else if (timedOut)
             sb.Append("The search did not get far enough to go on from; narrow the window or the filter.\n");
         else if (shown == 0 && resume.Nano is null)
-            sb.Append("No traces match in this window.\n");
+            // Not "none in this window" over a window a note above says was not read whole.
+            sb.Append(found.Stalled || found.Skipped || found.Unreadable
+                ? "No traces match in the part of the window that was read.\n"
+                : "No traces match in this window.\n");
         else
             sb.Append("end of results\n");
 
@@ -311,7 +320,10 @@ internal sealed class TraceTools
     /// <list type="bullet">
     /// <item>a short page — or an empty one — is not the end; a page that is not <c>Capped</c> is;</item>
     /// <item>the cursor is a nanosecond, and the millisecond it rounds UP to is only how a page is
-    /// asked: rows above the cursor are the overlap, and are not sent again;</item>
+    /// asked: rows above the cursor are the overlap, and are not sent again. One of them that no
+    /// page sent — a row this call did not send, in a band this call read itself — will never be
+    /// sent, and is said to be passed over, as the stream says it. On a call's first page the band
+    /// above the cursor is the earlier call's, which sent what it sent, and nothing is told;</item>
     /// <item>the cursor is the oldest row a page returned; the scan floor is the cursor only of a
     /// page with no row to go on from, and a cursor that drops below a page's floor has passed
     /// over a band nobody read — said, and kept said across calls.</item>
@@ -336,6 +348,11 @@ internal sealed class TraceTools
         var seen = new HashSet<string>(StringComparer.Ordinal);
         if (cursorNano < fromNano) return Done();
 
+        // A row no earlier call sent: each sent its rows at or above the cursor it handed on, and
+        // named those at exactly it. On a call's first page no row above the cursor is one.
+        bool NoEarlierCallSent(TraceRowDto row) =>
+            row.StartTimeUnixNano < startNano || (row.StartTimeUnixNano == startNano && !resume.Ids.Contains(row.TraceId));
+
         while (true)
         {
             if (call.TimedOut() || ct.IsCancellationRequested) break;
@@ -357,7 +374,13 @@ internal sealed class TraceTools
             foreach (var row in page.Rows)
             {
                 if (row.StartTimeUnixNano < oldestReturned) oldestReturned = row.StartTimeUnixNano;
-                if (row.StartTimeUnixNano > cursorNano) continue;                                   // the overlap
+                if (row.StartTimeUnixNano > cursorNano)
+                {
+                    // The overlap: sent already, or by nobody — a row of a band this call read
+                    // itself that it did not send (a span written between two pages) is passed over.
+                    if (!seen.Contains(row.TraceId) && NoEarlierCallSent(row)) skipped = true;
+                    continue;
+                }
                 if (row.StartTimeUnixNano == cursorNano && boundary.Contains(row.TraceId)) continue;  // sent by an earlier call
                 if (seen.Contains(row.TraceId)) continue;
                 if (rows.Count >= limit) { moreInPage = true; continue; }
@@ -956,11 +979,17 @@ internal sealed class TraceTools
 }
 
 /// <summary>
-/// Where a <c>traces_search</c> call left off: the nanosecond of the last row it sent, the traces
-/// it sent at exactly that nanosecond, and whether a page so far passed over part of the window or
-/// met a part it could not read — both said once more by every later call, so that an answer never
-/// claims "end of results" over a window it did not read. Times and ids of rows the profile was
-/// shown, and nothing else.
+/// Where a <c>traces_search</c> call left off: the nanosecond the search reached — the start of the
+/// oldest row it sent or, when a page had no row to go on from, the floor that page's scan stopped
+/// at — the traces it sent at exactly that nanosecond, and whether a page so far passed over part
+/// of the window or met a part it could not read, both said once more by every later call, so that
+/// an answer never claims "end of results" over a window it did not read.
+///
+/// <para>A floor is the start of a span the scan read. A profile of one service, or a call narrowed
+/// to one, has the engine read that service alone (<see cref="TraceGuard.Compose"/>); for a profile
+/// of several services, or of all, the engine reads every service — it takes no set of services as
+/// a hint — so a floor, and the time a search takes, can come of spans of a service the profile
+/// does not see. docs/MCP.md says so where it lists the limits.</para>
 /// </summary>
 internal static class TraceCursor
 {

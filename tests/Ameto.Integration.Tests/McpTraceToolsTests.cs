@@ -388,9 +388,14 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         Assert.Contains("among the spans this profile sees", bySpan);
 
         // A filter about B finds nothing — the scope is part of the question, not a cut of the answer.
-        var (byB, byBError) = await Call(client, "traces_search", ("filter", $"{{ service = \"{b}\" || name = \"b-alone\" }}"));
-        Assert.False(byBError, byB);
-        Assert.Contains("No traces match", byB);
+        // Asked for B alone, it is answered at once, as for a service that does not exist.
+        foreach (string filter in (string[])[$"{{ service = \"{b}\" }}", $"{{ service = \"{b}\" || name = \"b-alone\" }}"])
+        {
+            var (byB, byBError) = await Call(client, "traces_search", ("filter", filter));
+            Assert.False(byBError, byB);
+            Assert.Contains("No traces match", byB);
+            Assert.DoesNotContain("b-alone", byB.Replace(filter, "", StringComparison.Ordinal));
+        }
         var (errors, errorsError) = await Call(client, "traces_search", ("filter", "{ status = error }"));
         Assert.False(errorsError, errors);
         Assert.DoesNotContain(trace.ToString(), errors);
@@ -588,8 +593,10 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
     // ── Reading a long result ─────────────────────────────────────────────────
 
     [Fact]
-    public async Task TheCursor_WalksEveryTraceOnce_AlsoWhenTheyShareAnInstant()
+    public async Task TheCursor_ReadsThroughTracesThatShareAnInstant_AndShowsEachOneSpanTraceOnce()
     {
+        // Each trace here is one span. A trace whose matching spans lie far apart in time can come
+        // again further on, with the same ref (TheSameTrace_ComesAgainFurtherOn_WhenItsSpansLieFarApart).
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
