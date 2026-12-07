@@ -161,7 +161,9 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(on()[0]).toContain('From the per-service statistics');
     expect(on()[0]).toContain('measured by a count, error rate, percentile or max');
     expect(on()[0]).toContain("every stored segment that overlaps the window counts whole, and a segment holds about 5 minutes of spans — less on a busy server, up to an hour's on a quiet one");
-    expect(el.textContent).toContain('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
+    // When a read takes them is said in one wording, on the road and under the roads.
+    expect(on()[0]).toContain("reads them when its spans cannot all be read: more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s. No span limit");
+    expect(el.textContent).toContain("This window was read from the per-service statistics: its spans could not all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
 
     type(tqlInput(el)!, TQL_BROKEN);
     fixture.detectChanges();
@@ -212,14 +214,14 @@ describe('the rule editor, for trace and metric rules', () => {
     fixture.detectChanges();
     expect(ed.road()).toBe('spansOrStats');
     expect(on()).toEqual(['From the spans', 'From the per-service statistics']);
-    expect(note()).toBe('This rule is read from its spans, or from the per-service statistics when the window holds more than 10 000.');
+    expect(note()).toBe("This rule is read from its spans, or from the per-service statistics when they cannot all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
 
     // Read: a window of more than 10 000 went to the statistics, and the preview says what they count.
     road = 'stats';
     ed.runPreview();
     fixture.detectChanges();
     expect(on()).toEqual(['From the per-service statistics']);
-    expect(note()).toBe('This window was read from the per-service statistics: it held more than 10 000 spans, or a read could not take them all.');
+    expect(note()).toBe("This window was read from the per-service statistics: its spans could not all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
     expect(text(el.querySelector('.q-box .hint'))).toBe(
       "Read from the per-service statistics, which count the stored segments at the window's edges whole: the value can run over the window's own.");
 
@@ -565,6 +567,18 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(ed.metricsParams()).toEqual({ metric: 'http_latency', agg: 'quantile', q: '0.99', gb: 'pod', filters: 'env=prod|staging' });
   });
 
+  it('says what it left out of a label filter the Metrics page hands over, as of one typed', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'metrics', metric: 'http_latency', agg: 'max', filters: 'env=prod, junk' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(ed.draft().labels).toEqual({ env: 'prod' });
+    expect((el.querySelector('input[aria-label="Label filters"]') as HTMLInputElement).value).toBe('env=prod, junk');
+    expect(text(el.querySelector('.labels-left-out'))).toBe('Left out of the filter — each one is key=value: junk');
+    expect(el.querySelector('.labels-unwritable')).toBeNull();
+    expect(previews[0]).toMatchObject({ labels: { env: 'prod' } });
+  });
+
   it('splits a metric rule by keys typed, more than one, when the store has not seen the metric\'s labels', async () => {
     const { fixture, ed, el } = setup({}, { from: 'metrics', metric: 'not_in_catalog', agg: 'max' });
     await fixture.whenStable();
@@ -692,12 +706,22 @@ describe('the rule editor, for trace and metric rules', () => {
       'The saved filter holds what this field cannot write — tags=a,b; env= — and the rule reads it as saved; editing the field rewrites it.');
     expect(previews[0]).toMatchObject({ labels: { tags: 'a,b', env: '', route: '/a' } });
 
-    // An edit: the field's own reading, and what it leaves out of what was typed.
+    // No link to the Metrics page: its filter would read those pairs as others, and show another query.
+    const link = () => [...el.querySelectorAll('.q-box a')].find(a => text(a).includes('Open in Metrics')) ?? null;
+    await wait(0);
+    fixture.detectChanges();
+    expect(link()).toBeNull();
+    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
+      'Not opened on the Metrics page: its label filter cannot hold tags=a,b; env= as the rule reads it, so it would show another query.');
+
+    // An edit: the field's own reading, and what it leaves out of what was typed — and the link again.
     type(input, 'tags=a,b, env=, route=/b');
     fixture.detectChanges();
     expect(ed.draft().labels).toEqual({ tags: 'a', route: '/b' });
     expect(el.querySelector('.labels-unwritable')).toBeNull();
     expect(text(el.querySelector('.labels-left-out'))).toBe('Left out of the filter — each one is key=value: b, env=');
+    expect(link()).not.toBeNull();
+    expect(el.querySelector('.metrics-unlinked')).toBeNull();
   });
 
   // ── Leaving, refusals, and the rules of the old kind ──────────────────────

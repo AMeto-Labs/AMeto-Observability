@@ -307,8 +307,7 @@
           <div class="road" [class.on]="road() === 'stats' || road() === 'spansOrStats'">
             <span class="road-dot" aria-hidden="true"></span>
             <span><b>From the per-service statistics</b> · a rule they can answer — a filter of one service or none, split by service or not,
-              measured by a count, error rate, percentile or max — reads them when its spans cannot all be read: more than 10 000 in the
-              window, or data the store cannot read. No span limit, nearly free; but every stored segment that overlaps the window counts
+              measured by a count, error rate, percentile or max — reads them when its spans cannot all be read: {{ statsWhen }}. No span limit, nearly free; but every stored segment that overlaps the window counts
               whole, and a segment holds about 5 minutes of spans — less on a busy server, up to an hour's on a quiet one: a window not
               much longer than that may read several times its own spans, most of all just after a segment is written.</span>
           </div>
@@ -502,10 +501,18 @@
           }
           @if (metricsQuery(); as q) {
             <div class="q-box">
-              <div class="lbl-row"><span>The same query on the Metrics page</span>
-                <a [routerLink]="['/metrics']" [queryParams]="metricsParams()" target="_blank" rel="noopener" class="open-link">
-                  <lucide-icon name="external-link" [size]="11" /> Open in Metrics</a></div>
-              <code class="q">{{ q }}</code>
+              @let cannot = labelsUnwritable();
+              @if (cannot.length) {
+                <div class="lbl-row"><span>The query, as the Metrics page writes it</span></div>
+                <code class="q">{{ q }}</code>
+                <span class="hint metrics-unlinked">Not opened on the Metrics page: its label filter cannot hold {{ cannot.join('; ') }}
+                  as the rule reads it, so it would show another query.</span>
+              } @else {
+                <div class="lbl-row"><span>The same query on the Metrics page</span>
+                  <a [routerLink]="['/metrics']" [queryParams]="metricsParams()" target="_blank" rel="noopener" class="open-link">
+                    <lucide-icon name="external-link" [size]="11" /> Open in Metrics</a></div>
+                <code class="q">{{ q }}</code>
+              }
             </div>
           }
         } @else if (!canSave()) {

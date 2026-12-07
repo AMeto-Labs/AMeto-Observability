@@ -73,6 +73,12 @@ const LEGACY_MEASURE: Record<TraceMetricKind, AlertMeasureKind> = {
   ErrorRatePct: 'ErrorRate', P50Ms: 'P50', P95Ms: 'P95', P99Ms: 'P99', AvgDurationMs: 'Avg', SpanCount: 'Count',
 };
 
+/**
+ * When a read of a trace rule the per-service statistics can answer takes them: its spans could not
+ * all be read. One wording, wherever the editor says it.
+ */
+const STATS_WHEN = "more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s";
+
 /** A history range, in seconds. */
 const RANGE_SECONDS: Record<PreviewRange, number> = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
 
@@ -351,7 +357,11 @@ export class RuleEditorComponent implements MayLeave {
     if (!this.isTraceQL() || c.state === 'checking' || c.state === 'error') return null;
     return this.draft().filter.trim();
   });
-  /** A metric rule's query as the Metrics page shows it, and the page's own address for it. */
+  /**
+   * A metric rule's query as the Metrics page shows it, and the page's own address for it — none
+   * while the label filter holds a pair that page cannot hold as the rule reads it
+   * (labelsUnwritable): it would open another query.
+   */
   readonly metricsQuery = computed(() => this.isMetric() && this.draft().metric.trim() ? metricQueryText(this.draft()) : null);
   readonly metricsParams = computed(() => {
     const d = this.draft();
@@ -381,15 +391,16 @@ export class RuleEditorComponent implements MayLeave {
     const c = this.check();
     return c.state === 'ok' && c.road === 'spansOrStats';
   });
+  /** When a read takes the per-service statistics, as the road above and the line under the roads say it. */
+  readonly statsWhen = STATS_WHEN;
   /** The line under the roads: what this window's read took, or — before one — what a read takes. */
   readonly roadNote = computed(() => {
     switch (this.road()) {
       case 'spans':        return !this.statsCanAnswer() ? 'This rule is read from its spans.'
         : this.preview()?.partial ? 'This window was read from its spans, all but a part of them that could not be read.'
         : 'This window was read from its spans: one read took every one of them.';
-      case 'stats':        return 'This window was read from the per-service statistics: it held more than 10 000 spans, '
-        + 'or a read could not take them all.';
-      case 'spansOrStats': return 'This rule is read from its spans, or from the per-service statistics when the window holds more than 10 000.';
+      case 'stats':        return `This window was read from the per-service statistics: its spans could not all be read — ${STATS_WHEN}.`;
+      case 'spansOrStats': return `This rule is read from its spans, or from the per-service statistics when they cannot all be read — ${STATS_WHEN}.`;
       default:             return null;
     }
   });
