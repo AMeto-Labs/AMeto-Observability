@@ -196,8 +196,10 @@ public static class DiagnosticsEndpointMapper
                 // ── Stores: whether each one's reads are whole (#94) ───────────
                 // "loading" in the first seconds after a start, "available" after it; "degraded"
                 // when the startup scan left data on disk unread — the store answers from what it
-                // has, and alert rules over it are not evaluated, until a restart, or for traces until
-                // the background retries have read what the scan could not (#183); "closed" once it
+                // has, and alert rules over it are not evaluated, until a restart; for traces until
+                // the background retries have read or settled what the scan could not (#183), and for
+                // logs until maintenance commits an interrupted merge's output, when that is all the
+                // store waits for; "closed" once it
                 // has shut down. The HTTP APIs answer a degraded store normally (a part is not an
                 // empty), so this is where the state shows. Null when the signal is disabled.
                 logsAvailability     = AvailabilityName(storage.Availability),

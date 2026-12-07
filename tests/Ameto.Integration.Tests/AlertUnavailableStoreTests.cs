@@ -256,9 +256,9 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Message.Contains("Trace store is Loading"));
         var line = Assert.Single(_log.Lines, l => l.Message.Contains("Trace store was Degraded"));
         Assert.Equal(LogLevel.Warning, line.Level);
-        Assert.Contains("the files it could not read are tried again in the background, and once none is left "
-                      + "the store is whole again, with no restart", line.Message);
-        Assert.Contains("only a startup read that failed as a whole lasts until a restart", line.Message);
+        Assert.Contains("If it left files behind that it could not read, it tries them again in the background, "
+                      + "and once none is left the store is whole again, with no restart", line.Message);
+        Assert.Contains("if it failed as a whole, it stays partial until a restart", line.Message);
         Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         Assert.Contains("— 1 rule evaluation(s) skipped", line.Message);
 

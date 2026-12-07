@@ -812,8 +812,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     ///
     /// <para><b>Asked twice, around the read, and each question catches one state.</b> The partial
     /// states are a prefix of a store's life — Loading, then Degraded from the end of its load or
-    /// never; a trace store's Degraded can end in Available once its background retries have read
-    /// what its load could not (#183), and nothing goes back to a partial state — so:</para>
+    /// never; a trace store's Degraded can end in Available once its background retries have read or
+    /// settled what its load could not (#183), a log store's once its maintenance has committed the
+    /// interrupted merge's output that was all it waited for, and nothing goes back to a partial
+    /// state — so:</para>
     /// <list type="bullet">
     /// <item>BEFORE the read catches <see cref="QueryAvailability.Loading"/> and
     /// <see cref="QueryAvailability.Degraded"/>. A read that ran while the store was partial began
@@ -921,11 +923,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// line; and each line counts every evaluation its slot skipped since its last line — the ticks
     /// it was held back included — so the rules it does not name are accounted for.
     ///
-    /// <para>A Degraded line says what Loading's need not: how it ends — a log or metric store's at a
-    /// restart; a trace store's once its background retries have read what its load could not
-    /// (#183), unless that load failed as a whole — and the setting that evaluates the rules anyway.
-    /// The trace store's line is in the past tense: held for up to a minute, it can be said after the
-    /// store has become Available.</para>
+    /// <para>A Degraded line says what Loading's need not: how it ends — a metric store's at a restart;
+    /// a log store's at a restart too, unless all it waits for is an interrupted merge's output, which
+    /// its maintenance commits once it can read it; a trace store's once its background retries have
+    /// read or settled the files its load left behind (#183) — if that is why it is Degraded: a load
+    /// that failed as a whole also ends at a restart, and the evaluator cannot tell the two apart, so
+    /// the line says both — and the setting that evaluates the rules anyway. The trace store's line is
+    /// in the past tense: held for up to a minute, it can be said after the store has become
+    /// Available.</para>
     /// </summary>
     private void FlushUnavailableWarnings()
     {
@@ -945,13 +950,23 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (why == QueryAvailability.Degraded && source == AlertSource.Trace)
                 _logger.LogWarning(
                     "Alert rule {Rule} was not evaluated: the {Source} store was {Availability} (its startup "
-                  + "read did not reach everything on disk; the files it could not read are tried again in "
-                  + "the background, and once none is left the store is whole again, with no restart — only "
-                  + "a startup read that failed as a whole lasts until a restart), so its answer would have "
-                  + "been {Answer}, not a value — {Skipped} rule evaluation(s) skipped for this reason since "
-                  + "the last such line. Rules keep their state and nothing is sent; set "
+                  + "read did not reach everything on disk. If it left files behind that it could not read, "
+                  + "it tries them again in the background, and once none is left the store is whole again, "
+                  + "with no restart; if it failed as a whole, it stays partial until a restart), so its "
+                  + "answer would have been {Answer}, not a value — {Skipped} rule evaluation(s) skipped for "
+                  + "this reason since the last such line. Rules keep their state and nothing is sent; set "
                   + "Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what the store has instead. "
                   + "Said at most once a minute per source and state",
+                    rule, source, why, "partial", skipped);
+            else if (why == QueryAvailability.Degraded && source == AlertSource.Log)
+                _logger.LogWarning(
+                    "Alert rule {Rule} was not evaluated: the {Source} store is {Availability} (it could not "
+                  + "load everything on disk at startup, and stays partial until a restart — unless all it "
+                  + "waits for is the output of an interrupted merge it could not read, which its maintenance "
+                  + "commits once it can), so its answer would be {Answer}, not a value — {Skipped} rule "
+                  + "evaluation(s) skipped for this reason since the last such line. Rules keep their state "
+                  + "and nothing is sent; set Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what "
+                  + "the store has instead. Said at most once a minute per source and state",
                     rule, source, why, "partial", skipped);
             else if (why == QueryAvailability.Degraded)
                 _logger.LogWarning(

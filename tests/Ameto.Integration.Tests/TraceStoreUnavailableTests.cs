@@ -256,9 +256,9 @@ public sealed class TraceStoreUnavailableTests
         string error = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("error").GetString()!;
         Assert.Equal(
             "The trace store could not load all of its data at startup, so the rule's value would be partial "
-          + "and rules over it are not evaluated. It tries the files it could not read again in the background, "
-          + "and its rules are evaluated again once none is left — with no restart, unless its startup read "
-          + "failed as a whole (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
+          + "and rules over it are not evaluated. If it left files behind that it could not read, it tries them "
+          + "again in the background, and its rules are evaluated again once none is left, with no restart; if "
+          + "its startup read failed as a whole, only a restart ends it (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
         Assert.Null(res.Headers.RetryAfter);
     }
 

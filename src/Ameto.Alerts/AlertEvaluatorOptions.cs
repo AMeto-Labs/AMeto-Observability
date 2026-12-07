@@ -9,11 +9,13 @@ public sealed class AlertEvaluatorOptions
     /// <summary>
     /// <c>Ameto:Alerts:EvaluateOnDegradedStore</c> (#94). <b>False, the default:</b> a rule over a
     /// store that is <see cref="Ameto.Core.QueryAvailability.Degraded"/> — its startup scan could not
-    /// load everything on disk; a log or metric store stays partial until a restart, a trace store
-    /// until its background retries have read what the scan could not (or, if the scan failed as a
-    /// whole, until a restart), #183 — is skipped exactly like a rule over a store still loading: its
-    /// state, last value and evaluation time are left as they are, nothing is sent, and a warning says
-    /// so once a minute. <b>True:</b> such rules are evaluated on what the store has, as every rule
+    /// load everything on disk; a metric store stays partial until a restart, and so does a log store
+    /// unless all it waits for is an interrupted merge's output, which its maintenance commits once it
+    /// can read it; a trace store until its background retries have read or settled what the scan
+    /// could not (or, if the scan failed as a whole, until a restart), #183 — is skipped exactly like
+    /// a rule over a store still loading: its state, last value and evaluation time are left as they
+    /// are, nothing is sent, and a warning says so once a minute. <b>True:</b> such rules are
+    /// evaluated on what the store has, as every rule
     /// was before the state existed — for an operator who would rather have rules that can misfire on
     /// a window the store failed to load (a "&lt;" rule can fire, a "&gt;" rule can resolve) than
     /// rules that say nothing while the store is degraded. The store's own Error at startup is then

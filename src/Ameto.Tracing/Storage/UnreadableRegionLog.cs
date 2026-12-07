@@ -25,7 +25,9 @@ namespace Ameto.Tracing.Storage;
 /// nothing will read again (a newer format, damage) is not recorded here; its caller raises the
 /// process-wide flag instead. One held at startup is recorded as every window,
 /// <c>[long.MinValue, long.MaxValue]</c> — by its path, so that the retry that reads it takes it
-/// back.</para>
+/// back. A retry that settles it instead, as gone or as damaged with no header to read either, leaves
+/// it here as every window until a restart: what the flag would say, by its path; retention, which
+/// forgets a range by its end, never passes it.</para>
 ///
 /// <para>READ ON EVERY TRACE LIST AND SPAN SEARCH, so <see cref="Overlaps"/> takes no lock and
 /// allocates nothing: it searches an immutable array of disjoint ranges that every change rebuilds,

@@ -538,12 +538,14 @@ public sealed class ColdUnreadableRangeTests : IDisposable
     /// GONE BEFORE A RETRY COULD READ IT. Nothing in the engine deletes a file that was not in its
     /// snapshot, so a deferred file that vanishes was, as a rule, moved aside by somebody — an
     /// antivirus's quarantine, the operator's own cure for a file that will not read — and what it held
-    /// was never served by this process. Its window stays unreadable; it is not retried again; its
-    /// catalog entry goes, as the next start's reconcile would drop it. And the store is NOT Degraded
-    /// for it (#183 review 2): the load has reached what the disk holds, and a restart would not find
-    /// the file either — held Degraded until one, every trace alert rule stayed silent for the life of
-    /// the process over a window reported unreadable anyway. The directory still holds the log this
-    /// engine has open, so this is a file gone, not a volume.
+    /// was never served by this process. Its window stays unreadable; once a second look, ten seconds
+    /// on, finds no file either, it is not retried again, and its catalog entry goes, as the next
+    /// start's reconcile would drop it. One look is not enough: a restore that renames a copy over the
+    /// file shows no file for an instant (<c>DeferredColdSegmentRetryTests</c>). And the store is NOT
+    /// Degraded for it after the second (#183 review 2): the load has reached what the disk holds, and a
+    /// restart would not find the file either — held Degraded until one, every trace alert rule stayed
+    /// silent for the life of the process over a window reported unreadable anyway. The directory still
+    /// holds the log this engine has open, so this is a file gone, not a volume.
     /// </summary>
     [Fact]
     public async Task A_deferred_segment_gone_before_its_retry_leaves_its_window_unreadable()
@@ -563,6 +565,10 @@ public sealed class ColdUnreadableRangeTests : IDisposable
         holding = false;
         File.Delete(busy);
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // one look: kept, and Degraded
+        Assert.Equal(1, e.CatalogCountsForTest.Segments);
+        Assert.Equal(Ameto.Core.QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());           // the second agrees
 
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.Equal(0, e.ColdSegmentCountForTest);

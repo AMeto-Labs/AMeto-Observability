@@ -6,6 +6,7 @@ using Ameto.Tracing.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit.Abstractions;
 using static Ameto.Storage.Tests.ColdUnreadableRangeTests;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace Ameto.Storage.Tests;
 
@@ -90,12 +91,36 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         }
     }
 
-    private static TraceStorageEngine Open(string dir, Reads reads, Clock? clock = null)
+    private static TraceStorageEngine Open(string dir, Reads reads, Clock? clock = null, Lines? lines = null)
     {
-        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        var e = new TraceStorageEngine(dir, (Microsoft.Extensions.Logging.ILogger<TraceStorageEngine>?)lines
+                                            ?? NullLogger<TraceStorageEngine>.Instance);
         e._readColdSegmentInfoForTest = reads.Read;
         if (clock is not null) e._clockMsForTest = () => clock.Now;
         return e;
+    }
+
+    /// <summary>Every line the engine logs, with its level.</summary>
+    private sealed class Lines : Microsoft.Extensions.Logging.ILogger<TraceStorageEngine>
+    {
+        private readonly List<(MsLogLevel Level, string Message)> _lines = [];
+
+        public (MsLogLevel Level, string Message)[] All { get { lock (_lines) return [.. _lines]; } }
+
+        /// <summary>The one line at <paramref name="level"/> that names <paramref name="file"/> and says <paramref name="saying"/>.</summary>
+        public string About(MsLogLevel level, string file, string saying = "") =>
+            Assert.Single(All, l => l.Level == level
+                                 && l.Message.Contains(file,   StringComparison.Ordinal)
+                                 && l.Message.Contains(saying, StringComparison.Ordinal)).Message;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(MsLogLevel level) => true;
+
+        public void Log<TState>(MsLogLevel level, Microsoft.Extensions.Logging.EventId eventId, TState state,
+                                Exception? error, Func<TState, Exception?, string> formatter)
+        {
+            lock (_lines) _lines.Add((level, formatter(state, error)));
+        }
     }
 
     /// <summary>Damaged where a v1 file is — the footer magic — with the header intact: its window can be recorded.</summary>
@@ -258,7 +283,9 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
     /// <summary>
     /// …AND OF TWO DUE AT ONCE, THE NEWER WINDOW: the one the trace list and the alert rules read. Three
-    /// files deferred together are opened newest window first; then the one tried first and failed is
+    /// files deferred by one scan are opened newest window first — though the scan lists them oldest
+    /// first, and its clock moves while it does: every file it defers shares one due time. Each with its
+    /// own, the oldest window was due first and opened first. Then the one tried first and failed is
     /// opened after the two that waited longer — oldest due time first, whatever the window.
     /// </summary>
     [Fact]
@@ -271,7 +298,9 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         var reads = new Reads();
         reads.Hold(files);
         using var e = Open(dir, reads, clock);
+        reads.OnOpen = (_, _) => clock.Advance(1_000);                   // the scan's opens take time, as they do
         e.LoadColdSegments();
+        Assert.True(reads.Opens >= 3, "the scan opened fewer files than it deferred");
 
         var opened = new List<string>();
         reads.OnOpen = (n, path) =>
@@ -281,8 +310,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         };
         clock.Advance(10_000);
         var first = e.RetryDeferredColdSegments();
-        Assert.True(first.MoreDue);
-        Assert.Equal(new[] { files[2] }, opened);                                // the newest window first
+        Assert.False(first.MoreDue);                                     // a failure spent it: nothing answered
+        Assert.Equal(new[] { files[2] }, opened);                        // the newest window first
 
         clock.Advance(20_000);                                           // the newest is due again; the others waited longer
         Assert.False(e.RetryDeferredColdSegments().MoreDue);
@@ -346,12 +375,56 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         using var e = Open(dir, reads, clock);
         e.LoadColdSegments();
 
+        reads.ReleaseAll();
         reads.ResetCount();
         reads.OnOpen = (n, _) => clock.Advance(n == 1 ? 4_999 : 1);      // after two opens: exactly 5 000 ms
         clock.Advance(10_000);
 
-        Assert.True(e.RetryDeferredColdSegments().MoreDue);
+        Assert.Equal(new TraceStorageEngine.DeferredRetryPass(2, MoreDue: true), e.RetryDeferredColdSegments());
         Assert.Equal(2, reads.Opens);                                    // at 4 999 ms the second; at 5 000 ms not the third
+    }
+
+    /// <summary>
+    /// …AND A BUDGET ONLY FAILURES SPENT SAYS NOTHING MORE IS DUE. Seven opens that each take 0.72 s to
+    /// fail spend five seconds before a run of eight is counted, and the pass stops on its budget — over
+    /// a volume that is not answering. Saying "more is due" brought the worker back after its short pause
+    /// to the same refusals; nothing answered, so the floor is the point, as after a run. One file that
+    /// answers in the same pass — it reads, or a look sees it damaged, gone or newer — and the budget
+    /// then says more is due.
+    /// </summary>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("reads")]
+    [InlineData("damaged")]
+    [InlineData("gone")]
+    [InlineData("newer")]
+    public void A_pass_whose_budget_only_failures_spent_says_nothing_more_is_due(string first)
+    {
+        string dir   = Dir("budget-failures-" + first);
+        var    files = WriteSegments(dir, 12);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(files);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+
+        string answering = files[11];                                    // opened first: the newest window
+        if (first != "none") reads.Release(answering);
+        switch (first)
+        {
+            case "damaged": CorruptFooter(answering);                                                    break;
+            case "gone":    File.Delete(answering);                                                      break;
+            case "newer":   MakeNewer(answering, _baseNano + 11 * Hour, _baseNano + 11 * Hour + 9 * Ms); break;
+        }
+        reads.ResetCount();
+        reads.OnOpen = (_, _) => clock.Advance(720);
+        clock.Advance(10_000);
+
+        var pass = e.RetryDeferredColdSegments();
+        Assert.Equal(7, reads.Opens);                                    // 7 × 720 ms: the budget, before a run of eight
+        Assert.Equal(first == "reads" ? 1 : 0, pass.Joined);
+        Assert.Equal(first != "none", pass.MoreDue);
     }
 
     /// <summary>
@@ -393,16 +466,17 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// A FILE SETTLED ENDS A RUN TOO. A run of failures stops a pass because they share a cause — a
+    /// A FILE THAT ANSWERS ENDS A RUN TOO. A run of failures stops a pass because they share a cause — a
     /// volume that is not answering. A file that turns out gone, newer or damaged answered: whatever the
-    /// failures before it were, the ones after it are a run of their own. Seven held, then the settled
-    /// one, then eight held: sixteen opens, not nine.
+    /// failures before it were, the ones after it are a run of their own. Seven held, then the one that
+    /// answered, then eight held: sixteen opens, not nine. A newer one is settled by that look; a gone or
+    /// damaged one waits for a second (<c>A_file_damaged_and_unchanged_at_two_looks_is_settled_after_the_second_not_before</c>).
     /// </summary>
     [Theory]
     [InlineData("gone")]
     [InlineData("newer")]
     [InlineData("damaged")]
-    public void A_file_a_pass_settles_ends_a_run_of_failures(string kind)
+    public void A_file_that_answers_ends_a_run_of_failures(string kind)
     {
         string dir   = Dir("run-settled-" + kind);
         var    files = WriteSegments(dir, 16);
@@ -425,7 +499,7 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         reads.ResetCount();
         Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
         Assert.Equal(16, reads.Opens);
-        Assert.Equal(15, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(kind == "newer" ? 15 : 16, e.DeferredColdSegmentCountForTest);
     }
 
     /// <summary>
@@ -518,6 +592,58 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// …NOR DOES THE LOOK THAT WOULD SETTLE A FILE. The host stops while a pass looks at a file it would
+    /// settle — the second look at damage or at no file, the one look at a newer format: the engine
+    /// closes during that open. Nothing is settled: the file stays on the queue, with its catalog entry
+    /// and its range, and the next start decides.
+    /// </summary>
+    [Theory]
+    [InlineData("damaged")]
+    [InlineData("gone")]
+    [InlineData("newer")]
+    public async Task A_look_the_engine_closes_under_settles_nothing(string kind)
+    {
+        string dir  = Dir("close-look-" + kind);
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);
+
+        var reads = new Reads();
+        reads.Hold(busy);
+        var  e       = Open(dir, reads);
+        Task closing = Task.CompletedTask;
+        try
+        {
+            e.LoadColdSegments();
+            reads.ReleaseAll();
+            switch (kind)
+            {
+                case "damaged": CorruptFooter(busy);                             break;
+                case "gone":    File.Delete(busy);                               break;
+                case "newer":   MakeNewer(busy, _baseNano, _baseNano + 19 * Ms); break;
+            }
+            if (kind != "newer") Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());   // the first look
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+            reads.OnOpen = (_, _) =>
+            {
+                closing = Task.Run(e.Dispose);                           // the host stops
+                SpinWait.SpinUntil(() => e.WritesClosedForTest, TimeSpan.FromSeconds(30));
+            };
+            Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());       // the look that would settle it
+
+            Assert.True(e.WritesClosedForTest);
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.Equal(2, e.CatalogCountsForTest.Segments);            // a gone file's entry not dropped
+            Assert.Equal(1, e.UnreadableFileCountForTest);
+        }
+        finally
+        {
+            if (!e.WritesClosedForTest) e.Dispose();
+            await closing.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+    }
+
     // ── What a pass does with what it meets ────────────────────────────────────
 
     /// <summary>
@@ -579,7 +705,9 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     /// already names keeps its id — that needs no write. One it has never named (a file copied back
     /// from a backup) joins with id 0, queryable, and is queued for the index worker's adoption, as a
     /// flush queues a segment whose registration failed. Every file joining unnamed and unqueued left
-    /// the named ones without their ids and the rest unindexed until a restart.
+    /// the named ones without their ids and the rest unindexed until a restart. Queued AFTER the publish:
+    /// an adoption that lands before it finds nothing of this pass's — queued earlier, it found the path
+    /// out of the snapshot, took it off the queue as a merge's, and the file stayed at id 0.
     /// </summary>
     [Fact]
     public async Task A_catalog_that_refuses_the_retry_keeps_the_ids_it_has_and_queues_the_rest_for_adoption()
@@ -599,10 +727,13 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         reads.ReleaseAll();
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e._beforeDeferredPublishForTest     = () => e.AdoptUnnamedSegments();   // an adoption landing before the publish
         Assert.Equal(2, e.RetryDeferredColdSegmentsForTest());
+        e._beforeDeferredPublishForTest = null;
 
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
         Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == stranger).SegmentId);
+        Assert.Equal(new[] { stranger }, e.UnnamedSegmentsForTest);
         Assert.Equal(1, e.CatalogCountsForTest.Segments);
         Assert.Equal(QueryAvailability.Available, e.Availability);
         Assert.Equal(10, (await ListAsync(e, _baseNano + Hour - Second, _baseNano + Hour + Second)).Rows.Count);
@@ -612,13 +743,16 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == stranger).SegmentId);
         Assert.Equal(2, e.CatalogCountsForTest.Segments);
+        Assert.Empty(e.UnnamedSegmentsForTest);
     }
 
     /// <summary>
     /// …AND SO DOES ONE THAT REFUSES THE LOAD'S WRITE — the startup's twin. The load's reconcile used to
     /// answer a refused manifest write with every segment at id 0 and none queued: the named ones lost
     /// their ids, and the rest stayed unindexed and scanned by every trace lookup until a restart. Now a
-    /// path the catalog names keeps its id, and the stranger is queryable and queued for adoption.
+    /// path the catalog names keeps its id, and the stranger is queryable and queued for adoption —
+    /// after the publish: the index worker runs beside the scan, and an adoption that landed between a
+    /// queueing and the publish took the path, not yet in the snapshot, off the queue for good.
     /// </summary>
     [Fact]
     public async Task A_catalog_that_refuses_the_load_s_write_keeps_the_ids_it_has_and_queues_the_rest_for_adoption()
@@ -631,12 +765,15 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         using var e = Open(dir, new Reads());
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e._beforeColdPublishForTest         = () => e.AdoptUnnamedSegments();   // the worker's tick, landing before the publish
         e.LoadColdSegments();
         e._beforeCatalogRegistrationForTest = null;
+        e._beforeColdPublishForTest         = null;
 
         Assert.Equal(2, e.ColdSegmentCountForTest);
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
         Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == stranger).SegmentId);
+        Assert.Equal(new[] { stranger }, e.UnnamedSegmentsForTest);
         Assert.Equal(QueryAvailability.Available, e.Availability);
         Assert.Equal(10, (await ListAsync(e, _baseNano + Hour - Second, _baseNano + Hour + Second)).Rows.Count);
 
@@ -648,13 +785,105 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// THE WHOLE QUEUE IN ONE CATALOG GENERATION AND ONE SNAPSHOT REPLACEMENT. A catalog that refused the
+    /// load's write leaves every segment it did not name queued — on the first start after an upgrade,
+    /// all of them. Adopted one at a time, that was two manifest commits per path, each a rewrite and an
+    /// fsync of the whole catalog, and a copy and sort of the whole snapshot under the write lock per
+    /// path. Now: the generation moves by one, the snapshot is replaced once, every path gets its own id.
+    /// While the manifest refuses, a pass costs one refused write, not one per path.
+    /// </summary>
+    [Fact]
+    public void Adoption_names_the_whole_queue_in_one_catalog_generation_and_one_snapshot_replacement()
+    {
+        string dir   = Dir("adopt-batch");
+        var    files = WriteSegments(dir, 6);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));          // a catalog that names none of them
+
+        var lines = new Lines();
+        using var e = Open(dir, new Reads(), lines: lines);
+        e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e.LoadColdSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(files.Order(StringComparer.Ordinal), e.UnnamedSegmentsForTest.Order(StringComparer.Ordinal));
+
+        int refusals = 0;
+        e._beforeAdoptionRegistrationForTest = () => { refusals++; throw new IOException("injected: still refusing"); };
+        e.AdoptUnnamedSegments();
+        Assert.Equal(1, refusals);                                       // one refused write for six paths
+        Assert.Equal("Trace catalog could not adopt 6 segment(s) it has not named; retrying later",
+            Assert.Single(lines.All, l => l.Message.StartsWith("Trace catalog could not adopt", StringComparison.Ordinal)).Message);
+        Assert.Equal(6, e.UnnamedSegmentsForTest.Length);
+        Assert.Equal(0, e.AdoptionSnapshotSwapsForTest);
+        e._beforeAdoptionRegistrationForTest = null;
+
+        ulong generation = e.DescribeIndex().CatalogGeneration;
+        e.AdoptUnnamedSegments();
+
+        Assert.Equal(generation + 1, e.DescribeIndex().CatalogGeneration);
+        Assert.Equal(1, e.AdoptionSnapshotSwapsForTest);
+        Assert.Empty(e.UnnamedSegmentsForTest);
+        Assert.Equal("Trace catalog adopted 6 segment(s) it had not named — their registration had failed at a flush, "
+                   + "at the load or when a retry read them",
+            Assert.Single(lines.All, l => l.Level == MsLogLevel.Information
+                                       && l.Message.StartsWith("Trace catalog adopted", StringComparison.Ordinal)).Message);
+        var ids = e.ColdSegmentsForTest.Select(s => s.SegmentId).ToArray();
+        Assert.Equal(6, ids.Length);
+        Assert.DoesNotContain(0UL, ids);
+        Assert.Equal(6, ids.Distinct().Count());
+        Assert.Equal(6, e.CatalogCountsForTest.Segments);
+        var maxima = e.ColdSegmentsForTest.Select(s => s.MaxStartNano).ToArray();
+        Assert.Equal(maxima.OrderDescending(), maxima);                  // the order the search stops on, kept
+    }
+
+    /// <summary>
+    /// A PATH A MERGE HAS CLAIMED STAYS QUEUED. The pass that claimed it is about to retire it from the
+    /// catalog and unlink it; adopted now, the catalog would name a file the merge deletes. The rest of
+    /// the queue is adopted around it, in one generation; the claimed one waits for a later pass — and
+    /// is adopted by it once the claim is let go (a merge that did not go through).
+    /// </summary>
+    [Fact]
+    public void A_path_a_merge_has_claimed_stays_queued_and_a_later_pass_adopts_it_once_the_claim_is_gone()
+    {
+        string dir   = Dir("adopt-claimed");
+        var    files = WriteSegments(dir, 3);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        using var e = Open(dir, new Reads());
+        e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e.LoadColdSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(3, e.UnnamedSegmentsForTest.Length);
+
+        e.ClaimForMergeForTest(files[1], claim: true);
+        ulong generation = e.DescribeIndex().CatalogGeneration;
+        e.AdoptUnnamedSegments();
+
+        Assert.Equal(generation + 1, e.DescribeIndex().CatalogGeneration);
+        Assert.Equal(new[] { files[1] }, e.UnnamedSegmentsForTest);
+        Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == files[1]).SegmentId);
+        Assert.Equal(2, e.ColdSegmentsForTest.Count(s => s.SegmentId != 0));
+
+        e.AdoptUnnamedSegments();                                        // still claimed: nothing to write
+        Assert.Equal(generation + 1, e.DescribeIndex().CatalogGeneration);
+        Assert.Equal(new[] { files[1] }, e.UnnamedSegmentsForTest);
+
+        e.ClaimForMergeForTest(files[1], claim: false);
+        e.AdoptUnnamedSegments();
+        Assert.Equal(generation + 2, e.DescribeIndex().CatalogGeneration);
+        Assert.Empty(e.UnnamedSegmentsForTest);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == files[1]).SegmentId);
+        Assert.Equal(3, e.CatalogCountsForTest.Segments);
+    }
+
+    /// <summary>
     /// A RETRY THAT FINDS A FILE NEWER OR DAMAGED KEEPS IT, and the store is not Degraded for it: what
     /// the disk holds for this build is not a load left unfinished. A newer format is kept and its window
-    /// unreadable, as at startup. Damage is kept too — unlike at startup, which deletes a damaged file
-    /// whose header it can read: the retry's verdict is one look at a file somebody held moments ago, and
-    /// a copy still being written looks damaged. Its window stays unreadable and its catalog entry stays
-    /// with it, and the NEXT START decides as it does for any damaged file: deleted, its window recorded
-    /// as lost, its entry dropped.
+    /// unreadable, as at startup — one look: a version word is not a file half written. Damage is kept
+    /// too — unlike at startup, which deletes a damaged file whose header it can read — and only once a
+    /// second look agrees: a copy still being written looks damaged, so the first look keeps the file on
+    /// the queue and the store Degraded. Its window stays unreadable and its catalog entry stays with
+    /// it, and the NEXT START decides as it does for any damaged file: deleted, its window recorded as
+    /// lost, its entry dropped.
     /// </summary>
     [Theory]
     [InlineData("newer")]
@@ -682,6 +911,12 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
             }
             reads.ReleaseAll();
             Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+            if (kind != "newer")
+            {
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);      // one look at damage: kept on the queue
+                Assert.Equal(QueryAvailability.Degraded, e.Availability);
+                Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());   // the second: the same size, the same last write
+            }
 
             Assert.Equal(0, e.DeferredColdSegmentCountForTest);
             Assert.Equal(1, e.ColdSegmentCountForTest);
@@ -710,12 +945,420 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
             "the next start deleted the file and called its window complete");
     }
 
+    // ── Two looks ───────────────────────────────────────────────────────────────
+
     /// <summary>
-    /// A DAMAGED FILE WHOSE NAME SAYS NOTHING IS ITS HEADER'S WINDOW once a retry can read the header.
-    /// Held at startup, it claimed every window — neither its name nor its header could say otherwise.
-    /// The retry finds it damaged with its header readable: from then on only the header's window is
-    /// unreadable. Left at every window, one damaged copy made the whole install unreadable until a
-    /// restart, under a banner promising a background retry that no longer comes.
+    /// DAMAGED AT ONE LOOK, WHOLE AT THE NEXT: IT JOINS. A restore still writing the file shows a header
+    /// with no end; ten seconds later it is whole. The first look keeps it on the queue — the store
+    /// Degraded, the next look ten seconds off (a look, not a failure: not twenty) — and the second
+    /// reads it into the cold tier, with no restart. Settled on one look, the file was read by nobody
+    /// until a restart, while the store said Available and every trace alert rule counted without its
+    /// window.
+    /// </summary>
+    [Fact]
+    public async Task A_file_damaged_at_one_look_and_whole_at_the_next_joins_the_cold_tier()
+    {
+        string dir   = Dir("look-whole");
+        string busy  = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        byte[] whole = File.ReadAllBytes(busy);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+
+        reads.ReleaseAll();
+        using (var fs = new FileStream(busy, FileMode.Open, FileAccess.Write))
+            fs.SetLength(whole.Length / 2);                              // half written: a header, no end
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        Assert.True(File.Exists(busy), "a retry deleted a file it had one look at");
+
+        File.WriteAllBytes(busy, whole);                                 // the restore finishes
+        clock.Advance(10_000);
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.Equal(20, (await ListAsync(e, _baseNano - Second, _baseNano + Second)).Rows.Count);
+    }
+
+    /// <summary>
+    /// DAMAGED AND UNCHANGED AT TWO LOOKS: SETTLED AFTER THE SECOND, NOT BEFORE. The second look comes
+    /// ten seconds after the first — not after the backoff the file's failures had grown to: an
+    /// operator who moved a file aside, or a restore that gave up, is not kept Degraded for minutes by a
+    /// pause meant for a volume that is not answering. Until the second look the file waits, its window
+    /// unreadable, the store Degraded; at the second it is settled — kept on disk, its window
+    /// unreadable, the store Available — and the lines say so.
+    /// </summary>
+    [Fact]
+    public async Task A_file_damaged_and_unchanged_at_two_looks_is_settled_after_the_second_not_before()
+    {
+        string dir  = Dir("look-damaged");
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // held: one failure
+        clock.Advance(20_000);
+        e.RetryDeferredColdSegments();                                   // two: the next in forty seconds
+        Assert.Equal(TimeSpan.FromSeconds(40), e.NextDeferredRetryIn());
+
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        reads.ResetCount();
+        clock.Advance(40_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // the first look at damage
+        Assert.Equal(1, reads.Opens);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn()); // the first pause, not eighty seconds
+        string first = lines.About(MsLogLevel.Debug, busy, "looks damaged");
+        Assert.Contains("it is looked at again in 10 s, and settled only if that look sees the same", first);
+
+        clock.Advance(9_999);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(1, reads.Opens);                                    // not yet due
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+
+        clock.Advance(1);
+        e.RetryDeferredColdSegments();                                   // the second: the same size, the same last write
+        Assert.Equal(2, reads.Opens);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.True(File.Exists(busy), "a retry deleted a file it found damaged");
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+
+        string deferred = lines.About(MsLogLevel.Error, busy, "could not be read at startup");
+        Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
+        string settled = lines.About(MsLogLevel.Error, busy, "two retries");
+        Assert.Contains("was opened by two retries at least ten seconds apart and its bytes are damaged, "
+                      + "its size and last write unchanged in between", settled);
+        Assert.Contains($"[{_baseNano}, {_baseNano + 19 * Ms}]", settled);
+        Assert.Contains("until the next start, which deletes it if its header can still be read then and keeps it "
+                      + "otherwise. If something was still writing it, restart once that is done", settled);
+    }
+
+    /// <summary>
+    /// NO FILE AT ONE LOOK, THERE AT THE NEXT: IT IS READ. A restore that writes a copy elsewhere and
+    /// renames it over shows no file for an instant. The first look keeps the file on the queue and its
+    /// catalog entry with it; the next one reads it, under the id the catalog gave it before.
+    /// </summary>
+    [Fact]
+    public void A_file_missing_at_one_look_and_there_at_the_next_is_read()
+    {
+        string dir   = Dir("look-back");
+        string busy  = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);      // the volume is there: this is one file gone
+        string aside = Path.Combine(Dir("look-back-aside"), Path.GetFileName(busy));
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+
+        reads.ReleaseAll();
+        File.Move(busy, aside);
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);                // its entry kept
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+
+        File.Move(aside, busy);
+        clock.Advance(10_000);
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == busy).SegmentId);
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);                // under the id it had, not a new one
+    }
+
+    /// <summary>
+    /// DAMAGED AT TWO LOOKS, BUT CHANGED IN BETWEEN: NOT SETTLED. A file whose size or last write moved
+    /// between two looks is being written by somebody — a restore, a copy — and what it will hold is not
+    /// known yet. It stays on the queue, the store Degraded, and is looked at again ten seconds on; once
+    /// two looks in a row agree, it is settled. Each of the two is changed alone: a comparison of one of
+    /// them would pass the other.
+    /// </summary>
+    [Theory]
+    [InlineData("size")]
+    [InlineData("last write")]
+    public void A_file_damaged_at_two_looks_but_changed_in_between_is_not_settled(string change)
+    {
+        string dir  = Dir("look-changed-" + change.Replace(' ', '-'));
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // the first look
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        DateTime written = File.GetLastWriteTimeUtc(busy);
+        long     length  = new FileInfo(busy).Length;
+        if (change == "size")
+        {
+            using (var fs = new FileStream(busy, FileMode.Append, FileAccess.Write))
+                fs.Write(new byte[64]);                                  // still being written: still no end
+            File.SetLastWriteTimeUtc(busy, written);
+        }
+        else File.SetLastWriteTimeUtc(busy, written.AddSeconds(5));
+        Assert.Equal(change == "size", new FileInfo(busy).Length != length);
+        Assert.Equal(change != "size", File.GetLastWriteTimeUtc(busy) != written);
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // damaged, but not the same file
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // the third agrees with the second
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+    }
+
+    /// <summary>
+    /// A FAILED OPEN BETWEEN TWO LOOKS STARTS THEM AGAIN. A look at damage, then an open that fails —
+    /// the file held again by whoever is writing it — then damage again, the same size and last write as
+    /// the first: not settled. Two looks that agree must be two looks in a row. And a look gives the file
+    /// its failures back: it answered, so the volume under it is there — the failure after it waits
+    /// twenty seconds, not the backoff the failures before it had grown.
+    /// </summary>
+    [Fact]
+    public void A_failed_open_between_two_looks_starts_them_again()
+    {
+        string dir  = Dir("look-failure");
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // a failure
+        clock.Advance(20_000);
+        e.RetryDeferredColdSegments();                                   // two
+
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        clock.Advance(40_000);
+        e.RetryDeferredColdSegments();                                   // a look at damage
+
+        reads.Hold(busy);
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // held again: a failure
+        Assert.Equal(TimeSpan.FromSeconds(20), e.NextDeferredRetryIn()); // the first failure's wait
+
+        reads.ReleaseAll();
+        clock.Advance(20_000);
+        e.RetryDeferredColdSegments();                                   // damage again, unchanged: a first look again
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+    }
+
+    /// <summary>
+    /// A LOOK THAT COULD NOT BE HAD SETTLES NOTHING. Damage seen, but the file system would not say the
+    /// file's size and last write: nothing for the next look to agree with, however often it happens —
+    /// the file stays on the queue, and two looks that can be compared are needed after it.
+    /// </summary>
+    [Fact]
+    public void A_look_whose_size_and_last_write_could_not_be_had_settles_nothing()
+    {
+        string dir  = Dir("look-unknown");
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        e._lookAtDeferredForTest = _ => null;
+        for (int i = 0; i < 3; i++)
+        {
+            clock.Advance(10_000);
+            e.RetryDeferredColdSegments();
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        }
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+
+        e._lookAtDeferredForTest = null;
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                   // the first look that can be compared
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+    }
+
+    /// <summary>
+    /// GONE AT TWO LOOKS TEN SECONDS APART: SETTLED, AND SAID. The store leaves Degraded at the second
+    /// look, not the first; the window recorded for the file — every window, for one whose name says
+    /// none and whose header could not be read — stays reported unreadable until a restart, and the
+    /// line says which. The startup line's advice is the cure that leads here: move it aside, restart.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_file_gone_at_two_looks_is_settled_and_the_line_says_what_stays_unreadable(bool named)
+    {
+        string dir     = Dir("gone-said-" + named);
+        string written = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        string file    = named ? written : Path.Combine(dir, "spans-copy.trc");
+        if (!named) File.Move(written, file);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        using var e = Open(dir, new Reads(), clock, lines);
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e.LoadColdSegments();                                        // held: not even its header read
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        File.Delete(file);
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // one look
+        clock.Advance(9_999);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // the second not yet due
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        clock.Advance(1);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+
+        string deferred = lines.About(MsLogLevel.Error, file, "could not be read at startup");
+        Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
+        string said = lines.About(MsLogLevel.Warning, file, "is gone from disk");
+        Assert.Contains("two retries at least ten seconds apart found no file", said);
+        Assert.EndsWith("The trace store is not held Degraded for it", said);
+        var other = await ListAsync(e, _baseNano + 2 * Hour - Second, _baseNano + 2 * Hour + Second);
+        if (named)
+        {
+            Assert.Contains($"[{_baseNano}, {_baseNano + 19 * Ms}]", said);
+            Assert.Contains("stays reported as unreadable until the service restarts or retention passes that window", said);
+            Assert.False(other.Unreadable);
+        }
+        else
+        {
+            Assert.Contains("Neither its name nor its header said which window it held, so every trace query reports "
+                          + "an unreadable region until the service restarts", said);
+            Assert.True(other.Unreadable);
+        }
+    }
+
+    /// <summary>
+    /// DAMAGED TO ITS HEADER, A FILE KEEPS THE WINDOW RECORDED FOR IT. A file whose name says nothing,
+    /// held at startup by a hand that let its header be read: deferred over the header's window. By the
+    /// two looks that settle it the header is damaged too — the file claims nothing now — so the window
+    /// recorded at startup is what stays unreadable: not every window, which one damaged copy would make
+    /// of the whole install, and not none, which would call its window complete without it.
+    /// </summary>
+    [Fact]
+    public async Task A_file_damaged_to_its_header_keeps_the_window_recorded_for_it_at_startup()
+    {
+        string dir      = Dir("damaged-recorded");
+        string written  = WriteSegment(dir, 3_000, _baseNano, count: 20);
+        string nameless = Path.Combine(dir, "spans-copy.trc");
+        File.Move(written, nameless);
+        WriteSegment(dir, 4_000, _baseNano + 2 * Hour, count: 10);
+        Assert.True(UnreadableRegionLog.TryClaimedRange(nameless, out long min, out long max));   // its header's window
+
+        var lines = new Lines();
+        var reads = new Reads();
+        reads.Hold(nameless);
+        using var e = Open(dir, reads, lines: lines);
+        e.LoadColdSegments();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        reads.ReleaseAll();
+        MakeHeaderless(nameless);
+        Assert.False(UnreadableRegionLog.TryClaimedRange(nameless, out _, out _));
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.True(File.Exists(nameless));
+        Assert.True(e.ColdRangeUnreadableForTest(min, max), "the window recorded for it was called complete");
+        Assert.True(e.ColdRangeUnreadableForTest(max, max));
+        Assert.False(e.ColdRangeUnreadableForTest(max + 1, max + Hour), "a file damaged to its header made every window unreadable");
+        Assert.Equal(10, (await ListAsync(e, _baseNano + 2 * Hour - Second, _baseNano + 2 * Hour + Second)).Rows.Count);
+
+        string settled = lines.About(MsLogLevel.Error, nameless, "two retries");
+        Assert.Contains("its bytes are damaged, its header too", settled);
+        Assert.Contains($"the window recorded for it at startup, [{min}, {max}], reports an unreadable region until the "
+                      + "file is moved aside and the service restarted", settled);
+    }
+
+    /// <summary>
+    /// …AND ONE THAT NEVER SAID A WINDOW CLAIMS EVERY WINDOW STILL. Held at startup so that not even its
+    /// header could be read, and damaged to its header by the two looks that settle it: no window was
+    /// ever known for it, so every window stays unreadable — and the store is Available, its wait over.
+    /// </summary>
+    [Fact]
+    public async Task A_nameless_file_damaged_to_its_header_stays_every_window()
+    {
+        string dir      = Dir("damaged-everywhere");
+        string written  = WriteSegment(dir, 3_000, _baseNano, count: 20);
+        string nameless = Path.Combine(dir, "spans-copy.trc");
+        File.Move(written, nameless);
+        WriteSegment(dir, 4_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        using var e = Open(dir, new Reads(), lines: lines);
+        using (new FileStream(nameless, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e.LoadColdSegments();
+        string deferred = lines.About(MsLogLevel.Error, nameless, "could not be read at startup");
+        Assert.Contains("its name does not say which window it holds", deferred);
+        Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
+
+        MakeHeaderless(nameless);
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.True((await ListAsync(e, _baseNano + 2 * Hour - Second, _baseNano + 2 * Hour + Second)).Unreadable);
+        string settled = lines.About(MsLogLevel.Error, nameless, "two retries");
+        Assert.Contains("since neither its name nor its header says which window it holds, every trace query reports "
+                      + "an unreadable region until the file is moved aside and the service restarted", settled);
+    }
+
+    /// <summary>
+    /// A DAMAGED FILE WHOSE NAME SAYS NOTHING IS ITS HEADER'S WINDOW once the retries that settle it can
+    /// read the header. Held at startup, it claimed every window — neither its name nor its header could
+    /// say otherwise. Two retries find it damaged with its header readable: from then on only the
+    /// header's window is unreadable. Left at every window, one damaged copy made the whole install
+    /// unreadable until a restart, under a banner promising a background retry that no longer comes.
     /// </summary>
     [Fact]
     public async Task A_nameless_file_a_retry_finds_damaged_is_unreadable_over_its_header_s_window_only()
@@ -737,6 +1380,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         CorruptFooter(nameless);
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // one look: not yet
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
 
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.True(File.Exists(nameless));
@@ -751,10 +1396,11 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// A FILE GONE BEFORE ITS RETRY TAKES ITS INDEX RUN WITH IT. Its catalog entry is dropped, as the
-    /// next start's reconcile would drop it, and the run that covered only that file is closed and
-    /// deleted — not left open until a restart, holding a bloom in memory and a handle on a
-    /// <c>.tix</c> that no lookup would consult.
+    /// A FILE GONE BEFORE ITS RETRY TAKES ITS INDEX RUN WITH IT — once a second look has found it gone
+    /// too. Its catalog entry is dropped, as the next start's reconcile would drop it, and the run that
+    /// covered only that file is closed and deleted — not left open until a restart, holding a bloom in
+    /// memory and a handle on a <c>.tix</c> that no lookup would consult. After one look, both stay: a
+    /// file moved out for an instant comes back to find its id.
     /// </summary>
     [Fact]
     public void A_file_gone_before_its_retry_has_its_catalog_entry_and_its_index_run_retired()
@@ -774,6 +1420,9 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         reads.ReleaseAll();
         File.Delete(busy);
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(1, e.CatalogCountsForTest.Segments);                // one look retires nothing
+        Assert.Equal(1, e.DescribeIndex().OpenRuns);
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
 
         Assert.Equal(0, e.CatalogCountsForTest.Segments);
         Assert.Equal(0, e.DescribeIndex().OpenRuns);
@@ -782,9 +1431,9 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
     /// <summary>
     /// GONE WHEN OPENED, BACK BY THE TIME ITS ENTRY WOULD GO: the entry stays. The catalog entry of a
-    /// file a retry saw go is dropped only when the file system says the file is gone — a file that is
-    /// there again keeps its id for the next start, which reads it. The open here says "not found" for
-    /// a file that never left, the way a file moved out and straight back looks.
+    /// file two retries saw gone is dropped only when the file system says the file is gone — a file
+    /// that is there again keeps its id for the next start, which reads it. The opens here say "not
+    /// found" for a file that never left, the way a file moved out and straight back looks.
     /// </summary>
     [Fact]
     public void A_file_back_by_the_time_its_entry_would_be_dropped_keeps_its_catalog_entry()
@@ -801,6 +1450,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         reads.ReleaseAll();
         reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("moved out", path); };
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
 
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // settled as gone…
@@ -875,11 +1526,13 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.True(File.Exists(old), "retention deleted a file it never served");
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
 
-        // The nameless one holds it until it goes too — gone before a retry read it. That the prune alone
-        // ends a last wait is the next fact's.
+        // The nameless one holds it until it goes too — gone before a retry read it, at two looks. That
+        // the prune alone ends a last wait is the next fact's.
         File.Delete(nameless);
         refuse = false;
-        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());           // gone: settled, not Degraded
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);        // one look: not yet
+        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());           // gone at the second: settled, not Degraded
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.Equal(QueryAvailability.Available, e.Availability);
     }
@@ -936,6 +1589,36 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         Assert.Equal(1, e.DeferredColdSegmentCountForTest);
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
+    }
+
+    /// <summary>
+    /// …TO THE NANOSECOND: a wait ends when the window's LAST nanosecond is below the cutoff — the cold
+    /// segments' own test (<c>MaxStartNano &lt; cutoff</c>) — not when the cutoff reaches it: at a cutoff
+    /// equal to it, the file still holds a span that may be asked for. And the line says what is left.
+    /// </summary>
+    [Fact]
+    public void Retention_ends_a_wait_once_the_cutoff_is_past_the_window_s_last_nanosecond_not_at_it()
+    {
+        string dir  = Dir("retention-edge");
+        string held = WriteSegment(dir, 10_000, _baseNano, count: 20);
+        Assert.True(UnreadableRegionLog.TryClaimedRange(held, out _, out long max));
+
+        var lines = new Lines();
+        var reads = new Reads();
+        reads.Hold(held);
+        using var e = Open(dir, reads, lines: lines);
+        e.LoadColdSegments();
+
+        Assert.Equal(0, e.ExpireDeferredBelowForTest(max));
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+
+        Assert.Equal(1, e.ExpireDeferredBelowForTest(max + 1));
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        string said = lines.About(MsLogLevel.Warning, held, "retention has now passed");
+        Assert.EndsWith("It is left on disk: a start that can read it serves it until retention deletes it; one that "
+                      + "cannot leaves it to retention again, as now", said);
     }
 
     /// <summary>

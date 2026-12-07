@@ -215,9 +215,9 @@ jobs:
   # This job runs that test's class, and the span ring's arena facts (its trim gives memory back with
   # madvise(MADV_DONTNEED) on Linux — see the second step), and the span bloom under invariant
   # globalization, the Docker image's mode (the third step), and the WALs' durable upgrade rename and
-  # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the WALs'
-  # block reservation (the sixth), log-merge recovery (the seventh), and the trace store's deferred
-  # cold segments (the eighth). The whole
+  # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the startup
+  # sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the eighth),
+  # and the trace store's deferred cold segments (the ninth). The whole
   # suite already runs above; this job exists for the code that only does anything on Linux, or only
   # in production's mode, or whose tests were written on Windows' share modes.
   #
@@ -230,8 +230,9 @@ jobs:
   # renamed test method by running only its neighbours.
   backend-linux:
     runs-on: ubuntu-latest
-    # Restore, Debug builds of Ameto.Perf and Ameto.Storage.Tests and their references, and about a
-    # minute of tests, most of it the trace store's deferred cold segments (under one on Windows).
+    # Restore, Debug builds of Ameto.Perf and Ameto.Storage.Tests and their references, and their
+    # tests: 2 min 21 s for the whole job on a8621ee0's run, 51 s of it the trace store's deferred cold
+    # segments (48 s of tests).
     timeout-minutes: 15
     env:
       AMETO_REQUIRE_THP: '1'
@@ -504,8 +505,9 @@ jobs:
 
       # THE TRACE STORE'S DEFERRED COLD SEGMENTS, ON LINUX (#183). A segment the startup scan could
       # not open for a reason other than its bytes is kept, its window reported unreadable, the store
-      # Degraded, and it is tried again in the background until a retry reads it or finds it gone,
-      # damaged or newer, or retention passes it. The facts hold a file open with FileShare.None —
+      # Degraded, and it is tried again in the background until a retry reads it or finds it newer, or
+      # two retries at least ten seconds apart agree that it is gone or damaged and unchanged, or
+      # retention passes it. The facts hold a file open with FileShare.None —
       # which .NET emulates here with advisory locks its own opens honour, where Windows has share
       # modes — and take a data volume away and back through a link: an NTFS junction on Windows, a
       # symbolic link here, and a link that cannot be made fails the fact rather than returning early.
@@ -533,8 +535,10 @@ jobs:
             names=$(awk '/^[[:space:]]*\[(Fact|Theory)/ { want = 1; next }
                          want && match($0, /public (async )?[A-Za-z]+ [A-Za-z0-9_]+\(/) {
                            s = substr($0, RSTART, RLENGTH - 1); n = split(s, w, " "); print w[n]; want = 0 }' "$src")
-            found=$(printf '%s\n' "$names" | grep -c .)
-            declared=$(grep -cE '^[[:space:]]*\[(Fact|Theory)' "$src")
+            # `grep -c` counts zero lines with exit status 1, which ends this step under bash -e
+            # before the line below that says why; `|| true` lets that line say it.
+            found=$(printf '%s\n' "$names" | grep -c . || true)
+            declared=$(grep -cE '^[[:space:]]*\[(Fact|Theory)' "$src" || true)
             if [ "$declared" -eq 0 ] || [ "$found" -ne "$declared" ]; then
               echo "::error::read $found fact names from $src, which declares $declared; the guard's reading broke."
               exit 1
