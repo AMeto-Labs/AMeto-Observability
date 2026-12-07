@@ -257,29 +257,59 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   matching span: rows go newest first by it, and a trace a page meets that stands lower than that
   page reached waits for the page that reaches it. The cursor is where the last answer stopped:
   the instant the search reached — where the last row it sent stands or, when a page was done,
-  where that page's scan stopped — and the last trace it sent at that instant: the traces of one
-  instant go out by trace id, and none is sent twice. A page is asked up to the millisecond above
-  the cursor; one that cannot move past an instant — more traces start there, with the rest of its
-  millisecond, than the page keeps (50 to 200 at first, by `limit`), or more spans than it reads,
-  ten a trace — is asked again four times larger, up to 1 000 traces and 10 000 spans, as many as
-  the Traces page's own query reads. An instant that holds more than that stops the search there:
-  the answer says where and why, ends without `end of results`, and an answer without a row says
-  that no trace matches in the part of the window that was read, not in the window. A trace a page
-  meets above the cursor that no call sent (a span written between two pages) is passed over, and
-  said to be, by that answer and by every one after it, so an answer never says `end of results`
-  over a window it did not read. An answer cut by the size budget goes on after the last row it
-  sent; one cut by the time budget sends no part of a trace whose read it cut, and the next call
-  sends it whole. A span written while a search goes on that starts earlier than where its trace
-  stood moves the trace down; moved below the cursor, the trace comes again in a later call, with
-  that span in it.
+  where that page stopped — and the last trace it sent at that instant: the traces of one instant
+  go out by trace id, and none is sent twice or left out without a word — unless a trace's read by
+  id leaves out a span the scan met of it (see the next point). A page is asked up to the
+  millisecond above the cursor, over the window under it. One that cannot move past an instant —
+  more traces start there, with the rest of its millisecond, than the page keeps (50 to 200 at
+  first, by `limit`), or more spans than its scan reads, ten a trace: the spans of the service the
+  search is narrowed to, else of every service, whether they match or not — is asked again four
+  times larger, up to 1 000 traces and 10 000 spans, as many as the Traces page's own query reads,
+  and then over a band of the window under the cursor a quarter as wide, down to a millisecond: a
+  scan that fills with spans from all over a wide window stops above the stored files it has not
+  opened, at the top of the first of them, and a narrower band reaches the file. Once a page moves,
+  the next band is four times as wide again. A millisecond that holds more than the largest page
+  reads stops the search there, and so does a stored file that cannot be read — at its newest span,
+  for any window that reaches into the time the file covers, wherever the matches in that time lie:
+  the search does not yet go on under such a file. A file the store could not read just then — one a
+  merge was handing over, a mount that blinked — stops it the same way while the fault lasts, and
+  the answer names it among the reasons, with a later call: until the store says why a page stopped,
+  it is not told apart from a crowded millisecond. Either way the answer says where and why, ends
+  without `end of results`, and an answer without a row says that no trace matches in the part of
+  the window that was read, not in the window. A trace a page meets above the cursor that no call
+  sent (a span written between two pages), or that may not have been sent (see the next point), is
+  passed over, and said to be, by that answer and by every one after it, so an answer never says
+  `end of results` over a window it did not read. An answer cut by the size budget goes on after the
+  last row it sent; one cut by the time budget sends no part of a trace whose read it cut, and the
+  next call sends it whole. A span written while a search goes on that starts earlier than where its
+  trace stood moves the trace down; moved below the cursor, the trace comes again in a later call,
+  with that span in it.
 - **A row costs a read of the whole trace.** Each trace a page meets is read by id, one after
   another — on each page of the call that meets it until it is sent, since a span written between
-  two pages can move it: every span of it, of every service, however many. `traces_get` reads at
-  most 10 000 spans of one trace; this read has no such limit yet, and the store gathers the spans
-  before it hands over the first. So a trace of very many spans can take much of a call's time
-  budget; a call whose time ran out in such a read before it sent a row names the trace. A stored
-  file the read cannot open leaves its spans out of the row without a word: the row is then made of
-  the rest, and the trace may come again, lower, in a later call once the file reads.
+  two pages can move it: every span of it, of every service, however many. Not read: a trace a page
+  met no higher than where it stopped, which the next page reads, and the traces the calls before
+  sent, as far as the page tells without a read — those it gives first, at or above the cursor, up
+  to the last one of a single span: a trace of more spans shows no more than that it starts no
+  higher than its row. A call sends none of the traces that start at one instant before it has read
+  each of them it has not sent, and its first page is asked from the top of the cursor's
+  millisecond: N traces of one span that start at one instant, read with `limit` L, cost about N²/2L
+  reads by id over the N/L calls they take — 1 000 of them with the default 20, 25 500 reads: 1 000
+  in the first call and 20 fewer in each after it. Traces of more spans than one within the cursor's
+  millisecond are read again by every call that goes on from it: 900 of ten spans each, 40 600 reads
+  over 45 calls: 1 000 in the first and 900 in each after it. On a developer machine 1 000 such
+  reads from a stored file took 0.1–0.6 s for traces of one span and 0.7–1.7 s for ten — a small
+  part of the default 60 s budget. `traces_get` reads at most 10 000 spans of one trace; this read
+  has no such limit yet, and the store gathers the spans before it hands over the first. So a trace
+  of very many spans can take much of a call's time budget: a call whose time ran out in such a read
+  before it moved at all — no row sent, no page done — names the trace, and `traces_get` reads it
+  alone, with a call's whole budget; a call that moved hands on its cursor. A stored file the read
+  cannot open leaves its spans out of the row without a word: the row is then made of the rest, and
+  the trace stands no higher than where the page met it. On the page of a call that goes on from a
+  cursor, that can be at or above the cursor though the call before placed the trace under it — its
+  page met the trace among other rows —: such a trace is not known to have been sent, and the answer
+  says that a part of the window was passed over. Placed under the cursor, it is sent, and may be
+  one an earlier call sent higher; once the file reads, it may come again, lower. The store does not
+  yet say whether a read was whole.
 - **`traces_overview`** adds up the totals the trace store keeps with each stored segment, so a
   segment that overlaps the window is counted whole: the counts by service and of the calls
   between services may hold spans from outside the window, and the answer says so. How far
@@ -316,8 +346,11 @@ one, has it scan that service's spans alone, while for a profile of several serv
 it scans the spans of every service and keeps the profile's. And every trace a page meets is then
 read whole, by id — the spans of all its services — to make its row of the spans the profile sees.
 So the time a search takes, and the instant its cursor stops at when the time runs out, depend on
-spans of services the profile does not see, for a profile of one service too; the rows an answer
-shows never do. A filter that asks for a service the profile does not see
+spans of services the profile does not see, for a profile of one service too; for a profile of
+several services, or of all, so do whether and where a search stops at a crowded millisecond: the
+10 000 spans a page reads are every service's, and the instant it names can be the start of a span
+of a service the profile does not see, or the top of a stored file. The rows an answer shows never
+do. A filter that asks for a service the profile does not see
 (`{ service = "other" }`) selects nothing, and is answered so at once, as for a service that does
 not exist.
 
@@ -749,7 +782,15 @@ A trace search scans the spans of one service only for a profile of one service,
 names one; for a profile of several services, or of all, it scans the spans of every service and
 keeps the profile's. Each trace it meets is then read whole, every service's spans of it. So the
 time it takes, and where its cursor stops when the time runs out, depend on spans the profile does
-not see, whatever its services — never the rows it shows ([Trace tools](#trace-tools)).
+not see, whatever its services; for a profile of several services, or of all, so does a stop at a
+crowded millisecond — the 10 000 spans a page reads are every service's, and the instant named can
+be another service's span or the top of a stored file. Never the rows it shows
+([Trace tools](#trace-tools)).
+
+A stored trace file that cannot be read stops a trace search at the file's newest span, for any
+window that reaches into the time the file covers: the search does not yet go on under it. One the
+store could not read just then stops it too, while the fault lasts, and the answer does not tell
+it from a crowded millisecond: it names both.
 
 ## The record of calls
 
@@ -759,7 +800,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | Property | |
 |----------|---|
 | `Tool`, `Profile`, `ProfileId` | |
-| `ToolId` | Which tool of that name the call was to: `built-in`, a published tool's id — so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's —, or `none` for a name no tool had: such a call is not counted for a tool published under that name later. Absent only on a record an earlier build wrote, which is read by its name. |
+| `ToolId` | Which tool of that name the call was to: `built-in`, a published tool's id — the one the profile was granted under that name, else one it was not, whose call is refused; so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's —, or `none` for a name no tool had: such a call is not counted for a tool published under that name later. Absent only on a record an earlier build wrote, which is read by its name. |
 | `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A record written before there were other signals has none, and was a log call. |
 | `Status` | `OK`, `Trimmed` (cut to the budget, or a table whose scan stopped early), `Refused`, `Timed out`, `Failed` |
 | `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned, values hidden, estimated size, time taken. |
@@ -837,6 +878,6 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `GET /api/mcp/tools` | `{ builtIn, published }`: the built-in tools, and the published ones with their definitions and input schemas. A published tool saved under a name a built-in tool has had since is marked `sharesBuiltInName`: the profiles granted it are offered it in place of the built-in one. |
 | `POST /api/mcp/tools`, `PUT /api/mcp/tools/{id}`, `DELETE /api/mcp/tools/{id}` | A [published tool](#published-tools). A definition that cannot work is a `400` with `error` and the `field` it is about. |
 | `POST /api/mcp/tools/test` | `{ tool, profileId, arguments, id? }` → `{ text, isError, status, filter, events, masked, maskedBy, tokens, elapsedMs, definition }`, `maskedBy` in the three groups of the record of calls. Saves nothing. |
-| `GET /api/mcp/tools/usage` | Calls over the last `days` (7 by default), from the record of calls: `builtIn` by the built-in tool's name, `published` by the published tool's id, and `calls` by name alone, as an earlier build counted them — for a name a published tool and a built-in one share, both together. A call to a name no tool had (`ToolId` `none`) is counted in `calls` alone, whatever tool has the name since. A record an earlier build wrote, which has no `ToolId`, counts for the built-in tool of its name if that build had one — a log tool — and else for the published tool that has its name now; a record of a published tool renamed or deleted since, or of one saved under a name a built-in tool took later, is counted in `calls` alone. `partial` when the read stopped early. |
-| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. With a `profileId`, only an event of a service the profile reads, as for a span. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, startTimeUnixNano, durationNanos, kind, status, name, attributes, masked }`: the four after `service` as the traces API gives them, which no rule changes; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
+| `GET /api/mcp/tools/usage` | Calls over the last `days` (7 by default), from the record of calls: `builtIn` by the built-in tool's name, `published` by the published tool's id, and `calls` by name alone, as an earlier build counted them — for a name a published tool and a built-in one share, both together. A call to a name no tool had (`ToolId` `none`) is counted in `calls` alone, whatever tool has the name since. A record an earlier build wrote, which has no `ToolId`, counts for the built-in tool of its name if that build had one — a log tool — and else for the published tool that has its name now, one saved under a name a built-in tool took later included, while it keeps that name; when no published tool has the name now — renamed or deleted since —, the record is counted in `calls` alone. `partial` when the read stopped early. |
+| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a millisecond that holds more spans than the largest page reads, or a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. With a `profileId`, only an event of a service the profile reads, as for a span. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, startTimeUnixNano, durationNanos, kind, status, name, attributes, masked }`: the four after `service` as the traces API gives them, which no rule changes; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
 | `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them, and which tool of its name it was to: `toolId`, a published tool's id, and `builtIn`, true for a built-in tool — `toolId` null and `builtIn` false on a call to a name no tool had, both null on a record an earlier build wrote. |

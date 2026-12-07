@@ -1,10 +1,13 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Ameto.Core;
+using Ameto.Mcp;
 using Ameto.Mcp.Tools;
 using Ameto.Query;
+using Ameto.Query.Filtering;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,7 +18,8 @@ namespace Ameto.Integration.Tests;
 /// A log store slower than the preview's time budget: the preview of an event says its read was
 /// cut, in the same <c>partial</c> a span's preview answers with, so that <c>found: false</c> is
 /// never read as "there is no such event" — whether the read was cut by an exception or ended
-/// without a word, as the store's executor ends a read whose token is cancelled.
+/// without a word, as the store's executor ends a read whose token is cancelled. And the filter
+/// the store is asked a read with, which only the store sees.
 /// </summary>
 public sealed class McpStalledLogStoreTests(McpStalledLogStoreTests.Host host) : IClassFixture<McpStalledLogStoreTests.Host>
 {
@@ -53,10 +57,16 @@ public sealed class McpStalledLogStoreTests(McpStalledLogStoreTests.Host host) :
         /// </summary>
         public const string QuietService = "quiet-log-store";
 
-        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) =>
-            request.Filter?.Contains(StalledService, StringComparison.Ordinal) == true ? StallAsync(ct)
-          : request.Filter?.Contains(QuietService, StringComparison.Ordinal) == true   ? QuietAsync(ct)
-          : inner.ExecuteAsync(request, ct);
+        /// <summary>The filter of every read the store was asked, in order.</summary>
+        public ConcurrentQueue<string?> Filters { get; } = new();
+
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default)
+        {
+            Filters.Enqueue(request.Filter);
+            return request.Filter?.Contains(StalledService, StringComparison.Ordinal) == true ? StallAsync(ct)
+                 : request.Filter?.Contains(QuietService, StringComparison.Ordinal) == true   ? QuietAsync(ct)
+                 : inner.ExecuteAsync(request, ct);
+        }
 
         private static async IAsyncEnumerable<LogEvent> StallAsync([EnumeratorCancellation] CancellationToken ct)
         {
@@ -114,5 +124,34 @@ public sealed class McpStalledLogStoreTests(McpStalledLogStoreTests.Host host) :
 
         Assert.False(body.GetProperty("found").GetBoolean(), body.ToString());
         Assert.True(body.GetProperty("partial").GetBoolean(), body.ToString());
+    }
+
+    [Fact]
+    public async Task ThePreviewAsAProfile_AsksTheStoreUnderItsScope_AFilterTheScopeIsWrittenInto_AndAsGivenOneItIsNot()
+    {
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        string batch   = "Batch-" + Guid.NewGuid().ToString("N")[..8];
+        var (profileId, _) = await McpTesting.CreateProfileAsync(admin, new { name = "read under its scope", services = new[] { service } });
+        var profile = host.Services.GetRequiredService<McpStore>().Current.FindProfile(profileId)!;
+        var logs    = (StallingLogs)host.Services.GetRequiredService<IQueryExecutor>();
+
+        // Under the scope, the store reads the profile's service alone; as given — into toLower the
+        // scope cannot be written —, it reads every service, and the preview passes the events of
+        // the others by as they come. Either way the answer is the same: only the store sees which.
+        string scoped = $"Batch = '{batch}'", lowered = $"toLower(Batch) = '{batch.ToLowerInvariant()}'";
+        string underScope = FilterGuard.Compose(FilterParser.Parse(scoped), profile);
+        Assert.NotEqual(scoped, underScope);
+        Assert.Contains(service, underScope);
+        foreach (var (filter, asked) in (ValueTuple<string, string>[])[(scoped, underScope), (lowered, lowered)])
+        {
+            int before = logs.Filters.Count;
+            using var response = await admin.PostAsJsonAsync("/api/mcp/preview", new { filter, profileId });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.False(body.GetProperty("found").GetBoolean(), body.ToString());
+            // The reads of this preview: the only ones that name its batch.
+            Assert.Equal([asked], logs.Filters.Skip(before).Where(f => f?.Contains(batch, StringComparison.OrdinalIgnoreCase) == true).Distinct());
+        }
     }
 }

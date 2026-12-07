@@ -199,9 +199,10 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.Equal(5, (await client.ListToolsAsync()).Count);
 
         // What a busy server does at any moment: a garbage collection between the client's last
-        // request and the change. The session was once held, weakly, by the server object that
-        // request was handed, which is the request's own: a collection here lost the session, and
-        // the client was never told — which a full run of the suite hit now and then.
+        // request and the change. The session was once held, weakly, by the server object its
+        // first request was handed — here that one —, which is the request's own: a collection
+        // here lost the session, and the client was never told, which a full run of the suite
+        // hit now and then.
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -495,6 +496,30 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.False(usage.GetProperty("published").TryGetProperty(id, out var counted), $"counted for the tool: {counted}");
         Assert.False(usage.GetProperty("published").TryGetProperty(McpAudit.NoTool, out _));
         Assert.Equal(1, usage.GetProperty("calls").GetProperty(name).GetInt64());
+    }
+
+    [Fact]
+    public async Task ACallToAPublishedToolTheProfileIsNotGranted_IsRefused_AndRecordedAsACallToThatTool()
+    {
+        var admin = await _host.AdminAsync();
+        var (granted, _)    = await McpTesting.CreateProfileAsync(admin, new { name = "granted the tool" });
+        var (other, key)    = await McpTesting.CreateProfileAsync(admin, new { name = "not granted it" });
+        string name = NewName("granted_elsewhere");
+        var saved = await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { granted } });
+        string id = saved.GetProperty("id").GetString()!;
+        await using (var client = await McpTesting.ConnectAsync(_host, key))
+        {
+            var (answer, error) = await McpTesting.CallAsync(client, name, Args());
+            Assert.True(error, answer);
+            Assert.Contains("is not offered to this profile", answer);
+        }
+
+        // A tool had the name: the call was to it, though not one the profile may make.
+        var call = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={other}")).GetProperty("calls").EnumerateArray());
+        Assert.Equal(id, call.GetProperty("toolId").GetString());
+        Assert.False(call.GetProperty("builtIn").GetBoolean());
+        var usage = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+        Assert.Equal(1, usage.GetProperty("published").GetProperty(id).GetInt64());
     }
 
     [Fact]

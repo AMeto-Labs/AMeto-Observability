@@ -69,6 +69,52 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
     }
 
     [Fact]
+    public async Task ACallThatGoesOnInsideACrowdedInstant_DoesNotReadAgainTheTracesSentThere_AndMovesOn()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(125));
+        // 45 one-span traces at one instant, 20 a call. Once the first call has sent 20, a read of
+        // any of those 20 by id takes 2 s of the 3 s a call has: a call that went on from the
+        // cursor by reading them again would run out of time before it sent a row, hand on no
+        // cursor, and the call after it the same. The page gives them first, at or above the
+        // cursor: none is read again, and each call reads the traces of the instant still to send.
+        McpTraceTesting.Span[] spans = [.. Enumerable.Range(0, 45).Select(_ => One(service, "crowd", t0 + Ms / 2))];
+        McpTraceTesting.Write(host, spans);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "a crowd sent in part", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(t0, ("filter", "{ name = \"crowd\" }"), ("limit", 20));
+        var (first, firstError) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(firstError, first);
+        var shown = Refs(first);
+        Assert.Equal(20, shown.Count);
+        foreach (var span in spans.Where(s => shown.Contains(s.Trace.ToString())))
+            host.Engine.SlowRead(span.Trace, TimeSpan.FromSeconds(2));
+
+        string? cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n").Groups[1].Value;
+        Assert.NotEmpty(cursor);
+        var reads = new List<int>();
+        for (int call = 0; call < 3 && cursor is not null; call++)
+        {
+            int before = host.Engine.Reads;
+            var (page, error) = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", cursor)]);
+            Assert.False(error, page);
+            Assert.DoesNotContain("note:", page);
+            reads.Add(host.Engine.Reads - before);
+            shown.AddRange(Refs(page));
+            var more = Regex.Match(page, @"\nmore: call again with cursor=(\S+)\n");
+            cursor = more.Success ? more.Groups[1].Value : null;
+            if (cursor is null) Assert.EndsWith("\nend of results\n", page);
+        }
+        Assert.Null(cursor);
+        Assert.Equal(spans.Select(static s => s.Trace.ToString()).OrderDescending(StringComparer.Ordinal), shown);
+        // The 25 not sent, then the 5 still not sent.
+        Assert.Equal([25, 5], reads);
+    }
+
+    [Fact]
     public async Task ATraceWhoseReadTheBudgetCuts_IsNotSentInPart_AndTheNextCallSendsItWhole()
     {
         await McpTraceTesting.ReadyAsync(host);
@@ -106,13 +152,59 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         Assert.DoesNotContain("cursor=", stuck);
         Assert.EndsWith(
             $"\nThe search did not get far enough to go on from: the time budget ran out while trace {trace} was read whole. " +
-            "Narrow the window or the filter; traces_get shows that trace.\n", stuck);
+            "Narrow the window or the filter; traces_get reads that trace alone.\n", stuck);
+
+        // traces_get reads it with a call's whole budget, and nothing else: here the read still
+        // stalls past it, and the answer shows what was read and says so.
+        var (alone, aloneError) = await McpTraceTesting.Call(client, "traces_get", [("trace", trace.ToString())]);
+        Assert.False(aloneError, alone);
+        Assert.StartsWith($"trace {trace} · {McpTraceTesting.Stamp(t0)} UTC · ", alone);
+        Assert.Contains(" · 1 span · services: ", alone);
+        Assert.EndsWith("\nnote: the call ran out of its time budget; the trace above may be incomplete.\n", alone);
 
         host.Engine.SlowRead(trace, TimeSpan.Zero);
         var (next, nextError) = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", cursor)]);
         Assert.False(nextError, next);
         Assert.Equal([trace.ToString()], Refs(next));
         Assert.Matches($@"(?m)^{trace}\s+{Regex.Escape(McpTraceTesting.Stamp(t0))}\s+10 ms\s+{service}\s+match\s+ok\s+2\s+{service}$", next);
+        Assert.EndsWith("\nend of results\n", next);
+    }
+
+    [Fact]
+    public async Task ATraceWhoseReadTheBudgetCuts_AfterAnotherOfItsInstantWasRead_LeavesBothUnsent_AndIsNamed()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(110));
+        // Two traces at one instant. The page gives the one of the higher id first; it is read
+        // whole and waits — a trace of its instant still to come might go before it. The other's
+        // read stalls past the 3 s the call has: the call moved nowhere, sends neither, and names
+        // the trace whose read was cut, not the one read before it.
+        var one = One(service, "match", t0);
+        var two = One(service, "match", t0);
+        var (high, low) = string.CompareOrdinal(one.Trace.ToString(), two.Trace.ToString()) > 0 ? (one, two) : (two, one);
+        McpTraceTesting.Write(host, high, low);
+        host.Engine.SlowRead(low.Trace, TimeSpan.FromSeconds(30));
+        bool highRead = false;
+        host.Engine.OnRead(high.Trace, () => highRead = true);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "cut after one of its instant", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(t0, ("filter", "{ name = \"match\" }"));
+        var (cut, cutError) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(cutError, cut);
+        Assert.True(highRead, "the trace of the higher id was not read before the cut one");
+        Assert.Empty(Refs(cut));
+        Assert.DoesNotContain("cursor=", cut);
+        Assert.EndsWith(
+            $"\nThe search did not get far enough to go on from: the time budget ran out while trace {low.Trace} was read whole. " +
+            "Narrow the window or the filter; traces_get reads that trace alone.\n", cut);
+
+        host.Engine.SlowRead(low.Trace, TimeSpan.Zero);
+        var (next, nextError) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(nextError, next);
+        Assert.Equal([high.Trace.ToString(), low.Trace.ToString()], Refs(next));
         Assert.EndsWith("\nend of results\n", next);
     }
 }
