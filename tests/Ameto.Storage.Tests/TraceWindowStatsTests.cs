@@ -201,18 +201,22 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     // ── The .stats layout, for the tests that tear it ─────────────────────────
 
     /// <summary>
-    /// Where the parts of a format-2 sidecar are: the section, its head's block count and body
-    /// checksum, the end of its head (where the head's CRC is), the blocks and their end (where theirs is).
+    /// Where the parts of a format-2 sidecar are: the section, its head's block count, blocks' length
+    /// and body checksum, the end of its head (where the head's CRC is), the blocks and their end
+    /// (where theirs is) — by the length the head gives, as a reader takes them.
     /// </summary>
-    private readonly record struct Layout(int SectionAt, int Services, int BlockCountAt, int BodyCrcAt, int HeadEnd, int BlocksAt, int BlocksEnd);
+    private readonly record struct Layout(
+        int SectionAt, int Services, int BlockCountAt, int BlocksLengthAt, int BodyCrcAt, int HeadEnd, int BlocksAt, int BlocksEnd);
 
     private static Layout LayoutOf(byte[] stats)
     {
         int sectionAt    = (int)BinaryPrimitives.ReadInt64LittleEndian(stats.AsSpan(stats.Length - 12));
         int services     = (int)BinaryPrimitives.ReadUInt32LittleEndian(stats.AsSpan(6));
         int blockCountAt = sectionAt + 20 + 16 * services;      // after magic, range, sums
-        int headEnd      = blockCountAt + 4 + 4;                // blockCount, bodyCrc
-        return new(sectionAt, services, blockCountAt, blockCountAt + 4, headEnd, headEnd + 4, stats.Length - 12 - 4);
+        int headEnd      = blockCountAt + 4 + 8 + 4;            // blockCount, blocksLength, bodyCrc
+        int blocksAt     = headEnd + 4;
+        int blocksLength = (int)BinaryPrimitives.ReadInt64LittleEndian(stats.AsSpan(blockCountAt + 4));
+        return new(sectionAt, services, blockCountAt, blockCountAt + 4, blockCountAt + 12, headEnd, blocksAt, blocksAt + blocksLength);
     }
 
     /// <summary>The head's checksum made right again: what a writer with a bug would have produced.</summary>
@@ -478,6 +482,45 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         AssertExact(read, w);
     }
 
+    /// <summary>
+    /// A WINDOW PAST THE ENDS OF <c>long</c> NANOSECONDS IS HELD AT THEM, NOT WRAPPED. An edge's
+    /// milliseconds times a million wrap after 2262 and before 1677 — to the other side of the epoch,
+    /// where an answer called exact would count another window. From a second before the corpus to
+    /// 2300, and from 1600 to 2300: every span, exact, the window covered to the end of <c>long</c>.
+    /// Wholly after 2262: nothing, exact. And a closed store's refusal says the same window.
+    /// </summary>
+    [Fact]
+    public async Task A_window_past_the_ends_of_long_nanoseconds_is_held_at_them_not_wrapped()
+    {
+        string dir = Dir("saturate");
+        var    all = Corpus(3_000);
+        SpanWriter.Write(dir, all);
+        var e     = Open(dir);
+        var y1600 = new DateTimeOffset(1600, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var y2300 = new DateTimeOffset(2300, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var y2301 = new DateTimeOffset(2301, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        foreach (var (from, fromNano) in new[] { (Base.AddSeconds(-1), _baseNano - 1_000 * Ms), (y1600, long.MinValue) })
+        {
+            var read = await e.GetWindowStatsAsync(from, y2300);
+            AssertCounts(Count(all, long.MinValue, long.MaxValue), read);
+            Assert.True(read.Exact);
+            Assert.Equal(fromNano,      read.CoveredFromNano);
+            Assert.Equal(long.MaxValue, read.CoveredToNano);
+        }
+
+        var past = await e.GetWindowStatsAsync(y2300, y2301);
+        Assert.Empty(past.Services);
+        Assert.True(past.Exact);
+        Assert.Equal(long.MaxValue, past.CoveredFromNano);
+
+        var closed = new TraceStorageEngine(Dir("saturate-closed"), NullLogger<TraceStorageEngine>.Instance);
+        closed.Dispose();
+        var refused = await closed.GetWindowStatsAsync(y1600, y2300);
+        Assert.True(refused.Unreadable);
+        Assert.Equal(long.MinValue, refused.CoveredFromNano);
+        Assert.Equal(long.MaxValue, refused.CoveredToNano);
+    }
     // ── What a read cannot vouch for, it says ──────────────────────────────────
 
     /// <summary>
@@ -537,6 +580,37 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         AssertExact(after, w);
         Assert.Equal(atEdge ? 2 : 0, BlockReads());
         Assert.Equal(0, e.StatsRebuildQueuedForTest);
+    }
+
+    /// <summary>
+    /// AN OLDER RELEASE'S ENTRY OF NO SPAN COUNTS NOTHING AND NAMES NOTHING. A format-1 body with one
+    /// entry more than its spans need: "BILLING", no span, its shortest and longest duration 0 — the
+    /// body's mark of "none". It is not in the answer: counted, it would bring billing's shortest
+    /// duration down to 0 and lend billing its spelling, the ordinal-least, though no span of it is
+    /// in the window.
+    /// </summary>
+    [Fact]
+    public async Task An_older_release_s_entry_of_no_span_counts_nothing_and_names_nothing()
+    {
+        string dir = Dir("no-span-entry");
+        var    all = Corpus(3_000, service: i => i % 2 == 0 ? "billing" : "ledger");
+        string trc = SpanWriter.Write(dir, all).FilePath;
+        MakeFormat1(trc);
+        byte[] v1    = File.ReadAllBytes(StatsOf(trc));
+        byte[] name  = "BILLING"u8.ToArray();
+        byte[] entry = new byte[2 + name.Length + 4 + 4 + 8 + 8 + 4 * HistogramBuckets.Count];   // all zero but the name
+        BinaryPrimitives.WriteUInt16LittleEndian(entry, (ushort)name.Length);
+        name.CopyTo(entry, 2);
+        byte[] body = [.. v1, .. entry];
+        BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(6), BinaryPrimitives.ReadUInt32LittleEndian(v1.AsSpan(6)) + 1);
+        File.WriteAllBytes(StatsOf(trc), body);
+        var e = Open(dir);
+        var w = W(-1_000, 4_000);
+
+        var read = await Read(e, w);
+
+        AssertCounts(Count(all, w.FromNano, w.ToNano), read, sums: false);
+        Assert.True(read.Exact);
     }
 
     /// <summary>
@@ -672,10 +746,14 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     /// A SEGMENT WHOSE SPANS WILL NOT READ IS NOT REBUILT AGAIN AND AGAIN. Its sidecar missing and a
     /// block of its <c>.trc</c> torn: the rebuild fails on the file's own bytes, and asking again will
     /// not change them — no later read queues it in this process, an hour on or not, and the one
-    /// warning says so: not "tried again", which a machine fault's says.
+    /// warning says so: not "tried again", which a machine fault's says. So too when a read meets the
+    /// sidecar missing while the rebuild reads the spans, and queues the segment again: what it put
+    /// back is settled with the rest, not taken a second time.
     /// </summary>
-    [Fact]
-    public async Task A_segment_whose_spans_will_not_read_is_rebuilt_once_and_not_again()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_segment_whose_spans_will_not_read_is_rebuilt_once_and_not_again(bool metDuringItsRebuild)
     {
         string dir = Dir("torn-rebuild");
         string trc = SpanWriter.Write(dir, Corpus(6_000)).FilePath;
@@ -685,14 +763,23 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         var e     = Open(dir, logger: log);
         var clock = new FakeClock();
         e._clockMsForTest = clock.Now;
-        int rebuildReads = 0;
-        e._statsRebuildReadForTest = _ => Interlocked.Increment(ref rebuildReads);
         var w = W(1_000, 2_000);
+        int rebuildReads = 0;
+        e._statsRebuildReadForTest = _ =>
+        {
+            Interlocked.Increment(ref rebuildReads);
+            if (!metDuringItsRebuild) return;
+#pragma warning disable xUnit1031 // the seam is synchronous: the read runs inside the rebuild, as a request's would beside it
+            e.GetWindowStatsAsync(w.From, w.To).GetAwaiter().GetResult();   // queues it again; no Assert: the rebuild's catch would swallow it
+#pragma warning restore xUnit1031
+        };
 
         Assert.True((await Read(e, w)).Unreadable);
         Assert.Equal(1, e.StatsRebuildQueuedForTest);
         Assert.True(e.RebuildNextStatsSidecar());
         Assert.Equal(1, rebuildReads);
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);              // what the read put back, settled with the rest
+        Assert.Null(e.NextStatsRebuildIn());
         Assert.False(File.Exists(StatsOf(trc)));
         Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
 
@@ -756,42 +843,169 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         Assert.Equal(0, e.StatsRebuildQueuedForTest);   // the sidecar is sound: nothing to rebuild
     }
 
+    /// <summary>A span as a cut block's proof is handed it.</summary>
+    private readonly record struct Fed(long Start, long Duration, string Service, SpanStatusCode Status);
+
     /// <summary>
-    /// A CUT BLOCK IS ADDED ALL OR NOTHING. Its spans are walked once to prove them whole and held to
-    /// what the section says of the block — how many spans, and the range of their starts, the range
-    /// that made it a block an edge cuts — and only then added: a block holding a span fewer than the
-    /// section claims, or starting a nanosecond away from either end of the range the section gives
-    /// it, throws having added nothing. The caller then counts the block whole from the section — over
-    /// a partial walk, its first spans would be counted twice.
+    /// A CUT BLOCK HOLDS ONLY SPANS THAT COME TO WHAT ITS ENTRIES SAY, FIGURE BY FIGURE. The proof of
+    /// block 0, made from the sidecar as a read makes it, is handed the block's own spans with ONE
+    /// figure of one service changed — and every other figure of every service still what the
+    /// entries say, which the case checks first on its own count: a proof that did not hold that
+    /// figure would pass them. A span of a service no entry names, a start a nanosecond inside
+    /// either end of the block's range, a span fewer: the same. Unchanged, they hold.
     /// </summary>
     [Theory]
-    [InlineData("a span more")]
+    [InlineData("unchanged")]
+    [InlineData("an error more")]
+    [InlineData("the duration sum")]
+    [InlineData("the shortest duration")]
+    [InlineData("the longest duration")]
+    [InlineData("a bucket")]
+    [InlineData("a span of a service no entry names")]
     [InlineData("the first start later")]
     [InlineData("the last start earlier")]
-    public void A_cut_block_is_added_all_or_nothing(string claim)
+    [InlineData("a span fewer")]
+    public void A_cut_block_holds_only_spans_that_come_to_what_its_entries_say(string change)
     {
-        string dir    = Dir("all-or-nothing");
-        var    all    = Corpus(12_000);
-        string trc    = SpanWriter.Write(dir, all).FilePath;
-        long   block0 = BlocksOf(trc)[0].Offset;
-        long   min    = all[0].StartTimeUnixNano;
-        long   max    = all[SpanWriter.BlockSize - 1].StartTimeUnixNano;
-        var    w      = W(1_000, 9_000);
+        string dir   = Dir("cut-proof");
+        var    all   = Corpus(12_000);
+        string trc   = SpanWriter.Write(dir, all).FilePath;
+        var    block = all.Take(SpanWriter.BlockSize)
+                          .Select(s => new Fed(s.StartTimeUnixNano, s.DurationNanos, s.ServiceName, s.Status)).ToList();
+        var    was   = Figures(block);
 
-        using var handle = File.OpenHandle(trc);
-        long length = RandomAccess.GetLength(handle);
+        // Every service of the five is given every one of the nine durations, ok and in error.
+        int At(long duration, int skip = 0) =>
+            block.Select((s, i) => (s, i)).Where(x => x.s.Service == "ledger" && x.s.Duration == duration).Skip(skip).First().i;
+        void Move(int i, long by) => block[i] = block[i] with { Duration = block[i].Duration + by };
 
-        var  claimedWrong = new StatsSidecar.WindowStats(w.FromNano, w.ToNano);
-        uint spans        = (uint)SpanWriter.BlockSize + (claim == "a span more" ? 1u : 0u);
-        long claimedMin   = min + (claim == "the first start later"  ? 1 : 0);
-        long claimedMax   = max - (claim == "the last start earlier" ? 1 : 0);
-        Assert.Throws<InvalidDataException>(() =>
-            SpanReader.AddBlockWindow(handle, length, block0, spans, claimedMin, claimedMax, claimedWrong, trc));
-        Assert.Empty(claimedWrong.Build().Services);
+        string? figure = null;   // the one figure of "ledger" the change moves
+        switch (change)
+        {
+            case "unchanged": break;
+            case "an error more":
+            {
+                int ok = block.FindIndex(s => s.Service == "ledger" && s.Status != SpanStatusCode.Error);
+                block[ok] = block[ok] with { Status = SpanStatusCode.Error };
+                figure = "errors";
+                break;
+            }
+            case "the duration sum":        // 3 ms and a nanosecond: the same bucket, neither end
+                Move(At(3 * Ms), +1);
+                figure = "sum";
+                break;
+            case "the shortest duration":   // 1 µs a nanosecond shorter, 3 ms a nanosecond longer: the same sum and buckets
+                Move(At(1_000), -1);
+                Move(At(3 * Ms), +1);
+                figure = "min";
+                break;
+            case "the longest duration":    // 60 s a nanosecond longer, 3 ms a nanosecond shorter
+                Move(At(60_000 * Ms), +1);
+                Move(At(3 * Ms), -1);
+                figure = "max";
+                break;
+            case "a bucket":                // 9 ms to 10 ms, across the 10 ms bound; 47 ms to 46 ms, within its bucket
+                Move(At(9 * Ms), +Ms);
+                Move(At(47 * Ms), -Ms);
+                figure = "buckets";
+                break;
+            case "a span of a service no entry names":
+                block.Insert(2, new Fed(block[1].Start, 3 * Ms, "nobody", SpanStatusCode.Ok));
+                break;
+            case "the first start later":
+                block[0] = block[0] with { Start = block[0].Start + 1 };
+                break;
+            case "the last start earlier":
+                block[^1] = block[^1] with { Start = block[^1].Start - 1 };
+                break;
+            case "a span fewer":
+                block.RemoveAt(block.Count / 2);
+                break;
+        }
 
-        var claimedRight = new StatsSidecar.WindowStats(w.FromNano, w.ToNano);
-        SpanReader.AddBlockWindow(handle, length, block0, (uint)SpanWriter.BlockSize, min, max, claimedRight, trc);
-        AssertCounts(Count(all.Take(SpanWriter.BlockSize), w.FromNano, w.ToNano), claimedRight.Build());
+        // The case moves what it says, and nothing else.
+        if (figure is not null)
+        {
+            var now   = Figures(block.Where(s => s.Service != "nobody"));
+            var moved = was.Keys.SelectMany(svc => was[svc].Zip(now[svc], (a, b) => (svc, a.Name, a.Value, Now: b.Value)))
+                           .Where(x => x.Value != x.Now).Select(x => $"{x.svc}.{x.Name}").ToList();
+            Assert.Equal(new[] { $"ledger.{figure}" }, moved);
+        }
+
+        var proof = StatsSidecar.CutProofForTest(StatsOf(trc), 0);
+        try
+        {
+            foreach (var s in block)
+                if (proof.Wants(s.Start)) proof.Span(s.Start, s.Duration, s.Service, s.Status);
+            Assert.Equal(change == "unchanged", proof.Holds());
+        }
+        finally { proof.Dispose(); }
+
+        // Per service, as the writer keys them — by exact name: spans, errors, min, max, sum, buckets.
+        static Dictionary<string, (string Name, string Value)[]> Figures(IEnumerable<Fed> spans) =>
+            spans.GroupBy(s => s.Service, StringComparer.Ordinal).ToDictionary(g => g.Key, g => new (string, string)[]
+            {
+                ("spans",   g.Count().ToString()),
+                ("errors",  g.Count(s => s.Status == SpanStatusCode.Error).ToString()),
+                ("min",     g.Min(s => s.Duration).ToString()),
+                ("max",     g.Max(s => s.Duration).ToString()),
+                ("sum",     g.Aggregate(Int128.Zero, (a, s) => a + s.Duration).ToString()),
+                ("buckets", string.Join(",", g.GroupBy(s => HistogramBuckets.IndexOf(s.Duration)).OrderBy(b => b.Key).Select(b => $"{b.Key}:{b.Count()}"))),
+            }, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// A CUT BLOCK WHOSE SPANS ITS ENTRIES DO NOT DESCRIBE ADDS NOTHING. A segment written from the same
+    /// spans but one span's status, read under the first segment's sidecar: the block reads whole, it
+    /// is walked to prove it, it does not hold — and nothing of it is added, the caller told so. Its
+    /// own segment's block holds, and is added by the window.
+    /// </summary>
+    [Fact]
+    public void A_cut_block_whose_spans_its_entries_do_not_describe_adds_nothing()
+    {
+        var    all   = Corpus(12_000);
+        var    other = Corpus(12_000, status: i => i == 1 ? SpanStatusCode.Error : i % 7 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        string trc   = SpanWriter.Write(Dir("described"), all).FilePath;
+        string swap  = SpanWriter.Write(Dir("not-described"), other).FilePath;
+        var    w     = W(1_000, 9_000);
+
+        foreach (var (file, holds) in new[] { (swap, false), (trc, true) })
+        {
+            var proof = StatsSidecar.CutProofForTest(StatsOf(trc), 0);
+            try
+            {
+                using var handle = File.OpenHandle(file);
+                var into = new StatsSidecar.WindowStats(w.FromNano, w.ToNano);
+                Assert.Equal(holds, SpanReader.AddBlockWindow(handle, RandomAccess.GetLength(handle), BlocksOf(file)[0].Offset, ref proof, into, file));
+                if (holds) AssertCounts(Count(all.Take(SpanWriter.BlockSize), w.FromNano, w.ToNano), into.Build());
+                else       Assert.Empty(into.Build().Services);
+            }
+            finally { proof.Dispose(); }
+        }
+    }
+
+    /// <summary>
+    /// A SERVICE NAMED PAST WHAT THE BODY CARRIES IS PROVED BY THE NAME THE WRITER WROTE. Two services
+    /// whose names agree on their first 65 535 UTF-8 bytes — the most the body's 16-bit length holds —
+    /// are two entries the body cannot tell apart; the proof cuts each span's name as the writer cut
+    /// it and holds the block to the two entries added together. The cut keeps a character whole:
+    /// a four-byte one across the bound is left out entirely, as the writer leaves it.
+    /// </summary>
+    [Fact]
+    public void A_service_named_past_what_the_body_carries_is_proved_by_the_name_the_writer_wrote()
+    {
+        string common = new string('a', ushort.MaxValue - 2) + "\U0001F600";   // the emoji's 4 bytes straddle 65 535
+        var    all    = Corpus(64, service: i => common + (i % 2 == 0 ? "-x" : "-y"));
+        string trc    = SpanWriter.Write(Dir("long-names"), all).FilePath;
+
+        var proof = StatsSidecar.CutProofForTest(StatsOf(trc), 0);
+        try
+        {
+            foreach (var s in all)
+                if (proof.Wants(s.StartTimeUnixNano)) proof.Span(s.StartTimeUnixNano, s.DurationNanos, s.ServiceName, s.Status);
+            Assert.True(proof.Holds());
+        }
+        finally { proof.Dispose(); }
     }
 
     /// <summary>
@@ -924,41 +1138,56 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         Assert.Equal(0, e.StatsRebuildQueuedForTest);
     }
 
-    // ── A section that does not hold is no section ────────────────────────────
+    // ── A sidecar that does not pass what its release put in it ──────────────────
 
     /// <summary>
-    /// A SIDECAR WHOSE SECTION WILL NOT READ IS READ AS AN OLDER RELEASE'S: its segment whole across
-    /// the edge, said in <c>OutsideAtMost</c>, no duration sum — not "unreadable", no exception, nothing
-    /// of the section applied — and queued, and the rebuild makes it exact. Each tear is one the
-    /// section must not be believed past:
+    /// A SIDECAR THIS RELEASE WRITES THAT FAILS ANY OF WHAT IT PUT IN IT IS UNREADABLE, AND REBUILT —
+    /// never read as an older release's instead. Its version word (2) or its tail ("RDT2") says this
+    /// release wrote it, and then it must pass all of it: the tail, the body ending exactly where the
+    /// tail says the section starts, the head and the body under their checksums, the blocks by their
+    /// length, under theirs. Each tear is one a lenient read would have believed some of:
     /// <list type="bullet">
-    /// <item>"tail past the file": the tail's offset points 60 MB beyond the end — and nothing is
-    /// sized by it;</item>
-    /// <item>"a gap before the section": bytes between the body and a section that is whole in
-    /// itself — a section is believed only where the body ends, as the writer puts it;</item>
-    /// <item>"head range torn": the head's range narrowed, unsealed — believed, it would put the segment
-    /// inside the window and count it whole as exact;</item>
-    /// <item>"block range torn": block 0's end moved before the window, unsealed — believed, block 0
-    /// would be skipped and the answer exact and short; no total can tell, only the checksum;</item>
-    /// <item>"sum off by one": a head sum one more than its blocks', sealed — a writer's bug, caught by
-    /// the blocks not adding up to the head;</item>
-    /// <item>"block count huge": four billion blocks, sealed — refused against the bytes left before
-    /// anything is sized by it;</item>
-    /// <item>"head garbage": the head's bytes overwritten.</item>
+    /// <item>"tail past the file": the tail's offset 60 MB beyond the end — and nothing sized by it;</item>
+    /// <item>"a gap before the section, sealed": bytes between the body and a section that is whole in
+    /// itself, taken under the body's checksum and the head resealed over it, as a writer with a bug
+    /// would have — every checksum passes, and only the body's ending short of the section refuses it;</item>
+    /// <item>"head range torn", "block range torn", "head garbage": unsealed — only a checksum can tell;</item>
+    /// <item>"sum off by one", "block count huge", "blocks' length short of the blocks", "blocks' length
+    /// past its blocks" (eight bytes more under the blocks' checksum: the walk ends short of the length):
+    /// sealed, as a writer with a bug would have — each refused by its own check;</item>
+    /// <item>"blocks' length past the file": 200 MB, under what a section may be — and nothing sized by
+    /// it;</item>
+    /// <item>"a service count that lost a bit": five services read as four would be a body of the same
+    /// file, a service gone and the answer "exact" — the body must end where the section starts;</item>
+    /// <item>"zeroed from inside the body to the end", "the tail's magic zeroed": version 2 with no tail —
+    /// half a file this release wrote;</item>
+    /// <item>"version 1 with the tail", "version 3 with the tail": the tail says this release, the
+    /// version says otherwise;</item>
+    /// <item>"version 3 without the tail": a later release's, or none's — not trusted at all;</item>
+    /// <item>"body count huge": five hundred million services claimed — and nothing like it allocated.</item>
     /// </list>
-    /// A sidecar whose BODY says it has five hundred million services is unreadable — and allocates
-    /// nothing like it (the "four gigabytes" of <c>ReadStats</c>, one class over).
+    /// Each: the window unreadable, nothing of the segment counted, no block read, the segment queued —
+    /// and the rebuild writes the bytes the writer wrote, which read exact.
     /// </summary>
     [Theory]
     [InlineData("tail past the file")]
-    [InlineData("a gap before the section")]
+    [InlineData("a gap before the section, sealed")]
     [InlineData("head range torn")]
     [InlineData("block range torn")]
+    [InlineData("head garbage")]
     [InlineData("sum off by one")]
     [InlineData("block count huge")]
-    [InlineData("head garbage")]
+    [InlineData("blocks' length past the file")]
+    [InlineData("blocks' length short of the blocks")]
+    [InlineData("blocks' length past its blocks")]
+    [InlineData("a service count that lost a bit")]
+    [InlineData("zeroed from inside the body to the end")]
+    [InlineData("the tail's magic zeroed")]
+    [InlineData("version 1 with the tail")]
+    [InlineData("version 3 with the tail")]
+    [InlineData("version 3 without the tail")]
     [InlineData("body count huge")]
-    public async Task A_section_that_does_not_hold_is_read_as_no_section(string tear)
+    public async Task A_sidecar_this_release_writes_that_fails_what_it_put_in_it_is_unreadable_and_rebuilt(string tear)
     {
         string dir = Dir("tear");
         var    all = Corpus(12_000);
@@ -967,20 +1196,26 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         byte[] torn    = (byte[])written.Clone();
         var    l       = LayoutOf(torn);
         var    w       = W(1_000, 9_000);
+        Assert.Equal(5, l.Services);
 
         switch (tear)
         {
             case "tail past the file":                            // far enough that a body read sized by it would rent 64 MB
                 BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(torn.Length - 12), torn.Length + 60L * 1024 * 1024);
                 break;
-            case "a gap before the section":
+            case "a gap before the section, sealed":
             {
-                // Eight bytes no writer puts between the body and a section that is itself whole.
+                // Eight bytes no writer puts between the body and a section that is itself whole — taken
+                // under the body's checksum, and the head resealed over that: every checksum passes and
+                // the five entries parse; only the last one ending short of the section tells.
                 var gapped = new byte[torn.Length + 8];
                 torn.AsSpan(0, l.SectionAt).CopyTo(gapped);
                 gapped.AsSpan(l.SectionAt, 8).Fill(0xAB);
                 torn.AsSpan(l.SectionAt).CopyTo(gapped.AsSpan(l.SectionAt + 8));
                 BinaryPrimitives.WriteInt64LittleEndian(gapped.AsSpan(gapped.Length - 12), l.SectionAt + 8L);
+                var g = LayoutOf(gapped);
+                BinaryPrimitives.WriteUInt32LittleEndian(gapped.AsSpan(g.BodyCrcAt), Crc32c.Append(0, gapped.AsSpan(0, g.SectionAt)));
+                ResealHead(gapped);
                 torn = gapped;
                 break;
             }
@@ -990,6 +1225,9 @@ public sealed partial class TraceWindowStatsTests : IDisposable
                 break;
             case "block range torn":
                 BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(l.BlocksAt + 16), _baseNano + 500 * Ms);
+                break;
+            case "head garbage":
+                new Random(42).NextBytes(torn.AsSpan(l.SectionAt, l.HeadEnd - l.SectionAt));
                 break;
             case "sum off by one":
             {
@@ -1004,12 +1242,62 @@ public sealed partial class TraceWindowStatsTests : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(torn.AsSpan(l.BlockCountAt), uint.MaxValue);
                 ResealHead(torn);
                 break;
-            case "head garbage":
-                new Random(42).NextBytes(torn.AsSpan(l.SectionAt, l.HeadEnd - l.SectionAt));
+            case "blocks' length past the file":
+                // Under the 256 MiB a section may be: a read sized by it would rent 200 MB.
+                BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(l.BlocksLengthAt), 200L * 1024 * 1024);
+                ResealHead(torn);
+                break;
+            case "blocks' length short of the blocks":
+            {
+                // As a writer of the shorter length would have sealed it: the head, and the blocks'
+                // checksum right after that length. The blocks' last bytes are then past it — bytes this
+                // release does not read — and the walk of three blocks runs out before its third ends.
+                int shortLength = l.BlocksEnd - l.BlocksAt - 40;
+                BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(l.BlocksLengthAt), shortLength);
+                ResealHead(torn);
+                BinaryPrimitives.WriteUInt32LittleEndian(torn.AsSpan(l.BlocksAt + shortLength),
+                    Crc32c.Append(0, torn.AsSpan(l.BlocksAt, shortLength)));
+                break;
+            }
+            case "blocks' length past its blocks":
+            {
+                // Eight zero bytes more under the blocks' length and their checksum, sealed as a writer
+                // would seal them: every byte passes its checksum, and the walk of the blocks ends
+                // eight bytes short of the length it was given.
+                int    blocksLength = l.BlocksEnd - l.BlocksAt;
+                byte[] grown        = new byte[torn.Length + 8];
+                torn.AsSpan(0, l.BlocksEnd).CopyTo(grown);
+                BinaryPrimitives.WriteUInt32LittleEndian(grown.AsSpan(l.BlocksEnd + 8),
+                    Crc32c.Append(0, grown.AsSpan(l.BlocksAt, blocksLength + 8)));
+                torn.AsSpan(l.BlocksEnd + 4).CopyTo(grown.AsSpan(l.BlocksEnd + 12));   // the tail
+                torn = grown;
+                BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(l.BlocksLengthAt), blocksLength + 8);
+                ResealHead(torn);
+                break;
+            }
+            case "a service count that lost a bit":
+                torn[6] ^= 0x01;                                    // 5 → 4
+                break;
+            case "zeroed from inside the body to the end":
+                torn.AsSpan(l.SectionAt / 2).Clear();
+                break;
+            case "the tail's magic zeroed":
+                torn.AsSpan(torn.Length - 4).Clear();
+                break;
+            case "version 1 with the tail":
+                BinaryPrimitives.WriteUInt16LittleEndian(torn.AsSpan(4), 1);
+                break;
+            case "version 3 with the tail":
+                BinaryPrimitives.WriteUInt16LittleEndian(torn.AsSpan(4), 3);
+                break;
+            case "version 3 without the tail":
+                torn = torn[..l.SectionAt];
+                BinaryPrimitives.WriteUInt16LittleEndian(torn.AsSpan(4), 3);
                 break;
             case "body count huge":
                 BinaryPrimitives.WriteUInt32LittleEndian(torn.AsSpan(6), 500_000_000);
                 break;
+            default: throw new ArgumentOutOfRangeException(nameof(tear), tear, null);
         }
         File.WriteAllBytes(StatsOf(trc), torn);
 
@@ -1024,23 +1312,14 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         var  read      = e.GetWindowStatsAsync(w.From, w.To).GetAwaiter().GetResult();
         long allocated = GC.GetAllocatedBytesForCurrentThread() - a1;
 #pragma warning restore xUnit1031
-        _out.WriteLine($"{tear}: first read {firstRead:N0} B, then {allocated:N0} B allocated, outside ≤ {read.OutsideAtMost:N0}, unreadable={read.Unreadable}");
+        _out.WriteLine($"{tear}: first read {firstRead:N0} B, then {allocated:N0} B allocated, unreadable={read.Unreadable}");
         Assert.True(firstRead < 4 * 1024 * 1024, $"{tear}: the first read allocated {firstRead:N0} B — something was sized by the tear");
         Assert.True(allocated < 256 * 1024, $"{tear}: the read allocated {allocated:N0} B");
 
-        if (tear == "body count huge")
-        {
-            Assert.True(read.Unreadable);
-            Assert.Empty(read.Services);
-        }
-        else
-        {
-            AssertCounts(Count(all, long.MinValue, long.MaxValue), read, sums: false);
-            Assert.False(read.Unreadable);
-            Assert.Equal(all.Count, read.OutsideAtMost);
-            Assert.Equal(all[0].StartTimeUnixNano,  read.CoveredFromNano);
-            Assert.Equal(all[^1].StartTimeUnixNano, read.CoveredToNano);
-        }
+        Assert.True(read.Unreadable, tear);
+        Assert.False(read.Exact);
+        Assert.Empty(read.Services);
+        Assert.Equal(0, read.OutsideAtMost);
         Assert.Equal(0, BlockReads());
         Assert.Equal(1, e.StatsRebuildQueuedForTest);
 
@@ -1052,25 +1331,27 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     }
 
     /// <summary>
-    /// A TORN HEAD IS NOT BELIEVED FOR A SEGMENT INSIDE THE WINDOW EITHER. Inside, the body is the
-    /// answer and the head gives only the sums — the blocks are not walked, so nothing adds them up:
-    /// a head whose checksum fails gives none, nor one sealed over a value no writer could have
-    /// written — a sum past its spans × their longest duration, a block count the bytes after the
-    /// head cannot hold — and the segment is queued like any other sidecar that needs its section
-    /// back.
+    /// A TORN HEAD MAKES A SEGMENT INSIDE THE WINDOW UNREADABLE TOO. Inside, the body is the answer
+    /// and the head gives its sums and its range — the blocks are not walked, so nothing adds them up:
+    /// a head whose checksum fails, or one sealed over a value no writer could have written (a sum past
+    /// its spans × their longest duration, a block count or a blocks' length the bytes after the head
+    /// cannot hold), is no answer: the window unreadable, nothing of the segment counted — not the body
+    /// "exact without sums" — and the segment queued first.
     /// </summary>
     [Theory]
     [InlineData("one bit")]
     [InlineData("sum past its spans, sealed")]
     [InlineData("block count past the bytes, sealed")]
-    public async Task A_torn_head_gives_no_sums_inside_the_window(string tear)
+    [InlineData("blocks' length past the bytes, sealed")]
+    public async Task A_torn_head_makes_a_segment_inside_the_window_unreadable_too(string tear)
     {
         string dir = Dir("tear-inside");
         var    all = Corpus(6_000);
         string trc = SpanWriter.Write(dir, all).FilePath;
-        byte[] torn = File.ReadAllBytes(StatsOf(trc));
-        var    l    = LayoutOf(torn);
-        int    sum0 = l.SectionAt + 20;                            // the first service's sum: low, then high
+        byte[] written = File.ReadAllBytes(StatsOf(trc));
+        byte[] torn    = (byte[])written.Clone();
+        var    l       = LayoutOf(torn);
+        int    sum0    = l.SectionAt + 20;                         // the first service's sum: low, then high
         switch (tear)
         {
             case "one bit":
@@ -1085,6 +1366,10 @@ public sealed partial class TraceWindowStatsTests : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(torn.AsSpan(l.BlockCountAt), uint.MaxValue);
                 ResealHead(torn);
                 break;
+            case "blocks' length past the bytes, sealed":
+                BinaryPrimitives.WriteInt64LittleEndian(torn.AsSpan(l.BlocksLengthAt), l.BlocksEnd - l.BlocksAt + 1);
+                ResealHead(torn);
+                break;
         }
         File.WriteAllBytes(StatsOf(trc), torn);
         var e = Open(dir);
@@ -1092,9 +1377,92 @@ public sealed partial class TraceWindowStatsTests : IDisposable
 
         var read = await Read(e, w);
 
-        AssertCounts(Count(all, w.FromNano, w.ToNano), read, sums: false);
-        AssertExact(read, w);
+        Assert.True(read.Unreadable, tear);
+        Assert.Empty(read.Services);
         Assert.Equal(1, e.StatsRebuildQueuedForTest);
+
+        Assert.True(e.RebuildNextStatsSidecar());
+        Assert.Equal(written, File.ReadAllBytes(StatsOf(trc)));
+        var after = await Read(e, w);
+        AssertCounts(Count(all, w.FromNano, w.ToNano), after);
+        AssertExact(after, w);
+    }
+
+    /// <summary>
+    /// WHAT A LATER RELEASE PUTS BETWEEN THE BLOCKS AND THE TAIL IS NEITHER READ NOR TRUSTED. The head
+    /// says how long the blocks are, and their checksum follows them: what lies after that — nothing, as
+    /// this release writes the file; a later release's section, of any length — is left alone. Across
+    /// an edge and inside the window the read is exact, reading only the blocks the edges cut, and
+    /// nothing is queued: the file is one this release writes, and it passes.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(37)]
+    [InlineData(4_096)]
+    public async Task What_a_later_release_puts_after_the_blocks_is_neither_read_nor_trusted(int extra)
+    {
+        string dir = Dir("after-blocks");
+        var    all = Corpus(12_000);
+        string trc = SpanWriter.Write(dir, all).FilePath;
+        byte[] written = File.ReadAllBytes(StatsOf(trc));
+        var    l       = LayoutOf(written);
+        int    tailAt  = written.Length - 12;
+        Assert.Equal(l.BlocksEnd + 4, tailAt);                     // nothing there, as this release writes it
+
+        var later = new byte[written.Length + extra];
+        written.AsSpan(0, tailAt).CopyTo(later);
+        new Random(extra).NextBytes(later.AsSpan(tailAt, extra));  // a later release's: anything
+        written.AsSpan(tailAt).CopyTo(later.AsSpan(tailAt + extra)); // the tail, the section where it was
+        File.WriteAllBytes(StatsOf(trc), later);
+        var e = Open(dir);
+
+        foreach (var (w, blocks) in new[] { (W(1_000, 9_000), 2), (W(-1_000, 13_000), 0) })
+        {
+            ForgetBlockReads();
+            var read = await Read(e, w);
+            AssertCounts(Count(all, w.FromNano, w.ToNano), read);
+            AssertExact(read, w);
+            Assert.Equal(blocks, BlockReads());
+        }
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+    }
+
+    /// <summary>
+    /// A SERVICE EVERY SPAN OF WHICH LASTS <c>long.MaxValue</c> IS READ, AND NOT REBUILT FOR EVER. A span
+    /// that starts at 0 and ends at 2⁶³ − 1 is taken in as it is (OTLP, protobuf and JSON), and lasts
+    /// that long. The body has always written such a service's shortest duration as 0 — the mark of "no
+    /// span" — where the blocks carry the value; the check that the blocks add up to the body compares
+    /// as the writer writes, so the sidecar passes: the window is exact across an edge, nothing is
+    /// queued, and nothing is rebuilt into the same bytes every ten minutes. The answer says 0 for that
+    /// service's shortest duration either way — inside the window from the body, across an edge as
+    /// every answer says a minimum no span came under — as every release's read has.
+    /// </summary>
+    [Fact]
+    public async Task A_service_whose_every_span_lasts_long_MaxValue_is_read_and_not_rebuilt()
+    {
+        string dir = Dir("longest");
+        var    all = Corpus(12_000, duration: i => i % Spellings.Length == 1 ? long.MaxValue : Durations[i % Durations.Length]);
+        Assert.All(all.Where(s => s.ServiceName == "ledger"), s => Assert.Equal(long.MaxValue, s.DurationNanos));
+        SpanWriter.Write(dir, all);
+        var e = Open(dir);
+
+        var across = W(1_000, 9_000);
+        var read   = await Read(e, across);
+        var cut    = Count(all, across.FromNano, across.ToNano);
+        cut["ledger"].Min = 0;                                     // the answer's word for a minimum nothing came under
+        AssertCounts(cut, read);
+        AssertExact(read, across);
+        Assert.Equal(2, BlockReads());
+
+        var inside = W(-1_000, 13_000);
+        var body   = await Read(e, inside);
+        var want   = Count(all, inside.FromNano, inside.ToNano);
+        want["ledger"].Min = 0;                                    // the body's word for it
+        AssertCounts(want, body);
+        AssertExact(body, inside);
+
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        Assert.Null(e.NextStatsRebuildIn());
     }
 
     // ── Merges, rebuilds and the rollback's reader ─────────────────────────────

@@ -157,6 +157,13 @@ public sealed class FileBoundsConventionTests
             "the .stats WRITER (Builder.WriteTo): need is the UTF-8 length of a service name this process holds",
         ["StatsSidecar.cs:byte[] head    = ArrayPool<byte>.Shared.Rent(headLen + CrcBytes)"] =
             "the .stats WRITER (Builder.WriteTo): headLen is the section head of this process's own services, and its checksum",
+        ["StatsSidecar.cs:_name = ArrayPool<byte>.Shared.Rent(max)"] =
+            "CutProof.AsWritten: max is GetMaxByteCount of a service name WalkScalars decoded out of a block "
+          + "ReadBlockAt has already bounded by the file and by MaxBlockBytes; one buffer serves the block's "
+          + "spans, grown only for a longer name",
+        ["StatsSidecar.cs:var sums = new Int128[Math.Max(1, count)]"] =
+            "CutProofForTest, a test hook: count is the service count TryLoadBody passed, which FileBounds.CountFits "
+          + "held to the body's own bytes",
         ["SpanReader.cs:rented = ArrayPool<char>.Shared.Rent(length)"] =
             "WalkScalars: length is GetMaxCharCount of a service name inside a block ReadBlockAt has already bounded "
           + "by the file and by MaxBlockBytes; one buffer serves the block's spans",

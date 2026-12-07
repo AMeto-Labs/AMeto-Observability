@@ -89,14 +89,15 @@ public sealed class TraceFlushProbe : IDisposable
     // ── The golden constants ────────────────────────────────────────────────────
     //
     // THE .stats CONSTANT WAS RE-RECORDED FOR SIDECAR FORMAT 2 (the block section, StatsSidecar),
-    // DELIBERATELY, AND ONLY IT: 1 388 → 2 675 B. Format 2 is format 1 with the version word set to 2
+    // DELIBERATELY, AND ONLY IT: 1 388 → 2 683 B. Format 2 is format 1 with the version word set to 2
     // and the block section and its tail appended — every release before it reads the body and stops,
     // which is what a rollback stands on — and that is proved rather than hoped:
     // The_stats_body_is_the_format_1_file cuts the section off today's file, writes the version back
     // to 1 and gets the old constant (PreBlocksV3Stats) back, byte for byte. The .trc and the other two
-    // sidecars did not move. (Recorded twice on the branch: AF4A2BB3… at 2 671 B, then this, +4 bytes
-    // for the CRC-32C of the body the section's head now keeps — the body itself identical, which the
-    // body test above proves on its own.)
+    // sidecars did not move. (Recorded three times on the branch: AF4A2BB3… at 2 671 B; 99561691… at
+    // 2 675 B, +4 bytes for the CRC-32C of the body the section's head keeps; then this, +8 bytes for
+    // the blocks' length the head keeps too — the body itself identical each time, which the body test
+    // above proves on its own.)
     //
     // RE-RECORDED AGAIN FOR THE FLUSH'S LZ4 LEVEL (L09_HC → L03_HC, SpanWriter.FlushLevel), the two
     // .trc constants only: 415 544 → 423 433 B (v3) and 354 149 → 361 597 B (v4); the three sidecars
@@ -122,7 +123,7 @@ public sealed class TraceFlushProbe : IDisposable
     // CURRENT culture.
 
     private const string V3Trc      = "00F9CD6748CC1D7216C31B0B52CE705F952BE62F6056C0197B0F8C3472EF4DF5";
-    private const string V3Stats    = "995616912BCB483EA8B3AC1D22994E7E5482EC01E4ADEAC2A2C77C00F684B8AE";
+    private const string V3Stats    = "20337E856D3BA871937BEA75106AC09968BA26AADB9F51201CC082AFDFDD4CC9";
     private const string V3SvcGraph = "44BE43D931468E9C74F5177BA89CAA5D252FA87FDF744AA98BA4F848C56C5A9F";
     private const string V3TraceSum = "BB5C2FD272B3D86F3DB50870847F530601D234AE373A33D4AD0FD524FA54C773";
     private const string V4Trc      = "23902230D445D73F14AEA529049D6E6E37B296E9FE6EDFF362CA1717301FEA1D";

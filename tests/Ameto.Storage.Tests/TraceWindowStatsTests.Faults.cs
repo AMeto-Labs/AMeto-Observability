@@ -57,6 +57,41 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
+    /// A READ THAT STARTS OVER HAS ONLY WHAT IS LEFT OF ITS BUDGET. Ten segments over the same twelve
+    /// seconds: a window inside them cuts two blocks of each — twenty, past the budget. As the first
+    /// pass begins, the segment its walk reaches last vanishes (its files gone, the snapshot without
+    /// it), so the walk meets it unlisted and starts over from the snapshot that does not list it: the
+    /// sixteen blocks the first pass decompressed are the read's, and the second decompresses none —
+    /// not sixteen more — and counts every cut block of its nine segments whole, and says so.
+    /// </summary>
+    [Fact]
+    public async Task A_read_that_starts_over_has_only_what_is_left_of_its_budget()
+    {
+        Assert.Equal(16, StatsSidecar.MaxCutBlocksPerRead);
+        string dir = Dir("budget-handover");
+        for (int i = 0; i < 10; i++) SpanWriter.Write(dir, Corpus(12_000, firstMs: i, seed: (ulong)i + 1));
+        var e    = Open(dir);
+        var last = e.ColdSegmentsForTest[^1];
+        int passes = 0;
+        e._aggregatePassForTest = _ =>
+        {
+            if (++passes != 1) return;
+            File.Delete(last.FilePath);
+            File.Delete(StatsOf(last.FilePath));
+            e.MeetMissingSegmentFileForTest(last);   // no Assert inside the read
+        };
+        var w = W(1_000, 9_000);
+
+        var read = await Read(e, w);
+
+        Assert.Equal(2, passes);
+        Assert.Equal(9, e.ColdSegmentsForTest.Length);
+        Assert.Equal(16, BlockReads());
+        Assert.Equal(9L * (12_000 - SpanWriter.BlockSize), read.OutsideAtMost);   // the first and last block of each, whole
+        Assert.False(read.Exact);
+    }
+
+    /// <summary>
     /// WHAT ONE CUT BLOCK COSTS — a full block of 4 096 spans, each with eight attributes as an
     /// ordinary OTel server span carries them, and the same block without: both edges of the window in
     /// the block, so each read decompresses and walks it once (twice over: to prove it whole, then to
@@ -146,8 +181,9 @@ public sealed partial class TraceWindowStatsTests
 
     /// <summary>
     /// A READ WHOSE CALLER GOES DURING THE WALK STOPS AT THE NEXT SEGMENT — through all three methods.
-    /// Two segments inside the window whose sidecars are missing: no block to cut, so only the walk's
-    /// own check can stop it, and a walk that went on would queue both for a rebuild.
+    /// Two segments inside the window: the caller goes as the first one's sidecar is opened, and the
+    /// second's is missing, so a walk that went on would queue it for a rebuild. Neither has a block to
+    /// cut: only the walk's own check, at the next segment, can stop it — not one made before the walk.
     /// </summary>
     [Theory]
     [InlineData("window")]
@@ -156,14 +192,26 @@ public sealed partial class TraceWindowStatsTests
     public async Task A_read_whose_caller_goes_during_the_walk_stops_at_the_next_segment(string method)
     {
         string dir = Dir("cancel-walk");
-        File.Delete(StatsOf(SpanWriter.Write(dir, Corpus(3_000,                  seed: 1)).FilePath));
-        File.Delete(StatsOf(SpanWriter.Write(dir, Corpus(3_000, firstMs: 10_000, seed: 2)).FilePath));
+        SpanWriter.Write(dir, Corpus(3_000,                  seed: 1));
+        SpanWriter.Write(dir, Corpus(3_000, firstMs: 10_000, seed: 2));
         var e = Open(dir);
+        File.Delete(StatsOf(e.ColdSegmentsForTest[1].FilePath));   // the one the walk reaches second
+        string first = StatsOf(e.ColdSegmentsForTest[0].FilePath);
         using var cts = new CancellationTokenSource();
-        e._aggregatePassForTest = _ => cts.Cancel();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Call(e, method, W(-1_000, 20_000), cts.Token));
-        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        int opened = 0;
+        StatsSidecar._afterSidecarOpenForTest = path =>
+        {
+            if (!string.Equals(path, first, StringComparison.OrdinalIgnoreCase)) return;
+            Interlocked.Increment(ref opened);
+            cts.Cancel();
+        };
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Call(e, method, W(-1_000, 20_000), cts.Token));
+            Assert.Equal(1, opened);
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        }
+        finally { StatsSidecar._afterSidecarOpenForTest = null; }
     }
 
     /// <summary>
@@ -275,7 +323,7 @@ public sealed partial class TraceWindowStatsTests
     private sealed class Section
     {
         public byte[]      Body     = [];
-        /// <summary>The head without its own checksum: magic, range, sums, block count, body checksum.</summary>
+        /// <summary>The head without its own checksum: magic, range, sums, block count, the blocks' length, body checksum.</summary>
         public byte[]      Head     = [];
         public List<Block> Blocks   = [];
         public byte[]      Trailing = [];
@@ -285,8 +333,15 @@ public sealed partial class TraceWindowStatsTests
         public long HeadMax    { get => BinaryPrimitives.ReadInt64LittleEndian(Head.AsSpan(12)); set => BinaryPrimitives.WriteInt64LittleEndian(Head.AsSpan(12), value); }
         public uint BlockCount
         {
-            get => BinaryPrimitives.ReadUInt32LittleEndian(Head.AsSpan(Head.Length - 8));
-            set => BinaryPrimitives.WriteUInt32LittleEndian(Head.AsSpan(Head.Length - 8), value);
+            get => BinaryPrimitives.ReadUInt32LittleEndian(Head.AsSpan(Head.Length - 16));
+            set => BinaryPrimitives.WriteUInt32LittleEndian(Head.AsSpan(Head.Length - 16), value);
+        }
+
+        /// <summary>The blocks' length in bytes, as the head says it: <see cref="Encode"/> sets it to what it writes.</summary>
+        public long BlocksLength
+        {
+            get => BinaryPrimitives.ReadInt64LittleEndian(Head.AsSpan(Head.Length - 12));
+            set => BinaryPrimitives.WriteInt64LittleEndian(Head.AsSpan(Head.Length - 12), value);
         }
 
         public Entry Of(int block, uint service) => Blocks[block].Entries.Single(x => x.Service == service);
@@ -319,7 +374,10 @@ public sealed partial class TraceWindowStatsTests
             return s;
         }
 
-        /// <summary>The sidecar, sealed: the head's checksum, the blocks', the tail.</summary>
+        /// <summary>
+        /// The sidecar, sealed: the blocks' length in the head — every byte of the blocks, <see cref="Trailing"/>
+        /// too, as a writer that wrote them would have said it — the head's checksum, the blocks', the tail.
+        /// </summary>
         public byte[] Encode()
         {
             var blocks = new List<byte>();
@@ -344,6 +402,7 @@ public sealed partial class TraceWindowStatsTests
             }
             blocks.AddRange(Trailing);
             byte[] blockBytes = [.. blocks];
+            BlocksLength = blockBytes.Length;
 
             var o = new List<byte>(Body);
             o.AddRange(Head);
@@ -417,11 +476,13 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
-    /// A SECTION SEALED OVER WHAT NO WRITER WRITES IS READ AS NO SECTION. Every tear here is sealed —
-    /// the blocks' checksum and, where the head is touched, the head's — so only the check that is its
-    /// own can catch it; each names the check. Read across an edge, the sidecar is read as an older
-    /// release's: its segment whole, every span said possibly outside, no duration sum, no block read,
-    /// not unreadable — and queued, and rebuilt to the bytes the writer wrote.
+    /// A SECTION SEALED OVER WHAT NO WRITER WRITES MAKES ITS SEGMENT UNREADABLE UNTIL IT IS REBUILT. Every
+    /// tear here is sealed — the blocks' length and checksum and, where the head is touched, the head's
+    /// — so only the check that is its own can catch it; each names the check. A byte after the last
+    /// block is inside the blocks' length, and the walk of the blocks ends short of it. The sidecar says
+    /// this release wrote it, so it is held to all of it, never read as an older release's instead:
+    /// read across an edge, the window is unreadable, nothing of the segment counted, no block read —
+    /// and the segment queued, and rebuilt to the bytes the writer wrote, which read exact.
     /// </summary>
     [Theory]
     // The blocks' places and ranges
@@ -451,7 +512,7 @@ public sealed partial class TraceWindowStatsTests
     // The head
     [InlineData("the section's magic")]
     [InlineData("the head's range upside down")]
-    public async Task A_section_sealed_over_what_no_writer_writes_is_read_as_no_section(string tear)
+    public async Task A_section_sealed_over_what_no_writer_writes_makes_its_segment_unreadable_until_rebuilt(string tear)
     {
         string dir = Dir("sealed-tear");
         var all = tear switch
@@ -554,11 +615,10 @@ public sealed partial class TraceWindowStatsTests
 
         var read = await Read(e1w, w);
 
-        AssertCounts(Count(all, long.MinValue, long.MaxValue), read, sums: false);
-        Assert.False(read.Unreadable, tear);
-        Assert.Equal(all.Count, read.OutsideAtMost);
-        Assert.Equal(all[0].StartTimeUnixNano,  read.CoveredFromNano);
-        Assert.Equal(all[^1].StartTimeUnixNano, read.CoveredToNano);
+        Assert.True(read.Unreadable, tear);
+        Assert.False(read.Exact);
+        Assert.Empty(read.Services);
+        Assert.Equal(0, read.OutsideAtMost);
         Assert.Equal(0, BlockReads());
         Assert.Equal(1, e1w.StatsRebuildQueuedForTest);
 
@@ -695,11 +755,17 @@ public sealed partial class TraceWindowStatsTests
         }
 
         using var handle = File.OpenHandle(trc);
-        var into = new StatsSidecar.WindowStats(all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano);
-        long a0  = GC.GetAllocatedBytesForCurrentThread();
-        var  ex  = Record.Exception(() => SpanReader.AddBlockWindow(
-            handle, saidLength, offset, (uint)SpanWriter.BlockSize, all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano, into, trc));
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
+        var into  = new StatsSidecar.WindowStats(all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano);
+        var proof = StatsSidecar.CutProofForTest(StatsOf(trc), 0);   // the sidecar is the writer's: only the .trc is torn
+        Exception? ex;
+        long allocated;
+        try
+        {
+            long a0   = GC.GetAllocatedBytesForCurrentThread();
+            ex        = Record.Exception(() => SpanReader.AddBlockWindow(handle, saidLength, offset, ref proof, into, trc));
+            allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
+        }
+        finally { proof.Dispose(); }
 
         Assert.NotNull(ex);
         Assert.True(FileBounds.DescribesContent(ex), ex.ToString());
@@ -722,11 +788,13 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
-    /// WHATEVER A TORN FRAME THROWS IS THE FILE'S WORD. A thousand copies of a cut block's frame, each
-    /// torn at one to four random bytes (seeded), read as a cut block is read: each either reads —
-    /// the tear missed what decides a span, and the block still holds its section's count and range
-    /// — or throws what <c>FileBounds.DescribesContent</c> calls the file's content. An exception of
-    /// the codec's or the walk's own kind would leave the read as a 500.
+    /// WHATEVER A TORN FRAME THROWS IS THE FILE'S WORD, AND WHAT IT DOES NOT THROW IS PROVED. A
+    /// thousand copies of a cut block's frame, each torn at one to four random bytes (seeded), read as
+    /// a cut block is read, under the proof the writer's sidecar makes: each either reads — the tear
+    /// missed what decides a span, the block still comes to what its entries say, and it is counted
+    /// as it was written — or reads into spans its entries do not describe and adds nothing, or
+    /// throws what <c>FileBounds.DescribesContent</c> calls the file's content, having added nothing.
+    /// An exception of the codec's or the walk's own kind would leave the read as a 500.
     /// </summary>
     [Fact]
     public void Whatever_a_torn_frame_throws_is_the_file_s_word()
@@ -736,6 +804,7 @@ public sealed partial class TraceWindowStatsTests
         string trc = SpanWriter.Write(dir, all).FilePath;
         var (offset, length) = BlocksOf(trc)[0];
         byte[] file  = File.ReadAllBytes(trc);
+        string stats = StatsOf(trc);
         string torn  = Path.Combine(dir, "torn.bin");
         var    rng   = new Random(20_261_207);
         var    kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
@@ -747,20 +816,65 @@ public sealed partial class TraceWindowStatsTests
             File.WriteAllBytes(torn, copy);
 
             using var handle = File.OpenHandle(torn);
-            var into = new StatsSidecar.WindowStats(all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano);
-            var ex   = Record.Exception(() => SpanReader.AddBlockWindow(
-                handle, copy.Length, offset, (uint)SpanWriter.BlockSize, all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano, into, torn));
-            string kind = ex is null ? "(read)" : ex.InnerException is { } inner ? $"{ex.GetType().Name}({inner.GetType().Name})" : ex.GetType().Name;
+            var  into  = new StatsSidecar.WindowStats(all[0].StartTimeUnixNano, all[^1].StartTimeUnixNano);
+            var  proof = StatsSidecar.CutProofForTest(stats, 0);
+            bool held  = false;
+            Exception? ex;
+            try     { ex = Record.Exception(() => held = SpanReader.AddBlockWindow(handle, copy.Length, offset, ref proof, into, torn)); }
+            finally { proof.Dispose(); }
+            string kind = ex is not null
+                ? ex.InnerException is { } inner ? $"{ex.GetType().Name}({inner.GetType().Name})" : ex.GetType().Name
+                : held ? "(read)" : "(not what its entries say)";
             kinds[kind] = kinds.GetValueOrDefault(kind) + 1;
-            if (ex is not null)
-            {
-                Assert.True(FileBounds.DescribesContent(ex), ex.ToString());
-                Assert.Empty(into.Build().Services);   // all or nothing
-            }
+            if (ex is not null) Assert.True(FileBounds.DescribesContent(ex), ex.ToString());
+            if (held) AssertCounts(Count(all, long.MinValue, long.MaxValue), into.Build());
+            else      Assert.Empty(into.Build().Services);   // all or nothing
         }
         _out.WriteLine(string.Join(", ", kinds.Select(k => $"{k.Key} {k.Value}")));
     }
 
+    /// <summary>
+    /// WHATEVER THE CODEC THROWS FOR A CUT BLOCK IS THE FILE'S WORD: an argument, an invalid operation
+    /// or a not-supported out of the LZ4 codec as a cut block is decompressed (the seam, where no torn
+    /// frame of the thousand above found one). Each cut block is counted whole from its entries and
+    /// said, the window unreadable — never an exception out of the read, which would be a 500 — and
+    /// the sidecar, sound, is not rebuilt.
+    /// </summary>
+    [Theory]
+    [InlineData("argument")]
+    [InlineData("invalid operation")]
+    [InlineData("not supported")]
+    public async Task Whatever_the_codec_throws_for_a_cut_block_is_the_file_s_word(string kind)
+    {
+        string dir = Dir("codec-" + kind.Replace(' ', '-'));
+        var    all = Corpus(12_000);
+        SpanWriter.Write(dir, all);
+        var e = Open(dir);
+        string root = _root;
+        SpanReader._unpickleForTest = path =>
+        {
+            if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return;
+            throw kind switch
+            {
+                "argument"          => new ArgumentException("The frame is not one this codec reads."),
+                "invalid operation" => new InvalidOperationException("The frame is not one this codec reads."),
+                _                   => new NotSupportedException("The frame is not one this codec reads."),
+            };
+        };
+        try
+        {
+            var w    = W(1_000, 9_000);
+            var read = await Read(e, w);
+            AssertCounts(Count(all, long.MinValue, long.MaxValue), read);   // both cut blocks whole, from their entries
+            Assert.True(read.Unreadable);
+            Assert.Equal(all.Count - SpanWriter.BlockSize, read.OutsideAtMost);
+            Assert.Equal(all[0].StartTimeUnixNano,  read.CoveredFromNano);
+            Assert.Equal(all[^1].StartTimeUnixNano, read.CoveredToNano);
+            Assert.Equal(0, BlockReads());
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        }
+        finally { SpanReader._unpickleForTest = null; }
+    }
     // ── A sidecar another program holds ──────────────────────────────────────────
 
     /// <summary>
@@ -826,6 +940,43 @@ public sealed partial class TraceWindowStatsTests
         }
     }
 
+    /// <summary>
+    /// A SIDECAR WHOSE READ FAILS AFTER IT OPENED IS UNREADABLE FOR THE READ — ON ANY OS: a disk error,
+    /// or access refused, between the open and the first byte (the seam, where the test above needs
+    /// Windows' mandatory byte-range locks). The read says unreadable, counts nothing of the segment
+    /// and queues nothing: the file is not at fault. Once the fault is gone, the read is exact.
+    /// </summary>
+    [Theory]
+    [InlineData("a disk error")]
+    [InlineData("access refused")]
+    public async Task A_sidecar_whose_read_fails_after_it_opened_is_unreadable_for_the_read_on_any_os(string fault)
+    {
+        string dir = Dir("after-open");
+        var    all = Corpus(6_000);
+        SpanWriter.Write(dir, all);
+        var e = Open(dir);
+        var w = W(-1_000, 10_000);
+        string root = _root;
+        StatsSidecar._afterSidecarOpenForTest = path =>
+        {
+            if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return;
+            throw fault == "a disk error"
+                ? new IOException("The request could not be performed because of an I/O device error.")
+                : new UnauthorizedAccessException("Access to the path is denied.");
+        };
+        try
+        {
+            var read = await Read(e, w);
+            Assert.True(read.Unreadable);
+            Assert.Empty(read.Services);
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        }
+        finally { StatsSidecar._afterSidecarOpenForTest = null; }
+
+        var free = await Read(e, w);
+        AssertCounts(Count(all, w.FromNano, w.ToNano), free);
+        AssertExact(free, w);
+    }
     // ── A cold tier that is short ─────────────────────────────────────────────────
 
     /// <summary>

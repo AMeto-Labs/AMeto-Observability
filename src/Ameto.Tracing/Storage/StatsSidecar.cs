@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
 using Ameto.Core;
@@ -20,14 +21,16 @@ namespace Ameto.Tracing.Storage;
 ///   [Block section — format 2]
 ///     head:   magic "RDTB" uint32 | minStart int64 | maxStart int64
 ///             per body service, in body order: durSum Int128 (low uint64, high int64)
-///             blockCount uint32 | bodyCrc uint32 (CRC-32C of the body's bytes)
+///             blockCount uint32 | blocksLength int64 (the blocks' bytes) | bodyCrc uint32 (CRC-32C of the body's bytes)
 ///             headCrc uint32 (CRC-32C of the head's bytes before it)
-///     blocks: per block of the .trc, in file order:
+///     blocks: blocksLength bytes — per block of the .trc, in file order:
 ///               fileOffset int64 | minStart int64 | maxStart int64 | entryCount varint
 ///               per service with spans in the block:
 ///                 svcIdx varint | count varint | errors varint | minDur zigzag | maxDur zigzag |
 ///                 durSum zigzag (128-bit) | bucketMask 3 bytes (bit b = bucket b) | per set bit: count varint
-///             blocksCrc uint32 (CRC-32C of the blocks' bytes)
+///             blocksCrc uint32 (CRC-32C of the blocks' bytes), right after them
+///     [anything between blocksCrc and the tail — nothing, as this release writes it — is a later
+///      release's: this one neither parses it nor trusts it]
 ///   [Tail — format 2]
 ///     sectionOffset int64 | magic "RDT2" uint32
 /// </code>
@@ -45,19 +48,27 @@ namespace Ameto.Tracing.Storage;
 /// is missing, damaged or an older release's — from the segment's spans, the same bytes. Nothing
 /// merges sidecars: a merge counts its output's spans as it writes them.</para>
 ///
-/// <para><b>WHAT A READER TRUSTS.</b> The body under the checksum the section's head keeps of it: a
-/// segment inside the window is answered from its body alone, as exact, so a body whose bytes are not
-/// the ones written — a count, a bucket, a duration, a name — is no answer: unreadable, and rebuilt.
-/// The section's head — its range, the sums and that checksum — under its own. A body with no head to
-/// vouch for it, an older release's or one whose head will not read, is trusted as every release
-/// before trusted it, checked only for what it could not have been written as, and rebuilt. The
-/// blocks only when their checksum holds and ALL of them read and add up to the body — per service,
-/// the blocks' spans, errors, buckets, sums and shortest and longest durations are the body's — and
-/// nothing of them is applied before that is known. The checksums are what stands behind a block's
-/// RANGE: no total can tell a block whose range was torn from one that was written so, and the range
-/// decides whether a block is counted, skipped or cut. A section that fails is a sidecar read as an
-/// older release's: the segment whole across an edge, said in
-/// <see cref="TraceStatsRead.OutsideAtMost"/>, and rebuilt.</para>
+/// <para><b>WHAT A READER TRUSTS — BY WHO WROTE THE FILE.</b> The body's version word says, and the
+/// tail's magic. A file this release writes — version 2, or "RDT2" at its end — must pass ALL that
+/// this release put in it: the tail; the body ending exactly where the tail says the section starts;
+/// the section's head under its own checksum; the body under the checksum the head keeps of it; sums,
+/// a block count and a blocks' length the bytes can hold; and, when the blocks are read, their
+/// checksum, right after their length, and a walk of them that adds up to the body — per service the
+/// spans, errors, buckets, sums and shortest and longest durations — and ends exactly on that length,
+/// nothing of them applied before that is known. A file that fails any of it is no answer — read as
+/// a missing one (<see cref="Condition.Missing"/>): unreadable, nothing of it counted, rebuilt first.
+/// It is never read as an older release's file instead — a format-2 body whose service count lost a
+/// bit would read, leniently, as a shorter body of the same file. Only version 1, what every release
+/// before format 2 wrote, with no sum to check, is trusted without one, as those releases trusted it:
+/// checked for what it could not have been written as, counted whole across an edge and said, and
+/// rebuilt. Any other version is not trusted at all, and rebuilt: a rollback's promise is that an
+/// older release reads this one's files, not that this release reads a later one's. A rebuild's own
+/// file is read back the same way before it takes the old one's place (<see cref="Verifies"/>).
+/// The checksums are what stands behind a block's RANGE: no total can tell a block whose range was
+/// torn from one that was written so, and the range decides whether a block is counted, skipped or
+/// cut. A block an edge cuts is held besides, before any of its spans is added, to what its own
+/// section entries say of it, service by service (<see cref="CutProof"/>): one whose spans come to
+/// anything else is counted whole from the section, said, and its sidecar rebuilt.</para>
 /// </summary>
 internal static class StatsSidecar
 {
@@ -75,9 +86,9 @@ internal static class StatsSidecar
     private const int SectionHeadBytes = 4 + 8 + 8;                    // magic, minStart, maxStart
     private const int SumBytes         = 16;
     private const int CrcBytes         = 4;
-    /// <summary>What closes the head before its own checksum: blockCount, bodyCrc.</summary>
-    private const int HeadCloseBytes   = 4 + CrcBytes;
-    /// <summary>A section of no service: its head (no sums, blockCount, bodyCrc, headCrc) and blocksCrc.</summary>
+    /// <summary>What closes the head before its own checksum: blockCount, blocksLength, bodyCrc.</summary>
+    private const int HeadCloseBytes   = 4 + 8 + CrcBytes;
+    /// <summary>A section of no service and no block: its head (no sums; blockCount, blocksLength, bodyCrc, headCrc) and blocksCrc.</summary>
     private const int MinSectionBytes  = SectionHeadBytes + HeadCloseBytes + CrcBytes + CrcBytes;
 
     /// <summary>
@@ -279,7 +290,7 @@ internal static class StatsSidecar
             finally { ArrayPool<byte>.Shared.Return(name); }
 
             // The head, built whole to be checksummed: 20 B, 16 B a service, the block count, the
-            // body's checksum — then its own.
+            // blocks' length, the body's checksum — then its own.
             int    headLen = SectionHeadBytes + SumBytes * _services.Count + HeadCloseBytes;
             byte[] head    = ArrayPool<byte>.Shared.Rent(headLen + CrcBytes);
             try
@@ -296,7 +307,8 @@ internal static class StatsSidecar
                     at += SumBytes;
                 }
                 BinaryPrimitives.WriteUInt32LittleEndian(h[at..], (uint)_blockCount);
-                BinaryPrimitives.WriteUInt32LittleEndian(h[(at + 4)..], Crc32c.Append(0, body.Written));
+                BinaryPrimitives.WriteInt64LittleEndian(h[(at + 4)..], _blocks.Written.Length);
+                BinaryPrimitives.WriteUInt32LittleEndian(h[(at + 12)..], Crc32c.Append(0, body.Written));
                 BinaryPrimitives.WriteUInt32LittleEndian(h[headLen..], Crc32c.Append(0, h[..headLen]));
 
                 Span<byte> close = stackalloc byte[CrcBytes + TailBytes];
@@ -322,7 +334,7 @@ internal static class StatsSidecar
         /// bytes — the longest prefix that ends on a whole character. The writer before format 2 wrote
         /// the length modulo 65 536 and then every byte, a body no reader could walk past.
         /// </summary>
-        private static int FitName(ReadOnlySpan<byte> utf8)
+        internal static int FitName(ReadOnlySpan<byte> utf8)
         {
             if (utf8.Length <= ushort.MaxValue) return utf8.Length;
             int n = ushort.MaxValue;
@@ -476,29 +488,38 @@ internal static class StatsSidecar
     /// <summary>What reading one segment's sidecar for a window came to — for the engine's rebuild queue.</summary>
     internal enum Condition : byte
     {
-        /// <summary>Read as written: a format-2 sidecar whose section reads.</summary>
+        /// <summary>Read as written: a sidecar this release writes, that passed all it put in it.</summary>
         Sound,
 
         /// <summary>
-        /// Inside the window, counted from the body alone — an older release's sidecar, or one whose
-        /// section will not read: exact, without duration sums. A rebuild from the segment's spans
-        /// gives it the section a later edge needs.
+        /// Inside the window, counted from the body alone — a sidecar a release before format 2 wrote
+        /// (version 1): exact, without duration sums. A rebuild from the segment's spans gives it the
+        /// section a later edge needs.
         /// </summary>
         Stale,
 
         /// <summary>
-        /// Across an edge, counted whole from the body alone — no section to cut it by, an older
-        /// release's or one that will not read: without duration sums, every span said in
-        /// <c>OutsideAtMost</c>. A rebuild gives it the section, and a later read its blocks.
+        /// Across an edge, counted whole from the body: a version-1 sidecar, with no section to cut by
+        /// and no duration sums — or a v2 segment's, whose spans this build does not walk by block.
+        /// Every span said in <c>OutsideAtMost</c>. A rebuild gives a v3 segment the section, and a
+        /// later read its blocks.
         /// </summary>
         CountedWhole,
 
         /// <summary>
-        /// Nothing could be counted: absent, its body will not read, or its body is not the bytes the
-        /// head's checksum was taken of. Unreadable; a rebuild brings it back — unless the segment has
-        /// left the cold tier since the snapshot (a handover).
+        /// Nothing counted: absent — or there and no answer: not a sidecar, a version this release
+        /// does not know, a version-1 body that will not read, or a file this release writes that
+        /// fails any of what it put in it. Unreadable; rebuilt first — unless the segment has left
+        /// the cold tier since the snapshot (a handover).
         /// </summary>
         Missing,
+
+        /// <summary>
+        /// The sidecar passed, and a block an edge cuts holds spans its own section entries do not
+        /// describe (<see cref="CutProof"/>): that block counted whole from its entries, said, the
+        /// window unreadable — and the sidecar rebuilt first, from the spans it disagrees with.
+        /// </summary>
+        Disagrees,
 
         /// <summary>
         /// The sidecar read, but the <c>.trc</c> was not there for a block an edge cuts: the block was
@@ -512,11 +533,19 @@ internal static class StatsSidecar
     }
 
     /// <summary>
+    /// Test seam: called with the sidecar's path once it is open, before a byte of it is read — so a
+    /// test can fail the read as a disk does, on any OS. Process-wide, like the reader's other seams;
+    /// null in production.
+    /// </summary>
+    internal static Action<string>? _afterSidecarOpenForTest;
+
+    /// <summary>
     /// Adds what <paramref name="seg"/> holds of <c>[fromNano, toNano]</c> (by span start, inclusive)
     /// to <paramref name="into"/>: from the body when the segment is inside the window; block by block
-    /// across an edge, with the cut block counted from its spans; the whole body, said in
-    /// <c>OutsideAtMost</c>, when there is no section to cut by. Nothing is added from a sidecar
-    /// before all of what is added has been read.
+    /// across an edge, with the cut block counted from its spans once they are proven to be the ones
+    /// its entries describe; the whole body, said in <c>OutsideAtMost</c>, when there is no section
+    /// to cut by. Nothing is added from a sidecar before all of what is added has been read and
+    /// checked.
     /// </summary>
     internal static Condition AddWindow(SpanSegmentInfo seg, long fromNano, long toNano, WindowStats into, CancellationToken ct)
     {
@@ -544,7 +573,11 @@ internal static class StatsSidecar
 
         using (handle)
         {
-            try { return AddWindowCore(handle, seg, fromNano, toNano, into, ct); }
+            try
+            {
+                _afterSidecarOpenForTest?.Invoke(path);
+                return AddWindowCore(handle, seg, fromNano, toNano, into, ct);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // A read of the SIDECAR failed. Every sidecar read happens before anything is added, so
@@ -561,109 +594,85 @@ internal static class StatsSidecar
     {
         long len = RandomAccess.GetLength(h);
 
-        // ── The tail: where the section starts, when there is one ──────────────
-        long sectionAt = -1;
-        if (len >= BodyHeadBytes + MinSectionBytes + TailBytes)
+        // ── Who wrote it: the body's version word, and this release's tail ─────
+        if (!TryReadWho(h, len, out ushort version, out bool tailed, out long sectionAt))
         {
-            Span<byte> tail = stackalloc byte[TailBytes];
-            if (ReadFully(h, tail, len - TailBytes)
-                && BinaryPrimitives.ReadUInt32LittleEndian(tail[8..]) == TailMagic)
-            {
-                long at = BinaryPrimitives.ReadInt64LittleEndian(tail);
-                if (at >= BodyHeadBytes && at <= len - TailBytes - MinSectionBytes) sectionAt = at;
-            }
+            into.Unreadable = true;
+            return Condition.Missing;                     // no sidecar at all
+        }
+        if (version != Version && !tailed)
+        {
+            // Version 1 is what every release before format 2 wrote, with no sum to check: trusted as
+            // those releases trusted it. Any other is a later release's, or no release's: not trusted.
+            if (version == 1) return AddVersion1(h, seg, len, fromNano, toNano, into);
+            into.Unreadable = true;
+            return Condition.Missing;
         }
 
-        byte[]?            body    = null;
-        BodyEntry[]?       entries = null;
-        WindowStats.Acc?[]? accs   = null;
-        Int128[]?          sums    = null;
-        byte[]?           blocks  = null;
-        int count = 0;
+        // ── A file this release writes — by its version or by its tail — passes all of it ──
+        //
+        // Never read as an older release's instead: a body whose service count lost a bit would read,
+        // leniently, as a shorter body of the same file — a service gone, and the answer "exact".
+        if (version != Version || !tailed || !SectionAtFits(sectionAt, len))
+        {
+            into.Unreadable = true;
+            return Condition.Missing;
+        }
+
+        byte[]?             body    = null;
+        BodyEntry[]?        entries = null;
+        WindowStats.Acc?[]? accs    = null;
+        Int128[]?           sums    = null;
+        byte[]?             blocks  = null;
         try
         {
-            // ── The body ────────────────────────────────────────────────────────
-            if (!TryLoadBody(h, sectionAt >= 0 ? sectionAt : len, exactEnd: sectionAt >= 0, out body, out entries, out count))
+            if (!TryLoadBody(h, sectionAt, exactEnd: true, out body, out entries, out int count))
             {
-                // A tail whose offset is not where a whole body ends is no tail: read as an older
-                // sidecar, and rebuilt like one.
-                if (sectionAt < 0 || !TryLoadBody(h, len, exactEnd: false, out body, out entries, out count))
-                {
-                    into.Unreadable = true;
-                    return Condition.Missing;
-                }
-                sectionAt = -1;
+                into.Unreadable = true;
+                return Condition.Missing;
+            }
+            sums = RentPerService<Int128>(count);
+            if (!TryReadSectionHead(h, sectionAt, len, body!.AsSpan(0, (int)sectionAt), entries!, count, sums, out var head))
+            {
+                into.Unreadable = true;
+                return Condition.Missing;
             }
 
-            // ── The section's head: its time range, the duration sums, the body's checksum ──
-            //
-            // Only over a .trc this build walks positionally (v3 and later): a cut block is read by
-            // its spans, and a v2 segment's spans are maps.
-            bool sectioned = false;
-            long secMin = 0, secMax = 0, blocksAt = 0;
-            uint blockCount = 0;
-            if (sectionAt >= 0 && seg.FormatVersion >= 3)
-            {
-                sums = RentPerService<Int128>(count);
-                var head = TryReadSectionHead(h, sectionAt, len, body!.AsSpan(0, (int)sectionAt), entries!, count, sums,
-                                              out secMin, out secMax, out blocksAt, out blockCount);
-                if (head == HeadRead.BodyTorn)
-                {
-                    // The head is the one written, and the body is not what it was written over: no
-                    // figure of it can be believed, inside the window or across an edge.
-                    into.Unreadable = true;
-                    return Condition.Missing;
-                }
-                sectioned = head == HeadRead.Sound;
-            }
-            // A sidecar with no section that reads — an older release's, or one torn since — is counted
-            // from its body: without sums, and whole across an edge. A rebuild gives it the section.
-            var condition = sectioned ? Condition.Sound : Condition.Stale;
-
-            // The section's own range when there is one: written from the spans, where the header's is
-            // believed as written (see SpanSegmentInfo.HeaderRangeSuspect).
-            long segMin = sectioned ? secMin : seg.MinStartNano;
-            long segMax = sectioned ? secMax : seg.MaxStartNano;
-            if (segMax < fromNano || segMin > toNano) return condition;
+            // The section's own range: written from the spans, where the header's is believed as
+            // written (see SpanSegmentInfo.HeaderRangeSuspect).
+            if (head.Max < fromNano || head.Min > toNano) return Condition.Sound;
 
             accs = RentPerService<WindowStats.Acc?>(count);
             accs.AsSpan(0, count).Clear();
             var services = new Accumulators(body!, entries!, accs, into);
 
-            // ── Inside the window: the body is the answer ───────────────────────
-            if (segMin >= fromNano && segMax <= toNano)
+            // ── Inside the window: the body is the answer, with its sums ────────
+            if (head.Min >= fromNano && head.Max <= toNano)
             {
-                AddBody(entries!, body!, count, in services, sectioned ? sums : null, outside: false);
-                return condition;
+                AddBody(entries!, body, count, in services, sums, outside: false);
+                return Condition.Sound;
             }
 
-            // ── Across an edge with nothing to cut it by: the whole segment, said ─
-            if (sectioned)
+            // ── Across an edge of a v2 segment: its spans are maps, not walked by block here ──
+            if (seg.FormatVersion < 3)
             {
-                long blocksLen = len - TailBytes - CrcBytes - blocksAt;
-                if (FileBounds.LengthFits(blocksLen, MaxSectionBytes))
-                {
-                    blocks = ArrayPool<byte>.Shared.Rent((int)blocksLen + CrcBytes);
-                    var withCrc = blocks.AsSpan(0, (int)blocksLen + CrcBytes);
-                    var section = withCrc[..(int)blocksLen];
-                    if (ReadFully(h, withCrc, blocksAt)
-                        && Crc32c.Append(0, section) == BinaryPrimitives.ReadUInt32LittleEndian(withCrc[(int)blocksLen..])
-                        && ValidateBlocks(section, blockCount, body!, entries!, count, sums!, secMin, secMax))
-                    {
-                        // ── Across an edge, block by block ──────────────────────
-                        //
-                        // Every byte of the sidecar this read needs is in memory now: closed before a
-                        // block of the .trc is read, because a rebuild renaming a new sidecar over this
-                        // one is refused on Windows for as long as any handle is open.
-                        h.Dispose();
-                        return AddBlocks(seg, section, blockCount, in services, ct) ? Condition.Sound : Condition.Gone;
-                    }
-                }
+                AddBody(entries!, body, count, in services, sums, outside: true);
+                into.Widen(head.Min, head.Max);
+                return Condition.CountedWhole;
             }
 
-            AddBody(entries!, body!, count, in services, sums: null, outside: true);
-            into.Widen(segMin, segMax);
-            return Condition.CountedWhole;
+            // ── Across an edge, block by block — every block checked before one is applied ──
+            if (!TryReadBlocks(h, in head, body, entries!, count, sums, out blocks))
+            {
+                into.Unreadable = true;
+                return Condition.Missing;
+            }
+
+            // Every byte of the sidecar this read needs is in memory now: closed before a block of the
+            // .trc is read, because a rebuild renaming a new sidecar over this one is refused on
+            // Windows for as long as any handle is open.
+            h.Dispose();
+            return AddBlocks(seg, blocks!.AsSpan(0, (int)head.BlocksLength), head.BlockCount, body, entries!, in services, ct);
         }
         finally
         {
@@ -676,12 +685,122 @@ internal static class StatsSidecar
     }
 
     /// <summary>
-    /// The blocks of the section: those inside the window from their entries, those an edge cuts from
-    /// their spans. Called only on a section <see cref="ValidateBlocks"/> has passed.
+    /// A version-1 sidecar — what every release before format 2 wrote — read as those releases read
+    /// it: the body, trailing bytes left alone, no sum to check it by. Inside the window it is exact
+    /// without duration sums; across an edge it is counted whole and said. Either way it is rebuilt.
     /// </summary>
-    /// <returns>False when a block an edge cuts was wanted and the <c>.trc</c> was not there.</returns>
-    private static bool AddBlocks(
-        SpanSegmentInfo seg, ReadOnlySpan<byte> section, uint blockCount, in Accumulators accs, CancellationToken ct)
+    private static Condition AddVersion1(
+        SafeFileHandle h, SpanSegmentInfo seg, long len, long fromNano, long toNano, WindowStats into)
+    {
+        if (!TryLoadBody(h, len, exactEnd: false, out var body, out var entries, out int count))
+        {
+            into.Unreadable = true;
+            return Condition.Missing;
+        }
+        WindowStats.Acc?[]? accs = null;
+        try
+        {
+            // No range of its own: the header's, the one that put the segment in this read.
+            long segMin = seg.MinStartNano, segMax = seg.MaxStartNano;
+            if (segMax < fromNano || segMin > toNano) return Condition.Stale;
+
+            accs = RentPerService<WindowStats.Acc?>(count);
+            accs.AsSpan(0, count).Clear();
+            var services = new Accumulators(body!, entries!, accs, into);
+            if (segMin >= fromNano && segMax <= toNano)
+            {
+                AddBody(entries!, body!, count, in services, sums: null, outside: false);
+                return Condition.Stale;
+            }
+            AddBody(entries!, body!, count, in services, sums: null, outside: true);
+            into.Widen(segMin, segMax);
+            return Condition.CountedWhole;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(body!);
+            ArrayPool<BodyEntry>.Shared.Return(entries!);
+            if (accs is not null) ArrayPool<WindowStats.Acc?>.Shared.Return(accs, clearArray: true);
+        }
+    }
+
+    /// <summary>
+    /// Whether the sidecar at <paramref name="path"/> — one a rebuild has just written — reads back as
+    /// this release reads its own files: the tail, the body to the byte, the head and the body under
+    /// their checksums, and every block, walked whole and adding up to the body. A rebuild that does
+    /// not is not put in place. A fault reading it is the machine's, and thrown.
+    /// </summary>
+    internal static bool Verifies(string path)
+    {
+        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long len = RandomAccess.GetLength(h);
+        if (!TryReadWho(h, len, out ushort version, out bool tailed, out long sectionAt)
+            || version != Version || !tailed || !SectionAtFits(sectionAt, len))
+            return false;
+
+        byte[]?      body    = null;
+        BodyEntry[]? entries = null;
+        Int128[]?    sums    = null;
+        byte[]?      blocks  = null;
+        try
+        {
+            if (!TryLoadBody(h, sectionAt, exactEnd: true, out body, out entries, out int count)) return false;
+            sums = RentPerService<Int128>(count);
+            return TryReadSectionHead(h, sectionAt, len, body!.AsSpan(0, (int)sectionAt), entries!, count, sums, out var head)
+                && TryReadBlocks(h, in head, body!, entries!, count, sums, out blocks);
+        }
+        finally
+        {
+            if (body    is not null) ArrayPool<byte>.Shared.Return(body);
+            if (entries is not null) ArrayPool<BodyEntry>.Shared.Return(entries);
+            if (sums    is not null) ArrayPool<Int128>.Shared.Return(sums);
+            if (blocks  is not null) ArrayPool<byte>.Shared.Return(blocks);
+        }
+    }
+
+    /// <summary>
+    /// The body's magic and version word, and whether this release's tail ends the file — with the
+    /// offset it gives, unchecked. False when the file is no sidecar at all.
+    /// </summary>
+    private static bool TryReadWho(SafeFileHandle h, long len, out ushort version, out bool tailed, out long sectionAt)
+    {
+        version   = 0;
+        tailed    = false;
+        sectionAt = -1;
+        Span<byte> lead = stackalloc byte[BodyHeadBytes];
+        if (len < BodyHeadBytes || !ReadFully(h, lead, 0) || BinaryPrimitives.ReadUInt32LittleEndian(lead) != Magic)
+            return false;
+        version = BinaryPrimitives.ReadUInt16LittleEndian(lead[4..]);
+
+        if (len >= BodyHeadBytes + TailBytes)
+        {
+            Span<byte> tail = stackalloc byte[TailBytes];
+            if (ReadFully(h, tail, len - TailBytes) && BinaryPrimitives.ReadUInt32LittleEndian(tail[8..]) == TailMagic)
+            {
+                tailed    = true;
+                sectionAt = BinaryPrimitives.ReadInt64LittleEndian(tail);
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Whether a tail's section offset leaves room for a body head before it and the smallest section and the tail after it.</summary>
+    private static bool SectionAtFits(long sectionAt, long len) =>
+        sectionAt >= BodyHeadBytes && sectionAt <= len - TailBytes - MinSectionBytes;
+
+    /// <summary>
+    /// The blocks of the section: those inside the window from their entries, those an edge cuts from
+    /// their spans — each held to its entries first. Called only on blocks <see cref="ValidateBlocks"/>
+    /// has passed.
+    /// </summary>
+    /// <returns>
+    /// <see cref="Condition.Disagrees"/> when a block an edge cuts held other spans than its entries
+    /// say; <see cref="Condition.Gone"/> when one was wanted and the <c>.trc</c> was not there;
+    /// <see cref="Condition.Sound"/> otherwise.
+    /// </returns>
+    private static Condition AddBlocks(
+        SpanSegmentInfo seg, ReadOnlySpan<byte> section, uint blockCount, byte[] body, BodyEntry[] entries,
+        in Accumulators accs, CancellationToken ct)
     {
         var  into     = accs.Into;
         long fromNano = into.FromNano, toNano = into.ToNano;
@@ -697,7 +816,7 @@ internal static class StatsSidecar
                 r.TryInt64(out long max);
                 r.TryVarUInt32(out uint n);
 
-                if (max < fromNano || min > toNano) { SkipEntries(ref r, n, out _); continue; }
+                if (max < fromNano || min > toNano) { SkipEntries(ref r, n); continue; }
                 if (min >= fromNano && max <= toNano) { AddEntries(ref r, n, in accs, outside: false); continue; }
 
                 // Cut by an edge: counted from its spans once the section has been walked.
@@ -710,14 +829,14 @@ internal static class StatsSidecar
                     cuts = bigger;
                 }
                 int at = r.Pos;
-                SkipEntries(ref r, n, out uint spans);
-                cuts[cutCount++] = new Cut(offset, min, max, at, n, spans);
+                SkipEntries(ref r, n);
+                cuts[cutCount++] = new Cut(offset, min, max, at, n);
             }
-            if (cutCount == 0) return true;
+            if (cutCount == 0) return Condition.Sound;
 
             SafeFileHandle? trc = null;
             long trcLength = 0;
-            bool found     = true, opened = false;
+            bool found     = true, opened = false, disagrees = false;
             try
             {
                 for (int i = 0; i < cutCount; i++)
@@ -749,21 +868,27 @@ internal static class StatsSidecar
                         }
                         if (trc is not null)
                         {
+                            // HELD TO ITS ENTRIES FIRST: the block's spans are counted service by
+                            // service, as the writer counted them, and only a block that comes to what
+                            // its own entries say is counted from its spans. One that does not is
+                            // counted whole from the entries, below, and its sidecar rebuilt.
+                            var proof = new CutProof(section, c.EntriesAt, c.Entries, c.Min, c.Max, body, entries);
                             try
                             {
-                                SpanReader.AddBlockWindow(trc, trcLength, c.Offset, c.Spans, c.Min, c.Max, into, seg.FilePath);
-                                continue;
+                                if (SpanReader.AddBlockWindow(trc, trcLength, c.Offset, ref proof, into, seg.FilePath)) continue;
+                                disagrees = true;
                             }
                             catch (Exception ex) when (FileBounds.DescribesContent(ex) || ex is IOException or UnauthorizedAccessException)
                             {
                                 // Falls through: nothing of the block was added (AddBlockWindow is all or nothing).
                             }
+                            finally { proof.Dispose(); }
                         }
                     }
 
                     // Its entries whole — every span of it counted, the ones past the edge said in
-                    // OutsideAtMost — and, when its spans were wanted and did not read, the window said
-                    // to be not wholly read.
+                    // OutsideAtMost — and, when its spans were wanted and did not read or did not
+                    // agree, the window said to be not wholly read.
                     var whole = new SectionReader(section) { Pos = c.EntriesAt };
                     AddEntries(ref whole, c.Entries, in accs, outside: true);
                     into.Widen(c.Min, c.Max);
@@ -771,7 +896,7 @@ internal static class StatsSidecar
                 }
             }
             finally { trc?.Dispose(); }
-            return found;
+            return disagrees ? Condition.Disagrees : found ? Condition.Sound : Condition.Gone;
         }
         finally
         {
@@ -780,11 +905,243 @@ internal static class StatsSidecar
     }
 
     /// <summary>A block an edge cuts: where it is in the .trc, its range, and where its entries are in the section.</summary>
-    private readonly record struct Cut(long Offset, long Min, long Max, int EntriesAt, uint Entries, uint Spans);
+    private readonly record struct Cut(long Offset, long Min, long Max, int EntriesAt, uint Entries);
+
+    /// <summary>
+    /// A block an edge cuts, held to its own section entries before any span of it is counted: what
+    /// its spans come to, service by service — spans, errors, buckets, the duration sum, the shortest
+    /// and the longest duration — and the range of their starts, against what the entries say, as
+    /// the writer counted them. A service is its name as the writer wrote it: UTF-8, cut as
+    /// <see cref="Builder.FitName"/> cuts it — so names the body cannot tell apart are one service
+    /// here too, their entries added together. A span of a service no entry names, or any figure that
+    /// differs, and the block is not the one the section describes.
+    ///
+    /// <para>Its arrays are rented and sized by the block's entry count, which
+    /// <see cref="ValidateBlocks"/> has held to the body's services; <see cref="Dispose"/> returns
+    /// them. Its services are found by binary search over their names, so a block of many services
+    /// costs a few comparisons a span, not one per service.</para>
+    /// </summary>
+    internal struct CutProof : SpanReader.IScalarSpanSink, IDisposable
+    {
+        /// <summary>What a service's spans in the block come to: said by the entries, or counted from the spans.</summary>
+        private struct Tally
+        {
+            public uint   Count, Errors;
+            public long   Min, Max;
+            public Int128 Sum;
+        }
+
+        private readonly byte[]      _body;
+        private readonly BodyEntry[] _entries;
+        private readonly long        _wantMin, _wantMax;
+        /// <summary>The block's entries — the size of each half of the arrays below.</summary>
+        private readonly int         _n;
+        /// <summary>Services by name, <c>_n</c> at most.</summary>
+        private int      _services;
+        /// <summary>[_n, _n + _services): per service, in name order, a body entry that names it. The rest is the build's scratch.</summary>
+        private int[]?   _ix;
+        /// <summary>[0, _n): per service, what the entries say; [_n, 2·_n): what its spans came to.</summary>
+        private Tally[]? _tally;
+        /// <summary>The same two halves, <see cref="B"/> buckets a service.</summary>
+        private uint[]?  _buckets;
+        /// <summary>A span's service as the writer wrote it.</summary>
+        private byte[]?  _name;
+        private long     _min, _max;
+        /// <summary>The service the previous span was of: a block's spans run in streaks of one.</summary>
+        private int      _last;
+        /// <summary>A span of a service no entry names.</summary>
+        private bool     _stray;
+
+        public CutProof(ReadOnlySpan<byte> section, int entriesAt, uint entryCount, long min, long max, byte[] body, BodyEntry[] entries)
+        {
+            _body    = body;
+            _entries = entries;
+            _wantMin = min;
+            _wantMax = max;
+            _n       = (int)entryCount;
+            _min     = long.MaxValue;
+            _max     = long.MinValue;
+            _last    = -1;
+            _ix      = RentPerService<int>(3 * _n);
+            _tally   = RentPerService<Tally>(2 * _n);
+            _buckets = RentPerService<uint>(2 * _n * B);
+            _name    = ArrayPool<byte>.Shared.Rent(256);
+            _tally.AsSpan(0, 2 * _n).Clear();
+            _buckets.AsSpan(0, 2 * _n * B).Clear();
+
+            // The entries, as read: entry k's service at _ix[k], its figures in the second half at
+            // [_n + k] for now, its place in name order at _ix[2·_n + k].
+            int n = _n;
+            var svc   = _ix.AsSpan(0, n);
+            var order = _ix.AsSpan(2 * n, n);
+            var r     = new SectionReader(section) { Pos = entriesAt };
+            Span<uint> buckets = stackalloc uint[B];
+            for (int k = 0; k < n; k++)
+            {
+                TryReadEntry(ref r, buckets, out var e);   // validated: it reads, and holds a span at least
+                svc[k]   = (int)e.Service;
+                order[k] = k;
+                _tally[n + k] = new Tally { Count = e.Count, Errors = e.Errors, Min = e.MinDur, Max = e.MaxDur, Sum = e.DurSum };
+                buckets.CopyTo(_buckets.AsSpan((n + k) * B, B));
+            }
+            order.Sort(new ByName(body, entries, _ix));
+
+            // One service per name, in name order: [_n + s] names it; [s] adds up its entries.
+            int s = -1, prev = -1;
+            for (int i = 0; i < n; i++)
+            {
+                int k = order[i];
+                if (prev < 0 || !NameOf(svc[k]).SequenceEqual(NameOf(prev)))
+                {
+                    prev = svc[k];
+                    _ix[n + ++s] = prev;
+                    _tally[s] = new Tally { Min = long.MaxValue, Max = long.MinValue };
+                }
+                ref var said  = ref _tally[s];
+                ref var entry = ref _tally[n + k];
+                said.Count  += entry.Count;
+                said.Errors += entry.Errors;
+                said.Sum    += entry.Sum;
+                if (entry.Min < said.Min) said.Min = entry.Min;
+                if (entry.Max > said.Max) said.Max = entry.Max;
+                var into = _buckets.AsSpan(s * B, B);
+                var from = _buckets.AsSpan((n + k) * B, B);
+                for (int b = 0; b < B; b++) into[b] += from[b];
+            }
+            _services = s + 1;
+
+            // The second half, cleared for the spans.
+            for (int t = 0; t < _services; t++) _tally[n + t] = new Tally { Min = long.MaxValue, Max = long.MinValue };
+            _tally.AsSpan(n + _services, n - _services).Clear();
+            _buckets.AsSpan(n * B, n * B).Clear();
+        }
+
+        public bool Wants(long startNano)
+        {
+            if (startNano < _min) _min = startNano;
+            if (startNano > _max) _max = startNano;
+            return true;
+        }
+
+        public void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status)
+        {
+            var name = AsWritten(service);
+            int s = _last >= 0 && NameOf(_ix![_n + _last]).SequenceEqual(name) ? _last : Find(name);
+            if (s < 0) { _stray = true; return; }
+            _last = s;
+
+            ref var came = ref _tally![_n + s];
+            came.Count++;
+            if (status == SpanStatusCode.Error) came.Errors++;
+            if (durationNanos < came.Min) came.Min = durationNanos;
+            if (durationNanos > came.Max) came.Max = durationNanos;
+            came.Sum += durationNanos;
+            _buckets![(_n + s) * B + HistogramBuckets.IndexOf(durationNanos)]++;
+        }
+
+        /// <summary>Whether the block's spans came to what its entries say, every figure of every service, and started where they say.</summary>
+        public readonly bool Holds()
+        {
+            if (_stray || _min != _wantMin || _max != _wantMax) return false;
+            for (int s = 0; s < _services; s++)
+            {
+                ref readonly var said = ref _tally![s];
+                ref readonly var came = ref _tally[_n + s];
+                if (came.Count != said.Count || came.Errors != said.Errors || came.Sum != said.Sum
+                    || came.Min != said.Min || came.Max != said.Max)
+                    return false;
+                if (!_buckets.AsSpan(s * B, B).SequenceEqual(_buckets.AsSpan((_n + s) * B, B))) return false;
+            }
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_ix      is not null) ArrayPool<int>.Shared.Return(_ix);
+            if (_tally   is not null) ArrayPool<Tally>.Shared.Return(_tally);
+            if (_buckets is not null) ArrayPool<uint>.Shared.Return(_buckets);
+            if (_name    is not null) ArrayPool<byte>.Shared.Return(_name);
+            _ix      = null;
+            _tally   = null;
+            _buckets = null;
+            _name    = null;
+        }
+
+        private readonly ReadOnlySpan<byte> NameOf(int bodyEntry) =>
+            _body.AsSpan(_entries[bodyEntry].NameAt, _entries[bodyEntry].NameLen);
+
+        /// <summary>The service's UTF-8 bytes, cut as the writer cuts a name the body's 16-bit length cannot carry.</summary>
+        private ReadOnlySpan<byte> AsWritten(ReadOnlySpan<char> service)
+        {
+            int max = Encoding.UTF8.GetMaxByteCount(service.Length);
+            if (max > _name!.Length)
+            {
+                ArrayPool<byte>.Shared.Return(_name);
+                _name = null;
+                _name = ArrayPool<byte>.Shared.Rent(max);
+            }
+            int len = Encoding.UTF8.GetBytes(service, _name);
+            return _name.AsSpan(0, Builder.FitName(_name.AsSpan(0, len)));
+        }
+
+        private readonly int Find(ReadOnlySpan<byte> name)
+        {
+            int lo = 0, hi = _services - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                int c   = NameOf(_ix![_n + mid]).SequenceCompareTo(name);
+                if (c == 0) return mid;
+                if (c < 0) lo = mid + 1;
+                else       hi = mid - 1;
+            }
+            return -1;
+        }
+
+        /// <summary>Entries in the order of their services' names, as the writer wrote them.</summary>
+        private readonly struct ByName(byte[] body, BodyEntry[] entries, int[] svc) : IComparer<int>
+        {
+            public int Compare(int a, int b) => Name(svc[a]).SequenceCompareTo(Name(svc[b]));
+
+            private ReadOnlySpan<byte> Name(int e) => body.AsSpan(entries[e].NameAt, entries[e].NameLen);
+        }
+    }
+
+    /// <summary>
+    /// Test hook: the proof of block <paramref name="block"/> of the format-2 sidecar at
+    /// <paramref name="path"/>, made as a read makes it — so a test can hand it spans of its own and
+    /// ask whether they are the block's. The sidecar must pass; what it rents is left to the GC.
+    /// </summary>
+    internal static CutProof CutProofForTest(string path, int block)
+    {
+        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long len = RandomAccess.GetLength(h);
+        if (!TryReadWho(h, len, out ushort version, out bool tailed, out long sectionAt)
+            || version != Version || !tailed || !SectionAtFits(sectionAt, len)
+            || !TryLoadBody(h, sectionAt, exactEnd: true, out var body, out var entries, out int count))
+            throw new InvalidDataException($"{path} is not a format-2 sidecar that passes");
+        var sums = new Int128[Math.Max(1, count)];
+        if (!TryReadSectionHead(h, sectionAt, len, body!.AsSpan(0, (int)sectionAt), entries!, count, sums, out var head)
+            || !TryReadBlocks(h, in head, body!, entries!, count, sums, out var blocks))
+            throw new InvalidDataException($"{path} is not a format-2 sidecar that passes");
+
+        var section = blocks!.AsSpan(0, (int)head.BlocksLength);
+        var r       = new SectionReader(section);
+        for (int b = 0; b < (int)head.BlockCount; b++)
+        {
+            r.TryInt64(out _);
+            r.TryInt64(out long min);
+            r.TryInt64(out long max);
+            r.TryVarUInt32(out uint n);
+            if (b == block) return new CutProof(section, r.Pos, n, min, max, body, entries!);
+            SkipEntries(ref r, n);
+        }
+        throw new ArgumentOutOfRangeException(nameof(block), block, $"{path} has {head.BlockCount} blocks");
+    }
 
     // ── The body ────────────────────────────────────────────────────────────────
 
-    private struct BodyEntry
+    internal struct BodyEntry
     {
         public int  NameAt, NameLen;
         public uint Spans, Errors;
@@ -807,7 +1164,8 @@ internal static class StatsSidecar
     /// before format 2 left them.
     /// </summary>
     private static bool TryLoadBody(
-        SafeFileHandle h, long bodyLen, bool exactEnd, out byte[]? body, out BodyEntry[]? entries, out int count)
+        SafeFileHandle h, long bodyLen, bool exactEnd,
+        [NotNullWhen(true)] out byte[]? body, [NotNullWhen(true)] out BodyEntry[]? entries, out int count)
     {
         body    = null;
         entries = null;
@@ -826,7 +1184,7 @@ internal static class StatsSidecar
         return true;
     }
 
-    private static bool TryParseBody(ReadOnlySpan<byte> body, bool exactEnd, out BodyEntry[]? entries, out int count)
+    private static bool TryParseBody(ReadOnlySpan<byte> body, bool exactEnd, [NotNullWhen(true)] out BodyEntry[]? entries, out int count)
     {
         entries = null;
         count   = 0;
@@ -924,75 +1282,107 @@ internal static class StatsSidecar
 
     // ── The section ─────────────────────────────────────────────────────────────
 
-    /// <summary>What the section's head came to.</summary>
-    private enum HeadRead : byte
-    {
-        /// <summary>No head to believe: torn, or written as no writer writes one. The sidecar is read as an older release's.</summary>
-        None,
-
-        /// <summary>The head as written, over the body it was written with.</summary>
-        Sound,
-
-        /// <summary>The head as written — its checksum holds — and the body not the bytes it keeps the checksum of.</summary>
-        BodyTorn,
-    }
+    /// <summary>A section head that passed: the segment's range, and where its blocks are, how many and how long.</summary>
+    private readonly record struct SectionHead(long Min, long Max, long BlocksAt, long BlocksLength, uint BlockCount);
 
     /// <summary>
-    /// The section's head — its range, the per-service sums, the block count and the body's checksum —
-    /// under its own checksum, which is all that stands behind the range and the sums of a segment
-    /// read whole inside the window; and the body, <paramref name="body"/>, under the checksum the
-    /// head keeps of it. Checked besides for what no writer produces (a sum outside <c>[spans × min,
-    /// spans × max]</c>, a block count the bytes left cannot hold) before anything is sized by it.
+    /// The section's head — its range, the per-service sums, the block count, the blocks' length and
+    /// the body's checksum — under its own checksum, which is all that stands behind the range and the
+    /// sums of a segment read whole inside the window; and the body, <paramref name="body"/>, under the
+    /// checksum the head keeps of it. Checked besides for what no writer produces (a range upside down,
+    /// a sum outside <c>[spans × min, spans × max]</c>, blocks the bytes before the tail cannot hold)
+    /// before anything is sized by it. False on any of it: the file is no answer.
     /// </summary>
-    private static HeadRead TryReadSectionHead(
+    private static bool TryReadSectionHead(
         SafeFileHandle h, long sectionAt, long len, ReadOnlySpan<byte> body, BodyEntry[] entries, int count, Int128[] sums,
-        out long min, out long max, out long blocksAt, out uint blockCount)
+        out SectionHead head)
     {
-        min = max = blocksAt = 0;
-        blockCount = 0;
+        head = default;
         long headLen = SectionHeadBytes + (long)SumBytes * count + HeadCloseBytes + CrcBytes;
-        if (!FileBounds.LengthFits(headLen, len - TailBytes - CrcBytes - sectionAt)) return HeadRead.None;
+        if (!FileBounds.LengthFits(headLen, len - TailBytes - CrcBytes - sectionAt)) return false;
 
         byte[] buf = ArrayPool<byte>.Shared.Rent((int)headLen);
         try
         {
-            var head = buf.AsSpan(0, (int)headLen);
-            if (!ReadFully(h, head, sectionAt)) return HeadRead.None;
-            if (Crc32c.Append(0, head[..^CrcBytes]) != BinaryPrimitives.ReadUInt32LittleEndian(head[^CrcBytes..]))
-                return HeadRead.None;
-            if (BinaryPrimitives.ReadUInt32LittleEndian(head) != SectionMagic) return HeadRead.None;
-            if (Crc32c.Append(0, body) != BinaryPrimitives.ReadUInt32LittleEndian(head[^(2 * CrcBytes)..]))
-                return HeadRead.BodyTorn;
-            min = BinaryPrimitives.ReadInt64LittleEndian(head[4..]);
-            max = BinaryPrimitives.ReadInt64LittleEndian(head[12..]);
-            if (min > max) return HeadRead.None;
+            var bytes = buf.AsSpan(0, (int)headLen);
+            if (!ReadFully(h, bytes, sectionAt)) return false;
+            if (Crc32c.Append(0, bytes[..^CrcBytes]) != BinaryPrimitives.ReadUInt32LittleEndian(bytes[^CrcBytes..]))
+                return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(bytes) != SectionMagic) return false;
+            if (Crc32c.Append(0, body) != BinaryPrimitives.ReadUInt32LittleEndian(bytes[^(2 * CrcBytes)..]))
+                return false;   // the body is not the one the head was written over
+            long min = BinaryPrimitives.ReadInt64LittleEndian(bytes[4..]);
+            long max = BinaryPrimitives.ReadInt64LittleEndian(bytes[12..]);
+            if (min > max) return false;
 
             for (int i = 0; i < count; i++)
             {
-                var p   = head.Slice(SectionHeadBytes + SumBytes * i, SumBytes);
+                var p   = bytes.Slice(SectionHeadBytes + SumBytes * i, SumBytes);
                 var sum = new Int128(unchecked((ulong)BinaryPrimitives.ReadInt64LittleEndian(p[8..])),
                                      BinaryPrimitives.ReadUInt64LittleEndian(p));
                 ref readonly var e = ref entries[i];
-                if (sum < (Int128)e.MinDur * e.Spans || sum > (Int128)e.MaxDur * e.Spans) return HeadRead.None;
+                if (sum < (Int128)e.MinDur * e.Spans || sum > (Int128)e.MaxDur * e.Spans) return false;
                 sums[i] = sum;
             }
 
-            blockCount = BinaryPrimitives.ReadUInt32LittleEndian(head[^(HeadCloseBytes + CrcBytes)..]);
-            blocksAt   = sectionAt + headLen;
-            long blocksLen = len - TailBytes - CrcBytes - blocksAt;
+            // blockCount, blocksLength, bodyCrc — then the head's own checksum.
+            var  close        = bytes[^(HeadCloseBytes + CrcBytes)..];
+            uint blockCount   = BinaryPrimitives.ReadUInt32LittleEndian(close);
+            long blocksLength = BinaryPrimitives.ReadInt64LittleEndian(close[4..]);
+            long blocksAt     = sectionAt + headLen;
+
+            // The blocks and their checksum before the tail; what lies between them and the tail is a
+            // later release's, of any length — none, as this one writes it.
+            if (!FileBounds.LengthFits(blocksLength, len - TailBytes - CrcBytes - blocksAt)) return false;
             bool fits = count == 0
                 ? blockCount == 0
-                : blockCount >= 1 && FileBounds.CountFits(blockCount, blocksLen, MinBlockBytes);
-            return fits ? HeadRead.Sound : HeadRead.None;
+                : blockCount >= 1 && FileBounds.CountFits(blockCount, blocksLength, MinBlockBytes);
+            if (!fits) return false;
+
+            head = new SectionHead(min, max, blocksAt, blocksLength, blockCount);
+            return true;
         }
         finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
     /// <summary>
+    /// The blocks, by the length the head gives, and their checksum right after them — then walked
+    /// whole without applying any of it (<see cref="ValidateBlocks"/>), a walk that must end exactly on
+    /// that length. On success they are <c>blocks[..head.BlocksLength]</c>, rented: the caller returns
+    /// them. False on any of it: the file is no answer.
+    /// </summary>
+    private static bool TryReadBlocks(
+        SafeFileHandle h, in SectionHead head, byte[] body, BodyEntry[] entries, int count, Int128[] sums, out byte[]? blocks)
+    {
+        blocks = null;
+        long blocksLength = head.BlocksLength;
+        if (!FileBounds.LengthFits(blocksLength, MaxSectionBytes)) return false;
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent((int)blocksLength + CrcBytes);
+        bool   ok  = false;
+        try
+        {
+            var withCrc = buf.AsSpan(0, (int)blocksLength + CrcBytes);
+            var section = withCrc[..(int)blocksLength];
+            ok = ReadFully(h, withCrc, head.BlocksAt)
+              && Crc32c.Append(0, section) == BinaryPrimitives.ReadUInt32LittleEndian(withCrc[(int)blocksLength..])
+              && ValidateBlocks(section, head.BlockCount, body, entries, count, sums, head.Min, head.Max);
+        }
+        finally
+        {
+            if (!ok) ArrayPool<byte>.Shared.Return(buf);
+        }
+        if (ok) blocks = buf;
+        return ok;
+    }
+
+    /// <summary>
     /// Walks the whole section without applying any of it, and passes it only if every byte is where
     /// the format puts it and, per service, the blocks add up to the body: spans, errors, every
-    /// bucket, the duration sum, and the shortest and the longest duration. A section that fails is
-    /// read as no section.
+    /// bucket, the duration sum, and the shortest and the longest duration — the last two as the
+    /// writer writes the body, where a service with no shortest duration (every span of it
+    /// <c>long.MaxValue</c>) or no longest (every span <c>long.MinValue</c>) carries 0. Blocks that fail
+    /// make the file no answer.
     /// </summary>
     private static bool ValidateBlocks(
         ReadOnlySpan<byte> section, uint blockCount, byte[] body, BodyEntry[] entries, int count, Int128[] sums,
@@ -1055,7 +1445,9 @@ internal static class StatsSidecar
                 ref readonly var e = ref entries[s];
                 var t = totals.AsSpan(s * stride, stride);
                 if (t[0] != e.Spans || t[1] != e.Errors || summed[s] != sums[s]) return false;
-                if (e.Spans != 0 && (range[2 * s] != e.MinDur || range[2 * s + 1] != e.MaxDur)) return false;
+                long lo = range[2 * s] == long.MaxValue ? 0 : range[2 * s];
+                long hi = range[2 * s + 1] == long.MinValue ? 0 : range[2 * s + 1];
+                if (e.Spans != 0 && (lo != e.MinDur || hi != e.MaxDur)) return false;
                 var bodyBuckets = body.AsSpan(e.BucketsAt, 4 * B);
                 for (int x = 0; x < B; x++)
                     if (t[2 + x] != BinaryPrimitives.ReadUInt32LittleEndian(bodyBuckets[(4 * x)..])) return false;
@@ -1128,15 +1520,10 @@ internal static class StatsSidecar
         }
     }
 
-    private static void SkipEntries(ref SectionReader r, uint n, out uint spans)
+    private static void SkipEntries(ref SectionReader r, uint n)
     {
         Span<uint> buckets = stackalloc uint[B];
-        spans = 0;
-        for (uint k = 0; k < n; k++)
-        {
-            TryReadEntry(ref r, buckets, out var e);   // validated: it reads
-            spans += e.Count;
-        }
+        for (uint k = 0; k < n; k++) TryReadEntry(ref r, buckets, out _);   // validated: it reads
     }
 
     // ── Bytes ───────────────────────────────────────────────────────────────────

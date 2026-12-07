@@ -58,7 +58,12 @@ public sealed partial class TraceWindowStatsTests
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
     };
 
-    private static async Task WaitUntil(Func<bool> done, string what, int timeoutMs = 15_000)
+    /// <summary>
+    /// Polls until <paramref name="done"/>: a passing test waits only as long as it takes. The limit is
+    /// for a machine under load — the real worker's tick runs on the thread pool, which a full run of
+    /// the suite beside other work can keep waiting — so it is a minute, not the seconds it takes alone.
+    /// </summary>
+    private static async Task WaitUntil(Func<bool> done, string what, int timeoutMs = 60_000)
     {
         var sw = Stopwatch.StartNew();
         while (!done())
@@ -185,9 +190,9 @@ public sealed partial class TraceWindowStatsTests
     /// <summary>
     /// A FAULT OF THE MACHINE'S IS TRIED AGAIN AFTER A WHILE, AND NEVER GIVEN UP. A directory where
     /// the rebuild writes its temp: <c>WriteTo</c> fails as on a full disk or a handle limit — the
-    /// machine's, not the segment's bytes. The rebuild is due again in 15 s, 15 s, then — three in a
-    /// row — after a pause of ten minutes, and the count starts over: 15 s, 15 s, ten minutes. Every
-    /// warning says when it is tried again, which is true; none says it is given up. A read meanwhile
+    /// machine's, not the segment's bytes. The queue waits 15 s, 15 s, then — three in a row — ten
+    /// minutes, and the count starts over: 15 s, 15 s, ten minutes. Every warning says for how long
+    /// no sidecar is rebuilt, which is true; none says it is given up. A read meanwhile
     /// says the window is unreadable and queues nothing twice. When the machine recovers, the next
     /// due tick brings the sidecar back.
     /// </summary>
@@ -223,7 +228,7 @@ public sealed partial class TraceWindowStatsTests
             var warning = log.Entries[^1];
             Assert.Equal(LogLevel.Warning, warning.Level);
             Assert.NotNull(warning.Error);
-            Assert.Contains($"({inARow} failure(s) in a row); it is tried again in {TimeSpan.FromMilliseconds(wait)}", warning.Message);
+            Assert.Contains($"({inARow} machine fault(s) in a row); no sidecar is rebuilt for {TimeSpan.FromMilliseconds(wait)}", warning.Message);
             Assert.DoesNotContain("not rebuilt again", warning.Message);
 
             if (k == 0)
@@ -293,6 +298,372 @@ public sealed partial class TraceWindowStatsTests
         AssertExact(await Read(e, w), w);
     }
 
+    /// <summary>
+    /// A FAULT OF THE MACHINE'S HOLDS THE WHOLE QUEUE, NOT ITS ONE SEGMENT. Three segments queued, and
+    /// a machine that fails every rebuild alike (a temp it cannot write — a full disk): one segment is
+    /// read and fails, and no other is taken while the queue waits — 15 s, 15 s, then ten minutes
+    /// after three in a row. Three reads of a segment in ten and a half minutes, not three each; one
+    /// Warning each. When the machine recovers, the queue goes on.
+    /// </summary>
+    [Fact]
+    public async Task A_machine_fault_holds_the_whole_queue_not_its_one_segment()
+    {
+        string dir  = Dir("machine-fault-queue");
+        var    trcs = new List<string>();
+        for (int i = 0; i < 3; i++)
+        {
+            string trc = SpanWriter.Write(dir, Corpus(3_000, firstMs: i * 10_000, seed: (ulong)i + 1)).FilePath;
+            File.Delete(StatsOf(trc));
+            trcs.Add(trc);
+        }
+        var log   = new Captured<TraceStorageEngine>();
+        var e     = Open(dir, logger: log);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        var reads = new List<string>();
+        e._statsRebuildReadForTest = reads.Add;
+        foreach (var trc in trcs) Directory.CreateDirectory(StatsOf(trc) + ".tmp");   // after the load, which sweeps temps
+        Assert.True((await Read(e, W(-1_000, 30_000))).Unreadable);
+        Assert.Equal(3, e.StatsRebuildQueuedForTest);
+
+        long[] waits = [15_000, 15_000, 600_000];
+        for (int k = 0; k < waits.Length; k++)
+        {
+            Assert.True(e.RebuildNextStatsSidecar());
+            Assert.Equal(k + 1, reads.Count);
+            Assert.Equal(TimeSpan.FromMilliseconds(waits[k]), e.NextStatsRebuildIn());
+            Assert.False(e.RebuildNextStatsSidecar());              // the others are due, and wait with it
+            Assert.Equal(k + 1, reads.Count);
+            Assert.Contains($"({k + 1} machine fault(s) in a row); no sidecar is rebuilt for {TimeSpan.FromMilliseconds(waits[k])}",
+                            log.Entries[^1].Message);
+            clock.Ms += waits[k] - 1;
+            Assert.False(e.RebuildNextStatsSidecar());              // not a millisecond early
+            clock.Ms += 1;
+        }
+        Assert.Equal(trcs.Order(StringComparer.Ordinal), reads.Order(StringComparer.Ordinal));   // each once
+        Assert.Equal(3, log.Entries.Count(x => x.Level == LogLevel.Warning));
+        Assert.Equal(3, e.StatsRebuildQueuedForTest);
+
+        foreach (var trc in trcs) Directory.Delete(StatsOf(trc) + ".tmp");             // the machine recovers
+        while (e.RebuildNextStatsSidecar()) { }
+        Assert.Equal(6, reads.Count);
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        AssertExact(await Read(e, W(-1_000, 30_000)), W(-1_000, 30_000));
+    }
+
+    /// <summary>
+    /// A CUT BLOCK ITS ENTRIES DO NOT DESCRIBE MAKES THE WINDOW UNREADABLE AND ITS SIDECAR REBUILT —
+    /// ONCE. The writer's sidecar over a <c>.trc</c> whose first block holds one error more than the
+    /// sidecar says (the <c>.trc</c> of the same spans but one status, put in its place): read with an
+    /// edge in that block — one edge: the blocks after it may lie elsewhere in the <c>.trc</c> put in
+    /// its place — the block is counted whole from its entries and said, the window is unreadable, and
+    /// the segment is queued first: rebuilt before an older release's sidecar a read queued earlier.
+    /// The rebuild writes the sidecar of the spans the <c>.trc</c> holds,
+    /// and the window is exact. When the rebuilt sidecar disagrees with its <c>.trc</c> in turn (the
+    /// first one put back), a second rebuild would write the bytes it was written from: it is not
+    /// queued again, an hour on or not, and that is said once, as a Warning.
+    /// </summary>
+    [Fact]
+    public async Task A_cut_block_its_entries_do_not_describe_makes_the_window_unreadable_and_its_sidecar_rebuilt_once()
+    {
+        var    all      = Corpus(12_000);
+        var    other    = Corpus(12_000, status: i => i == 1 || i % 7 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        string dir      = Dir("disagrees");
+        string trc      = SpanWriter.Write(dir, all).FilePath;
+        string swap     = SpanWriter.Write(Dir("disagrees-other"), other).FilePath;
+        byte[] original = File.ReadAllBytes(trc);
+        File.Copy(swap, trc, overwrite: true);
+        string older    = SpanWriter.Write(dir, Corpus(3_000, firstMs: 100_000, seed: 9)).FilePath;
+        MakeFormat1(older);
+
+        var log   = new Captured<TraceStorageEngine>();
+        var e     = Open(dir, logger: log);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        var order = new List<string>();
+        e._statsRebuildReadForTest = order.Add;
+        Assert.False((await Read(e, W(100_500, 101_000))).Exact);     // the older release's, counted whole: queued first
+        var w = W(1_000, 20_000);
+
+        var read = await Read(e, w);
+        Assert.True(read.Unreadable);
+        Assert.False(read.Exact);
+        Assert.Equal(SpanWriter.BlockSize, read.OutsideAtMost);       // the first block, whole from its entries
+        Assert.Equal(0, BlockReads());                                 // its spans walked, and none added
+        Assert.Equal(2, e.StatsRebuildQueuedForTest);
+        Assert.Equal(TimeSpan.Zero, e.NextStatsRebuildIn());
+
+        Assert.True(e.RebuildNextStatsSidecar());
+        Assert.Equal([trc], order);                                    // the window it made unreadable, first
+        Assert.True(e.RebuildNextStatsSidecar());
+        Assert.Equal([trc, older], order);
+        var rebuilt = await Read(e, w);
+        AssertCounts(Count(other, w.FromNano, w.ToNano), rebuilt);
+        AssertExact(rebuilt, w);
+        Assert.DoesNotContain(log.Entries, x => x.Level >= LogLevel.Warning);
+
+        File.WriteAllBytes(trc, original);
+        for (int hour = 0; hour < 2; hour++)
+        {
+            Assert.True((await Read(e, w)).Unreadable);
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+            Assert.Null(e.NextStatsRebuildIn());
+            Assert.False(e.RebuildNextStatsSidecar());
+            clock.Ms += 3_600_000;
+        }
+        var warning = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains("rebuilt from its spans, still disagrees with the spans of a block a window edge cuts", warning.Message);
+        Assert.Contains("It is not rebuilt again before the server restarts", warning.Message);
+    }
+
+    /// <summary>
+    /// A REBUILT SIDECAR THAT DOES NOT READ BACK IS NOT PUT IN PLACE, NOR REBUILT AGAIN. The new sidecar
+    /// is torn between its write and its read-back (a byte of its section's head): this release's
+    /// reader would refuse what its writer just wrote, and a second rebuild would write the same. The
+    /// older release's sidecar stays — the window counted whole and said — the temp is gone, the
+    /// segment is off the queue for the process's life, and one Warning says so.
+    /// </summary>
+    [Fact]
+    public async Task A_rebuilt_sidecar_that_does_not_read_back_is_not_put_in_place_nor_rebuilt_again()
+    {
+        string dir = Dir("reads-back");
+        var    all = Corpus(12_000);
+        string trc = SpanWriter.Write(dir, all).FilePath;
+        MakeFormat1(trc);
+        byte[] format1 = File.ReadAllBytes(StatsOf(trc));
+
+        var log   = new Captured<TraceStorageEngine>();
+        var e     = Open(dir, logger: log);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        int rebuildReads = 0;
+        e._statsRebuildReadForTest    = _ => rebuildReads++;
+        e._statsRebuildWrittenForTest = tmp =>
+        {
+            byte[] b = File.ReadAllBytes(tmp);
+            b[LayoutOf(b).SectionAt + 5] ^= 0xFF;
+            File.WriteAllBytes(tmp, b);
+        };
+        var w = W(1_000, 9_000);
+        Assert.False((await Read(e, w)).Exact);
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+
+        Assert.True(e.RebuildNextStatsSidecar());
+        Assert.Equal(format1, File.ReadAllBytes(StatsOf(trc)));
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        for (int hour = 0; hour < 2; hour++)
+        {
+            var read = await Read(e, w);
+            Assert.False(read.Exact);
+            Assert.Equal(all.Count, read.OutsideAtMost);               // counted whole, as the older release's
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+            Assert.Null(e.NextStatsRebuildIn());
+            Assert.False(e.RebuildNextStatsSidecar());
+            clock.Ms += 3_600_000;
+        }
+        Assert.Equal(1, rebuildReads);
+        var warning = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains("does not read back as written: it is not put in place", warning.Message);
+    }
+
+    /// <summary>
+    /// A SEGMENT WHOSE <c>.trc</c> IS GONE AT ITS REBUILD TAKES THE MISSING-SEGMENT PATH. Queued by a
+    /// read, its <c>.trc</c> deleted behind the engine's back before the worker came to it: the rebuild
+    /// meets no file — not a fault of the machine's, never "tried again" — and hands the segment to the
+    /// path a read that misses it takes: out of the snapshot, its range recorded, its window unreadable
+    /// from then on, its entry off the queue. With the data directory itself out of reach (its
+    /// junction, or symbolic link, taken away) the missing file says nothing about the file: that is
+    /// the machine's, the queue waits 15 s, the segment stays listed, and once the directory is back
+    /// the rebuild brings the sidecar back.
+    /// </summary>
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("out of reach")]
+    public async Task A_segment_whose_trc_is_gone_at_its_rebuild_takes_the_missing_segment_path(string how)
+    {
+        string real = Dir("trc-gone-" + how.Replace(' ', '-'));
+        string dir  = real;
+        if (how == "out of reach")
+        {
+            dir = Path.Combine(_root, "trc-gone-link");
+            Assert.True(Link(dir, real), "setup: no junction or symbolic link could be made");
+        }
+        var    all = Corpus(12_000);
+        string trc = SpanWriter.Write(dir, all).FilePath;
+        byte[] written = File.ReadAllBytes(StatsOf(trc));
+        File.Delete(StatsOf(trc));
+
+        var log   = new Captured<TraceStorageEngine>();
+        var e     = Open(dir, logger: log);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        var w = W(1_000, 9_000);
+        Assert.True((await Read(e, w)).Unreadable);
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+
+        if (how == "lost")
+        {
+            File.Delete(trc);
+            Assert.True(e.RebuildNextStatsSidecar());
+
+            Assert.Equal(0, e.StatsRebuildQueuedForTest);
+            Assert.Null(e.NextStatsRebuildIn());
+            Assert.Empty(e.ColdSegmentsForTest);
+            Assert.Single(log.Entries, x => x.Message.Contains("vanished from disk"));
+            Assert.DoesNotContain(log.Entries, x => x.Message.Contains("machine fault"));
+            clock.Ms += 3_600_000;
+            Assert.False(e.RebuildNextStatsSidecar());
+            var read = await Read(e, w);
+            Assert.True(read.Unreadable);
+            Assert.Empty(read.Services);
+        }
+        else
+        {
+            Directory.Delete(dir);                                     // the link, not what it points to
+            Assert.True(e.RebuildNextStatsSidecar());
+
+            Assert.Equal(1, e.StatsRebuildQueuedForTest);
+            Assert.Equal(TimeSpan.FromSeconds(15), e.NextStatsRebuildIn());
+            Assert.Single(e.ColdSegmentsForTest);
+            Assert.Contains("(1 machine fault(s) in a row)", log.Entries[^1].Message);
+            Assert.DoesNotContain(log.Entries, x => x.Message.Contains("vanished from disk"));
+
+            Assert.True(Link(dir, real), "setup: the link could not be made again");
+            clock.Ms += 15_000;
+            Assert.True(e.RebuildNextStatsSidecar());
+            Assert.Equal(written, File.ReadAllBytes(StatsOf(trc)));
+            AssertExact(await Read(e, w), w);
+        }
+    }
+
+    /// <summary>A directory junction on Windows, a symbolic link elsewhere: false when the platform makes neither.</summary>
+    private static bool Link(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            try { Directory.CreateSymbolicLink(link, target); return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+        try
+        {
+            var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+            };
+            using var p = Process.Start(psi)!;
+            p.WaitForExit();
+            return p.ExitCode == 0;
+        }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    /// <summary>
+    /// A RENAME HELD OFF TO THE CEILING IS SAID ONCE AS A WARNING, AND THEN QUIETLY. Refused every time
+    /// with "access denied" — which a held file, a read-only target and a closed ACL all answer, and on
+    /// Linux only the last two: the first hold is said as Information; the waits double — 5 s, 10 s,
+    /// … — to the ten-minute ceiling at the eighth, which is said once as a Warning with the tries it
+    /// has made and what to check; the holds past it are not said again. Let go, it is renamed in.
+    /// </summary>
+    [Fact]
+    public async Task A_rename_held_off_to_the_ceiling_is_said_once_as_a_warning_and_then_quietly()
+    {
+        string dir = Dir("rename-ceiling");
+        var    all = Corpus(12_000);
+        string trc = SpanWriter.Write(dir, all).FilePath;
+        byte[] written = File.ReadAllBytes(StatsOf(trc));
+        MakeFormat1(trc);
+
+        var log   = new Captured<TraceStorageEngine>();
+        var e     = Open(dir, logger: log);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        int  rebuildReads = 0;
+        bool refuse       = true;
+        e._statsRebuildReadForTest  = _ => rebuildReads++;
+        e._beforeStatsRenameForTest = (_, _) => { if (Volatile.Read(ref refuse)) throw Refusal("access denied"); };
+        var w = W(1_000, 9_000);
+        Assert.False((await Read(e, w)).Exact);
+
+        long[] waits = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 600_000, 600_000, 600_000];
+        for (int k = 0; k < waits.Length; k++)
+        {
+            Assert.True(e.RebuildNextStatsSidecar());
+            Assert.Equal(TimeSpan.FromMilliseconds(waits[k]), e.NextStatsRebuildIn());
+            Assert.Single(log.Entries, x => x.Level == LogLevel.Information && x.Message.Contains("could not take the old one's place"));
+            Assert.Equal(k >= 7 ? 1 : 0, log.Entries.Count(x => x.Level >= LogLevel.Warning));
+            clock.Ms += waits[k];
+        }
+        var warning = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains($"has not taken the old one's place in {8 * TraceStorageEngine.StatsRenameTries} tries; if no program holds "
+                      + $"the old one open, check the permissions on the directory and on the file. It is tried again every "
+                      + $"{TimeSpan.FromMinutes(10)}, without reading the segment again", warning.Message);
+
+        Volatile.Write(ref refuse, false);
+        Assert.True(e.RebuildNextStatsSidecar());
+        Assert.Equal(1, rebuildReads);
+        Assert.Equal(written, File.ReadAllBytes(StatsOf(trc)));
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        AssertExact(await Read(e, w), w);
+    }
+
+    /// <summary>
+    /// A READ THAT QUEUES A REBUILD WAKES THE WORKER — EVEN FOR ONE THAT IS NOT DUE YET: the worker's
+    /// idle wait was reckoned from the queue as it was, and an entry new to it may be due long before
+    /// that wait ends. A read that meets an entry already queued does not: it is in that reckoning.
+    /// Here the second entry is the sidecar a rebuild put in place and a hand deleted: due again only
+    /// in ten minutes, and woken for all the same.
+    /// </summary>
+    [Fact]
+    public async Task A_read_that_queues_a_rebuild_wakes_the_worker_even_for_one_not_due_yet()
+    {
+        string dir = Dir("wake");
+        string trc = SpanWriter.Write(dir, Corpus(12_000)).FilePath;
+        File.Delete(StatsOf(trc));
+        var e     = Open(dir);
+        var clock = new FakeClock();
+        e._clockMsForTest = clock.Now;
+        var w = W(1_000, 9_000);
+
+        Assert.False(await e.WaitForStatsRebuildAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.True((await Read(e, w)).Unreadable);
+        Assert.True(await e.WaitForStatsRebuildAsync(TimeSpan.Zero, CancellationToken.None));    // queued: woken
+        Assert.True((await Read(e, w)).Unreadable);
+        Assert.False(await e.WaitForStatsRebuildAsync(TimeSpan.Zero, CancellationToken.None));   // queued already
+
+        Assert.True(e.RebuildNextStatsSidecar());
+        File.Delete(StatsOf(trc));
+        Assert.True((await Read(e, w)).Unreadable);
+        Assert.Equal(TimeSpan.FromMinutes(10), e.NextStatsRebuildIn());
+        Assert.True(await e.WaitForStatsRebuildAsync(TimeSpan.Zero, CancellationToken.None));    // not due for ten minutes: woken all the same
+    }
+
+    /// <summary>
+    /// A REBUILD THE TEARDOWN HAS COME BEFORE TAKES NOTHING OFF THE QUEUE. On an engine whose close
+    /// has begun, the worker's last tick rebuilds nothing and says so — false — and the entry a read
+    /// queued is still there: not taken off for a rebuild that never ran.
+    /// </summary>
+    [Fact]
+    public async Task A_rebuild_after_the_teardown_began_takes_nothing_off_the_queue()
+    {
+        string dir = Dir("teardown");
+        string trc = SpanWriter.Write(dir, Corpus(6_000)).FilePath;
+        File.Delete(StatsOf(trc));
+        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);   // closed here, not by the class
+        e.LoadColdSegments();
+        e._aggregateMemoTicks = 0;
+        int rebuildReads = 0;
+        e._statsRebuildReadForTest = _ => rebuildReads++;
+        Assert.True((await Read(e, W(1_000, 2_000))).Unreadable);
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+
+        e.Dispose();
+
+        Assert.False(e.RebuildNextStatsSidecar());
+        Assert.Equal(0, rebuildReads);
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+    }
+
     // ── The order of the queue ───────────────────────────────────────────────────
 
     /// <summary>
@@ -301,7 +672,8 @@ public sealed partial class TraceWindowStatsTests
     /// window (exact already) — first come, first served within each. In the order queued: a, an
     /// older release's sidecar, from inside a window; b, the same, from across an edge; c, missing;
     /// d, an older release's, from inside a window — and then met across an edge, which moves it up
-    /// to b's class, behind b. Taken: c, b, d, a — every class and both orders within one decide it.
+    /// to b's class, behind b; t, this release's, its head torn — unreadable, so c's class, behind c,
+    /// though queued last. Taken: c, t, b, d, a — every class and both orders within one decide it.
     /// </summary>
     [Fact]
     public async Task The_rebuild_queue_takes_what_costs_an_answer_most_first()
@@ -311,10 +683,15 @@ public sealed partial class TraceWindowStatsTests
         string b   = SpanWriter.Write(dir, Corpus(3_000, firstMs: 10_000, seed: 2)).FilePath;
         string c   = SpanWriter.Write(dir, Corpus(3_000, firstMs: 20_000, seed: 3)).FilePath;
         string d   = SpanWriter.Write(dir, Corpus(3_000, firstMs: 30_000, seed: 4)).FilePath;
+        string t   = SpanWriter.Write(dir, Corpus(3_000, firstMs: 40_000, seed: 5)).FilePath;
         MakeFormat1(a);
         MakeFormat1(b);
         File.Delete(StatsOf(c));
         MakeFormat1(d);
+        byte[] torn = File.ReadAllBytes(StatsOf(t));
+        var    l    = LayoutOf(torn);
+        new Random(5).NextBytes(torn.AsSpan(l.SectionAt, l.HeadEnd - l.SectionAt));
+        File.WriteAllBytes(StatsOf(t), torn);
 
         var e     = Open(dir);
         var order = new List<string>();
@@ -325,11 +702,12 @@ public sealed partial class TraceWindowStatsTests
         Assert.True((await Read(e, W(20_500, 21_000))).Unreadable);   // c, missing
         Assert.True((await Read(e, W(29_000, 34_000))).Exact);        // d, inside
         Assert.False((await Read(e, W(31_000, 32_000))).Exact);       // d again, across an edge now
-        Assert.Equal(4, e.StatsRebuildQueuedForTest);
+        Assert.True((await Read(e, W(39_000, 44_000))).Unreadable);   // t, this release's, torn
+        Assert.Equal(5, e.StatsRebuildQueuedForTest);
 
         while (e.RebuildNextStatsSidecar()) { }
 
-        Assert.Equal([c, b, d, a], order);
+        Assert.Equal([c, t, b, d, a], order);
     }
 
     // ── The worker ──────────────────────────────────────────────────────────────

@@ -866,21 +866,6 @@ internal static class SpanReader
         }
     }
 
-    /// <summary>Counts nothing but the starts' range — the walk returns the spans' number.</summary>
-    private struct CountOnly : IScalarSpanSink
-    {
-        public long Min, Max;
-
-        public bool Wants(long startNano)
-        {
-            if (startNano < Min) Min = startNano;
-            if (startNano > Max) Max = startNano;
-            return false;
-        }
-
-        public readonly void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status) { }
-    }
-
     private readonly struct WindowSink(StatsSidecar.WindowStats into) : IScalarSpanSink
     {
         public bool Wants(long startNano) => startNano >= into.FromNano && startNano <= into.ToNano;
@@ -943,6 +928,7 @@ internal static class SpanReader
             var frame = comp.AsSpan(0, (int)compSize);
             try
             {
+                _unpickleForTest?.Invoke(filePath);
                 rawLength = LZ4Pickler.UnpickledSize(frame);
                 // No LZ4 frame expands past 255 to 1 (a run of matches costs a byte per 255 bytes it
                 // repeats): a header that claims more is torn, and is refused before it sizes a buffer.
@@ -972,32 +958,28 @@ internal static class SpanReader
     /// <summary>
     /// Adds the spans of ONE block whose start lies in the window of <paramref name="into"/> — the block
     /// a window edge cuts, found by its file offset in the <c>.stats</c> section. ALL OR NOTHING: the
-    /// block is walked once to prove it whole and to hold it to what the section says of it — its
-    /// span count, <paramref name="expectedSpans"/>, and the range of its starts,
-    /// <paramref name="expectedMin"/> to <paramref name="expectedMax"/>, the very range that made it
-    /// a block an edge cuts — and only then walked again to add; a block that fails either way throws
-    /// having added nothing.
+    /// block is walked once to prove it whole and to hold it to what its own section entries say of it
+    /// (<paramref name="proof"/>: per service its spans, errors, buckets, sum and shortest and longest
+    /// duration, and the range of its starts — the very range that made it a block an edge cuts), and
+    /// only then walked again to add.
     /// </summary>
-    internal static void AddBlockWindow(
-        Microsoft.Win32.SafeHandles.SafeFileHandle trc, long trcLength, long offset, uint expectedSpans,
-        long expectedMin, long expectedMax, StatsSidecar.WindowStats into, string filePath)
+    /// <returns>False, having added nothing, when its spans are not the ones its entries describe.</returns>
+    /// <exception cref="InvalidDataException">The block does not read; nothing was added.</exception>
+    internal static bool AddBlockWindow(
+        Microsoft.Win32.SafeHandles.SafeFileHandle trc, long trcLength, long offset, ref StatsSidecar.CutProof proof,
+        StatsSidecar.WindowStats into, string filePath)
     {
         byte[] raw = ReadBlockAt(trc, trcLength, offset, filePath, out int rawLength);
         try
         {
             var block = raw.AsMemory(0, rawLength);
-            var count = new CountOnly { Min = long.MaxValue, Max = long.MinValue };
-            int spans = WalkScalars(block, ref count);
-            if (spans != expectedSpans)
-                throw new InvalidDataException(
-                    $"The block at {offset} of {filePath} holds {spans} spans where its .stats section says {expectedSpans}");
-            if (count.Min != expectedMin || count.Max != expectedMax)
-                throw new InvalidDataException(
-                    $"The block at {offset} of {filePath} starts from {count.Min} to {count.Max} where its .stats section says {expectedMin} to {expectedMax}");
+            WalkScalars(block, ref proof);
+            if (!proof.Holds()) return false;
 
             var sink = new WindowSink(into);
             WalkScalars(block, ref sink);
             _statsBlockReadForTest?.Invoke(filePath, offset);
+            return true;
         }
         finally
         {
@@ -1071,6 +1053,13 @@ internal static class SpanReader
     /// production.
     /// </summary>
     internal static Action<string, long>? _statsBlockReadForTest;
+
+    /// <summary>
+    /// Test seam: called with the segment each time a block's frame is about to be decoded, inside the
+    /// catch that turns the codec's own exceptions into the file's — so a test can make the codec
+    /// throw as it does on a frame it cannot decode. Process-wide; never assigned in production.
+    /// </summary>
+    internal static Action<string>? _unpickleForTest;
 
     // ── ReadAll (compaction) ───────────────────────────────────────────────────
 

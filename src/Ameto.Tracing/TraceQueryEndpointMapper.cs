@@ -164,8 +164,9 @@ public static class TraceQueryEndpointMapper
 
             // THE WINDOW'S WORD, WHERE A ROW CANNOT CARRY IT: a window none of whose spans could be
             // read has no row to say so on, and its empty array read as "no spans". In a header, so
-            // the body stays the array every client parses; always sent, so a client can tell this
-            // server's "false" from an older server's silence.
+            // the body stays the array every client parses; sent with every array — not with a
+            // closed store's 503, which carries none — so a client can tell this server's "false"
+            // from an older server's silence.
             ctx.Response.Headers[SpanUnreadableHeader] = read.Unreadable ? "true" : "false";
             await ctx.Response.WriteAsJsonAsync(result);
         });
