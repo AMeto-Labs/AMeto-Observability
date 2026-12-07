@@ -15,9 +15,29 @@ public sealed class AlertTraceQuery
         SpanPredicate predicate, SpanGroupKey[] keys, AlertMeasureKind measure, bool byStats, string? statsService)
     {
         Predicate = predicate; Keys = keys; Measure = measure; ByStats = byStats; StatsService = statsService;
-        Folded = Array.Exists(keys, static k => k.Field == SpanGroupField.Service)
-            ? Array.ConvertAll(keys, static k => k.Field == SpanGroupField.Service)
+        Folded = FoldedOf(keys);
+    }
+
+    private static bool[] FoldedOf(SpanGroupKey?[] keys) =>
+        Array.Exists(keys, static k => k?.Field == SpanGroupField.Service)
+            ? Array.ConvertAll(keys, static k => k?.Field == SpanGroupField.Service)
             : [];
+
+    /// <summary>
+    /// <see cref="Folded"/> of a rule's keys, read by themselves — the filter plays no part in it, so
+    /// a restart folds the rows of a rule whose filter no longer parses as its read folded them. A key
+    /// that does not parse folds nothing.
+    /// </summary>
+    public static bool[] FoldedOf(string[]? groupBy)
+    {
+        var texts = groupBy ?? [];
+        var keys  = new SpanGroupKey?[texts.Length];
+        for (int i = 0; i < keys.Length; i++)
+        {
+            try { keys[i] = texts[i] is { } text ? SpanGroupKey.Parse(text) : null; }
+            catch (TraceQLException) { keys[i] = null; }
+        }
+        return FoldedOf(keys);
     }
 
     /// <summary>The filter, parsed: <see cref="TruePredicate"/> for an empty one, every span.</summary>

@@ -214,7 +214,8 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     /// A metric rule saved before the save trimmed its metric's name is compared by the name trimmed:
     /// a blank one is no metric, as an absent one is, and one with spaces around it is that metric —
     /// so a toggle of either changes nothing of the definition and is not held to it, here an
-    /// aggregation the editor no longer offers.
+    /// aggregation the editor no longer offers. So is a name in another case: the engine finds a
+    /// metric in any case, and the rule's groups take it for the same definition.
     /// </summary>
     [Fact]
     public async Task A_saved_metric_rule_whose_metric_has_spaces_around_it_stays_editable()
@@ -222,6 +223,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         var store = _factory.Services.GetRequiredService<AlertRuleStore>();
         store.Upsert(new AlertRule { Id = "blank-metric",  Name = "blank",  Source = AlertSource.Metric, Metric = " ", Aggregation = "max" });
         store.Upsert(new AlertRule { Id = "spaced-metric", Name = "spaced", Source = AlertSource.Metric, Metric = " http_latency ", Aggregation = "median" });
+        store.Upsert(new AlertRule { Id = "cased-metric",  Name = "cased",  Source = AlertSource.Metric, Metric = "HTTP_Latency",   Aggregation = "median" });
 
         var admin = As();
         var blank = await admin.PutAsJsonAsync("/api/alerts/blank-metric", new
@@ -234,6 +236,11 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             name = "spaced", source = "Metric", metric = " http_latency ", aggregation = "median", enabled = false,
         });
         Assert.Equal(HttpStatusCode.OK, spaced.StatusCode);
+        var cased = await admin.PutAsJsonAsync("/api/alerts/cased-metric", new
+        {
+            name = "cased", source = "Metric", metric = "http_latency", aggregation = "median", enabled = false,
+        });
+        Assert.Equal(HttpStatusCode.OK, cased.StatusCode);
     }
 
     /// <summary>

@@ -661,6 +661,85 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
     }
 
+    /// <summary>
+    /// A read cut short stops the clock of a group's absence, and does not set it back: the time the
+    /// checks that could see the group counted stays counted. Every other check cut short, two
+    /// minutes apart: five minutes at the first whole read, two more at each one after — nine at the
+    /// third, eleven at the fourth, and the group is gone. Set back at each read cut short, it was
+    /// never gone.
+    /// </summary>
+    [Fact]
+    public async Task Reads_cut_short_between_whole_ones_stop_a_groups_absence_and_do_not_set_it_back()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("every-other", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: seen for the last time
+        _sent.Clear();
+
+        var budget = _evaluator.RuleEvaluationBudget;
+        for (int m = 6; m <= 16; m += 2)
+        {
+            bool whole = m % 4 == 2;   // 6, 10, 14 read whole; 8, 12, 16 are cut short
+            _evaluator.RuleEvaluationBudget = whole ? budget : TimeSpan.Zero;
+            await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(m));
+            Assert.Equal(whole ? null : "partial", StateOf(rule).Skipped?.Reason);
+        }
+        _evaluator.RuleEvaluationBudget = budget;
+        Assert.Empty(_sent);   // 5 + 2 + 2 = 9 minutes of checks that could see it
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(18));   // 11
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
+    /// <summary>
+    /// A check that could not see a group holds its absence for the check's own stretch only — the
+    /// time since the check before it, but no earlier than the watch began. After a restart the
+    /// first check passes the rule by (no search slot), and the next is cut short: the watch begins
+    /// there, at 22, and nothing is held — not the two minutes since the check before, which the
+    /// watch did not yet hold. Gone after ten minutes of checks that could see it: kept at 31, gone
+    /// at 33, "no data since" its last sighting.
+    /// </summary>
+    [Fact]
+    public async Task A_restored_group_first_read_by_a_check_cut_short_is_gone_ten_minutes_after_it()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("late", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: seen for the last time
+        _sent.Clear();
+
+        var gate = new CountingGate(grant: false);
+        var restarted = NewEvaluator(gate);
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(20));   // no slot: the rule is passed by
+        Assert.Equal(DateTimeOffset.MinValue, restarted.GetStates().Single(s => s.RuleId == rule.Id).EvaluatedAt);
+
+        gate.Grant = true;
+        var budget = restarted.RuleEvaluationBudget;
+        restarted.RuleEvaluationBudget = TimeSpan.Zero;          // read, cut short at once
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(22));
+        Assert.Equal("partial", restarted.GetStates().Single(s => s.RuleId == rule.Id).Skipped?.Reason);
+        restarted.RuleEvaluationBudget = budget;
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(31));   // nine minutes since 22
+        Assert.Empty(_sent);
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(33));   // eleven
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
     // ── Search slots ─────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -803,13 +882,14 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
 
     /// <summary>
     /// A group whose key holds a value longer than 256 characters, tracked before such a value was
-    /// cut — under the id of its whole key, as a store an earlier build wrote holds it — is closed
-    /// once by the first check after the upgrade, "group key shortened", so the incident a receiver
-    /// holds open under that id is closed. The group goes on under the id of its cut key, announced
-    /// anew; the old row leaves the store, and the next restart closes nothing.
+    /// cut — under the id of its whole key, as a store an earlier build wrote holds it — goes on under
+    /// that id: shown with its cut key, reading the value the reading gives under its cut key's id,
+    /// firing as it was, with nothing to send. Its row keeps the whole key, so a restart restores it
+    /// again; and once the value is back under the threshold it resolves under the id the incident
+    /// was opened by.
     /// </summary>
     [Fact]
-    public async Task A_group_tracked_under_a_long_key_written_whole_is_closed_once_and_goes_on_under_its_cut_key()
+    public async Task A_group_tracked_under_a_long_key_written_whole_goes_on_under_its_id_without_a_word()
     {
         string service = "svc-" + new string('x', 300);
         Write(_t0, service, 5);
@@ -825,101 +905,224 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         _more.Add(upgraded);
         var restored = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
         Assert.Equal((oldId, AlertState.Firing), (restored.Id, restored.State));
-        Assert.Equal(219, restored.Label.Length);   // shown cut, as the group is from now on
+        Assert.Equal(219, restored.Label.Length);   // shown cut
 
         await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
-
-        string newId = AlertGroup.Of([service]).Id;
-        var sent = _sent.ToArray();
-        Assert.Equal(2, sent.Length);
-        var closed = Assert.Single(sent[0].Groups);
-        Assert.Equal((AlertState.Ok, oldId, "group key shortened"), (sent[0].State, closed.Id, closed.Note));
-        var fired = Assert.Single(sent[1].Groups);
-        Assert.Equal((AlertState.Firing, newId), (sent[1].State, fired.Id));
-        Assert.Equal(closed.Label, fired.Label);
-
+        Assert.Empty(_sent);
         var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
-        Assert.Equal((newId, AlertState.Firing), (group.Id, group.State));
-        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+        Assert.Equal((oldId, AlertState.Firing, (double?)5, (DateTimeOffset?)_t0), (group.Id, group.State, group.Value, group.FiringSince));
+        Assert.Equal(AlertGroup.Shorten(service), Assert.Single(group.Key));
+        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        Assert.Equal((oldId, service), (row.GroupId, row.Key[0]));
 
-        _sent.Clear();
         var again = NewEvaluator();
         _more.Add(again);
         await again.EvaluateOnceAsync(_t0.AddMinutes(2));
         Assert.Empty(_sent);
-        Assert.Equal(newId, Assert.Single(again.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+        Assert.Equal(oldId, Assert.Single(again.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+
+        // Past the window the count is 0: it resolves, under the id the incident was opened by.
+        await again.EvaluateOnceAsync(_t0.AddMinutes(7));
+        var resolved = Assert.Single(_sent);
+        var closed = Assert.Single(resolved.Groups);
+        Assert.Equal((AlertState.Ok, oldId, (string?)null), (resolved.State, closed.Id, closed.Note));
+        Assert.Equal(restored.Label, closed.Label);
     }
 
     /// <summary>
-    /// The same old row, acknowledged before any check closed it — the store still loading, or
-    /// degraded, so no check ran — and the server restarted: the row is written back with the key
-    /// it was read with, so the restart knows it again, and the first check closes it once, "group
-    /// key shortened". Written with its cut key, it hashed to no id of its own: nothing restored it,
-    /// nothing closed the incident open under it, and the row stayed in the store for good.
+    /// The group keeps what was said of it under its id: an acknowledgement — made before any check,
+    /// and kept by a restart, its row written with the whole key it was read with — mutes its
+    /// re-sends; a silence of that one group mutes it when it fires.
     /// </summary>
     [Fact]
-    public async Task A_group_written_whole_and_acknowledged_before_its_first_check_is_still_closed_after_a_restart()
+    public async Task A_group_written_whole_keeps_its_acknowledgement_and_its_silence()
     {
-        string service = "svc-" + new string('x', 300);
-        Write(_t0, service, 5);
-        var rule = Save(SplitRule("long-key-acked", 3));
-        string oldId = AlertGroup.IdOf(service);
+        string acked = "svc-a-" + new string('x', 300), muted = "svc-m-" + new string('x', 300);
+        Write(_t0, acked, 5);
+        Write(_t0, muted, 5);
+        var rule = Save(SplitRule("long-key-kept", 3, b => b.Repeat = TimeSpan.FromMinutes(1)));
+        string ackedId = AlertGroup.IdOf(acked), mutedId = AlertGroup.IdOf(muted);
         _persist.SaveGroupStates(rule.Id,
         [
-            new AlertGroupStateRow(oldId, [service], AlertState.Firing, 5,
+            new AlertGroupStateRow(ackedId, [acked], AlertState.Firing, 5,
                 PendingSince: null, LastFiredAt: _t0, EvaluatedAt: _t0, FiringSince: _t0, LastSeen: _t0),
+            new AlertGroupStateRow(mutedId, [muted], AlertState.Ok, 1,
+                PendingSince: null, LastFiredAt: null, EvaluatedAt: _t0, FiringSince: null, LastSeen: _t0),
         ]);
 
         var upgraded = NewEvaluator();
         _more.Add(upgraded);
-        Assert.True(upgraded.Acknowledge(rule.Id, "ops", oldId));
-        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
-        Assert.Equal((oldId, service, "ops"), (row.GroupId, row.Key[0], row.AckedBy));
+        Assert.True(upgraded.Acknowledge(rule.Id, "ops", ackedId));
+        upgraded.AddSilence(new AlertSilence
+        {
+            Id = "mute-long", RuleId = rule.Id, GroupId = mutedId, Until = DateTimeOffset.UtcNow.AddHours(1),
+        });
+        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id && r.Row.GroupId == ackedId).Row;
+        Assert.Equal((acked, "ops"), (row.Key[0], row.AckedBy));
 
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(1));   // a re-send due, and the muted group past the threshold
+
+        Assert.Empty(_sent);
+        var groups = restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!.ToDictionary(g => g.Id);
+        Assert.Equal(new[] { ackedId, mutedId }.Order(), groups.Keys.Order());
+        Assert.Equal((AlertState.Firing, "ops"), (groups[ackedId].State, groups[ackedId].AckedBy));
+        Assert.Equal(AlertState.Firing, groups[mutedId].State);
+    }
+
+    /// <summary>
+    /// A split dead-man's switch — "fewer than 3 errors per service" — keeps watching a group written
+    /// whole whose value the window no longer holds: at 0 it fires, or goes on firing, under the id it
+    /// was tracked by, and a restart finds it as the check left it. Dropped at the upgrade, a service
+    /// gone quiet would have gone unnoticed.
+    /// </summary>
+    [Theory]
+    [InlineData(AlertState.Ok)]
+    [InlineData(AlertState.Firing)]
+    public async Task A_dead_mans_switch_keeps_watching_a_group_written_whole_whose_value_is_gone(AlertState state)
+    {
+        string service = "svc-" + new string('x', 300);
+        var rule = Save(SplitRule("dead-man-" + state, 3, b => b.Comparator = AlertComparator.LessThan));
+        string oldId = AlertGroup.IdOf(service);
+        bool firing = state == AlertState.Firing;
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], state, firing ? 0 : 5,
+                PendingSince: firing ? _t0 : null, LastFiredAt: firing ? _t0 : null, EvaluatedAt: _t0,
+                FiringSince: firing ? _t0 : null, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));   // the window holds no event of it
+
+        if (firing) Assert.Empty(_sent);
+        else
+        {
+            var fired = Assert.Single(_sent);
+            Assert.Equal((AlertState.Firing, oldId), (fired.State, Assert.Single(fired.Groups).Id));
+        }
+        var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((oldId, AlertState.Firing, (double?)0), (group.Id, group.State, group.Value));
+
+        _sent.Clear();
         var restarted = NewEvaluator();
         _more.Add(restarted);
         var restored = Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
         Assert.Equal((oldId, AlertState.Firing), (restored.Id, restored.State));
-
-        await restarted.EvaluateOnceAsync(_t0.AddMinutes(1));
-
-        var closed = Assert.Single(_sent.Where(e => e.State == AlertState.Ok).SelectMany(e => e.Groups));
-        Assert.Equal((oldId, "group key shortened"), (closed.Id, closed.Note));
-        string newId = AlertGroup.Of([service]).Id;
-        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!).State);
     }
 
     /// <summary>
-    /// An old row of a group that was not firing — Ok, or Pending — closes nothing: no incident is
-    /// open under its id. The first check forgets it without a word, and the group goes on under
-    /// the id of its cut key.
+    /// A Pending group written whole keeps the time it was seen past the threshold, as any Pending
+    /// group does across a restart (#94): seen three minutes of its five before the upgrade, it fires
+    /// at the third check after it — not five minutes on, as a group opened anew would.
     /// </summary>
-    [Theory]
-    [InlineData(AlertState.Ok)]
-    [InlineData(AlertState.Pending)]
-    public async Task A_group_written_whole_that_was_not_firing_is_forgotten_without_a_word(AlertState state)
+    [Fact]
+    public async Task A_pending_group_written_whole_keeps_its_for()
     {
         string service = "svc-" + new string('x', 300);
-        Write(_t0, service, 1);
-        var rule = Save(SplitRule("long-key-" + state, 3));
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule("long-key-for", 3, b => b.For = TimeSpan.FromMinutes(5)));
         string oldId = AlertGroup.IdOf(service);
         _persist.SaveGroupStates(rule.Id,
         [
-            new AlertGroupStateRow(oldId, [service], state, 1,
-                PendingSince: state == AlertState.Pending ? _t0 : null, LastFiredAt: null, EvaluatedAt: _t0,
-                FiringSince: null, LastSeen: _t0),
+            new AlertGroupStateRow(oldId, [service], AlertState.Pending, 5,
+                PendingSince: _t0.AddMinutes(-3), LastFiredAt: null, EvaluatedAt: _t0, FiringSince: null, LastSeen: _t0),
         ]);
 
         var upgraded = NewEvaluator();
         _more.Add(upgraded);
-        Assert.Equal(oldId, Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Empty(_sent);
+        var pending = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((oldId, AlertState.Pending), (pending.Id, pending.State));
+
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(3));
+        var fired = Assert.Single(_sent);
+        Assert.Equal((AlertState.Firing, oldId), (fired.State, Assert.Single(fired.Groups).Id));
+    }
+
+    /// <summary>
+    /// The same group tracked under both ids — the row this release wrote under its cut key, and one
+    /// under its whole key's id that a rollback to a release that did not cut keys wrote, the upgrade
+    /// done again — goes on under the whole key's id, which every release reads alike. The one under
+    /// the cut key's id goes: at once and without a word when it is not firing — even when the value
+    /// it would read now is past the threshold, as under "count ≥ 2", where the release before
+    /// resolved it at 0 and fired the whole key's: the group fires once, under the whole key's id.
+    /// A firing one — the release before fired it at 0 under "count &lt; 2", a count no read of it
+    /// meets — reads the group's value, which resolves it under its own id, and goes.
+    /// </summary>
+    [Theory]
+    [InlineData(AlertState.Ok, AlertComparator.LessThan)]
+    [InlineData(AlertState.Ok, AlertComparator.GreaterOrEqual)]
+    [InlineData(AlertState.Firing, AlertComparator.LessThan)]
+    public async Task The_same_group_under_both_ids_goes_on_under_its_whole_keys(AlertState twin, AlertComparator cmp)
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule($"twins-{twin}-{cmp}", 2, b => b.Comparator = cmp));
+        string oldId = AlertGroup.IdOf(service), cutId = AlertGroup.Of([service]).Id;
+        bool firing = twin == AlertState.Firing, wholeFires = cmp == AlertComparator.GreaterOrEqual;
+        var whole = wholeFires ? AlertState.Firing : AlertState.Ok;
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], whole, 5,
+                PendingSince: wholeFires ? _t0 : null, LastFiredAt: wholeFires ? _t0 : null, EvaluatedAt: _t0,
+                FiringSince: wholeFires ? _t0 : null, LastSeen: _t0),
+            new AlertGroupStateRow(cutId, [AlertGroup.Shorten(service)], twin, firing || wholeFires ? 0 : 5,
+                PendingSince: firing ? _t0 : null, LastFiredAt: firing ? _t0 : null, EvaluatedAt: _t0,
+                FiringSince: firing ? _t0 : null, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        Assert.Equal(2, upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!.Count);
         await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
 
-        Assert.Empty(_sent);
-        string newId = AlertGroup.Of([service]).Id;
+        if (!firing) Assert.Empty(_sent);
+        else
+        {
+            var resolved = Assert.Single(_sent);
+            var closed = Assert.Single(resolved.Groups);
+            Assert.Equal((AlertState.Ok, cutId, 5d, (string?)null), (resolved.State, closed.Id, closed.Value, closed.Note));
+        }
         var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
-        Assert.Equal((newId, AlertState.Ok), (group.Id, group.State));
-        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+        Assert.Equal((oldId, whole, (double?)5), (group.Id, group.State, group.Value));
+        Assert.Equal(new[] { oldId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+    }
+
+    /// <summary>
+    /// A group tracked under its whole key's id holds one of its rule's slots, by either id a read
+    /// names it: the value read under its cut key's id is its own, not a newcomer's — so the rule's
+    /// last slot is left to a group new to it.
+    /// </summary>
+    [Fact]
+    public async Task A_group_written_whole_holds_one_slot_and_leaves_the_last_to_a_new_group()
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 5);
+        Write(_t0, "auth", 1);
+        var rule = Save(SplitRule("one-slot", 10, b => b.MaxGroups = 2));
+        string oldId = AlertGroup.IdOf(service);
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], AlertState.Ok, 5,
+                PendingSince: null, LastFiredAt: null, EvaluatedAt: _t0, FiringSince: null, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var state = upgraded.GetStates().Single(s => s.RuleId == rule.Id);
+        Assert.Equal(new[] { AlertGroup.Of(["auth"]).Id, oldId }.Order(), state.Groups!.Select(g => g.Id).Order());
+        Assert.Equal(0, state.GroupsNotTracked);
+        Assert.Empty(_sent);
     }
 
     /// <summary>
@@ -1328,6 +1531,44 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal((AlertState.Firing, 1d), (StateOf(rule).State, StateOf(rule).LastValue));
         Assert.Empty(_sent);
         Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(3)), StateOf(rule).Skipped);
+    }
+
+    /// <summary>
+    /// A count read in part is a floor, and decides a "&lt;" rule where no event the read missed can
+    /// be below the threshold. Cut short here by the scan budget, with a value for what it read: a
+    /// count with no keys is the window's one count, so a floor at the threshold resolves it; by its
+    /// fewest group under "count &lt; 1" a floor resolves too — a group is in the window by its
+    /// events, so one the read missed has at least 1 — and under "count(P) &lt; 1" it waits: a group
+    /// may hold no event with P, and be one the read missed.
+    /// </summary>
+    [Fact]
+    public async Task A_count_read_in_part_resolves_a_less_than_rule_only_where_no_group_it_missed_can_be_below()
+    {
+        var count = new AlertMeasure { Kind = AlertMeasureKind.Count };
+        var ofP   = new AlertMeasure { Kind = AlertMeasureKind.CountOf, Property = "Elapsed" };
+        var whole = Save(SplitRule("of-p-whole", 5, b =>
+        {
+            b.GroupBy = null; b.PerGroup = false; b.Measure = ofP; b.Comparator = AlertComparator.LessThan;
+        }));
+        var fewest = Save(SplitRule("fewest-under-1", 1, b =>
+        {
+            b.PerGroup = false; b.Measure = count; b.Comparator = AlertComparator.LessThan;
+        }));
+        var fewestOfP = Save(SplitRule("of-p-under-1", 1, b =>
+        {
+            b.PerGroup = false; b.Measure = ofP; b.Comparator = AlertComparator.LessThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // no event: every count is 0
+        Assert.All(new[] { whole, fewest, fewestOfP }, r => Assert.Equal(AlertState.Firing, StateOf(r).State));
+
+        for (int i = 0; i < 8; i++) Write(_t0.AddMinutes(2).AddSeconds(i), "payments", elapsed: 10);
+        _evaluator.LogScanBudget = 5;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+
+        Assert.Equal((AlertState.Ok, 5d, (AlertSkip?)null), (StateOf(whole).State, StateOf(whole).LastValue, StateOf(whole).Skipped));
+        Assert.Equal((AlertState.Ok, 5d, (AlertSkip?)null), (StateOf(fewest).State, StateOf(fewest).LastValue, StateOf(fewest).Skipped));
+        Assert.Equal(AlertState.Firing, StateOf(fewestOfP).State);
+        Assert.Equal(new AlertSkip("partial", _t0.AddMinutes(3)), StateOf(fewestOfP).Skipped);
     }
 
     /// <summary>

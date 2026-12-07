@@ -417,6 +417,80 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A second ask that has not answered when the rule's budget runs out leaves the first read
+    /// standing: a sample of the window, said as such — not a rule passed by for its budget, and not
+    /// the statistics for a rule they can answer.
+    /// </summary>
+    [Fact]
+    public async Task A_second_ask_cut_off_by_the_budget_leaves_the_first_read_standing()
+    {
+        var store = new SegmentFaults(_traces, _now) { Otherwise = false, Hangs = static read => read % 2 == 0 };
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        ev.RuleEvaluationBudget = TimeSpan.FromSeconds(1);
+        Spans(7, status: SpanStatusCode.Error);
+        Spans(3, status: SpanStatusCode.Error, agoMs: SegmentFaults.SegmentAgoMs);
+        var some  = TraceRule("some",  "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 5);
+        var whole = TraceRule("whole", "{}", AlertMeasureKind.Count, 5);   // one the statistics can answer
+
+        foreach (var rule in new[] { some, whole })
+        {
+            int before = store.Reads;
+            var reading = await Read(rule, ev);
+            Assert.Equal(2, store.Reads - before);
+            Assert.Equal((AlertReadRoad.Spans, false, true, true), (reading.Road, reading.OutOfTime, reading.Partial, reading.UnreadData));
+            Assert.Equal(7, ValueOf(rule, reading));
+        }
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(["some", "whole"], _sent.Select(f => f.Rule.Id).Order().ToArray());
+        Assert.All(_sent, f => Assert.Equal("part of the window's trace data could not be read", f.ReadNote));
+        Assert.Null(ev.GetStates().Single(s => s.RuleId == "some").Skipped);
+    }
+
+    /// <summary>A read that stopped at its span limit is not asked again: the next read would stop there too.</summary>
+    [Fact]
+    public async Task A_span_read_that_stopped_at_its_limit_is_not_asked_again()
+    {
+        var store = new SegmentFaults(_traces, _now);   // meets nothing
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        ev.TraceSpanLimit = 5;
+        Spans(8);
+        var count = TraceRule("count", "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 10);
+
+        var reading = await Read(count, ev);
+
+        Assert.Equal(1, store.Reads);
+        Assert.Equal((true, (int?)5), (reading.Partial, reading.SpansRead));
+    }
+
+    /// <summary>
+    /// A group gone from reads that met trace data the store could not read, short of their span
+    /// limit, was not among the spans read — which are not the window's newest, but the window save
+    /// the data it could not read: its resolve says so, not "newest".
+    /// </summary>
+    [Fact]
+    public async Task A_group_gone_from_reads_short_of_their_limit_is_not_said_to_be_missing_from_the_newest()
+    {
+        var store = new SegmentFaults(_traces, _now) { Otherwise = true };   // every read meets a segment it cannot read
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        Spans(3, durationMs: 900, attrs: [("http.route", "/a")]);
+        TraceRule("slow", "{}", AlertMeasureKind.Max, 500, groupBy: [".http.route"], perGroup: true);
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal("/a", Assert.Single(Assert.Single(_sent).Groups).Label);
+
+        var later = _now.AddMinutes(21);
+        Spans(3, durationMs: 5, attrs: [("http.route", "/b")], agoMs: -20 * 60_000);
+        _sent.Clear();
+        await ev.EvaluateOnceAsync(later);
+
+        var closed = Assert.Single(Assert.Single(_sent, f => f.State == AlertState.Ok).Groups);
+        Assert.Equal(("/a", $"not among the spans read since {_now:HH:mm} UTC"), (closed.Label, closed.Note));
+    }
+
+    /// <summary>
     /// A segment the store cannot read, met by this read short of its span limit: it is not asked
     /// again — the segment will not read next time either — and says only that part of the window's
     /// data could not be read: no "newest N", no stretch of time, and no bound on how long a span it
@@ -516,6 +590,53 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Equal(AlertState.Firing, State("fewest").State);
         Assert.Equal("partial", State("fewest").Skipped?.Reason);
+    }
+
+    /// <summary>
+    /// "Fewer than 1 span" by its fewest group fires on a window that holds none, and a sample that
+    /// holds a group resolves it: a group is in a window by its spans, so one the read missed is no
+    /// more past "&lt; 1" than one it read. "Fewer than 2" waits for a whole read: a group of one span
+    /// may be the one the read missed.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_by_its_fewest_group_under_one_is_resolved_by_a_sample_and_under_two_is_not()
+    {
+        TraceRule("none", "{}", AlertMeasureKind.Count, 1, groupBy: ["name"], cmp: AlertComparator.LessThan);
+        TraceRule("few",  "{}", AlertMeasureKind.Count, 2, groupBy: ["name"], cmp: AlertComparator.LessThan);
+        await Check();   // no group at all: the count is 0
+        Assert.Equal(["few", "none"], _sent.Where(f => f.State == AlertState.Firing).Select(f => f.Rule.Id).Order().ToArray());
+
+        _sent.Clear();
+        Spans(AlertEvaluator.MaxTraceSpans + 50, name: "GET /x");
+        await Check();
+
+        var resolved = Assert.Single(_sent);
+        Assert.Equal(("none", AlertState.Ok, 10_000d), (resolved.Rule.Id, resolved.State, resolved.Value));
+        Assert.Equal(AlertState.Firing, State("few").State);
+        Assert.Equal("partial", State("few").Skipped?.Reason);
+    }
+
+    /// <summary>
+    /// A count with no keys under "&lt;" is the window's one count, not its fewest group's: a read
+    /// that stopped at its limit holds a floor of it, and a floor at the threshold proves "fewer
+    /// than" false — it resolves. Waiting for a whole read is for a rule split by keys, whose group
+    /// the read missed may be the one past the threshold.
+    /// </summary>
+    [Fact]
+    public async Task A_count_with_no_keys_under_less_than_is_resolved_by_a_floor_at_its_threshold()
+    {
+        TraceRule("floor", "{ name = \"GET /pay\" }", AlertMeasureKind.Count, 5, cmp: AlertComparator.LessThan);
+        await Check();   // no span: the count is 0
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+
+        _sent.Clear();
+        _evaluator.TraceSpanLimit = 5;
+        Spans(8);
+        await Check();
+
+        var resolved = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, 5d), (resolved.State, resolved.Value));
+        Assert.Null(State("floor").Skipped);
     }
 
     [Fact]
@@ -887,6 +1008,68 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         var after = Assert.Single(State("restart").Groups!);
         Assert.Equal((before.Id, AlertState.Firing, before.FiringSince, "tester"), (after.Id, after.State, after.FiringSince, after.AckedBy));
+    }
+
+    /// <summary>
+    /// A rule split by service whose filter no longer parses — saved under a build whose parser took
+    /// it — keeps its groups through a restart, under the ids its read gave them, the service folded
+    /// as it was: which key is the service, its keys alone say. The edit that makes it parse is a new
+    /// definition, and closes them, "rule changed". A firing group a restart cannot restore — its key
+    /// does not give its id — is said in the log, for nothing will close it.
+    /// </summary>
+    [Fact]
+    public async Task A_service_group_of_a_rule_whose_filter_no_longer_parses_survives_a_restart()
+    {
+        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
+        var rule = TraceRule("broken", "{ status = error }", AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
+        await Check();
+        var before = Assert.Single(State("broken").Groups!);
+        Assert.Equal(("Checkout", AlertState.Firing), (before.Label, before.State));
+
+        Save(WithFilter(rule, "{ status = error && }"));   // as a build whose parser took it saved it
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow("0123456789abcdef", ["Billing"], AlertState.Firing, 9,
+                PendingSince: _now, LastFiredAt: _now, EvaluatedAt: _now, FiringSince: _now, LastSeen: _now),
+        ]);
+        await _evaluator.DisposeAsync();
+        _evaluator = NewEvaluator();
+
+        var restored = Assert.Single(State("broken").Groups!);
+        Assert.Equal((before.Id, "Checkout", AlertState.Firing), (restored.Id, restored.Label, restored.State));
+        Assert.Single(_log.Lines, l => l.Contains("broken", StringComparison.Ordinal)
+            && l.Contains("0123456789abcdef", StringComparison.Ordinal) && l.Contains("Billing", StringComparison.Ordinal));
+
+        _sent.Clear();
+        await Check();   // no check of a filter that does not parse
+        Assert.Empty(_sent);
+        Assert.NotNull(State("broken").Error);
+
+        Save(WithFilter(rule, "{ status = error && kind = server }"));
+        await Check();
+        var closed = Assert.Single(Assert.Single(_sent, f => f.State == AlertState.Ok).Groups);
+        Assert.Equal((before.Id, "rule changed"), (closed.Id, closed.Note));
+    }
+
+    /// <summary>
+    /// A group a read first meets without a verdict — a split dead-man's switch whose floor of 5 proves
+    /// nothing of "fewer than 10" — is written all the same: a restart before a check that decides it
+    /// knows the group, and goes on watching it.
+    /// </summary>
+    [Fact]
+    public async Task A_group_first_met_without_a_verdict_is_written_and_a_restart_knows_it()
+    {
+        _evaluator.TraceSpanLimit = 5;
+        Spans(8, attrs: [("http.route", "/pay")]);
+        TraceRule("quiet", "{}", AlertMeasureKind.Count, 10, groupBy: [".http.route"], perGroup: true, cmp: AlertComparator.LessThan);
+        await Check();
+        var met = Assert.Single(State("quiet").Groups!);
+        Assert.Equal(("/pay", AlertState.Ok, (double?)null), (met.Label, met.State, met.Value));
+
+        await _evaluator.DisposeAsync();
+        _evaluator = NewEvaluator();
+        var known = Assert.Single(State("quiet").Groups!);
+        Assert.Equal((met.Id, "/pay"), (known.Id, known.Label));
     }
 
     [Fact]
@@ -1354,6 +1537,9 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         public bool? Otherwise { get; set; }
         public int   Reads;
 
+        /// <summary>Which reads, by their number from 1, do not answer until they are cancelled.</summary>
+        public Func<int, bool>? Hangs { get; init; }
+
         public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) => _store.GetTraceAsync(traceId, ct);
 
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
@@ -1362,7 +1548,8 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
             int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
         {
-            Interlocked.Increment(ref Reads);
+            int read = Interlocked.Increment(ref Reads);
+            if (Hangs?.Invoke(read) == true) await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
             bool? fault = _plan.TryDequeue(out var next) ? next : Otherwise;
             await foreach (var s in _store.SearchSpansAsync(from, to, serviceName, spanName, status, minDurationNanos,
                                maxDurationNanos, httpStatusCode, limit, attrHints, scanFloor, ct).ConfigureAwait(false))
@@ -1402,6 +1589,14 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         GroupBy = ["route"], PerGroup = true, Labels = labels, Threshold = 50,
         Window = TimeSpan.FromMinutes(10), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
     });
+
+    /// <summary>The rule with another filter, the rest as it was.</summary>
+    private static AlertRule WithFilter(AlertRule r, string filter) => new()
+    {
+        Id = r.Id, Name = r.Name, Source = r.Source, Filter = filter, Measure = r.Measure, GroupBy = r.GroupBy,
+        PerGroup = r.PerGroup, Comparator = r.Comparator, Threshold = r.Threshold, Window = r.Window,
+        For = r.For, Cooldown = r.Cooldown,
+    };
 
     private static AlertRule WithWebhook(AlertRule r) => new()
     {

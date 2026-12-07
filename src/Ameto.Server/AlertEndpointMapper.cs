@@ -634,8 +634,10 @@ public static class AlertEndpointMapper
         bool changed = validateAll || existing is null || existing.Source != AlertSource.Metric
             || measure is not null
             // Trimmed on both sides: the save trims the name it stores, but a rule saved before it did
-            // keeps its spaces, and a toggle of such a rule changes nothing of its definition.
-            || !string.Equals(req.Metric?.Trim() ?? "", existing.Metric?.Trim() ?? "", StringComparison.Ordinal)
+            // keeps its spaces, and a toggle of such a rule changes nothing of its definition. In any
+            // case, as the engine finds a metric and as a rule's groups know their definition
+            // (AlertEvaluator.GroupDefinition): a name written in another case is the same metric.
+            || !string.Equals(req.Metric?.Trim() ?? "", existing.Metric?.Trim() ?? "", StringComparison.OrdinalIgnoreCase)
             || !string.Equals(req.Aggregation ?? "", existing.Aggregation ?? "", StringComparison.OrdinalIgnoreCase)
             || req.Quantile != existing.Quantile || req.PerGroup != existing.PerGroup
             || !SameKeys(existing.GroupBy, req.GroupBy) || !SameLabels(existing.Labels, req.Labels);

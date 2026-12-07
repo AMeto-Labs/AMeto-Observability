@@ -149,30 +149,51 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
         // The groups of rules split by groups, restored the way a rule's own state is: a Pending
         // group keeps the For credit it was seen to earn before the restart (#94), a Firing one is
-        // taken as notified. Which rule definition they were tracked under is not known yet: the
-        // first check adopts the rule as it finds it (see RuleGroups.Definition). A row's key is
-        // folded as the rule's read folds it — a trace rule's service, kept as it was read and
-        // hashed in upper case — or the id it was tracked by would not come back.
+        // taken as notified. They are taken as tracked under the rule as the store holds it now
+        // (RuleGroups.Definition) — what they were tracked under, unless it was edited after its
+        // last check before the stop — so an edit after the restart is a new definition, as any
+        // edit is, even one made before a check reads the rule, which a filter that no longer
+        // parses keeps every check from doing. A row's key is folded as the rule's read folds it — a
+        // trace rule's service, kept as it was read and hashed in upper case — or the id it was
+        // tracked by would not come back; which part is the service, the keys alone say, so a rule
+        // whose filter no longer parses keeps its groups too.
         var folds = new Dictionary<string, bool[]>(StringComparer.Ordinal);
         foreach (var (ruleId, row) in _persist.LoadGroupStates())
         {
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
-            if (!folds.TryGetValue(ruleId, out var folded)) folds[ruleId] = folded = FoldedKeysOf(ruleId);
+            if (!folds.TryGetValue(ruleId, out var folded))
+            {
+                var rule = _store.GetById(ruleId);
+                folds[ruleId] = folded = rule is { IsTraceQuery: true } ? AlertTraceQuery.FoldedOf(rule.GroupBy) : [];
+                rg.Definition ??= rule is null ? null : GroupDefinition(rule);
+            }
             var group = AlertGroup.Of(row.Key, folded);
             IReadOnlyList<string?>? writtenKey = null;
+            string? readAs = null;
             if (group.Id != row.GroupId)
             {
-                // A row written before a key's long part was cut: the reading names the group by
-                // another id now. It is kept under the id it was tracked by, for the first check to
-                // close (EvaluateGroups), and with the key it was written with, for its row to keep —
-                // any other key that does not hash to its id is not ours to trust.
-                if (AlertGroup.WrittenWhole(row.Key, row.GroupId) is not { } before) continue;
+                // A row written before a key's long part was cut: the reading names the group by its
+                // cut key's id now. It goes on under the id it was tracked by — the one a receiver, a
+                // silence and an acknowledgement know it by — and reads the value given under the cut
+                // key's id (EvaluateGroups); with the key it was written with, for its row to keep.
+                // Any other key that does not hash to its id is not ours to trust.
+                if (AlertGroup.WrittenWhole(row.Key, row.GroupId) is not { } before)
+                {
+                    if (row.State == AlertState.Firing)
+                        _logger.LogWarning(
+                            "Alert rule {Rule}: the firing group {Group} ({Label}) was not restored — its key does not give "
+                          + "the id it was tracked by. Nothing closes the incident a channel holds open under that id",
+                            ruleId, row.GroupId, group.Label);
+                    continue;
+                }
+                readAs = group.Id;
                 group = before;
                 writtenKey = row.Key;
             }
             rg.Groups[group.Id] = new GroupState(group)
             {
                 WrittenKey = writtenKey,
+                ReadAs     = readAs,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,
@@ -188,15 +209,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             };
         }
     }
-
-    /// <summary>
-    /// Which parts of a rule's group keys fold case, as its read folds them
-    /// (<see cref="AlertTraceQuery.Folded"/>): a TraceQL rule's service. None for any other rule,
-    /// a rule that is gone, or one whose query no longer builds — its rows then keep only the ids
-    /// their keys hash to as they are, and the rest are dropped, as a row that does not match is.
-    /// </summary>
-    private bool[] FoldedKeysOf(string ruleId) =>
-        _store.GetById(ruleId) is { IsTraceQuery: true } rule && TraceQueryOf(rule).Query is { } q ? q.Folded : [];
 
     // ── Public API (read by endpoints) ─────────────────────────────────────────
 

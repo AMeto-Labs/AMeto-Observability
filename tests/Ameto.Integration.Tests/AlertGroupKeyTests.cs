@@ -61,6 +61,18 @@ public sealed class AlertGroupKeyTests
     }
 
     [Fact]
+    public void Two_long_values_that_differ_only_past_the_cut_in_a_character_outside_ASCII_stay_two_groups()
+    {
+        // The hash is of the whole value's UTF-8: an encoding that cannot tell é from ё would name both alike.
+        string a = new string('a', 250) + "é" + new string('b', 10), b = new string('a', 250) + "ё" + new string('b', 10);
+
+        Assert.NotEqual(AlertGroup.Of([a]).Parts[0], AlertGroup.Of([b]).Parts[0]);
+        Assert.NotEqual(AlertGroup.Of([a]).Id, AlertGroup.Of([b]).Id);
+        // A short value is its own text, in any script: two that differ in one letter are two groups.
+        Assert.NotEqual(AlertGroup.Of(["café"]).Id, AlertGroup.Of(["cafè"]).Id);
+    }
+
+    [Fact]
     public void A_cut_key_read_back_is_the_same_group()
     {
         var g = AlertGroup.Of([Long, "eu"]);

@@ -77,6 +77,14 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
+    /// The events a log rule's <c>select</c> may scan: the Logs page's cap,
+    /// <see cref="AggregationExecutor.MaxScanned"/>. Internal and settable for tests only, as the
+    /// executor's own budget is: a read cut short by it is partial and keeps the values of what it
+    /// read — the one such read of a rule with no keys short of writing two million events.
+    /// </summary>
+    internal int LogScanBudget { get; set; } = AggregationExecutor.MaxScanned;
+
+    /// <summary>
     /// A measure or a group-by: the rule's <c>select</c>, run by the Logs page's own executor —
     /// the same index hints, header road, caps and partial answers as <c>GET /api/events/aggregate</c>
     /// — under the rule's budget. Values come back worst first.
@@ -88,7 +96,7 @@ public sealed partial class AlertEvaluator
         if (built.Query is null) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
         using var budget = StartRuleBudget(ct);
-        var result = await new AggregationExecutor(_logQuery, headerScan: _storage)
+        var result = await new AggregationExecutor(_logQuery, LogScanBudget, headerScan: _storage)
             .ExecuteAsync(built.Query, from, to, budget.Token).ConfigureAwait(false);
 
         var values = new List<AlertGroupValue>(result.Rows.Count);
@@ -172,10 +180,19 @@ public sealed partial class AlertEvaluator
         // The smallest count a partial read holds is no floor on the window's smallest — a span read
         // that stopped at its limit, or a log read cut short: the group with the fewest events is the
         // one least likely to be among those read, so the group that would be worst under "<" may be
-        // the one the read missed, and no recovery is proven by the rest.
-        if (isCount && !rule.FiresAbove && rule.GroupBy is { Length: > 0 }) return double.NaN;
+        // the one the read missed, and no recovery is proven by the rest — unless no group the window
+        // holds can be past the threshold: a group is there by its events, so a count of it is at
+        // least 1, and under "count < 1" a group the read missed is no more past it than one it read.
+        // A count of the events that carry a property can be 0 in a group of events.
+        if (isCount && !rule.FiresAbove && rule.GroupBy is { Length: > 0 }
+            && Compare(LeastGroupCount(rule), rule.EffectiveComparator, rule.EffectiveThreshold))
+            return double.NaN;
         return UsableOnPartial(rule, reading, isCount, worst) ? worst : double.NaN;
     }
+
+    /// <summary>The least count a group the window holds can have: 1 event — 0 of a property's (<c>count(P)</c>).</summary>
+    private static double LeastGroupCount(AlertRule rule) =>
+        rule.EffectiveMeasure.Kind == AlertMeasureKind.CountOf ? 0 : 1;
 
     /// <summary>
     /// What a partial read may decide.
@@ -228,16 +245,16 @@ public sealed partial class AlertEvaluator
         /// <summary>
         /// For a group restored from a row written before a key's long part was cut
         /// (<see cref="AlertGroup.WrittenWhole"/>), the key that row holds — whole, as it was written.
-        /// Its row is written again with this key, not the cut one <see cref="Group"/> shows — by an
-        /// acknowledgement before the first check, say: a row is known by its key and its id together,
-        /// and under the cut key a restart would find no group of that id to restore, and nothing
-        /// would close the incident open under it.
+        /// The group goes on under the id it was tracked by, and its row is written with this key,
+        /// not the cut one <see cref="Group"/> shows: a row is known by its key and its id together,
+        /// and under the cut key a restart would find no group of that id to restore.
         /// </summary>
         public IReadOnlyList<string?>? WrittenKey { get; init; }
         /// <summary>
-        /// Tracked under an id the reading no longer gives (<see cref="WrittenKey"/>). The first check closes it.
+        /// For a group with a <see cref="WrittenKey"/>, the id a reading names it by now: its cut
+        /// key's (<see cref="AlertGroup.Of"/>). A value read under that id is this group's.
         /// </summary>
-        public bool           Retired => WrittenKey is not null;
+        public string?        ReadAs { get; init; }
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
@@ -262,13 +279,6 @@ public sealed partial class AlertEvaluator
     private const string RuleChanged = "rule changed";
 
     /// <summary>
-    /// The note a group's resolve carries when its key had a part longer than
-    /// <see cref="AlertGroup.MaxPartLength"/>, written whole before such a part was cut: the group
-    /// goes on under the id of its cut key, and this closes the one it was tracked by.
-    /// </summary>
-    private const string KeyShortened = "group key shortened";
-
-    /// <summary>
     /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
     /// that came before this process began looking — the first check that looked. A restart adds no
     /// time to a group's absence, as it adds none to a Pending rule's <c>For</c> (#94): the windows
@@ -278,6 +288,22 @@ public sealed partial class AlertEvaluator
     {
         var watched = gs.WatchedSince ?? DateTimeOffset.MinValue;
         return gs.LastSeen is { } seen && seen > watched ? seen : watched;
+    }
+
+    /// <summary>
+    /// A check that cannot show a group gone — a sample no span of which can be as long as the
+    /// threshold, a log read cut short — adds no time to its absence: the start of the absence moves
+    /// on by this check's stretch of time — the time since the check before it, or since the absence
+    /// began when that is later (a watch that began at this check holds nothing) — as
+    /// <see cref="HeldPastUnobservedTicks"/> moves a Pending rule's start past a tick that did not
+    /// see it. The time the checks that could see it have counted stays counted; set to now instead,
+    /// a read cut short every other check would keep a firing group that is gone from ever closing.
+    /// </summary>
+    private static void HoldAbsence(GroupState gs, DateTimeOffset now, DateTimeOffset previousTick)
+    {
+        var since = UnseenSince(gs);
+        var from  = previousTick > since ? previousTick : since;   // this check's own stretch
+        if (now > from) gs.WatchedSince = since + (now - from);
     }
 
     /// <summary>How often a firing group's last sighting is written while it is seen.</summary>
@@ -414,14 +440,18 @@ public sealed partial class AlertEvaluator
     /// tracked group a partial read leaves with no value and keeps is counted
     /// (<see cref="GroupStep.Undecided"/>), and the rule's state says how many (<c>skipped: partial</c>).
     /// A read that cannot show a group gone — a sample no span of which can be as long as the
-    /// threshold, a log read cut short — adds no time to its absence: the checks that could have seen
-    /// it are the ones its absence is counted over.</item>
+    /// threshold, a log read cut short — adds no time to its absence (<see cref="HoldAbsence"/>): the
+    /// checks that could have seen it are the ones its absence is counted over.</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
-    /// <item><b>A group under the id of a key written whole</b> (<see cref="GroupState.Retired"/>):
-    /// closed the same way — "group key shortened" — and forgotten; the reading admits the group
-    /// again under the id of its cut key.</item>
+    /// <item><b>A group under the id of a key written whole</b> — tracked before a key's long part was
+    /// cut (<see cref="GroupState.ReadAs"/>) — goes on under that id: the value the reading gives
+    /// under its cut key's id is its value, and no new group is admitted for it. The same group
+    /// tracked under the cut key's id too — a rollback to a release that did not cut keys read it
+    /// whole again, beside the row this one wrote under its cut key — is let go: at once, without a
+    /// word, unless it fires; a firing one reads the group's value until that resolves it, so the
+    /// incident a receiver holds open under its id is closed by a value, as any other.</item>
     /// </list>
     /// </summary>
     private static GroupStep EvaluateGroups(
@@ -439,21 +469,24 @@ public sealed partial class AlertEvaluator
             rg.Groups.Clear();
             rg.Definition = definition;
         }
-        foreach (var gs in rg.Groups.Values.Where(static g => g.Retired).ToList())
-        {
-            if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, KeyShortened));
-            rg.Groups.Remove(gs.Group.Id);
-            step.Forgotten.Add(gs.Group.Id);
-        }
         rg.EvaluatedAt = now;
+
+        // The id of the group tracked under the id of its whole key, by the id the reading gives it.
+        Dictionary<string, string>? wholeOf = null;
+        foreach (var gs in rg.Groups.Values)
+            if (gs.ReadAs is { } cut) (wholeOf ??= new(StringComparer.Ordinal))[cut] = gs.Group.Id;
 
         bool isCount = rule.CountsEvents;
         var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
-        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;   // each group once, at its worst (SortWorstFirst)
+        foreach (var v in reading.Values)   // each group once, at its worst (SortWorstFirst)
+        {
+            present[v.Group.Id] = v.Value;
+            if (wholeOf is not null && wholeOf.TryGetValue(v.Group.Id, out var whole)) present[whole] = v.Value;
+        }
 
         foreach (var v in reading.Values)
         {
-            if (rg.Groups.ContainsKey(v.Group.Id)) continue;
+            if (rg.Groups.ContainsKey(v.Group.Id) || wholeOf?.ContainsKey(v.Group.Id) == true) continue;
             if (rg.Groups.Count < rule.MaxGroups)
             {
                 rg.Groups[v.Group.Id] = new GroupState(v.Group) { LastSeen = now, Unwritten = true };
@@ -482,6 +515,14 @@ public sealed partial class AlertEvaluator
         foreach (var gs in rg.Groups.Values.ToList())
         {
             var st = gs.State;
+            // The same group as one tracked under the id of its whole key (above): let go, unless it fires.
+            bool twin = wholeOf?.ContainsKey(gs.Group.Id) == true;
+            if (twin && st.State != AlertState.Firing)
+            {
+                rg.Groups.Remove(gs.Group.Id);
+                step.Forgotten.Add(gs.Group.Id);
+                continue;
+            }
             gs.WatchedSince ??= now;
             bool here = present.TryGetValue(gs.Group.Id, out var read);
             if (here) gs.LastSeen = now;
@@ -497,8 +538,11 @@ public sealed partial class AlertEvaluator
                 bool gone = !here && tells && now - UnseenSince(gs) >= goneAfter;
                 if (gone)
                 {
-                    // On a sample the group was not among the spans read, which is not "no span at all".
-                    string unseen = reading.Sampled ? "not among the newest spans read" : "no data";
+                    // On a sample the group was not among the spans read, which is not "no span at all";
+                    // and they are the newest only when the read stopped at its limit (SpansRead): one
+                    // that met data it could not read read the rest of the window, old and new.
+                    string unseen = !reading.Sampled ? "no data"
+                        : reading.SpansRead is not null ? "not among the newest spans read" : "not among the spans read";
                     if (st.State == AlertState.Firing)
                         step.Resolved.Add(Notice(gs, st.LastValue,
                             gs.LastSeen is { } at ? $"{unseen} since {at:HH:mm} UTC" : unseen));
@@ -508,10 +552,11 @@ public sealed partial class AlertEvaluator
                 }
                 // A read that cannot show the group gone — a sample that holds no span as long as the
                 // threshold, a log read cut short — adds no time to its absence, as a restart adds none
-                // (UnseenSince): its absence is counted again from the next check that can.
-                if (!here && canGo && !tells) gs.WatchedSince = now;
+                // (UnseenSince).
+                if (!here && canGo && !tells) HoldAbsence(gs, now, previousTick);
                 if (reading.Partial) step.Undecided++;
-                if (seenDue) Write(gs);
+                // A group just admitted is written with no value too: a restart must know it.
+                if (seenDue || gs.Unwritten) Write(gs);
                 continue;
             }
             step.Decided++;
@@ -521,6 +566,14 @@ public sealed partial class AlertEvaluator
             if (o.Fired)    step.Fired.Add(Notice(gs, value));
             if (o.Renotify) step.Renotified.Add(Notice(gs, value));
             if (o.Escalate) step.Escalated.Add(Notice(gs, value));
+
+            if (twin && st.State != AlertState.Firing)
+            {
+                // Its value resolved it: the incident open under its id is closed, and it goes.
+                rg.Groups.Remove(gs.Group.Id);
+                step.Forgotten.Add(gs.Group.Id);
+                continue;
+            }
 
             // Written too: a group just admitted (a restart must know it), and an escalation (a restart
             // must not escalate it again).
