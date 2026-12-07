@@ -152,9 +152,87 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
     /// <summary>
     /// Merges per-service histograms for all segments in [from, to].
     /// Returns one entry per service name across all matching segments + hot tier.
+    ///
+    /// <para>The services of <see cref="GetWindowStatsAsync"/>, without what it says about them:
+    /// a segment an edge cuts may be counted whole here, and nothing says so. A caller that has to
+    /// know asks <see cref="GetWindowStatsAsync"/>.</para>
     /// </summary>
     Task<IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats>> GetAggregateStatsAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default);
+
+    /// <summary>
+    /// Per-service totals of the spans that STARTED in <c>[from, to]</c> (inclusive, millisecond
+    /// precision as given), and what the read could not vouch for: spans counted that may have
+    /// started outside the window, and parts of the window it could not read. See
+    /// <see cref="TraceStatsRead"/>.
+    ///
+    /// <para>The default is for a provider that only has whole-segment totals: everything it
+    /// counted is said to be possibly outside, and the window covered is unbounded — an answer
+    /// that is never exact, and never claims to be.</para>
+    /// </summary>
+    async Task<TraceStatsRead> GetWindowStatsAsync(
+        DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
+    {
+        var whole = await GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
+        return TraceStatsRead.CountedWhole(whole);
+    }
+}
+
+/// <summary>
+/// One window's span statistics and what they vouch for.
+/// </summary>
+/// <param name="Services">One entry per service, without regard to case; the name is the
+/// ordinal-least spelling met. Each says how many of its spans may lie outside the window
+/// (<see cref="Ameto.Tracing.Storage.ServiceSegmentStats.OutsideAtMost"/>) and its duration sum
+/// when every span counted came with one.</param>
+/// <param name="CoveredFromNano">The earliest a counted span may have started: the window's start,
+/// or earlier where a segment or block was counted whole across it.</param>
+/// <param name="CoveredToNano">The latest a counted span may have started — the window's end or later.</param>
+/// <param name="OutsideAtMost">How many of the counted spans may have started outside the window: 0
+/// when every span was placed by its own start. An upper bound, not a count — most of them are usually
+/// inside.</param>
+/// <param name="Unreadable">Part of the window could not be read — a segment lost or unreadable, a
+/// sidecar missing (it is rebuilt in the background, and the next read has it), the cold tier not
+/// wholly scanned, a segment retired under the read twice in a row. Spans there are missing from the
+/// counts, not estimated — except a block an edge cuts whose spans would not read from its segment:
+/// that block is counted whole from its sidecar instead, and its spans are in
+/// <paramref name="OutsideAtMost"/>.</param>
+public sealed record TraceStatsRead(
+    IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> Services,
+    long CoveredFromNano,
+    long CoveredToNano,
+    long OutsideAtMost,
+    bool Unreadable)
+{
+    /// <summary>Every span counted started in the window, and the whole window was read.</summary>
+    public bool Exact => OutsideAtMost == 0 && !Unreadable;
+
+    /// <summary>
+    /// Whole-segment totals, vouched for as nothing more: every span possibly outside, the window
+    /// unbounded, duration sums unknown. The answer of a provider that cannot cut a segment.
+    /// </summary>
+    public static TraceStatsRead CountedWhole(IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> whole)
+    {
+        var  services = new Ameto.Tracing.Storage.ServiceSegmentStats[whole.Count];
+        long outside  = 0;
+        for (int i = 0; i < whole.Count; i++)
+        {
+            var s = whole[i];
+            services[i] = new Ameto.Tracing.Storage.ServiceSegmentStats
+            {
+                ServiceName      = s.ServiceName,
+                SpanCount        = s.SpanCount,
+                ErrorCount       = s.ErrorCount,
+                MinDurationNanos = s.MinDurationNanos,
+                MaxDurationNanos = s.MaxDurationNanos,
+                Buckets          = s.Buckets,
+                OutsideAtMost    = s.SpanCount,
+                DurationSumNanos = null,
+            };
+            outside += s.SpanCount;
+        }
+        return new TraceStatsRead(services, long.MinValue, long.MaxValue, outside, Unreadable: false);
+    }
 }
 
 /// <summary>

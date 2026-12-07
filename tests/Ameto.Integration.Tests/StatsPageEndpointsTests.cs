@@ -247,6 +247,23 @@ public sealed class StatsPageEndpointsTests
         Assert.Equal(1.0, histogram.GetProperty("boundsMs")[0].GetDouble());
         Assert.Equal(20, histogram.GetProperty("counts").EnumerateArray().Sum(c => c.GetInt64()));
 
+        // What the span figures vouch for: all of it. The spans are unflushed, each placed by its own
+        // start, and the window covered is the window asked — to the millisecond the server read.
+        var spanRead = stats.GetProperty("spanRead");
+        Assert.True(spanRead.GetProperty("exact").GetBoolean(), spanRead.GetRawText());
+        Assert.Equal(0, spanRead.GetProperty("outsideAtMost").GetInt64());
+        Assert.False(spanRead.GetProperty("unreadable").GetBoolean());
+        Assert.Equal(Ms(stats.GetProperty("from")), spanRead.GetProperty("coveredFromMs").GetInt64());
+        Assert.Equal(Ms(stats.GetProperty("to")),   spanRead.GetProperty("coveredToMs").GetInt64());
+
+        // The latency rows say the same of each service.
+        var row = Assert.Single((await client.GetFromJsonAsync<JsonElement>("/api/traces/latency")).EnumerateArray());
+        Assert.Equal("checkout", row.GetProperty("service").GetString());
+        Assert.Equal(20, row.GetProperty("spanCount").GetInt64());
+        Assert.True(row.GetProperty("exact").GetBoolean(), row.GetRawText());
+        Assert.Equal(0, row.GetProperty("outsideAtMost").GetInt64());
+        Assert.False(row.GetProperty("unreadable").GetBoolean());
+
         // Nothing has been flushed: the store is the hot tier, and its services are the window's.
         var store = stats.GetProperty("store");
         Assert.Equal(20, store.GetProperty("spans").GetInt64());
@@ -263,6 +280,80 @@ public sealed class StatsPageEndpointsTests
         var plain = await client.GetFromJsonAsync<JsonElement>("/api/traces/stats");
         Assert.Equal(20, plain.GetProperty("totalSparkline").GetArrayLength());
         Assert.False(plain.TryGetProperty("store", out var noStore) && noStore.ValueKind != JsonValueKind.Null, plain.GetRawText());
+
+        static long Ms(JsonElement roundTrip) =>
+            DateTimeOffset.ParseExact(roundTrip.GetString()!, "O", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds();
+    }
+
+    /// <summary>The span statistics provider replaced by one that gives the same read, whatever the window.</summary>
+    private sealed class FixedSpanReadFactory(TraceStatsRead read) : AmetoWebAppFactory
+    {
+        public static readonly ServiceSegmentStats[] Whole =
+        [
+            new() { ServiceName = "billing", SpanCount = 7, ErrorCount = 1, Buckets = new uint[HistogramBuckets.Count] },
+            new() { ServiceName = "ledger",  SpanCount = 5, Buckets = new uint[HistogramBuckets.Count] },
+        ];
+
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, services =>
+            {
+                Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.RemoveAll<ITraceStatsProvider>(services);
+                services.AddSingleton<ITraceStatsProvider>(new FixedSpanRead(read));
+            });
+        }
+
+        private sealed class FixedSpanRead(TraceStatsRead read) : ITraceStatsProvider
+        {
+            public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(
+                DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) => Task.FromResult(read.Services);
+
+            public Task<TraceStatsRead> GetWindowStatsAsync(
+                DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) => Task.FromResult(read);
+        }
+    }
+
+    /// <summary>
+    /// WHAT THE SPAN FIGURES CANNOT VOUCH FOR IS ON THE WIRE. The stats' <c>spanRead</c> and every latency
+    /// row say it: a provider with whole-segment totals only — every span possibly outside, per row its
+    /// own count, the covered window unbounded (null) — and a window part of which could not be read,
+    /// whose rows are not exact however exactly their own spans were placed.
+    /// </summary>
+    [Theory]
+    [InlineData("counted whole")]
+    [InlineData("partly unreadable")]
+    public async Task Trace_span_figures_say_on_the_wire_what_they_cannot_vouch_for(string shape)
+    {
+        var read = shape == "counted whole"
+            ? TraceStatsRead.CountedWhole(FixedSpanReadFactory.Whole)
+            : new TraceStatsRead(FixedSpanReadFactory.Whole, 1_000_000_000L, 2_000_000_000L, OutsideAtMost: 0, Unreadable: true);
+        bool whole = shape == "counted whole";
+        using var factory = new FixedSpanReadFactory(read);
+        var client = factory.CreateClient();
+
+        var stats    = await client.GetFromJsonAsync<JsonElement>("/api/traces/stats");
+        var spanRead = stats.GetProperty("spanRead");
+        Assert.Equal(12, stats.GetProperty("spanCount").GetInt64());
+        Assert.False(spanRead.GetProperty("exact").GetBoolean(), spanRead.GetRawText());
+        Assert.Equal(whole ? 12 : 0, spanRead.GetProperty("outsideAtMost").GetInt64());
+        Assert.Equal(!whole, spanRead.GetProperty("unreadable").GetBoolean());
+        if (whole)
+        {
+            Assert.Equal(JsonValueKind.Null, spanRead.GetProperty("coveredFromMs").ValueKind);
+            Assert.Equal(JsonValueKind.Null, spanRead.GetProperty("coveredToMs").ValueKind);
+        }
+        else
+        {
+            Assert.Equal(1_000, spanRead.GetProperty("coveredFromMs").GetInt64());
+            Assert.Equal(2_000, spanRead.GetProperty("coveredToMs").GetInt64());
+        }
+
+        var rows = (await client.GetFromJsonAsync<JsonElement>("/api/traces/latency")).EnumerateArray().ToList();
+        Assert.Equal(new[] { "billing", "ledger" }, rows.Select(r => r.GetProperty("service").GetString()));
+        Assert.Equal(whole ? new long[] { 7, 5 } : new long[] { 0, 0 }, rows.Select(r => r.GetProperty("outsideAtMost").GetInt64()));
+        Assert.All(rows, r => Assert.False(r.GetProperty("exact").GetBoolean(), r.GetRawText()));
+        Assert.All(rows, r => Assert.Equal(!whole, r.GetProperty("unreadable").GetBoolean()));
     }
 
     // ── Metrics ───────────────────────────────────────────────────────────────────────────────

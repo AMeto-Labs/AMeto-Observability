@@ -204,7 +204,12 @@ internal sealed class TraceIndexBackfillWorker(
 
                     bool backfilled = mode != TraceIndexBackfillMode.Off && engine.BackfillNextSegment(ct);
                     bool merged     = engine.CompactIndexOnce(ct);
-                    return backfilled || merged;
+
+                    // A .stats sidecar a window read found missing, damaged or an older release's,
+                    // rebuilt from its segment's spans. Not an index operation either, so outside
+                    // the mode gate: with Off, a missing sidecar would stay missing for the run.
+                    bool rebuilt    = engine.RebuildNextStatsSidecar(ct);
+                    return backfilled || merged || rebuilt;
                 }, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
@@ -233,7 +238,13 @@ internal sealed class TraceIndexBackfillWorker(
                 announced = false;
             }
 
-            try { await Task.Delay(worked ? pause : Quiet, ct).ConfigureAwait(false); }
+            // Idle, the wait ends early when a window read queues a sidecar rebuild: that work comes
+            // from a query, not from a restart, and a read meanwhile answers "unreadable" for it.
+            try
+            {
+                if (worked) await Task.Delay(pause, ct).ConfigureAwait(false);
+                else        await engine.WaitForStatsRebuildAsync(Quiet, ct).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) { return; }
         }
     }

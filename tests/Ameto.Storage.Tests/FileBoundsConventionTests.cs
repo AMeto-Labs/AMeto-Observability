@@ -144,6 +144,22 @@ public sealed class FileBoundsConventionTests
             "the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
         ["TraceStorageEngine.HotTierReads.cs:var grown = new PriorityQueue<SpanRecord, HotKey>(capacity)"] =
             "capacity is the hot pass's own heap size from NextHeapCapacity, never past the page's limit; no file (#122)",
+        // The .stats sidecar, format 2 (D2). Its reader's file-sized rents are bounded where the scan
+        // can see it (FileBounds on the body count, the head and the blocks' length); these are the
+        // claims it cannot check.
+        ["StatsSidecar.cs:private static T[] RentPerService<T>(int slots) => ArrayPool<T>.Shared.Rent(Math.Max(1, slots))"] =
+            "slots is the service count TryParseBody passed, or a multiple of it: FileBounds.CountFits refuses a "
+          + "count the body's own bytes could not hold, and the body is at most MaxBodyBytes. Every rent sized "
+          + "by that count goes through this helper, so this is the one claim for all of them",
+        ["StatsSidecar.cs:Span<char> chars = max <= 256 ? stackalloc char[256] : (rented = ArrayPool<char>.Shared.Rent(max))"] =
+            "max is GetMaxCharCount of a service name whose length is a 16-bit field of the parsed body: 65 536 at most",
+        ["StatsSidecar.cs:name = ArrayPool<byte>.Shared.Rent(need)"] =
+            "the .stats WRITER (Builder.WriteTo): need is the UTF-8 length of a service name this process holds",
+        ["StatsSidecar.cs:byte[] head    = ArrayPool<byte>.Shared.Rent(headLen)"] =
+            "the .stats WRITER (Builder.WriteTo): headLen is the section head of this process's own services",
+        ["SpanReader.cs:rented = ArrayPool<char>.Shared.Rent(length)"] =
+            "WalkScalars: length is GetMaxCharCount of a service name inside a block ReadBlockAt has already bounded "
+          + "by the file and by MaxBlockBytes; one buffer serves the block's spans",
     };
 
     /// <summary>What "a bound is in view" looks like.</summary>
@@ -171,9 +187,14 @@ public sealed class FileBoundsConventionTests
     /// scan reported nothing — for four rounds, while its own doc comment claimed the coverage.
     /// The lesson is the one already written above <see cref="BracketedArgument"/>: nesting is not
     /// a regular language, and every attempt to spell it as one has missed a real allocation.</para>
+    ///
+    /// <para>THE POOL'S ELEMENT TYPE WAS <c>\w+</c>, THE SAME HOLE IN SMALLER LETTERS. A qualified
+    /// or nullable one — <c>ArrayPool&lt;WindowStats.Acc?&gt;.Shared.Rent(count)</c>, the
+    /// <c>.stats</c> window read's accumulators — is not a word, so that rent did not match at all
+    /// and was reported by nobody.</para>
     /// </summary>
     private static readonly Regex AllocHead = new(
-        @"\bArrayPool<\w+>\.Shared\.Rent(?=\s*\()"
+        @"\bArrayPool<[\w.]+\??>\.Shared\.Rent(?=\s*\()"
       + @"|\.ReadBytes(?=\s*\()"
       + @"|\bnew\s+(?:\w+\.)*(?<type>\w+)",
         RegexOptions.Compiled);
@@ -468,6 +489,9 @@ public sealed class FileBoundsConventionTests
             // allocates nothing; `new KeyValuePair<..>[n]` allocates n of them, and folding the
             // exclusion into the pattern (where it used to live) waved this through.
             "        uint kn = br.ReadUInt32();\n        var kvs = new KeyValuePair<string, string>[kn];",
+            // A pool of a qualified, nullable element type: the .stats window read's accumulators
+            // were rented this way, and the element pattern (a word) did not see the rent at all.
+            "        uint an = br.ReadUInt32();\n        var accs = ArrayPool<WindowStats.Acc?>.Shared.Rent((int)an);",
         ];
 
         string[] mustNotFlag =
@@ -491,6 +515,10 @@ public sealed class FileBoundsConventionTests
           + "        var pairs = new List<KeyValuePair<string, string>>(cap);",
             // Building one pair is not allocating a collection of them.
             "        pairs.Add(new KeyValuePair<string, string>(k, v));",
+            // The qualified, nullable pool, bounded.
+            "        uint an = br.ReadUInt32();\n"
+          + "        FileBounds.RequireCountFits(an, fs.Length - fs.Position, 8, \"x\", \"y\");\n"
+          + "        var accs = ArrayPool<WindowStats.Acc?>.Shared.Rent((int)an);",
         ];
 
         foreach (string shape in mustFlag)

@@ -42,7 +42,8 @@ public static class TraceQueryEndpointMapper
             int buckets         = ParseInt(ctx.Request.Query["buckets"], 20, 1, 2000);
             var storeStats      = ParseBool(ctx.Request.Query["store"]) ? ctx.RequestServices.GetService<ITraceStoreStats>() : null;
 
-            var  perService    = await statsProvider.GetAggregateStatsAsync(from, to, ctx.RequestAborted);
+            var  read          = await statsProvider.GetWindowStatsAsync(from, to, ctx.RequestAborted);
+            var  perService    = read.Services;
             var  mergedBuckets = new uint[HistogramBuckets.Count];
             long spans = 0, maxDuration = 0;
             foreach (var svc in perService)
@@ -95,6 +96,7 @@ public static class TraceQueryEndpointMapper
                 ServiceCount   = perService.Count,
                 Histogram      = new TraceHistogramDto { BoundsMs = HistogramBoundsMs, Counts = mergedBuckets },
                 Store          = storeDto,
+                SpanRead       = SpanReadDto.From(read),
             };
 
             await ctx.Response.WriteAsJsonAsync(stats, TraceStreamJson.Default.TraceStatsDto, cancellationToken: ctx.RequestAborted);
@@ -124,10 +126,13 @@ public static class TraceQueryEndpointMapper
             var (from, to)    = ParseFromTo(ctx);
             string? service   = NullIfEmpty(ctx.Request.Query["service"]);
 
-            var allStats = await statsProvider.GetAggregateStatsAsync(from, to, ctx.RequestAborted);
+            var read = await statsProvider.GetWindowStatsAsync(from, to, ctx.RequestAborted);
             if (TraceStoreGate.RefuseIfClosed(ctx, statsProvider) is { } closed) { await closed; return; }
 
-            var result = allStats
+            // Each row says what its own figures vouch for: how many of its spans may have started
+            // outside the window, and whether part of the window could not be read at all (the
+            // window's, the same on every row — a row cannot know which service a lost file held).
+            var result = read.Services
                 .Where(s => service is null || s.ServiceName.Equals(service, StringComparison.OrdinalIgnoreCase))
                 .Select(s =>
                 {
@@ -135,14 +140,17 @@ public static class TraceQueryEndpointMapper
                     var bounds  = HistogramBuckets.Bounds;
                     var dto = new
                     {
-                        service    = s.ServiceName,
-                        spanCount  = s.SpanCount,
-                        errorCount = s.ErrorCount,
-                        p50Ms      = HistogramBuckets.Percentile(buckets, 0.50),
-                        p95Ms      = HistogramBuckets.Percentile(buckets, 0.95),
-                        p99Ms      = HistogramBuckets.Percentile(buckets, 0.99),
-                        p999Ms     = HistogramBuckets.Percentile(buckets, 0.999),
-                        buckets    = BuildBucketList(s.Buckets),
+                        service       = s.ServiceName,
+                        spanCount     = s.SpanCount,
+                        errorCount    = s.ErrorCount,
+                        p50Ms         = HistogramBuckets.Percentile(buckets, 0.50),
+                        p95Ms         = HistogramBuckets.Percentile(buckets, 0.95),
+                        p99Ms         = HistogramBuckets.Percentile(buckets, 0.99),
+                        p999Ms        = HistogramBuckets.Percentile(buckets, 0.999),
+                        buckets       = BuildBucketList(s.Buckets),
+                        exact         = s.OutsideAtMost == 0 && !read.Unreadable,
+                        outsideAtMost = s.OutsideAtMost,
+                        unreadable    = read.Unreadable,
                     };
                     return dto;
                 })
@@ -1986,6 +1994,44 @@ public sealed class TraceStatsDto
     public TraceHistogramDto Histogram { get; init; } = new();
     /// <summary>The store's counters; null when the host registers no <see cref="ITraceStoreStats"/>.</summary>
     public TraceStoreDto? Store    { get; init; }
+    /// <summary>
+    /// What the span figures above vouch for — <see cref="SpanCount"/>, <see cref="ServiceCount"/>,
+    /// the percentiles, <see cref="MaxLatencyMs"/> and the histogram. Not the trace counts and
+    /// sparklines, which come from the trace summaries.
+    /// </summary>
+    public SpanReadDto SpanRead    { get; init; } = new();
+}
+
+/// <summary>
+/// What a window's span statistics vouch for — <see cref="TraceStatsRead"/> on the wire.
+/// </summary>
+public sealed class SpanReadDto
+{
+    /// <summary>Every span counted started in the window, and the whole window was read.</summary>
+    public bool  Exact         { get; init; }
+    /// <summary>How many of the spans counted may have started outside the window; 0 when none.</summary>
+    public long  OutsideAtMost { get; init; }
+    /// <summary>
+    /// The earliest and the latest a counted span may have started, in ms — the window itself, or
+    /// wider where a segment was counted whole across an edge; null where the provider cannot bound it.
+    /// </summary>
+    public long? CoveredFromMs { get; init; }
+    public long? CoveredToMs   { get; init; }
+    /// <summary>
+    /// Part of the window could not be read: spans there are missing from the counts, not estimated —
+    /// except a block an edge cuts whose spans would not read, which is counted whole from its
+    /// sidecar and is in <see cref="OutsideAtMost"/>.
+    /// </summary>
+    public bool  Unreadable    { get; init; }
+
+    public static SpanReadDto From(TraceStatsRead read) => new()
+    {
+        Exact         = read.Exact,
+        OutsideAtMost = read.OutsideAtMost,
+        CoveredFromMs = read.CoveredFromNano == long.MinValue ? null : Math.DivRem(read.CoveredFromNano, 1_000_000L, out long r1) - (r1 < 0 ? 1 : 0),
+        CoveredToMs   = read.CoveredToNano   == long.MaxValue ? null : Math.DivRem(read.CoveredToNano,   1_000_000L, out long r2) + (r2 > 0 ? 1 : 0),
+        Unreadable    = read.Unreadable,
+    };
 }
 
 /// <summary>The window's spans by duration: <see cref="HistogramBuckets"/>' 19 buckets, bounds in ms (the last bucket is open).</summary>

@@ -91,6 +91,19 @@ public sealed class ServiceSegmentStats
     public long   MinDurationNanos  { get; init; }
     public long   MaxDurationNanos  { get; init; }
 
-    /// <summary>20-bucket duration histogram (see <see cref="HistogramBuckets"/>).</summary>
+    /// <summary>Duration histogram, <see cref="HistogramBuckets.Count"/> buckets (see <see cref="HistogramBuckets"/>).</summary>
     public uint[] Buckets           { get; init; } = new uint[HistogramBuckets.Count];
+
+    /// <summary>
+    /// How many of <see cref="SpanCount"/> may have started outside the window asked for — spans of a
+    /// segment or block counted whole across a window edge. 0 when each was placed by its own start.
+    /// </summary>
+    public uint   OutsideAtMost     { get; init; }
+
+    /// <summary>
+    /// The sum of the durations counted, in nanoseconds; null when part of the count came from a
+    /// sidecar that carries no sums (written before they existed). 128-bit: a million spans of the
+    /// longest duration a span can carry do not fit in 64.
+    /// </summary>
+    public Int128? DurationSumNanos { get; init; }
 }
