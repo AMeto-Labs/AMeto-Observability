@@ -28,21 +28,28 @@ export const TRACEQL_KEYS: readonly string[] = [
   'service', 'name', 'kind', 'status', ...TRACEQL_TOKENS.filter(t => t.startsWith('.')),
 ];
 
-/** A text that ends in an odd run of backslashes: one, three, … after a character that is none. */
-const ODD_BACKSLASHES_AT_END = /(^|[^\\])(\\\\)*\\$/;
-
 /**
- * A text as a TraceQL string: in double quotes, or in single quotes or backticks when it holds a
- * double quote. The lexer keeps a backslash and the character after it as they are written — the
- * pair is in the value — so a quote the text does not hold is its only exact spelling. Null for a
- * text that holds all three, and for one that ends in an odd run of backslashes: the last one
- * would take the closing quote for its own, and the string would never close.
+ * A text as a TraceQL string, in the first of double quotes, single quotes and backticks that holds
+ * it exactly. The lexer keeps a backslash and the character after it as they are written — the pair
+ * is in the value — and ends the string at the first quote of its kind that is not such a character.
+ * So a quote holds a text none of whose quotes of that kind stands on its own — each is the
+ * character after a backslash — and that does not end in an odd run of backslashes: the last one
+ * would take the closing quote for its own, and the string would never close. Null for a text no
+ * quote holds.
  */
 export function tqlString(value: string): string | null {
-  if (ODD_BACKSLASHES_AT_END.test(value)) return null;
   for (const q of ['"', "'", '`'])
-    if (!value.includes(q)) return q + value + q;
+    if (holds(q, value)) return q + value + q;
   return null;
+}
+
+/** Whether the lexer, reading <code>value</code> after an opening <code>q</code>, reaches its end before a closing one. */
+function holds(q: string, value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '\\') { if (++i === value.length) return false; }
+    else if (value[i] === q) return false;
+  }
+  return true;
 }
 
 /** A span name as a TraceQL condition — <code>name = "…"</code>, its quotes as tqlString picks them. Null for a name no quote can hold. */

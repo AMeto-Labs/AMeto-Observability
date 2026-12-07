@@ -403,7 +403,7 @@ describe('the rule editor, for trace and metric rules', () => {
     // The button went with the old form: the focus is in the filter that replaced it.
     expect(document.activeElement).toBe(tqlInput(el));
     const d = ed.draft();
-    // The service has a double quote: TraceQL has no escapes, so it is quoted with another quote.
+    // The service has a double quote of its own, which would close a string in them: it is quoted with another quote.
     expect([d.legacyTrace, d.filter, d.measureKind, d.groupBy]).toEqual([false, `{ service = 'check"out' }`, 'P95', []]);
     expect(tqlInput(el)).not.toBeNull();
 
@@ -422,10 +422,29 @@ describe('the rule editor, for trace and metric rules', () => {
       fixture.detectChanges();
 
       expect(text(el.querySelector('.legacy-note'))).toContain(
-        'It stays in this form: no TraceQL string can hold this service\'s name — it holds all three kinds of quotes, or ends in an odd number of backslashes.');
+        'It stays in this form: no TraceQL string can hold this service\'s name — it holds all three kinds of quotes unescaped, or ends in an odd number of backslashes.');
       expect([...el.querySelectorAll('.legacy-note button')].some(b => b.textContent?.includes('Write it as TraceQL'))).toBe(false);
       ed.rewriteAsTraceQL();   // and asked anyway, writes no empty filter in its place
       expect([ed.draft().legacyTrace, ed.draft().service, ed.draft().filter]).toEqual([true, service, '']);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('writes a service of the old kind as the rule holds it and the server reads it: spaces, backslashes and escaped quotes kept', async () => {
+    for (const [service, filter] of [
+      // A backslash before a space keeps the space: trimmed, the backslash would end the name, and no string could hold it.
+      ['checkout\\ ', '{ service = "checkout\\ " }'],
+      // A service of spaces is that service: the server reads every service only for none.
+      [' ', '{ service = " " }'],
+      // All three kinds of quotes, every double one after a backslash: held in double quotes.
+      ['a\\"b\'c`d', '{ service = "a\\"b\'c`d" }'],
+    ]) {
+      const { fixture, ed, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, service } });
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(ed.serviceUnquotable()).toBe(false);
+      ed.rewriteAsTraceQL();
+      expect([ed.draft().legacyTrace, ed.draft().filter]).toEqual([false, filter]);
       TestBed.resetTestingModule();
     }
   });
@@ -626,6 +645,19 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(text(el.querySelector('.field-msg.ok'))).toContain('labels: route, env, pod');
     const chips = el.querySelector('div[role="group"][aria-label="Split by a label"]');
     expect([...chips!.querySelectorAll('button')].map(text)).toEqual(['route', 'env', 'pod']);
+  });
+
+  it('takes the metric spelled as the rule spells it when the store has seen it in two cases, else the first', async () => {
+    const twice: MetricCatalogDto[] = [
+      { name: 'http_latency', type: 'Histogram', unit: 'ms', labelKeys: ['route'], cardinality: 1, lastSeenMs: 0 },
+      { name: 'HTTP_LATENCY', type: 'Gauge',     unit: 's',  labelKeys: ['pod'],   cardinality: 1, lastSeenMs: 0 },
+    ];
+    const { fixture, ed } = setup({}, { from: 'metrics' }, { api: { getMetricCatalog: () => of(twice) } });
+    await fixture.whenStable();
+    for (const [metric, keys] of [['HTTP_LATENCY', ['pod']], ['http_latency', ['route']], ['Http_Latency', ['route']]] as const) {
+      ed.patch({ metric });
+      expect(ed.labelKeys()).toEqual(keys);
+    }
   });
 
   it('shows a stored metric rule\'s label filter as the Metrics page writes it', async () => {

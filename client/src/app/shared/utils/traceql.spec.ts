@@ -41,11 +41,18 @@ describe('a Traces filter as TraceQL', () => {
     expect(traceqlFromFilters({ ...none, service: 'web' }).inexactName).toBeNull();
   });
 
-  it('quotes a text with a quote it does not hold — the lexer has no escapes — and none for a text that holds all three', () => {
+  it('quotes a text with the first quote that holds it as the lexer reads it, and none for a text no quote holds', () => {
     expect(tqlString('plain')).toBe('"plain"');
     expect(tqlString('say "hi"')).toBe(`'say "hi"'`);
     expect(tqlString(`it's "x"`)).toBe('`it\'s "x"`');
     expect(tqlString('a"b\'c`d')).toBeNull();
+    // A quote after a backslash is the character the backslash keeps, in the value as written: it
+    // does not close the string — so a text whose every double quote follows one is held in them.
+    expect(tqlString('say \\"hi\\"')).toBe('"say \\"hi\\""');
+    expect(tqlString('a\\"b\'c`d')).toBe('"a\\"b\'c`d"');
+    expect(tqlString('a"b\\\'c`d')).toBe('\'a"b\\\'c`d\'');
+    // After two backslashes it is a quote of its own again: they are one pair.
+    expect(tqlString('a\\\\"b')).toBe(`'a\\\\"b'`);
     // A backslash keeps the character after it: inside a text it is the text's own; at its end it
     // takes the closing quote, and the string never closes — unless it is one of a pair.
     expect(tqlString('a\\b')).toBe('"a\\b"');

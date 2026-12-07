@@ -249,8 +249,8 @@ export class RuleEditorComponent implements MayLeave {
 
   /**
    * The metric named, as the store has seen it: its kind, series and label keys. Null for one it has
-   * not. Found in any case, as the engine finds a metric by its name — the spelling the catalog holds
-   * first, when it holds more than one.
+   * not. Found in any case, as the engine finds a metric by its name: the catalog's entry spelled as
+   * the rule spells it, when it holds one, else the first it holds in another case.
    */
   readonly metricInfo = computed(() => {
     const name = this.draft().metric.trim();
@@ -630,11 +630,11 @@ export class RuleEditorComponent implements MayLeave {
 
   /**
    * A rule of the old kind whose service no TraceQL string can hold (<code>tqlString</code>): it
-   * holds all three kinds of quotes, or ends in an odd run of backslashes. It stays in its own form —
-   * written as TraceQL, its filter would be empty, every service.
+   * holds all three kinds of quotes unescaped, or ends in an odd run of backslashes. It stays in its
+   * own form — written as TraceQL, its filter would be empty, every service.
    */
   readonly serviceUnquotable = computed(() => {
-    const service = this.draft().service.trim();
+    const service = this.draft().service;
     return !!service && tqlString(service) === null;
   });
 
@@ -644,12 +644,15 @@ export class RuleEditorComponent implements MayLeave {
    * — a window with no span has no duration or error rate then, where the old rule read 0; a count
    * is 0 either way. The button goes with the old form, and the focus to the filter that replaces it.
    * Nothing for a service no TraceQL string can hold (<code>serviceUnquotable</code>).
+   *
+   * <p>The service as the rule holds it and the server reads it: every service only when there is
+   * none, and the one named — spaces and all — otherwise. Trimmed, a service of spaces became every
+   * service, and one ending in a backslash and a space one no string could hold.</p>
    */
   rewriteAsTraceQL(): void {
     if (this.serviceUnquotable()) return;
     const d = this.draft();
-    const service = d.service.trim();
-    const quoted = service ? tqlString(service) : null;
+    const quoted = d.service ? tqlString(d.service) : null;
     this.patch({
       legacyTrace: false, filter: quoted ? `{ service = ${quoted} }` : '',
       measureKind: LEGACY_MEASURE[d.traceMetric] ?? 'Count', measureProperty: '', groupBy: [], perGroup: true,

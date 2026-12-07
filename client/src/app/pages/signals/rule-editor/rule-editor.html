@@ -153,7 +153,7 @@
           <p class="field-msg note legacy-note"><lucide-icon name="info" [size]="12" />
             <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, as it was saved.
               @if (serviceUnquotable()) { It stays in this form: no TraceQL string can hold this service's name — it holds all three
-                kinds of quotes, or ends in an odd number of backslashes. }
+                kinds of quotes unescaped, or ends in an odd number of backslashes. }
               @else if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups@if (draft().traceMetric !== 'SpanCount') {; a window with no span then has no value, where this rule reads 0}. }</span></p>
         } @else {
           <div class="fld">
