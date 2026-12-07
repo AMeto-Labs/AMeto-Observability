@@ -851,6 +851,131 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// The same old row, acknowledged before any check closed it — the store still loading, or
+    /// degraded, so no check ran — and the server restarted: the row is written back with the key
+    /// it was read with, so the restart knows it again, and the first check closes it once, "group
+    /// key shortened". Written with its cut key, it hashed to no id of its own: nothing restored it,
+    /// nothing closed the incident open under it, and the row stayed in the store for good.
+    /// </summary>
+    [Fact]
+    public async Task A_group_written_whole_and_acknowledged_before_its_first_check_is_still_closed_after_a_restart()
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 5);
+        var rule = Save(SplitRule("long-key-acked", 3));
+        string oldId = AlertGroup.IdOf(service);
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], AlertState.Firing, 5,
+                PendingSince: null, LastFiredAt: _t0, EvaluatedAt: _t0, FiringSince: _t0, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        Assert.True(upgraded.Acknowledge(rule.Id, "ops", oldId));
+        var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
+        Assert.Equal((oldId, service, "ops"), (row.GroupId, row.Key[0], row.AckedBy));
+
+        var restarted = NewEvaluator();
+        _more.Add(restarted);
+        var restored = Assert.Single(restarted.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((oldId, AlertState.Firing), (restored.Id, restored.State));
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var closed = Assert.Single(_sent.Where(e => e.State == AlertState.Ok).SelectMany(e => e.Groups));
+        Assert.Equal((oldId, "group key shortened"), (closed.Id, closed.Note));
+        string newId = AlertGroup.Of([service]).Id;
+        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+    }
+
+    /// <summary>
+    /// An old row of a group that was not firing — Ok, or Pending — closes nothing: no incident is
+    /// open under its id. The first check forgets it without a word, and the group goes on under
+    /// the id of its cut key.
+    /// </summary>
+    [Theory]
+    [InlineData(AlertState.Ok)]
+    [InlineData(AlertState.Pending)]
+    public async Task A_group_written_whole_that_was_not_firing_is_forgotten_without_a_word(AlertState state)
+    {
+        string service = "svc-" + new string('x', 300);
+        Write(_t0, service, 1);
+        var rule = Save(SplitRule("long-key-" + state, 3));
+        string oldId = AlertGroup.IdOf(service);
+        _persist.SaveGroupStates(rule.Id,
+        [
+            new AlertGroupStateRow(oldId, [service], state, 1,
+                PendingSince: state == AlertState.Pending ? _t0 : null, LastFiredAt: null, EvaluatedAt: _t0,
+                FiringSince: null, LastSeen: _t0),
+        ]);
+
+        var upgraded = NewEvaluator();
+        _more.Add(upgraded);
+        Assert.Equal(oldId, Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!).Id);
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Empty(_sent);
+        string newId = AlertGroup.Of([service]).Id;
+        var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
+        Assert.Equal((newId, AlertState.Ok), (group.Id, group.State));
+        Assert.Equal(new[] { newId }, _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id).Select(r => r.Row.GroupId));
+    }
+
+    /// <summary>
+    /// Two keys that name one group — a value over 256 characters, and one that is its cut form,
+    /// written as it is — are one group, as bad as the worse of them: a key written to match a cut
+    /// one cannot hide what the long one counts. The preview's reading holds the group once, at the
+    /// long value's 5; the check fires on it.
+    /// </summary>
+    [Fact]
+    public async Task Two_keys_that_name_one_group_are_one_group_at_the_worse_of_their_values()
+    {
+        string service = "svc-" + new string('x', 300);
+        string cut = AlertGroup.Shorten(service)!;
+        Write(_t0, service, 5);
+        Write(_t0.AddSeconds(1), cut, 1);
+        var rule = Save(SplitRule("two-keys", 3, b => b.Window = TimeSpan.FromHours(1)));
+
+        var preview = await _evaluator.PreviewReadingAsync(rule);
+        var only = Assert.Single(preview.Values);
+        Assert.Equal((AlertGroup.Of([service]).Id, 5d), (only.Group.Id, only.Value));
+        Assert.Equal(1, preview.GroupsFound);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var fired = Assert.Single(_sent);
+        Assert.Equal((AlertState.Firing, 5d), (fired.State, Assert.Single(fired.Groups).Value));
+    }
+
+    /// <summary>
+    /// A rule changed while a group fires, its keys kept and no <c>For</c>: one check closes the
+    /// group — "rule changed" — and opens it again under the same id, and hands both to the channels
+    /// as one, the resolve first. Each channel sends them in that order (AlertDispatcherTests), so
+    /// PagerDuty, which keys an incident by the rule's and the group's id, does not have the
+    /// incident the trigger opens closed by the resolve that came before it.
+    /// </summary>
+    [Fact]
+    public async Task A_check_that_resolves_a_group_and_fires_it_again_sends_both_as_one_the_resolve_first()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("changed", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        var batches = new ConcurrentQueue<IReadOnlyList<AlertFiredEvent>>();
+        _evaluator._onSendForTest = batches.Enqueue;
+
+        Save(SplitRule("changed", 3, b => b.Filter = "@l = 'Error' and @service = 'payments'"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        var batch = Assert.Single(batches);
+        Assert.Equal(new[] { AlertState.Ok, AlertState.Firing }, batch.Select(e => e.State));
+        var closed = Assert.Single(batch[0].Groups);
+        Assert.Equal(("payments", "rule changed"), (closed.Label, closed.Note));
+        Assert.Equal(closed.Id, Assert.Single(batch[1].Groups).Id);
+        Assert.Equal(AlertState.Firing, StateOf(rule).State);
+    }
+
+    /// <summary>
     /// A read that ran out of its budget is partial, and a partial count is a floor: it may keep a
     /// "≥" group firing, never resolve it. Here the second check reads nothing at all — every group
     /// absent, a 0 that would have resolved them — and the groups stay as they were.

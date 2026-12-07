@@ -158,6 +158,74 @@ public sealed class AlertDispatcherTests
         Assert.Contains("• " + label + " — 9\n", body.GetProperty("text").GetString()!.ReplaceLineEndings("\n"));
     }
 
+    /// <summary>
+    /// What one check sends reaches each channel in the order the check decided it: PagerDuty gets
+    /// a group's trigger only once the resolve before it has been answered — held here by the
+    /// handler until the test lets it go, not by a clock — while the webhook, a channel of its own,
+    /// gets both meanwhile: no channel waits for another.
+    /// </summary>
+    [Fact]
+    public async Task One_checks_notifications_reach_each_channel_in_order_and_no_channel_waits_for_another()
+    {
+        var rule = new AlertRule
+        {
+            Id = "split", Name = "Errors by path", Source = AlertSource.Log, Filter = "@l = 'Error'",
+            GroupBy = ["RequestPath"], PerGroup = true, Threshold = 3, Window = TimeSpan.FromMinutes(5),
+            Channels = [new PagerDutyChannel { RoutingKey = "rk" }, new WebhookChannel { Url = "https://hooks.invalid/x" }],
+        };
+        AlertGroupNotice Pay(string? note = null) => new() { Id = "g1", Key = ["/pay"], Label = "/pay", Value = 9, Note = note };
+        var resolve = new AlertFiredEvent { Rule = rule, State = AlertState.Ok,     Value = 9, At = DateTimeOffset.UtcNow, Groups = [Pay("rule changed")] };
+        var trigger = new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Pay()] };
+
+        var wire = new HeldResolve();
+        var dispatch = new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire).DispatchAsync([resolve, trigger]);
+
+        await wire.ResolveIn.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await wire.WebhookHasBoth.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { "resolve" }, wire.PagerDuty.ToArray());   // the trigger waits for the resolve's answer
+
+        wire.Release.SetResult();
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { "resolve", "trigger" }, wire.PagerDuty.ToArray());
+        Assert.True(wire.TriggerCameAfterTheResolvesAnswer);
+        Assert.Equal(new[] { "resolved", "firing" }, wire.Webhook.ToArray());
+    }
+
+    /// <summary>Holds PagerDuty's resolve until <see cref="Release"/>; answers everything else at once, 200.</summary>
+    private sealed class HeldResolve : HttpMessageHandler
+    {
+        public readonly TaskCompletionSource ResolveIn      = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource WebhookHasBoth = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Release        = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly ConcurrentQueue<string> PagerDuty   = new();
+        public readonly ConcurrentQueue<string> Webhook     = new();
+        public bool TriggerCameAfterTheResolvesAnswer { get; private set; }
+        private volatile bool _resolveAnswered;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement;
+            if (request.RequestUri!.Host == "events.pagerduty.com")
+            {
+                string action = body.GetProperty("event_action").GetString()!;
+                PagerDuty.Enqueue(action);
+                if (action == "resolve")
+                {
+                    ResolveIn.SetResult();
+                    await Release.Task;
+                    _resolveAnswered = true;
+                }
+                else TriggerCameAfterTheResolvesAnswer = _resolveAnswered;
+            }
+            else
+            {
+                Webhook.Enqueue(body.GetProperty("state").GetString()!);
+                if (Webhook.Count == 2) WebhookHasBoth.SetResult();
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
     /// <summary>Answers every request 200 and keeps its host and JSON body.</summary>
     private sealed class Recorder : HttpMessageHandler
     {

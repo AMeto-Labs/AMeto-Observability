@@ -8,7 +8,8 @@ namespace Ameto.Alerts;
 
 /// <summary>
 /// Dispatches an alert state-transition (firing or resolved) to every channel on the rule.
-/// Channels run concurrently; a channel failure is logged and does not affect the others.
+/// Channels run concurrently; a channel failure is logged and does not affect the others. What one
+/// check sends reaches each channel in the order the check decided it.
 /// </summary>
 public sealed class AlertDispatcher
 {
@@ -28,28 +29,58 @@ public sealed class AlertDispatcher
 
     public async Task DispatchAsync(AlertFiredEvent fired)
     {
+        LogEvent(fired);
+        await Task.WhenAll(fired.Rule.Channels.Where(ch => Takes(ch, fired)).Select(ch => DispatchOneAsync(ch, fired)));
+    }
+
+    /// <summary>
+    /// What one check of one rule sends, in the order it decided it — a resolve before a trigger,
+    /// then a re-send, then an escalation — sent to each channel one after another, in that order.
+    /// A receiver that keeps an incident by an id (PagerDuty's dedup key, a webhook's
+    /// <c>groups[].id</c>) must not get a group's trigger before the resolve that came first, or it
+    /// closes what fires; and a chat must not end on "resolved" for a group that fires. The channels
+    /// run side by side, as for one notification: a channel that does not answer holds back only
+    /// its own.
+    /// </summary>
+    /// <param name="events">One rule's: the channels are the first event's rule's.</param>
+    public async Task DispatchAsync(IReadOnlyList<AlertFiredEvent> events)
+    {
+        if (events.Count == 0) return;
+        foreach (var e in events) LogEvent(e);
+
+        var sends = new List<Task>();
+        foreach (var channel in events[0].Rule.Channels)
+        {
+            List<AlertFiredEvent>? mine = null;
+            foreach (var e in events)
+                if (Takes(channel, e)) (mine ??= []).Add(e);
+            if (mine is not null) sends.Add(SendInOrderAsync(channel, mine));
+        }
+        await Task.WhenAll(sends);
+    }
+
+    /// <summary>One channel's part of a check: each send waits for the one before it. A send logs its own failure and never throws.</summary>
+    private async Task SendInOrderAsync(AlertChannel channel, List<AlertFiredEvent> events)
+    {
+        foreach (var e in events) await DispatchOneAsync(channel, e);
+    }
+
+    private void LogEvent(AlertFiredEvent fired)
+    {
         bool resolved = fired.State == AlertState.Ok;
         _logger.Log(resolved && !fired.IsTest ? LogLevel.Information : LogLevel.Warning,
             "Alert {State}: [{Rule}] value={Value} threshold={Threshold} at {At:O}",
             fired.IsTest ? "TEST" : fired.IsEscalation ? "ESCALATED" : resolved ? "RESOLVED" : "FIRING",
             fired.Rule.Name, fired.Value, fired.Rule.EffectiveThreshold, fired.At);
-
-        await Task.WhenAll(SelectChannels(fired).Select(ch => DispatchOneAsync(ch, fired)));
     }
 
     /// <summary>
-    /// Routes an event to the right channels: a test hits every channel; otherwise a channel
-    /// must pass its severity gate, and the tier must match (escalation events → escalation-only
-    /// channels; the initial firing → non-escalation channels; a resolve → all matching channels).
+    /// Whether a channel takes an event: a test hits every channel; otherwise a channel must pass
+    /// its severity gate, and the tier must match (escalation events → escalation-only channels;
+    /// the initial firing → non-escalation channels; a resolve → all matching channels).
     /// </summary>
-    private static IEnumerable<AlertChannel> SelectChannels(AlertFiredEvent f)
-    {
-        if (f.IsTest) return f.Rule.Channels;
-        var sev = f.Rule.Severity;
-        if (f.State == AlertState.Ok)
-            return f.Rule.Channels.Where(c => SeverityAllows(c, sev));
-        return f.Rule.Channels.Where(c => c.EscalationOnly == f.IsEscalation && SeverityAllows(c, sev));
-    }
+    private static bool Takes(AlertChannel c, AlertFiredEvent f) =>
+        f.IsTest || SeverityAllows(c, f.Rule.Severity) && (f.State == AlertState.Ok || c.EscalationOnly == f.IsEscalation);
 
     private static bool SeverityAllows(AlertChannel c, AlertSeverity ruleSeverity) =>
         c.MinSeverity is null || ruleSeverity >= c.MinSeverity.Value;

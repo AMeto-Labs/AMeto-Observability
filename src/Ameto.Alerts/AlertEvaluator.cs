@@ -159,19 +159,20 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
             if (!folds.TryGetValue(ruleId, out var folded)) folds[ruleId] = folded = FoldedKeysOf(ruleId);
             var group = AlertGroup.Of(row.Key, folded);
-            bool retired = false;
+            IReadOnlyList<string?>? writtenKey = null;
             if (group.Id != row.GroupId)
             {
                 // A row written before a key's long part was cut: the reading names the group by
                 // another id now. It is kept under the id it was tracked by, for the first check to
-                // close (EvaluateGroups) — any other key that does not hash to its id is not ours to trust.
+                // close (EvaluateGroups), and with the key it was written with, for its row to keep —
+                // any other key that does not hash to its id is not ours to trust.
                 if (AlertGroup.WrittenWhole(row.Key, row.GroupId) is not { } before) continue;
                 group = before;
-                retired = true;
+                writtenKey = row.Key;
             }
             rg.Groups[group.Id] = new GroupState(group)
             {
-                Retired = retired,
+                WrittenKey = writtenKey,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,
@@ -450,6 +451,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (IsStopping) return;
             if (i > lastScan) slot.Release();   // no read after this one scans: the slot goes back
             if (!rule.Enabled) { _states.TryRemove(rule.Id, out _); DropGroupsOf(rule.Id); _skipped.TryRemove(rule.Id, out _); continue; }
+            // What this rule's check sends, kept in the order it is decided and sent as one (Send).
+            var outbox = new List<AlertFiredEvent>();
             try
             {
                 var reading = await ReadAsync(rule, now - rule.Window, now, slot, ct, preview: false);
@@ -506,12 +509,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
                 if (rule.IsPerGroup)
                 {
-                    CloseRuleState(rule, now);   // split now: the state it had as a whole is closed
-                    var (decided, undecided) = TransitionGroups(rule, reading, now);
+                    CloseRuleState(rule, now, outbox);   // split now: the state it had as a whole is closed
+                    var (decided, undecided) = TransitionGroups(rule, reading, now, outbox);
                     NoteChecked(rule, reading, decided > 0, now, undecided);
                     continue;
                 }
-                CloseGroupsOf(rule, now);   // no longer split: its groups are closed
+                CloseGroupsOf(rule, now, outbox);   // no longer split: its groups are closed
 
                 double value = ValueOf(rule, reading);
 
@@ -524,7 +527,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 NoteChecked(rule, reading, hasValue, now);
                 if (!hasValue) continue;
 
-                Transition(rule, value, now, reading.ReadNote);
+                Transition(rule, value, now, outbox, reading.ReadNote);
             }
             catch (OperationCanceledException) when (IsStopping)
             {
@@ -533,6 +536,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to evaluate alert rule {Rule}", rule.Id);
+            }
+            finally
+            {
+                Send(outbox);   // what was decided is sent, as each notice was the moment it was decided before
             }
         }
 
@@ -631,18 +638,19 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         PersistState(ruleId, st);
     }
 
+    /// <param name="outbox">What this check sends (<see cref="Send"/>).</param>
     /// <param name="readNote">The reading's <see cref="AlertReading.ReadNote"/>: said in what this check sends.</param>
-    private void Transition(AlertRule rule, double value, DateTimeOffset now, string? readNote = null)
+    private void Transition(AlertRule rule, double value, DateTimeOffset now, List<AlertFiredEvent> outbox, string? readNote = null)
     {
         var st = _states.GetOrAdd(rule.Id, _ => new MutableState());
         var o  = Step(rule, st, value, now, PreviousTick(now));
 
         // In the order the state machine has always acted in: a resolve, or a first notification;
         // then a re-send; then an escalation; then the write.
-        if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(rule, AlertState.Ok, value, now, readNote: readNote); }
-        if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(rule, AlertState.Firing, value, now, readNote: readNote); }
-        if (o.Renotify) Dispatch(rule, AlertState.Firing, value, now, readNote: readNote);
-        if (o.Escalate) Dispatch(rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
+        if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(outbox, rule, AlertState.Ok, value, now, readNote: readNote); }
+        if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote); }
+        if (o.Renotify) Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote);
+        if (o.Escalate) Dispatch(outbox, rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
 
         if (o.StateChanged) PersistState(rule.Id, st);
         else                PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
@@ -754,14 +762,35 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         st.PersistedEvaluatedAt = evaluated;
     }
 
-    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
+    private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
     {
         if (IsSilenced(rule.Id)) return;
         if (IsInMaintenance(rule, now)) return;
         var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
         _onDispatchForTest?.Invoke(fired);
-        _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
+        outbox.Add(fired);
     }
+
+    /// <summary>
+    /// Hands what one check of one rule decided to send to the channels as one, off the evaluating
+    /// thread: each channel gets it in the order it was decided — the rule's or its groups' close,
+    /// then resolves, first notifications, re-sends, escalations
+    /// (<see cref="AlertDispatcher.DispatchAsync(IReadOnlyList{AlertFiredEvent})"/>). Each went out on
+    /// its own before, so a resolve and a trigger of one group could reach a receiver either way round.
+    /// </summary>
+    private void Send(List<AlertFiredEvent> outbox)
+    {
+        if (outbox.Count == 0) return;
+        var batch = outbox.ToArray();
+        _onSendForTest?.Invoke(batch);
+        _ = Task.Run(() => _dispatcher.DispatchAsync(batch));
+    }
+
+    /// <summary>
+    /// Test seam: what one check of one rule hands to the channels as one (<see cref="Send"/>), on the
+    /// evaluating thread. Null in production.
+    /// </summary>
+    internal Action<IReadOnlyList<AlertFiredEvent>>? _onSendForTest;
 
     /// <summary>
     /// ONE notification for the groups of a rule that did the same thing at this check — fired,
@@ -770,7 +799,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them.
     /// </summary>
     private void DispatchGroups(
-        AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
+        List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
         int firing, int overLimit, bool escalation = false, string? readNote = null)
     {
         if (groups.Count == 0) return;
@@ -790,7 +819,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             ReadNote = readNote,
         };
         _onDispatchForTest?.Invoke(fired);
-        _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
+        outbox.Add(fired);
     }
 
     /// <summary>

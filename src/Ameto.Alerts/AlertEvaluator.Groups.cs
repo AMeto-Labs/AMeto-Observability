@@ -96,7 +96,7 @@ public sealed partial class AlertEvaluator
             values.Add(new AlertGroupValue(
                 AlertGroup.Of(row.Key),
                 row.Values.Length > 0 && row.Values[0] is { } v ? v : double.NaN));
-        SortWorstFirst(values, rule);
+        int merged = SortWorstFirst(values, rule);   // a group two keys name is found once
 
         if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason, sampled: false);
         return new AlertReading
@@ -105,12 +105,19 @@ public sealed partial class AlertEvaluator
             Partial       = result.Partial,
             PartialReason = result.PartialReason,
             Scanned       = result.Scanned,
-            GroupsFound   = result.GroupsFound,
+            GroupsFound   = result.GroupsFound - merged,
         };
     }
 
-    /// <summary>Worst first — the largest for a rule that fires above its threshold, the smallest below — and no value last.</summary>
-    private static void SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
+    /// <summary>
+    /// Worst first — the largest for a rule that fires above its threshold, the smallest below — and
+    /// no value last; and each group once, at its worst. Two keys can name one group: a value that is
+    /// itself the cut form of a longer one (<see cref="AlertGroup.Shorten"/>) names the group the
+    /// longer one does. The group is as bad as the worse of the two, so a key written to match a cut
+    /// one cannot bring a group's value down — and the check, the history and the preview each meet
+    /// the group once. Returns how many values that left out.
+    /// </summary>
+    private static int SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
     {
         bool above = rule.FiresAbove;
         values.Sort((a, b) =>
@@ -119,6 +126,9 @@ public sealed partial class AlertEvaluator
             if (na || nb) return na == nb ? 0 : na ? 1 : -1;
             return above ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value);
         });
+        if (values.Count < 2) return 0;
+        var seen = new HashSet<string>(values.Count, StringComparer.Ordinal);
+        return values.RemoveAll(v => !seen.Add(v.Group.Id));
     }
 
     /// <summary>
@@ -216,10 +226,18 @@ public sealed partial class AlertEvaluator
         public AlertGroup     Group { get; } = group;
         public MutableState   State { get; init; } = new();
         /// <summary>
-        /// Restored from a row written before a key's long part was cut (<see cref="AlertGroup.WrittenWhole"/>):
-        /// tracked under an id the reading no longer gives. The first check closes it.
+        /// For a group restored from a row written before a key's long part was cut
+        /// (<see cref="AlertGroup.WrittenWhole"/>), the key that row holds — whole, as it was written.
+        /// Its row is written again with this key, not the cut one <see cref="Group"/> shows — by an
+        /// acknowledgement before the first check, say: a row is known by its key and its id together,
+        /// and under the cut key a restart would find no group of that id to restore, and nothing
+        /// would close the incident open under it.
         /// </summary>
-        public bool           Retired { get; init; }
+        public IReadOnlyList<string?>? WrittenKey { get; init; }
+        /// <summary>
+        /// Tracked under an id the reading no longer gives (<see cref="WrittenKey"/>). The first check closes it.
+        /// </summary>
+        public bool           Retired => WrittenKey is not null;
         /// <summary>The last check whose window held the group.</summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
@@ -352,7 +370,10 @@ public sealed partial class AlertEvaluator
     /// stepped through the rule's own state machine, the notifications batched. Returns the groups
     /// the check had a value for, and the tracked groups a partial read left with none.
     /// </summary>
-    private (int Decided, int Undecided) TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now)
+    /// <param name="outbox">What this check sends, in this order (<see cref="Send"/>): the resolves
+    /// first, so a group resolved and fired again by one check — a rule changed, its keys kept, no
+    /// <c>For</c> — reaches each receiver closed before it is opened again.</param>
+    private (int Decided, int Undecided) TransitionGroups(AlertRule rule, AlertReading reading, DateTimeOffset now, List<AlertFiredEvent> outbox)
     {
         var rg = _groups.GetOrAdd(rule.Id, static _ => new RuleGroups());
         GroupStep step;
@@ -364,10 +385,10 @@ public sealed partial class AlertEvaluator
         foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
-        DispatchGroups(rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
-        DispatchGroups(rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
-        DispatchGroups(rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
-        DispatchGroups(rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
         return (step.Decided, step.Undecided);
     }
 
@@ -428,7 +449,7 @@ public sealed partial class AlertEvaluator
 
         bool isCount = rule.CountsEvents;
         var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
-        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;
+        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;   // each group once, at its worst (SortWorstFirst)
 
         foreach (var v in reading.Values)
         {
@@ -591,7 +612,7 @@ public sealed partial class AlertEvaluator
         st.PersistedEvaluatedAt is not { } last || now - last >= EvaluationPersistInterval || now < last;
 
     private static AlertGroupStateRow Row(GroupState gs) => new(
-        gs.Group.Id, gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
+        gs.Group.Id, gs.WrittenKey ?? gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
         gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated);
 
@@ -623,7 +644,7 @@ public sealed partial class AlertEvaluator
     /// changed" — in the history and at the receivers, so the incident opened under its id is
     /// closed where it was opened. Nothing to do for a rule that has none.
     /// </summary>
-    private void CloseGroupsOf(AlertRule rule, DateTimeOffset now)
+    private void CloseGroupsOf(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox)
     {
         if (!_groups.TryRemove(rule.Id, out var rg)) return;
         var closed = new List<AlertGroupNotice>();
@@ -632,20 +653,20 @@ public sealed partial class AlertEvaluator
                 if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, RuleChanged));
         _persist.DeleteGroupStates(rule.Id);
         foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
-        DispatchGroups(rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
+        DispatchGroups(outbox, rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
     }
 
     /// <summary>
     /// A rule now split by groups: the state it had as a whole goes — in memory and on disk, so
     /// undoing the split does not bring it back — and a firing one is resolved, "rule changed".
     /// </summary>
-    private void CloseRuleState(AlertRule rule, DateTimeOffset now)
+    private void CloseRuleState(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox)
     {
         if (!_states.TryRemove(rule.Id, out var st)) return;
         _persist.DeleteState(rule.Id);
         if (st.State != AlertState.Firing) return;
         Record(rule, AlertState.Ok, st.LastValue, now);
-        Dispatch(rule, AlertState.Ok, st.LastValue, now, note: RuleChanged);
+        Dispatch(outbox, rule, AlertState.Ok, st.LastValue, now, note: RuleChanged);
     }
 
     /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>

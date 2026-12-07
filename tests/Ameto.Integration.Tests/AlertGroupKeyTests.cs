@@ -25,6 +25,16 @@ public sealed class AlertGroupKeyTests
     }
 
     [Fact]
+    public void A_part_of_257_characters_is_cut()
+    {
+        string part = new('x', AlertGroup.MaxPartLength + 1);
+        string cut = AlertGroup.Of([part]).Parts[0]!;
+
+        Assert.Equal(219, cut.Length);
+        Assert.StartsWith(new string('x', AlertGroup.KeptPrefixLength) + "… #", cut, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void A_longer_part_keeps_its_first_200_characters_and_the_hash_of_the_whole_part()
     {
         var g = AlertGroup.Of(["checkout", Long]);
@@ -69,6 +79,15 @@ public sealed class AlertGroupKeyTests
 
         Assert.StartsWith(new string('a', AlertGroup.KeptPrefixLength - 1) + "… #", cut, StringComparison.Ordinal);
         Assert.DoesNotContain(cut, c => char.IsSurrogate(c));
+    }
+
+    [Fact]
+    public void A_surrogate_pair_that_ends_at_the_cut_is_kept_whole()
+    {
+        string part = new string('a', AlertGroup.KeptPrefixLength - 2) + "😀" + new string('b', 100);
+        string cut = AlertGroup.Of([part]).Parts[0]!;
+
+        Assert.StartsWith(new string('a', AlertGroup.KeptPrefixLength - 2) + "😀… #", cut, StringComparison.Ordinal);
     }
 
     [Fact]
