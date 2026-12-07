@@ -10,6 +10,7 @@ using Ameto.Tracing.Storage;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Client;
 
 namespace Ameto.Integration.Tests;
 
@@ -17,8 +18,10 @@ namespace Ameto.Integration.Tests;
 /// traces_search against the engine as it is asked, page by page: the service each page asks it
 /// to read — never one the profile does not see — and what the pager makes of the pages the engine
 /// cuts short: a page of spans that do not match, a call whose time runs out between two pages, an
-/// instant holding more spans than a page, a span written between two pages, and a trace whose
-/// matching spans lie far apart. Each test reads a window of its own, a few minutes from the others.
+/// instant holding more spans than a page, a span written between two pages, a trace whose
+/// matching spans lie far apart, one whose spans straddle two pages of the call after the one that
+/// sent it, one whose read the time budget cuts, and one a span written as it is read moves onto
+/// the next row's instant. Each test reads a window of its own, a few minutes from the others.
 /// </summary>
 public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixture<McpTraceScanTests.Host>
 {
@@ -41,7 +44,8 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
     /// <summary>
     /// The engine, with a record of every search asked of it — the service the engine reads
     /// through its index, as it takes it from the predicate, and the window of the page — and, for
-    /// one service, a wait before each page or a span written before one of them.
+    /// one service, a wait before each page or a span written before one of them; for one trace, a
+    /// wait in the middle of reading it whole, or a span written as it is read.
     /// </summary>
     public sealed class RecordingTraces : ITraceProvider
     {
@@ -50,6 +54,8 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         private readonly ConcurrentQueue<Asked> _asked = new();
         private readonly ConcurrentDictionary<string, TimeSpan> _waits = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, (int Page, Action<DateTimeOffset> Write)> _before = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<TraceId, TimeSpan> _slowReads = new();
+        private readonly ConcurrentDictionary<TraceId, Action> _onRead = new();
         private ITraceProvider _inner = null!;
 
         internal RecordingTraces Over(ITraceProvider inner)
@@ -71,10 +77,29 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         /// </summary>
         public void Before(string service, int page, Action<DateTimeOffset> write) => _before[service] = (page, write);
 
+        /// <summary>
+        /// Each read of <paramref name="trace"/> by id waits <paramref name="wait"/> after its first
+        /// span, so that a budget can run out with a part of the trace read; zero undoes it.
+        /// </summary>
+        public void SlowRead(TraceId trace, TimeSpan wait) => _slowReads[trace] = wait;
+
+        /// <summary>Runs <paramref name="write"/> once, as <paramref name="trace"/> is next read by id, before the read.</summary>
+        public void OnRead(TraceId trace, Action write) => _onRead[trace] = write;
+
         public QueryAvailability Availability => _inner.Availability;
 
-        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) =>
-            _inner.GetTraceAsync(traceId, ct);
+        public async IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            if (_onRead.TryRemove(traceId, out var write)) write();
+            _slowReads.TryGetValue(traceId, out var wait);
+            bool first = true;
+            await foreach (var span in _inner.GetTraceAsync(traceId, ct))
+            {
+                yield return span;
+                if (first && wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+                first = false;
+            }
+        }
 
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
             DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
@@ -113,6 +138,34 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
 
     private static List<string> Refs(string answer) =>
         [.. Regex.Matches(answer, "^([0-9a-f]{32}) ", RegexOptions.Multiline).Select(static m => m.Groups[1].Value)];
+
+    /// <summary>The lines of the rows: a ref, then the row's cells.</summary>
+    private static IEnumerable<string> Rows(string answer) =>
+        answer.Split('\n').Where(static l => Regex.IsMatch(l, "^[0-9a-f]{32} "));
+
+    /// <summary>
+    /// Calls traces_search with <paramref name="args"/> and then with each cursor it hands on,
+    /// until an answer has none, at most <paramref name="calls"/> times; every answer is checked
+    /// by <paramref name="each"/>. The answers in order.
+    /// </summary>
+    private static async Task<List<string>> ReadOutAsync(
+        McpClient client, (string Key, object? Value)[] args, Action<string> each, int calls = 6)
+    {
+        var answers = new List<string>();
+        string? cursor = null;
+        for (int call = 0; call < calls; call++)
+        {
+            var (page, error) = await McpTraceTesting.Call(client, "traces_search", cursor is null ? args : [.. args, ("cursor", cursor)]);
+            Assert.False(error, page);
+            each(page);
+            answers.Add(page);
+            var more = Regex.Match(page, @"cursor=(\S+)");
+            if (!more.Success) return answers;
+            cursor = more.Groups[1].Value;
+        }
+        Assert.Fail($"still a cursor after {calls} calls");
+        return answers;
+    }
 
     // ── The service a page is read through ────────────────────────────────────
 
@@ -352,35 +405,177 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.Equal(spans.Select(static s => s.Trace.ToString()).Reverse(), shown);
     }
 
+    // ── One trace, one row ────────────────────────────────────────────────────
+
     [Fact]
-    public async Task TheSameTrace_ComesAgainFurtherOn_WhenItsSpansLieFarApart()
+    public async Task ATraceWhoseMatchingSpansLieFarApart_ComesOnce_AsOneRowOfThemAll()
     {
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(70));
-        // One trace with a matching span at each end of 550 spans that do not match: no page of
-        // 500 spans holds both. A row is made of the matching spans a page read.
+        // A trace with a matching span at each end of 550 spans that do not match — its root at
+        // t0, a failed child 600 ms later — under a one-span match: no page of 500 spans holds both
+        // of the trace's, and the first page meets the trace by its child alone. Another one-span
+        // match lies between the two, under that first page; and one more matching span of the
+        // trace lies outside the window, which is not the search's.
         var trace = McpTraceTesting.NewTraceId();
+        var root  = McpTraceTesting.NewSpanId();
         McpTraceTesting.Write(host,
-            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0),
-            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0 + 600 * Ms));
+            new McpTraceTesting.Span(trace, root, service, "match", t0) { Duration = 700 * Ms },
+            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0 + 600 * Ms)
+            {
+                Parent = root, Status = SpanStatusCode.Error,
+            },
+            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0 - 90_000 * Ms) { Parent = root });
+        var top     = One(service, "match", t0 + 700 * Ms);
+        var between = One(service, "match", t0 + 30 * Ms);
+        McpTraceTesting.Write(host, top, between);
         McpTraceTesting.Write(host, Noise(service, t0 + 10 * Ms, 550));
 
         var (_, key) = await McpTraceTesting.ProfileAsync(admin, "far apart", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
-        // The tool says so before it is called, and each answer with rows says it again.
         var tool = Assert.Single(await client.ListToolsAsync(), static t => t.Name == "traces_search");
-        Assert.Contains("can come again further on, with the same ref", tool.Description);
-        var (first, firstError) = await McpTraceTesting.Call(client, "traces_search", Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 1)));
-        Assert.False(firstError, first);
-        Assert.Equal([trace.ToString()], Refs(first));
-        Assert.Contains("can come again further on, with the same ref", first);
-        string cursor = Regex.Match(first, @"cursor=(\S+)").Groups[1].Value;
+        Assert.Contains("Each trace is one row", tool.Description);
+        Assert.DoesNotContain("come again", tool.Description);
 
-        var (again, againError) = await McpTraceTesting.Call(client, "traces_search", Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 1), ("cursor", cursor)));
-        Assert.False(againError, again);
-        Assert.Equal([trace.ToString()], Refs(again));
-        Assert.Contains(McpTraceTesting.Stamp(t0), again);
+        // A row a call: the match above, the one between, then the trace — once, and whole: its
+        // root's start, name and duration, both its spans in the window, its child's error. It
+        // stands at its earliest span in the window, at t0, so it comes after the one between.
+        var answers = await ReadOutAsync(client, Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 1)), static answer =>
+        {
+            Assert.DoesNotContain("come again", answer);
+            Assert.DoesNotContain("note:", answer);
+        });
+        List<string> shown = [.. answers.SelectMany(Refs)];
+        Assert.Equal([top.Trace.ToString(), between.Trace.ToString(), trace.ToString()], shown);
+        Assert.EndsWith("\nend of results\n", answers[^1]);
+        string row = Assert.Single(Rows(answers[^1]));
+        Assert.Matches($@"^{trace}\s+{Regex.Escape(McpTraceTesting.Stamp(t0))}\s+700 ms\s+{service}\s+match\s+ERROR\s+2\s+{service}$", row);
+    }
+
+    [Fact]
+    public async Task ATraceAnEarlierCallSent_WhoseSpansStraddleTwoPagesOfTheNext_IsNotSentAgain_NorSaidToBePassedOver()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(90));
+        // Two milliseconds, each with a one-span match a quarter past it and a span of trace T half
+        // past it: T's root in the upper one, over U; T's child in the lower one, over V. 600 spans
+        // that do not match lie under them, so every page is cut by the spans it reads.
+        var u = One(service, "match", t0 + 10 * Ms + Ms / 4);
+        var v = One(service, "match", t0 + 5 * Ms + Ms / 4);
+        var trace = McpTraceTesting.NewTraceId();
+        var root  = McpTraceTesting.NewSpanId();
+        McpTraceTesting.Write(host, u, v,
+            new McpTraceTesting.Span(trace, root, service, "match", t0 + 10 * Ms + Ms / 2),
+            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0 + 5 * Ms + Ms / 2) { Parent = root });
+        McpTraceTesting.Write(host, Noise(service, t0 - 595 * Ms, 600));
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "straddling", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        // Two rows a call. A page that goes on from a cursor is asked up to the millisecond above
+        // it, so the second call reads again a band the first one read, and T's spans lie in two
+        // such bands: when a row was the spans a page read, the second call's second page met T by
+        // its child alone, below the cursor, and said a trace the first call had sent was passed
+        // over. T is placed by its earliest span, and no page of any call places it elsewhere.
+        var answers = await ReadOutAsync(client, Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 2)),
+            static answer => Assert.DoesNotContain("passed over", answer));
+        List<string> shown = [.. answers.SelectMany(Refs)];
+        Assert.Equal([u.Trace.ToString(), trace.ToString(), v.Trace.ToString()], shown);
+        Assert.EndsWith("\nend of results\n", answers[^1]);
+        string row = Assert.Single(answers.SelectMany(Rows), l => l.StartsWith(trace.ToString(), StringComparison.Ordinal));
+        Assert.Matches($@"^{trace}\s+{Regex.Escape(McpTraceTesting.Stamp(t0 + 10 * Ms))}\s+10 ms\s+{service}\s+match\s+ok\s+2\s+{service}$", row);
+    }
+
+    [Fact]
+    public async Task MoreTracesAtOneInstantThanACursorOnceNamed_AreReadThrough_EachOnce()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(110));
+        // 45 one-span traces that start at one nanosecond, 20 a call: a cursor that named the
+        // traces sent at its instant could name 32, and passed over the rest. One that names the
+        // last trace sent there — the traces of an instant go out by id — reads through any number.
+        McpTraceTesting.Span[] spans = [.. Enumerable.Range(0, 45).Select(_ => One(service, "instant", t0 + Ms / 2))];
+        McpTraceTesting.Write(host, spans);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "one instant, many traces", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var answers = await ReadOutAsync(client, Around(t0, ("limit", 20)), static answer => Assert.DoesNotContain("passed over", answer));
+        Assert.Equal(3, answers.Count);
+        List<string> shown = [.. answers.SelectMany(Refs)];
+        Assert.Equal(spans.Select(static s => s.Trace.ToString()).OrderDescending(StringComparer.Ordinal), shown);
+        Assert.EndsWith("\nend of results\n", answers[^1]);
+    }
+
+    [Fact]
+    public async Task ATraceASpanWrittenAsItIsReadMovesOntoTheNextRowsInstant_GoesAfterTheHigherIdThere_AndNoTraceIsLost()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(120));
+        // C at t0, and A 5 ms above it, of the lower trace id. As the page that meets both reads A
+        // whole, a span of A is written at t0: A then stands at C's instant, which the page gives as
+        // the next row's start. A row sent as soon as it stood as high as the next row would send A
+        // first — and the cursor, at t0 naming A, would take C, of the higher id, as sent: C would
+        // be passed over without a word.
+        var one = McpTraceTesting.NewTraceId();
+        var two = McpTraceTesting.NewTraceId();
+        var (a, c) = string.CompareOrdinal(one.ToString(), two.ToString()) < 0 ? (one, two) : (two, one);
+        McpTraceTesting.Write(host,
+            new McpTraceTesting.Span(a, McpTraceTesting.NewSpanId(), service, "match", t0 + 5 * Ms),
+            new McpTraceTesting.Span(c, McpTraceTesting.NewSpanId(), service, "match", t0));
+        host.Engine.OnRead(a, () => McpTraceTesting.Write(host, new McpTraceTesting.Span(a, McpTraceTesting.NewSpanId(), service, "match", t0)));
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "moved as it is read", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        // A row a call: of the one instant, C first, then A. Were the span not seen, A would stand
+        // 5 ms higher and come first: the order shows the read met it.
+        var answers = await ReadOutAsync(client, Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 1)),
+            static answer => Assert.DoesNotContain("passed over", answer));
+        List<string> shown = [.. answers.SelectMany(Refs)];
+        Assert.Equal([c.ToString(), a.ToString()], shown);
+        Assert.EndsWith("\nend of results\n", answers[^1]);
+    }
+
+    [Fact]
+    public async Task ATraceWhoseReadTheBudgetCuts_IsNotSentInPart_AndTheNextCallSendsItWhole()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(100));
+        // A one-span match, and under it a trace of two matching spans whose read by id stalls
+        // after its first span, past the 3 s the call has.
+        var above = One(service, "match", t0 + 20 * Ms);
+        var trace = McpTraceTesting.NewTraceId();
+        var root  = McpTraceTesting.NewSpanId();
+        McpTraceTesting.Write(host, above,
+            new McpTraceTesting.Span(trace, root, service, "match", t0),
+            new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "match", t0 + 10 * Ms) { Parent = root });
+        host.Engine.SlowRead(trace, TimeSpan.FromSeconds(30));
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "cut read", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(t0, ("filter", "{ name = \"match\" }"));
+        var (first, firstError) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(firstError, first);
+        // The row sent before the read began, and a cursor after it; of the trace, nothing.
+        Assert.Contains("note: the search ran out of its time budget", first);
+        Assert.Equal([above.Trace.ToString()], Refs(first));
+        Assert.DoesNotContain(trace.ToString(), first);
+        string cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n$").Groups[1].Value;
+        Assert.NotEmpty(cursor);
+
+        host.Engine.SlowRead(trace, TimeSpan.Zero);
+        var (next, nextError) = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", cursor)]);
+        Assert.False(nextError, next);
+        Assert.Equal([trace.ToString()], Refs(next));
+        Assert.Matches($@"(?m)^{trace}\s+{Regex.Escape(McpTraceTesting.Stamp(t0))}\s+10 ms\s+{service}\s+match\s+ok\s+2\s+{service}$", next);
+        Assert.EndsWith("\nend of results\n", next);
     }
 }

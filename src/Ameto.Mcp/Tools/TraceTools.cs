@@ -237,8 +237,9 @@ internal sealed class TraceTools
         int used  = EventTable.HeaderCost;
         int shown = 0;
         bool trimmed = false;
-        foreach (var row in found.Rows)
+        foreach (var hit in found.Rows)
         {
+            var row = hit.Row;
             var own = new MaskStats();
             string?[] cells =
             [
@@ -262,7 +263,7 @@ internal sealed class TraceTools
 
         // Where the next call goes on from: after the last row sent. A row the budget cut is not
         // sent, and the cursor stands above it.
-        string? next = trimmed ? TraceCursor.After(found.Rows, shown, found.Skipped, found.Unreadable, resume)
+        string? next = trimmed ? TraceCursor.After(found.Rows, shown, found.Skipped, found.Unreadable)
                      : found.Next;
 
         bool timedOut = call.TimedOut();
@@ -283,10 +284,10 @@ internal sealed class TraceTools
         {
             sb.Append('\n');
             EventTable.WriteGrid(sb, ["ref", "start (UTC)", "duration", "service", "name", "status", "spans", "services"], grid);
-            // A row is made of the matching spans one page of the scan read, not of the whole trace.
-            sb.Append("(ref is the trace id for traces_get; start, duration, service and name are those of the trace's first matching span " +
-                      "among the spans read, and spans counts the matching spans read: a trace whose matching spans lie far apart in time " +
-                      "can come again further on, with the same ref)\n");
+            // A row is the whole trace: every span of it in the window that the filter matches.
+            sb.Append("(ref is the trace id for traces_get. Each trace is one row, made of all its spans in the window that the filter matches: " +
+                      "spans counts them, services names their services, and start, duration, service and name are the root span's, " +
+                      "or the earliest one's when the root does not match. Rows go newest first by that earliest span.)\n");
         }
 
         sb.Append('\n');
@@ -314,23 +315,44 @@ internal sealed class TraceTools
     }
 
     /// <summary>What a search's pages came to: the rows in order, and where the next call goes on from.</summary>
-    private sealed record Found(List<TraceRowDto> Rows, string? Next, bool Skipped, bool Unreadable, bool Stalled);
+    private sealed record Found(List<Hit> Rows, string? Next, bool Skipped, bool Unreadable, bool Stalled);
+
+    /// <summary>
+    /// A trace as a search shows it: one row made of every span of it in the window that the
+    /// predicate matches — read whole, by id, so that the row is the same whichever page meets the
+    /// trace — and <see cref="Place"/>, the start of the earliest of them: where in the window the
+    /// trace stands, which is what rows are ordered by and what the cursor counts by.
+    /// </summary>
+    internal sealed record Hit(TraceRowDto Row, long Place);
 
     /// <summary>
     /// Pages backwards through the window from <paramref name="resume"/> until <paramref name="limit"/>
-    /// rows are found, the window is read out, or the budget runs out — the pager of the TraceQL
-    /// stream (<c>TraceQueryEndpointMapper.StreamTracePagesAsync</c>), whose reasons hold here word
-    /// for word:
+    /// traces are sent, the window is read out, or the budget runs out. Each trace is sent once, as
+    /// one row, in the order of its place (<see cref="Hit"/>), newest first, and the traces of one
+    /// place by trace id, highest first.
     /// <list type="bullet">
-    /// <item>a short page — or an empty one — is not the end; a page that is not <c>Capped</c> is;</item>
-    /// <item>the cursor is a nanosecond, and the millisecond it rounds UP to is only how a page is
-    /// asked: rows above the cursor are the overlap, and are not sent again. One of them that no
-    /// page sent — a row this call did not send, in a band this call read itself — will never be
-    /// sent, and is said to be passed over, as the stream says it. On a call's first page the band
-    /// above the cursor is the earlier call's, which sent what it sent, and nothing is told;</item>
-    /// <item>the cursor is the oldest row a page returned; the scan floor is the cursor only of a
-    /// page with no row to go on from, and a cursor that drops below a page's floor has passed
-    /// over a band nobody read — said, and kept said across calls.</item>
+    /// <item>A page of the executor is the set of traces it met, not rows to send: it groups only
+    /// the spans it read. Each trace it meets is read whole (<see cref="ReadWholeAsync"/>), once a
+    /// call.</item>
+    /// <item>A page settles its window down to its floor (<see cref="TraceQueryPage.ScanFloorNano"/>,
+    /// an exclusive bound): a trace placed above the floor has its earliest matching span inside
+    /// that band, so the page met it — every trace of that place did — and it is sent from this
+    /// page. A trace placed at the floor or below it waits for the page whose band reaches its
+    /// place, which meets it, since the span at its place matches. The executor's own cut keeps the
+    /// groups whose earliest span on the page is highest and raises the floor to the last one kept,
+    /// so a trace it drops is placed at the floor or below it.</item>
+    /// <item>The boundary: every trace placed above it was sent — by this call, or by the calls
+    /// before it whose cursor this one goes on from — and of those placed at exactly it, the ones
+    /// whose id is the last one sent there or higher. It moves to a row's place and id as the row is
+    /// sent, and to the floor once a page is done; it is the cursor a call hands on, however many
+    /// traces share its instant. A row is sent only when nothing still to come is placed as high:
+    /// a group the executor gives is placed no higher than its row starts, and the executor gives
+    /// its rows by their earliest span on the page, highest first — so the traces of one place are
+    /// all at hand when the first of them is sent.</item>
+    /// <item>A trace a page meets above the boundary that no call sent arrived, or moved, after its
+    /// band was read — a span written between two pages — and is said to be passed over.</item>
+    /// <item>Out of time, the call ends where the boundary stands: a trace whose read was cut is not
+    /// sent, so no row is ever made of a part of its trace.</item>
     /// </list>
     /// </summary>
     private async Task<Found> PageAsync(
@@ -341,26 +363,22 @@ internal sealed class TraceTools
         long toNano   = to.ToUnixTimeMilliseconds() * 1_000_000L;
 
         // A cursor above the window — one from a call whose window ended later — reads from the
-        // window's top: what lies above it was not asked for.
-        long startNano  = Math.Min(resume.Nano ?? toNano, toNano);
-        long cursorNano = startNano;
-        var  boundary   = resume.Ids;         // traces an earlier call sent at exactly the cursor
-        bool skipped    = resume.Skipped, unreadable = resume.Unreadable, stalled = false;
-        int  pageSize   = Math.Clamp(limit + 10, 50, 200);
+        // window's top: what lies above it was not asked for, and the trace it names is not here.
+        var start = resume.Nano is { } nano && nano <= toNano ? new TraceCursor.Mark(nano, resume.Last) : new TraceCursor.Mark(toNano, null);
 
-        var rows = new List<TraceRowDto>(limit);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        if (cursorNano < fromNano) return Done();
+        var  boundary = start;
+        bool skipped = resume.Skipped, unreadable = resume.Unreadable, stalled = false;
+        int  pageSize = Math.Clamp(limit + 10, 50, 200);
 
-        // A row no earlier call sent: each sent its rows at or above the cursor it handed on, and
-        // named those at exactly it. On a call's first page no row above the cursor is one.
-        bool NoEarlierCallSent(TraceRowDto row) =>
-            row.StartTimeUnixNano < startNano || (row.StartTimeUnixNano == startNano && !resume.Ids.Contains(row.TraceId));
+        var rows  = new List<Hit>(limit);
+        var sent  = new HashSet<string>(StringComparer.Ordinal);
+        var whole = new Dictionary<string, Hit?>(StringComparer.Ordinal);   // the traces this call read whole
+        if (boundary.Nano < fromNano) return Done();
 
         while (true)
         {
-            if (call.TimedOut() || ct.IsCancellationRequested) break;
-            if (!TryCeilToMillisecond(cursorNano, out var pageTo)) { stalled = true; return Done(); }
+            if (call.TimedOut() || ct.IsCancellationRequested) return OutOfTime();
+            if (!TryCeilToMillisecond(boundary.Nano, out var pageTo)) { stalled = true; return Done(); }
 
             TraceQueryPage page;
             try
@@ -369,72 +387,134 @@ internal sealed class TraceTools
             }
             catch (OperationCanceledException) when (call.TimedOut())
             {
-                break;
+                return OutOfTime();
             }
             unreadable |= page.Unreadable;
 
-            long oldestReturned = long.MaxValue;
-            bool moreInPage = false;
-            foreach (var row in page.Rows)
+            long floor = page.Capped ? page.ScanFloorNano : long.MinValue;
+            var  above = boundary;                         // the boundary as the page began
+            var  ready = new List<Hit>();                  // met, placed above the floor and below the boundary, not sent
+
+            for (int i = 0; i < page.Rows.Count; i++)
             {
-                if (row.StartTimeUnixNano < oldestReturned) oldestReturned = row.StartTimeUnixNano;
-                if (row.StartTimeUnixNano > cursorNano)
+                string id = page.Rows[i].TraceId;
+                if (!whole.TryGetValue(id, out var hit) && TraceId.TryParseHex(id, out var traceId))
                 {
-                    // The overlap: sent already, or by nobody — a row of a band this call read
-                    // itself that it did not send (a span written between two pages) is passed over.
-                    if (!seen.Contains(row.TraceId) && NoEarlierCallSent(row)) skipped = true;
-                    continue;
+                    try
+                    {
+                        hit = await ReadWholeAsync(traceId, predicate, fromNano, toNano, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (call.TimedOut())
+                    {
+                        return OutOfTime();
+                    }
+                    whole[id] = hit;
                 }
-                if (row.StartTimeUnixNano == cursorNano && boundary.Contains(row.TraceId)) continue;  // sent by an earlier call
-                if (seen.Contains(row.TraceId)) continue;
-                if (rows.Count >= limit) { moreInPage = true; continue; }
-                seen.Add(row.TraceId);
-                rows.Add(row);
+
+                // No hit: none of its spans matches any more — the store changed under the search.
+                if (hit is not null && !sent.Contains(id))
+                {
+                    if (above.Covers(hit))
+                    {
+                        // At or above the boundary: sent by an earlier call — or by nobody, when it
+                        // came after this call read its band.
+                        if (!start.Covers(hit)) skipped = true;
+                    }
+                    else if (hit.Place > floor)
+                    {
+                        ready.Add(hit);
+                    }
+                }
+
+                // Nothing still to come on this page is placed above the next row's start, nor as
+                // high: a trace placed there is sent with every other trace of its place.
+                long next = i + 1 < page.Rows.Count ? page.Rows[i + 1].StartTimeUnixNano : long.MinValue;
+                while (Newest(ready, next) is { } send)
+                {
+                    rows.Add(send);
+                    sent.Add(send.Row.TraceId);
+                    boundary = new TraceCursor.Mark(send.Place, send.Row.TraceId);
+                    if (rows.Count == limit)
+                        return ready.Count > 0 || i + 1 < page.Rows.Count || page.Capped ? WithCursor() : Done();
+                }
             }
 
-            if (rows.Count >= limit)
-            {
-                // Enough. The next call goes on below the oldest row sent — unless nothing is
-                // left: no row of this page held back, and the page read its window out.
-                if (!moreInPage && !page.Capped) return Done();
-                long oldestSent = MinStart(rows);
-                bool passedOver = skipped || page.ScanFloorNano > oldestSent;
-                return new Found(rows, TraceCursor.At(oldestSent, rows, rows.Count, passedOver, unreadable, resume), passedOver, unreadable, stalled);
-            }
-
+            // Every trace placed above the floor is sent now.
             if (!page.Capped) return Done();
-
-            long nextNano = oldestReturned;
-            if (page.Rows.Count == 0 || nextNano >= cursorNano)
-            {
-                if (page.ScanFloorNano >= cursorNano) { stalled = true; return Done(); }
-                nextNano = page.ScanFloorNano;
-            }
-            else if (nextNano < page.ScanFloorNano)
-            {
-                skipped = true;
-            }
-            if (nextNano <= fromNano) return Done();
-
-            cursorNano = nextNano;
-            boundary   = seen;
+            if (floor >= above.Nano) { stalled = true; return Done(); }
+            boundary = new TraceCursor.Mark(floor, null);
         }
 
-        // Out of time. A cursor only when the call moved, so a window that cannot be read in one
-        // budget is not offered for ever; it stands where the reading stopped, and names the
-        // traces this call sent at exactly that instant.
-        string? next = rows.Count == 0 && cursorNano == startNano ? null
-                     : TraceCursor.At(cursorNano, rows, rows.Count, skipped, unreadable, resume);
-        return new Found(rows, next, skipped, unreadable, stalled);
-
         Found Done() => new(rows, null, skipped, unreadable, stalled);
+
+        Found WithCursor() => new(rows, TraceCursor.Format(boundary, skipped, unreadable), skipped, unreadable, stalled);
+
+        // A cursor only when the call moved, so that a window that cannot be read in one budget is
+        // not offered for ever.
+        Found OutOfTime() => boundary == start ? Done() : WithCursor();
     }
 
-    private static long MinStart(List<TraceRowDto> rows)
+    /// <summary>
+    /// The newest of <paramref name="ready"/> placed above <paramref name="bound"/>, taken out of it;
+    /// null when none is. Of one place, the highest trace id: the order the cursor counts by.
+    /// </summary>
+    private static Hit? Newest(List<Hit> ready, long bound)
     {
-        long min = long.MaxValue;
-        foreach (var row in rows) if (row.StartTimeUnixNano < min) min = row.StartTimeUnixNano;
-        return min;
+        int best = -1;
+        for (int i = 0; i < ready.Count; i++)
+            if (ready[i].Place > bound && (best < 0 || TraceCursor.Before(ready[i], ready[best]))) best = i;
+        if (best < 0) return null;
+        var hit = ready[best];
+        ready.RemoveAt(best);
+        return hit;
+    }
+
+    /// <summary>
+    /// One trace as a search row: of its spans in the window, those the predicate matches — the
+    /// profile's scope among its terms — read whole, by id. The row is the root's when the root is
+    /// among them, else the earliest one's; it counts them all and names their services; its place
+    /// is the earliest one's start. Null when none matches: the span a page met has gone since.
+    ///
+    /// <para>Every span of the trace is read, however many: the engine hands a trace over whole,
+    /// sorted by start, so the row and the place are the same on every page and in every call. A
+    /// read the time budget cuts throws, and the trace is not sent.</para>
+    /// </summary>
+    private async Task<Hit?> ReadWholeAsync(TraceId traceId, SpanPredicate predicate, long fromNano, long toNano, CancellationToken ct)
+    {
+        SpanRecord? earliest = null, root = null;
+        int  count = 0;
+        bool error = false;
+        var  services = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        await foreach (var span in _traces!.GetTraceAsync(traceId, ct).ConfigureAwait(false))
+        {
+            if (span.StartTimeUnixNano < fromNano || span.StartTimeUnixNano > toNano) continue;
+            // Only a true match, as in the executor: a span that cannot answer is not one.
+            if (predicate.Evaluate(span) != true) continue;
+            count++;
+            if (span.Status == SpanStatusCode.Error) error = true;
+            services.Add(span.ServiceName);
+            if (earliest is null || Before(span, earliest)) earliest = span;
+            if (span.ParentSpanId.IsEmpty && (root is null || Before(span, root))) root = span;
+        }
+        if (earliest is null) return null;
+
+        var shown = root ?? earliest;
+        return new Hit(new TraceRowDto
+        {
+            TraceId           = shown.TraceId.ToString(),
+            SpanId            = shown.SpanId.ToString(),
+            Name              = shown.Name,
+            ServiceName       = shown.ServiceName,
+            Services          = [.. services],
+            Status            = error ? "Error" : shown.Status.ToString(),
+            StartTimeUnixNano = shown.StartTimeUnixNano,
+            DurationNanos     = shown.DurationNanos,
+            SpanCount         = count,
+        }, earliest.StartTimeUnixNano);
+
+        static bool Before(SpanRecord a, SpanRecord b) => a.StartTimeUnixNano != b.StartTimeUnixNano
+            ? a.StartTimeUnixNano < b.StartTimeUnixNano
+            : string.CompareOrdinal(a.SpanId.ToString(), b.SpanId.ToString()) < 0;
     }
 
     /// <summary>The page the newest match is looked for in: the size the TraceQL stream pages at.</summary>
@@ -983,11 +1063,14 @@ internal sealed class TraceTools
 }
 
 /// <summary>
-/// Where a <c>traces_search</c> call left off: the nanosecond the search reached — the start of the
-/// oldest row it sent or, when a page had no row to go on from, the floor that page's scan stopped
-/// at — the traces it sent at exactly that nanosecond, and whether a page so far passed over part
-/// of the window or met a part it could not read, both said once more by every later call, so that
-/// an answer never claims "end of results" over a window it did not read.
+/// Where a <c>traces_search</c> call left off: the nanosecond the search reached — the place of the
+/// last row it sent (its earliest matching span's start) or, when a page was done, the floor that
+/// page's scan stopped at — and, at a row, that row's trace: the traces of one place go out by
+/// trace id, highest first, so every trace placed at that nanosecond with that id or a higher one
+/// was sent, and none with a lower one — however many share the instant. With it, whether a page
+/// so far passed over part of the window or met a part it could not read, both said once more by
+/// every later call, so that an answer never claims "end of results" over a window it did not
+/// read. Every trace placed above the nanosecond was sent, and none placed below it.
 ///
 /// <para>A floor is the start of a span the scan read. A profile of one service, or a call narrowed
 /// to one, has the engine read that service alone (<see cref="TraceGuard.Compose"/>); for a profile
@@ -999,44 +1082,34 @@ internal static class TraceCursor
 {
     private const string Prefix = "t1.";
 
-    /// <summary>The most trace ids a cursor carries: the traces sent at one nanosecond.</summary>
-    private const int MaxIds = 32;
-
-    internal readonly record struct Position(long? Nano, IReadOnlySet<string> Ids, bool Skipped, bool Unreadable);
-
-    public static readonly Position Start = new(null, new HashSet<string>(StringComparer.Ordinal), false, false);
-
-    /// <summary>The cursor below the oldest of the first <paramref name="count"/> of <paramref name="rows"/>.</summary>
-    public static string? After(List<TraceRowDto> rows, int count, bool skipped, bool unreadable, Position resume)
-    {
-        if (count == 0) return null;
-        long nano = long.MaxValue;
-        for (int i = 0; i < count; i++) nano = Math.Min(nano, rows[i].StartTimeUnixNano);
-        return At(nano, rows, count, skipped, unreadable, resume);
-    }
-
     /// <summary>
-    /// The cursor at <paramref name="nano"/>. It names every trace sent at exactly that instant —
-    /// by this call, and by the calls before it when the cursor has not moved — so that a run of
-    /// traces sharing one instant is read through and not sent round and round. A run longer
-    /// than a cursor can name is passed over, and said to be.
+    /// A point in the order a search sends traces in: an instant, and the last trace sent of those
+    /// placed at it — none when the mark stands where a page's scan stopped.
     /// </summary>
-    public static string At(long nano, List<TraceRowDto> rows, int count, bool skipped, bool unreadable, Position resume)
+    internal readonly record struct Mark(long Nano, string? Last)
     {
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        if (resume.Nano == nano) ids.UnionWith(resume.Ids);
-        for (int i = 0; i < count; i++)
-            if (rows[i].StartTimeUnixNano == nano) ids.Add(rows[i].TraceId);
-        return ids.Count <= MaxIds || nano == long.MinValue
-            ? Format(nano, skipped, unreadable, ids)
-            : Format(nano - 1, skipped: true, unreadable, []);
+        /// <summary>True when <paramref name="hit"/> goes out no later than the mark: the search the mark is of sent it.</summary>
+        public bool Covers(TraceTools.Hit hit) =>
+            hit.Place > Nano || (hit.Place == Nano && Last is not null && string.CompareOrdinal(hit.Row.TraceId, Last) >= 0);
     }
 
-    public static string Format(long nano, bool skipped, bool unreadable, IReadOnlyCollection<string> ids)
+    internal readonly record struct Position(long? Nano, string? Last, bool Skipped, bool Unreadable);
+
+    public static readonly Position Start = new(null, null, false, false);
+
+    /// <summary>Of two traces, the one a search sends first: the higher place, and of one place the higher trace id.</summary>
+    public static bool Before(TraceTools.Hit a, TraceTools.Hit b) =>
+        a.Place != b.Place ? a.Place > b.Place : string.CompareOrdinal(a.Row.TraceId, b.Row.TraceId) > 0;
+
+    /// <summary>The cursor after the first <paramref name="count"/> of <paramref name="hits"/>, which are in the order they were sent: at the last of them.</summary>
+    public static string? After(List<TraceTools.Hit> hits, int count, bool skipped, bool unreadable) =>
+        count == 0 ? null : Format(new Mark(hits[count - 1].Place, hits[count - 1].Row.TraceId), skipped, unreadable);
+
+    public static string Format(Mark mark, bool skipped, bool unreadable)
     {
         int flags = (skipped ? 1 : 0) | (unreadable ? 2 : 0);
-        return string.Concat(Prefix, nano.ToString(CultureInfo.InvariantCulture), ".",
-                             flags.ToString(CultureInfo.InvariantCulture), ".", string.Join('-', ids));
+        return string.Concat(Prefix, mark.Nano.ToString(CultureInfo.InvariantCulture), ".",
+                             flags.ToString(CultureInfo.InvariantCulture), ".", mark.Last);
     }
 
     public static bool TryParse(string text, out Position position)
@@ -1049,14 +1122,13 @@ internal static class TraceCursor
             || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int flags) || flags is < 0 or > 3)
             return false;
 
-        var ids = new HashSet<string>(StringComparer.Ordinal);
+        string? last = null;
         if (parts[2].Length > 0)
-            foreach (string id in parts[2].Split('-'))
-            {
-                if (id.Length != 32 || !TraceId.TryParseHex(id, out _) || ids.Count >= MaxIds) return false;
-                ids.Add(id.ToLowerInvariant());
-            }
-        position = new Position(nano, ids, (flags & 1) != 0, (flags & 2) != 0);
+        {
+            if (parts[2].Length != 32 || !TraceId.TryParseHex(parts[2], out _)) return false;
+            last = parts[2].ToLowerInvariant();
+        }
+        position = new Position(nano, last, (flags & 1) != 0, (flags & 2) != 0);
         return true;
     }
 }

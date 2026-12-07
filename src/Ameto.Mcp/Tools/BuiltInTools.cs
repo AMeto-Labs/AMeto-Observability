@@ -123,13 +123,12 @@ public static class BuiltInTools
             { Signal = McpSignals.Traces },
 
         new(TracesSearch, "Search traces",
-            "Traces with at least one span matching a TraceQL filter, newest first. A row is a trace: its 'ref' for traces_get, " +
-            "its start, the service, name and duration of its first matching span, its status, how many spans matched, and the services. " +
+            "Traces with at least one span matching a TraceQL filter, newest first. Each trace is one row, made of all its spans in the window " +
+            "that match: its 'ref' for traces_get, the start, service, name and duration of its root span (or of its earliest matching span " +
+            "when the root does not match), its status, how many spans matched, and their services. " +
             "Filter examples: { status = error }, { .http.route = \"/pay\" && duration > 500ms }, { service = \"api\" && name = \"GET /users\" }. " +
             "Values replaced by tokens (h:…) can be filtered on by the token with = or !=. " +
-            "The answer is cut to a budget: when it says 'more', call again with the cursor it gives. " +
-            "A row is made of the matching spans read with it: a trace whose matching spans lie far apart in time can come again " +
-            "further on, with the same ref.",
+            "The answer is cut to a budget: when it says 'more', call again with the cursor it gives.",
             Schema($$"""
                 { "type": "object", "properties": {
                     "filter": { "type": "string", "description": "A TraceQL span filter in braces, e.g. { status = error && .db.system = \"postgresql\" }. Empty: every span." },

@@ -597,8 +597,8 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
     [Fact]
     public async Task TheCursor_ReadsThroughTracesThatShareAnInstant_AndShowsEachOneSpanTraceOnce()
     {
-        // Each trace here is one span. A trace whose matching spans lie far apart in time can come
-        // again further on, with the same ref (TheSameTrace_ComesAgainFurtherOn_WhenItsSpansLieFarApart).
+        // Each trace here is one span; a trace of several comes once as well, as one row of them all
+        // (McpTraceScanTests.ATraceWhoseMatchingSpansLieFarApart_ComesOnce_AsOneRowOfThemAll).
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
         string service = McpTesting.NewService();

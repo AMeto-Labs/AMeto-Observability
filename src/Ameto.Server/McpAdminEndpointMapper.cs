@@ -71,6 +71,9 @@ internal static class McpAdminEndpointMapper
     /// <summary>The most calls one summary reads; past it the figures are of the newest calls only.</summary>
     private const int SummaryCeiling = 50_000;
 
+    /// <summary>The events one page of the log preview reads: enough that the AI's own records rarely take two.</summary>
+    private const int PreviewPage = 100;
+
     public static void MapMcpAdminEndpoints(this WebApplication app)
     {
         var read  = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyManager);
@@ -301,9 +304,11 @@ internal static class McpAdminEndpointMapper
             });
         });
 
-        // How often each tool was called, from the record of calls.
+        // How often each tool was called, from the record of calls: by name, as the list of tools
+        // has always read it, and by tool — a built-in one by its name, a published one by its id —
+        // so that two tools that share a name are counted apart.
         read.MapGet("/tools/usage", async (
-            HttpContext ctx, IQueryExecutor executor, ISearchGate gate, StorageEngine storage, int days = 7) =>
+            HttpContext ctx, McpStore store, IQueryExecutor executor, ISearchGate gate, StorageEngine storage, int days = 7) =>
         {
             if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
             using var slot = await gate.TryEnterAsync(ctx.RequestAborted);
@@ -314,15 +319,35 @@ internal static class McpAdminEndpointMapper
                 var now    = DateTimeOffset.UtcNow;
                 var result = await new Ameto.Query.AggregationExecutor(executor, headerScan: storage).ExecuteAsync(
                     AggregationParser.Parse(
-                        $"select count(*) where @service = {FilterGuard.Quote(FilterGuard.AuditService)} group by {McpAudit.Fields.Tool} limit 500"),
+                        $"select count(*) where @service = {FilterGuard.Quote(FilterGuard.AuditService)} group by {McpAudit.Fields.Tool}, {McpAudit.Fields.ToolId} limit 500"),
                     now.AddDays(-Math.Clamp(days, 1, 90)), now, deadline.Token);
-                return Results.Ok(new
+
+                var snapshot  = store.Current;
+                var byName    = new Dictionary<string, long>(StringComparer.Ordinal);
+                var builtIn   = new Dictionary<string, long>(StringComparer.Ordinal);
+                var published = new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var row in result.Rows)
                 {
-                    days,
-                    partial = result.Partial,
-                    calls   = result.Rows.Where(static r => r.Key[0] is not null)
-                                         .ToDictionary(static r => r.Key[0]!, static r => (long)(r.Values[0] ?? 0)),
-                });
+                    if (row.Key[0] is not { } name) continue;
+                    long calls = (long)(row.Values[0] ?? 0);
+                    Add(byName, name, calls);
+                    switch (row.Key[1])
+                    {
+                        case McpAudit.BuiltInTool: Add(builtIn, name, calls); break;
+                        case { } id:               Add(published, id, calls); break;
+                        // Written by an earlier build, which kept no id: read by the name, as that
+                        // build read it. A name was then never both a built-in and a published
+                        // tool, and a published tool keeps the name it was saved under.
+                        default:
+                            if (snapshot.FindTool(name) is { } tool) Add(published, tool.Id, calls);
+                            else if (BuiltInTools.Find(name) is not null) Add(builtIn, name, calls);
+                            break;
+                    }
+                }
+                return Results.Ok(new { days, partial = result.Partial, calls = byName, builtIn, published });
+
+                static void Add(Dictionary<string, long> counts, string key, long calls) =>
+                    counts[key] = counts.GetValueOrDefault(key) + calls;
             }
             catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
             {
@@ -372,18 +397,36 @@ internal static class McpAdminEndpointMapper
             bool partial = false;
             try
             {
-                await foreach (var ev in executor.ExecuteAsync(new QueryRequest
+                // Page by page down the day, each going on below the last event the one before it
+                // read, until an event that is not the AI's own audit trail — what nobody wants to
+                // preview a rule on — or a page the day ran out in. However many calls the AI made
+                // since the event, they cannot hide it.
+                var  from       = DateTimeOffset.UtcNow.AddDays(-1);
+                long? afterTicks = null;
+                Ameto.Core.EventId? afterId = null;
+                while (found is null)
                 {
-                    Filter    = string.IsNullOrWhiteSpace(body.Filter) ? null : body.Filter,
-                    FromUtc   = DateTimeOffset.UtcNow.AddDays(-1),
-                    Count     = 20,
-                    Direction = QueryDirection.Backward,
-                }, deadline.Token))
-                {
-                    // The AI's own audit trail is not what anyone wants to preview a rule on.
-                    if (string.Equals(ev.ServiceName, FilterGuard.AuditService, StringComparison.OrdinalIgnoreCase)) continue;
-                    found = ev;
-                    break;
+                    int read = 0;
+                    LogEvent? last = null;
+                    await foreach (var ev in executor.ExecuteAsync(new QueryRequest
+                    {
+                        Filter              = string.IsNullOrWhiteSpace(body.Filter) ? null : body.Filter,
+                        FromUtc             = from,
+                        Count               = PreviewPage,
+                        Direction           = QueryDirection.Backward,
+                        AfterTimestampTicks = afterTicks,
+                        AfterEventId        = afterId,
+                    }, deadline.Token))
+                    {
+                        read++;
+                        last = ev;
+                        if (string.Equals(ev.ServiceName, FilterGuard.AuditService, StringComparison.OrdinalIgnoreCase)) continue;
+                        found = ev;
+                        break;
+                    }
+                    if (found is not null || read < PreviewPage || last is null) break;
+                    afterTicks = last.Timestamp.UtcTicks;
+                    afterId    = last.Id;
                 }
             }
             catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
@@ -492,6 +535,10 @@ internal static class McpAdminEndpointMapper
                         // Ticks pass 2^53, so the cursor travels as text.
                         afterTs   = ev.Timestamp.UtcTicks.ToString(CultureInfo.InvariantCulture),
                         tool      = Text(p, McpAudit.Fields.Tool),
+                        // Which tool of that name: a published one's id, or a built-in one. Both
+                        // null on a record an earlier build wrote, which kept only the name.
+                        toolId    = Text(p, McpAudit.Fields.ToolId) is { } id && id != McpAudit.BuiltInTool ? id : null,
+                        builtIn   = Text(p, McpAudit.Fields.ToolId) is { } kept ? kept == McpAudit.BuiltInTool : (bool?)null,
                         signal    = SignalOf(p),
                         profile   = Text(p, McpAudit.Fields.Profile),
                         profileId = Text(p, McpAudit.Fields.ProfileId),

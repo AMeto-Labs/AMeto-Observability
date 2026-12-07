@@ -217,8 +217,9 @@ not know is refused by name (see [What a filter may ask about a hidden field](#w
 
 **A profile limited to services is shown, counted and timed by its own spans alone.** The scope is
 part of the question, not a cut of the answer: a trace is found by a span of a service the profile
-sees, its row in `traces_search` is made of the spans that matched there — the first of them gives
-the start, the service, the name and the duration — and its tree in `traces_get` holds only those
+sees, its row in `traces_search` is made of the spans that matched there — the start, the service,
+the name and the duration are the root's when the root is one of them, else the earliest one's — and
+its tree in `traces_get` holds only those
 services' spans, with the trace's start, duration, span count and errors counted from them. A trace
 none of whose spans the profile sees does not exist for it. `traces_overview` shows a call between
 two services only when the profile sees both, and the number of traces in the window only to a
@@ -230,7 +231,7 @@ profile that sees every service.
 ref                               start (UTC)              duration  service   name       status  spans  services
 4bf92f3577b34da6a3ce929d0e0e4736  2026-12-07 09:58:12.031  812 ms    checkout  POST /pay  ERROR   3      checkout, payments
 7a9c31f0d2e84b6c9f15a0b3c4d5e6f7  2026-12-07 09:41:03.517  95 ms     checkout  POST /pay  ok      1      checkout
-(ref is the trace id for traces_get; start, duration, service and name are those of the trace's first matching span among the spans read, and spans counts the matching spans read: a trace whose matching spans lie far apart in time can come again further on, with the same ref)
+(ref is the trace id for traces_get. Each trace is one row, made of all its spans in the window that the filter matches: spans counts them, services names their services, and start, duration, service and name are the root span's, or the earliest one's when the root does not match. Rows go newest first by that earliest span.)
 
 end of results
 ```
@@ -248,23 +249,26 @@ trace 4bf92f3577b34da6a3ce929d0e0e4736 · 2026-12-07 09:58:12.031 UTC · 812 ms 
 logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4736'
 ```
 
-- **`traces_search` pages backwards** from the newest trace, as the Traces page does. A row is
-  made of the trace's matching spans that one page of the scan read — its start, service, name and
-  duration are those of the first of them, and `spans` counts them — so a trace whose matching
-  spans lie far apart in time can come again further on, as another row with the same `ref`: once
-  by its newer spans, once by its older ones. The cursor is where the last answer stopped: the
-  instant the search reached — the start of its oldest row or, when a page found no row to go on
-  from, where that page's scan stopped — and the traces it sent at that instant, so a run of
-  traces that share one instant is read through and not sent twice. A run of more than 32 at one
-  instant is passed over, and so may be a part of the window a page's scan stepped over, or a row
-  a page found above the cursor that no page had sent; each is said, by that answer and by every
-  one after it, so an answer never says `end of results` over a window it did not read. An instant
-  that holds more spans than a page reads (500 at the default `limit`, at most 2 000) stops the
-  search there, and the answer says it could not move past it; an answer without a row then says
-  that no trace matches in the part of the window that was read, not in the window. An answer
-  cut by the size budget goes on after the last row it sent. A trace with a matching span that
-  starts before its root (the clocks of its services disagree) is passed over without a word when
-  the root starts less than a millisecond above the cursor.
+- **`traces_search` pages backwards** from the newest trace, as the Traces page does, and sends
+  each trace once, as one row. A page of the scan only says which traces have a matching span in
+  the part of the window it read; each of them is then read whole, by id, and its row is made of
+  all its spans in the window that the filter matches — the same row whichever page meets the
+  trace, however far apart in time those spans lie. A trace stands in the window at its earliest
+  matching span: rows go newest first by it, and a trace a page meets that stands lower than that
+  page reached waits for the page that reaches it. The cursor is where the last answer stopped:
+  the instant the search reached — where the last row it sent stands or, when a page was done,
+  where that page's scan stopped — and the last trace it sent at that instant: the traces of one
+  instant go out by trace id, so any number of them is read through, and none is sent twice. A
+  trace a page meets above the cursor that no call sent (a span written between two pages) is
+  passed over, and said to be, by that answer and by every one after it, so an answer never says
+  `end of results` over a window it did not read. An instant that holds more spans than a
+  page reads (500 at the default `limit`, at most 2 000) stops the search there, and the answer
+  says it could not move past it; an answer without a row then says that no trace matches in the
+  part of the window that was read, not in the window. An answer cut by the size budget goes on
+  after the last row it sent; one cut by the time budget sends no part of a trace whose read it
+  cut, and the next call sends it whole. A span written while a search goes on that starts earlier
+  than where its trace stood moves the trace down; moved below the cursor, the trace comes again in
+  a later call, with that span in it.
 - **`traces_overview`** adds up the totals the trace store keeps with each stored segment, so a
   segment that overlaps the window is counted whole: the counts by service and of the calls
   between services may hold spans from outside the window, and the answer says so. How far
@@ -467,10 +471,13 @@ hiding rule starts to hide in spans too, and a `keep` stays a `keep` for logs. A
 among them was a rule for logs as well — for the property stored under that name, which CLEF
 takes as a property like any other — and stays one, so in logs it goes on hiding that property;
 in spans, a hiding one hides the span's name. Only a rule made since on `@name` is for traces
-alone; saved again, an earlier one becomes such a rule. A `PUT` that leaves `signals` out keeps the
-rule's own while its action stays, so a `keep` for traces saved again stays one and never becomes a
-`keep` for logs; with a new action it is given those of its new kind. Metrics have no tools yet; a
-rule for them waits for the tools.
+alone. A `PUT` that leaves `signals` out keeps the rule's own while its action stays, so a `keep`
+for traces saved again stays one and never becomes a `keep` for logs; with a new action it is given
+those of its new kind. An earlier rule on `@name` saved so keeps what it did in logs: its own
+signals while its action stays — a `keep` for the property does not become one that shows the span's
+name in Strict mode — and the property hidden under another action that hides, so a save that
+leaves it hiding never shows what it hid. Given `signals`, or turned into a `keep`, it is for traces
+alone, as a rule made since. Metrics have no tools yet; a rule for them waits for the tools.
 
 A new installation starts with three `remove` rules — `*Password*`, `*Secret*`, `Authorization` —
 for every signal, and with the personal-data pack below.
@@ -738,6 +745,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | Property | |
 |----------|---|
 | `Tool`, `Profile`, `ProfileId` | |
+| `ToolId` | Which tool of that name the call was to: `built-in`, or a published tool's id — so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's. Absent on a call to a name no tool has, and on a record an earlier build wrote, which is read by its name. |
 | `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A record written before there were other signals has none, and was a log call. |
 | `Status` | `OK`, `Trimmed` (cut to the budget, or a table whose scan stopped early), `Refused`, `Timed out`, `Failed` |
 | `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned, values hidden, estimated size, time taken. |
@@ -764,7 +772,8 @@ keeps its list of tools — the log tools — and is offered a trace tool only w
 it on. The rules keep their fields, services and actions, and are read with the signals of their
 action ([Signals](#signals)): a `hash`, `remove` or `keepLast4` hides in spans as well; a `keep`
 stays a `keep` for logs, so a profile in Strict mode is not shown a span attribute by a rule written
-for a log property. A rule on `@name` goes on hiding the log property of that name. No rule is
+for a log property. A rule on `@name` goes on hiding the log property of that name, and still does
+once saved here with no `signals` and an action that hides. No rule is
 added: the personal-data pack is a new installation's. The server's name for clients is `Ameto`
 (it was `Ameto logs`).
 
@@ -814,6 +823,6 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `GET /api/mcp/tools` | `{ builtIn, published }`: the built-in tools, and the published ones with their definitions and input schemas. A published tool saved under a name a built-in tool has had since is marked `sharesBuiltInName`: the profiles granted it are offered it in place of the built-in one. |
 | `POST /api/mcp/tools`, `PUT /api/mcp/tools/{id}`, `DELETE /api/mcp/tools/{id}` | A [published tool](#published-tools). A definition that cannot work is a `400` with `error` and the `field` it is about. |
 | `POST /api/mcp/tools/test` | `{ tool, profileId, arguments, id? }` → `{ text, isError, status, filter, events, masked, maskedBy, tokens, elapsedMs, definition }`, `maskedBy` in the three groups of the record of calls. Saves nothing. |
-| `GET /api/mcp/tools/usage` | Calls by tool over the last `days` (7 by default), from the record of calls. |
-| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours, as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, name, attributes, masked }`: `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
-| `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them. |
+| `GET /api/mcp/tools/usage` | Calls over the last `days` (7 by default), from the record of calls: `builtIn` by the built-in tool's name, `published` by the published tool's id, and `calls` by name alone, as an earlier build counted them — for a name a published tool and a built-in one share, both together. A record an earlier build wrote, which names no tool, counts for the published tool of its name if there is one, else for the built-in one. `partial` when the read stopped early. |
+| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, name, attributes, masked }`: `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
+| `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them, and which tool of its name it was to: `toolId`, a published tool's id, and `builtIn`, true for a built-in tool — both null on a call to a name no tool has and on a record an earlier build wrote. |

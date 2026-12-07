@@ -201,7 +201,8 @@ internal sealed class McpToolHost(
         if (McpAudit.Keeps(repeats))
             audit.Record(profile, Shown(name),
                 argumentsLength > McpAudit.MaxArgumentChars ? $"(not kept: {argumentsLength} characters)" : ArgumentsJson(arguments),
-                result, Stopwatch.GetElapsedTime(started), ClientOf(request.Server), repeats, now, signal);
+                result, Stopwatch.GetElapsedTime(started), ClientOf(request.Server), repeats, now, signal,
+                ToolIdOf(name, published, snapshot));
         store.Touch(profile.Id, now);
 
         return new CallToolResult
@@ -210,6 +211,14 @@ internal sealed class McpToolHost(
             IsError = result.IsError,
         };
     }
+
+    /// <summary>
+    /// Which tool a call by <paramref name="name"/> was to, as the record keeps it: the published
+    /// tool the profile was granted under that name, else the built-in tool of that name, else a
+    /// published one the profile was not granted. Null for a name no tool has.
+    /// </summary>
+    internal static string? ToolIdOf(string name, McpPublishedTool? published, McpSnapshot snapshot) =>
+        published?.Id ?? (BuiltInTools.Find(name) is not null ? McpAudit.BuiltInTool : snapshot.FindTool(name)?.Id);
 
     /// <summary>Who called: the client's name and version as it gives them, and the protocol revision it speaks.</summary>
     private static string? ClientOf(McpServer? server)

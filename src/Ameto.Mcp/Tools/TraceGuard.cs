@@ -91,6 +91,18 @@ internal static class TraceGuard
             }
         }
 
+        return PrepareParsed(written, policy, vault, profile, service);
+    }
+
+    /// <summary>
+    /// <see cref="Prepare"/> past the parser: the tree judged, every node of it, then composed with
+    /// the call's service and the profile's scope. A kind of condition the guard has not judged
+    /// is refused by name wherever it stands — alone, or under <c>&amp;&amp;</c>, <c>||</c> or
+    /// <c>!</c> — so that a kind the engine learns is never run unjudged.
+    /// </summary>
+    internal static Prepared PrepareParsed(
+        SpanPredicate written, MaskingPolicy policy, TokenVault vault, McpProfile profile, string? service)
+    {
         var judge = new Judge(policy, vault, profile.Services);
         if (judge.Visit(written) is not { } judged) return judge.Refusal!;
         var predicate = Compose(judged, profile, service);

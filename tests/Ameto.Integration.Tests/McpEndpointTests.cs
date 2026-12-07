@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MessagePack;
+using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -725,6 +726,36 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         var nothing = await none.Content.ReadFromJsonAsync<JsonElement>();
         Assert.False(nothing.GetProperty("found").GetBoolean(), nothing.ToString());
         Assert.False(nothing.GetProperty("partial").GetBoolean(), nothing.ToString());
+    }
+
+    [Fact]
+    public async Task Preview_FindsTheEventUnderMoreOfTheAIsOwnRecordsThanAPageReads_AndNoneWhenTheDayHoldsOnlyThose()
+    {
+        var admin = await _host.AdminAsync();
+        string service = McpTesting.NewService();
+        await McpTesting.IngestAsync(admin, new McpTesting.Event(service, "Paid {Amount}") { Properties = { ["Amount"] = 10 } });
+
+        // 150 records of a profile's calls, newer than the event and matched by the same filter:
+        // more than a page of the preview reads, and many more than the 20 newest it once read.
+        var (profileId, _) = await McpTesting.CreateProfileAsync(admin, new { name = "under its own records" });
+        var audit   = _host.Services.GetRequiredService<Ameto.Mcp.McpAudit>();
+        var profile = _host.Services.GetRequiredService<Ameto.Mcp.McpStore>().Current.FindProfile(profileId)!;
+        for (int i = 0; i < 150; i++)
+            audit.Record(profile, "logs_search", "{}", new Ameto.Mcp.Tools.ToolResult { Text = "" }, TimeSpan.Zero, client: null);
+
+        string ownRecords = $"{Ameto.Mcp.McpAudit.Fields.ProfileId} = '{profileId}'";
+        using var response = await admin.PostAsJsonAsync("/api/mcp/preview", new { filter = $"@service = '{service}' or {ownRecords}" });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(body.GetProperty("found").GetBoolean(), body.ToString());
+        Assert.False(body.GetProperty("partial").GetBoolean(), body.ToString());
+        Assert.Equal(service, body.GetProperty("stored").GetProperty("@service").GetString());
+
+        // A day of nothing but those records is read to its end: none found, and nothing cut short.
+        using var only = await admin.PostAsJsonAsync("/api/mcp/preview", new { filter = ownRecords });
+        var none = await only.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(none.GetProperty("found").GetBoolean(), none.ToString());
+        Assert.False(none.GetProperty("partial").GetBoolean(), none.ToString());
     }
 
     // ── A profile's tools, from the profile's side ────────────────────────────
