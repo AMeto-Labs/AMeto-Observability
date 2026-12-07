@@ -391,7 +391,10 @@ public sealed partial class AlertEvaluator
     /// read — it is gone after <see cref="GroupGoneAfter"/> as above, for a measure and for a count
     /// under "&gt;"; a count under "&lt;" waits for a whole read (<see cref="MayBeGone"/>). Every
     /// tracked group a partial read leaves with no value and keeps is counted
-    /// (<see cref="GroupStep.Undecided"/>), and the rule's state says how many (<c>skipped: partial</c>).</item>
+    /// (<see cref="GroupStep.Undecided"/>), and the rule's state says how many (<c>skipped: partial</c>).
+    /// A read that cannot show a group gone — a sample no span of which can be as long as the
+    /// threshold, a log read cut short — adds no time to its absence: the checks that could have seen
+    /// it are the ones its absence is counted over.</item>
     /// <item><b>A new definition.</b> When the rule's filter, measure or keys change, the groups it
     /// tracked meant something else: a firing one is resolved — "rule changed" — so the incident a
     /// receiver holds open under its id (PagerDuty's dedup key) is closed, and all are forgotten.</item>
@@ -453,6 +456,8 @@ public sealed partial class AlertEvaluator
         rg.NotTracked  = step.NotTracked;
 
         var goneAfter = GroupGoneAfter(rule);
+        bool canGo    = CanGoUnseen(rule, isCount);
+        bool tells    = MayBeGone(rule, reading, isCount);
         foreach (var gs in rg.Groups.Values.ToList())
         {
             var st = gs.State;
@@ -461,10 +466,14 @@ public sealed partial class AlertEvaluator
             if (here) gs.LastSeen = now;
             double value = GroupValue(rule, reading, isCount, here, read);
             gs.Valued = !double.IsNaN(value);
+            // A firing group that can be gone for its absence resolves "… since …" once it is, and the
+            // time is its last sighting: written once a minute while it is seen — with a value or with
+            // none, as a count's floor that proves nothing — so a restart restores it.
+            bool seenDue = here && canGo && st.State == AlertState.Firing && SeenDue(gs, now);
 
             if (!gs.Valued)
             {
-                bool gone = !here && MayBeGone(rule, reading, isCount) && now - UnseenSince(gs) >= goneAfter;
+                bool gone = !here && tells && now - UnseenSince(gs) >= goneAfter;
                 if (gone)
                 {
                     // On a sample the group was not among the spans read, which is not "no span at all".
@@ -474,8 +483,14 @@ public sealed partial class AlertEvaluator
                             gs.LastSeen is { } at ? $"{unseen} since {at:HH:mm} UTC" : unseen));
                     rg.Groups.Remove(gs.Group.Id);
                     step.Forgotten.Add(gs.Group.Id);
+                    continue;
                 }
-                else if (reading.Partial) step.Undecided++;
+                // A read that cannot show the group gone — a sample that holds no span as long as the
+                // threshold, a log read cut short — adds no time to its absence, as a restart adds none
+                // (UnseenSince): its absence is counted again from the next check that can.
+                if (!here && canGo && !tells) gs.WatchedSince = now;
+                if (reading.Partial) step.Undecided++;
+                if (seenDue) Write(gs);
                 continue;
             }
             step.Decided++;
@@ -486,19 +501,11 @@ public sealed partial class AlertEvaluator
             if (o.Renotify) step.Renotified.Add(Notice(gs, value));
             if (o.Escalate) step.Escalated.Add(Notice(gs, value));
 
-            // A firing group of a measure resolves "no data since …" once it is gone, and the time is
-            // its last sighting: written once a minute while it is seen, so a restart restores it.
             // Written too: a group just admitted (a restart must know it), and an escalation (a restart
             // must not escalate it again).
-            bool seenDue = here && !isCount && st.State == AlertState.Firing && SeenDue(gs, now);
             if (o.StateChanged || gs.Unwritten || o.Escalate
                 || (st.State == AlertState.Pending && EvaluationDue(st, now)) || seenDue)
-            {
-                step.Rows.Add(Row(gs));
-                st.PersistedEvaluatedAt = st.EvaluatedAt == default ? null : st.EvaluatedAt;
-                gs.PersistedSeen = gs.LastSeen;
-                gs.Unwritten = false;
-            }
+                Write(gs);
 
             if (!here && isCount && st.State == AlertState.Ok && now - UnseenSince(gs) >= ForgetQuietGroupAfter)
             {
@@ -510,7 +517,23 @@ public sealed partial class AlertEvaluator
         foreach (var gs in rg.Groups.Values)
             if (gs.State.State == AlertState.Firing) step.Firing++;
         return step;
+
+        void Write(GroupState gs)
+        {
+            step.Rows.Add(Row(gs));
+            gs.State.PersistedEvaluatedAt = gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt;
+            gs.PersistedSeen = gs.LastSeen;
+            gs.Unwritten = false;
+        }
     }
+
+    /// <summary>
+    /// Whether a group of this rule can be gone for its absence on some read (<see cref="MayBeGone"/>):
+    /// a measure's, or a count's under "&gt;" of a trace rule, which is gone from samples. A count's
+    /// under "&lt;" never is, and a log count's is at 0 on a whole read and undecided on any other.
+    /// </summary>
+    private static bool CanGoUnseen(AlertRule rule, bool isCount) =>
+        !isCount || rule.FiresAbove && rule.Source == AlertSource.Trace;
 
     /// <summary>
     /// The value a check acts on for one group: what the window held for it; for a group it did not

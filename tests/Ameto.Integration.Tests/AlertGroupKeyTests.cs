@@ -94,4 +94,44 @@ public sealed class AlertGroupKeyTests
         // A long part, but an id the whole key does not hash to either.
         Assert.Null(AlertGroup.WrittenWhole([Long], AlertGroup.IdOf("payments")));
     }
+
+    [Fact]
+    public void A_part_that_folds_case_is_one_identity_in_any_spelling_and_keeps_the_one_it_was_read_in()
+    {
+        bool[] service = [false, true];
+        var upper = AlertGroup.Of(["/pay", "Checkout"], service);
+        var lower = AlertGroup.Of(["/pay", "checkout"], service);
+
+        Assert.Equal(upper.Id, lower.Id);
+        Assert.True(upper.Equals(lower));
+        Assert.Equal(AlertGroup.IdOf("/pay\u0001CHECKOUT"), upper.Id);
+        Assert.Equal(("/pay · Checkout", "/pay · checkout"), (upper.Label, lower.Label));
+        Assert.Equal(new[] { "/pay", "checkout" }, lower.Parts);
+        // Read back from its row and folded as the read folds it: the same group.
+        Assert.Equal(lower.Id, AlertGroup.Of(lower.Parts, service).Id);
+        // A part that does not fold is its text: a name or an attribute in another case is another group.
+        Assert.NotEqual(AlertGroup.Of(["/PAY", "checkout"], service).Id, lower.Id);
+        Assert.NotEqual(AlertGroup.Of(["/pay", "checkout"]).Id, lower.Id);
+        // An absent part folds to nothing: still apart from the empty string and from any value.
+        Assert.NotEqual(AlertGroup.Of(["/pay", null], service).Id, AlertGroup.Of(["/pay", ""], service).Id);
+    }
+
+    [Fact]
+    public void A_long_part_that_folds_case_is_cut_to_one_identity_in_any_spelling()
+    {
+        string mixed = "Checkout-" + new string('X', 300);
+        string lower = mixed.ToLowerInvariant();
+        bool[] service = [true];
+        var a = AlertGroup.Of([mixed], service);
+        var b = AlertGroup.Of([lower], service);
+
+        Assert.Equal(a.Id, b.Id);
+        Assert.Equal(219, a.Parts[0]!.Length);
+        Assert.StartsWith("Checkout-XXX", a.Parts[0], StringComparison.Ordinal);   // the spelling it was read in
+        Assert.StartsWith("checkout-xxx", b.Parts[0], StringComparison.Ordinal);
+        Assert.EndsWith("… #" + AlertGroup.IdOf(mixed.ToUpperInvariant()), a.Parts[0], StringComparison.Ordinal);
+        // Its row, read back and folded again: the same group.
+        Assert.Equal(a.Id, AlertGroup.Of(a.Parts, service).Id);
+        Assert.Equal(a.Id, AlertGroup.Of(b.Parts, service).Id);
+    }
 }

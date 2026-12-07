@@ -14,6 +14,14 @@ namespace Ameto.Alerts;
 /// hash of it: what the API, an acknowledgement, a silence and a PagerDuty dedup key name, since
 /// the composite holds control characters no URL or chat message should carry.</para>
 ///
+/// <para><b>A part that folds case</b> — a span's service, which the trace engine keys and
+/// compares in any case (<see cref="StringComparer.OrdinalIgnoreCase"/>) — is in the identity in
+/// upper case (<see cref="string.ToUpperInvariant"/>, the casing that comparison uses), and in
+/// <see cref="Parts"/> and <see cref="Label"/> as it was read. So a service is one group whichever
+/// of its spellings a read meets — <c>Checkout</c> while the window holds it, <c>checkout</c> once it
+/// does not — and the row a restart reads back gives the same id when its part is folded again.
+/// No other part folds: a log group's or a metric group's identity is its text.</para>
+///
 /// <para><b>A long part is cut</b> (<see cref="Shorten"/>): a key's value is data — an attribute or
 /// a property of any length, a label — and a group's parts go into the store, the API and every
 /// notification. A group none of whose parts is longer than <see cref="MaxPartLength"/> is named
@@ -45,13 +53,25 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
         Parts = parts; Composite = composite; Id = id; Label = label;
     }
 
-    /// <summary>The group of these key values, each part as <see cref="Shorten"/> keeps it.</summary>
-    public static AlertGroup Of(IReadOnlyList<string?> parts)
+    /// <summary>
+    /// The group of these key values, each part as <see cref="Shorten"/> keeps it.
+    /// </summary>
+    /// <param name="folded">For each part, whether it folds case — a span's service (see the class
+    /// remarks). Shorter than <paramref name="parts"/>, or empty: the rest do not.</param>
+    public static AlertGroup Of(IReadOnlyList<string?> parts, ReadOnlySpan<bool> folded = default)
     {
         if (parts.Count == 0) return None;
         var kept = new string?[parts.Count];
-        for (int i = 0; i < parts.Count; i++) kept[i] = Shorten(parts[i]);
-        string c = CompositeOf(kept);
+        string?[]? identity = null;   // the parts as the identity reads them, once one folds
+        for (int i = 0; i < parts.Count; i++)
+        {
+            bool fold = i < folded.Length && folded[i];
+            kept[i] = Shorten(parts[i], fold);
+            if (fold && kept[i] is { } k) (identity ??= new string?[parts.Count])[i] = k.ToUpperInvariant();
+        }
+        if (identity is not null)
+            for (int i = 0; i < parts.Count; i++) identity[i] ??= kept[i];
+        string c = CompositeOf(identity ?? kept);
         return new AlertGroup(kept, c, IdOf(c), LabelOf(kept));
     }
 
@@ -63,12 +83,18 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
     /// the next and after a restart: a part cut is itself short enough to be kept as it is, so the
     /// row a restart reads back gives the same id. A surrogate pair is not split at the cut.
     /// </summary>
-    public static string? Shorten(string? part)
+    public static string? Shorten(string? part) => Shorten(part, fold: false);
+
+    /// <summary>
+    /// <see cref="Shorten(string?)"/>, for a part that folds case: the hash is of the whole part in
+    /// upper case, so two spellings of one long service cut to parts that fold to one identity.
+    /// </summary>
+    private static string? Shorten(string? part, bool fold)
     {
         if (part is null || part.Length <= MaxPartLength) return part;
         int cut = char.IsHighSurrogate(part[KeptPrefixLength - 1]) ? KeptPrefixLength - 1 : KeptPrefixLength;
         Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(Encoding.UTF8.GetBytes(part), hash);
+        SHA256.HashData(Encoding.UTF8.GetBytes(fold ? part.ToUpperInvariant() : part), hash);
         return string.Concat(part.AsSpan(0, cut), "… #", Convert.ToHexStringLower(hash[..8]));
     }
 
@@ -130,9 +156,10 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
 public enum AlertReadRoad
 {
     /// <summary>
-    /// The per-service statistics, for a rule they can answer whose span read could not take the
-    /// whole window: no span limit, but a stored segment — some 5 minutes of spans, an hour's on a
-    /// quiet server — counts whole when it overlaps the window, so at the window's edges the numbers
+    /// The per-service statistics, for a rule they can answer whose span read stopped at its limit,
+    /// met trace data the store cannot read, or ran out of time: no span limit, but a stored segment
+    /// — about 5 minutes of spans, less on a server that fills the hot tier sooner, up to an hour's on
+    /// a quiet one — counts whole when it overlaps the window, so at the window's edges the numbers
     /// run over the window's.
     /// </summary>
     Stats,
@@ -140,7 +167,8 @@ public enum AlertReadRoad
     Spans,
     /// <summary>
     /// Before a read, of a rule the statistics can answer (<see cref="AlertEvaluator.TraceRoadOf"/>):
-    /// its spans when one read takes the whole window, else the statistics. A reading is never this.
+    /// its spans, and the statistics when the read stops at its limit, meets trace data the store
+    /// cannot read, or runs out of time. A reading is never this.
     /// </summary>
     SpansOrStats,
 }
@@ -178,7 +206,7 @@ public sealed class AlertReading
     /// <summary>
     /// A partial read that is a SAMPLE of the window rather than a scan cut short: a span read that
     /// stopped at its span limit — the window's newest spans, every one after the point it stopped
-    /// at — or that met trace data it could not read. Its error rate, percentiles, max and mean are
+    /// at — or that did not read part of the window's data (<see cref="UnreadData"/>). Its error rate, percentiles, max and mean are
     /// those of the spans it read and decide, firing and resolving, with <see cref="ReadNote"/>
     /// saying how they were read; its count is still a floor. A log read cut short is never one:
     /// what it holds of the window is no measure of the rest.
@@ -210,9 +238,22 @@ public sealed class AlertReading
     public int?    SpansRead     { get; init; }
 
     /// <summary>
+    /// A span read that did not read part of the window's data: a segment the store cannot read, or
+    /// one it could not open on either of two asks. The scan went on to the older segments, so the
+    /// spans read are the window but that part — no newest stretch of it, and no bound on how long
+    /// one ran. Said as <see cref="DataUnreadReason"/>, beside "by the newest N spans" when the read
+    /// stopped at its limit too.
+    /// </summary>
+    public bool    UnreadData    { get; init; }
+
+    /// <summary>What a notification and the server log say of <see cref="UnreadData"/>.</summary>
+    public const string DataUnreadReason = "part of the window's trace data could not be read";
+
+    /// <summary>
     /// A span read that stopped at its limit: how much of the window those spans cover — from the
     /// point the read stopped at to the window's end, "its last 42 s". Null when the read was whole,
-    /// or not a span read; a read that met unreadable data alone covers no time of its own.
+    /// or not a span read; a read that only left part of the window's data unread covers no time of
+    /// its own: it went on past that part to the older segments.
     /// </summary>
     public TimeSpan? SampleCovers { get; init; }
 
@@ -231,13 +272,14 @@ public sealed class AlertReading
 
     /// <summary>
     /// What a notification says of a partial read: "by the newest N spans of the window — its last
-    /// 42 s" for a span read that stopped at its limit, its reason for any other span read ("part of
-    /// the window's trace data could not be read"), "part of the window: …" for a log read. Null when
-    /// the read was whole.
+    /// 42 s" for a span read that stopped at its limit, "part of the window's trace data could not be
+    /// read" for one that did not read part of the window's data, both for a read that did both,
+    /// "part of the window: …" for a log read. Null when the read was whole.
     /// </summary>
     public string? ReadNote => SpansRead is { } n
         ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
           + (SampleCovers is { } c ? $" — its last {Duration(c)}" : "")
+          + (UnreadData ? $"; {DataUnreadReason}" : "")
         : Sampled ? PartialReason
         : Partial ? $"part of the window: {PartialReason}" : null;
 

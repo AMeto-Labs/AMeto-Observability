@@ -45,9 +45,10 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// Where a trace rule's numbers come from — what its read does, so the editor can say so before
     /// reading: a rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>,
-    /// or one saved before measures but for a mean) reads its spans, and the statistics when one read
-    /// cannot take the whole window (<see cref="AlertReadRoad.SpansOrStats"/>); any other rule reads
-    /// its spans. Null for a rule that is not a trace rule, or whose query does not build.
+    /// or one saved before measures but for a mean) reads its spans, and the statistics when its read
+    /// stops at its span limit, meets trace data the store cannot read, or runs out of time
+    /// (<see cref="AlertReadRoad.SpansOrStats"/>); any other rule reads its spans. Null for a rule
+    /// that is not a trace rule, or whose query does not build.
     /// </summary>
     public static AlertReadRoad? TraceRoadOf(AlertRule rule)
     {
@@ -61,8 +62,28 @@ public sealed partial class AlertEvaluator
     /// <summary>A trace rule saved before measures that only its spans can answer: a mean — the statistics keep no sum.</summary>
     private static bool LegacyNeedsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
 
-    /// <summary>A span read that took its whole window: it did not stop at its limit, and met no data it could not read.</summary>
-    private static bool ReadWhole([NotNullWhen(true)] SpanAggregation? read) => read is { Truncated: false, Unreadable: false };
+    /// <summary>The most spans one read takes: <see cref="TraceSpanLimit"/>, as the engine bounds it.</summary>
+    private int SpanLimit => Math.Clamp(TraceSpanLimit, 1, TraceQLExecutor.MaxAggregateSpans);
+
+    /// <summary>The scan stopped at the span limit: it handed over as many spans as one read takes.</summary>
+    private bool StoppedAtLimit(SpanAggregation read) => read.Truncated && read.SpansRead >= SpanLimit;
+
+    /// <summary>
+    /// The scan stopped short of the window, but not at its limit and not at data the store cannot
+    /// read: at a segment it could not open right now — a compaction handing it over, a file another
+    /// process held — which the store answers as "ask me again", going on to older segments.
+    /// </summary>
+    private bool AskAgain(SpanAggregation read) => read.Truncated && !read.Unreadable && read.SpansRead < SpanLimit;
+
+    /// <summary>
+    /// A span read a rule the statistics can answer turns to them for: none — it ran out of the
+    /// rule's budget — or one that stopped at its span limit, or met trace data the store cannot
+    /// read. Any other read is the rule's reading, whole or not: one whose scan stopped short at a
+    /// segment it could not open, on the second ask as on the first (<see cref="AggregateSpansAsync"/>),
+    /// is a sample of the window as any rule's would be, not a reason to change roads.
+    /// </summary>
+    private bool TurnsToStats([NotNullWhen(false)] SpanAggregation? read) =>
+        read is null || read.Unreadable || StoppedAtLimit(read);
 
     /// <summary>
     /// A trace rule's reading: a TraceQL rule's (<see cref="TraceQueryAsync"/>), or a rule saved
@@ -79,11 +100,13 @@ public sealed partial class AlertEvaluator
     /// <list type="bullet">
     /// <item>A rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>)
     /// takes the spans' figures when the read took the whole window — exact at both of its edges —
-    /// and the statistics' when it could not (<see cref="StatsReadingAsync"/>).</item>
-    /// <item>Any other rule's read that stopped at its limit, or met data it could not read, is a
-    /// sample (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor
-    /// can; its error rate, percentiles, max and mean are those of the spans read, and decide
-    /// (<see cref="UsableOnPartial"/>), "by the newest N spans of the window".</item>
+    /// and the statistics' when it stopped at its limit, met data the store cannot read, or ran out
+    /// of time (<see cref="TurnsToStats"/>, <see cref="StatsReadingAsync"/>).</item>
+    /// <item>Any other read that stopped at its limit, or left part of the window's data unread —
+    /// a segment it could not open on either ask, for any rule — is a sample
+    /// (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor can; its
+    /// error rate, percentiles, max and mean are those of the spans read, and decide
+    /// (<see cref="UsableOnPartial"/>), as its note says (<see cref="SpanReading"/>).</item>
     /// </list>
     /// </summary>
     private async Task<AlertReading> TraceQueryAsync(
@@ -95,17 +118,18 @@ public sealed partial class AlertEvaluator
         var agg = q.ByStats && _traces is null
             ? null   // a host with no span store — a test's — has the statistics alone
             : await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: q.ByStats).ConfigureAwait(false);
-        if (q.ByStats && !ReadWhole(agg)) return await StatsReadingAsync(rule, q, from, to, agg, ct).ConfigureAwait(false);
+        if (q.ByStats && TurnsToStats(agg)) return await StatsReadingAsync(rule, q, from, to, agg, ct).ConfigureAwait(false);
         if (agg is null) return AlertReading.Expired();
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —
         // so two engine groups can be one alert group: their figures are summed before measuring.
+        // A service is one group in any spelling, whichever this read met (q.Folded).
         var merged = new Dictionary<AlertGroup, SpanFigures>();
         foreach (var g in agg.Groups)
         {
             var parts = new string?[g.Key.Count];
             for (int i = 0; i < parts.Length; i++) parts[i] = g.Key[i].Kind == SpanKeyKind.Value ? g.Key[i].Text : null;
-            var group = AlertGroup.Of(parts);
+            var group = AlertGroup.Of(parts, q.Folded);
             if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
             figures.Add(g);
         }
@@ -122,9 +146,10 @@ public sealed partial class AlertEvaluator
     /// not read, or the read ran out of the rule's budget. The statistics have no span limit, cost
     /// next to nothing, and decide as a whole read does — no sample's caveats; but a stored segment
     /// that overlaps the window counts whole, so at the window's edges their numbers run over the
-    /// window's (<see cref="AlertReadRoad.Stats"/>). A service's group keeps the spelling the span
-    /// read gave it — the statistics keep the first one they met — so a rule that changes roads
-    /// keeps its groups.
+    /// window's (<see cref="AlertReadRoad.Stats"/>). A service's group is the same group whatever
+    /// spelling names it (<see cref="AlertTraceQuery.Folded"/>), so a rule that changes roads keeps its
+    /// groups; it is named by the spelling the span read gave it, or — when there was no such read —
+    /// the first the statistics met.
     /// </summary>
     /// <param name="read">The span read that could not take the window; null when it ran out of time.</param>
     private async Task<AlertReading> StatsReadingAsync(
@@ -150,7 +175,7 @@ public sealed partial class AlertEvaluator
                 var one = new SpanFigures();
                 one.Add(s);
                 string name = spelled is not null && spelled.TryGetValue(s.ServiceName, out var seen) ? seen : s.ServiceName;
-                values.Add(new AlertGroupValue(AlertGroup.Of([name]), one.Measure(q.Measure)));
+                values.Add(new AlertGroupValue(AlertGroup.Of([name], AlertTraceQuery.ServiceFolded), one.Measure(q.Measure)));
             }
         }
         SortWorstFirst(values, rule);
@@ -199,7 +224,7 @@ public sealed partial class AlertEvaluator
             ? null   // a host with no span store — a test's — has the statistics alone
             : await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: !needsSpans).ConfigureAwait(false);
 
-        if (needsSpans || ReadWhole(agg))
+        if (needsSpans || !TurnsToStats(agg))
         {
             if (agg is null) return AlertReading.Expired();
             var figures = new SpanFigures();
@@ -235,6 +260,11 @@ public sealed partial class AlertEvaluator
     /// A rule the statistics can answer reads them instead (<paramref name="statsAfter"/>), and
     /// nothing is said; any other rule is passed by, as one with no search slot
     /// (<see cref="AlertReading.OutOfTime"/>), and the log says so.
+    ///
+    /// <para>A scan that stopped short at a segment it could not open right now (<see cref="AskAgain"/>)
+    /// is read once more, under the same budget: the store's answer to such a segment is "ask me
+    /// again", and the next read usually opens it. When the second read runs out of the budget, the
+    /// first one stands.</para>
     /// </summary>
     private async Task<SpanAggregation?> AggregateSpansAsync(
         AlertRule rule, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to,
@@ -242,59 +272,81 @@ public sealed partial class AlertEvaluator
     {
         var traces = _traces ?? throw new InvalidOperationException("No trace store to read spans from.");
         using var budget = StartRuleBudget(ct);
+        SpanAggregation? read = null;
         try
         {
-            // The group limit is the span limit, so no group is dropped: the engine keeps the largest,
-            // and a rule that fires below its threshold has its smallest for its worst. The worst are
-            // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
-            return await TraceQLExecutor.AggregateAsync(
-                traces, predicate, from, to, keys,
-                spanLimit: TraceSpanLimit, groupLimit: TraceSpanLimit, ct: budget.Token).ConfigureAwait(false);
+            read = await Aggregate(budget.Token).ConfigureAwait(false);
+            if (AskAgain(read)) read = await Aggregate(budget.Token).ConfigureAwait(false);
+            return read;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            if (read is not null) return read;
             if (!preview && !statsAfter) WarnOutOfTime(rule);
             return null;
         }
+
+        // The group limit is the span limit, so no group is dropped: the engine keeps the largest,
+        // and a rule that fires below its threshold has its smallest for its worst. The worst are
+        // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
+        Task<SpanAggregation> Aggregate(CancellationToken token) => TraceQLExecutor.AggregateAsync(
+            traces, predicate, from, to, keys, spanLimit: SpanLimit, groupLimit: SpanLimit, ct: token);
     }
 
     /// <summary>
     /// The reading of a span read: a sample (<see cref="AlertReading.Sampled"/>) when the scan stopped
-    /// at its limit — every span of the window after the point it stopped at — or met trace data it
-    /// could not read; its measures are those of the spans read, and its count a floor. A scan that
-    /// stopped at its limit says how much of the window it covers, from that point to <paramref name="to"/>
+    /// at its limit — every span of the window after the point it stopped at — or did not read part
+    /// of the window's data (<see cref="AlertReading.UnreadData"/>); its measures are those of the
+    /// spans read, and its count a floor.
+    /// <list type="bullet">
+    /// <item>Only a scan that stopped at its limit is the window's newest spans: it says how many,
+    /// how much of the window they cover, from the point it stopped at to <paramref name="to"/>
     /// (<see cref="AlertReading.SampleCovers"/>), and how long a span it read can have run: from that
-    /// point to <paramref name="readAt"/>, when the read was made (<see cref="AlertReading.SampleLongestMs"/>).
+    /// point to <paramref name="readAt"/>, when the read was made (<see cref="AlertReading.SampleLongestMs"/>).</item>
+    /// <item>A scan that met a segment the store cannot read, or one it could not open on either ask,
+    /// went on to the older segments: what it read is the window but that segment, so no time is said
+    /// of it and no span it read is bounded — "part of the window's trace data could not be read".</item>
+    /// <item>Both at once: both said.</item>
+    /// </list>
     /// </summary>
     private AlertReading SpanReading(
         AlertRule rule, List<AlertGroupValue> values, int groupsFound, SpanAggregation agg,
         DateTimeOffset to, DateTimeOffset readAt, bool preview)
     {
+        bool atLimit = StoppedAtLimit(agg);
+        bool unread  = agg.Unreadable || agg.Truncated && !atLimit;
         TimeSpan? covers = null, longest = null;
-        if (agg.Truncated)
+        if (atLimit)
         {
             var floor = DateTimeOffset.UnixEpoch.AddTicks(agg.ScanFloorNano / TimeSpan.NanosecondsPerTick);
             covers  = to - floor     > TimeSpan.Zero ? to - floor     : TimeSpan.Zero;
             longest = readAt - floor > TimeSpan.Zero ? readAt - floor : TimeSpan.Zero;
         }
-        string? why = agg.Truncated
+        string? newest = atLimit
             ? $"only the newest {agg.SpansRead.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window were read"
-            : agg.Unreadable ? "part of the window's trace data could not be read" : null;
+            : null;
+        string? why = Both(newest, unread ? AlertReading.DataUnreadReason : null);
         if (why is not null && !preview)
-            WarnPartialRead(rule, covers is { } c ? $"{why} — its last {AlertReading.Duration(c)}" : why, sampled: true);
+            WarnPartialRead(rule,
+                Both(newest is not null && covers is { } c ? $"{newest} — its last {AlertReading.Duration(c)}" : newest,
+                     unread ? AlertReading.DataUnreadReason : null)!,
+                sampled: true);
         return new AlertReading
         {
             Values          = values,
             Partial         = why is not null,
             Sampled         = why is not null,
             PartialReason   = why,
-            SpansRead       = agg.Truncated ? agg.SpansRead : null,
+            UnreadData      = unread,
+            SpansRead       = atLimit ? agg.SpansRead : null,
             SampleCovers    = covers,
             SampleLongestMs = longest?.TotalMilliseconds,
             Scanned         = agg.SpansRead,
             GroupsFound     = groupsFound,
             Road            = AlertReadRoad.Spans,
         };
+
+        static string? Both(string? a, string? b) => a is null ? b : b is null ? a : $"{a}; {b}";
     }
 
     /// <summary>Says once a minute per rule that its span read ran out of time and the check passed it by.</summary>

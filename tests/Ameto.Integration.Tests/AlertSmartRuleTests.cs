@@ -627,6 +627,40 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Equal($"no data since {_t0.AddMinutes(3):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
     }
 
+    /// <summary>
+    /// A read cut short may have missed a group, as the time a server was down may: its check adds no
+    /// time to the group's absence. A whole read seven minutes after it — eleven since the group was
+    /// seen — keeps the group; one ten minutes after it resolves it, "no data since" its last sighting.
+    /// </summary>
+    [Fact]
+    public async Task A_read_cut_short_adds_no_time_to_a_groups_absence()
+    {
+        Write(_t0, "payments", LogLevel.Information, 900);
+        var rule = Save(SplitRule("cut", 500, b =>
+        {
+            b.Filter = null;
+            b.Measure = new AlertMeasure { Kind = AlertMeasureKind.Max, Property = "Elapsed" };
+            b.Comparator = AlertComparator.GreaterThan;
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+        _sent.Clear();
+
+        var budget = _evaluator.RuleEvaluationBudget;
+        _evaluator.RuleEvaluationBudget = TimeSpan.Zero;          // cut short at once
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(5));
+        Assert.Equal("partial", StateOf(rule).Skipped?.Reason);
+        _evaluator.RuleEvaluationBudget = budget;
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(12));
+        Assert.Equal(AlertState.Firing, GroupsOf(StateOf(rule))["payments"].State);
+        Assert.Empty(_sent);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(15));
+        var resolved = Assert.Single(_sent);
+        Assert.Equal($"no data since {_t0.AddMinutes(1):HH:mm} UTC", Assert.Single(resolved.Groups).Note);
+    }
+
     // ── Search slots ─────────────────────────────────────────────────────────────
 
     /// <summary>

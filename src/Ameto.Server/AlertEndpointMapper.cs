@@ -248,7 +248,8 @@ public static class AlertEndpointMapper
             }
             // A trace rule's road, as this read took it: its spans — how many were read, and when the
             // read stopped at its limit, the N of "by the newest N spans of the window", how much of
-            // the window they cover ("its last 42 s"), and whether a rule on span durations has a
+            // the window they cover ("its last 42 s"), whether part of the window's data went unread
+            // (unreadData), and whether a rule on span durations has a
             // threshold no span among them can have run (AlertEvaluator.SampleCannotReach) — or the
             // per-service statistics, which a rule they can answer reads when its spans cannot all be.
             if (reading.Road is { } road)
@@ -257,6 +258,7 @@ public static class AlertEndpointMapper
                 if (road == AlertReadRoad.Spans) answer["scanned"] = reading.Scanned;
                 if (reading.SpansRead is { } spansRead) answer["spansRead"] = spansRead;
                 if (reading.SampleCovers is { } covers) answer["spansCoverSeconds"] = Math.Round(covers.TotalSeconds, 3);
+                if (reading.UnreadData) answer["unreadData"] = true;
                 if (AlertEvaluator.SampleCannotReach(rule, reading)) answer["spansShorterThanThreshold"] = true;
             }
             if (reading.Partial)
@@ -631,7 +633,9 @@ public static class AlertEndpointMapper
     {
         bool changed = validateAll || existing is null || existing.Source != AlertSource.Metric
             || measure is not null
-            || !string.Equals(req.Metric?.Trim() ?? "", existing.Metric ?? "", StringComparison.Ordinal)
+            // Trimmed on both sides: the save trims the name it stores, but a rule saved before it did
+            // keeps its spaces, and a toggle of such a rule changes nothing of its definition.
+            || !string.Equals(req.Metric?.Trim() ?? "", existing.Metric?.Trim() ?? "", StringComparison.Ordinal)
             || !string.Equals(req.Aggregation ?? "", existing.Aggregation ?? "", StringComparison.OrdinalIgnoreCase)
             || req.Quantile != existing.Quantile || req.PerGroup != existing.PerGroup
             || !SameKeys(existing.GroupBy, req.GroupBy) || !SameLabels(existing.Labels, req.Labels);

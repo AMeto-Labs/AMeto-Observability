@@ -15,12 +15,25 @@ public sealed class AlertTraceQuery
         SpanPredicate predicate, SpanGroupKey[] keys, AlertMeasureKind measure, bool byStats, string? statsService)
     {
         Predicate = predicate; Keys = keys; Measure = measure; ByStats = byStats; StatsService = statsService;
+        Folded = Array.Exists(keys, static k => k.Field == SpanGroupField.Service)
+            ? Array.ConvertAll(keys, static k => k.Field == SpanGroupField.Service)
+            : [];
     }
 
     /// <summary>The filter, parsed: <see cref="TruePredicate"/> for an empty one, every span.</summary>
     public SpanPredicate                Predicate    { get; }
     public IReadOnlyList<SpanGroupKey>  Keys         { get; }
     public AlertMeasureKind             Measure      { get; }
+
+    /// <summary>
+    /// For each of <see cref="Keys"/>, whether its part folds case in a group's identity
+    /// (<see cref="AlertGroup.Of"/>): the service's, as the engine keys a service in any case. Empty
+    /// when no key is the service. The read and a restart's restore of a group fold the same parts.
+    /// </summary>
+    public bool[]                       Folded       { get; }
+
+    /// <summary>The fold of the one key of a rule the statistics read by service.</summary>
+    internal static readonly bool[] ServiceFolded = [true];
 
     /// <summary>
     /// A rule the per-service statistics — the figures the Traces page's service table and Latency

@@ -150,11 +150,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // The groups of rules split by groups, restored the way a rule's own state is: a Pending
         // group keeps the For credit it was seen to earn before the restart (#94), a Firing one is
         // taken as notified. Which rule definition they were tracked under is not known yet: the
-        // first check adopts the rule as it finds it (see RuleGroups.Definition).
+        // first check adopts the rule as it finds it (see RuleGroups.Definition). A row's key is
+        // folded as the rule's read folds it — a trace rule's service, kept as it was read and
+        // hashed in upper case — or the id it was tracked by would not come back.
+        var folds = new Dictionary<string, bool[]>(StringComparer.Ordinal);
         foreach (var (ruleId, row) in _persist.LoadGroupStates())
         {
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
-            var group = AlertGroup.Of(row.Key);
+            if (!folds.TryGetValue(ruleId, out var folded)) folds[ruleId] = folded = FoldedKeysOf(ruleId);
+            var group = AlertGroup.Of(row.Key, folded);
             bool retired = false;
             if (group.Id != row.GroupId)
             {
@@ -183,6 +187,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             };
         }
     }
+
+    /// <summary>
+    /// Which parts of a rule's group keys fold case, as its read folds them
+    /// (<see cref="AlertTraceQuery.Folded"/>): a TraceQL rule's service. None for any other rule,
+    /// a rule that is gone, or one whose query no longer builds — its rows then keep only the ids
+    /// their keys hash to as they are, and the rest are dropped, as a row that does not match is.
+    /// </summary>
+    private bool[] FoldedKeysOf(string ruleId) =>
+        _store.GetById(ruleId) is { IsTraceQuery: true } rule && TraceQueryOf(rule).Query is { } q ? q.Folded : [];
 
     // ── Public API (read by endpoints) ─────────────────────────────────────────
 

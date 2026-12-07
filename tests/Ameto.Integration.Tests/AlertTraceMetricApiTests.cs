@@ -211,6 +211,32 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     }
 
     /// <summary>
+    /// A metric rule saved before the save trimmed its metric's name is compared by the name trimmed:
+    /// a blank one is no metric, as an absent one is, and one with spaces around it is that metric —
+    /// so a toggle of either changes nothing of the definition and is not held to it, here an
+    /// aggregation the editor no longer offers.
+    /// </summary>
+    [Fact]
+    public async Task A_saved_metric_rule_whose_metric_has_spaces_around_it_stays_editable()
+    {
+        var store = _factory.Services.GetRequiredService<AlertRuleStore>();
+        store.Upsert(new AlertRule { Id = "blank-metric",  Name = "blank",  Source = AlertSource.Metric, Metric = " ", Aggregation = "max" });
+        store.Upsert(new AlertRule { Id = "spaced-metric", Name = "spaced", Source = AlertSource.Metric, Metric = " http_latency ", Aggregation = "median" });
+
+        var admin = As();
+        var blank = await admin.PutAsJsonAsync("/api/alerts/blank-metric", new
+        {
+            name = "blank", source = "Metric", metric = " ", aggregation = "max", enabled = false,
+        });
+        Assert.Equal(HttpStatusCode.OK, blank.StatusCode);
+        var spaced = await admin.PutAsJsonAsync("/api/alerts/spaced-metric", new
+        {
+            name = "spaced", source = "Metric", metric = " http_latency ", aggregation = "median", enabled = false,
+        });
+        Assert.Equal(HttpStatusCode.OK, spaced.StatusCode);
+    }
+
+    /// <summary>
     /// A metric rule is stored as the evaluator reads it and the editor offers it: the aggregation
     /// in lower case — "Quantile" from the API came back to the editor as no choice at all, and a
     /// save of it from the rule list lost its quantile — and the metric's name without spaces around it.
