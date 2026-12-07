@@ -448,6 +448,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     internal int ForgetVanishedForTest(long cutoffNano) => _vanished.Forget(cutoffNano);
 
     /// <summary>
+    /// The record <c>RemoveColdSegment</c> makes AFTER it has published the snapshot without the
+    /// segment, reachable from a test on its own: what a read over that snapshot meets when it runs
+    /// between the two.
+    /// </summary>
+    internal void RecordVanishedForTest(long minNano, long maxNano) => _vanished.Record(minNano, maxNano);
+
+    /// <summary>
     /// Test hook: does what a reader does when it opens a segment its own snapshot names and finds
     /// no file there. Compaction and retention both publish their snapshot change BEFORE unlinking
     /// anything, so a reader holding a slightly older snapshot meets missing files as a matter of
@@ -4886,11 +4893,23 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     // ── IServiceGraphProvider ──────────────────────────────────────────────────
 
+    /// <summary>
+    /// The graph of <c>[from, to]</c>: its EDGES from each segment's <c>.svcgraph</c> whole — a
+    /// segment the window touches gives every edge it holds, a merged one its whole time range's —
+    /// and its NODES from the window's span statistics, exact at both edges
+    /// (<see cref="GetWindowStatsAsync"/>). Cancelled like those: the nodes' read decompresses the
+    /// block each edge cuts.
+    /// </summary>
     public Task<ServiceGraphDto> GetServiceGraphAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<ServiceGraphDto>(ct);
         if (!TryEnterEngine()) return Task.FromResult(new ServiceGraphDto());
-        try { return Task.FromResult(GetServiceGraphCore(from, to)); }
+        try { return Task.FromResult(GetServiceGraphCore(from, to, ct)); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<ServiceGraphDto>(ct);
+        }
         finally { ExitEngine(); }
     }
 
@@ -4921,7 +4940,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         }
     }
 
-    private ServiceGraphDto GetServiceGraphCore(DateTimeOffset from, DateTimeOffset to)
+    private ServiceGraphDto GetServiceGraphCore(DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
         long fromNano = from.ToUnixTimeMilliseconds() * 1_000_000L;
         long toNano   = to.ToUnixTimeMilliseconds()   * 1_000_000L;
@@ -4959,10 +4978,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             AccumulateEdges(edgeAgg, spanSvc, runs.Hot,      fromNano, toNano);
         }
 
-        // Cold tier — read .svcgraph sidecars (no span deserialization). Added, never adopted.
+        // Cold tier — read .svcgraph sidecars (no span deserialization). Added, never adopted. WHOLE:
+        // the sidecar has no blocks to cut by, so a segment the window touches gives every edge of
+        // its time range — a merged one's reaching hours past the window. The nodes below are the
+        // window's own; docs/API.md says which is which.
         foreach (var seg in graphSegs)
         {
             if (seg.MaxStartNano < fromNano || seg.MinStartNano > toNano) continue;
+            ct.ThrowIfCancellationRequested();
             foreach (var e in ServiceGraphSidecar.ReadEdges(seg.FilePath))
             {
                 var acc = EdgeFor(edgeAgg, e.From, e.To);
@@ -4994,7 +5017,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // Node metrics from the per-service stats — the same window, so on a dashboard that asked
         // for the stats first this is the memoised result rather than a second pass over the tier.
         var statsMap = new Dictionary<string, ServiceSegmentStats>(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in GetWindowStatsCore(from, to, CancellationToken.None).Services)
+        foreach (var s in GetWindowStatsCore(from, to, ct).Services)
             statsMap[s.ServiceName] = s;
 
         var nodeDtos = new ServiceNodeDto[nodeNames.Count];

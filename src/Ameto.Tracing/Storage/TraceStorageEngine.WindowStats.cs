@@ -39,14 +39,20 @@ public sealed partial class TraceStorageEngine
     /// <summary>
     /// <see cref="GetWindowStatsAsync"/>'s services — the same object while it is memoised — for the
     /// callers that predate what it says about them. Exact at the edges like it, and silent about
-    /// what it could not vouch for. <paramref name="ct"/> is not observed, as it never was here: a
-    /// caller that has to stop asks the new method.
+    /// what it could not vouch for. Cancelled like it: a read decompresses the block each edge cuts,
+    /// in every segment the edge falls in (at most <see cref="StatsSidecar.MaxCutBlocksPerRead"/>),
+    /// and a caller that has gone stops that.
     /// </summary>
     public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<IReadOnlyList<ServiceSegmentStats>>(ct);
         if (!TryEnterEngine()) return Task.FromResult<IReadOnlyList<ServiceSegmentStats>>([]);
-        try { return Task.FromResult(GetWindowStatsCore(from, to, CancellationToken.None).Services); }
+        try { return Task.FromResult(GetWindowStatsCore(from, to, ct).Services); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IReadOnlyList<ServiceSegmentStats>>(ct);
+        }
         finally { ExitEngine(); }
     }
 
@@ -72,10 +78,12 @@ public sealed partial class TraceStorageEngine
         // second handover in a row is said: unreadable.
         for (int pass = 0; ; pass++)
         {
-            // ASKED ON BOTH SIDES OF THE SNAPSHOT. A segment that vanishes leaves the snapshot first
-            // and is recorded after, so it is asked again once the walk is done; a file that joins
-            // late is published first and its range taken back after, so it is asked before the
-            // snapshot is.
+            // ASKED BEFORE THE SNAPSHOT AND AGAIN AFTER THE WALK. A segment that vanishes leaves the
+            // snapshot first and has its range recorded after (RemoveColdSegment): a walk over the
+            // snapshot without it can end before the range is recorded, and its answer is memoised
+            // under that snapshot's key. Asked after the walk, the range reaches a walk that was under
+            // way when it was recorded; asked before, it reaches the memoised answer the next read of
+            // the same snapshot finds.
             bool unreadable = ColdWindowUnreadable(fromNano, toNano);
 
             // The cold array and the unflushed view come from ONE hold: taken separately, a flush
@@ -108,14 +116,33 @@ public sealed partial class TraceStorageEngine
                 if (seg.MaxStartNano < fromNano || seg.MinStartNano > toNano) continue;
                 ct.ThrowIfCancellationRequested();
                 var condition = StatsSidecar.AddWindow(seg, fromNano, toNano, window, ct);
-                if (condition is StatsSidecar.Condition.Missing or StatsSidecar.Condition.Gone
-                    && !IsColdListed(seg.FilePath))
+                if (condition == StatsSidecar.Condition.Sound) continue;
+
+                // HANDED OVER, WHATEVER THE READ MET. A segment retired under the read — merged away,
+                // expired — is in the next snapshot's replacement or gone on purpose, so its sidecar
+                // missing, its .trc gone, a sharing violation from the deletion under way, even a
+                // sidecar counted from its body alone: the next pass reads the snapshot that has the
+                // replacement, from a fresh total.
+                if (!IsStillListed(segs, seg.FilePath))
                 {
                     if (pass == 0) { handedOver = true; break; }
-                    continue;   // retired again under the second pass: unreadable (AddWindow said so), nothing to rebuild
+                    continue;   // retired again under the second pass: what AddWindow said stands, nothing to rebuild
                 }
-                if (condition is StatsSidecar.Condition.Stale or StatsSidecar.Condition.Missing)
-                    QueueStatsRebuild(seg);
+
+                switch (condition)
+                {
+                    case StatsSidecar.Condition.Missing:
+                        QueueStatsRebuild(seg, StatsRebuildPriority.Missing, key.SidecarGeneration);
+                        break;
+                    case StatsSidecar.Condition.CountedWhole:
+                        QueueStatsRebuild(seg, StatsRebuildPriority.CountedWhole, key.SidecarGeneration);
+                        break;
+                    case StatsSidecar.Condition.Stale:
+                        QueueStatsRebuild(seg, StatsRebuildPriority.Inside, key.SidecarGeneration);
+                        break;
+                    // Gone and Unreachable on a listed segment: the .trc lost, or a lock — nothing a
+                    // rebuild of the sidecar changes.
+                }
             }
             if (handedOver) continue;
 
@@ -129,22 +156,97 @@ public sealed partial class TraceStorageEngine
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="trcPath"/>, met in the snapshot <paramref name="segs"/>, is listed
+    /// still: at once while that snapshot is the engine's — a snapshot is replaced, never changed —
+    /// and by a walk of the current one otherwise.
+    /// </summary>
+    private bool IsStillListed(SpanSegmentInfo[] segs, string trcPath) =>
+        ReferenceEquals(_coldSegments, segs) || IsColdListed(trcPath);
+
     // ── .stats sidecars rebuilt from their segments ───────────────────────────────
     //
     // A sidecar that is missing, will not read, or was written by a release before the block
-    // section is rebuilt from the segment's spans — once, in the background, by the index worker's
-    // tick (TraceIndexBackfillWorker), and read from then on. A read that meets one queues it and
-    // answers honestly meanwhile: unreadable, or counted whole and said so. The first read after an
-    // upgrade therefore costs what it always did, and the next ones are exact.
+    // section is rebuilt from the segment's spans — in the background, by the index worker's tick
+    // (TraceIndexBackfillWorker) whatever its mode, and read from then on. A read that meets one
+    // queues it and answers honestly meanwhile: unreadable, or counted whole and said so.
+    //
+    // IN THE ORDER OF WHAT IT COSTS AN ANSWER: a missing sidecar first (its window is unreadable
+    // until it is back), then one counted whole across an edge (the answer says it is inexact), then
+    // one inside a window (exact already, without duration sums: only a later edge needs its
+    // section) — first come, first served within each. One a tick: every rebuild reads its whole
+    // segment, and after an upgrade every sidecar is an older release's — though only the segments
+    // a window has read are queued.
+    //
+    // NOTHING HERE GIVES UP FOR GOOD ON THE MACHINE'S ACCOUNT. A fault of the machine's — a disk
+    // error, a handle limit — is tried again after StatsRebuildRetryMs, and after
+    // MaxStatsRebuildAttempts of them in a row after StatsRebuildPauseMs, for the process's life.
+    // Only the segment's own bytes are final: they will not change. And a rename the old sidecar's
+    // readers hold off is no fault at all: the new sidecar waits beside it.
 
-    /// <summary>How many times one segment's sidecar is rebuilt in one process: a fault of the machine's gets two more tries, the file's none.</summary>
-    private const int MaxStatsRebuildAttempts = 3;
+    /// <summary>Machine faults in a row before a segment's rebuild waits <see cref="StatsRebuildPauseMs"/> instead of <see cref="StatsRebuildRetryMs"/>.</summary>
+    internal const int MaxStatsRebuildAttempts = 3;
 
-    private readonly Lock                     _statsRebuildGate     = new();
-    private readonly HashSet<string>          _statsRebuildQueue    = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int>  _statsRebuildAttempts = new(StringComparer.Ordinal);
+    /// <summary>Before the next try after a machine fault, while fewer than <see cref="MaxStatsRebuildAttempts"/> have come in a row.</summary>
+    internal const long StatsRebuildRetryMs = 15_000;
 
-    /// <summary>Released when a rebuild is queued: wakes the worker from its idle wait (<see cref="WaitForStatsRebuildAsync"/>).</summary>
+    /// <summary>
+    /// After <see cref="MaxStatsRebuildAttempts"/> machine faults in a row. And after a rebuild that
+    /// took its place, before the same segment is rebuilt again: a sidecar a later read meets stale
+    /// or missing again is either one a rebuild does not cure — not to be rebuilt on every tick — or
+    /// one deleted by hand, which can wait.
+    /// </summary>
+    internal const long StatsRebuildPauseMs = 10 * 60_000;
+
+    /// <summary>The first wait after the old sidecar's readers held a rename off; doubling, up to <see cref="StatsRebuildPauseMs"/>.</summary>
+    internal const long StatsRenameRetryMs = 5_000;
+
+    /// <summary>Tries of one rename — 5 ms apart, doubling, about 0.6 s in all — before the new sidecar waits for a later tick.</summary>
+    internal const int StatsRenameTries = 8;
+
+    /// <summary>The order the rebuild queue is taken in: what costs an answer most, first.</summary>
+    private enum StatsRebuildPriority : byte
+    {
+        /// <summary>Missing, or its body will not read: the window is unreadable until it is back.</summary>
+        Missing,
+
+        /// <summary>Counted whole across an edge: the answer says it is inexact until it is back.</summary>
+        CountedWhole,
+
+        /// <summary>Inside the window: exact from its body already; only a later edge needs its section.</summary>
+        Inside,
+    }
+
+    /// <summary>One segment's place in the rebuild queue, and what its rebuilds have come to in this process.</summary>
+    private sealed class StatsRebuild
+    {
+        public bool Queued;
+        public StatsRebuildPriority Priority;
+        /// <summary>The order it was queued in, within its priority.</summary>
+        public long Seq;
+        /// <summary>Not taken before this (<see cref="NowMs"/>): a fault's retry, a pause, a held rename's wait.</summary>
+        public long DueMs;
+        /// <summary>Machine faults in a row.</summary>
+        public int Failures;
+        /// <summary>Renames the old sidecar's readers held off, in a row.</summary>
+        public int Held;
+        /// <summary>Its own bytes say no: not rebuilt again in this process.</summary>
+        public bool Final;
+        /// <summary>Its new sidecar is written (<c>.stats.tmp</c>) and waits to take the old one's place.</summary>
+        public bool Written;
+        /// <summary>
+        /// <see cref="_statsSidecarGeneration"/> once its rebuild took its place: a read whose snapshot
+        /// is older met the sidecar it replaced, and does not queue it again.
+        /// </summary>
+        public long PublishedAt = -1;
+    }
+
+    private readonly Lock                              _statsRebuildGate = new();
+    private readonly Dictionary<string, StatsRebuild>  _statsRebuilds    = new(StringComparer.Ordinal);
+    private int  _statsRebuildQueued;
+    private long _statsRebuildSeq;
+
+    /// <summary>Released when a rebuild that can run now is queued: wakes the worker from its idle wait (<see cref="WaitForStatsRebuildAsync"/>).</summary>
     private readonly SemaphoreSlim _statsRebuildWanted = new(0, 1);
 
     /// <summary>
@@ -156,109 +258,215 @@ public sealed partial class TraceStorageEngine
     /// <summary>Test seam: called with the segment each time a rebuild reads its spans. Null in production.</summary>
     internal Action<string>? _statsRebuildReadForTest;
 
-    /// <summary>Test hook: segments waiting for their sidecar to be rebuilt.</summary>
+    /// <summary>Test seam: called with the segment and the try each time the old sidecar's readers hold a rename off, before the wait. Null in production.</summary>
+    internal Action<string, int>? _statsRenameHeldForTest;
+
+    /// <summary>
+    /// Test seam: called with the segment and the try just before each rename, inside its catch — so a
+    /// test can refuse a rename as an open file does, on any OS. Null in production.
+    /// </summary>
+    internal Action<string, int>? _beforeStatsRenameForTest;
+
+    /// <summary>
+    /// Test seam: the clock rebuilds are due by, in milliseconds, in place of
+    /// <see cref="Environment.TickCount64"/> — so a test can say "not yet" and "now" without waiting
+    /// out a pause. Null in production.
+    /// </summary>
+    internal Func<long>? _clockMsForTest;
+
+    /// <summary>The clock rebuilds are due by.</summary>
+    private long NowMs() => _clockMsForTest?.Invoke() ?? Environment.TickCount64;
+
+    /// <summary>Test hook: segments waiting for their sidecar to be rebuilt, due or not.</summary>
     internal int StatsRebuildQueuedForTest
     {
-        get { lock (_statsRebuildGate) return _statsRebuildQueue.Count; }
+        get { lock (_statsRebuildGate) return _statsRebuildQueued; }
     }
 
-    private void QueueStatsRebuild(SpanSegmentInfo seg)
+    private void QueueStatsRebuild(SpanSegmentInfo seg, StatsRebuildPriority priority, long readGeneration)
     {
         // A v2 segment's spans are maps, and compaction rewrites it — sidecar and all.
         if (seg.FormatVersion < 3) return;
+        long now = NowMs();
         lock (_statsRebuildGate)
         {
-            _statsRebuildAttempts.TryGetValue(seg.FilePath, out int attempts);
-            if (attempts >= MaxStatsRebuildAttempts || !_statsRebuildQueue.Add(seg.FilePath)) return;
+            ref var r = ref CollectionsMarshal.GetValueRefOrAddDefault(_statsRebuilds, seg.FilePath, out _);
+            r ??= new StatsRebuild();
+            if (r.Final || readGeneration < r.PublishedAt) return;
+            if (!r.Queued)
+            {
+                r.Queued   = true;
+                r.Priority = priority;
+                r.Seq      = ++_statsRebuildSeq;
+                _statsRebuildQueued++;
+            }
+            else if (priority < r.Priority) r.Priority = priority;   // met again where it costs more
+            if (r.DueMs > now) return;                                // waiting out a fault or a pause: the worker wakes for it by its own clock
         }
-        if (_statsRebuildWanted.CurrentCount == 0)
-        {
-            try { _statsRebuildWanted.Release(); }
-            catch (SemaphoreFullException) { /* another queueing woke it first */ }
-        }
+        WakeStatsRebuild();
+    }
+
+    private void WakeStatsRebuild()
+    {
+        if (_statsRebuildWanted.CurrentCount != 0) return;
+        try { _statsRebuildWanted.Release(); }
+        catch (SemaphoreFullException) { /* another queueing woke it first */ }
     }
 
     /// <summary>
-    /// The worker's idle wait: <paramref name="timeout"/>, or less when a read has queued a rebuild —
-    /// so a sidecar a read found missing is back within seconds, not at the next five-minute tick.
+    /// The worker's idle wait: <paramref name="timeout"/>, or less when a read has queued a rebuild
+    /// that can run now — so a sidecar a read found missing is back within seconds, not at the next
+    /// five-minute tick.
     /// </summary>
     internal Task<bool> WaitForStatsRebuildAsync(TimeSpan timeout, CancellationToken ct) =>
         _statsRebuildWanted.WaitAsync(timeout, ct);
 
     /// <summary>
-    /// Rebuilds the sidecar of one queued segment, if any is queued. True when one was taken off the
-    /// queue, whatever came of it. Run on the index worker's tick, outside its mode gate: this is not
-    /// an index operation, and <c>Off</c> must not leave a sidecar missing for the process's life.
+    /// How long until the earliest queued rebuild is due — zero when one is due now — or null when
+    /// none is queued: what bounds the index worker's idle wait.
+    /// </summary>
+    internal TimeSpan? NextStatsRebuildIn()
+    {
+        long now = NowMs();
+        lock (_statsRebuildGate)
+        {
+            if (_statsRebuildQueued == 0) return null;
+            long due = long.MaxValue;
+            foreach (var r in _statsRebuilds.Values)
+                if (r.Queued && r.DueMs < due) due = r.DueMs;
+            return TimeSpan.FromMilliseconds(Math.Max(0L, due - now));
+        }
+    }
+
+    /// <summary>
+    /// Rebuilds the sidecar of the queued segment that is due and costs an answer most, if any is.
+    /// True when one was taken off the queue, whatever came of it. Run on the index worker's tick,
+    /// outside its mode gate: this is not an index operation, and <c>Off</c> must not leave a
+    /// sidecar missing for the process's life.
     /// </summary>
     internal bool RebuildNextStatsSidecar(CancellationToken ct = default)
     {
-        string? path = null;
+        string? path    = null;
+        bool    written = false;
+        long    now     = NowMs();
         lock (_statsRebuildGate)
         {
-            foreach (var queued in _statsRebuildQueue) { path = queued; break; }
-            if (path is null) return false;
-            _statsRebuildQueue.Remove(path);
-            CollectionsMarshal.GetValueRefOrAddDefault(_statsRebuildAttempts, path, out _)++;
+            StatsRebuild? next = null;
+            foreach (var (p, r) in _statsRebuilds)
+            {
+                if (!r.Queued)
+                {
+                    // Settled, and its pause over: nothing left to remember. (Removal while
+                    // enumerating a Dictionary is allowed.)
+                    if (!r.Final && !r.Written && r.Failures == 0 && r.Held == 0 && r.DueMs <= now)
+                        _statsRebuilds.Remove(p);
+                    continue;
+                }
+                if (r.DueMs > now) continue;
+                if (next is null || r.Priority < next.Priority || (r.Priority == next.Priority && r.Seq < next.Seq))
+                {
+                    next = r;
+                    path = p;
+                }
+            }
+            if (next is null) return false;
+            next.Queued = false;
+            _statsRebuildQueued--;
+            written = next.Written;
         }
 
         if (!TryBeginHeavyPhase()) return false;   // the teardown has begun
-        try { RebuildStatsSidecar(path, ct); }
+        try { RebuildStatsSidecar(path!, written, ct); }
         finally { EndHeavyPhase(); }
         return true;
     }
 
-    private void RebuildStatsSidecar(string trcPath, CancellationToken ct)
+    private void RebuildStatsSidecar(string trcPath, bool written, CancellationToken ct)
     {
+        string statsPath = Path.ChangeExtension(trcPath, ".stats");
+        string tmp       = statsPath + ".tmp";   // swept at startup like every other temp
+
         // Merged away or expired since a read queued it. Its path will not come back (a segment's name
-        // carries a nonce), so its count goes too; a sidecar that was rebuilt keeps its count, which is
-        // what bounds a sidecar that would read stale again however often it were rebuilt.
+        // carries a nonce), so neither does its entry.
         if (!IsColdListed(trcPath))
         {
-            lock (_statsRebuildGate) _statsRebuildAttempts.Remove(trcPath);
+            if (written) TryDeleteQuietly(tmp);
+            ForgetStatsRebuild(trcPath);
             return;
         }
 
-        string statsPath = Path.ChangeExtension(trcPath, ".stats");
-        string tmp       = statsPath + ".tmp";   // swept at startup like every other temp
         try
         {
-            _statsRebuildReadForTest?.Invoke(trcPath);
-            using (var builder = SpanReader.RebuildStats(trcPath, ct))
+            // A sidecar written on an earlier tick, whose rename the old one's readers held off, is not
+            // written again: a segment's spans under one path never change.
+            if (!written || !File.Exists(tmp))
             {
-                if (builder.ServiceCount == 0) return;   // no spans, nothing to say — as the flush writes nothing
-                builder.WriteTo(tmp);                    // fsynced before the rename below
+                _statsRebuildReadForTest?.Invoke(trcPath);
+                using var builder = SpanReader.RebuildStats(trcPath, ct);
+                if (builder.ServiceCount == 0)             // no spans, nothing to say — as the flush writes nothing
+                {
+                    ForgetStatsRebuild(trcPath);
+                    return;
+                }
+                builder.WriteTo(tmp);                      // fsynced before the rename below
             }
 
-            // UNDER THE READ LOCK, and only while the segment is still listed. Every deletion of a
-            // segment's files — a merge retiring its sources, retention — first takes it out of the
-            // snapshot under the WRITE lock, so a listed path is not being deleted, and one deleted
-            // after this lock is released takes the new sidecar with the rest of its files.
-            bool published = false;
-            _lock.EnterReadLock();
-            try
+            switch (PublishRebuiltSidecar(trcPath, tmp, statsPath, ct))
             {
-                if (IsColdListedLocked(trcPath))
+                case Publish.Published:
                 {
-                    File.Move(tmp, statsPath, overwrite: true);
-                    published = true;
+                    long generation = Interlocked.Increment(ref _statsSidecarGeneration);
+                    lock (_statsRebuildGate)
+                    {
+                        var r = StatsRebuildLocked(trcPath);
+                        if (r.Queued) { r.Queued = false; _statsRebuildQueued--; }   // a read that met the old sidecar
+                        r.Written     = false;
+                        r.Failures    = 0;
+                        r.Held        = 0;
+                        r.PublishedAt = generation;
+                        r.DueMs       = NowMs() + StatsRebuildPauseMs;
+                    }
+                    _logger.LogInformation(
+                        "Rebuilt the span statistics sidecar of {File} from its spans: window statistics read it "
+                      + "block by block from now on", trcPath);
+                    return;
+                }
+
+                case Publish.NotListed:
+                    TryDeleteQuietly(tmp);
+                    ForgetStatsRebuild(trcPath);
+                    return;
+
+                default:   // Publish.Held
+                {
+                    int  held;
+                    long wait;
+                    lock (_statsRebuildGate)
+                    {
+                        var r = StatsRebuildLocked(trcPath);
+                        r.Written = true;
+                        held      = ++r.Held;
+                        wait      = Math.Min(StatsRenameRetryMs << Math.Min(held - 1, 16), StatsRebuildPauseMs);
+                        RequeueLocked(r, NowMs() + wait);
+                    }
+                    if (held == 1)
+                        _logger.LogInformation(
+                            "The rebuilt span statistics sidecar of {File} could not take the old one's place: "
+                          + "the old one is held open (a window read, or another program). It waits beside it "
+                          + "and is renamed in on a later tick, without reading the segment again", trcPath);
+                    return;
                 }
             }
-            finally { _lock.ExitReadLock(); }
-
-            if (!published)
-            {
-                TryDeleteQuietly(tmp);
-                lock (_statsRebuildGate) _statsRebuildAttempts.Remove(trcPath);
-                return;
-            }
-            Interlocked.Increment(ref _statsSidecarGeneration);
-            _logger.LogInformation(
-                "Rebuilt the span statistics sidecar of {File} from its spans: window statistics read it "
-              + "block by block from now on", trcPath);
         }
         catch (OperationCanceledException)
         {
             TryDeleteQuietly(tmp);
+            lock (_statsRebuildGate)
+            {
+                var r = StatsRebuildLocked(trcPath);
+                r.Written = false;
+                RequeueLocked(r, r.DueMs);   // not a fault: it is taken up again where it was
+            }
             throw;
         }
         catch (Exception ex) when (FileBounds.DescribesContent(ex) || ex is NotSupportedException)
@@ -266,19 +474,114 @@ public sealed partial class TraceStorageEngine
             // The segment's own bytes say no (or a format this build does not walk): asking again will
             // not change them. Every other read of the segment meets the same bytes and says so itself.
             TryDeleteQuietly(tmp);
-            lock (_statsRebuildGate) _statsRebuildAttempts[trcPath] = MaxStatsRebuildAttempts;
+            lock (_statsRebuildGate)
+            {
+                var r = StatsRebuildLocked(trcPath);
+                r.Final   = true;
+                r.Written = false;
+            }
             _logger.LogWarning(ex,
                 "Could not rebuild the span statistics sidecar of {File}: its spans do not read. Window "
               + "statistics report the segment as unreadable, or count it whole and say so, until it is "
-              + "merged or expires", trcPath);
+              + "merged or expires; it is not rebuilt again before the server restarts", trcPath);
         }
         catch (Exception ex)
         {
+            // The machine's, not the file's: a disk error, a full disk, a handle limit. Tried again —
+            // a few seconds on, and after a run of them after a pause — for the process's life.
             TryDeleteQuietly(tmp);
+            int  failures;
+            long wait;
+            lock (_statsRebuildGate)
+            {
+                var r = StatsRebuildLocked(trcPath);
+                r.Written = false;
+                failures  = ++r.Failures;
+                wait      = failures >= MaxStatsRebuildAttempts ? StatsRebuildPauseMs : StatsRebuildRetryMs;
+                if (failures >= MaxStatsRebuildAttempts) r.Failures = 0;
+                RequeueLocked(r, NowMs() + wait);
+            }
             _logger.LogWarning(ex,
-                "Could not rebuild the span statistics sidecar of {File} this time; the next read that "
-              + "meets it queues it again (at most {Max} attempts in this process)",
-                trcPath, MaxStatsRebuildAttempts);
+                "Could not rebuild the span statistics sidecar of {File} ({Failures} failure(s) in a row); it is "
+              + "tried again in {Wait}. Window statistics report the segment as unreadable, or count it whole "
+              + "and say so, until then", trcPath, failures, TimeSpan.FromMilliseconds(wait));
+        }
+    }
+
+    private enum Publish : byte { Published, NotListed, Held }
+
+    /// <summary>
+    /// Renames the rebuilt sidecar into place — while the segment is listed, and trying again for a
+    /// moment when the old sidecar is held open: on Windows a rename over an open file is refused
+    /// even when every handle shares delete, as a window read's does (<c>StatsSidecar.AddWindow</c>).
+    /// A read holds it for as long as it reads the sidecar's bytes; another program (an antivirus, a
+    /// backup agent) may hold it longer, and then the new sidecar waits for a later tick.
+    /// </summary>
+    private Publish PublishRebuiltSidecar(string trcPath, string tmp, string statsPath, CancellationToken ct)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            // UNDER THE READ LOCK, and only while the segment is still listed. Every deletion of a
+            // segment's files — a merge retiring its sources, retention — first takes it out of the
+            // snapshot under the WRITE lock, so a listed path is not being deleted, and one deleted
+            // after this lock is released takes the new sidecar with the rest of its files. Held for
+            // one rename and released between tries: flushes and merges publish under the write
+            // lock, and wait for it.
+            _lock.EnterReadLock();
+            try
+            {
+                if (!IsColdListedLocked(trcPath)) return Publish.NotListed;
+                try
+                {
+                    _beforeStatsRenameForTest?.Invoke(trcPath, attempt);
+                    File.Move(tmp, statsPath, overwrite: true);
+                    return Publish.Published;
+                }
+                catch (Exception ex) when (IsHeldOpen(ex))
+                {
+                    if (attempt >= StatsRenameTries) return Publish.Held;
+                }
+            }
+            finally { _lock.ExitReadLock(); }
+
+            _statsRenameHeldForTest?.Invoke(trcPath, attempt);
+            if (ct.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(5 << (attempt - 1))))
+                ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>
+    /// A rename refused because the file it replaces is open: access denied when every handle shares
+    /// delete (a window read's), a sharing or lock violation when one does not (another program's).
+    /// </summary>
+    private static bool IsHeldOpen(Exception ex) =>
+        ex is UnauthorizedAccessException
+        || ex is IOException { HResult: unchecked((int)0x80070020) or unchecked((int)0x80070021) };
+
+    /// <summary>The entry of <paramref name="trcPath"/>, made when there is none. Caller holds the gate.</summary>
+    private StatsRebuild StatsRebuildLocked(string trcPath)
+    {
+        ref var r = ref CollectionsMarshal.GetValueRefOrAddDefault(_statsRebuilds, trcPath, out _);
+        return r ??= new StatsRebuild();
+    }
+
+    /// <summary>Back on the queue, due at <paramref name="dueMs"/>, keeping its priority. Caller holds the gate.</summary>
+    private void RequeueLocked(StatsRebuild r, long dueMs)
+    {
+        if (!r.Queued)
+        {
+            r.Queued = true;
+            r.Seq    = ++_statsRebuildSeq;
+            _statsRebuildQueued++;
+        }
+        r.DueMs = dueMs;
+    }
+
+    private void ForgetStatsRebuild(string trcPath)
+    {
+        lock (_statsRebuildGate)
+        {
+            if (_statsRebuilds.Remove(trcPath, out var r) && r.Queued) _statsRebuildQueued--;
         }
     }
 

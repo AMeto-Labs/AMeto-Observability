@@ -155,8 +155,8 @@ public sealed class FileBoundsConventionTests
             "max is GetMaxCharCount of a service name whose length is a 16-bit field of the parsed body: 65 536 at most",
         ["StatsSidecar.cs:name = ArrayPool<byte>.Shared.Rent(need)"] =
             "the .stats WRITER (Builder.WriteTo): need is the UTF-8 length of a service name this process holds",
-        ["StatsSidecar.cs:byte[] head    = ArrayPool<byte>.Shared.Rent(headLen)"] =
-            "the .stats WRITER (Builder.WriteTo): headLen is the section head of this process's own services",
+        ["StatsSidecar.cs:byte[] head    = ArrayPool<byte>.Shared.Rent(headLen + CrcBytes)"] =
+            "the .stats WRITER (Builder.WriteTo): headLen is the section head of this process's own services, and its checksum",
         ["SpanReader.cs:rented = ArrayPool<char>.Shared.Rent(length)"] =
             "WalkScalars: length is GetMaxCharCount of a service name inside a block ReadBlockAt has already bounded "
           + "by the file and by MaxBlockBytes; one buffer serves the block's spans",

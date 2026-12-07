@@ -356,6 +356,34 @@ public sealed class StatsPageEndpointsTests
         Assert.All(rows, r => Assert.Equal(!whole, r.GetProperty("unreadable").GetBoolean()));
     }
 
+    /// <summary>
+    /// THE LATENCY ANSWER SAYS IN A HEADER WHETHER ITS WINDOW WAS READ — the one place it can when no
+    /// row came of it: an empty array alone reads "no spans", where the window may have been all
+    /// unreadable. Sent on every answer, <c>true</c> or <c>false</c>, so a client tells this server's
+    /// "read" from an older server's silence; the body stays the array every client parses.
+    /// </summary>
+    [Theory]
+    [InlineData(true,  false)]
+    [InlineData(true,  true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task The_latency_answer_says_in_a_header_whether_its_window_was_read(bool unreadable, bool rows)
+    {
+        ServiceSegmentStats[] services = rows ? FixedSpanReadFactory.Whole : [];
+        var read = new TraceStatsRead(services, 1_000_000_000L, 2_000_000_000L, OutsideAtMost: 0, Unreadable: unreadable);
+        using var factory = new FixedSpanReadFactory(read);
+        var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/traces/latency");
+        response.EnsureSuccessStatusCode();
+        Assert.True(response.Headers.TryGetValues("X-Ameto-Span-Unreadable", out var said), "no X-Ameto-Span-Unreadable header");
+        Assert.Equal(unreadable ? "true" : "false", Assert.Single(said));
+
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(JsonValueKind.Array, body.ValueKind);
+        Assert.Equal(rows ? 2 : 0, body.GetArrayLength());
+    }
+
     // ── Metrics ───────────────────────────────────────────────────────────────────────────────
 
     [Fact]

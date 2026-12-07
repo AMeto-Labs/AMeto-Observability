@@ -16,6 +16,12 @@ namespace Ameto.Tracing;
 
 public static class TraceQueryEndpointMapper
 {
+    /// <summary>
+    /// On <c>GET /api/traces/latency</c>: <c>true</c> when part of the window could not be read — what
+    /// every row's <c>unreadable</c> says, and the only place it is said when there is no row.
+    /// </summary>
+    internal const string SpanUnreadableHeader = "X-Ameto-Span-Unreadable";
+
     public static void MapTraceEndpoints(this WebApplication app)
     {
         // All trace read endpoints require the Traces view scope (admin bypasses).
@@ -156,6 +162,11 @@ public static class TraceQueryEndpointMapper
                 })
                 .ToList();
 
+            // THE WINDOW'S WORD, WHERE A ROW CANNOT CARRY IT: a window none of whose spans could be
+            // read has no row to say so on, and its empty array read as "no spans". In a header, so
+            // the body stays the array every client parses; always sent, so a client can tell this
+            // server's "false" from an older server's silence.
+            ctx.Response.Headers[SpanUnreadableHeader] = read.Unreadable ? "true" : "false";
             await ctx.Response.WriteAsJsonAsync(result);
         });
 

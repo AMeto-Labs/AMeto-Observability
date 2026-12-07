@@ -866,9 +866,18 @@ internal static class SpanReader
         }
     }
 
+    /// <summary>Counts nothing but the starts' range — the walk returns the spans' number.</summary>
     private struct CountOnly : IScalarSpanSink
     {
-        public readonly bool Wants(long startNano) => false;
+        public long Min, Max;
+
+        public bool Wants(long startNano)
+        {
+            if (startNano < Min) Min = startNano;
+            if (startNano > Max) Max = startNano;
+            return false;
+        }
+
         public readonly void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status) { }
     }
 
@@ -888,6 +897,26 @@ internal static class SpanReader
             into.Add(service, startNano, durationNanos, status);
     }
 
+    /// <summary>The most an LZ4 frame can expand: a match's length runs on at one byte per 255 it repeats.</summary>
+    private const int MaxLz4Expansion = 255;
+
+    /// <summary>
+    /// <paramref name="into"/> from <paramref name="offset"/>, whole: false only where the file ends
+    /// first. One positional read may return less than was asked without the file ending — a
+    /// network volume, a filter driver — and taken as the end it would call a sound block torn.
+    /// </summary>
+    private static bool ReadFullyAt(Microsoft.Win32.SafeHandles.SafeFileHandle handle, Span<byte> into, long offset)
+    {
+        while (!into.IsEmpty)
+        {
+            int n = RandomAccess.Read(handle, into, offset);
+            if (n <= 0) return false;
+            into    = into[n..];
+            offset += n;
+        }
+        return true;
+    }
+
     /// <summary>
     /// Reads the block at <paramref name="offset"/> of an open <c>.trc</c> — the 8-byte length pair and
     /// its frame — into rented buffers, decompressed. Bounded against the file and the block ceiling
@@ -899,7 +928,7 @@ internal static class SpanReader
         if (offset < 27 || offset > fileLength - 8)
             throw new InvalidDataException($"A block offset of {offset} lies outside {filePath}");
         Span<byte> head = stackalloc byte[8];
-        if (RandomAccess.Read(handle, head, offset) != head.Length)
+        if (!ReadFullyAt(handle, head, offset))
             throw new EndOfStreamException($"A block header is cut short in {filePath}");
         uint compSize = BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
         FileBounds.RequireLengthFits(compSize, fileLength - offset - head.Length, "Block", filePath);
@@ -909,13 +938,26 @@ internal static class SpanReader
         byte[]? rawBuf = null;
         try
         {
-            if (RandomAccess.Read(handle, comp.AsSpan(0, (int)compSize), offset + head.Length) != compSize)
+            if (!ReadFullyAt(handle, comp.AsSpan(0, (int)compSize), offset + head.Length))
                 throw new EndOfStreamException($"A block is cut short in {filePath}");
-            rawLength = LZ4Pickler.UnpickledSize(comp.AsSpan(0, (int)compSize));
-            if (rawLength is < 0 or > MaxBlockBytes)
-                throw new InvalidDataException($"A block decompresses to {rawLength} bytes in {filePath}");
-            rawBuf = ArrayPool<byte>.Shared.Rent(rawLength);
-            LZ4Pickler.Unpickle(comp.AsSpan(0, (int)compSize), rawBuf.AsSpan(0, rawLength));
+            var frame = comp.AsSpan(0, (int)compSize);
+            try
+            {
+                rawLength = LZ4Pickler.UnpickledSize(frame);
+                // No LZ4 frame expands past 255 to 1 (a run of matches costs a byte per 255 bytes it
+                // repeats): a header that claims more is torn, and is refused before it sizes a buffer.
+                if (rawLength < 0 || rawLength > MaxBlockBytes || rawLength > (long)compSize * MaxLz4Expansion + 64)
+                    throw new InvalidDataException($"A block of {compSize} bytes claims to decompress to {rawLength} in {filePath}");
+                rawBuf = ArrayPool<byte>.Shared.Rent(rawLength);
+                LZ4Pickler.Unpickle(frame, rawBuf.AsSpan(0, rawLength));
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException
+                                       && !FileBounds.DescribesContent(ex))
+            {
+                // The codec's word for a frame it cannot decode: the file's bytes, as every other
+                // fault of a block's content is said here.
+                throw new InvalidDataException($"A block does not decompress in {filePath}", ex);
+            }
             var result = rawBuf;
             rawBuf = null;
             return result;
@@ -930,23 +972,28 @@ internal static class SpanReader
     /// <summary>
     /// Adds the spans of ONE block whose start lies in the window of <paramref name="into"/> — the block
     /// a window edge cuts, found by its file offset in the <c>.stats</c> section. ALL OR NOTHING: the
-    /// block is walked once to prove it whole and to count it against <paramref name="expectedSpans"/>
-    /// (what the section says it holds), and only then walked again to add; a block that fails either
-    /// way throws having added nothing.
+    /// block is walked once to prove it whole and to hold it to what the section says of it — its
+    /// span count, <paramref name="expectedSpans"/>, and the range of its starts,
+    /// <paramref name="expectedMin"/> to <paramref name="expectedMax"/>, the very range that made it
+    /// a block an edge cuts — and only then walked again to add; a block that fails either way throws
+    /// having added nothing.
     /// </summary>
     internal static void AddBlockWindow(
         Microsoft.Win32.SafeHandles.SafeFileHandle trc, long trcLength, long offset, uint expectedSpans,
-        StatsSidecar.WindowStats into, string filePath)
+        long expectedMin, long expectedMax, StatsSidecar.WindowStats into, string filePath)
     {
         byte[] raw = ReadBlockAt(trc, trcLength, offset, filePath, out int rawLength);
         try
         {
             var block = raw.AsMemory(0, rawLength);
-            var count = new CountOnly();
+            var count = new CountOnly { Min = long.MaxValue, Max = long.MinValue };
             int spans = WalkScalars(block, ref count);
             if (spans != expectedSpans)
                 throw new InvalidDataException(
                     $"The block at {offset} of {filePath} holds {spans} spans where its .stats section says {expectedSpans}");
+            if (count.Min != expectedMin || count.Max != expectedMax)
+                throw new InvalidDataException(
+                    $"The block at {offset} of {filePath} starts from {count.Min} to {count.Max} where its .stats section says {expectedMin} to {expectedMax}");
 
             var sink = new WindowSink(into);
             WalkScalars(block, ref sink);
@@ -1002,7 +1049,7 @@ internal static class SpanReader
                 }
                 finally { ArrayPool<byte>.Shared.Return(raw); }
 
-                if (RandomAccess.Read(handle, head, pos) != head.Length)
+                if (!ReadFullyAt(handle, head, pos))
                     throw new EndOfStreamException($"A block header is cut short in {trcPath}");
                 pos += head.Length + BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
             }
