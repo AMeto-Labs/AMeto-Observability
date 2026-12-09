@@ -831,7 +831,7 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.Equal(1, e.AdoptionSnapshotSwapsForTest);
         Assert.Empty(e.UnnamedSegmentsForTest);
         Assert.Equal("Trace catalog adopted 6 segment(s) it had not named — their registration had failed at a flush, "
-                   + "at the load or when a retry read them",
+                   + "at the load, when a retry read them or at the merge that wrote them",
             Assert.Single(lines.All, l => l.Level == MsLogLevel.Information
                                        && l.Message.StartsWith("Trace catalog adopted", StringComparison.Ordinal)).Message);
         var ids = e.ColdSegmentsForTest.Select(s => s.SegmentId).ToArray();
@@ -1190,7 +1190,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
                       + "its size and last write unchanged in between", settled);
         Assert.Contains($"[{_baseNano}, {_baseNano + 19 * Ms}]", settled);
         Assert.Contains("until the next start, which deletes it if its header can still be read then and keeps it "
-                      + "otherwise. If something was still writing it, restart once that is done", settled);
+                      + "otherwise, or until retention passes that window. If something was still writing it, restart "
+                      + "once that is done", settled);
     }
 
     /// <summary>
@@ -1543,7 +1544,7 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         string settled = lines.About(MsLogLevel.Error, nameless, "two retries");
         Assert.Contains("its bytes are damaged, its header too", settled);
         Assert.Contains($"the window recorded for it at startup, [{min}, {max}], reports an unreadable region until the "
-                      + "file is moved aside and the service restarted", settled);
+                      + "file is moved aside and the service restarted, or until retention passes that window", settled);
     }
 
     /// <summary>

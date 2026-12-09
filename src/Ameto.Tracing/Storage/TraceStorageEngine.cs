@@ -203,7 +203,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// holds: no restart of this build reads a newer segment; one damaged at startup is deleted or kept
     /// unread by every start; one gone is not there for a restart to find. A damaged file a retry settled
     /// is the one a restart may yet read — if whatever was writing it went on after two looks agreed —
-    /// and its window is reported unreadable until then, never served short. Held Degraded until a
+    /// and its window is reported unreadable until then by every read that has a word for it: the trace
+    /// list, the span search, the window statistics. A trace by id, the volume and the aggregates
+    /// (<see cref="GetTraceAsync"/>, <see cref="GetTraceVolumeAsync"/>, <see cref="GetAggregateStatsAsync"/>)
+    /// have none, and answer that window without the file — the trace alert rules among their callers,
+    /// while they read the aggregates. Held Degraded until a
     /// restart, a file moved aside — an antivirus's quarantine, or the operator's own cure for a file
     /// that will not read — silenced every trace alert rule for the life of the process over a window
     /// reported unreadable anyway, and outlived even that window: retention forgets its range, nothing
@@ -3542,6 +3546,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// what it holds — damage, no file, a newer format. A pass that met only failures says false,
     /// however it stopped, by a run of them or by a budget a few slow ones spent: the floor is right
     /// there — the failures share a cause, and hurrying adds opens on a volume that is not answering.
+    /// <para>ONE ANSWER IS ENOUGH, and that is wider than "a file was read or settled" (#186): a pass whose
+    /// first look saw damage or no file, and whose budget slow failures spent after it, says more is due.
+    /// Kept so: the look was the volume answering, and the slow failures are files held one by one. Wrong,
+    /// it costs one pass after the short pause, which meets the cause and says false.</para>
     /// </summary>
     internal readonly record struct DeferredRetryPass(int Joined, bool MoreDue);
 
@@ -3569,10 +3577,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// A retry pass stops OPENING files once it has run this long, by the engine's clock
     /// (<see cref="NowMs"/>). A pass is one tick of the index worker: adoption, the backfill and the
     /// index merge of that tick wait behind it, and so does a shutdown. The files it did not reach keep
-    /// their due time — the oldest there is, so the next pass takes them first — and the pass says it
-    /// stopped short (<see cref="DeferredRetryPass.MoreDue"/>), so that next pass comes after the
-    /// worker's short pause: a volume back with three thousand deferred files on it is read in passes
-    /// one pause apart, not one ten-second floor apart, with the store Degraded all the while.
+    /// their due time — the oldest there is, so the next pass takes them first — and, when a file
+    /// ANSWERED this pass, the pass says it stopped short (<see cref="DeferredRetryPass.MoreDue"/>), so
+    /// that next pass comes after the worker's short pause: a volume back with three thousand deferred
+    /// files on it is read in passes one pause apart, not one ten-second floor apart, with the store
+    /// Degraded all the while. A pass whose budget only failures spent leaves the worker its floor.
     /// </summary>
     private const long DeferredPassBudgetMs = 5_000;
 
@@ -3808,9 +3817,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             }
             catch (Exception ex) when (FileBounds.DescribesContent(ex))
             {
-                // DAMAGE — by this look, at a file somebody held moments ago: a restore or a copy still
-                // writing it shows a header with no end. What the file system says of it now (its
-                // length, its last write) is what the second look compares; see MeetDeferredLook.
+                // DAMAGE — by this look, at a file somebody held moments ago: on Linux, where nothing is
+                // locked, a restore or a copy still writing it shows a header with no end. (On Windows a
+                // writer's handle refuses this read's open, FileShare.Read: a failure, not a look.) What
+                // the file system says of it now (its length, its last write) is what the second look
+                // compares; see MeetDeferredLook.
                 MeetDeferredLook(d, DeferredLook.Of(file), ex);
                 inARow = 0; answered = true;
             }
@@ -3891,18 +3902,29 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// Degraded — and looked at again after the first pause, ten seconds, whatever its failures had grown
     /// the backoff to.
     ///
-    /// <para><b>ONE LOOK IS NOT A VERDICT.</b> The file was held by somebody until moments ago: a restore
-    /// or a copy still writing it under a shared read — on Linux nothing is locked at all — shows a header
-    /// with no end, which the reader calls damage, and a restore that writes a copy and renames it over
-    /// shows no file for an instant. Settled on one look, a file that was whole a minute later was read by
+    /// <para><b>ONE LOOK IS NOT A VERDICT.</b> The file was held by somebody until moments ago. On Linux,
+    /// where nothing is locked, a restore or a copy still writing it shows a header with no end, which the
+    /// reader calls damage — on Windows its writer's handle refuses the reader's open (FileShare.Read), a
+    /// failure and not a look — and a restore that writes a copy and renames it over shows no file for an
+    /// instant. Settled on one look, a file that was whole a minute later was read by
     /// nobody until a restart, while the store said Available and every trace alert rule counted without
     /// its window — where <c>main</c> stayed Degraded. Two looks at least ten seconds apart that agree on
     /// a file's length and last write (or that it is not there) are a file nobody is writing. Any other
     /// answer in between — a different length or last write, a failed open, a read — starts again.</para>
     ///
-    /// <para><b>THE FIRST PAUSE, NOT THE GROWN ONE.</b> An operator who moved a file aside on the startup
-    /// Error's advice, after the file's failures had grown its backoff to ten minutes, sees the store
-    /// leave Degraded twenty seconds later at most, not ten minutes and ten seconds.</para>
+    /// <para><b>THE FIRST PAUSE FOR THE SECOND LOOK.</b> The first look comes when the file is due — after
+    /// whatever its failures had grown the backoff to, up to ten minutes; the second comes ten seconds
+    /// after it. An operator who moved a file aside on the startup Error's advice, once its backoff had
+    /// grown to ten minutes, sees the store leave Degraded about ten minutes and ten seconds later at
+    /// worst: not twenty, which a second grown wait would have made it.</para>
+    ///
+    /// <para><b>TWO LOOKS ARE A LIMIT, NOT A PROOF.</b> What they can still mistake: on Linux, a writer
+    /// that stalls for ten seconds or more between them — or one that sized the whole file first and
+    /// fills it later — settled as damage; and a file moved away for longer than both looks and brought
+    /// back only after the second, settled as gone, its catalog entry dropped and its index run deleted.
+    /// Either is read by nobody until a restart: the store says Available, the trace list, the span
+    /// search and the window statistics report its window unreadable, and what reads the aggregates,
+    /// which have no word for a short window (<see cref="GetAggregateStatsAsync"/>), counts without it.</para>
     /// </summary>
     private void MeetDeferredLook(DeferredColdSegment d, DeferredLook? look, Exception ex)
     {
@@ -4031,7 +4053,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "apart and its bytes are damaged, its size and last write unchanged in between. It is left on "
               + "disk, not deleted, and every trace query over the window it claims, [{MinNano}, {MaxNano}], "
               + "reports an unreadable region until the next start, which deletes it if its header can still be "
-              + "read then and keeps it otherwise. If something was still writing it, restart once that is done",
+              + "read then and keeps it otherwise, or until retention passes that window. If something was still "
+              + "writing it, restart once that is done",
                 file, minNano, maxNano);
         }
         else if (d.Ranged)
@@ -4040,7 +4063,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "apart and its bytes are damaged, its header too, its size and last write unchanged in between. "
               + "It is left on disk, not deleted, and every trace query over the window recorded for it at "
               + "startup, [{MinNano}, {MaxNano}], reports an unreadable region until the file is moved aside and "
-              + "the service restarted", file, d.ClaimMinNano, d.ClaimMaxNano);
+              + "the service restarted, or until retention passes that window", file, d.ClaimMinNano, d.ClaimMaxNano);
         else
             _logger.LogError(ex,
                 "Cold segment {File}, unreadable since startup, was opened by two retries at least ten seconds "
@@ -4190,7 +4213,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// Segments that are published and queryable but never made it into the catalog, because a
-    /// manifest write threw during their flush, the load's reconcile or a retry's. Adopted by the index
+    /// manifest write threw during their flush, the load's reconcile, a retry's, or the catalog step of
+    /// the merge that wrote them. Adopted by the index
     /// worker (<see cref="AdoptUnnamedSegments"/>) rather than left until the next restart: an unnamed
     /// segment is invisible to the index for as long as the process lives, and being v4 it has no
     /// per-segment trace index either, so every lookup that reaches it pays a full span scan.
@@ -4251,7 +4275,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// Gives a catalog id to every queued segment the catalog has not named — its registration threw at
-    /// a flush, at the load's reconcile or when a retry read it — and puts it back in the snapshot
+    /// a flush, at the load's reconcile, when a retry read it or at the merge that wrote it — and puts it
+    /// back in the snapshot
     /// carrying it: one manifest generation and one snapshot replacement for the whole queue. Cheap and
     /// usually a no-op: the set is empty on a healthy engine.
     ///
@@ -4410,7 +4435,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             lock (_unnamedSegments) _unnamedSegments.ExceptWith(paths);
             _logger.LogInformation(
                 "Trace catalog adopted {Count} segment(s) it had not named — their registration had failed at a "
-              + "flush, at the load or when a retry read them", paths.Count);
+              + "flush, at the load, when a retry read them or at the merge that wrote them", paths.Count);
         }
     }
 
