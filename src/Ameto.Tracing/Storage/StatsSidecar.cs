@@ -1291,7 +1291,18 @@ internal static class StatsSidecar
             var a = accs.For(i);
             a.Spans  += e.Spans;
             a.Errors += e.Errors;
-            if (e.MinDur < a.MinDur) a.MinDur = e.MinDur;
+
+            // THE WRITER'S 0 FOR "NONE CAME UNDER" (#189): a service every span of which lasts
+            // long.MaxValue leaves its shortest at the accumulator's mark of none, and the body writes
+            // that as 0 — read as a duration, the shortest of a window over the whole of this segment
+            // and any other span of that service. Its sum says so: spans × long.MaxValue is every span
+            // that long, and the shortest is left where those spans leave it. A version-1 body carries
+            // no sum, and keeps its 0 until it is rebuilt.
+            long shortest = e.MinDur == 0 && e.MaxDur == long.MaxValue
+                         && sums is not null && sums[i] == (Int128)long.MaxValue * e.Spans
+                ? long.MaxValue
+                : e.MinDur;
+            if (shortest < a.MinDur) a.MinDur = shortest;
             if (e.MaxDur > a.MaxDur) a.MaxDur = e.MaxDur;
             var buckets = body.AsSpan(e.BucketsAt, 4 * B);
             for (int b = 0; b < B; b++) a.Buckets[b] += BinaryPrimitives.ReadUInt32LittleEndian(buckets[(4 * b)..]);

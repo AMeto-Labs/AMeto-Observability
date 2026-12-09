@@ -1478,6 +1478,42 @@ public sealed partial class TraceWindowStatsTests : IDisposable
         Assert.Null(e.NextStatsRebuildIn());
     }
 
+    /// <summary>
+    /// … AND ITS 0 IS NOT THE SHORTEST OF A WINDOW THAT HOLDS ANOTHER SEGMENT TOO (#189). The body's 0
+    /// for such a service is the writer's mark of none; read as a duration, it would be the shortest
+    /// of every window over the whole of that segment and any other span of the service. Its duration
+    /// sum — spans × long.MaxValue — says every span lasts that long: the shortest is the other
+    /// spans', whether they are read from another body or from the blocks an edge cuts. A body whose
+    /// 0 is a span's own — some spans of the service last 0, the others long.MaxValue — keeps it: its
+    /// sum is not every span that long.
+    /// </summary>
+    [Fact]
+    public async Task A_service_whose_every_span_lasts_long_MaxValue_leaves_the_shortest_to_its_other_spans()
+    {
+        string dir     = Dir("longest-and-another");
+        var    longest = Corpus(12_000, duration: i => i % Spellings.Length == 1 ? long.MaxValue : Durations[i % Durations.Length]);
+        var    another = Corpus(12_000, firstMs: 50_000, seed: 2);
+        var    mixed   = Corpus(12_000, firstMs: 100_000, seed: 3,
+                                duration: i => i % Spellings.Length != 1 ? Durations[i % Durations.Length] : i % 2 == 0 ? 0 : long.MaxValue);
+        SpanWriter.Write(dir, longest);
+        SpanWriter.Write(dir, another);
+        SpanWriter.Write(dir, mixed);
+        var e   = Open(dir);
+        var all = longest.Concat(another).Concat(mixed).ToList();
+
+        // Two bodies, then a body and a segment an edge cuts: the other segment's shortest, never the
+        // mark of none. Then a body whose 0 is a span's own, beside another: 0.
+        foreach (var (w, shortest) in new[] { (W(-1_000, 70_000), 1_000L), (W(-1_000, 55_000), 1_000L), (W(40_000, 120_000), 0L) })
+        {
+            var read = await Read(e, w);
+            var want = Count(all, w.FromNano, w.ToNano);
+            Assert.Equal(shortest, want["ledger"].Min);
+            AssertCounts(want, read);
+            AssertExact(read, w);
+        }
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+    }
+
     // ── Merges, rebuilds and the rollback's reader ─────────────────────────────
 
     /// <summary>
