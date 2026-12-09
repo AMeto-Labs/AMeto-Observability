@@ -4310,6 +4310,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <summary>Test hook: the paths queued for adoption.</summary>
     internal string[] UnnamedSegmentsForTest { get { lock (_unnamedSegments) return [.. _unnamedSegments]; } }
 
+    /// <summary>Test hook: queues <paramref name="path"/> for adoption, as a flush whose registration failed queues its segment.</summary>
+    internal void QueueForAdoptionForTest(string path)
+    {
+        lock (_unnamedSegments) _unnamedSegments.Add(path);
+    }
+
     /// <summary>Test hook: claims <paramref name="path"/> as a compaction pass claims its sources, or lets it go.</summary>
     internal void ClaimForMergeForTest(string path, bool claim)
     {
@@ -4333,6 +4339,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // commits on every tick. AdoptSegments is the load's own answer to exactly that.
         lock (_adoptionGate)
         {
+            // THE QUEUE FIRST, THEN THE SNAPSHOT — in this order (#183 round 4). A segment is queued only
+            // after its publish (a flush's, the load's, a retry's, a merge's), so every path in this copy
+            // of the queue is in the snapshot read after it, unless something has taken it out since:
+            // what "not in the snapshot" below means. Read the other way round, a segment published
+            // between the two reads was in the queue and not in the snapshot, and left the queue as a
+            // merge's — unnamed for the life of the process.
             string[] pending;
             lock (_unnamedSegments) pending = [.. _unnamedSegments];
 
@@ -4354,10 +4366,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // next pass finds it gone from the snapshot (or its file gone) and drops it.
                 if (_mergingPaths.Contains(path)) continue;
 
-                // Gone only when the file system says so. A file that could not be looked at is ADOPTED, as a
-                // file that is there would be: the snapshot lists it, and one that is really gone is dropped at
-                // the next start, when the file system says so — where File.Exists's false unnamed it for the
-                // life of the process (#138 item 7).
+                // OFF THE QUEUE, UNNAMED, when there is nothing to name: not in the snapshot — a merge or
+                // retention took it out; named already — which nothing does today: a path is queued only at
+                // id 0, and only adoption names a snapshot entry, under this gate, taking the path off the
+                // queue as it does; kept so that a path named some other way one day gets no second id —
+                // or its file gone. Gone only when the file system says so. A file that could not be looked
+                // at is ADOPTED, as a file that is there would be: the snapshot lists it, and one that is
+                // really gone is dropped at the next start, when the file system says so — where
+                // File.Exists's false unnamed it for the life of the process (#138 item 7).
                 if (!byPath.TryGetValue(path, out var seg) || seg.SegmentId != 0 || FileLook.Of(path) == FilePresence.Gone)
                 {
                     (done ??= []).Add(path);
@@ -4373,6 +4389,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // A shutdown has begun: the pass ends here, and the next start's reconcile names them.
             if (Volatile.Read(ref _writesClosed) != 0) return;
 
+            // RETENTION DOES NOT TAKE THIS GATE (PruneCore), and never did: a path it deletes between these
+            // drafts and the write below is named by the catalog until the next start's reconcile drops
+            // the entry — harmless, by #186's review (item 5), and said here so that it is not looked
+            // for again.
             IReadOnlyList<ulong> ids;
             try
             {

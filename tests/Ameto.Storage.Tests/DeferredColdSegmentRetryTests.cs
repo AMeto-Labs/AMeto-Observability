@@ -884,6 +884,42 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// A QUEUED PATH WITH NOTHING TO NAME LEAVES THE QUEUE UNNAMED (#183 round 4): one the snapshot does
+    /// not hold — a merge retired it — and one whose file the file system says is gone. Adopted, the
+    /// catalog would name a file nobody serves; kept, it would be drafted again on every tick for the
+    /// life of the process. The rest of the queue is adopted as ever.
+    /// </summary>
+    [Theory]
+    [InlineData("not in the snapshot")]
+    [InlineData("its file gone")]
+    public void A_queued_path_with_nothing_to_name_leaves_the_queue_unnamed(string why)
+    {
+        string dir   = Dir("adopt-leave-" + why.Replace(' ', '-'));
+        var    files = WriteSegments(dir, 2);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        using var e = Open(dir, new Reads());
+        e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e.LoadColdSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(2, e.UnnamedSegmentsForTest.Length);
+
+        string leaving = files[1];
+        if (why == "not in the snapshot")
+        {
+            leaving = Path.Combine(dir, "spans-retired-by-a-merge.trc");
+            e.QueueForAdoptionForTest(leaving);
+        }
+        else File.Delete(leaving);
+        e.AdoptUnnamedSegments();
+
+        Assert.Empty(e.UnnamedSegmentsForTest);
+        Assert.DoesNotContain(leaving, e.CatalogPathsForTest);
+        Assert.Contains(files[0], e.CatalogPathsForTest);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == files[0]).SegmentId);
+    }
+
+    /// <summary>
     /// A SHUTDOWN THAT BEGINS DURING AN ADOPTION PASS ENDS IT BEFORE ITS CATALOG WRITE. The host stops
     /// once a pass has drafted what it would name: the pass writes nothing — no catalog write, no
     /// snapshot replacement — so the shutdown, which waits for the pass, does not also wait behind a
