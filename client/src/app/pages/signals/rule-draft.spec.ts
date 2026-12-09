@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 
-import { AlertRule } from '../../core/models/alert.model';
-import { blankDraft, definitionOnly, draftToRequest, fmtThreshold, fmtValue, newChannel, ruleToRequest, secondsOf } from './rule-draft';
+import { AlertMeasureKind, AlertRule } from '../../core/models/alert.model';
+import {
+  QUANTILES, blankDraft, definitionOnly, draftToRequest, fmtCover, fmtThreshold, fmtValue, isTraceQuery, metricQueryText, newChannel,
+  quantileLabel, ruleToDraft, ruleToRequest, secondsOf, traceMeasureText, traceMeasureUnit,
+} from './rule-draft';
 
 /** One stored channel of every kind, as GET answers it — secrets masked, each with its place. */
 const EVERY_KIND = [
@@ -113,5 +116,94 @@ describe('a rule as a request', () => {
     expect(secondsOf('00:05:00', 0)).toBe(300);
     expect(secondsOf('1.02:03:04', 0)).toBe(93_784);
     expect(secondsOf(undefined, 42)).toBe(42);
+  });
+});
+
+/**
+ * A trace rule is a TraceQL rule — a filter, a measure and keys — unless it was saved before them:
+ * then it keeps its service and statistic, and goes back as it came. A metric rule keeps its
+ * label filter and split.
+ */
+describe('a trace or metric rule as a request', () => {
+  const traceql: AlertRule = {
+    ...base, source: 'Trace', filter: '{ status = error }', measure: { kind: 'P95', property: null },
+    groupBy: ['service', '.http.route'], perGroup: true, maxGroups: 30,
+  };
+
+  it('sends a TraceQL rule its filter, measure and keys, and none of the old kind\'s fields', () => {
+    const d = ruleToDraft(traceql);
+    expect([d.legacyTrace, isTraceQuery(d)]).toEqual([false, true]);
+    const req = draftToRequest(d);
+    expect(req.filter).toBe('{ status = error }');
+    expect(req.measure).toEqual({ kind: 'P95', property: null });
+    expect([req.groupBy, req.perGroup, req.maxGroups]).toEqual([['service', '.http.route'], true, 30]);
+    expect([req.service, req.traceMetric, req.noData]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('sends a trace rule saved before TraceQL rules back as it was: its service and statistic, nothing it never read', () => {
+    // The API took a filter and a group-by on such a rule and never read them.
+    const legacy: AlertRule = { ...base, source: 'Trace', service: 'checkout', traceMetric: 'P95Ms', filter: 'stale', groupBy: ['service'], perGroup: true };
+    const d = ruleToDraft(legacy);
+    expect([d.legacyTrace, isTraceQuery(d), d.groupBy]).toEqual([true, false, []]);
+    const req = draftToRequest(d);
+    expect([req.service, req.traceMetric]).toEqual(['checkout', 'P95Ms']);
+    expect([req.measure, req.filter, req.groupBy, req.perGroup, req.maxGroups]).toEqual([undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it('makes a new trace rule a TraceQL rule that counts', () => {
+    const req = draftToRequest({ ...blankDraft(), name: 'n', source: 'Trace' });
+    expect(req.measure).toEqual({ kind: 'Count', property: null });
+    expect(req.filter).toBe('');
+    expect([req.service, req.traceMetric]).toEqual([undefined, undefined]);
+  });
+
+  it('never sends a trace measure a property, nor a TraceQL filter to a metric rule', () => {
+    const req = draftToRequest({ ...blankDraft(), name: 'n', source: 'Trace', measureKind: 'Max', measureProperty: 'Elapsed' });
+    expect(req.measure).toEqual({ kind: 'Max', property: null });
+    const metric = draftToRequest({ ...blankDraft(), name: 'm', source: 'Metric', metric: 'x', filter: '{ status = error }', measureKind: 'Max' });
+    expect([metric.filter, metric.measure]).toEqual([undefined, undefined]);
+  });
+
+  it('sends a metric rule its label filter and split, and a quantile only with a quantile', () => {
+    const rule: AlertRule = {
+      ...base, source: 'Metric', metric: 'http_latency', aggregation: 'max', quantile: 0.99,
+      labels: { env: 'prod|staging' }, groupBy: ['route'], perGroup: true,
+    };
+    const req = ruleToRequest(rule);
+    expect(req.labels).toEqual({ env: 'prod|staging' });
+    expect([req.groupBy, req.perGroup]).toEqual([['route'], true]);
+    expect(req.quantile).toBeUndefined();
+    expect(ruleToRequest({ ...rule, aggregation: 'quantile' }).quantile).toBe(0.99);
+  });
+
+  it('writes a trace measure and its unit as the rule list and the notifications do', () => {
+    const kinds: AlertMeasureKind[] = ['Count', 'ErrorRate', 'P95', 'Max', 'Avg'];
+    expect(kinds.map(traceMeasureText)).toEqual(['count', 'error rate %', 'p95(duration)', 'max(duration)', 'avg(duration)']);
+    expect(kinds.map(traceMeasureUnit)).toEqual(['', '%', 'ms', 'ms', 'ms']);
+    expect([traceMeasureText(undefined), traceMeasureUnit(undefined)]).toEqual(['count', '']);
+  });
+
+  it('writes a metric rule\'s query as the Metrics page shows it', () => {
+    expect(metricQueryText({ metric: 'http_latency', aggregation: 'quantile', quantile: 0.95, labels: { env: 'prod', route: '/a' }, groupBy: ['route'] }))
+      .toBe('http_latency · p95 · env=prod, route=/a · group by route');
+    expect(metricQueryText({ metric: 'q', aggregation: 'rate', quantile: 0.95, labels: null, groupBy: [] })).toBe('q · rate');
+  });
+
+  it('reads a stored aggregation in any case as the one the editor offers, and sends the metric trimmed', () => {
+    const d = ruleToDraft({ ...base, source: 'Metric', metric: ' http_latency ', aggregation: 'Quantile', quantile: 0.999 });
+    expect([d.aggregation, d.quantile]).toEqual(['quantile', 0.999]);
+    expect(draftToRequest(d)).toMatchObject({ metric: 'http_latency', aggregation: 'quantile', quantile: 0.999 });
+    expect(ruleToDraft({ ...base, source: 'Metric', metric: 'x' }).aggregation).toBe('last');
+  });
+
+  it('names a quantile by its percentile, not rounded to a whole one', () => {
+    expect(QUANTILES.map(quantileLabel)).toEqual(['p50', 'p90', 'p95', 'p99']);
+    expect([quantileLabel(0.999), quantileLabel(0.975)]).toEqual(['p99.9', 'p97.5']);
+    expect(metricQueryText({ metric: 'lat', aggregation: 'quantile', quantile: 0.999, labels: null, groupBy: [] })).toBe('lat · p99.9');
+  });
+
+  it('writes how much of a window a span read covers as the notification does, rounded down', () => {
+    expect([0.0004, 0.0405, 0.5, 4.25, 9.99, 42.9, 200, 3599.9, 7500, 7200].map(fmtCover))
+      .toEqual(['1 ms', '40 ms', '500 ms', '4.2 s', '9.9 s', '42 s', '3 min 20 s', '59 min 59 s', '2 h 5 min', '2 h']);
   });
 });

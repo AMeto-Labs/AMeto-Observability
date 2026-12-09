@@ -198,8 +198,8 @@ public static class DiagnosticsEndpointMapper
                 // when the startup scan left data on disk unread — the store answers from what it
                 // has, and alert rules over it are not evaluated, until a restart; for traces until
                 // the background retries have read or settled what the scan could not (#183), and for
-                // logs until maintenance commits an interrupted merge's output, when that is all the
-                // store waits for; "closed" once it
+                // logs until maintenance decides an interrupted merge's output — commits it whole, sets
+                // it aside torn, or finds it gone — when that is all the store waits for; "closed" once it
                 // has shut down. The HTTP APIs answer a degraded store normally (a part is not an
                 // empty), so this is where the state shows. Null when the signal is disabled.
                 logsAvailability     = AvailabilityName(storage.Availability),

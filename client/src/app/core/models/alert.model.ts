@@ -15,10 +15,18 @@ export interface MaintenanceWindow {
 }
 export type TraceMetricKind = 'ErrorRatePct' | 'P50Ms' | 'P95Ms' | 'P99Ms' | 'AvgDurationMs' | 'SpanCount';
 
-/** What a log rule computes — the aggregates of `select` on the Logs page. */
-export type AlertMeasureKind = 'Count' | 'CountOf' | 'Sum' | 'Min' | 'Max' | 'Avg';
+/**
+ * What a rule computes. A log rule's are the aggregates of `select` on the Logs page: Count, CountOf,
+ * Sum, Min, Max, Avg. A trace rule's are over its spans' durations: Count, ErrorRate, P50, P95, P99,
+ * Max, Avg.
+ */
+export type AlertMeasureKind = 'Count' | 'CountOf' | 'Sum' | 'Min' | 'Max' | 'Avg' | 'ErrorRate' | 'P50' | 'P95' | 'P99';
 
-/** A log rule's value; absent on a rule means `Count`. Every kind but `Count` names a property. */
+/**
+ * A rule's value. Absent on a log rule means `Count`, and every kind but `Count` names a property;
+ * a trace rule's names none. A trace rule with a measure is a TraceQL rule; one without is a rule
+ * saved before them — a service and a `traceMetric`.
+ */
 export interface AlertMeasure {
   kind:      AlertMeasureKind;
   property?: string | null;
@@ -118,10 +126,21 @@ export interface AlertStateSnapshot {
   skipped?:         AlertSkip | null;
 }
 
-/** Why a rule has not been checked, and since when. */
+/** Why a rule has not been checked, or not decided, and since when. */
 export interface AlertSkip {
-  reason: 'busy' | 'loading' | 'degraded' | 'closed';
+  /**
+   * busy: no search slot; budget: a span read took longer than a check may spend on one rule;
+   * partial: the check read only part of the window, and that part left the rule — or, for a rule
+   * split by groups, some of the groups it tracks — with no verdict; failed: the check failed, and
+   * the server's log says why.
+   */
+  reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget' | 'partial' | 'failed';
   since:  string;
+  /**
+   * For `partial` on a rule split by groups: how many of the groups it tracks the last check left
+   * with no verdict while it decided the others. Null, or absent, when it decided none.
+   */
+  groups?: number | null;
 }
 
 export interface AlertGroupState {
@@ -199,6 +218,30 @@ export interface AlertPreviewResult {
   scanned?:       number;
   /** The Logs page query the rule reads. */
   query?:         string;
+  /** A trace rule's: what this read took — its spans, or the window's per-service statistics. */
+  road?:          Exclude<AlertReadRoad, 'statsOrSpans'>;
+  /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
+  spansRead?:     number;
+  /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
+  spansCoverSeconds?: number;
+  /**
+   * A trace read that left part of the window's data unread. A span read: a segment the store cannot
+   * read, or one it could not open on two asks — it went on to the older ones. A statistics read: part
+   * of the window they could not read, its spans missing from the counts. Said beside `spansRead` when
+   * a span read stopped at its limit too; alone, it is the read's `partialReason`.
+   */
+  unreadData?:    boolean;
+  /**
+   * A statistics read that could not place every span it counted by its start: how many of them may
+   * have started outside the window, at most. A value whose threshold lies within what they allow is
+   * no verdict then (null).
+   */
+  outsideAtMost?: number;
+  /**
+   * The rule is on span durations, and its threshold is one no span read can have reached — each
+   * started after the point where the read stopped. A value short of it is no verdict then (null).
+   */
+  spansShorterThanThreshold?: boolean;
   partial?:       boolean;
   partialReason?: string | null;
   history?:       AlertPreviewHistory;
@@ -207,7 +250,25 @@ export interface AlertPreviewResult {
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */
 export interface AlertRuleError {
   error: string;
-  field?: 'filter' | 'measure' | 'groupBy' | 'channels' | 'range' | null;
+  field?: 'filter' | 'measure' | 'groupBy' | 'metric' | 'aggregation' | 'quantile' | 'labels' | 'channels' | 'range' | null;
+}
+
+/**
+ * Where a trace rule's numbers come from: `spans` — the window's spans, up to the newest 10 000 —
+ * or `stats` — the window's per-service statistics, every span that started in it with no span limit,
+ * which a rule they can answer reads first. `statsOrSpans`, from the save check only: such a rule
+ * before a read — the statistics; its spans when they cannot vouch for the window and one read takes
+ * it; the statistics, saying what they could not vouch for, when it cannot.
+ */
+export type AlertReadRoad = 'stats' | 'spans' | 'statsOrSpans';
+
+/** What `POST /api/alerts/validate` says of a rule it accepts. */
+export interface AlertValidation {
+  ok: true;
+  /** A log rule read as a select: the Logs page query. */
+  query?: string | null;
+  /** A trace rule's road: its spans, or — for a rule the statistics can answer — the statistics or its spans. */
+  road?: Exclude<AlertReadRoad, 'stats'> | null;
 }
 
 /** A Logs page query taken apart by the server's own parser. */

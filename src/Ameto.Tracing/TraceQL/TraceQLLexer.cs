@@ -157,8 +157,15 @@ public static class TraceQLLexer
 
     // ── String literal ─────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// A quoted string, its escapes kept as written. One that is never closed is an error: the text
+    /// ending inside it — or right after the backslash that escapes its last character, as in
+    /// <c>{ .a = "x\</c>, where stepping past the escape stepped past the end and the slice threw —
+    /// is no string the query could mean.
+    /// </summary>
     private static Token ReadString(ReadOnlySpan<char> src, ref int pos, char quote)
     {
+        int open = pos;
         pos++; // consume opening quote
         int start = pos;
         while (pos < src.Length && src[pos] != quote)
@@ -166,8 +173,10 @@ public static class TraceQLLexer
             if (src[pos] == '\\') pos++; // skip escape
             pos++;
         }
+        if (pos >= src.Length)
+            throw new TraceQLException($"The string opened at position {open} is not closed: it needs a closing {quote}");
         string val = src[start..pos].ToString();
-        if (pos < src.Length) pos++; // consume closing quote
+        pos++; // consume closing quote
         return new Token(TokenKind.String, val);
     }
 

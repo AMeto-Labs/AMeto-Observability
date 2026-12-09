@@ -86,6 +86,7 @@ public static class McpServiceExtensions
         services.AddSingleton<McpAudit>();
         services.AddSingleton<McpCallLimiter>();
         services.AddSingleton<McpSessions>();
+        services.AddKeyedSingleton(McpToolHost.ClockKey, TimeProvider.System);
         services.AddSingleton<McpToolHost>();
 
         // The SDK logs every request it handles at Information. One line per AI call is what the

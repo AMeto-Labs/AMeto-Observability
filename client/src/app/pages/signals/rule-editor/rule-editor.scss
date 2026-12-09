@@ -100,6 +100,26 @@ code { font-family: var(--font-code); }
   border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-family: var(--font-ui); white-space: nowrap; pointer-events: none;
 }
 
+// A one-line field in the frame — TraceQL, a metric's label filter — as the Traces and Metrics pages have it.
+.fld .filter-frame .frame-input {
+  flex: 1; min-width: 0; height: 22px; padding: 0; background: none; border: none; outline: none;
+  color: var(--text-primary); font-size: var(--fs-sm);
+  &.code { font-family: var(--font-code); }
+}
+.fld select.bad { border-color: var(--error); }
+.metric-in { display: flex; align-items: center; gap: 6px; min-width: 0;
+  input { flex: 1; min-width: 0; }
+  .kind { flex-shrink: 0; } }
+.examples { gap: 4px; .chip { height: 22px; } }
+
+// How a trace rule is read: the two roads, the one the server chose marked.
+.road { display: flex; gap: 8px; align-items: flex-start; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius);
+  font-size: var(--fs-xs); color: var(--text-secondary); line-height: var(--lh-ui);
+  b { color: var(--text-primary); font-weight: var(--fw-medium, 500); }
+  &.on { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, transparent);
+    .road-dot { background: var(--accent); border-color: var(--accent); } } }
+.road-dot { flex-shrink: 0; width: 9px; height: 9px; margin-top: 3px; border-radius: 50%; border: 1px solid var(--text-muted); }
+
 .field-msg { margin: 0; display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-xs); color: var(--text-muted); line-height: var(--lh-ui);
   lucide-icon { flex-shrink: 0; margin-top: 2px; }
   &.ok { color: var(--success); }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using Ameto.Core;
 
@@ -21,11 +22,22 @@ internal static class TimeWindow
     /// </summary>
     public static bool TryResolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error) =>
+        TryResolve(from, to, now, max, defaultSpan, fromDefault: null, toDefault: null, out fromUtc, out toUtc, out note, out error);
+
+    /// <summary>
+    /// The same, with the ends a call does not name taken from a window it goes on in
+    /// (<paramref name="fromDefault"/>, <paramref name="toDefault"/>) — a search's cursor carries
+    /// the one it was handed on in — before the default window.
+    /// </summary>
+    public static bool TryResolve(
+        string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         try
         {
-            return Resolve(from, to, now, max, defaultSpan, out fromUtc, out toUtc, out note, out error);
+            return Resolve(from, to, now, max, defaultSpan, fromDefault, toDefault, out fromUtc, out toUtc, out note, out error);
         }
         catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException)
         {
@@ -40,6 +52,7 @@ internal static class TimeWindow
 
     private static bool Resolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         fromUtc = toUtc = default;
@@ -50,26 +63,40 @@ internal static class TimeWindow
             error = $"'to' is not a time: '{Clip(to)}'. Use an ISO-8601 timestamp, 'now', or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        toUtc = parsedTo ?? now;
+        toUtc = parsedTo ?? toDefault ?? now;
 
         if (!TryParseInstant(from, now, out var parsedFrom))
         {
             error = $"'from' is not a time: '{Clip(from)}'. Use an ISO-8601 timestamp or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        fromUtc = parsedFrom ?? toUtc - (defaultSpan < max ? defaultSpan : max);
+        fromUtc = parsedFrom ?? fromDefault ?? toUtc - (defaultSpan < max ? defaultSpan : max);
 
         if (fromUtc > toUtc)
         {
-            error = "'from' is later than 'to'.";
+            // An end the call did not name came from the window it goes on in: say which.
+            error = parsedFrom is null && fromDefault is not null
+                ? $"'to' is earlier than the start of the window the cursor was handed on in, {Stamp(fromUtc)} UTC. Pass 'from' as well, or a later 'to'."
+                : parsedTo is null && toDefault is not null
+                    ? $"'from' is later than the end of the window the cursor was handed on in, {Stamp(toUtc)} UTC. Pass 'to' as well, or an earlier 'from'."
+                    : "'from' is later than 'to'.";
             return false;
         }
-        if (toUtc - fromUtc > max)
-        {
-            fromUtc = toUtc - max;
-            note = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
-        }
+        Hold(ref fromUtc, toUtc, max, out note);
         return true;
+    }
+
+    /// <summary>
+    /// A window no wider than <paramref name="max"/>: a wider one is narrowed to its most recent
+    /// part, and <paramref name="note"/> says so. Every window a call reads is held so — one resolved
+    /// from its arguments, and one a cursor carries, which a forged cursor could make of any width.
+    /// </summary>
+    public static void Hold(ref DateTimeOffset fromUtc, DateTimeOffset toUtc, TimeSpan max, out string? note)
+    {
+        note = null;
+        if (toUtc - fromUtc <= max) return;
+        fromUtc = toUtc - max;
+        note    = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
     }
 
     /// <summary>Null for an absent value; false for one that is neither a timestamp nor relative.</summary>
@@ -114,6 +141,9 @@ internal static class TimeWindow
         value = parsed.ToUniversalTime();
         return true;
     }
+
+    private static string Stamp(DateTimeOffset instant) =>
+        instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     /// <summary>An argument as a refusal quotes it: its beginning, when it is long.</summary>
     private static string Clip(string? raw) =>
@@ -220,26 +250,137 @@ internal static class Base36
     }
 }
 
-/// <summary>Where a search stopped: the timestamp and id of the last event it returned.</summary>
+/// <summary>
+/// Where a search stopped — the timestamp and id of the last event it returned —; the window the
+/// search reads, with the instant its relative times were resolved against (<see cref="Frame"/>):
+/// a call that goes on from it reads that window, however long after the first call it comes; and
+/// the print of what the search searches with (<see cref="Print"/>): a call that goes on with
+/// another filter, service, levels or order is refused. The instants as UTC ticks, every part but
+/// the print in base 36: <c>{timestamp}.{id}.{anchor}.{from}.{to}.{print}</c>. A cursor of the
+/// first two parts alone, as the releases before this one gave it, carries neither: a call that
+/// goes on from it resolves its own window, and searches with what it passes, as those releases did.
+/// </summary>
 internal static class SearchCursor
 {
+    /// <summary>
+    /// The window a search reads, and the instant its relative times — the default window's too —
+    /// were resolved against: the now of the search's first call. As UTC ticks.
+    /// </summary>
+    public readonly record struct Frame(long AnchorTicks, long FromTicks, long ToTicks);
+
+    private const int PrintLength = 8;
+
+    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789abcdefABCDEF");
+
+    /// <summary>A cursor of two parts: where a search stopped, and nothing of the search — as the releases before this one wrote it.</summary>
     public static string Format(long timestampTicks, ulong id)
     {
-        Span<char> buffer = stackalloc char[32];
-        int n = Base36.Write((ulong)timestampTicks, buffer);
-        buffer[n++] = '.';
-        n += Base36.Write(id, buffer[n..]);
-        return new string(buffer[..n]);
+        Span<char> buffer = stackalloc char[28];
+        return new string(buffer[..Place(timestampTicks, id, buffer)]);
     }
 
-    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id)
+    /// <summary>A cursor of six parts: where a search stopped, the window it reads, and the print of what it searches with.</summary>
+    public static string Format(long timestampTicks, ulong id, Frame frame, string print)
+    {
+        Span<char> buffer = stackalloc char[80];
+        int n = Place(timestampTicks, id, buffer);
+        foreach (long ticks in (ReadOnlySpan<long>)[frame.AnchorTicks, frame.FromTicks, frame.ToTicks])
+        {
+            buffer[n++] = '.';
+            n += Base36.Write((ulong)ticks, buffer[n..]);
+        }
+        buffer[n++] = '.';
+        print.AsSpan().CopyTo(buffer[n..]);
+        return new string(buffer[..(n + print.Length)]);
+    }
+
+    /// <summary>Where a search stopped, written at the start of <paramref name="buffer"/>: how many characters it took.</summary>
+    private static int Place(long timestampTicks, ulong id, Span<char> buffer)
+    {
+        int n = Base36.Write((ulong)timestampTicks, buffer);
+        buffer[n++] = '.';
+        return n + Base36.Write(id, buffer[n..]);
+    }
+
+    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id) =>
+        TryParse(text, out timestampTicks, out id, out _, out _);
+
+    /// <summary>
+    /// A cursor of two parts (nothing of its search) or of six; anything else — an instant past the
+    /// last a timestamp can hold, a window that ends before it begins, a print that is not eight hex
+    /// digits — is not a cursor. The print is read in either case, as the parts in base 36 are.
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id, out Frame? frame, out string? print)
     {
         timestampTicks = 0;
         id = 0;
+        frame = null;
+        print = null;
         text = text.Trim();
-        int dot = text.IndexOf('.');
-        if (dot <= 0 || !Base36.TryRead(text[..dot], out ulong ticks) || ticks > (ulong)DateTime.MaxValue.Ticks) return false;
-        timestampTicks = (long)ticks;
-        return Base36.TryRead(text[(dot + 1)..], out id);
+        Span<Range> parts = stackalloc Range[7];
+        int count = text.Split(parts, '.');
+        if (count is not (2 or 6)
+            || !TryTicks(text[parts[0]], out timestampTicks) || !Base36.TryRead(text[parts[1]], out id))
+            return false;
+        if (count == 2) return true;
+        var printed = text[parts[5]];
+        if (!TryTicks(text[parts[2]], out long anchor) || !TryTicks(text[parts[3]], out long from)
+            || !TryTicks(text[parts[4]], out long to) || from > to
+            || printed.Length != PrintLength || printed.ContainsAnyExcept(HexDigits))
+            return false;
+        frame = new Frame(anchor, from, to);
+        print = printed.ToString().ToLowerInvariant();
+        return true;
+    }
+
+    /// <summary>
+    /// The print of what a search searches with, as eight hex digits: the filter as written — its
+    /// ends trimmed, none when blank; a published tool's with the call's values bound in —, the
+    /// service as the call wrote it, in its own case, the levels it is narrowed to — none when it is
+    /// not: a call that names all six is read as one that names none —, and its order. A call's
+    /// fields and its limit are not in it: they change what an answer shows of the events and how
+    /// many it holds, never which events the search reads. A cursor carries the print of its search,
+    /// and a call that goes on from it with another one is refused: the events past the cursor are,
+    /// for that search, other ones, and none of them was read. A filter written with other spaces
+    /// inside, or a service in another case, has another print too, and is refused though it would
+    /// find the same events: the safe side, where a print shared by two searches would lose events.
+    ///
+    /// <para>Each part goes in as its length, a colon and its characters: where a part ends is
+    /// written, not taken from a character that no part holds — a filter and a service may hold
+    /// any, a line break too —, so two searches never share a print by where their parts are cut.</para>
+    /// </summary>
+    public static string Print(string? filter, string? service, IReadOnlySet<LogLevel>? levels, bool oldestFirst)
+    {
+        // The levels in their own order, whatever order the call named them in.
+        Span<char> named = stackalloc char[6];
+        int count = 0;
+        for (var level = LogLevel.Verbose; level <= LogLevel.Fatal; level++)
+            if (levels?.Contains(level) == true) named[count++] = (char)('0' + (int)level);
+
+        uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
+        hash = Part(hash, string.IsNullOrWhiteSpace(filter) ? "" : filter.Trim());
+        hash = Part(hash, service);
+        hash = Part(hash, named[..count]);
+        hash = Part(hash, oldestFirst ? "o" : "n");
+        return hash.ToString("x8", CultureInfo.InvariantCulture);
+
+        static uint Part(uint hash, ReadOnlySpan<char> part)
+        {
+            Span<char> length = stackalloc char[10];
+            part.Length.TryFormat(length, out int written, provider: CultureInfo.InvariantCulture);
+            foreach (char c in length[..written]) hash = (hash ^ c) * 16777619;
+            hash = (hash ^ ':') * 16777619;
+            foreach (char c in part) hash = (hash ^ c) * 16777619;
+            return hash;
+        }
+    }
+
+    /// <summary>An instant as UTC ticks in base 36, no later than the last a timestamp can hold.</summary>
+    private static bool TryTicks(ReadOnlySpan<char> text, out long ticks)
+    {
+        ticks = 0;
+        if (!Base36.TryRead(text, out ulong value) || value > (ulong)DateTime.MaxValue.Ticks) return false;
+        ticks = (long)value;
+        return true;
     }
 }
