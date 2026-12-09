@@ -129,7 +129,7 @@ public static class BuiltInTools
             "when the root does not match), its status, how many spans matched, and their services. " +
             "Filter examples: { status = error }, { .http.route = \"/pay\" && duration > 500ms }, { service = \"api\" && name = \"GET /users\" }. " +
             "Values replaced by tokens (h:…) can be filtered on by the token with = or !=. " +
-            "The answer is cut to a budget: when it says 'more', call again with the cursor it gives.",
+            "The answer is cut to a budget: when it says 'more', call again with the same arguments and the cursor it gives.",
             Schema($$"""
                 { "type": "object", "properties": {
                     "filter": { "type": "string", "description": "A TraceQL span filter in braces, e.g. { status = error && .db.system = \"postgresql\" }. Empty: every span." },
@@ -212,7 +212,7 @@ public static class BuiltInTools
 
         Hidden values: a hidden attribute or span name shows a token such as h:91c0e2aa5d17; one value has the same token wherever it is hidden the same way, in logs too. To find spans with that value, the token stands, in quotes, as the value of = or != — only with an attribute that hides the value wherever it is read: one traces_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked attribute it was found in. Example: { .user.id = "h:91c0e2aa5d17" }. A hidden attribute takes = and != only. Do not try to work out the value behind a token.
 
-        Answers are cut to a budget. When traces_search ends with 'more', call again with the cursor it gives.
+        Answers are cut to a budget. When traces_search ends with 'more', call again with the same arguments and the cursor it gives.
         """;
 
     /// <summary>The filter reference <c>traces_fields</c> ends with.</summary>

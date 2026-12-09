@@ -51,7 +51,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
             if (page.Contains("note: the search ran out of its time budget", StringComparison.Ordinal))
             {
                 ranOut = true;
-                Assert.Matches(@"\nmore: call again with cursor=\S+\n$", page);
+                Assert.Matches(@"\nmore: call again with the same arguments and cursor=\S+\n$", page);
             }
             var more = Regex.Match(page, @"cursor=(\S+)");
             if (more.Success) cursor = more.Groups[1].Value;
@@ -93,7 +93,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         foreach (var span in spans.Where(s => shown.Contains(s.Trace.ToString())))
             host.Engine.SlowRead(span.Trace, TimeSpan.FromSeconds(2));
 
-        string? cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n").Groups[1].Value;
+        string? cursor = Regex.Match(first, @"\nmore: call again with the same arguments and cursor=(\S+)\n").Groups[1].Value;
         Assert.NotEmpty(cursor);
         var reads = new List<int>();
         for (int call = 0; call < 3 && cursor is not null; call++)
@@ -104,7 +104,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
             Assert.DoesNotContain("note:", page);
             reads.Add(host.Engine.Reads - before);
             shown.AddRange(Refs(page));
-            var more = Regex.Match(page, @"\nmore: call again with cursor=(\S+)\n");
+            var more = Regex.Match(page, @"\nmore: call again with the same arguments and cursor=(\S+)\n");
             cursor = more.Success ? more.Groups[1].Value : null;
             if (cursor is null) Assert.EndsWith("\nend of results\n", page);
         }
@@ -140,7 +140,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         Assert.Contains("note: the search ran out of its time budget", first);
         Assert.Equal([above.Trace.ToString()], Refs(first));
         Assert.DoesNotContain(trace.ToString(), first);
-        string cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n$").Groups[1].Value;
+        string cursor = Regex.Match(first, @"\nmore: call again with the same arguments and cursor=(\S+)\n$").Groups[1].Value;
         Assert.NotEmpty(cursor);
 
         // Going on from there, the call meets the trace first and its read takes the rest of the
@@ -249,7 +249,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         Assert.False(firstError, first);
         Assert.Empty(Refs(first));
         Assert.Contains("note: the search ran out of its time budget", first);
-        string cursor = Regex.Match(first, @"\nmore: call again with cursor=(\S+)\n$").Groups[1].Value;
+        string cursor = Regex.Match(first, @"\nmore: call again with the same arguments and cursor=(\S+)\n$").Groups[1].Value;
         Assert.StartsWith($"t1.{t0 + 600 * Ms + Ms / 5}.", cursor);
 
         host.Engine.Slow(service, TimeSpan.Zero);
