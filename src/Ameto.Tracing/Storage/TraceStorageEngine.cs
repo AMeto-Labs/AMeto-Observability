@@ -3918,8 +3918,34 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         // A pass the engine closed under settles nothing: the next start decides.
         if (Volatile.Read(ref _writesClosed) != 0) return;
-        if (look!.Value.Gone) MeetGoneDeferredSegment(d, ex);
-        else                  MeetDamagedDeferredSegment(d, ex);
+        if (look!.Value.Gone)
+        {
+            // BACK SINCE THE OPEN? (#183 round 4) Two opens found no file; the file system is asked once
+            // more before the verdict, for a file moved out and straight back — a restore renaming its
+            // copy over — is there again by now. Settled all the same, it was said to be gone and left
+            // unread on disk until a restart, its window unreadable and the store Available, its catalog
+            // entry kept only by DropCatalogEntryOfGoneFile's own look. There: not settled — a first look
+            // again after the first pause, which reads it. Not to be asked: no answer, a failure.
+            switch (FileLook.Of(d.Path))
+            {
+                case FilePresence.There:
+                    lock (_deferredGate)
+                    {
+                        d.Seen     = null;
+                        d.Failures = 0;
+                        d.DueMs    = NowMs() + DeferredRetryDelayMs(0);
+                    }
+                    _logger.LogDebug(ex,
+                        "Cold segment {File}, unreadable since startup, was not found by two retries but is on disk "
+                      + "again; it is tried again in {Seconds:N0} s", d.Path, DeferredRetryDelayMs(0) / 1_000);
+                    return;
+                case FilePresence.Unknown:
+                    RescheduleDeferred(d, ex);
+                    return;
+            }
+            MeetGoneDeferredSegment(d, ex);
+        }
+        else MeetDamagedDeferredSegment(d, ex);
         SettleDeferred(d);
     }
 

@@ -1489,33 +1489,51 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// GONE WHEN OPENED, BACK BY THE TIME ITS ENTRY WOULD GO: the entry stays. The catalog entry of a
-    /// file two retries saw gone is dropped only when the file system says the file is gone — a file
-    /// that is there again keeps its id for the next start, which reads it. The opens here say "not
+    /// GONE AT TWO OPENS, BACK BY THE VERDICT: NOT SETTLED, AND READ (#183 round 4). The file system is
+    /// asked before a file two opens found gone is settled — it says the file is there: a file moved out
+    /// and straight back. It is not said to be gone and stays on the queue, the store Degraded, a first
+    /// look again after the first pause; the next pass reads it, and it joins with its catalog id. A file
+    /// system that cannot be asked gives no answer: a failure, its pause doubled. The opens here say "not
     /// found" for a file that never left, the way a file moved out and straight back looks.
     /// </summary>
-    [Fact]
-    public void A_file_back_by_the_time_its_entry_would_be_dropped_keeps_its_catalog_entry()
+    [Theory]
+    [InlineData("there")]
+    [InlineData("not to be asked")]
+    public void A_file_back_by_the_time_two_opens_found_it_gone_is_not_settled_and_the_next_pass_reads_it(string verdict)
     {
-        string dir  = Dir("gone-and-back");
+        string dir  = Dir("gone-and-back-" + verdict.Replace(' ', '-'));
         string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
         WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
 
+        var lines = new Lines();
+        var clock = new Clock();
         var reads = new Reads();
         reads.Hold(busy);
-        using var e = Open(dir, reads);
+        using var e = Open(dir, reads, clock, lines);
         e.LoadColdSegments();
         Assert.Equal(2, e.CatalogCountsForTest.Segments);
 
         reads.ReleaseAll();
         reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("moved out", path); };
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
-        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
-        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        if (verdict == "not to be asked")
+            FileRefusal.ForTest.Value = (p, a) =>
+                a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try     { Assert.Equal(0, e.RetryDeferredColdSegmentsForTest()); }
+        finally { FileRefusal.ForTest.Value = null; }
 
-        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // settled as gone…
-        Assert.True(File.Exists(busy));
-        Assert.Equal(2, e.CatalogCountsForTest.Segments);                // …but its entry kept: the file is there
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // not settled
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        Assert.Equal(TimeSpan.FromSeconds(verdict == "there" ? 10 : 20), e.NextDeferredRetryIn());
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+
+        reads.OnOpen = null;
+        Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());           // the next pass reads it
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == busy).SegmentId);
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
     }
 
     /// <summary>
