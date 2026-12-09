@@ -182,7 +182,8 @@ public static class AlertEndpointMapper
                     statusCode: StatusCodes.Status503ServiceUnavailable);
 
             // Available, and value null: the window holds no finite value, so there is no verdict —
-            // as the evaluator, which leaves such a rule's state alone (#92). The client prints "no data".
+            // as the evaluator, which leaves such a rule's state alone (#92). The client prints "no data",
+            // or "no verdict" for a read that could not decide (partial, or outsideAtMost).
             double  value = AlertEvaluator.RuleValue(rule, reading);
             double? v     = double.IsNaN(value) ? null : value;
             bool fires    = v is { } x && Compare(x, rule.EffectiveComparator, rule.EffectiveThreshold);
@@ -683,7 +684,7 @@ public static class AlertEndpointMapper
         // Retry-After only for Loading, which ends by itself. Closed ends with a restart, and so does
         // a metric store's Degraded — and a log store's, unless all it waits for is an interrupted
         // merge's output, which its maintenance decides once it can read it (commits it whole, or sets
-        // it aside torn) or finds gone; a trace store's ends once its background retries have read or
+        // it aside torn) or finds it gone; a trace store's ends once its background retries have read or
         // settled what its load could not (#183), tried 10 s to 10 min apart — unless its load failed
         // as a whole; a window of a file it settled is read in part from then on. No time can be
         // promised, so none is.
@@ -705,7 +706,7 @@ public static class AlertEndpointMapper
                     "The log store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts — unless all it waits for is the output "
                   + "of an interrupted merge it could not read, which it decides once it can — commits it whole, or sets "
-                  + "it aside torn — or finds gone (see Ameto:Alerts:EvaluateOnDegradedStore).",
+                  + "it aside torn — or finds it gone (see Ameto:Alerts:EvaluateOnDegradedStore).",
                 QueryAvailability.Degraded =>
                     $"The {source} store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts (see Ameto:Alerts:EvaluateOnDegradedStore).",

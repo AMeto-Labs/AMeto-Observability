@@ -1280,7 +1280,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para>A Degraded line says what Loading's need not: how it ends — a metric store's at a restart;
     /// a log store's at a restart too, unless all it waits for is an interrupted merge's output, which
     /// its maintenance decides once it can read it — commits it whole, or sets it aside torn — or finds
-    /// gone; a trace store's once its background retries have read or settled the files its load left
+    /// it gone; a trace store's once its background retries have read or settled the files its load left
     /// behind (#183) — if that is why it is Degraded: a load that failed as a whole also ends at a
     /// restart, and the evaluator cannot tell the two apart, so the line says both — and the setting
     /// that evaluates the rules anyway. A trace file settled as damaged or gone is not read: the
@@ -1321,7 +1321,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     "Alert rule {Rule} was not evaluated: the {Source} store is {Availability} (it could not "
                   + "load everything on disk at startup, and stays partial until a restart — unless all it "
                   + "waits for is the output of an interrupted merge it could not read, which its maintenance "
-                  + "decides once it can — commits it whole, or sets it aside torn — or finds gone), so its "
+                  + "decides once it can — commits it whole, or sets it aside torn — or finds it gone), so its "
                   + "answer would be {Answer}, not a value — {Skipped} rule "
                   + "evaluation(s) skipped for this reason since the last such line. Rules keep their state "
                   + "and nothing is sent; set Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what "
@@ -1492,15 +1492,29 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     private void WarnPartialCount(AlertRule rule, int count, string why)
     {
-        var now = DateTimeOffset.UtcNow;
-        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
-        _partialWarned[rule.Id] = now;
+        if (!PartialWarnDue(rule)) return;
         _logger.LogWarning(
             "Alert rule {Rule} matched at least {Count} events — {Why}, so the value is a floor, not a count",
             rule.Id, count, why);
     }
 
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _partialWarned = new();
+    /// <summary>
+    /// Whether a line about how a rule's window was read is due: at most one a minute per rule, of
+    /// every kind together, timed by the evaluator's clock (<see cref="_time"/>) as its other
+    /// once-a-minute lines are.
+    /// </summary>
+    private bool PartialWarnDue(AlertRule rule)
+    {
+        long now = _time.GetTimestamp();
+        if (_partialWarned.TryGetValue(rule.Id, out var last) && _time.GetElapsedTime(last, now) < PartialWarnInterval) return false;
+        _partialWarned[rule.Id] = now;
+        return true;
+    }
+
+    private static readonly TimeSpan PartialWarnInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>Last <see cref="_time"/> timestamp a line about a rule's read was logged, per rule (<see cref="PartialWarnDue"/>).</summary>
+    private readonly ConcurrentDictionary<string, long> _partialWarned = new();
 
     /// <summary>
     /// Wall-clock a single rule may spend SCANNING (the header-count path has no budget — see

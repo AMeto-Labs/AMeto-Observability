@@ -145,7 +145,7 @@ public sealed partial class AlertEvaluator
             // A host with no span store — a test's — has the statistics alone.
             if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
             agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
-            if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview);
+            if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview, agg);
         }
         else
         {
@@ -159,9 +159,7 @@ public sealed partial class AlertEvaluator
         var merged = new Dictionary<AlertGroup, SpanFigures>();
         foreach (var g in agg.Groups)
         {
-            var parts = new string?[g.Key.Count];
-            for (int i = 0; i < parts.Length; i++) parts[i] = g.Key[i].Kind == SpanKeyKind.Value ? g.Key[i].Text : null;
-            var group = AlertGroup.OfTrace(parts, q.Folded);
+            var group = GroupOf(g, q.Folded);
             if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
             figures.Add(g);
         }
@@ -170,6 +168,17 @@ public sealed partial class AlertEvaluator
         SortWorstFirst(groupValues, rule);
 
         return SpanReading(rule, groupValues, merged.Count + (agg.GroupsFound - agg.Groups.Count), agg, to, readAt, preview);
+    }
+
+    /// <summary>
+    /// The alert group of an engine group: its key values — absent and complex both "no value" — each
+    /// cut and folded as <see cref="AlertGroup.OfTrace"/> does, so that every road names a group alike.
+    /// </summary>
+    private static AlertGroup GroupOf(SpanGroupStats g, bool[] folded)
+    {
+        var parts = new string?[g.Key.Count];
+        for (int i = 0; i < parts.Length; i++) parts[i] = g.Key[i].Kind == SpanKeyKind.Value ? g.Key[i].Text : null;
+        return AlertGroup.OfTrace(parts, folded);
     }
 
     /// <summary>
@@ -185,14 +194,17 @@ public sealed partial class AlertEvaluator
     /// <item>Part of the window they could not read (<see cref="TraceStatsRead.Unreadable"/>): its
     /// spans are missing from the counts, not estimated, so the reading is partial as a span read that
     /// met data it could not read is (<see cref="AlertReading.UnreadData"/>) — a count a floor; an
-    /// error rate, percentile or max that of the spans counted — and says so.</item>
+    /// error rate, percentile or max that of the spans counted — and says so. A count's floor is never
+    /// below what the span read that sent the rule here counted (<paramref name="spans"/>): each span
+    /// it counted started in the window, of a group the statistics may not hold at all
+    /// (<see cref="SpanFigures.Proven"/>).</item>
     /// <item>Spans counted that may have started outside the window
     /// (<see cref="ServiceSegmentStats.OutsideAtMost"/>): each value is held only where the threshold
     /// lies outside what those spans allow (<see cref="BoundedValue"/>), and the reading says how many
     /// they are (<see cref="AlertReading.OutsideAtMost"/>).</item>
     /// </list>
     /// </summary>
-    private AlertReading StatsReading(AlertRule rule, AlertTraceQuery q, TraceStatsRead stats, bool preview)
+    private AlertReading StatsReading(AlertRule rule, AlertTraceQuery q, TraceStatsRead stats, bool preview, SpanAggregation? spans = null)
     {
         var merged = new Dictionary<AlertGroup, SpanFigures>();
         foreach (var s in stats.Services)
@@ -203,10 +215,20 @@ public sealed partial class AlertEvaluator
             if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
             figures.Add(s);
         }
-        // A window that holds none of a group's spans: no group, for a rule by keys; 0 spans, for a
-        // count without; no value, the state kept, for any other measure without keys.
-        var empty = q.Keys.Count > 0 ? EmptyWindow.Absent
-            : q.Measure == AlertMeasureKind.Count ? EmptyWindow.Zero : EmptyWindow.NoValue;
+        // The span read filtered as the rule does and grouped by its keys — none, or the service — so
+        // its groups are the rule's, each one's spans a floor under its count.
+        if (stats.Unreadable && q.Measure == AlertMeasureKind.Count && spans is not null)
+            foreach (var g in spans.Groups)
+            {
+                var group = GroupOf(g, q.Folded);
+                if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
+                figures.Proven += g.Count;
+            }
+        // A window that holds none of a group's spans: 0 spans, for a count without keys; for a count
+        // by keys, 0 of a group the rule tracks and no group of one it does not; no value, the state
+        // kept, for any other measure.
+        var empty = q.Measure != AlertMeasureKind.Count ? EmptyWindow.NoValue
+            : q.Keys.Count > 0 ? EmptyWindow.GroupCount : EmptyWindow.Zero;
         var  values  = new List<AlertGroupValue>(merged.Count);
         long outside = 0;
         foreach (var (group, figures) in merged)
@@ -224,9 +246,16 @@ public sealed partial class AlertEvaluator
     {
         /// <summary>0: a count without keys, and any rule saved before measures existed.</summary>
         Zero,
-        /// <summary>No group: a rule by keys holds none for it, and a group it does not hold is not past its threshold.</summary>
-        Absent,
-        /// <summary>No value, the state kept: a measure other than a count, without keys.</summary>
+        /// <summary>
+        /// A count's group, of a rule by keys: 0 for a group the rule tracks (<see cref="GroupValue"/>),
+        /// and no group at all — not past the threshold — for one it does not. The value counted agrees
+        /// with both only where neither it nor 0 is past the threshold.
+        /// </summary>
+        GroupCount,
+        /// <summary>
+        /// No value, the state kept: a measure other than a count, by keys or without — as a whole read
+        /// that holds none of a group's spans holds no value for it.
+        /// </summary>
         NoValue,
     }
 
@@ -263,24 +292,26 @@ public sealed partial class AlertEvaluator
     /// window reads the same. It is NaN, no value, where they part: the group, or the rule, is left
     /// undecided, and a check says so (<c>skipped: partial</c>). Comparators are monotone, so the two
     /// bounds stand for every value between them.
-    /// <para>On a read that also missed part of the window (<paramref name="unread"/>) a count is held
-    /// as its floor — what is left when every span that may have started outside did — which decides
-    /// what a floor can (<see cref="UsableOnPartial"/>), the spans of the part missed uncounted.</para>
+    /// <para>On a read that missed part of the window (<paramref name="unread"/>) a count is held as
+    /// its floor — what is left when every span that may have started outside did, and never less
+    /// than the span read that sent the rule here counted (<see cref="SpanFigures.Proven"/>) — which
+    /// decides what a floor can (<see cref="UsableOnPartial"/>), the spans of the part missed uncounted.</para>
     /// </summary>
     private static double BoundedValue(
         AlertRule rule, SpanFigures f, double counted, AlertMeasureKind kind, bool unread, EmptyWindow empty)
     {
+        if (kind == AlertMeasureKind.Count && unread) return Math.Max(Math.Max(f.Count - f.Outside, 0), f.Proven);
         if (f.Outside == 0 || double.IsNaN(counted)) return counted;
-        if (kind == AlertMeasureKind.Count && unread) return Math.Max(f.Count - f.Outside, 0);
         var (lo, hi) = f.Bounds(kind);
         if (double.IsNaN(lo) || double.IsNaN(hi)) return double.NaN;
-        bool past = Compare(lo, rule.EffectiveComparator, rule.EffectiveThreshold);
-        if (past != Compare(hi, rule.EffectiveComparator, rule.EffectiveThreshold)) return double.NaN;
+        var (cmp, threshold) = (rule.EffectiveComparator, rule.EffectiveThreshold);
+        bool past = Compare(lo, cmp, threshold);
+        if (past != Compare(hi, cmp, threshold)) return double.NaN;
         if (f.MayBeEmpty && empty switch
             {
-                EmptyWindow.Zero   => Compare(0, rule.EffectiveComparator, rule.EffectiveThreshold) != past,
-                EmptyWindow.Absent => past,
-                _                  => true,
+                EmptyWindow.Zero       => Compare(0, cmp, threshold) != past,
+                EmptyWindow.GroupCount => past || Compare(0, cmp, threshold),
+                _                      => true,
             })
             return double.NaN;
         return counted;
@@ -295,9 +326,7 @@ public sealed partial class AlertEvaluator
     private void WarnStatsRead(AlertRule rule, string why, bool unread, bool outside)
     {
         if (!outside) { WarnPartialRead(rule, why, sampled: true); return; }
-        var now = DateTimeOffset.UtcNow;
-        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
-        _partialWarned[rule.Id] = now;
+        if (!PartialWarnDue(rule)) return;
         if (unread)
             _logger.LogWarning(
                 "Alert rule {Rule} read only part of its window from the per-service statistics — {Why}. A count read so "
@@ -348,7 +377,7 @@ public sealed partial class AlertEvaluator
             // A host with no span store — a test's — has the statistics alone.
             if (_traces is null || Vouches(stats, service)) return LegacyStatsReading(rule, stats, service, preview);
             agg = await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: true).ConfigureAwait(false);
-            if (TurnsToStats(agg)) return LegacyStatsReading(rule, stats, service, preview);
+            if (TurnsToStats(agg)) return LegacyStatsReading(rule, stats, service, preview, agg);
         }
 
         var figures = new SpanFigures();
@@ -358,15 +387,18 @@ public sealed partial class AlertEvaluator
 
     /// <summary>
     /// A rule saved before measures, from the statistics: the services it names — every one, when it
-    /// names none — summed, held as <see cref="StatsReading"/> holds a TraceQL rule's value; an empty
-    /// window 0.
+    /// names none — summed, held as <see cref="StatsReading"/> holds a TraceQL rule's value, a count's
+    /// floor never below the spans the span read that sent the rule here counted (<paramref name="spans"/>);
+    /// an empty window 0.
     /// </summary>
-    private AlertReading LegacyStatsReading(AlertRule rule, TraceStatsRead stats, string? service, bool preview)
+    private AlertReading LegacyStatsReading(AlertRule rule, TraceStatsRead stats, string? service, bool preview, SpanAggregation? spans = null)
     {
         var all = new SpanFigures();
         foreach (var s in stats.Services)
             if (service is null || s.ServiceName.Equals(service, StringComparison.OrdinalIgnoreCase))
                 all.Add(s);
+        if (spans is not null)
+            foreach (var g in spans.Groups) all.Proven += g.Count;   // of the service it names, or of every one
         double value = BoundedValue(rule, all, LegacyValue(rule, all), LegacyMeasure(rule), stats.Unreadable, EmptyWindow.Zero);
         return StatsReadingOf(rule, [new AlertGroupValue(AlertGroup.None, value)], stats.Unreadable, all.Outside, preview);
     }
@@ -501,9 +533,7 @@ public sealed partial class AlertEvaluator
     /// <summary>Says once a minute per rule that its span read ran out of time and the check passed it by.</summary>
     private void WarnOutOfTime(AlertRule rule)
     {
-        var now = DateTimeOffset.UtcNow;
-        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
-        _partialWarned[rule.Id] = now;
+        if (!PartialWarnDue(rule)) return;
         _logger.LogWarning(
             "Alert rule {Rule} was not evaluated: reading its spans took longer than a rule may ({Budget}). "
           + "It keeps its state and nothing is sent; a narrower filter or a shorter window reads fewer spans. "
@@ -525,6 +555,13 @@ public sealed partial class AlertEvaluator
         /// span by its start.
         /// </summary>
         public long   Outside;
+
+        /// <summary>
+        /// How many of the group's spans the span read that sent the rule to the statistics counted:
+        /// each started in the window, so a count read in part is never below it (<see cref="BoundedValue"/>).
+        /// 0 where there was no such read; a count read whole, or any other measure, does not read it.
+        /// </summary>
+        public long   Proven;
 
         /// <summary>Every span counted may have started outside the window: it may hold none of them.</summary>
         public bool   MayBeEmpty => Outside >= Count;

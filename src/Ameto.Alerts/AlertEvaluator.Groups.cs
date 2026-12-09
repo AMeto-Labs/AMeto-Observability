@@ -734,9 +734,10 @@ public sealed partial class AlertEvaluator
                 // threshold, a log read cut short — adds no time to its absence, as a restart adds none
                 // (UnseenSince).
                 if (!here && canGo && !tells) HoldAbsence(gs, now, previousTick);
-                // Undecided too: a group a statistics read holds with no value, its threshold within
-                // what the spans it may have counted from outside the window allow. One it does not
-                // hold is not in the window — they count more than the window, never less.
+                // Undecided too: a group a statistics read holds with no value — its threshold within
+                // what the spans it may have counted from outside the window allow, or every one of
+                // them may have, and the window hold none. One it does not hold is not in the window —
+                // they count more than the window, never less.
                 if (reading.Partial || here && reading.OutsideAtMost > 0) step.Undecided++;
                 // A group just admitted is written with no value too: a restart must know it.
                 if (seenDue || gs.Unwritten) Write(gs);
@@ -1174,9 +1175,7 @@ public sealed partial class AlertEvaluator
     /// <summary>Says once a minute per rule that a read covered only part of its window.</summary>
     private void WarnPartialRead(AlertRule rule, string? why, bool sampled)
     {
-        var now = DateTimeOffset.UtcNow;
-        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
-        _partialWarned[rule.Id] = now;
+        if (!PartialWarnDue(rule)) return;
         if (sampled)
             _logger.LogWarning(
                 "Alert rule {Rule} read only part of its window — {Why}. A count read so is a floor and decides only "
@@ -1259,7 +1258,8 @@ public sealed partial class AlertEvaluator
         int firings = 0, firingPoints = 0;
         var worst   = new double[readings.Count];
         var byGroup = new Dictionary<string, (AlertGroup Group, double Peak)>(StringComparer.Ordinal);
-        string? partialReason = stopped;
+        string? partialReason = null;   // why the first point read in part was
+        long    outside       = 0;      // the most spans a point's statistics could not place
 
         var rg = new RuleGroups();
         var st = new MutableState();
@@ -1268,7 +1268,7 @@ public sealed partial class AlertEvaluator
         {
             var (at, r) = readings[i];
             if (r.Partial) partialReason ??= r.PartialReason;
-            else if (r.OutsideAtMost > 0) partialReason ??= AlertReading.OutsideReason(r.OutsideAtMost);
+            outside = Math.Max(outside, r.OutsideAtMost);
 
             // What a check would have compared, as the preview's "now": a read that stopped at its
             // limit draws a count's floor where the floor decides and its other measures as read, and
@@ -1334,6 +1334,9 @@ public sealed partial class AlertEvaluator
             });
         }
 
+        // Every reason there is, as a check's note says both of its own: where the history stopped,
+        // why a point was read in part, how many spans a point's statistics could not place.
+        string? reason = Both(Both(stopped, partialReason), outside > 0 ? AlertReading.OutsideReason(outside) : null);
         var finite = worst.Where(double.IsFinite).Order().ToArray();
         return new AlertBacktest
         {
@@ -1344,12 +1347,14 @@ public sealed partial class AlertEvaluator
             Firings       = firings,
             FiringTime    = step * firingPoints,
             Covered       = step * readings.Count,
-            Partial       = partialReason is not null,
-            PartialReason = partialReason,
+            Partial       = reason is not null,
+            PartialReason = reason,
             Median        = finite.Length > 0 ? finite[finite.Length / 2] : null,
             P95           = finite.Length > 0 ? finite[Math.Min(finite.Length - 1, (int)Math.Ceiling(0.95 * finite.Length) - 1)] : null,
             Peak          = finite.Length > 0 ? (rule.FiresAbove ? finite[^1] : finite[0]) : null,
         };
+
+        static string? Both(string? a, string? b) => a is null ? b : b is null ? a : $"{a}; {b}";
     }
 }
 
@@ -1370,6 +1375,11 @@ public sealed class AlertBacktest
     /// <summary>How much of the range was read: all of it, unless the budget ran out (the most recent part is the part read).</summary>
     public TimeSpan Covered    { get; init; }
     public bool     Partial       { get; init; }
+    /// <summary>
+    /// Every reason the history is not a whole read, joined by "; " as a check's note joins its own:
+    /// why it stopped short of the range, why the first point read in part was, and how many spans,
+    /// at most, a point's statistics could not place in its window.
+    /// </summary>
     public string?  PartialReason { get; init; }
     /// <summary>No search slot was free: nothing was read.</summary>
     public bool     Busy          { get; init; }

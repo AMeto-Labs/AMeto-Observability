@@ -11,7 +11,7 @@ public sealed class AlertEvaluatorOptions
     /// store that is <see cref="Ameto.Core.QueryAvailability.Degraded"/> — its startup scan could not
     /// load everything on disk; a metric store stays partial until a restart, and so does a log store
     /// unless all it waits for is an interrupted merge's output, which its maintenance decides once it
-    /// can read it — commits it whole, or sets it aside torn — or finds gone; a trace store until its
+    /// can read it — commits it whole, or sets it aside torn — or finds it gone; a trace store until its
     /// background retries have read or settled what the scan could not (or, if the scan failed as a
     /// whole, until a restart), #183 — the window of a file it settled is read in part from then on,
     /// and said so — is skipped exactly like
