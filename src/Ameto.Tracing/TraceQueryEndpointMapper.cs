@@ -1087,17 +1087,15 @@ public static class TraceQueryEndpointMapper
 
         // The two skip causes are deliberately different sentences, because the ADVICE is
         // opposite. A segment the walk had no budget left to open comes back when the window is
-        // narrower; a segment that will not open does not come back at all, and telling that user
-        // to narrow their window sends them round a loop that cannot help them.
+        // narrower; a segment that will not open does not come back for any window — it comes back
+        // by itself if a background retry reads it (a file held at startup), or not at all — and
+        // telling that user to narrow their window sends them round a loop that cannot help them.
         StreamEnd.RegionSkipped => SafeErrorAsync(sse,
             "Results are truncated: part of this window sits inside a storage segment the search "
           + "ran out of room to open before it had to move on, so the traces it holds are missing "
           + "from this list. Narrow the time window to bring them back into reach.", ctx, o.TruncatedBy),
 
-        StreamEnd.RegionUnreadable => SafeErrorAsync(sse,
-            "Results are truncated: a storage segment inside this window could not be read — it "
-          + "was deleted or damaged — so the traces it held are missing from this list. Narrowing "
-          + "the time window will not bring them back; the server log names the file.", ctx, o.TruncatedBy),
+        StreamEnd.RegionUnreadable => SafeErrorAsync(sse, UnreadableSegmentSentence, ctx, o.TruncatedBy),
 
         // EVERY OTHER ENDING ASKS ABOUT THE LOSS FIRST, and that ordering is the fix, not a
         // flourish. These four used to read o.End alone, so they dropped Skipped and Unreadable
@@ -1119,16 +1117,30 @@ public static class TraceQueryEndpointMapper
     };
 
     /// <summary>
+    /// The sentence for <c>unreadable-segment</c>, on either ending that can carry one. Every cause it
+    /// can have, and no promise that the loss is for good: a file held open at startup comes back by
+    /// itself once a background retry reads it, and one a newer build wrote is neither deleted nor
+    /// damaged — the sentence used to say "it was deleted or damaged" of both. Copied verbatim to the
+    /// client (<c>client/src/app/pages/traces/traces.ts</c>, <c>LOSS_SENTENCE</c>) for the <c>done</c>
+    /// frame, which carries only the code, and to that page's spec (<c>traces.header-claims.spec.ts</c>,
+    /// <c>UNREADABLE</c>); <c>TraceStreamPagingFloorTests</c> holds all three to the same words.
+    /// </summary>
+    internal const string UnreadableSegmentSentence =
+        "Results are truncated: a storage segment inside this window could not be read, so the "
+      + "traces it holds are missing from this list. The file may be held open by another process "
+      + "(an antivirus, a backup agent) or sit on a volume that is not reachable — the server then "
+      + "retries it in the background, and the traces come back by themselves — or it was deleted, "
+      + "damaged, or written by a newer version of the server. Narrowing the time window will not "
+      + "bring them back; the server log names the file and the cause.";
+
+    /// <summary>
     /// The sentence for an ending that is not a <c>done</c>. A loss outranks the mechanics: which
     /// of the pager's stopping conditions tripped is interesting, but "a segment could not be read"
     /// is what the reader has to act on, and its advice is the opposite of the mechanical one.
     /// </summary>
     private static string LossAwareSentence(StreamOutcome o)
     {
-        if (o.Unreadable)
-            return "Results are truncated: a storage segment inside this window could not be read — it "
-                 + "was deleted or damaged — so the traces it held are missing from this list. Narrowing "
-                 + "the time window will not bring them back; the server log names the file.";
+        if (o.Unreadable) return UnreadableSegmentSentence;
 
         if (o.Skipped)
             return "Results are truncated: part of this window sits inside a storage segment the search "

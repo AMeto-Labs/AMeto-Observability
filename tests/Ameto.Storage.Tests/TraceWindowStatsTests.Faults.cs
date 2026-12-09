@@ -980,12 +980,16 @@ public sealed partial class TraceWindowStatsTests
     // ── A cold tier that is short ─────────────────────────────────────────────────
 
     /// <summary>
-    /// A COLD TIER THE LOAD LEFT SHORT MAKES EVERY WINDOW UNREADABLE: a segment a newer build wrote is
-    /// left out of the tier, and its range is unknown to this build — so a window of the readable
-    /// segment alone is counted, and said to be short.
+    /// A SEGMENT A NEWER BUILD WROTE COSTS THE WINDOW ITS NAME DECLARES — OR EVERY WINDOW, WHEN IT
+    /// DECLARES NONE. The load leaves it out of the tier. Under its own name its window is known
+    /// (#183): a window of the readable segment alone is exact, one over the newer segment's window is
+    /// counted from what the tier has and said to be short. Under a name that declares no window, and
+    /// with a header this build does not read, its window is unknown: every window is said to be short.
     /// </summary>
-    [Fact]
-    public async Task A_cold_tier_the_load_left_short_makes_every_window_unreadable()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_segment_a_newer_build_wrote_makes_the_window_it_declares_unreadable(bool named)
     {
         string dir = Dir("short-tier");
         var    a   = Corpus(3_000, seed: 1);
@@ -994,14 +998,21 @@ public sealed partial class TraceWindowStatsTests
         var    version = new byte[2];
         BinaryPrimitives.WriteUInt16LittleEndian(version, SpanReader.MaxKnownVersion + 1);
         Patch(newer, 4, version);
+        if (!named) File.Move(newer, Path.Combine(dir, "spans-copy.trc"));
         var e = Open(dir);
-        Assert.True(e.ColdTierIncompleteForTest);
-        var w = W(-1_000, 4_000);
+        Assert.Equal(!named, e.ColdTierIncompleteForTest);
+        var w     = W(-1_000, 4_000);
+        var other = W(49_000, 54_000);
 
         var read = await Read(e, w);
 
-        Assert.True(read.Unreadable);
+        Assert.Equal(!named, read.Unreadable);
         AssertCounts(Count(a, w.FromNano, w.ToNano), read);
+        if (named) AssertExact(read, w);
+
+        read = await Read(e, other);
+        Assert.True(read.Unreadable, "a window over the newer build's segment reads as whole");
+        Assert.Empty(read.Services);
     }
 
     /// <summary>
@@ -1150,5 +1161,78 @@ public sealed partial class TraceWindowStatsTests
         {
             return [];
         }
+    }
+
+    // ── A segment startup could not open (D3) ─────────────────────────────────
+
+    /// <summary>
+    /// A SEGMENT HELD OPEN THROUGH THE COLD SCAN COSTS THE WINDOW IT CLAIMS, AND ONLY UNTIL IT IS READ.
+    /// Startup leaves it out of the snapshot and records the window its file claims: window statistics
+    /// over that claim say "unreadable" — the snapshot alone has no span of it, and its answer would be
+    /// "exact" — a window clear of it is exact, and once the file is released and the retry has read
+    /// it, the same window is exact, its spans counted.
+    /// </summary>
+    [Fact]
+    public async Task A_window_over_a_segment_held_through_the_load_is_unreadable_and_exact_once_the_retry_reads_it()
+    {
+        string dir   = Dir("held-at-load");
+        var    early = Corpus(3_000,                  seed: 1);
+        var    late  = Corpus(3_000, firstMs: 10_000, seed: 2);
+        string held  = SpanWriter.Write(dir, early).FilePath;
+        SpanWriter.Write(dir, late);
+
+        TraceStorageEngine e;
+        using (new FileStream(held, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e = Open(dir);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        var inside = W(500, 2_500);
+        var clear  = W(10_500, 12_500);
+        Assert.True((await Read(e, inside)).Unreadable, "a window over a segment startup could not open reads as whole");
+        Assert.True((await Read(e, W(0, 12_999))).Unreadable);
+        var read = await Read(e, clear);
+        AssertExact(read, clear);
+        AssertCounts(Count(late, clear.FromNano, clear.ToNano), read);
+
+        Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());
+        read = await Read(e, inside);
+        AssertExact(read, inside);
+        AssertCounts(Count(early, inside.FromNano, inside.ToNano), read);
+    }
+
+    /// <summary>
+    /// THE RANGES OF WHAT STARTUP COULD NOT OPEN ARE ASKED BEFORE THE SNAPSHOT. A retry publishes the
+    /// segment it read and only then drops its range: a read whose snapshot was taken before the
+    /// publish, and whose walk ended after the drop, would find neither the segment nor its range —
+    /// and call the window exact without the segment's spans. Here the retry runs between the read's
+    /// snapshot and its walk.
+    /// </summary>
+    [Fact]
+    public async Task A_read_whose_snapshot_misses_a_segment_a_retry_publishes_meanwhile_is_unreadable()
+    {
+        string dir   = Dir("held-race");
+        var    spans = Corpus(3_000, seed: 1);
+        string held  = SpanWriter.Write(dir, spans).FilePath;
+
+        TraceStorageEngine e;
+        using (new FileStream(held, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e = Open(dir);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        int joined = -1;
+        e._aggregatePassForTest = _ =>
+        {
+            if (joined < 0) joined = e.RetryDeferredColdSegmentsForTest();   // after the snapshot, before the walk
+        };
+        var w    = W(500, 2_500);
+        var read = await Read(e, w);
+        Assert.Equal(1, joined);
+        Assert.Equal(0, e.UnreadableFileCountForTest);                       // published, and its range dropped
+        Assert.True(read.Unreadable, "the read's snapshot did not have the segment, and the read said nothing");
+
+        e._aggregatePassForTest = null;
+        read = await Read(e, w);
+        AssertExact(read, w);
+        AssertCounts(Count(spans, w.FromNano, w.ToNano), read);
     }
 }

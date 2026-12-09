@@ -736,8 +736,9 @@ public sealed class TraceStreamSegmentFailureTests : IClassFixture<AmetoWebAppFa
         Assert.Contains("could not be read", capture.Error ?? "", StringComparison.OrdinalIgnoreCase);
 
         // And it gives the RIGHT advice. A segment that is gone does not come back with a
-        // narrower window, so telling the user to narrow one sends them round a loop.
-        Assert.Contains("will not bring them back", capture.Error ?? "", StringComparison.OrdinalIgnoreCase);
+        // narrower window, so telling the user to narrow one sends them round a loop. The whole
+        // sentence, word for word: its words are pinned, and copied by the client, below.
+        Assert.Equal(TraceQueryEndpointMapper.UnreadableSegmentSentence, capture.Error);
     }
 
     [Fact]
@@ -855,9 +856,74 @@ public sealed class TraceStreamSegmentFailureTests : IClassFixture<AmetoWebAppFa
             // The SAME sentence both times, with the same advice. A second request that ended
             // "narrow the time window" would be honest about the truncation and wrong about the
             // cure — a segment that is gone does not come back at any width.
-            Assert.Contains("will not bring them back", capture.Error ?? "",
-                            StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(TraceQueryEndpointMapper.UnreadableSegmentSentence, capture.Error);
         }
+    }
+
+    /// <summary>
+    /// THE UNREADABLE-SEGMENT SENTENCE, WORD FOR WORD, AND ITS COPIES (#183 review 2). The tests
+    /// above see it whole on the stream; this pins its words — and the client's copies of them. The
+    /// <c>done</c> frame carries only the code, so the page writes the sentence itself:
+    /// <c>client/src/app/pages/traces/traces.ts</c>, <c>LOSS_SENTENCE['unreadable-segment']</c>; and the
+    /// page's spec holds a third copy, <c>traces.header-claims.spec.ts</c>, <c>UNREADABLE</c>. Before,
+    /// the stream tests matched a fragment and the spec compared the page with its own literal, so a
+    /// reworded server sentence passed both. Now a change fails here until all three say the same.
+    /// </summary>
+    [Fact]
+    public void The_unreadable_segment_sentence_is_pinned_word_for_word_and_the_client_copies_it()
+    {
+        const string Expected =
+            "Results are truncated: a storage segment inside this window could not be read, so the "
+          + "traces it holds are missing from this list. The file may be held open by another process "
+          + "(an antivirus, a backup agent) or sit on a volume that is not reachable — the server then "
+          + "retries it in the background, and the traces come back by themselves — or it was deleted, "
+          + "damaged, or written by a newer version of the server. Narrowing the time window will not "
+          + "bring them back; the server log names the file and the cause.";
+        Assert.Equal(Expected, TraceQueryEndpointMapper.UnreadableSegmentSentence);
+
+        string pages = Path.Combine(RepoRoot(), "client", "src", "app", "pages", "traces");
+        Assert.Equal(Expected, JoinedLiteral(File.ReadAllText(Path.Combine(pages, "traces.ts")), "const LOSS_SENTENCE", "'unreadable-segment':"));
+        Assert.Equal(Expected, JoinedLiteral(File.ReadAllText(Path.Combine(pages, "traces.header-claims.spec.ts")), "const UNREADABLE ="));
+    }
+
+    /// <summary>
+    /// The TypeScript string after the last of <paramref name="anchors"/>, each found after the one
+    /// before it: single-quoted literals joined by <c>+</c>, as the client writes its long sentences.
+    /// Anything else where the sentence should be fails.
+    /// </summary>
+    private static string JoinedLiteral(string source, params string[] anchors)
+    {
+        int i = 0;
+        foreach (string anchor in anchors)
+        {
+            i = source.IndexOf(anchor, i, StringComparison.Ordinal);
+            Assert.True(i >= 0, $"no {anchor} in the client source");
+            i += anchor.Length;
+        }
+        string after = anchors[^1];
+        var joined = new System.Text.StringBuilder();
+        while (true)
+        {
+            while (char.IsWhiteSpace(source[i])) i++;
+            Assert.True(source[i] == '\'', $"no string literal where the client's sentence should be, after {after}");
+            int close = source.IndexOf('\'', i + 1);
+            Assert.True(close > i, $"an unclosed literal after {after}");
+            joined.Append(source, i + 1, close - i - 1);
+            i = close + 1;
+            while (char.IsWhiteSpace(source[i])) i++;
+            if (source[i] != '+') return joined.ToString();
+            i++;
+        }
+    }
+
+    /// <summary>The checkout's root: the first directory above the test binaries that holds <c>src/Ameto.Tracing</c>.</summary>
+    private static string RepoRoot()
+    {
+        var d = new DirectoryInfo(AppContext.BaseDirectory);
+        while (d is not null && !Directory.Exists(Path.Combine(d.FullName, "src", "Ameto.Tracing")))
+            d = d.Parent;
+        Assert.NotNull(d);
+        return d!.FullName;
     }
 
     /// <summary>

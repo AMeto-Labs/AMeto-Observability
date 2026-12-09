@@ -58,9 +58,12 @@ const TRUNCATION =
  * the two are identical is what pins C5: the operator's screen may not change with the frame.
  */
 const UNREADABLE =
-  'Results are truncated: a storage segment inside this window could not be read — it was '
-  + 'deleted or damaged — so the traces it held are missing from this list. Narrowing the time '
-  + 'window will not bring them back; the server log names the file.';
+  'Results are truncated: a storage segment inside this window could not be read, so the '
+  + 'traces it holds are missing from this list. The file may be held open by another process '
+  + '(an antivirus, a backup agent) or sit on a volume that is not reachable — the server then '
+  + 'retries it in the background, and the traces come back by themselves — or it was deleted, '
+  + 'damaged, or written by a newer version of the server. Narrowing the time window will not '
+  + 'bring them back; the server log names the file and the cause.';
 
 class LiveStream {
   constructor(private readonly sub: Subscriber<StreamFrame<TraceRowDto>>) {}

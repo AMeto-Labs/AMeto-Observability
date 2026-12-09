@@ -714,14 +714,15 @@ public sealed partial class TraceWindowStatsTests
 
     /// <summary>
     /// THE WORKER REBUILDS A SIDECAR A READ FOUND MISSING, WITH THE INDEX BACKFILL OFF — and at once:
-    /// idle for an hour, it is woken by the read that queues the rebuild. With an index step that
-    /// throws on every tick too: the rebuild has a step of its own. A tick that only rebuilt a sidecar
-    /// does not say the index backfill is running.
+    /// idle for an hour, it is woken by the read that queues the rebuild. With an index step, or a
+    /// retry step, that throws on every tick too: the rebuild has a step of its own. A tick that only
+    /// rebuilt a sidecar does not say the index backfill is running.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task The_worker_rebuilds_a_sidecar_a_read_found_missing_with_the_index_off(bool indexStepThrows)
+    [InlineData("none")]
+    [InlineData("index")]
+    [InlineData("retry")]
+    public async Task The_worker_rebuilds_a_sidecar_a_read_found_missing_with_the_index_off(string throwing)
     {
         string dir = Dir("worker-off");
         var    all = Corpus(12_000);
@@ -732,10 +733,12 @@ public sealed partial class TraceWindowStatsTests
 
         var log  = new Captured<TraceIndexBackfillWorker>();
         var pace = new TraceWorkerPacing(StartDelay: TimeSpan.Zero, IdlePause: TimeSpan.FromMilliseconds(10),
-                                         EagerPause: TimeSpan.FromMilliseconds(10), Quiet: TimeSpan.FromHours(1));
+                                         EagerPause: TimeSpan.FromMilliseconds(10), Quiet: TimeSpan.FromHours(1),
+                                         DeferredMin: TimeSpan.FromHours(1), DeferredMax: TimeSpan.FromHours(1));
         using var worker = new TraceIndexBackfillWorker(
             e, new TraceIndexOptions(TraceIndexBackfillMode.Off) { Pacing = pace }, log);
-        if (indexStepThrows) worker._indexStepForTest = static () => throw new IOException("the index step's own fault");
+        if (throwing == "index") worker._indexStepForTest = static () => throw new IOException("the index step's own fault");
+        if (throwing == "retry") worker._retryStepForTest = static () => throw new IOException("the retry step's own fault");
 
         await worker.StartAsync(CancellationToken.None);
         try
@@ -752,16 +755,20 @@ public sealed partial class TraceWindowStatsTests
         Assert.DoesNotContain(log.Entries, x => x.Message.Contains("backfill running"));
         Assert.DoesNotContain(log.Entries, x => x.Message.Contains("cold segments"));   // no index work: no index announcement either way
         Assert.DoesNotContain(log.Entries, x => x.Message.Contains("rebuild pass failed"));
-        if (indexStepThrows) Assert.Contains(log.Entries, x => x.Message.Contains("backfill pass failed"));
+        Assert.Equal(throwing == "index", log.Entries.Any(x => x.Message.Contains("backfill pass failed")));
+        Assert.Equal(throwing == "retry", log.Entries.Any(x => x.Message.Contains("could not open failed")));
     }
 
     /// <summary>
     /// THE WORKER SAYS WHAT RAN, NOT A BACKFILL THAT IS OFF. Twelve flushes leave twelve index runs;
     /// with <c>IndexBackfill = Off</c> the worker's first tick merges them — the one index work Off
-    /// leaves — and says "runs merging (backfill off)", then idle, never "backfill running (Off)".
+    /// leaves — and says "runs merging (backfill off)", then idle, never "backfill running (Off)". With
+    /// a retry step that throws on every tick too: the index has a step of its own.
     /// </summary>
-    [Fact]
-    public async Task The_worker_with_the_backfill_off_says_it_merges_runs_not_that_it_backfills()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_worker_with_the_backfill_off_says_it_merges_runs_not_that_it_backfills(bool retryStepThrows)
     {
         string dir = Dir("worker-off-merging");
         var e = Open(dir);
@@ -781,9 +788,11 @@ public sealed partial class TraceWindowStatsTests
 
         var log  = new Captured<TraceIndexBackfillWorker>();
         var pace = new TraceWorkerPacing(StartDelay: TimeSpan.Zero, IdlePause: TimeSpan.FromMilliseconds(10),
-                                         EagerPause: TimeSpan.FromMilliseconds(10), Quiet: TimeSpan.FromHours(1));
+                                         EagerPause: TimeSpan.FromMilliseconds(10), Quiet: TimeSpan.FromHours(1),
+                                         DeferredMin: TimeSpan.FromHours(1), DeferredMax: TimeSpan.FromHours(1));
         using var worker = new TraceIndexBackfillWorker(
             e, new TraceIndexOptions(TraceIndexBackfillMode.Off) { Pacing = pace }, log);
+        if (retryStepThrows) worker._retryStepForTest = static () => throw new IOException("the retry step's own fault");
 
         await worker.StartAsync(CancellationToken.None);
         try     { await WaitUntil(() => worker.TicksForTest >= 2, "a tick that merged and one that found nothing"); }
@@ -813,7 +822,8 @@ public sealed partial class TraceWindowStatsTests
         e._clockMsForTest = clock.Now;
         Directory.CreateDirectory(StatsOf(trc) + ".tmp");          // the first try fails: the machine's
         var pace = new TraceWorkerPacing(StartDelay: TimeSpan.Zero, IdlePause: TimeSpan.FromSeconds(5),
-                                         EagerPause: TimeSpan.FromMilliseconds(100), Quiet: TimeSpan.FromMinutes(5));
+                                         EagerPause: TimeSpan.FromMilliseconds(100), Quiet: TimeSpan.FromMinutes(5),
+                                         DeferredMin: TimeSpan.FromSeconds(10), DeferredMax: TimeSpan.FromMinutes(5));
         using var worker = new TraceIndexBackfillWorker(
             e, new TraceIndexOptions(TraceIndexBackfillMode.Idle) { Pacing = pace }, NullLogger<TraceIndexBackfillWorker>.Instance);
 

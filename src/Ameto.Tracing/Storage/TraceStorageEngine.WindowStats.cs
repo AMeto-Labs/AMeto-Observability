@@ -67,11 +67,13 @@ public sealed partial class TraceStorageEngine
       : ms * 1_000_000L;
 
     /// <summary>
-    /// Part of the cold tier this window reaches is not in the snapshot: a segment that vanished
-    /// from disk, or a load left unfinished.
+    /// Part of the cold tier this window reaches is not in the snapshot: a segment startup could not
+    /// open, by the window its file claims (<see cref="_unreadable"/>) — held by another program until a
+    /// retry reads it, or one this build will never read; one that claims no window, or a load left
+    /// unfinished (<see cref="_coldTierIncomplete"/>); a segment that vanished from disk.
     /// </summary>
     private bool ColdWindowUnreadable(long fromNano, long toNano) =>
-        _coldTierIncomplete || _vanished.Overlaps(fromNano, toNano);
+        _coldTierIncomplete || _unreadable.Overlaps(fromNano, toNano) || _vanished.Overlaps(fromNano, toNano);
 
     private TraceStatsRead GetWindowStatsCore(DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
@@ -97,7 +99,10 @@ public sealed partial class TraceStorageEngine
             // snapshot without it can end before the range is recorded, and its answer is memoised
             // under that snapshot's key. Asked after the walk, the range reaches a walk that was under
             // way when it was recorded; asked before, it reaches the memoised answer the next read of
-            // the same snapshot finds.
+            // the same snapshot finds. A segment startup could not open goes the other way — a retry
+            // that reads it publishes it first and drops its range after (RetryDeferredColdSegments) —
+            // and there it is the asking BEFORE that counts: a snapshot without the segment was taken
+            // before the publish, so after this asking, which found the range still there.
             bool unreadable = ColdWindowUnreadable(fromNano, toNano);
 
             // The cold array and the unflushed view come from ONE hold: taken separately, a flush
@@ -298,16 +303,6 @@ public sealed partial class TraceStorageEngine
     /// test can refuse a rename as an open file does, on any OS. Null in production.
     /// </summary>
     internal Action<string, int>? _beforeStatsRenameForTest;
-
-    /// <summary>
-    /// Test seam: the clock rebuilds are due by, in milliseconds, in place of
-    /// <see cref="Environment.TickCount64"/> — so a test can say "not yet" and "now" without waiting
-    /// out a pause. Null in production.
-    /// </summary>
-    internal Func<long>? _clockMsForTest;
-
-    /// <summary>The clock rebuilds are due by.</summary>
-    private long NowMs() => _clockMsForTest?.Invoke() ?? Environment.TickCount64;
 
     /// <summary>Test hook: segments waiting for their sidecar to be rebuilt, due or not.</summary>
     internal int StatsRebuildQueuedForTest
