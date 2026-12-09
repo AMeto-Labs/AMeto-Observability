@@ -314,10 +314,11 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   window of its own goes on over that one and says so: one that only ends earlier — `to` alone, as
   the note of a stop advises — loses nothing and repeats nothing; any other may leave a trace out
   where the two windows differ, or send one again. And it holds a print of the filter and the
-  service the search was made with: a call that passes the cursor with another filter or service —
-  the same filter spelled with other spaces too, though not the same service in another case, which
-  the trace store does not tell apart — is refused, since the traces above the cursor would be
-  other ones, none of them read. Within one window no trace is sent twice, and none is
+  service the search was made with, the service as written, in its own case: a call that passes
+  the cursor with another filter or service is refused, since the traces above the cursor would be
+  other ones, none of them read — the same filter spelled with other spaces, or the same service in
+  another case, too, though it would find the same traces: a refusal costs a call, while another
+  search taken for this one would lose traces. Within one window no trace is sent twice, and none is
   left out without a word, but for four cases: a read by id that leaves out spans of a trace in a
   way the search cannot see (see the next point); a span written while the search goes on that
   moves a trace already sent under the cursor — it comes again in a later call (below); retention
@@ -428,15 +429,21 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   does not yet say whether a read was whole.
 - **`traces_overview`** counts, by service, the spans that started in the window, as the Traces
   page's statistics do (`spanRead` of `GET /api/traces/stats`, see [API.md](API.md#traces)): a
-  stored segment inside the window from the totals kept with it, the block each edge of the window
-  falls in span by span, and the spans not yet written to a segment by their start. The answer
-  says what its counts by service vouch for: that they are exact — each span counted started in
-  the window, and the whole window was read —; or how many of the spans counted for the services
-  it shows may have started outside the window, and between which instants, where the store
-  counted a segment or a block of one whole across an edge (a segment an earlier release wrote, a
-  block past what one read decompresses, or one whose spans would not read); and that a part of
-  the window could not be read (a stored file lost or unreadable, or the store not yet done
-  loading its disk after a start), the spans there missing from the counts, not estimated. The
+  stored segment inside the window from the totals kept with it, its sidecar; one an edge of the
+  window cuts by its blocks — a block inside the window from the sidecar's totals of that block,
+  the block an edge falls in span by span —; and the spans not yet written to a segment by their
+  start. The answer says what its counts by service vouch for: that they are exact — each span
+  counted started in the window, and the whole window was read —; or how many of the spans counted
+  for the services it shows may have started outside the window, where the store counted a
+  segment or a block of one whole across an edge (a segment an earlier release wrote, a block past
+  what one read decompresses, or one whose spans would not read, or read and are not the ones its
+  sidecar describes), and — to a profile that sees every service, since they are the read's over
+  every service — between which instants; and that a part of the window could not be read (a
+  stored file lost or unreadable, or the store not yet done loading its disk after a start), the
+  spans there missing from the counts, not estimated — but a block an edge cuts whose spans would
+  not read, or read and are not the ones its sidecar describes, is counted whole, among the spans
+  that may have started outside. An overview whose time ran out before the store had read the
+  window counts nothing, and says that the spans were not counted — not that there were none. The
   calls between services are added up from the totals kept with every stored segment that
   overlaps the window, whole, and the answer says so when it shows a call. How far outside is the
   time one segment covers. The store writes the spans it holds to a segment once the oldest of
@@ -961,7 +968,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | `Arguments` | As the assistant sent them, whole: a token stays a token. |
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
 | `Refusal` | Why a refused call was refused. |
-| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event or a trace the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
+| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
 | `Client` | The client's name and version, when it gives them, and the protocol revision it spoke: `my-agent 1.4 · MCP 2026-07-28`. |
 

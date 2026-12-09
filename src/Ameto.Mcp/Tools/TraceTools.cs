@@ -182,11 +182,17 @@ internal sealed class TraceTools
                                                   && (service is null || Shown(e.From) || Shown(e.To)))
                                          .OrderByDescending(static e => e.CallCount).ToList();
 
+        // A call whose time ran out in the read of the window counted no span: its head shows no
+        // count, and its answer says the spans were not counted — never "no spans", which only a
+        // read can tell. A read that came back counts, whatever the time cut after it.
+        bool uncounted = read is null && call.TimedOut();
+
         var sb = new StringBuilder(1_024);
         sb.Append("traces ").Append(from.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" … ")
           .Append(to.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" UTC (")
-          .Append(TimeWindow.Describe(to - from)).Append(") · ").Append(spans).Append(spans == 1 ? " span" : " spans")
-          .Append(" · ").Append(errors).Append(" with an error");
+          .Append(TimeWindow.Describe(to - from)).Append(')');
+        if (!uncounted)
+            sb.Append(" · ").Append(spans).Append(spans == 1 ? " span" : " spans").Append(" · ").Append(errors).Append(" with an error");
         if (service is not null) sb.Append(" · ").Append(service);
         sb.Append('\n');
         if (volume is { TotalTraces: > 0 })
@@ -194,7 +200,10 @@ internal sealed class TraceTools
               .Append(Percent(volume.ErrorTraces, volume.TotalTraces)).Append('\n');
         if (windowNote is not null) sb.Append("note: ").Append(windowNote).Append('\n');
         if (profile.Services.Count > 0) sb.Append("note: only the services this profile sees are counted.\n");
-        if (read is not null) NoteSpanRead(sb, read, outside);
+        // The instants a span counted whole may have started between are the read's over every
+        // service: said only to a profile that sees them all, as the number of traces is — to one
+        // that sees some, they would tell when a span of a service it does not see may have started.
+        if (read is not null) NoteSpanRead(sb, read, outside, bounds: profile.Services.Count == 0);
         // The engine adds up a stored segment's calls between services whole when it overlaps the
         // window — its .svcgraph sidecar cannot be cut —: a short window may say more than it held.
         // How much more is the time a segment covers: the hot tier is written after five minutes
@@ -207,7 +216,9 @@ internal sealed class TraceTools
         NoteAvailability(sb, state);
         if (call.TimedOut()) sb.Append("note: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n");
 
-        if (rows.Count == 0)
+        if (uncounted)
+            sb.Append("The spans were not counted: the time ran out before the trace store had read the window.\n");
+        else if (rows.Count == 0)
             sb.Append(read is { Unreadable: true } ? "No spans in the part of the window that was read.\n" : "No spans in this window.\n");
         else
         {
@@ -255,10 +266,13 @@ internal sealed class TraceTools
     /// (<see cref="TraceStatsRead"/>; the Traces page's statistics say the same, <c>spanRead</c>):
     /// that they are exact — each span counted started in the window, and the whole window was
     /// read —, or how many of the spans counted for the services shown (<paramref name="outside"/>)
-    /// may have started outside it, and between which instants, and that a part of it could not be
-    /// read, its spans not counted.
+    /// may have started outside it, and — when <paramref name="bounds"/>: the instants are the
+    /// read's over every service — between which instants, and that a part of it could not be read,
+    /// its spans not counted — but for a block an edge cuts whose spans would not read, or read and
+    /// are not the ones its sidecar describes: that block is counted whole, its spans among those
+    /// that may have started outside.
     /// </summary>
-    private static void NoteSpanRead(StringBuilder sb, TraceStatsRead read, long outside)
+    private static void NoteSpanRead(StringBuilder sb, TraceStatsRead read, long outside, bool bounds)
     {
         if (outside == 0 && !read.Unreadable)
         {
@@ -271,7 +285,7 @@ internal sealed class TraceTools
             // The earliest and the latest a counted span may have started, out to whole milliseconds,
             // when the store bounds both: long.MinValue and long.MaxValue are its "unbounded", and the
             // latter has no millisecond above it a span's time can hold (TryCeilToMillisecond).
-            if (read.CoveredFromNano != long.MinValue && TryCeilToMillisecond(read.CoveredToNano, out var coveredTo))
+            if (bounds && read.CoveredFromNano != long.MinValue && TryCeilToMillisecond(read.CoveredToNano, out var coveredTo))
             {
                 long fromMs = Math.DivRem(read.CoveredFromNano, 1_000_000L, out long below) - (below < 0 ? 1 : 0);
                 sb.Append(", between ")
@@ -281,7 +295,7 @@ internal sealed class TraceTools
             sb.Append(": the store counted a stored segment, or a block of one, whole across an edge of the window, where it could not place its spans one by one.\n");
         }
         if (read.Unreadable)
-            sb.Append("note: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): the spans there are missing from the counts by service, not estimated.\n");
+            sb.Append("note: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): the spans there are missing from the counts by service, not estimated — but a stored block an edge of the window cuts, whose spans would not read or read other than the totals kept with it say, is counted whole, among the spans that may have started outside the window.\n");
     }
 
     // ── traces_search ─────────────────────────────────────────────────────────
@@ -1837,18 +1851,21 @@ internal static class TraceCursor
     private const int PrintLength = 8;
 
     /// <summary>
-    /// The print of what a search searches with: the filter as the server reads it — trimmed, in
-    /// its braces — and the service the call narrowed it to, trimmed and in upper case, as eight hex
-    /// digits. A cursor carries the print of its search, and a call that goes on from it with
-    /// another filter or service is refused: the traces above the cursor are, for that search, other
-    /// ones, and none of them was read. A filter that differs only in its spacing has another print
-    /// too. The engine compares service names case aside, as
-    /// <see cref="StringComparison.OrdinalIgnoreCase"/> does — in upper case —, so a service named
-    /// in another case is the same search, and one the engine tells apart has another print: in
-    /// lower case, the Kelvin sign and a k would be one.
-    /// <para>Each part goes in as its length, a colon and its characters, so no part can end where
-    /// another begins: a filter and a service never make the print of another filter and
-    /// service.</para>
+    /// The print of what a search searches with, as eight hex digits: the filter as the server
+    /// reads it — its ends trimmed, in its braces — and the service as the call wrote it, in its own
+    /// case (a call's arguments come with their ends trimmed). A cursor carries the print of its
+    /// search, and a call that goes on from it with another filter or service is refused: the traces
+    /// above the cursor are, for that search, other ones, and none of them was read. A filter written
+    /// with other spaces inside, or a service in another case, has another print too, and is refused
+    /// though it would find the same traces: the safe side, where a print shared by two searches
+    /// would lose traces. The case is left as written because no change of case is the engine's on
+    /// every server: it compares service names as <see cref="StringComparison.OrdinalIgnoreCase"/>
+    /// does, which takes neither ſ for an s nor the Kelvin sign for a k, while an upper case makes an
+    /// S of ſ, and a lower case a k of the Kelvin sign — and either may change with the host's
+    /// Unicode data.
+    /// <para>Each part goes in as its length, a colon and its characters: where a part ends is
+    /// written, not taken from a character that no part holds — a filter and a service may hold
+    /// any, a line break too —, so two searches never share a print by where their parts are cut.</para>
     /// </summary>
     public static string Print(string? filter, string? service)
     {
@@ -1856,7 +1873,7 @@ internal static class TraceCursor
         if (text.Length > 0 && !text.StartsWith('{')) text = string.Concat("{ ", text, " }");
         uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
         hash = Part(hash, text);
-        hash = Part(hash, service?.Trim().ToUpperInvariant());
+        hash = Part(hash, service);
         return hash.ToString("x8", CultureInfo.InvariantCulture);
 
         static uint Part(uint hash, ReadOnlySpan<char> part)

@@ -260,4 +260,51 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         Assert.Contains(NamedAboveNote(t), next);
         Assert.EndsWith("\nend of results\n", next);
     }
+
+    [Fact]
+    public async Task AnOverviewWhoseTimeRunsOutInTheReadOfTheWindow_SaysItsSpansWereNotCounted_NotThatThereAreNone()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(145));
+        McpTraceTesting.Write(host, One(service, "a", t0), One(service, "b", t0 + Ms));
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "an overview out of time", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        const string Budget = "\nnote: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n";
+        const string NotCounted = "\nThe spans were not counted: the time ran out before the trace store had read the window.\n";
+        try
+        {
+            // The read of the window outlasts the 3 s a call has: no span was counted, and the answer
+            // says so — no count in its head, and not "no spans", which nothing read can tell.
+            host.Stats.After = static ct => Task.Delay(TimeSpan.FromSeconds(30), ct);
+            var (cut, cutError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
+            Assert.False(cutError, cut);
+            string head = cut[..cut.IndexOf('\n')];
+            Assert.StartsWith("traces ", head);
+            Assert.DoesNotContain(" span", head);
+            Assert.DoesNotContain("with an error", head);
+            Assert.Contains(Budget, cut);
+            Assert.DoesNotContain("No spans", cut);
+            Assert.EndsWith(NotCounted, cut);
+
+            // A read that comes back after the time has run out counts all the same: the head has its
+            // count and the service its row, beside the note that the time ran out.
+            host.Stats.After = static _ => Task.Delay(TimeSpan.FromSeconds(4));
+            var (late, lateError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
+            Assert.False(lateError, late);
+            Assert.Contains(" · 2 spans · 0 with an error\n", late);
+            Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", late);
+            Assert.Contains(Budget, late);
+            Assert.DoesNotContain(NotCounted, late);
+        }
+        finally
+        {
+            host.Stats.After = null;
+        }
+
+        // Both are recorded as calls that ran out of time.
+        var activity = await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profileId}");
+        Assert.Equal(2, activity.GetProperty("calls").EnumerateArray().Count(static c => c.GetProperty("status").GetString() == "Timed out"));
+    }
 }

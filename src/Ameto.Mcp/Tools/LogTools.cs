@@ -20,7 +20,7 @@ internal enum RefusalKind : byte
     Limit,
     /// <summary>The masking rules: a hidden field asked about in a way that would spell it out, or a token nobody was given.</summary>
     Masking,
-    /// <summary>What the profile may reach: a tool it is not offered, a service, an event or a trace it does not see.</summary>
+    /// <summary>What the profile may reach: a tool it is not offered, a service, an event, a trace or a span it does not see.</summary>
     Scope,
     /// <summary>
     /// The store is not there to be read: the log store, or for a trace tool the trace store, has
