@@ -3505,6 +3505,17 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         /// open — or none has been made. Under <see cref="_deferredGate"/>.
         /// </summary>
         public DeferredLook? Seen  { get; set; }
+        /// <summary>
+        /// The verdicts in a row that found the file there after two opens had found no file
+        /// (<see cref="MeetDeferredLook"/>): the file system shows it, and no open finds it. Back to 0 when an
+        /// open finds bytes. From the second, each is a failure. Under <see cref="_deferredGate"/>.
+        /// </summary>
+        public int    ShownNotFound { get; set; }
+        /// <summary>
+        /// Whether the Warning for a file the file system shows and no open finds has been said: once per
+        /// file. Under <see cref="_deferredGate"/>.
+        /// </summary>
+        public bool   SaidShownNotFound { get; set; }
     }
 
     /// <summary>
@@ -3918,6 +3929,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// grown to ten minutes, sees the store leave Degraded about ten minutes and ten seconds later at
     /// worst: not twenty, which a second grown wait would have made it.</para>
     ///
+    /// <para><b>SHOWN, NOT FOUND.</b> Two opens that found no file are no verdict while the file system
+    /// still shows the file. The first time, it is a file moved out and straight back: looked at twice
+    /// again from the first pause. The second time in a row, it is a file no open finds — a link whose
+    /// target is gone, for one: the look reads the link, an open follows it — and a failure, its pause
+    /// growing to ten minutes across the looks, said once as a Warning; the store stays Degraded until an
+    /// open finds it, or the file system no longer shows it.</para>
+    ///
     /// <para><b>TWO LOOKS ARE A LIMIT, NOT A PROOF.</b> What they can still mistake: on Linux, a writer
     /// that stalls for ten seconds or more between them — or one that sized the whole file first and
     /// fills it later — settled as damage; and a file moved away for longer than both looks and brought
@@ -3946,10 +3964,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             confirmed = d.Seen == look;
             if (!confirmed)
             {
-                // Answered: the file is not on a volume that stays away, so its failures start again.
-                d.Seen     = look;
-                d.Failures = 0;
-                d.DueMs    = now + DeferredRetryDelayMs(0);
+                // Answered: the file is not on a volume that stays away, so its failures start again —
+                // except within a run of verdicts that found it shown and not found (below), whose "no
+                // file" is the failure itself: its pause grows across the looks, or it never grew past
+                // twenty seconds. An open that found bytes found the file, and ends that run.
+                if (!look.Value.Gone) d.ShownNotFound = 0;
+                if (d.ShownNotFound == 0) d.Failures = 0;
+                d.Seen  = look;
+                d.DueMs = now + DeferredRetryDelayMs(0);
             }
         }
         if (!confirmed)
@@ -3975,15 +3997,40 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             switch (FileLook.Of(d.Path))
             {
                 case FilePresence.There:
+                    int  shown;
+                    bool say = false;
                     lock (_deferredGate)
                     {
-                        d.Seen     = null;
-                        d.Failures = 0;
-                        d.DueMs    = NowMs() + DeferredRetryDelayMs(0);
+                        shown = ++d.ShownNotFound;
+                        if (shown == 1)
+                        {
+                            d.Seen  = null;
+                            d.DueMs = NowMs() + DeferredRetryDelayMs(0);
+                        }
+                        else if (!d.SaidShownNotFound) d.SaidShownNotFound = say = true;
                     }
-                    _logger.LogDebug(ex,
-                        "Cold segment {File}, unreadable since startup, was not found by two retries but is on disk "
-                      + "again; it is tried again in {Seconds:N0} s", d.Path, DeferredRetryDelayMs(0) / 1_000);
+                    if (shown == 1)
+                    {
+                        _logger.LogDebug(ex,
+                            "Cold segment {File}, unreadable since startup, was not found by two retries but is on "
+                          + "disk again; it is tried again in {Seconds:N0} s", d.Path, DeferredRetryDelayMs(0) / 1_000);
+                        return;
+                    }
+
+                    // SHOWN, AND NOT FOUND, TWICE IN A ROW (#190 round 2): the file system shows the file and
+                    // no open finds it — a link whose target is gone, for one: the look reads the link, an
+                    // open follows it. Taken for a file moved out and straight back every time, it was reset
+                    // to a first look every ten seconds until a restart, the store Degraded and nothing said
+                    // above Debug. A failure, with the failure's growing pause; said once.
+                    if (say)
+                        _logger.LogWarning(ex,
+                            "Cold segment {File}, unreadable since startup, is on disk by the file system's word, but "
+                          + "no open finds it: twice in a row, two retries at least ten seconds apart found no file "
+                          + "where the file system shows one — a link whose target is gone, for one. It is tried "
+                          + "again with a pause that doubles up to ten minutes, and its window stays reported "
+                          + "unreadable and the trace store Degraded until an open finds it, or the file system no "
+                          + "longer shows it. Said once per file", d.Path);
+                    RescheduleDeferred(d, ex);
                     return;
                 case FilePresence.Unknown:
                     RescheduleDeferred(d, ex);

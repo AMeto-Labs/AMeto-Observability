@@ -788,6 +788,41 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
+    /// A SETTLE AFTER A REBUILD THAT CAME BEFORE THE READ SAYS THE SIDECAR IS KEPT (#190 round 2). A read
+    /// found the sidecar missing and queued the segment; the rebuild ran and put a sidecar written from
+    /// its spans in place, read as exact; then the segment's <c>.trc</c> changed — the <c>.trc</c> of the
+    /// same spans but one status, put in its place. A read cuts the first block, which disagrees: the
+    /// segment is settled, and its Warning says the sidecar is kept. That rebuild was in place before the
+    /// read began: it is the sidecar the read met, not one put in its place while the read ran.
+    /// </summary>
+    [Fact]
+    public async Task A_settle_after_a_rebuild_published_before_the_read_says_the_sidecar_is_kept()
+    {
+        var    all   = Corpus(12_000);
+        var    other = Corpus(12_000, status: i => i == 1 || i % 7 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        string dir   = Dir("settled-after-an-earlier-rebuild");
+        string trc   = SpanWriter.Write(dir, all).FilePath;
+        string swap  = SpanWriter.Write(Dir("settled-after-an-earlier-rebuild-other"), other).FilePath;
+        File.Delete(StatsOf(trc));
+
+        var log = new Captured<TraceStorageEngine>();
+        var e   = Open(dir, logger: log);
+        var w   = W(1_000, 20_000);
+        Assert.True((await Read(e, w)).Unreadable);                          // missing: queued
+        Assert.True(e.RebuildNextStatsSidecar());                            // rebuilt from its spans, in place
+        Assert.True((await Read(e, w)).Exact);
+        File.Copy(swap, trc, overwrite: true);                               // and then the .trc changes
+
+        var read = await Read(e, w);
+        Assert.True(read.Unreadable);
+        Assert.Equal(SpanWriter.BlockSize, read.OutsideAtMost);              // the first block, whole from its entries
+        var settle = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains("The sidecar is kept and never rebuilt from this segment", settle.Message);
+        Assert.DoesNotContain("A rebuild put a new sidecar in its place", settle.Message);
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+    }
+
+    /// <summary>
     /// A REBUILT SIDECAR THAT DOES NOT READ BACK IS NOT PUT IN PLACE, NOR REBUILT AGAIN. The new sidecar
     /// is torn between its write and its read-back (a byte of its section's head): this release's
     /// reader would refuse what its writer just wrote, and a second rebuild would write the same. The

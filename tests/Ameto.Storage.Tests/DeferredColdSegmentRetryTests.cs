@@ -1706,6 +1706,152 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// AFTER A VERDICT THAT FOUND THE FILE BACK, TWO LOOKS AGAIN FROM THE FIRST PAUSE (#190 round 2). Two
+    /// opens ten seconds apart find no file, and the file system shows it: not settled, and the next
+    /// attempt is due ten seconds after that verdict — a pass 9 999 ms on opens nothing. What the two opens
+    /// saw is forgotten: the file gone for real by the next open, that open is a first look, and it takes
+    /// a second, ten seconds on, to settle the file as gone.
+    /// </summary>
+    [Fact]
+    public void A_verdict_that_finds_the_file_back_starts_two_looks_again_from_the_first_pause()
+    {
+        string dir  = Dir("back-then-gone");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: moved out", path); };
+
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // a first look: no file
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // the second, and the file system shows it
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());  // from the verdict, not from the first look
+
+        reads.ResetCount();
+        clock.Advance(9_999);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                     // not due yet: nothing opened
+
+        File.Move(busy, busy + ".aside");                                 // gone for real now
+        clock.Advance(1);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(1, reads.Opens);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);               // a first look, not a verdict
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                    // the second agrees: gone
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        lines.About(MsLogLevel.Warning, busy, "is gone from disk");
+    }
+
+    /// <summary>
+    /// A FILE THE FILE SYSTEM SHOWS AND NO OPEN FINDS WAITS A GROWING PAUSE, SAID ONCE (#190 round 2) — a
+    /// link whose target is gone, for one: the look reads the link, an open follows it. Here every open of
+    /// a file that never left says "not found". The first verdict that finds it there is a file moved out
+    /// and straight back: two looks again from ten seconds later. The second in a row is a failure, and so
+    /// is each after it, the pause doubling up to ten minutes across the looks; one Warning says what the
+    /// file system shows and no open finds; the store stays Degraded, and nothing calls the file gone. Once
+    /// an open finds it, the pass it is due at reads it.
+    /// </summary>
+    [Fact]
+    public void A_file_the_file_system_shows_and_no_open_finds_waits_a_growing_pause_and_is_said_once()
+    {
+        string dir  = Dir("shown-not-found");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: the target is not there", path); };
+
+        var   wait   = TimeSpan.FromSeconds(10);                          // the scan's first
+        int[] pauses = [10, 20, 40, 80, 160, 320, 600, 600];             // after each verdict
+        foreach (int seconds in pauses)
+        {
+            clock.Advance((long)wait.TotalMilliseconds);
+            Assert.Equal(0, e.RetryDeferredColdSegments().Joined);       // a first look: no file
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            clock.Advance(10_000);
+            Assert.Equal(0, e.RetryDeferredColdSegments().Joined);       // the second, and the file system shows it
+            wait = e.NextDeferredRetryIn()!.Value;
+            Assert.Equal(TimeSpan.FromSeconds(seconds), wait);
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        }
+        string said = lines.About(MsLogLevel.Warning, busy, "no open finds it");
+        Assert.Contains("a link whose target is gone", said);
+        Assert.Contains("doubles up to ten minutes", said);
+        Assert.Contains("Said once per file", said);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+
+        reads.OnOpen = null;                                              // the target is back
+        reads.ResetCount();
+        clock.Advance((long)wait.TotalMilliseconds - 1);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                     // its pause holds
+        clock.Advance(1);
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+    }
+
+    /// <summary>
+    /// AN OPEN THAT FINDS BYTES ENDS A RUN OF "SHOWN, NOT FOUND" (#190 round 2). A verdict finds the file
+    /// there after two opens found none; the next open finds it — damaged, something still at it — and the
+    /// two after that find no file again: that verdict is the first of a new run, not the second in a row.
+    /// Two looks again from ten seconds later, and nothing said.
+    /// </summary>
+    [Fact]
+    public void An_open_that_finds_bytes_ends_a_run_of_a_file_shown_and_not_found()
+    {
+        string dir  = Dir("shown-found-shown");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        bool notFound = true;
+        reads.OnOpen = (_, path) =>
+        {
+            if (path != busy) return;
+            if (notFound) throw new FileNotFoundException("test: not found", path);
+            throw new InvalidDataException("test: a header with no end");
+        };
+
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: the first verdict
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+
+        notFound = false;
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // bytes, damaged: a first look
+        notFound = true;
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file: another kind, a first look again
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: a new run's first
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("no open finds it", StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// THE FIRST WAIT STARTS WHEN THE SCAN ENDS (#183 round 4). A scan defers a held file first and runs
     /// on for a minute after it — a slow share. Stamped from that deferral, the file was due before the
     /// load had ended, and the first pass opened it at once; now it is due ten seconds after the scan's

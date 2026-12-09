@@ -376,8 +376,11 @@ public sealed partial class TraceStorageEngine
     /// every check it carries (<see cref="StatsSidecar.Condition.Disagrees"/>) — what the writer wrote
     /// from this segment's spans. So the <c>.trc</c> has changed since, and a rebuild from it would
     /// describe the changed spans and count them as exact: the segment is settled at once, never
-    /// rebuilt, and that is said once. Its sidecar stays; every read counts the block whole from it,
-    /// says so, and reports the window as unreadable.
+    /// rebuilt, and that is said once. Its sidecar stays: every read that decompresses the block —
+    /// within the read's budget, <see cref="StatsSidecar.MaxCutBlocksPerRead"/> — counts it whole from
+    /// the sidecar, says so, and reports the window as unreadable; a read past that budget counts it
+    /// whole without decompressing it, as it counts every cut block past that budget, and does not
+    /// report the window unreadable for it.
     /// <para>WHICHEVER SIDECAR IS IN PLACE BY THE VERDICT: one that passed and disagrees is evidence
     /// that the .trc changed, even if a rebuild replaced it under this read — which takes a sidecar
     /// put back by hand while its segment waited for one. That rebuild was written from the changed
@@ -419,7 +422,10 @@ public sealed partial class TraceStorageEngine
             "The spans of a block a window edge cuts in {File} are not the ones its span statistics sidecar "
           + "describes, though the sidecar passes every check it carries: the segment file has changed since its "
           + "sidecar was written, and is probably damaged. That block is counted whole from the sidecar and said, "
-          + "and a window whose edge cuts it reported as unreadable, until the segment is merged or expires. The "
+          + "and a window whose edge cuts it reported as unreadable, until the segment is merged or expires — by "
+          + "each read that decompresses the block: one that has spent its budget of 16 cut blocks counts it whole "
+          + "without decompressing it, as it counts every cut block past that budget, and does not call the window "
+          + "unreadable for it. The "
           + "sidecar is kept and never rebuilt from this segment: a rebuild would describe the changed spans and "
           + "count them as exact. Until segment blocks carry a checksum of their own, a merge of this segment "
           + "carries its spans as they now read into the new segment, whose new sidecar describes them. Said once "
