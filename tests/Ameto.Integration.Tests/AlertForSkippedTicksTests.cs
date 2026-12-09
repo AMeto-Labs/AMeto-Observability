@@ -104,8 +104,8 @@ public sealed class AlertForSkippedTicksTests : IAsyncLifetime
     /// <summary>
     /// A DEGRADED STORE'S TICKS ARE SKIPS LIKE ANY OTHER (#94). Pending at tick 0, seen at ticks 1
     /// and 2; then eighteen ticks over a store whose load ended short — skipped, its partial answer
-    /// never read — and the store whole again, which in production is the restart that ends the
-    /// state (a restart is the same arithmetic, through the persisted evaluation time — see
+    /// never read — and the store Available again, which in production a restart brings, or for the
+    /// trace store the retry that reads what its load left behind (a restart is the same arithmetic, through the persisted evaluation time — see
     /// <see cref="A_restart_keeps_the_credit_seen_before_it_and_does_not_count_the_downtime"/>). The
     /// first tick after has 45 s seen, not 315: Pending. The one after, 60 s: Firing.
     /// </summary>
@@ -287,6 +287,9 @@ public sealed class AlertForSkippedTicksTests : IAsyncLifetime
             Failing
                 ? Task.FromException<IReadOnlyList<ServiceSegmentStats>>(new IOException("the span store could not be read"))
                 : Task.FromResult<IReadOnlyList<ServiceSegmentStats>>([new ServiceSegmentStats { ServiceName = "api", SpanCount = 20 }]);
+
+        public async Task<TraceStatsRead> GetWindowStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) =>
+            ExactTraceStats.Of(await GetAggregateStatsAsync(from, to, ct), from, to);
     }
 
     private sealed class NoopProtector : ISecretProtector

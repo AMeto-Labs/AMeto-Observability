@@ -1,16 +1,17 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
+using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.TraceQL;
 
 namespace Ameto.Alerts;
 
 /// <summary>
-/// Trace rules: a TraceQL rule — a filter, a measure, keys — read from its spans, or from the
-/// per-service statistics when it is one they can answer and its spans cannot all be read; and a
-/// rule saved before measures existed, read as it always was but for the corrections named on
-/// <see cref="TraceLegacyAsync"/>.
+/// Trace rules: a TraceQL rule — a filter, a measure, keys — read from the window's per-service
+/// statistics when it is one they can answer and they vouch for the window, and from its spans
+/// otherwise; and a rule saved before measures existed, read as it always was but for the
+/// corrections named on <see cref="TraceLegacyAsync"/>.
 /// </summary>
 public sealed partial class AlertEvaluator
 {
@@ -45,21 +46,24 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// Where a trace rule's numbers come from — what its read does, so the editor can say so before
     /// reading: a rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>,
-    /// or one saved before measures but for a mean) reads its spans, and the statistics when its read
-    /// stops at its span limit, meets trace data the store cannot read, or runs out of time
-    /// (<see cref="AlertReadRoad.SpansOrStats"/>); any other rule reads its spans. Null for a rule
-    /// that is not a trace rule, or whose query does not build.
+    /// or one saved before measures but for a mean) reads them, and its spans when they cannot vouch
+    /// for the window (<see cref="AlertReadRoad.StatsOrSpans"/>); any other rule reads its spans.
+    /// Null for a rule that is not a trace rule, or whose query does not build.
     /// </summary>
     public static AlertReadRoad? TraceRoadOf(AlertRule rule)
     {
         if (rule.Source != AlertSource.Trace) return null;
-        if (!rule.IsTraceQuery) return LegacyNeedsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.SpansOrStats;
+        if (!rule.IsTraceQuery) return LegacyNeedsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.StatsOrSpans;
         return AlertTraceQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var q, out _, out _)
-            ? q!.ByStats ? AlertReadRoad.SpansOrStats : AlertReadRoad.Spans
+            ? q!.ByStats ? AlertReadRoad.StatsOrSpans : AlertReadRoad.Spans
             : null;
     }
 
-    /// <summary>A trace rule saved before measures that only its spans can answer: a mean — the statistics keep no sum.</summary>
+    /// <summary>
+    /// A trace rule saved before measures that only its spans answer: a mean. The statistics hold a
+    /// sum of durations only where this release wrote them — a segment an older release wrote has
+    /// none until it is rebuilt — so a mean is read from the spans alone, as for a TraceQL rule.
+    /// </summary>
     private static bool LegacyNeedsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
 
     /// <summary>The most spans one read takes: <see cref="TraceSpanLimit"/>, as the engine bounds it.</summary>
@@ -76,14 +80,30 @@ public sealed partial class AlertEvaluator
     private bool AskAgain(SpanAggregation read) => read.Truncated && !read.Unreadable && read.SpansRead < SpanLimit;
 
     /// <summary>
-    /// A span read a rule the statistics can answer turns to them for: none — it ran out of the
-    /// rule's budget — or one that stopped at its span limit, or met trace data the store cannot
-    /// read. Any other read is the rule's reading, whole or not: one whose scan stopped short at a
-    /// segment it could not open, on the second ask as on the first (<see cref="AggregateSpansAsync"/>),
-    /// is a sample of the window as any rule's would be, not a reason to change roads.
+    /// A span read that gives a rule the statistics can answer back to them — read because they
+    /// could not vouch for the window (<see cref="Vouches"/>): none — it ran out of the rule's budget —
+    /// or one that stopped at its span limit, or met trace data the store cannot read. The statistics
+    /// cover the whole window, saying what they could not vouch for; such a read covers less. Any
+    /// other read is the rule's reading, whole or not: one whose scan stopped short at a segment it
+    /// could not open, on the second ask as on the first (<see cref="AggregateSpansAsync"/>), is a
+    /// sample of the window as any rule's would be, not a reason to change roads.
     /// </summary>
     private bool TurnsToStats([NotNullWhen(false)] SpanAggregation? read) =>
         read is null || read.Unreadable || StoppedAtLimit(read);
+
+    /// <summary>
+    /// Statistics that vouch for a rule's window: the whole of it read, and every span they counted
+    /// of the service the rule reads — of every service, for a rule of all of them — placed by its own
+    /// start. Part of the window unread belongs to no service in particular: what it held is unknown.
+    /// </summary>
+    private static bool Vouches(TraceStatsRead stats, string? service)
+    {
+        if (stats.Unreadable || service is null && stats.OutsideAtMost > 0) return false;
+        foreach (var s in stats.Services)
+            if (s.OutsideAtMost > 0 && (service is null || s.ServiceName.Equals(service, StringComparison.OrdinalIgnoreCase)))
+                return false;
+        return true;
+    }
 
     /// <summary>
     /// A trace rule's reading: a TraceQL rule's (<see cref="TraceQueryAsync"/>), or a rule saved
@@ -95,18 +115,21 @@ public sealed partial class AlertEvaluator
         rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, readAt, ct, preview) : TraceLegacyAsync(rule, from, to, readAt, ct, preview);
 
     /// <summary>
-    /// A TraceQL rule: its spans' measure, per group, read from the window's newest
-    /// <see cref="TraceSpanLimit"/> spans.
+    /// A TraceQL rule: its spans' measure, per group.
     /// <list type="bullet">
     /// <item>A rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>)
-    /// takes the spans' figures when the read took the whole window — exact at both of its edges —
-    /// and the statistics' when it stopped at its limit, met data the store cannot read, or ran out
-    /// of time (<see cref="TurnsToStats"/>, <see cref="StatsReadingAsync"/>).</item>
-    /// <item>Any other read that stopped at its limit, or left part of the window's data unread —
-    /// a segment it could not open on either ask, for any rule — is a sample
-    /// (<see cref="AlertReading.Sampled"/>): its count is a floor and decides what a floor can; its
-    /// error rate, percentiles, max and mean are those of the spans read, and decide
-    /// (<see cref="UsableOnPartial"/>), as its note says (<see cref="SpanReading"/>).</item>
+    /// reads them first: every span that started in the window, with no span limit, at next to no
+    /// cost. When they vouch for the window (<see cref="Vouches"/>) that is its reading, exact. When
+    /// they do not, it reads its spans and takes that read when it took the window; when it did not
+    /// — it stopped at its limit, met data the store cannot read, or ran out of time
+    /// (<see cref="TurnsToStats"/>) — the statistics are its reading after all, deciding only what
+    /// they can vouch for and saying the rest (<see cref="StatsReading"/>).</item>
+    /// <item>Any other rule reads the window's newest <see cref="TraceSpanLimit"/> spans. A read that
+    /// stopped at its limit, or left part of the window's data unread — a segment it could not open
+    /// on either ask, for any rule — is a sample (<see cref="AlertReading.Sampled"/>): its count is a
+    /// floor and decides what a floor can; its error rate, percentiles, max and mean are those of the
+    /// spans read, and decide (<see cref="UsableOnPartial"/>), as its note says
+    /// (<see cref="SpanReading"/>).</item>
     /// </list>
     /// </summary>
     private async Task<AlertReading> TraceQueryAsync(
@@ -115,11 +138,20 @@ public sealed partial class AlertEvaluator
         var built = TraceQueryOf(rule);
         if (built.Query is not { } q) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
-        var agg = q.ByStats && _traces is null
-            ? null   // a host with no span store — a test's — has the statistics alone
-            : await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: q.ByStats).ConfigureAwait(false);
-        if (q.ByStats && TurnsToStats(agg)) return await StatsReadingAsync(rule, q, from, to, agg, ct).ConfigureAwait(false);
-        if (agg is null) return AlertReading.Expired();
+        SpanAggregation? agg;
+        if (q.ByStats)
+        {
+            var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
+            // A host with no span store — a test's — has the statistics alone.
+            if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
+            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
+            if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview);
+        }
+        else
+        {
+            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: false).ConfigureAwait(false);
+            if (agg is null) return AlertReading.Expired();
+        }
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —
         // so two engine groups can be one alert group: their figures are summed before measuring.
@@ -141,63 +173,144 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
-    /// A rule the per-service statistics can answer, from them: its span read could not take the
-    /// whole window — the window held more spans than one read takes, or trace data the read could
-    /// not read, or the read ran out of the rule's budget. The statistics have no span limit, cost
-    /// next to nothing, and decide as a whole read does — no sample's caveats; but a stored segment
-    /// that overlaps the window counts whole, so at the window's edges their numbers run over the
-    /// window's (<see cref="AlertReadRoad.Stats"/>). A service's group is the same group whatever
-    /// spelling names it (<see cref="AlertTraceQuery.Folded"/>), so a rule that changes roads keeps its
-    /// groups; it is named by the spelling the span read gave it, or — when there was no such read —
-    /// the first the statistics met.
+    /// A rule the per-service statistics can answer, from them (<see cref="TraceStatsRead"/>): every
+    /// span that started in the window, per service, with no span limit (<see cref="AlertReadRoad.Stats"/>).
+    /// A service's group is the same group whatever spelling names it (<see cref="AlertTraceQuery.Folded"/>):
+    /// its rows are summed before measuring, as the span road sums the engine's groups of one alert
+    /// group, and it is named by the least of the spellings the statistics met, in ordinal order — as
+    /// a span read names it among the spans it read — so a rule that changes roads keeps its groups.
+    /// <list type="bullet">
+    /// <item>Statistics that vouch for the window (<see cref="Vouches"/>) are a whole read, exact:
+    /// nothing to say.</item>
+    /// <item>Part of the window they could not read (<see cref="TraceStatsRead.Unreadable"/>): its
+    /// spans are missing from the counts, not estimated, so the reading is partial as a span read that
+    /// met data it could not read is (<see cref="AlertReading.UnreadData"/>) — a count a floor; an
+    /// error rate, percentile or max that of the spans counted — and says so.</item>
+    /// <item>Spans counted that may have started outside the window
+    /// (<see cref="ServiceSegmentStats.OutsideAtMost"/>): each value is held only where the threshold
+    /// lies outside what those spans allow (<see cref="BoundedValue"/>), and the reading says how many
+    /// they are (<see cref="AlertReading.OutsideAtMost"/>).</item>
+    /// </list>
     /// </summary>
-    /// <param name="read">The span read that could not take the window; null when it ran out of time.</param>
-    private async Task<AlertReading> StatsReadingAsync(
-        AlertRule rule, AlertTraceQuery q, DateTimeOffset from, DateTimeOffset to, SpanAggregation? read, CancellationToken ct)
+    private AlertReading StatsReading(AlertRule rule, AlertTraceQuery q, TraceStatsRead stats, bool preview)
     {
-        var stats  = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
-        var values = new List<AlertGroupValue>();
-        if (q.Keys.Count == 0)
+        var merged = new Dictionary<AlertGroup, SpanFigures>();
+        foreach (var s in stats.Services)
         {
-            var all = new SpanFigures();
-            foreach (var s in stats)
-                if (q.StatsService is null || s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase))
-                    all.Add(s);
-            if (all.Count > 0) values.Add(new AlertGroupValue(AlertGroup.None, all.Measure(q.Measure)));
+            if (s.SpanCount == 0) continue;
+            if (q.StatsService is not null && !s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase)) continue;
+            var group = q.Keys.Count == 0 ? AlertGroup.None : AlertGroup.OfTrace([s.ServiceName], AlertTraceQuery.ServiceFolded);
+            if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
+            figures.Add(s);
         }
-        else
+        // A window that holds none of a group's spans: no group, for a rule by keys; 0 spans, for a
+        // count without; no value, the state kept, for any other measure without keys.
+        var empty = q.Keys.Count > 0 ? EmptyWindow.Absent
+            : q.Measure == AlertMeasureKind.Count ? EmptyWindow.Zero : EmptyWindow.NoValue;
+        var  values  = new List<AlertGroupValue>(merged.Count);
+        long outside = 0;
+        foreach (var (group, figures) in merged)
         {
-            // A service's spellings are one group, their figures summed before measuring — as the
-            // span road sums the engine's groups of one alert group.
-            var spelled = ServiceSpellings(read);
-            var merged  = new Dictionary<AlertGroup, SpanFigures>();
-            foreach (var s in stats)
-            {
-                if (s.SpanCount == 0) continue;
-                if (q.StatsService is not null && !s.ServiceName.Equals(q.StatsService, StringComparison.OrdinalIgnoreCase)) continue;
-                string name = spelled is not null && spelled.TryGetValue(s.ServiceName, out var seen) ? seen : s.ServiceName;
-                var group = AlertGroup.OfTrace([name], AlertTraceQuery.ServiceFolded);
-                if (!merged.TryGetValue(group, out var figures)) merged[group] = figures = new SpanFigures();
-                figures.Add(s);
-            }
-            foreach (var (group, figures) in merged) values.Add(new AlertGroupValue(group, figures.Measure(q.Measure)));
+            outside += figures.Outside;
+            values.Add(new AlertGroupValue(group,
+                BoundedValue(rule, figures, figures.Measure(q.Measure), q.Measure, stats.Unreadable, empty)));
         }
         SortWorstFirst(values, rule);
-        return new AlertReading { Values = values, GroupsFound = values.Count, Road = AlertReadRoad.Stats };
+        return StatsReadingOf(rule, values, stats.Unreadable, outside, preview);
+    }
+
+    /// <summary>What a window that holds none of a group's counted spans reads as (<see cref="BoundedValue"/>).</summary>
+    private enum EmptyWindow
+    {
+        /// <summary>0: a count without keys, and any rule saved before measures existed.</summary>
+        Zero,
+        /// <summary>No group: a rule by keys holds none for it, and a group it does not hold is not past its threshold.</summary>
+        Absent,
+        /// <summary>No value, the state kept: a measure other than a count, without keys.</summary>
+        NoValue,
     }
 
     /// <summary>
-    /// The spelling a span read grouped each service under — the least it met, in ordinal order —
-    /// looked up in any case, as the read and the statistics both fold it. Null when there is none.
+    /// The reading of a statistics read: whole and exact, or partial for the part of the window it
+    /// could not read (<paramref name="unread"/>) — taken as a span read's unread data is — and saying
+    /// how many of the spans it counted may have started outside the window (<paramref name="outside"/>).
+    /// A check says either in the server log, once a minute per rule (<see cref="WarnStatsRead"/>).
     /// </summary>
-    private static Dictionary<string, string>? ServiceSpellings(SpanAggregation? read)
+    private AlertReading StatsReadingOf(AlertRule rule, List<AlertGroupValue> values, bool unread, long outside, bool preview)
     {
-        if (read is null || read.Groups.Count == 0) return null;
-        var spelled = new Dictionary<string, string>(read.Groups.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (var g in read.Groups)
-            if (g.Key.Count > 0 && g.Key[0].Kind == SpanKeyKind.Value && g.Key[0].Text is { } name)
-                spelled[name] = name;
-        return spelled;
+        var reading = new AlertReading
+        {
+            Values        = values,
+            GroupsFound   = values.Count,
+            Road          = AlertReadRoad.Stats,
+            Partial       = unread,
+            Sampled       = unread,
+            UnreadData    = unread,
+            PartialReason = unread ? AlertReading.DataUnreadReason : null,
+            OutsideAtMost = outside,
+        };
+        if (!preview && reading.ReadNote is { } note) WarnStatsRead(rule, note, unread, outside > 0);
+        return reading;
+    }
+
+    /// <summary>
+    /// The value a statistics read holds for a group — or for a rule with none: as counted when every
+    /// span it counted started in the window. When up to <see cref="SpanFigures.Outside"/> of them may
+    /// have started outside it, the window's own value is known only between bounds
+    /// (<see cref="SpanFigures.Bounds"/>) — and, when that many are all it counted, the window may hold
+    /// none of them (<paramref name="empty"/>). The value is held as counted where every value the
+    /// window can have gives the verdict it gives: the threshold lies outside the bounds, and an empty
+    /// window reads the same. It is NaN, no value, where they part: the group, or the rule, is left
+    /// undecided, and a check says so (<c>skipped: partial</c>). Comparators are monotone, so the two
+    /// bounds stand for every value between them.
+    /// <para>On a read that also missed part of the window (<paramref name="unread"/>) a count is held
+    /// as its floor — what is left when every span that may have started outside did — which decides
+    /// what a floor can (<see cref="UsableOnPartial"/>), the spans of the part missed uncounted.</para>
+    /// </summary>
+    private static double BoundedValue(
+        AlertRule rule, SpanFigures f, double counted, AlertMeasureKind kind, bool unread, EmptyWindow empty)
+    {
+        if (f.Outside == 0 || double.IsNaN(counted)) return counted;
+        if (kind == AlertMeasureKind.Count && unread) return Math.Max(f.Count - f.Outside, 0);
+        var (lo, hi) = f.Bounds(kind);
+        if (double.IsNaN(lo) || double.IsNaN(hi)) return double.NaN;
+        bool past = Compare(lo, rule.EffectiveComparator, rule.EffectiveThreshold);
+        if (past != Compare(hi, rule.EffectiveComparator, rule.EffectiveThreshold)) return double.NaN;
+        if (f.MayBeEmpty && empty switch
+            {
+                EmptyWindow.Zero   => Compare(0, rule.EffectiveComparator, rule.EffectiveThreshold) != past,
+                EmptyWindow.Absent => past,
+                _                  => true,
+            })
+            return double.NaN;
+        return counted;
+    }
+
+    /// <summary>
+    /// Says once a minute per rule that its statistics did not vouch for its window, and what a check
+    /// does with it: part of the window unread, as a span read's (<see cref="WarnPartialRead"/>);
+    /// spans counted that may have started outside it — a value decided only where the threshold
+    /// lies outside what they allow.
+    /// </summary>
+    private void WarnStatsRead(AlertRule rule, string why, bool unread, bool outside)
+    {
+        if (!outside) { WarnPartialRead(rule, why, sampled: true); return; }
+        var now = DateTimeOffset.UtcNow;
+        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
+        _partialWarned[rule.Id] = now;
+        if (unread)
+            _logger.LogWarning(
+                "Alert rule {Rule} read only part of its window from the per-service statistics — {Why}. A count read so "
+              + "is a floor and decides only what a floor can; an error rate, percentile or max is decided only where the "
+              + "threshold lies outside what the spans counted allow, and left undecided where it lies within "
+              + "(skipped: partial). Said at most once a minute per rule",
+                rule.Id, why);
+        else
+            _logger.LogWarning(
+                "Alert rule {Rule} read its window from the per-service statistics — {Why}. A value is decided only where "
+              + "the threshold lies outside what those spans allow, and left undecided where it lies within "
+              + "(skipped: partial). Said at most once a minute per rule",
+                rule.Id, why);
     }
 
     /// <summary>
@@ -205,14 +318,14 @@ public sealed partial class AlertEvaluator
     /// <see cref="AlertRule.TraceMetric"/>, an empty window 0 — as it always was, but for three
     /// corrections:
     /// <list type="bullet">
-    /// <item>it reads its spans, as a TraceQL rule the statistics can answer does
-    /// (<see cref="TraceQueryAsync"/>), and the per-service statistics it always read only when that
-    /// read cannot take the whole window: a window of up to <see cref="MaxTraceSpans"/> spans is exact
-    /// at both of its edges, where the statistics count a stored segment that overlaps it whole;</item>
+    /// <item>it reads the window's per-service statistics as a TraceQL rule they can answer does
+    /// (<see cref="TraceQueryAsync"/>): every span that started in the window — they counted a stored
+    /// segment that overlapped it whole — and its spans when they cannot vouch for the window and one
+    /// span read takes it;</item>
     /// <item>a rule that names no service reads EVERY service of the window — it read the first one
     /// the statistics listed, whichever that was;</item>
     /// <item><see cref="TraceMetricKind.AvgDurationMs"/> is the mean of the spans' durations — it
-    /// was their median. The statistics keep no sum, so the mean is read from the spans alone: up to
+    /// was their median — read from the spans alone (<see cref="LegacyNeedsSpans"/>): up to
     /// <see cref="MaxTraceSpans"/> of them, and in a window with more it is the mean of the newest
     /// that many, as the notification says.</item>
     /// </list>
@@ -220,31 +333,42 @@ public sealed partial class AlertEvaluator
     private async Task<AlertReading> TraceLegacyAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview)
     {
-        bool needsSpans = LegacyNeedsSpans(rule);
-        SpanPredicate predicate = string.IsNullOrEmpty(rule.Service)
-            ? TruePredicate.Instance
-            : new ServicePredicate(TraceQLOp.Eq, rule.Service);
-        var agg = !needsSpans && _traces is null
-            ? null   // a host with no span store — a test's — has the statistics alone
-            : await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: !needsSpans).ConfigureAwait(false);
+        string? service = string.IsNullOrEmpty(rule.Service) ? null : rule.Service;
+        SpanPredicate predicate = service is null ? TruePredicate.Instance : new ServicePredicate(TraceQLOp.Eq, service);
 
-        if (needsSpans || !TurnsToStats(agg))
+        SpanAggregation? agg;
+        if (LegacyNeedsSpans(rule))
         {
+            agg = await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: false).ConfigureAwait(false);
             if (agg is null) return AlertReading.Expired();
-            var figures = new SpanFigures();
-            foreach (var g in agg.Groups) figures.Add(g);
-            return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, LegacyValue(rule, figures))], 1, agg, to, readAt, preview);
+        }
+        else
+        {
+            var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
+            // A host with no span store — a test's — has the statistics alone.
+            if (_traces is null || Vouches(stats, service)) return LegacyStatsReading(rule, stats, service, preview);
+            agg = await AggregateSpansAsync(rule, predicate, from, to, [], ct, preview, statsAfter: true).ConfigureAwait(false);
+            if (TurnsToStats(agg)) return LegacyStatsReading(rule, stats, service, preview);
         }
 
-        var stats = await _traceStats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
-        var all   = new SpanFigures();
-        foreach (var s in stats)
-            if (string.IsNullOrEmpty(rule.Service) || s.ServiceName.Equals(rule.Service, StringComparison.OrdinalIgnoreCase))
+        var figures = new SpanFigures();
+        foreach (var g in agg.Groups) figures.Add(g);
+        return SpanReading(rule, [new AlertGroupValue(AlertGroup.None, LegacyValue(rule, figures))], 1, agg, to, readAt, preview);
+    }
+
+    /// <summary>
+    /// A rule saved before measures, from the statistics: the services it names — every one, when it
+    /// names none — summed, held as <see cref="StatsReading"/> holds a TraceQL rule's value; an empty
+    /// window 0.
+    /// </summary>
+    private AlertReading LegacyStatsReading(AlertRule rule, TraceStatsRead stats, string? service, bool preview)
+    {
+        var all = new SpanFigures();
+        foreach (var s in stats.Services)
+            if (service is null || s.ServiceName.Equals(service, StringComparison.OrdinalIgnoreCase))
                 all.Add(s);
-        return new AlertReading
-        {
-            Values = [new AlertGroupValue(AlertGroup.None, LegacyValue(rule, all))], GroupsFound = 1, Road = AlertReadRoad.Stats,
-        };
+        double value = BoundedValue(rule, all, LegacyValue(rule, all), LegacyMeasure(rule), stats.Unreadable, EmptyWindow.Zero);
+        return StatsReadingOf(rule, [new AlertGroupValue(AlertGroup.None, value)], stats.Unreadable, all.Outside, preview);
     }
 
     /// <summary>A rule saved before measures: its statistic, in its unit, from the spans or the statistics alike; an empty window 0, as it always was.</summary>
@@ -256,6 +380,17 @@ public sealed partial class AlertEvaluator
         TraceMetricKind.P95Ms         => HistogramBuckets.Percentile(f.Buckets, 0.95),
         TraceMetricKind.P99Ms         => HistogramBuckets.Percentile(f.Buckets, 0.99),
         _                             => HistogramBuckets.Percentile(f.Buckets, 0.50),   // P50Ms
+    };
+
+    /// <summary>The measure a rule saved before measures reads from the statistics, for its bounds (<see cref="BoundedValue"/>).</summary>
+    private static AlertMeasureKind LegacyMeasure(AlertRule rule) => rule.TraceMetric switch
+    {
+        TraceMetricKind.ErrorRatePct => AlertMeasureKind.ErrorRate,
+        TraceMetricKind.SpanCount    => AlertMeasureKind.Count,
+        TraceMetricKind.P95Ms        => AlertMeasureKind.P95,
+        TraceMetricKind.P99Ms        => AlertMeasureKind.P99,
+        TraceMetricKind.P50Ms        => AlertMeasureKind.P50,
+        _                            => AlertMeasureKind.Avg,   // never read from the statistics: no bounds, so no value
     };
 
     /// <summary>
@@ -380,13 +515,25 @@ public sealed partial class AlertEvaluator
     private sealed class SpanFigures
     {
         public long   Count, Errors, MaxNanos;
-        public double TotalNanos = double.NaN;   // NaN: the statistics keep no sum
+        /// <summary>The spans' durations summed, for a mean: a span read's only — a mean is never read from the statistics.</summary>
+        public double TotalNanos = double.NaN;
         public readonly uint[] Buckets = new uint[HistogramBuckets.Count];
+
+        /// <summary>
+        /// Of <see cref="Count"/>, how many may have started outside the window: a statistics read's
+        /// <see cref="ServiceSegmentStats.OutsideAtMost"/>, summed. 0 for a span read, which places every
+        /// span by its start.
+        /// </summary>
+        public long   Outside;
+
+        /// <summary>Every span counted may have started outside the window: it may hold none of them.</summary>
+        public bool   MayBeEmpty => Outside >= Count;
 
         public void Add(ServiceSegmentStats s)
         {
-            Count  += s.SpanCount;
-            Errors += s.ErrorCount;
+            Count   += s.SpanCount;
+            Errors  += s.ErrorCount;
+            Outside += Math.Min(s.OutsideAtMost, s.SpanCount);
             if (s.MaxDurationNanos > MaxNanos) MaxNanos = s.MaxDurationNanos;
             for (int i = 0; i < Buckets.Length; i++) Buckets[i] += s.Buckets[i];
         }
@@ -415,6 +562,114 @@ public sealed partial class AlertEvaluator
                 AlertMeasureKind.Avg       => TotalNanos / Count / 1_000_000.0,
                 _                          => double.NaN,
             };
+        }
+
+        /// <summary>
+        /// The least and the most the measure can be over the spans that started in the window, when
+        /// up to <see cref="Outside"/> of those counted may not have and the window holds one at least
+        /// (<see cref="MayBeEmpty"/> is the case of none). In the measure's unit; NaN for a measure with
+        /// no bounds here — a mean, never read from the statistics.
+        /// <list type="bullet">
+        /// <item>A count: down to what is left when all of them go.</item>
+        /// <item>An error rate: down by as many errors as may go, up by as many of the rest.</item>
+        /// <item>A percentile: removing r spans moves the k-th shortest of what is left between the
+        /// k-th and the (k+r)-th shortest counted, so the percentile lies between the lower edge of
+        /// the bucket of the one it falls on when all of them go and the upper edge of the bucket the
+        /// most it can move up reaches (<see cref="PercentileBounds"/>).</item>
+        /// <item>The longest span: at most the longest counted, and at least the lower edge of the
+        /// bucket of the longest that must stay.</item>
+        /// </list>
+        /// </summary>
+        public (double Low, double High) Bounds(AlertMeasureKind kind)
+        {
+            if (Count == 0) return (double.NaN, double.NaN);
+            long gone = Math.Min(Outside, Count - 1);   // the window keeps one at least
+            switch (kind)
+            {
+                case AlertMeasureKind.Count:
+                    return (Math.Max(Count - Outside, 1), Count);
+                case AlertMeasureKind.ErrorRate:
+                {
+                    long errorsGone = Math.Min(gone, Errors), restGone = Math.Min(gone, Count - Errors);
+                    return ((Errors - errorsGone) * 100.0 / (Count - errorsGone), Errors * 100.0 / (Count - restGone));
+                }
+                case AlertMeasureKind.P50: return PercentileBounds(0.50);
+                case AlertMeasureKind.P95: return PercentileBounds(0.95);
+                case AlertMeasureKind.P99: return PercentileBounds(0.99);
+                case AlertMeasureKind.Max:
+                {
+                    long n = Bucketed;
+                    double high = MaxNanos / 1_000_000.0;
+                    if (n == 0) return (0, high);
+                    double low = LowerEdgeMs(BucketOf(n - Math.Min(Outside, n - 1)));
+                    return (Math.Min(low, high), high);
+                }
+                default:
+                    return (double.NaN, double.NaN);
+            }
+        }
+
+        /// <summary>
+        /// The bounds of the p-th percentile as <see cref="HistogramBuckets.Percentile"/> computes it
+        /// — over n spans, the ⌈p·n⌉-th shortest, interpolated within its bucket — of any n − r of the
+        /// n counted, r up to <see cref="Outside"/> and n − r one at least. The rank ⌈p·(n − r)⌉ is
+        /// least when r is most; the k-th shortest of what is left is at least the k-th counted; it is
+        /// at most the (k + r)-th counted, and ⌈p·(n − r)⌉ + r is most when r is most too.
+        /// </summary>
+        private (double Low, double High) PercentileBounds(double p)
+        {
+            long n = Bucketed;
+            if (n == 0) return (double.NaN, double.NaN);
+            long gone  = Math.Min(Outside, n - 1);
+            long least = Math.Max((long)Math.Ceiling(p * (n - gone)), 1);
+            long most  = Math.Min(least + gone, n);
+            return (LowerEdgeMs(BucketOf(least)), UpperEdgeMs[BucketOf(most)]);
+        }
+
+        /// <summary>The spans the histogram holds: what a percentile is over.</summary>
+        private long Bucketed
+        {
+            get
+            {
+                long n = 0;
+                foreach (var b in Buckets) n += b;
+                return n;
+            }
+        }
+
+        /// <summary>The bucket of the k-th shortest span counted, k from 1.</summary>
+        private int BucketOf(long k)
+        {
+            long seen = 0;
+            for (int i = 0; i < Buckets.Length; i++)
+            {
+                seen += Buckets[i];
+                if (seen >= k) return i;
+            }
+            return Buckets.Length - 1;
+        }
+
+        private static double LowerEdgeMs(int bucket) => bucket == 0 ? 0 : UpperEdgeMs[bucket - 1];
+
+        /// <summary>
+        /// Each bucket's upper edge, in ms, as <see cref="HistogramBuckets.Percentile"/> interpolates
+        /// within it: the percentile of one span in that bucket alone — the engine's edges, whatever
+        /// they are, and the last bucket's as it takes it. A bucket's lower edge is the upper edge of
+        /// the one before, and 0 for the first.
+        /// </summary>
+        private static readonly double[] UpperEdgeMs = BucketUpperEdges();
+
+        private static double[] BucketUpperEdges()
+        {
+            var edges = new double[HistogramBuckets.Count];
+            var one   = new uint[HistogramBuckets.Count];
+            for (int i = 0; i < edges.Length; i++)
+            {
+                one[i]   = 1;
+                edges[i] = HistogramBuckets.Percentile(one, 1.0);
+                one[i]   = 0;
+            }
+            return edges;
         }
     }
 }

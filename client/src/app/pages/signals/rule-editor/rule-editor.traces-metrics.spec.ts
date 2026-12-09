@@ -49,7 +49,7 @@ describe('the rule editor, for trace and metric rules', () => {
       getMetricCatalog: () => of(CATALOG),
       getAlert: () => opts.rule ? of(opts.rule) : throwError(() => new HttpErrorResponse({ status: 404 })),
       // The server names the road (AlertEvaluator.TraceRoadOf): here a filter reads its spans, and no
-      // filter — a rule the statistics can answer — reads its spans or them; its preview read them.
+      // filter — a rule the statistics can answer — reads them or its spans; its preview read them.
       previewAlert: (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
         previews.push(req);
         return of({ value: 3, threshold: 1, wouldFire: true, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'stats') : undefined, scanned: 40 });
@@ -58,7 +58,7 @@ describe('the rule editor, for trace and metric rules', () => {
         validated.push(req);
         if (req.filter === TQL_BROKEN)
           return throwError(() => new HttpErrorResponse({ status: 400, error: { error: TQL_SAYS, field: 'filter' } }));
-        return of({ ok: true as const, query: null, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'spansOrStats') : null });
+        return of({ ok: true as const, query: null, road: req.source === 'Trace' ? (req.filter ? 'spans' : 'statsOrSpans') : null });
       },
       updateAlert: (id: string, req: AlertRuleUpsertRequest) => { updates.push([id, req]); return of(opts.rule!); },
       ...opts.api,
@@ -143,8 +143,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(el.querySelector('.inexact')).toBeNull();
     expect(el.querySelector('.filter-mode')).toBeNull();   // a TraceQL search: the page's set and the rule's are the same spans
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null } });
-    expect(el.textContent).toContain('The filter is empty: every span of the window. '
-      + "Read from the per-service statistics, which count the stored segments at the window's edges whole.");
+    expect(el.textContent).toContain("The filter is empty: every span of the window. Read from the window's per-service statistics.");
   });
 
   // ── TraceQL: the parser's word, and the road ─────────────────────────────────
@@ -159,11 +158,14 @@ describe('the rule editor, for trace and metric rules', () => {
     // Read at once, from the statistics: the road that read took.
     expect(on()).toHaveLength(1);
     expect(on()[0]).toContain('From the per-service statistics');
-    expect(on()[0]).toContain('measured by a count, error rate, percentile or max');
-    expect(on()[0]).toContain("every stored segment that overlaps the window counts whole, and a segment holds about 5 minutes of spans — less on a busy server, up to an hour's on a quiet one");
-    // When a read takes them is said in one wording, on the road and under the roads.
-    expect(on()[0]).toContain("reads them when its spans cannot all be read: more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s. No span limit");
-    expect(el.textContent).toContain("This window was read from the per-service statistics: its spans could not all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
+    expect(on()[0]).toContain('measured by a count, error rate, percentile or max — reads them first: every span that started in the window, no span limit, nearly free.');
+    // When the statistics cannot vouch for a window, and when the rule keeps them after all, each in one wording.
+    expect(on()[0]).toContain('When they cannot vouch for the window — spans counted that may have started outside the window (a segment '
+      + 'whose statistics an older release wrote, or more edge blocks than one read cuts), or part of the window they could not read — it reads its spans');
+    expect(on()[0]).toContain("keeps the statistics when those cannot all be read: more than 10 000 spans in the window, data the store cannot read, "
+      + "or a span read that ran out of the rule's 10 s. A value is then decided only where the threshold lies outside what the spans they could not place allow");
+    expect(on()[0]).not.toContain('about 5 minutes');
+    expect(el.textContent).toContain('This window was read from the per-service statistics: every span that started in it.');
 
     type(tqlInput(el)!, TQL_BROKEN);
     fixture.detectChanges();
@@ -183,20 +185,27 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(ed.tracesQuery()).toBe('{ status = error }');
   });
 
-  it('says a rule the statistics can answer is read from its spans or from them, and after a read which one it took', async () => {
-    let road: 'spans' | 'stats' = 'spans';
+  it('says a rule the statistics can answer is read from them or from its spans, and after a read which one it took', async () => {
+    let road: 'spans' | 'stats' = 'stats';
+    let canRead: 'spans' | 'statsOrSpans' = 'statsOrSpans';
     let unread = false;
+    let outside = 0;
     const { fixture, ed, el } = setup({}, { from: 'traces' }, { api: {
       previewAlert: (req: AlertRuleUpsertRequest): Observable<AlertPreviewResult> => {
         previews.push(req);
         return of({
-          value: 3, threshold: 1, wouldFire: true, road, scanned: road === 'spans' ? 12 : undefined,
+          value: outside ? null : 3, threshold: 1, wouldFire: !outside, road, scanned: road === 'spans' ? 12 : undefined,
           ...(unread ? { partial: true, unreadData: true, partialReason: "part of the window's trace data could not be read" } : {}),
+          // As the server answers it: the history's points said the same, so it is "partial" for them.
+          ...(outside ? { outsideAtMost: outside, history: {
+            range: '1h', stepSeconds: 60, points: [], groups: [], firings: 0, firingSeconds: 0, coveredSeconds: 3_600, partial: true,
+            partialReason: 'up to 1,234 of the spans counted may have started outside the window', busy: false, median: null, p95: null, peak: null,
+          } } : {}),
         });
       },
       validateAlert: (req: AlertRuleUpsertRequest): Observable<AlertValidation> => {
         validated.push(req);
-        return of({ ok: true as const, query: null, road: 'spansOrStats' as const });
+        return of({ ok: true as const, query: null, road: canRead });
       },
     } });
     const on = () => [...el.querySelectorAll('.road.on b')].map(text);
@@ -204,34 +213,66 @@ describe('the rule editor, for trace and metric rules', () => {
     await wait(400);
     fixture.detectChanges();
 
-    // Read at once: one read took every span of the window.
-    expect(on()).toEqual(['From the spans']);
-    expect(note()).toBe('This window was read from its spans: one read took every one of them.');
+    // Read at once: the statistics vouched for the window.
+    expect(on()).toEqual(['From the per-service statistics']);
+    expect(note()).toBe('This window was read from the per-service statistics: every span that started in it.');
+    expect(el.querySelector('.stats-outside')).toBeNull();
 
-    // Another filter, not read yet: either road, by how many spans the window holds.
+    // Another filter, not read yet: either road, by what the statistics can vouch for.
     type(tqlInput(el)!, '{ service = "checkout" }');
     await wait(400);
     fixture.detectChanges();
-    expect(ed.road()).toBe('spansOrStats');
+    expect(ed.road()).toBe('statsOrSpans');
     expect(on()).toEqual(['From the spans', 'From the per-service statistics']);
-    expect(note()).toBe("This rule is read from its spans, or from the per-service statistics when they cannot all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
+    expect(note()).toBe('This rule is read from the per-service statistics, or from its spans when the statistics cannot vouch for the window — '
+      + 'spans counted that may have started outside the window (a segment whose statistics an older release wrote, or more edge blocks '
+      + 'than one read cuts), or part of the window they could not read — and one read takes them all.');
 
-    // Read: a window of more than 10 000 went to the statistics, and the preview says what they count.
+    // Read: the statistics could not vouch for it, and one span read took the window.
+    road = 'spans';
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(on()).toEqual(['From the spans']);
+    expect(note()).toBe('The per-service statistics could not vouch for this window, so it was read from its spans: one read took every one of them.');
+
+    // Read: nor could the spans all be read — the statistics after all, saying what they could not place.
     road = 'stats';
+    outside = 1_234;
     ed.runPreview();
     fixture.detectChanges();
     expect(on()).toEqual(['From the per-service statistics']);
-    expect(note()).toBe("This window was read from the per-service statistics: its spans could not all be read — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
-    expect(text(el.querySelector('.q-box .hint'))).toBe(
-      "Read from the per-service statistics, which count the stored segments at the window's edges whole: the value can run over the window's own.");
+    expect(text(el.querySelector('.q-box .hint'))).toBe("Read from the window's per-service statistics, with no span limit.");
+    expect(note()).toBe('This window was read from the per-service statistics, which could not vouch for all of it: its spans could not all be '
+      + "read either — more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s.");
+    expect(text(el.querySelector('.stats-outside'))).toBe('Up to 1,234 of the spans counted may have started outside the window: a value is decided '
+      + 'only where the threshold lies outside what they allow, and a check keeps the state of a rule or group it cannot decide.');
+    expect(text(el.querySelector('.pv-now'))).toContain('→ no verdict');   // not "no data": the window held spans
+    const tile = [...el.querySelectorAll('.tile')].find(t => t.textContent?.includes('Past the threshold now'));
+    expect(text(tile)).toBe('Past the threshold now no verdict');   // not "no": it may be past it
 
     // A read that could not open a segment on either ask stays on the spans: not "every one of them".
     road = 'spans';
+    outside = 0;
     unread = true;
     ed.runPreview();
     fixture.detectChanges();
     expect(on()).toEqual(['From the spans']);
-    expect(note()).toBe('This window was read from its spans, all but a part of them that could not be read.');
+    expect(note()).toBe('The per-service statistics could not vouch for this window, so it was read from its spans — all but a part of them that could not be read.');
+    expect(el.querySelector('.stats-outside')).toBeNull();
+
+    // A rule the statistics cannot answer is read from its spans, before a read and after one: nothing of the statistics.
+    canRead = 'spans';
+    unread = false;
+    type(tqlInput(el)!, '{ .http.route = "/pay" }');
+    await wait(400);
+    fixture.detectChanges();
+    expect(ed.road()).toBe('spans');
+    expect(on()).toEqual(['From the spans']);
+    expect(note()).toBe('This rule is read from its spans.');
+    ed.runPreview();
+    fixture.detectChanges();
+    expect(on()).toEqual(['From the spans']);
+    expect(note()).toBe('This rule is read from its spans.');
   });
 
   it('says a read stopped at its span limit is a floor for a count, and for an error rate the value of the spans read', async () => {

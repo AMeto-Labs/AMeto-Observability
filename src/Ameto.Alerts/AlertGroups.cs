@@ -231,21 +231,22 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
 public enum AlertReadRoad
 {
     /// <summary>
-    /// The per-service statistics, for a rule they can answer whose span read stopped at its limit,
-    /// met trace data the store cannot read, or ran out of time: no span limit, but a stored segment
-    /// — about 5 minutes of spans, less on a server that fills the hot tier sooner, up to an hour's on
-    /// a quiet one — counts whole when it overlaps the window, so at the window's edges the numbers
-    /// run over the window's.
+    /// The window's per-service statistics, for a rule they can answer: every span that started in
+    /// the window, counted with no span limit — exact when they could place every span they counted
+    /// by its start and read the whole window; otherwise they say what they could not vouch for
+    /// (<see cref="AlertReading.OutsideAtMost"/>, <see cref="AlertReading.UnreadData"/>), and the
+    /// reading decides only what that allows.
     /// </summary>
     Stats,
     /// <summary>The window's spans, newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>.</summary>
     Spans,
     /// <summary>
     /// Before a read, of a rule the statistics can answer (<see cref="AlertEvaluator.TraceRoadOf"/>):
-    /// its spans, and the statistics when the read stops at its limit, meets trace data the store
-    /// cannot read, or runs out of time. A reading is never this.
+    /// the statistics when they vouch for the window; its spans when they do not and one span read
+    /// takes the window; and the statistics, saying what they could not vouch for, when it cannot.
+    /// A reading is never this.
     /// </summary>
-    SpansOrStats,
+    StatsOrSpans,
 }
 
 /// <summary>One group's value in a reading. NaN: the window held nothing to compute it from.</summary>
@@ -271,7 +272,7 @@ public sealed class AlertReading
 
     /// <summary>
     /// The numbers are not the whole window's: the read ran out of time, reached its event cap, or
-    /// met more distinct groups than an aggregation keeps — or, a span read, stopped at its span
+    /// met more distinct groups than an aggregation keeps — or, a trace read, stopped at its span
     /// limit or met trace data it could not read (<see cref="Sampled"/>). A count is then a floor;
     /// any other measure is a value over part of the window.
     /// </summary>
@@ -281,7 +282,8 @@ public sealed class AlertReading
     /// <summary>
     /// A partial read that is a SAMPLE of the window rather than a scan cut short: a span read that
     /// stopped at its span limit — the window's newest spans, every one after the point it stopped
-    /// at — or that did not read part of the window's data (<see cref="UnreadData"/>). Its error rate, percentiles, max and mean are
+    /// at — or a trace read, of its spans or of the statistics, that did not read part of the
+    /// window's data (<see cref="UnreadData"/>). Its error rate, percentiles, max and mean are
     /// those of the spans it read and decide, firing and resolving, with <see cref="ReadNote"/>
     /// saying how they were read; its count is still a floor. A log read cut short is never one:
     /// what it holds of the window is no measure of the rest.
@@ -313,16 +315,37 @@ public sealed class AlertReading
     public int?    SpansRead     { get; init; }
 
     /// <summary>
-    /// A span read that did not read part of the window's data: a segment the store cannot read, or
-    /// one it could not open on either of two asks. The scan went on to the older segments, so the
-    /// spans read are the window but that part — no newest stretch of it, and no bound on how long
-    /// one ran. Said as <see cref="DataUnreadReason"/>, beside "by the newest N spans" when the read
-    /// stopped at its limit too.
+    /// A trace read that did not read part of the window's data. A span read: a segment the store
+    /// cannot read, or one it could not open on either of two asks — the scan went on to the older
+    /// segments, so the spans read are the window but that part, with no newest stretch of it and no
+    /// bound on how long one ran. A statistics read: part of the window they could not read — a
+    /// segment or its statistics lost or unreadable, a file the store's start left behind — whose
+    /// spans are missing from the counts, not estimated. Said as <see cref="DataUnreadReason"/>,
+    /// beside "by the newest N spans" when a span read stopped at its limit too.
     /// </summary>
     public bool    UnreadData    { get; init; }
 
     /// <summary>What a notification and the server log say of <see cref="UnreadData"/>.</summary>
     public const string DataUnreadReason = "part of the window's trace data could not be read";
+
+    /// <summary>
+    /// A statistics read that could not place every span it counted by its own start: how many of the
+    /// spans the rule counted may have started outside the window — at most; most of them are usually
+    /// inside. The engine counts a stored segment, or a block of one, whole across an edge of the
+    /// window when its statistics carry nothing to cut it by (written by a release before they did) or
+    /// the read has cut as many blocks as one read may. 0 for a read that placed every span, and for
+    /// a span read.
+    /// <para>A value is then known only between bounds — a count between itself less this and
+    /// itself, an error rate, a percentile or a max between what removing that many spans can make
+    /// of it — and is decided only where the threshold lies outside them: the reading holds it as
+    /// counted there, and holds no value where the threshold lies within (<see cref="OutsideReason"/>
+    /// says why, in a notification and the server log).</para>
+    /// </summary>
+    public long    OutsideAtMost { get; init; }
+
+    /// <summary>What a notification and the server log say of <see cref="OutsideAtMost"/>.</summary>
+    public static string OutsideReason(long outside) =>
+        $"up to {outside.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} of the spans counted may have started outside the window";
 
     /// <summary>
     /// A span read that stopped at its limit: how much of the window those spans cover — from the
@@ -346,17 +369,28 @@ public sealed class AlertReading
     public AlertReadRoad? Road   { get; init; }
 
     /// <summary>
-    /// What a notification says of a partial read: "by the newest N spans of the window — its last
-    /// 42 s" for a span read that stopped at its limit, "part of the window's trace data could not be
-    /// read" for one that did not read part of the window's data, both for a read that did both,
-    /// "part of the window: …" for a log read. Null when the read was whole.
+    /// What a notification says of a read that was not whole and exact: "by the newest N spans of the
+    /// window — its last 42 s" for a span read that stopped at its limit, "part of the window's trace
+    /// data could not be read" for a trace read that did not read part of the window's data, both for
+    /// a read that did both, "part of the window: …" for a log read — and, for a statistics read that
+    /// could not place every span it counted, "up to N of the spans counted may have started outside
+    /// the window", after the rest. Null when the read was whole and exact.
     /// </summary>
-    public string? ReadNote => SpansRead is { } n
-        ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
-          + (SampleCovers is { } c ? $" — its last {Duration(c)}" : "")
-          + (UnreadData ? $"; {DataUnreadReason}" : "")
-        : Sampled ? PartialReason
-        : Partial ? $"part of the window: {PartialReason}" : null;
+    public string? ReadNote
+    {
+        get
+        {
+            string? partial = SpansRead is { } n
+                ? $"by the newest {n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window"
+                  + (SampleCovers is { } c ? $" — its last {Duration(c)}" : "")
+                  + (UnreadData ? $"; {DataUnreadReason}" : "")
+                : Sampled ? PartialReason
+                : Partial ? $"part of the window: {PartialReason}" : null;
+            if (OutsideAtMost <= 0) return partial;
+            string outside = OutsideReason(OutsideAtMost);
+            return partial is null ? outside : $"{partial}; {outside}";
+        }
+    }
 
     /// <summary>
     /// A time as a notification says it: "40 ms", "4.2 s", "42 s", "3 min 20 s", "2 h 5 min" —

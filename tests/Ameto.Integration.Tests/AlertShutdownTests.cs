@@ -265,6 +265,9 @@ public sealed class AlertShutdownTests
                 ? []
                 : [new ServiceSegmentStats { ServiceName = "checkout", SpanCount = Spans }]);
         }
+
+        public async Task<TraceStatsRead> GetWindowStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) =>
+            ExactTraceStats.Of(await GetAggregateStatsAsync(from, to, ct), from, to);
     }
 
     private sealed class NoopProtector : Ameto.Core.ISecretProtector

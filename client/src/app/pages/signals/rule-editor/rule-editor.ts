@@ -74,10 +74,17 @@ const LEGACY_MEASURE: Record<TraceMetricKind, AlertMeasureKind> = {
 };
 
 /**
- * When a read of a trace rule the per-service statistics can answer takes them: its spans could not
- * all be read. One wording, wherever the editor says it.
+ * When the per-service statistics cannot vouch for a window, so that a trace rule they can answer
+ * reads its spans. One wording, wherever the editor says it.
  */
-const STATS_WHEN = "more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s";
+const STATS_UNSURE = 'spans counted that may have started outside the window (a segment whose statistics an older release '
+  + 'wrote, or more edge blocks than one read cuts), or part of the window they could not read';
+
+/**
+ * When such a rule keeps the statistics after all: its spans could not all be read either. One
+ * wording, wherever the editor says it.
+ */
+const SPANS_CANNOT = "more than 10 000 spans in the window, data the store cannot read, or a span read that ran out of the rule's 10 s";
 
 /** A history range, in seconds. */
 const RANGE_SECONDS: Record<PreviewRange, number> = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
@@ -386,9 +393,9 @@ export class RuleEditorComponent implements MayLeave {
   });
   /**
    * Where a trace rule's numbers come from, as the server decides it: what the preview's read took —
-   * its spans, or the per-service statistics — and before one, what the validate call says a read
-   * takes: its spans, or for a rule the statistics can answer, its spans or them
-   * (`spansOrStats`). Null for any other rule, or while the rule as typed is being checked or does
+   * its spans, or the window's per-service statistics — and before one, what the validate call says
+   * a read takes: its spans, or for a rule the statistics can answer, them or its spans
+   * (`statsOrSpans`). Null for any other rule, or while the rule as typed is being checked or does
    * not parse: the road of the text before is not this text's.
    */
   readonly road = computed<AlertReadRoad | null>(() => {
@@ -398,21 +405,26 @@ export class RuleEditorComponent implements MayLeave {
     const read = this.previewStale() ? null : this.preview()?.road ?? null;
     return read ?? (c.state === 'ok' ? c.road : null);
   });
-  /** A trace rule the per-service statistics can answer: a read takes them when its spans cannot all be read. */
+  /** A trace rule the per-service statistics can answer: a read takes them first, and its spans when they cannot vouch for the window. */
   private readonly statsCanAnswer = computed(() => {
     const c = this.check();
-    return c.state === 'ok' && c.road === 'spansOrStats';
+    return c.state === 'ok' && c.road === 'statsOrSpans';
   });
-  /** When a read takes the per-service statistics, as the road above and the line under the roads say it. */
-  readonly statsWhen = STATS_WHEN;
+  /** When the statistics cannot vouch for a window, as the road above and the line under the roads say it. */
+  readonly statsUnsure = STATS_UNSURE;
+  /** When a rule they can answer keeps them after all, as the road above and the line under the roads say it. */
+  readonly spansCannot = SPANS_CANNOT;
   /** The line under the roads: what this window's read took, or — before one — what a read takes. */
   readonly roadNote = computed(() => {
+    const p = this.preview();
     switch (this.road()) {
       case 'spans':        return !this.statsCanAnswer() ? 'This rule is read from its spans.'
-        : this.preview()?.partial ? 'This window was read from its spans, all but a part of them that could not be read.'
-        : 'This window was read from its spans: one read took every one of them.';
-      case 'stats':        return `This window was read from the per-service statistics: its spans could not all be read — ${STATS_WHEN}.`;
-      case 'spansOrStats': return `This rule is read from its spans, or from the per-service statistics when they cannot all be read — ${STATS_WHEN}.`;
+        : p?.partial ? 'The per-service statistics could not vouch for this window, so it was read from its spans — all but a part of them that could not be read.'
+        : 'The per-service statistics could not vouch for this window, so it was read from its spans: one read took every one of them.';
+      case 'stats':        return p?.outsideAtMost || p?.unreadData
+        ? `This window was read from the per-service statistics, which could not vouch for all of it: its spans could not all be read either — ${SPANS_CANNOT}.`
+        : 'This window was read from the per-service statistics: every span that started in it.';
+      case 'statsOrSpans': return `This rule is read from the per-service statistics, or from its spans when the statistics cannot vouch for the window — ${STATS_UNSURE} — and one read takes them all.`;
       default:             return null;
     }
   });
@@ -797,6 +809,15 @@ export class RuleEditorComponent implements MayLeave {
     const cover = p.spansCoverSeconds != null ? `, its last ${coverText(p.spansCoverSeconds)}` : '';
     const unread = p.unreadData ? ', and part of its trace data could not be read' : '';
     return `By the newest ${fmtValue(p.spansRead)} spans of the window${cover}: it held more${unread}.`;
+  }
+
+  /**
+   * A statistics read that could not place every span it counted, as the preview says it: how many,
+   * as the notification writes it, and what a check does with a value read so.
+   */
+  outsideText(p: AlertPreviewResult): string {
+    return `Up to ${fmtValue(p.outsideAtMost)} of the spans counted may have started outside the window: a value is decided only where `
+      + `the threshold lies outside what they allow, and a check keeps the state of a rule or group it cannot decide.`;
   }
   quantileLabel(q: number): string { return quantileText(q); }
 

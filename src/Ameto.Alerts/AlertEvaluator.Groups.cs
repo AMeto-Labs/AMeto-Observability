@@ -169,6 +169,12 @@ public sealed partial class AlertEvaluator
         double worst = reading.Worst(rule);
         // A count by groups whose window held no group at all held no event: the count is zero.
         if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
+        // A statistics read that could not place every span it counted holds no value for a group
+        // whose threshold lies within what those spans allow: unless a group it holds is past the
+        // threshold, the one it left undecided may be.
+        if (reading.OutsideAtMost > 0 && reading.Values.Any(static v => double.IsNaN(v.Value))
+            && !(double.IsFinite(worst) && Compare(worst, rule.EffectiveComparator, rule.EffectiveThreshold)))
+            return double.NaN;
         if (!reading.Partial) return worst;
 
         // The smallest count a partial read holds is no floor on the window's smallest — a span read
@@ -728,7 +734,10 @@ public sealed partial class AlertEvaluator
                 // threshold, a log read cut short — adds no time to its absence, as a restart adds none
                 // (UnseenSince).
                 if (!here && canGo && !tells) HoldAbsence(gs, now, previousTick);
-                if (reading.Partial) step.Undecided++;
+                // Undecided too: a group a statistics read holds with no value, its threshold within
+                // what the spans it may have counted from outside the window allow. One it does not
+                // hold is not in the window — they count more than the window, never less.
+                if (reading.Partial || here && reading.OutsideAtMost > 0) step.Undecided++;
                 // A group just admitted is written with no value too: a restart must know it.
                 if (seenDue || gs.Unwritten) Write(gs);
                 continue;
@@ -1118,18 +1127,21 @@ public sealed partial class AlertEvaluator
             (Reason: reason, Now: now, Groups: groups));
 
     /// <summary>
-    /// After a check that read the rule: no longer skipped — unless the read was partial and left the
-    /// rule, or any of its tracked groups, with no verdict. That is a check passed by, as one with no
-    /// slot or no time is: <c>skipped: partial</c>, since its first such check, with the number of
-    /// groups left undecided when others were decided (<paramref name="undecided"/>). A count's
-    /// floor below a "&gt;" threshold and any floor under "&lt;" decide nothing, so a firing
+    /// After a check that read the rule: no longer skipped — unless the read was partial, or a
+    /// statistics read that could not place every span it counted (<see cref="AlertReading.OutsideAtMost"/>),
+    /// and left the rule, or any of its tracked groups, with no verdict. That is a check passed by, as
+    /// one with no slot or no time is: <c>skipped: partial</c>, since its first such check, with the
+    /// number of groups left undecided when others were decided (<paramref name="undecided"/>). A
+    /// count's floor below a "&gt;" threshold and any floor under "&lt;" decide nothing, so a firing
     /// "count &gt; N" over a window that is always read in part stays firing until a whole read —
     /// and says so here. A whole read with nothing to compute from is no skip: it read the window.
     /// </summary>
     private void NoteChecked(AlertRule rule, AlertReading reading, bool decided, DateTimeOffset now, int undecided = 0)
     {
-        if (reading.Partial && (!decided || undecided > 0)) NoteSkipped(rule, "partial", now, decided ? undecided : null);
-        else                                                _skipped.TryRemove(rule.Id, out _);
+        if ((reading.Partial || reading.OutsideAtMost > 0) && (!decided || undecided > 0))
+            NoteSkipped(rule, "partial", now, decided ? undecided : null);
+        else
+            _skipped.TryRemove(rule.Id, out _);
     }
 
     private int     _busySkipped;
@@ -1256,6 +1268,7 @@ public sealed partial class AlertEvaluator
         {
             var (at, r) = readings[i];
             if (r.Partial) partialReason ??= r.PartialReason;
+            else if (r.OutsideAtMost > 0) partialReason ??= AlertReading.OutsideReason(r.OutsideAtMost);
 
             // What a check would have compared, as the preview's "now": a read that stopped at its
             // limit draws a count's floor where the floor decides and its other measures as read, and

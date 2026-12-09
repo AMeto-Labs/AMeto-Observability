@@ -261,7 +261,8 @@ public sealed class LogStoreUnavailableTests
             Assert.Equal(AlertState.Firing, rig.PersistedStateOf("above"));
             var line = Assert.Single(rig.Log.Lines, l => l.Level == LogLevel.Warning && l.Message.Contains("Log store is Degraded"));
             Assert.Contains("stays partial until a restart — unless all it waits for is the output of an interrupted "
-                          + "merge it could not read, which its maintenance commits once it can", line.Message);
+                          + "merge it could not read, which its maintenance decides once it can — commits it whole, or "
+                          + "sets it aside torn — or finds gone", line.Message);
             Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         }
         finally
@@ -373,8 +374,8 @@ public sealed class LogStoreUnavailableTests
 
     /// <summary>
     /// A DEGRADED LOG STORE'S PREVIEW SAYS HOW ITS DEGRADED ENDS: at a restart — unless all it waits for
-    /// is the output of an interrupted merge, which its maintenance commits once it can read it, with no
-    /// restart. The metric store's sentence, with no exception, was the log store's too. No Retry-After:
+    /// is the output of an interrupted merge, which its maintenance decides once it can read it — commits
+    /// it whole, or sets it aside torn — or finds gone, with no restart. The metric store's sentence, with no exception, was the log store's too. No Retry-After:
     /// nothing here ends on a schedule. The host's log engine is started with its catalog scan made to
     /// fail as a whole.
     /// </summary>
@@ -408,8 +409,8 @@ public sealed class LogStoreUnavailableTests
         Assert.Equal(
             "The log store could not load all of its data at startup, so the rule's value would be partial: "
           + "rules over it are not evaluated until the server restarts — unless all it waits for is the output "
-          + "of an interrupted merge it could not read, which it commits once it can "
-          + "(see Ameto:Alerts:EvaluateOnDegradedStore).", error);
+          + "of an interrupted merge it could not read, which it decides once it can — commits it whole, or sets "
+          + "it aside torn — or finds gone (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
         Assert.Null(res.Headers.RetryAfter);
     }
 

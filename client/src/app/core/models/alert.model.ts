@@ -218,18 +218,25 @@ export interface AlertPreviewResult {
   scanned?:       number;
   /** The Logs page query the rule reads. */
   query?:         string;
-  /** A trace rule's: what this read took — its spans, or the per-service statistics. */
-  road?:          Exclude<AlertReadRoad, 'spansOrStats'>;
+  /** A trace rule's: what this read took — its spans, or the window's per-service statistics. */
+  road?:          Exclude<AlertReadRoad, 'statsOrSpans'>;
   /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
   spansRead?:     number;
   /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
   spansCoverSeconds?: number;
   /**
-   * A span read that left part of the window's data unread — a segment the store cannot read, or one
-   * it could not open on two asks — and went on to the older ones. Said beside `spansRead` when the
-   * read stopped at its limit too; alone, it is the read's `partialReason`.
+   * A trace read that left part of the window's data unread. A span read: a segment the store cannot
+   * read, or one it could not open on two asks — it went on to the older ones. A statistics read: part
+   * of the window they could not read, its spans missing from the counts. Said beside `spansRead` when
+   * a span read stopped at its limit too; alone, it is the read's `partialReason`.
    */
   unreadData?:    boolean;
+  /**
+   * A statistics read that could not place every span it counted by its start: how many of them may
+   * have started outside the window, at most. A value whose threshold lies within what they allow is
+   * no verdict then (null).
+   */
+  outsideAtMost?: number;
   /**
    * The rule is on span durations, and its threshold is one no span read can have reached — each
    * started after the point where the read stopped. A value short of it is no verdict then (null).
@@ -248,19 +255,19 @@ export interface AlertRuleError {
 
 /**
  * Where a trace rule's numbers come from: `spans` — the window's spans, up to the newest 10 000 —
- * or `stats` — the per-service statistics, with no span limit but every stored segment that overlaps
- * the window counted whole, which a rule they can answer reads when its spans cannot all be read.
- * `spansOrStats`, from the save check only: such a rule before a read — its spans, and the statistics
- * when the read stops at its limit, meets data the store cannot read, or runs out of time.
+ * or `stats` — the window's per-service statistics, every span that started in it with no span limit,
+ * which a rule they can answer reads first. `statsOrSpans`, from the save check only: such a rule
+ * before a read — the statistics; its spans when they cannot vouch for the window and one read takes
+ * it; the statistics, saying what they could not vouch for, when it cannot.
  */
-export type AlertReadRoad = 'stats' | 'spans' | 'spansOrStats';
+export type AlertReadRoad = 'stats' | 'spans' | 'statsOrSpans';
 
 /** What `POST /api/alerts/validate` says of a rule it accepts. */
 export interface AlertValidation {
   ok: true;
   /** A log rule read as a select: the Logs page query. */
   query?: string | null;
-  /** A trace rule's road: its spans, or — for a rule the statistics can answer — its spans or the statistics. */
+  /** A trace rule's road: its spans, or — for a rule the statistics can answer — the statistics or its spans. */
   road?: Exclude<AlertReadRoad, 'stats'> | null;
 }
 

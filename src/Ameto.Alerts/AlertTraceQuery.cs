@@ -58,12 +58,14 @@ public sealed class AlertTraceQuery
     /// <summary>
     /// A rule the per-service statistics — the figures the Traces page's service table and Latency
     /// tab show — can answer: the filter is every span or one service, the keys none or the service,
-    /// and the measure one the statistics hold (not <see cref="AlertMeasureKind.Avg"/>: they keep no
-    /// sum). It reads its spans as every rule does (<see cref="TraceQLExecutor.AggregateAsync"/>,
-    /// newest first, up to <see cref="AlertEvaluator.MaxTraceSpans"/>), exact at both edges of the
-    /// window, and the statistics only when that read cannot take the whole window: they have no
-    /// span limit, so a busy service's error rate and percentiles are still decided on every check,
-    /// but like the page's figures they count a stored segment whole when it overlaps the window.
+    /// and the measure one they hold for every segment (not <see cref="AlertMeasureKind.Avg"/>: a
+    /// segment an older release wrote keeps no sum of durations). It reads the window's statistics
+    /// first (<see cref="Ameto.Tracing.ITraceStatsProvider.GetWindowStatsAsync"/>): every span that
+    /// started in the window, with no span limit, at next to no cost — exact when they say so. When
+    /// they cannot vouch for the window it reads its spans as every rule does
+    /// (<see cref="TraceQLExecutor.AggregateAsync"/>, newest first, up to
+    /// <see cref="AlertEvaluator.MaxTraceSpans"/>), and keeps the statistics, with what they could
+    /// not vouch for said, only when that read cannot take the whole window.
     /// </summary>
     public bool                         ByStats      { get; }
 

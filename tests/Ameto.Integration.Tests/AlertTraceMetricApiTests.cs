@@ -42,11 +42,12 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
     }
 
-    /// <summary><paramref name="count"/> spans of a service, <paramref name="agoSeconds"/> old, in this host's own trace store.</summary>
+    /// <summary><paramref name="count"/> spans of a service, <paramref name="agoSeconds"/> old, in this host's own trace store — or <paramref name="host"/>'s.</summary>
     private async Task SeedSpans(
-        string service, int count, string name = "GET /x", bool error = false, int durationMs = 5, string? route = null, int agoSeconds = 60)
+        string service, int count, string name = "GET /x", bool error = false, int durationMs = 5, string? route = null, int agoSeconds = 60,
+        AmetoWebAppFactory? host = null)
     {
-        var engine = _factory.Services.GetRequiredService<TraceStorageEngine>();
+        var engine = (host ?? _factory).Services.GetRequiredService<TraceStorageEngine>();
         await engine.ColdLoadCompleted.WaitAsync(Patience);
         byte[] attrs = route is null ? [] : Blob(("http.route", route));
         long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - agoSeconds * 1_000L) * 1_000_000L;
@@ -283,8 +284,8 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     /// <summary>
     /// The editor says where a trace rule's numbers come from as soon as the rule parses, before
     /// its preview: the save check names the road a check reads it by, by the evaluator's own choice —
-    /// its spans, or, for a rule the statistics can answer, its spans or the statistics, by how many
-    /// spans the window holds.
+    /// its spans, or, for a rule the statistics can answer, the statistics or its spans, by what the
+    /// statistics can vouch for and how many spans the window holds.
     /// </summary>
     [Fact]
     public async Task The_save_check_of_a_trace_rule_names_the_road_a_check_reads_it_by()
@@ -299,8 +300,8 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             return road.ValueKind == JsonValueKind.Null ? null : road.GetString();
         }
 
-        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", measure = new { kind = "errorRate" } }));
-        Assert.Equal("spansOrStats", await RoadOf(new
+        Assert.Equal("statsOrSpans", await RoadOf(new { source = "Trace", measure = new { kind = "errorRate" } }));
+        Assert.Equal("statsOrSpans", await RoadOf(new
         {
             source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "p95" }, groupBy = new[] { "service" }, perGroup = true,
         }));
@@ -308,8 +309,8 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("spans", await RoadOf(new { source = "Trace", filter = "{ service = \"checkout\" }", measure = new { kind = "avg" } }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", measure = new { kind = "count" }, groupBy = new[] { ".http.route" }, perGroup = true }));
         // A rule of the old kind: as a TraceQL rule the statistics can answer, but for an average, which only spans answer.
-        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "P95Ms" }));
-        Assert.Equal("spansOrStats", await RoadOf(new { source = "Trace", traceMetric = "SpanCount" }));
+        Assert.Equal("statsOrSpans", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "P95Ms" }));
+        Assert.Equal("statsOrSpans", await RoadOf(new { source = "Trace", traceMetric = "SpanCount" }));
         Assert.Equal("spans", await RoadOf(new { source = "Trace", service = "checkout", traceMetric = "AvgDurationMs" }));
         // Any other rule has no road.
         Assert.Null(await RoadOf(new { source = "Log", filter = "@l = 'Error'" }));
@@ -338,17 +339,78 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("/pay", group.GetProperty("label").GetString());
         Assert.True(group.GetProperty("wouldFire").GetBoolean());
 
-        // A rule the statistics can answer: its ten spans, one read takes them all.
+        // A rule the statistics can answer: they vouch for the window — its spans are all in memory, each
+        // counted by its own start — so no span is read.
         var (_, whole) = await PostAsync(As(), "/api/alerts/preview", new
         {
             source = "Trace", filter = "{ service = \"pv-checkout\" }", measure = new { kind = "errorRate" },
             threshold = 30.0, windowSeconds = 600,
         });
-        Assert.Equal("spans", whole.GetProperty("road").GetString());
-        Assert.True(whole.TryGetProperty("scanned", out _));
+        Assert.Equal("stats", whole.GetProperty("road").GetString());
+        Assert.False(whole.TryGetProperty("scanned", out _));
         Assert.False(whole.TryGetProperty("partial", out _));
+        Assert.False(whole.TryGetProperty("outsideAtMost", out _));
         Assert.Equal(40, whole.GetProperty("value").GetDouble(), 9);
         Assert.True(whole.GetProperty("wouldFire").GetBoolean());
+    }
+
+    /// <summary>
+    /// The preview of a rule the statistics can answer, read from statistics that could not place every
+    /// span they counted, says how many (`outsideAtMost`) and has a value — and a verdict — only where the
+    /// threshold lies outside what those spans allow. It is no partial read: nothing was left unread. Its
+    /// history says it too. The host's statistics are made unable to vouch for any window
+    /// (<see cref="DoubtingTraceStats"/>), and its span reads to run out of time at once, so that the
+    /// statistics are the reading.
+    /// </summary>
+    [Fact]
+    public async Task The_preview_of_statistics_that_cannot_place_every_span_says_how_many_and_decides_only_outside_them()
+    {
+        using var host = new DoubtingStatsFactory();
+        var client = host.CreateClient();
+        client.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, "admin");
+        await SeedSpans("pv-outside", 10, host: host);
+        host.Services.GetRequiredService<AlertEvaluator>().RuleEvaluationBudget = TimeSpan.Zero;
+
+        async Task<JsonElement> Preview(double threshold, string? range = null)
+        {
+            var (status, body) = await PostAsync(client, "/api/alerts/preview", new
+            {
+                source = "Trace", filter = "{ service = \"pv-outside\" }", measure = new { kind = "count" },
+                threshold, windowSeconds = 600, range,
+            });
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal("stats", body.GetProperty("road").GetString());
+            Assert.Equal(DoubtingStatsFactory.Outside, body.GetProperty("outsideAtMost").GetInt64());
+            Assert.False(body.TryGetProperty("partial", out _));
+            Assert.False(body.TryGetProperty("unreadData", out _));
+            return body;
+        }
+
+        // Ten spans counted, up to three of them outside the window: 7 to 10.
+        var past = await Preview(5);
+        Assert.Equal(10, past.GetProperty("value").GetDouble());
+        Assert.True(past.GetProperty("wouldFire").GetBoolean());
+        var within = await Preview(9, range: "1h");
+        Assert.Equal(JsonValueKind.Null, within.GetProperty("value").ValueKind);
+        Assert.False(within.GetProperty("wouldFire").GetBoolean());
+        Assert.Equal("up to 3 of the spans counted may have started outside the window",
+            within.GetProperty("history").GetProperty("partialReason").GetString());
+    }
+
+    /// <summary>The host with trace statistics that cannot vouch for any window: up to <see cref="Outside"/> of each service's spans may have started outside it.</summary>
+    private sealed class DoubtingStatsFactory : AmetoWebAppFactory
+    {
+        public const uint Outside = 3;
+
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, services =>
+            {
+                Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions.RemoveAll<ITraceStatsProvider>(services);
+                services.AddSingleton<ITraceStatsProvider>(sp => new DoubtingTraceStats(sp.GetRequiredService<TraceStorageEngine>(), Outside));
+            });
+        }
     }
 
     [Fact]

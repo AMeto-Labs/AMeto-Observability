@@ -198,7 +198,7 @@ export function definitionOnly(req: AlertRuleUpsertRequest): AlertRuleUpsertRequ
  * rule's measure over the newest spans read is a value, and decides.
  */
 export function previewVerdict(p: AlertPreviewResult): string {
-  return p.value == null ? (p.partial ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
+  return p.value == null ? (p.partial || p.outsideAtMost ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
 }
 
 /**

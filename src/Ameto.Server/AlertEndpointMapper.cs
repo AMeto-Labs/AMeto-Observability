@@ -248,10 +248,11 @@ public static class AlertEndpointMapper
             }
             // A trace rule's road, as this read took it: its spans — how many were read, and when the
             // read stopped at its limit, the N of "by the newest N spans of the window", how much of
-            // the window they cover ("its last 42 s"), whether part of the window's data went unread
-            // (unreadData), and whether a rule on span durations has a
+            // the window they cover ("its last 42 s"), and whether a rule on span durations has a
             // threshold no span among them can have run (AlertEvaluator.SampleCannotReach) — or the
-            // per-service statistics, which a rule they can answer reads when its spans cannot all be.
+            // window's per-service statistics, which a rule they can answer reads first, and how many
+            // of the spans they counted may have started outside the window (outsideAtMost). Either
+            // says whether part of the window's data went unread (unreadData).
             if (reading.Road is { } road)
             {
                 answer["road"] = road == AlertReadRoad.Spans ? "spans" : "stats";
@@ -259,6 +260,7 @@ public static class AlertEndpointMapper
                 if (reading.SpansRead is { } spansRead) answer["spansRead"] = spansRead;
                 if (reading.SampleCovers is { } covers) answer["spansCoverSeconds"] = Math.Round(covers.TotalSeconds, 3);
                 if (reading.UnreadData) answer["unreadData"] = true;
+                if (reading.OutsideAtMost > 0) answer["outsideAtMost"] = reading.OutsideAtMost;
                 if (AlertEvaluator.SampleCannotReach(rule, reading)) answer["spansShorterThanThreshold"] = true;
             }
             if (reading.Partial)
@@ -282,12 +284,13 @@ public static class AlertEndpointMapper
                 && AlertLogQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var text, out _, out _, out _)
                 ? text : null;
             // A trace rule's road, as its read takes it: the editor says it before anything is read —
-            // its spans, or, for a rule the statistics can answer, its spans when one read takes the
-            // whole window and the statistics when it cannot (a preview then says which it took).
+            // its spans, or, for a rule the statistics can answer, the statistics when they vouch for
+            // the window, its spans when they do not and one read takes it, and the statistics again
+            // when it cannot (a preview then says which it took).
             string? road = AlertEvaluator.TraceRoadOf(rule) switch
             {
                 AlertReadRoad.Spans        => "spans",
-                AlertReadRoad.SpansOrStats => "spansOrStats",
+                AlertReadRoad.StatsOrSpans => "statsOrSpans",
                 _                          => null,
             };
             return Results.Ok(new { ok = true, query, road });
@@ -679,9 +682,11 @@ public static class AlertEndpointMapper
     {
         // Retry-After only for Loading, which ends by itself. Closed ends with a restart, and so does
         // a metric store's Degraded — and a log store's, unless all it waits for is an interrupted
-        // merge's output, which its maintenance commits once it can read it; a trace store's ends once
-        // its background retries have read or settled what its load could not (#183), tried 10 s to
-        // 10 min apart — unless its load failed as a whole. No time can be promised, so none is.
+        // merge's output, which its maintenance decides once it can read it (commits it whole, or sets
+        // it aside torn) or finds gone; a trace store's ends once its background retries have read or
+        // settled what its load could not (#183), tried 10 s to 10 min apart — unless its load failed
+        // as a whole; a window of a file it settled is read in part from then on. No time can be
+        // promised, so none is.
         if (availability == QueryAvailability.Loading)
             ctx.Response.Headers.RetryAfter = "5";
         string source = rule.Source.ToString().ToLowerInvariant();
@@ -693,13 +698,14 @@ public static class AlertEndpointMapper
                 QueryAvailability.Degraded when rule.Source == AlertSource.Trace =>
                     "The trace store could not load all of its data at startup, so the rule's value would be partial "
                   + "and rules over it are not evaluated. If it left files behind that it could not read, it tries them "
-                  + "again in the background, and its rules are evaluated again once none is left, with no restart; if "
+                  + "again in the background, and its rules are evaluated again once none is left to try, with no restart "
+                  + "— a window that held a file it settled as damaged or gone is read in part from then on, and said so; if "
                   + "its startup read failed as a whole, only a restart ends it (see Ameto:Alerts:EvaluateOnDegradedStore).",
                 QueryAvailability.Degraded when rule.Source == AlertSource.Log =>
                     "The log store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts — unless all it waits for is the output "
-                  + "of an interrupted merge it could not read, which it commits once it can "
-                  + "(see Ameto:Alerts:EvaluateOnDegradedStore).",
+                  + "of an interrupted merge it could not read, which it decides once it can — commits it whole, or sets "
+                  + "it aside torn — or finds gone (see Ameto:Alerts:EvaluateOnDegradedStore).",
                 QueryAvailability.Degraded =>
                     $"The {source} store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts (see Ameto:Alerts:EvaluateOnDegradedStore).",
