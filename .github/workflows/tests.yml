@@ -38,11 +38,12 @@ concurrency:
 jobs:
   backend:
     runs-on: windows-latest
-    # The suite is ~11 minutes when its projects run one after another and ~20 when Storage and
-    # Integration overlap on the two cores; the default is six hours. A test that hangs should cost
-    # a coffee, not a runner-day. 40, not 30: a hang late in a ~20 minute run needs its 15-minute
-    # blame timeout (below) to fire and report before the job limit cancels everything silently.
-    timeout-minutes: 40
+    # The job took 29–34 minutes in December 2026 (Storage alone about 18 on the runner) and 38–40 on
+    # a slow day; the default is six hours. A test that hangs should cost a coffee, not a runner-day.
+    # 60, not 40: a hang late in a ~40 minute run needs its 15-minute blame timeout (below) to fire and
+    # report before the job limit cancels everything silently — on 2026-12-09 a limit of 40 cancelled
+    # main's run before Integration had finished.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
