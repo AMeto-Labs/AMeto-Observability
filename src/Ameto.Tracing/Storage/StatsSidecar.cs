@@ -532,7 +532,12 @@ internal static class StatsSidecar
         /// </summary>
         Gone,
 
-        /// <summary>Not opened or not read for a reason that is not the file's — a lock, a sharing violation. Unreadable for this read; nothing to rebuild.</summary>
+        /// <summary>
+        /// Not opened or not read for a reason that is not the file's — a lock, a sharing violation:
+        /// the sidecar, or the <c>.trc</c> for a block an edge cuts (on Windows a file whose deletion is
+        /// under way answers so). Unreadable for this read; nothing to rebuild. Retired under the read
+        /// (a handover) or held — the snapshot tells which.
+        /// </summary>
         Unreachable,
     }
 
@@ -656,8 +661,9 @@ internal static class StatsSidecar
             // the window. A .trc gone from under a listed segment is not noticed by window statistics:
             // this path has no MeetMissingSegmentFile, and the segment's spans are counted, as exact,
             // from the sidecar written from them — until a read that opens the .trc (a search, a trace
-            // by id, a merge) meets it missing and takes the segment out of the snapshot, after which
-            // its windows say "unreadable".
+            // by id, a window read whose edge cuts a block of it) meets it missing and takes the
+            // segment out of the snapshot, after which its windows say "unreadable". A merge does not:
+            // it skips a source it cannot open and keeps it listed.
             if (head.Min >= fromNano && head.Max <= toNano)
             {
                 AddBody(entries!, body, count, in services, sums, outside: false);
@@ -847,7 +853,7 @@ internal static class StatsSidecar
 
             SafeFileHandle? trc = null;
             long trcLength = 0;
-            bool found     = true, opened = false, disagrees = false;
+            bool found     = true, opened = false, disagrees = false, unreachable = false;
             try
             {
                 for (int i = 0; i < cutCount; i++)
@@ -873,8 +879,12 @@ internal static class StatsSidecar
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                             {
                                 trc?.Dispose();
-                                trc   = null;
-                                found = ex is not (FileNotFoundException or DirectoryNotFoundException);
+                                trc         = null;
+                                found       = ex is not (FileNotFoundException or DirectoryNotFoundException);
+                                // NOT THE FILE'S: a lock, a sharing violation — a deletion under way among
+                                // them. Said, so the walk asks whether the segment was retired under the
+                                // read before it calls the window short.
+                                unreachable = found;
                             }
                         }
                         if (trc is not null)
@@ -908,7 +918,10 @@ internal static class StatsSidecar
                 }
             }
             finally { trc?.Dispose(); }
-            return disagrees ? Condition.Disagrees : found ? Condition.Sound : Condition.Gone;
+            return disagrees   ? Condition.Disagrees
+                 : !found      ? Condition.Gone
+                 : unreachable ? Condition.Unreachable
+                 :               Condition.Sound;
         }
         finally
         {
@@ -1278,7 +1291,18 @@ internal static class StatsSidecar
             var a = accs.For(i);
             a.Spans  += e.Spans;
             a.Errors += e.Errors;
-            if (e.MinDur < a.MinDur) a.MinDur = e.MinDur;
+
+            // THE WRITER'S 0 FOR "NONE CAME UNDER" (#189): a service every span of which lasts
+            // long.MaxValue leaves its shortest at the accumulator's mark of none, and the body writes
+            // that as 0 — read as a duration, the shortest of a window over the whole of this segment
+            // and any other span of that service. Its sum says so: spans × long.MaxValue is every span
+            // that long, and the shortest is left where those spans leave it. A version-1 body carries
+            // no sum, and keeps its 0 until it is rebuilt.
+            long shortest = e.MinDur == 0 && e.MaxDur == long.MaxValue
+                         && sums is not null && sums[i] == (Int128)long.MaxValue * e.Spans
+                ? long.MaxValue
+                : e.MinDur;
+            if (shortest < a.MinDur) a.MinDur = shortest;
             if (e.MaxDur > a.MaxDur) a.MaxDur = e.MaxDur;
             var buckets = body.AsSpan(e.BucketsAt, 4 * B);
             for (int b = 0; b < B; b++) a.Buckets[b] += BinaryPrimitives.ReadUInt32LittleEndian(buckets[(4 * b)..]);
