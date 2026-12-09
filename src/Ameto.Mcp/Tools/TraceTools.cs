@@ -95,6 +95,27 @@ internal sealed class TraceTools
         return loading || degraded;
     }
 
+    /// <summary>
+    /// The first and the last instant, in Unix milliseconds, whose nanoseconds a span's time holds —
+    /// a <see cref="long"/> count since 1970: 1677-09-21 00:12:43.146 and 2262-04-11 23:47:16.854 UTC.
+    /// </summary>
+    private const long FirstSpanMs = long.MinValue / 1_000_000L, LastSpanMs = long.MaxValue / 1_000_000L;
+
+    /// <summary>True for an instant a span's time can be compared with: one whose nanoseconds a <see cref="long"/> holds.</summary>
+    internal static bool InSpanTime(long ms) => ms is >= FirstSpanMs and <= LastSpanMs;
+
+    /// <summary>
+    /// A window a trace tool reads lies where a span's time can be told: past 2262-04-11 the
+    /// nanoseconds of its ends wrap around, and the window read would be another one than the
+    /// answer's head names. Refused, not narrowed: no span's time lies there.
+    /// </summary>
+    private static ToolResult? CheckSpanTimes(DateTimeOffset from, DateTimeOffset to) =>
+        InSpanTime(from.ToUnixTimeMilliseconds()) && InSpanTime(to.ToUnixTimeMilliseconds())
+            ? null
+            : ToolResult.Refused(RefusalKind.Input,
+                "'from' and 'to' must lie between 1677-09-21 and 2262-04-11 UTC: a span's time is a count of nanoseconds since 1970, " +
+                "and no other time can be told.");
+
     private static ToolResult? CheckService(ToolCall call, out string? service)
     {
         service = call.Str("service");
@@ -121,6 +142,7 @@ internal sealed class TraceTools
         if (!TimeWindow.TryResolve(call.Str("from"), call.Str("to"), call.Now, call.MaxWindow, TimeWindow.Default,
                 out var from, out var to, out string? windowNote, out string? error))
             return ToolResult.Refused(RefusalKind.Input, error!);
+        if (CheckSpanTimes(from, to) is { } outOfRange) return outOfRange;
         if (CheckService(call, out string? service) is { } refused) return refused;
 
         var profile = call.Profile;
@@ -222,30 +244,26 @@ internal sealed class TraceTools
 
     private async Task<ToolResult> SearchAsync(ToolCall call, CancellationToken ct)
     {
-        // A call that goes on from a cursor reads the window the cursor was handed on in: the
-        // cursor's own when the call names neither end, and otherwise its times — the default
-        // window's too — resolved against the instant the search's first call was made, which the
-        // cursor carries; not against this call's own, which would move the window from under the
-        // cursor: the traces of the part that fell off its bottom would never come, and one whose
-        // earliest match lay there would stand above the cursor, as if sent. Either way the window
-        // is held to the profile's widest. A cursor that does not parse is refused after the window
-        // and the filter, as before.
+        // A call that goes on from a cursor reads the window the cursor was handed on in: an end
+        // the call does not name is the cursor window's, and the times it names — the default
+        // window's too — are resolved against the instant the search's first call was made, which
+        // the cursor carries; not against this call's own, which would move the window from under
+        // the cursor: the traces of the part that fell off its bottom would never come, and one
+        // whose earliest match lay there would stand above the cursor, as if sent. So a call that
+        // names only an earlier end, as the note of a stop advises, reads the cursor's window down
+        // to its bottom. Either way the window is held to the profile's widest. A cursor that does
+        // not parse is refused after the window and the filter, as before.
         string? asWritten = call.Str("filter");
-        string? fromArg   = call.Str("from"), toArg = call.Str("to");
         var  resume    = TraceCursor.Start;
         bool badCursor = call.Str("cursor") is { } rawCursor && !TraceCursor.TryParse(rawCursor, out resume);
         var  anchor    = DateTimeOffset.FromUnixTimeMilliseconds(resume.Frame?.AnchorMs ?? call.Now.ToUnixTimeMilliseconds());
-        DateTimeOffset from, to;
-        string? windowNote;
-        if (resume.Frame is { } carried && fromArg is null && toArg is null)
-        {
-            from = DateTimeOffset.FromUnixTimeMilliseconds(carried.FromMs);
-            to   = DateTimeOffset.FromUnixTimeMilliseconds(carried.ToMs);
-            TimeWindow.Hold(ref from, to, call.MaxWindow, out windowNote);
-        }
-        else if (!TimeWindow.TryResolve(fromArg, toArg, anchor, call.MaxWindow, TimeWindow.Default,
-                     out from, out to, out windowNote, out string? error))
+        var  carried   = resume.Frame;
+        if (!TimeWindow.TryResolve(call.Str("from"), call.Str("to"), anchor, call.MaxWindow, TimeWindow.Default,
+                carried is { } c1 ? DateTimeOffset.FromUnixTimeMilliseconds(c1.FromMs) : null,
+                carried is { } c2 ? DateTimeOffset.FromUnixTimeMilliseconds(c2.ToMs) : null,
+                out var from, out var to, out string? windowNote, out string? error))
             return ToolResult.Refused(RefusalKind.Input, error!);
+        if (CheckSpanTimes(from, to) is { } outOfRange) return outOfRange;
         if (CheckService(call, out string? service) is { } refused) return refused;
 
         var policy   = call.TracesPolicy;
@@ -254,6 +272,14 @@ internal sealed class TraceTools
         if (badCursor)
             return ToolResult.Refused(RefusalKind.Input,
                 "'cursor' is not a cursor from an earlier answer. Pass it exactly as the answer gave it, or leave it out to start again.", asWritten);
+        // A cursor is a place in the order one search sends its traces in: under another filter
+        // or service the traces above it are other ones, never read, and the answer would end
+        // without a word of them.
+        string print = TraceCursor.Print(asWritten, service);
+        if (resume.Print is { } handedPrint && handedPrint != print)
+            return ToolResult.Refused(RefusalKind.Input,
+                "'cursor' was handed on by a search with another filter or service. Pass the filter and the service of the call that handed it on, " +
+                "as they were, or leave the cursor out to start this search from its top.", asWritten);
         var frame = new TraceCursor.Frame(anchor.ToUnixTimeMilliseconds(), from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds());
 
         int limit = Math.Clamp(call.Int("limit") ?? 20, 1, call.MaxEvents);
@@ -261,7 +287,7 @@ internal sealed class TraceTools
         // A filter on a service the profile does not see selects nothing: said without a read, so
         // that the store's spans of that service decide neither the answer nor how long it took.
         var found = prepared.SelectsNothing
-            ? new Found([], [], null, resume.Skipped, resume.Unreadable, [], Stalled: null, CutRead: null)
+            ? new Found([], [], null, resume.Skipped, resume.Unreadable, [], [], Stalled: null, CutRead: null)
             : await PageAsync(predicate, from, to, resume, limit, call, ct).ConfigureAwait(false);
 
         // Rows into the answer in the order the pages gave them, until the budget is spent. Each is
@@ -302,9 +328,9 @@ internal sealed class TraceTools
         // sent before it (PageAsync), and the boundary holds should one not be. A row the budget
         // cut is not sent, and the cursor stands above it. With it, the window this call read, and
         // whether an answer of the search so far named traces it does not hold (Found.Named).
-        bool missing = resume.Missing || found.Named.Count > 0;
+        bool missing = resume.Missing || found.Named.Count > 0 || found.NamedAbove.Count > 0;
         string? next = (trimmed ? found.Marks[shown - 1] : found.Next) is { } mark
-            ? TraceCursor.Format(mark, found.Skipped, found.Unreadable, missing, frame)
+            ? TraceCursor.Format(mark, found.Skipped, found.Unreadable, missing, frame, print)
             : null;
 
         bool timedOut = call.TimedOut();
@@ -342,31 +368,48 @@ internal sealed class TraceTools
                     "that cannot be read, which stops every window that reaches into its time.\n"
                   : " —, or a stored file there could not be read just then. " +
                     "Narrow the window to end at least a millisecond before it, or call again.\n");
+        // Met by a page, read by id, and not sent: the read returned none of the trace's matches in
+        // the window, or it was short and placed the trace at or above the boundary (PageAsync).
+        // The profile's own predicate found them, so their ids are its to see, as a trace whose
+        // read the time budget cut is. Placed under the cursor the call began from, a trace is in
+        // no answer of the search; at or above it, an earlier answer may have sent it.
         if (found.Named.Count > 0)
         {
-            // Met by a page, read by id, and not sent: the read returned none of the trace's
-            // matches in the window, or fewer than the page met, placing it at or above the
-            // boundary (PageAsync). The profile's own predicate found them, so their ids are its to
-            // see, as a trace whose read the time budget cut is.
-            int count = found.Named.Count;
-            sb.Append("note: a stored file could not be read while ").Append(count)
-              .Append(count == 1 ? " trace this search met was read by id, so it is not in these results: "
-                                 : " traces this search met were read by id, so they are not in these results: ");
+            bool one = found.Named.Count == 1;
+            sb.Append("note: ").Append(found.Named.Count)
+              .Append(one ? " trace this search met is not in these results: " : " traces this search met are not in these results: ");
             AppendIds(sb, found.Named);
-            sb.Append(count == 1 ? ". traces_get reads a trace by id, and called later may read it whole.\n"
-                                 : ". traces_get reads a trace by id, and called later may read them whole.\n");
+            sb.Append(one ? ". Its read by id came back without a span the search met, or empty — " : ". Their reads by id came back without a span the search met, or empty — ")
+              .Append(ShortCauses)
+              .Append(one ? ", which may have taken the trace. traces_get reads a trace by id, and called later may read it whole.\n"
+                          : ", which may have taken a trace. traces_get reads a trace by id, and called later may read them whole.\n");
+        }
+        if (found.NamedAbove.Count > 0)
+        {
+            bool one = found.NamedAbove.Count == 1;
+            sb.Append("note: ").Append(found.NamedAbove.Count)
+              .Append(one ? " trace this search met where an earlier answer of it had reached may not be in its results: "
+                          : " traces this search met where an earlier answer of it had reached may not be in its results: ");
+            AppendIds(sb, found.NamedAbove);
+            sb.Append(one ? ". Its read by id came back without a span the search met, or empty — " : ". Their reads by id came back without a span the search met, or empty — ")
+              .Append(ShortCauses)
+              .Append(one ? ", which may have taken the trace —, so whether an earlier answer sent it is not known; this one does not. " +
+                            "traces_get reads a trace by id, and called later may read it whole.\n"
+                          : ", which may have taken a trace —, so whether an earlier answer sent them is not known; this one does not. " +
+                            "traces_get reads a trace by id, and called later may read them whole.\n");
         }
         if (resume.Missing)
-            sb.Append("note: an earlier answer of this search named traces that are not in its results: a stored file could not be read while they were read by id.\n");
+            sb.Append("note: an earlier answer of this search named traces that may be missing from its results: their reads by id came back without a span the search met, or empty.\n");
         if (shortRows.Count > 0)
         {
-            int count = shortRows.Count;
-            sb.Append("note: a stored file could not be read while ").Append(count)
-              .Append(count == 1 ? " of the rows below was read by id: " : " of the rows below were read by id: ");
+            bool one = shortRows.Count == 1;
+            sb.Append("note: ").Append(shortRows.Count).Append(one ? " of the rows below was read short by id: " : " of the rows below were read short by id: ");
             AppendIds(sb, shortRows);
-            sb.Append(count == 1
+            sb.Append(one ? ". Its read came back without a span the search met — " : ". Their reads came back without a span the search met — ")
+              .Append(ShortCauses)
+              .Append(one
                 ? ". Its spans and services may be fewer than the trace has, it may stand out of order, and it may come again in a later answer.\n"
-                : ". Their spans and services may be fewer than the trace has, they may stand out of order, and they may come again in a later answer.\n");
+                : ". Their spans and services may be fewer than the traces have, they may stand out of order, and they may come again in a later answer.\n");
         }
         if (shown > 0)
         {
@@ -398,7 +441,7 @@ internal sealed class TraceTools
         else if (shown == 0 && resume.Nano is null)
             // Not "none in this window" over a window a note above says was not read whole, nor
             // "none" when a note above names traces that match.
-            sb.Append(found.Named.Count > 0 ? "No other traces match " : "No traces match ")
+            sb.Append(found.Named.Count + found.NamedAbove.Count > 0 ? "No other traces match " : "No traces match ")
               .Append(found.Stalled is not null || found.Skipped || found.Unreadable || storePartial
                   ? "in the part of the window that was read.\n"
                   : "in this window.\n");
@@ -421,18 +464,26 @@ internal sealed class TraceTools
     /// <summary>
     /// What a search's pages came to: the rows in order, with the boundary as it stood after each
     /// of them was sent (<see cref="Marks"/>: a call cut after one goes on from there), and where
-    /// the next call goes on from; the traces a page met whose read by id left them unsent
-    /// (<see cref="Named"/>: none of their matches came back, or fewer than the page met, placing
-    /// them at or above the boundary), in the order met; where the search could not move past, if it
-    /// stopped so; and the trace whose read the time budget cut, when the call ran out of time
-    /// before it moved.
+    /// the next call goes on from; the traces a page met whose read by id left them unsent — none
+    /// of their matches came back, or the read was short and placed them at or above the boundary —,
+    /// in the order met: <see cref="Named"/>, placed under the cursor the call began from, are in no
+    /// answer, and <see cref="NamedAbove"/>, placed at or above it, may be in an earlier one; where
+    /// the search could not move past, if it stopped so; and the trace whose read the time budget
+    /// cut, when the call ran out of time before it moved.
     /// </summary>
     private sealed record Found(
         List<Hit> Rows, List<TraceCursor.Mark> Marks, TraceCursor.Mark? Next, bool Skipped, bool Unreadable,
-        List<string> Named, Stall? Stalled, string? CutRead);
+        List<string> Named, List<string> NamedAbove, Stall? Stalled, string? CutRead);
 
     /// <summary>The most trace ids a note names; past them, how many more.</summary>
     private const int NamedIds = 5;
+
+    /// <summary>
+    /// Why a read by id comes back without a span a page met, or empty — both of the ways the
+    /// search knows of; which one it was, the engine does not say.
+    /// </summary>
+    internal const string ShortCauses =
+        "a stored file the read could not open, or a store that changed between the scan and the read: a merge, or retention";
 
     private static void AppendIds(StringBuilder sb, List<string> ids)
     {
@@ -474,10 +525,12 @@ internal sealed class TraceTools
     /// predicate matches — read whole, by id, so that the row is the same whichever page meets the
     /// trace — and <see cref="Place"/>, the start of the earliest of them: where in the window the
     /// trace stands, which is what rows are ordered by and what the cursor counts by.
-    /// <see cref="Short"/>: the read left out a span the page that met the trace met — it returned
-    /// fewer of the trace's matches than that page did, or placed it above where that page met it:
-    /// the row is made of what the read returned, and the trace stands no higher than where the
-    /// page met it (<see cref="PageAsync"/>).
+    /// <see cref="Short"/>: the read left out a span the page that met the trace met — it lacked the
+    /// span of the page's row, returned fewer matches where the page's lay than the page counted,
+    /// or placed the trace above where the page met it (<see cref="Meeting"/>, which names what is
+    /// not seen) — or the same of what an earlier page of the call that read the trace met: the row
+    /// is made of what the read returned, and the trace stands no higher than where the page met it
+    /// (<see cref="PageAsync"/>).
     /// </summary>
     internal sealed record Hit(TraceRowDto Row, long Place, bool Short = false);
 
@@ -503,10 +556,11 @@ internal sealed class TraceTools
     /// lowest start of the rows it gave up to that trace's own. A trace is placed no higher than
     /// that, whatever its read says: a read that places it higher left out the span the page met
     /// it by — a stored file the read could not open, or a store that changed —, and the page,
-    /// which met it lower, has given the rows under that place before it. A read that returns fewer
-    /// of the trace's matches than the page counts left one out too, wherever it places the trace:
-    /// the page counts the matches of a trace among the spans it read, all inside the window the
-    /// read reads, by the same predicate.</item>
+    /// which met it lower, has given the rows under that place before it. A read that lacks the span
+    /// of the page's row, or returns fewer matches where the page's lay than the page counted, left
+    /// one out too, wherever it places the trace: the page matched them by the same predicate, in a
+    /// band of the window the read reads, and only a read short of them returns fewer there — save
+    /// what <see cref="Meeting"/> names as not seen.</item>
     /// <item>A page settles its window down to its floor (<see cref="TraceQueryPage.ScanFloorNano"/>,
     /// an exclusive bound): a trace placed above the floor has its earliest matching span inside
     /// that band, so the page met it — every trace of that place did — and it is sent from this
@@ -530,10 +584,17 @@ internal sealed class TraceTools
     /// not known, and it is not sent: the boundary does not move up, and a call of one row would
     /// send it again, and hand on the same cursor, for ever. It is named instead
     /// (<see cref="Found.Named"/>), as is a trace whose read returned none of its matches in the
-    /// window — met by the page, matching, and nothing to make a row of. A read that leaves out a
-    /// span its page did not meet, placing the trace no higher than the page met it, is not known
-    /// to be short: whether a read was whole is the engine's to say (its D5). With every read
-    /// whole, no trace is sent short or named.</item>
+    /// window — met by the page, matching, and nothing to make a row of. Named under the cursor the
+    /// call began from, a trace is in no answer of the search (<see cref="Found.Named"/>); at or
+    /// above it, an earlier answer may have sent it (<see cref="Found.NamedAbove"/>) — save the one
+    /// that cursor names, the last row an earlier answer sent, which is not named. A trace a page of
+    /// the call read and did not send — placed under its floor, or short — is read again by a later
+    /// page that meets it lower, which holds the read to what every earlier page that read it met
+    /// as well: a span such a page met may lie above the band the later one reads, where its own
+    /// meeting does not reach, and the row is short unless the read returns it. A read
+    /// that leaves out a span no page met, placing the trace no higher than a page met it, is not
+    /// known to be short, nor are the ones <see cref="Meeting"/> names: whether a read was whole is
+    /// the engine's to say (its D5). With every read whole, no trace is sent short or named.</item>
     /// <item>A page is asked up to the millisecond above the boundary, over a band of the window
     /// under it (<see cref="Band"/>). When its floor is not below the boundary, it can send nothing,
     /// and the next page would be the same one: more traces placed at the boundary's instant than
@@ -572,7 +633,18 @@ internal sealed class TraceTools
         var rows  = new List<Hit>(limit);
         var marks = new List<TraceCursor.Mark>(limit);     // the boundary once each row was sent
         var sent  = new HashSet<string>(StringComparer.Ordinal);
-        var named = new List<string>();                    // met, matching, and not sent: their reads left them out
+        // Met, matching, and not sent, their reads short or empty, in the order met: under the
+        // cursor the call began from, and at or above it — where a call before may have sent them.
+        // The set beside them keeps each trace named once.
+        var named      = new List<string>();
+        var namedAbove = new List<string>();
+        var namedSet   = new HashSet<string>(StringComparer.Ordinal);
+        // What each page of this call that read a trace met of it. A trace read and not sent — placed
+        // under the page's floor, or short — is read again by a later page that meets it lower, whose
+        // own meeting does not reach the spans the earlier pages met, above its band: the read is
+        // held to their meetings too, and the row it sends is short unless it returns what they met
+        // — left out from the first, or since.
+        var metBefore  = new Dictionary<string, List<Meeting>>(StringComparer.Ordinal);
         if (boundary.Nano < fromNano) return Done();
 
         while (true)
@@ -629,7 +701,13 @@ internal sealed class TraceTools
                 {
                     try
                     {
-                        hit = await ReadWholeAsync(traceId, predicate, fromNano, toNano, ct).ConfigureAwait(false);
+                        // A read that leaves out a span the page met — a stored file the read
+                        // could not open, or a store that changed between the scan and the read —
+                        // is short (Meeting): the trace stands no higher than where the page met it.
+                        var meeting = Meeting.Of(row, bandFrom, top, met);
+                        metBefore.TryGetValue(id, out var earlier);
+                        hit = await ReadWholeAsync(traceId, predicate, fromNano, toNano, meeting, earlier, ct).ConfigureAwait(false);
+                        (earlier ?? (metBefore[id] = [])).Add(meeting);
                     }
                     catch (OperationCanceledException) when (call.TimedOut())
                     {
@@ -637,14 +715,9 @@ internal sealed class TraceTools
                         return OutOfTime();
                     }
 
-                    // A read that returns fewer of the trace's matches than the page met, or that
-                    // places it above where the page met it, left out a span the page met — a
-                    // stored file the read could not open, or a store that changed —: the trace
-                    // stands no higher than where the page met it, and its read is said to be short.
-                    // One that returns none of them leaves nothing to make a row of: it is named.
-                    if (hit is null) Name(id);
-                    else if (hit.Row.SpanCount < row.SpanCount || hit.Place > met)
-                        hit = hit with { Place = Math.Min(hit.Place, met), Short = true };
+                    // One that returns none of the trace's matches leaves nothing to make a row
+                    // of: it is named.
+                    if (hit is null) Name(id, met);
                 }
 
                 // No hit and not named: not read.
@@ -656,7 +729,7 @@ internal sealed class TraceTools
                         // came after this call read its band. A short read does not say where an
                         // earlier call placed the trace; sent here, at a boundary that does not move
                         // up, it would come again on every call: it is named.
-                        if (hit.Short) Name(id);
+                        if (hit.Short) Name(id, hit.Place);
                         else if (!start.Covers(hit)) skipped = true;
                     }
                     else if (hit.Place > floor)
@@ -671,8 +744,7 @@ internal sealed class TraceTools
                 while (Newest(ready, next) is { } send)
                 {
                     rows.Add(send);
-                    sent.Add(send.Row.TraceId);
-                    named.Remove(send.Row.TraceId);        // named by an earlier page, and read since
+                    sent.Add(send.Row.TraceId);            // named by an earlier page, and sent since: no longer named (Unsent)
                     // The boundary only goes down. A row is placed no higher than one the page gave
                     // before it, so it never stands above the boundary; should it, the boundary
                     // stays where it is, and a call never hands on a cursor above a row it sent.
@@ -688,9 +760,9 @@ internal sealed class TraceTools
             boundary = new TraceCursor.Mark(floor, null);
         }
 
-        Found Done() => new(rows, marks, null, skipped, unreadable, named, stalled, null);
+        Found Done() => new(rows, marks, null, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null);
 
-        Found WithCursor() => new(rows, marks, boundary, skipped, unreadable, named, stalled, null);
+        Found WithCursor() => new(rows, marks, boundary, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null);
 
         // A stop hands on the boundary when the call sent rows — called again without it, the
         // search would send them again before it met the stop —, and nothing when it sent none:
@@ -702,10 +774,17 @@ internal sealed class TraceTools
         // out in, if it was one — the profile's own predicate found it, so it is the profile's to see.
         Found OutOfTime() => boundary == start ? Done() with { CutRead = cutRead } : WithCursor();
 
-        void Name(string id)
+        // A trace met no higher than `place` whose read left it unsent. The one the cursor the call
+        // began from names — the last row an earlier answer sent — is in that answer, whatever its
+        // read says now: it is not named. Of the rest, one placed at or above that cursor may be
+        // in an earlier answer, and one under it is in none.
+        void Name(string id, long place)
         {
-            if (!named.Contains(id)) named.Add(id);
+            if (id == start.Last || !namedSet.Add(id)) return;
+            (start.Covers(place, id) ? namedAbove : named).Add(id);
         }
+
+        List<string> Unsent(List<string> ids) => ids.FindAll(id => !sent.Contains(id));
     }
 
     /// <summary>
@@ -830,24 +909,32 @@ internal sealed class TraceTools
     /// trace's stored spans before it hands over the first, so a trace of very many spans can take
     /// a call's whole budget — a read the budget cuts throws, the trace is not sent, and a call
     /// that moved nowhere names it. A stored file the read cannot open leaves its spans out without
-    /// a word from the engine. When they include a span the page met — fewer matches than the page
-    /// counted, or a place above where it met the trace — the read is known to be short
-    /// (<see cref="Hit.Short"/>): under the boundary the row is made of the rest, stands no higher
-    /// than the lowest start of the page's rows up to it, and is said to be short, and it may come
-    /// again, lower, once the file reads; at or above the boundary, or with no match left to make
-    /// a row of, the trace is named and not sent (<see cref="PageAsync"/>). A read that leaves out
-    /// only spans the page did not meet is not known to be short. Whether a read was whole, and a
-    /// limit on what one read may take, are the engine's to give (its D5).</para>
+    /// a word from the engine, and so does a store that changed between the scan and the read. When
+    /// they include a span the page met, the read is held to what the page met
+    /// (<paramref name="meeting"/>) and is short (<see cref="Hit.Short"/>) when it lacks the span of
+    /// the page's row, returns fewer matches where the page's lay than the page counted, or places
+    /// the trace above where the page met it: under the boundary the row is made of the rest, stands
+    /// no higher than the lowest start of the page's rows up to it, and is said to be short, and it
+    /// may come again, lower, once the file reads; at or above the boundary, or with no match left to
+    /// make a row of, the trace is named and not sent (<see cref="PageAsync"/>). Not known to be
+    /// short: a read that leaves out only spans the page did not meet, and the ones
+    /// <see cref="Meeting"/> names. Whether a read was whole, and a limit on what one read may take,
+    /// are the engine's to give (its D5).</para>
     /// </summary>
-    private async Task<Hit?> ReadWholeAsync(TraceId traceId, SpanPredicate predicate, long fromNano, long toNano, CancellationToken ct)
+    private async Task<Hit?> ReadWholeAsync(
+        TraceId traceId, SpanPredicate predicate, long fromNano, long toNano, Meeting meeting, List<Meeting>? earlier,
+        CancellationToken ct)
     {
         SpanRecord? earliest = null, root = null;
         int  count = 0;
         bool error = false;
         var  services = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var  tally    = new Tally(meeting);
+        var  before   = earlier?.ConvertAll(static m => new Tally(m));
         await foreach (var span in _traces!.GetTraceAsync(traceId, ct).ConfigureAwait(false))
         {
-            if (span.StartTimeUnixNano < fromNano || span.StartTimeUnixNano > toNano) continue;
+            long at = span.StartTimeUnixNano;
+            if (at < fromNano || at > toNano) continue;
             // Only a true match, as in the executor: a span that cannot answer is not one.
             if (predicate.Evaluate(span) != true) continue;
             count++;
@@ -855,10 +942,18 @@ internal sealed class TraceTools
             services.Add(span.ServiceName);
             if (earliest is null || Before(span, earliest)) earliest = span;
             if (span.ParentSpanId.IsEmpty && (root is null || Before(span, root))) root = span;
+            tally.Add(span);
+            if (before is not null) foreach (var t in before) t.Add(span);
         }
         if (earliest is null) return null;
 
-        var shown = root ?? earliest;
+        var  shown = root ?? earliest;
+        long place = earliest.StartTimeUnixNano;
+        // Held to this page's meeting, and to those of the pages of the call that read the trace
+        // before: a span one of them met may lie above the band this one read, where this page's own
+        // count does not reach. Placed no higher than this page met it — where a read this page
+        // holds places it anyway: an earlier page met the trace higher than this one did.
+        bool whole = tally.Holds(place) && (before is null || before.TrueForAll(t => t.Holds(place)));
         return new Hit(new TraceRowDto
         {
             TraceId           = shown.TraceId.ToString(),
@@ -870,11 +965,77 @@ internal sealed class TraceTools
             StartTimeUnixNano = shown.StartTimeUnixNano,
             DurationNanos     = shown.DurationNanos,
             SpanCount         = count,
-        }, earliest.StartTimeUnixNano);
+        }, Math.Min(place, meeting.Met), Short: !whole);
 
         static bool Before(SpanRecord a, SpanRecord b) => a.StartTimeUnixNano != b.StartTimeUnixNano
             ? a.StartTimeUnixNano < b.StartTimeUnixNano
             : string.CompareOrdinal(a.SpanId.ToString(), b.SpanId.ToString()) < 0;
+    }
+
+    /// <summary>
+    /// What the page that met a trace knows of it, for the trace's read by id to be held to: the
+    /// span its row is of — the trace's root when the page read it, else the earliest of the
+    /// trace's spans the page read —, how many of the trace's spans the page matched, the band the
+    /// page read, both ends inclusive as the engine reads them, and the lowest start of the page's
+    /// rows up to this one, which the page met the trace no higher than. A read that is whole
+    /// returns every span the page met: the row's own, as many matches where the page's lay, and
+    /// none placed higher than where the page met the trace. A read short of any of the three left
+    /// out a span the page met (<see cref="Hit.Short"/>).
+    /// <list type="bullet">
+    /// <item>Where the page's spans of the trace lay. A row not of the root is of the earliest of
+    /// them, so they lie from its start to the page's top; a trace is read only when every row up to
+    /// its own starts above the page's floor, and the scan gives every match above its floor — so
+    /// the page met every match of the trace in that range, and the count is exact. A row of the
+    /// root says only that the others lay in the band: the scan also gives spans under its floor —
+    /// those of one wide stored file it read whole before a narrower one stopped it, a late span of
+    /// the hot tier (the executor's <see cref="TraceQueryPage"/> says so) —, and counted from the
+    /// floor, a read that is whole would count fewer than the page met and be called short. So a
+    /// row of the root is counted over the band.</item>
+    /// <item>What is not seen. For a row of the root: a read that left out a span the page met
+    /// other than the root while the trace holds as many matches in the band that the page did not
+    /// meet — under the page's floor, or at it —, none of them placing it higher than where the page
+    /// met it. For any row: a read that left out a span the page met, other than the row's own,
+    /// while matches of the trace written since the scan, in that range, made up for it, none of
+    /// them placing it higher than where the page met it. And what a page of an earlier call met:
+    /// the reads of the call after it are held to its own pages' meetings — it goes on from the
+    /// cursor, and its pages read nothing above it. Seeing these is the engine's to give: whether a
+    /// read was whole (its D5).</item>
+    /// </list>
+    /// </summary>
+    private readonly record struct Meeting(SpanId? Shown, int Count, long RowStart, long BandFrom, long Top, long Met)
+    {
+        public static Meeting Of(TraceRowDto row, long bandFrom, long top, long met) => new(
+            SpanId.TryParseHex(row.SpanId, out var id) && !id.IsEmpty ? id : null,
+            row.SpanCount, row.StartTimeUnixNano, bandFrom, top, met);
+    }
+
+    /// <summary>A read's matches, as they bear on what one page met (<see cref="Meeting"/>).</summary>
+    private sealed class Tally(Meeting meeting)
+    {
+        private int  _inBand, _fromRow;
+        private bool _metShown, _shownIsRoot;
+
+        public void Add(SpanRecord span)
+        {
+            long at = span.StartTimeUnixNano;
+            if (at >= meeting.BandFrom && at <= meeting.Top) _inBand++;
+            if (at >= meeting.RowStart && at <= meeting.Top) _fromRow++;
+            if (meeting.Shown is { } shown && span.SpanId.Equals(shown))
+            {
+                _metShown    = true;
+                _shownIsRoot = span.ParentSpanId.IsEmpty;
+            }
+        }
+
+        /// <summary>
+        /// True when the read returned what the page met: the span of its row, as many matches where
+        /// the page's lay — from the row's start for a row not of the root, over the band for one of
+        /// the root —, and none placing the trace, at <paramref name="place"/>, higher than where the
+        /// page met it.
+        /// </summary>
+        public bool Holds(long place) =>
+            place <= meeting.Met
+            && (meeting.Shown is null ? _inBand >= meeting.Count : _metShown && (_shownIsRoot ? _inBand : _fromRow) >= meeting.Count);
     }
 
     /// <summary>The page the newest match is first looked for in: the size the TraceQL stream pages at.</summary>
@@ -979,6 +1140,20 @@ internal sealed class TraceTools
         // The same for a trace of other services and for none — what the call read is not said.
         if (spans.Count == 0 && call.TimedOut())
             return OutOfTime("before it read a span of this trace, so whether the trace is there is not known");
+
+        // A store that was not whole while it was read — still loading what it holds on disk, or
+        // unable to read a part of it — says nothing of a trace it did not find: the trace may lie
+        // in what it had not read. Said so, and never "there is no such trace".
+        var after = Availability;
+        bool loading  = state == QueryAvailability.Loading  || after == QueryAvailability.Loading;
+        bool degraded = state == QueryAvailability.Degraded || after == QueryAvailability.Degraded;
+        if (spans.Count == 0 && (loading || degraded))
+            return ToolResult.Refused(RefusalKind.Unavailable,
+                (loading && degraded ? "The trace store was still reading what it holds on disk, and could not read a part of it"
+                 : loading           ? "The trace store was still reading what it holds on disk"
+                 :                     "The trace store could not read a part of what it holds on disk") +
+                ", and no span of this trace that this profile sees was in what it read. Whether the trace is there is not known" +
+                (loading ? ": call again once the store has read what it holds." : ": it may lie in the part the store could not read."));
 
         // A trace none of whose spans the profile sees is, to the profile, one that does not exist.
         if (spans.Count == 0)
@@ -1250,6 +1425,7 @@ internal sealed class TraceTools
         if (!TimeWindow.TryResolve(call.Str("from"), call.Str("to"), call.Now, call.MaxWindow, TimeWindow.Default,
                 out var from, out var to, out string? windowNote, out string? error))
             return ToolResult.Refused(RefusalKind.Input, error!);
+        if (CheckSpanTimes(from, to) is { } outOfRange) return outOfRange;
         if (CheckService(call, out string? service) is { } refused) return refused;
 
         var profile = call.Profile;
@@ -1446,11 +1622,16 @@ internal sealed class TraceTools
 /// page that cannot move past an instant is asked again larger, up to 1 000 traces
 /// (TraceTools.MaxPage), then over a narrower band, down to a millisecond, and a millisecond that
 /// holds more stops the search, saying so. With it, whether a page so far passed over part of the
-/// window or met a part it could not read, and whether an answer so far named traces it does not
+/// window or met a part it could not read, and whether an answer so far named traces it may not
 /// hold, each said once more by every later call, so that an answer never claims "end of results"
 /// over a window it did not read without a word. Every trace placed above the nanosecond was sent,
-/// or named, and none placed below it. And the window the search reads, with the instant its
-/// relative times were resolved against (<see cref="Frame"/>): a call that goes on reads the same.
+/// named, or said to be passed over — a part of the window a page passed over (flag 1) —, and
+/// none placed below it. And the window the search reads, with the instant its relative times were
+/// resolved against (<see cref="Frame"/>): a call that goes on reads the same; and the print of
+/// the filter and the service it searches with (<see cref="Print"/>): a call that goes on with
+/// others is refused. Its parts, after <c>t1.</c> and split by dots: the nanosecond, the flags
+/// (1 passed over, 2 unreadable, 4 named), the last trace id or nothing, the instant and the two
+/// ends of the window in Unix milliseconds — each one a span's time can hold —, and the print.
 ///
 /// <para>A page's floor is where its scan stopped — the start of the last span it read, or the top of
 /// a stored file it did not open or could not read, no higher than the page's top —, the cut the
@@ -1493,23 +1674,25 @@ internal static class TraceCursor
 
     /// <summary>
     /// Where a call goes on from, and what the calls before it said that every later answer says
-    /// again: a part passed over, a part unreadable, traces named that no answer holds.
+    /// again: a part passed over, a part unreadable, traces named that no answer may hold; the
+    /// window it reads, and the print of the filter and the service it searched with.
     /// </summary>
-    internal readonly record struct Position(long? Nano, string? Last, bool Skipped, bool Unreadable, bool Missing, Frame? Frame);
+    internal readonly record struct Position(
+        long? Nano, string? Last, bool Skipped, bool Unreadable, bool Missing, Frame? Frame, string? Print);
 
-    public static readonly Position Start = new(null, null, false, false, false, null);
+    public static readonly Position Start = new(null, null, false, false, false, null, null);
 
     /// <summary>Of two traces, the one a search sends first: the higher place, and of one place the higher trace id.</summary>
     public static bool Before(TraceTools.Hit a, TraceTools.Hit b) =>
         a.Place != b.Place ? a.Place > b.Place : string.CompareOrdinal(a.Row.TraceId, b.Row.TraceId) > 0;
 
-    public static string Format(Mark mark, bool skipped, bool unreadable, bool missing, Frame frame)
+    public static string Format(Mark mark, bool skipped, bool unreadable, bool missing, Frame frame, string print)
     {
         int flags = (skipped ? 1 : 0) | (unreadable ? 2 : 0) | (missing ? 4 : 0);
         return string.Join('.',
             Prefix + mark.Nano.ToString(CultureInfo.InvariantCulture), flags.ToString(CultureInfo.InvariantCulture), mark.Last ?? "",
             frame.AnchorMs.ToString(CultureInfo.InvariantCulture), frame.FromMs.ToString(CultureInfo.InvariantCulture),
-            frame.ToMs.ToString(CultureInfo.InvariantCulture));
+            frame.ToMs.ToString(CultureInfo.InvariantCulture), print);
     }
 
     public static bool TryParse(string text, out Position position)
@@ -1517,11 +1700,12 @@ internal static class TraceCursor
         position = Start;
         if (!text.StartsWith(Prefix, StringComparison.Ordinal)) return false;
         string[] parts = text[Prefix.Length..].Split('.');
-        if (parts.Length != 6
+        if (parts.Length != 7
             || !long.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long nano)
             || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int flags) || flags is < 0 or > 7
             || !TryParseMs(parts[3], out long anchorMs) || !TryParseMs(parts[4], out long fromMs) || !TryParseMs(parts[5], out long toMs)
-            || fromMs > toMs)
+            || fromMs > toMs
+            || parts[6].Length != PrintLength || parts[6].AsSpan().ContainsAnyExcept("0123456789abcdef"))
             return false;
 
         string? last = null;
@@ -1530,12 +1714,35 @@ internal static class TraceCursor
             if (parts[2].Length != 32 || !TraceId.TryParseHex(parts[2], out _)) return false;
             last = parts[2].ToLowerInvariant();
         }
-        position = new Position(nano, last, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, new Frame(anchorMs, fromMs, toMs));
+        position = new Position(nano, last, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0,
+            new Frame(anchorMs, fromMs, toMs), parts[6]);
         return true;
     }
 
-    /// <summary>An instant a <see cref="DateTimeOffset"/> can hold, in Unix milliseconds: no window is resolved against one it cannot.</summary>
+    /// <summary>
+    /// An instant a span's time can be compared with, in Unix milliseconds (<see cref="TraceTools.InSpanTime"/>):
+    /// no window is read, and no time resolved, against one it cannot.
+    /// </summary>
     private static bool TryParseMs(string text, out long ms) =>
-        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out ms)
-        && ms >= DateTimeOffset.MinValue.ToUnixTimeMilliseconds() && ms <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out ms) && TraceTools.InSpanTime(ms);
+
+    private const int PrintLength = 8;
+
+    /// <summary>
+    /// The print of what a search searches with: the filter as the server reads it — trimmed, in
+    /// its braces — and the service the call narrowed it to, as eight hex digits. A cursor carries
+    /// the print of its search, and a call that goes on from it with another filter or service is
+    /// refused: the traces above the cursor are, for that search, other ones, and none of them was
+    /// read. A filter that differs only in its spacing has another print too.
+    /// </summary>
+    public static string Print(string? filter, string? service)
+    {
+        string text = string.IsNullOrWhiteSpace(filter) ? "" : filter.Trim();
+        if (text.Length > 0 && !text.StartsWith('{')) text = string.Concat("{ ", text, " }");
+        uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
+        foreach (char c in text) hash = (hash ^ c) * 16777619;
+        hash = (hash ^ '\n') * 16777619;
+        foreach (char c in service?.Trim().ToLowerInvariant() ?? "") hash = (hash ^ c) * 16777619;
+        return hash.ToString("x8", CultureInfo.InvariantCulture);
+    }
 }

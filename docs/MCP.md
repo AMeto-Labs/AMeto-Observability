@@ -258,18 +258,24 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   page reached waits for the page that reaches it. The cursor is where the last answer stopped:
   the instant the search reached — where the last row it sent stands or, when a page was done,
   where that page stopped — and the last trace it sent at that instant: the traces of one instant
-  go out by trace id. It also holds the window the search reads: a call that goes on from it and
-  names neither end of a window reads that one, and a call that names an end resolves its relative
-  times, and the default window, against the instant the search's first call was made — so the
-  call the `more:` line asks for, with the cursor and the first call's arguments or none, reads
-  the same window, and a trace that falls off the bottom of the last hour between two calls still
-  comes. Either window is held to the widest the profile may ask for. A call that passes a cursor
-  with a window of its own goes on over that one and says so: one that only ends earlier, as the
-  note of a stop advises, loses nothing and repeats nothing; any other may leave a trace out where
-  the two windows differ, or send one again. Within one window no trace is sent twice or left out
-  without a word, unless a read by id leaves out spans of a trace that the scan did not meet (see
-  the next point). A page is asked up to the millisecond above the cursor, over the window under
-  it. One that cannot move past an instant —
+  go out by trace id. It also holds the window the search reads: a call that goes on from it reads
+  that window at an end it does not name, and resolves an end it names — a relative time, and the
+  default window too — against the instant the search's first call was made — so the call the
+  `more:` line asks for, with the cursor and the first call's arguments or none, reads the same
+  window, and a trace that falls off the bottom of the last hour between two calls still comes.
+  Either window is held to the widest the profile may ask for. A call that passes a cursor with a
+  window of its own goes on over that one and says so: one that only ends earlier — `to` alone, as
+  the note of a stop advises — loses nothing and repeats nothing; any other may leave a trace out
+  where the two windows differ, or send one again. And it holds a print of the filter and the
+  service the search was made with: a call that passes the cursor with another filter or service —
+  the same filter spelled with other spaces too — is refused, since the traces above the cursor
+  would be other ones, none of them read. Within one window no trace is sent twice, and none is
+  left out without a word, but for two cases: a read by id that leaves out spans of a trace in a
+  way the search cannot see (see the next point), and a span written while the search goes on that
+  moves a trace already sent under the cursor — it comes again in a later call (below). A window,
+  or a cursor, that reaches past 2262-04-11 or before 1677-09-21 is refused: a span's time is a
+  count of nanoseconds since 1970, and no other instant can be told. A page is asked up to the
+  millisecond above the cursor, over the window under it. One that cannot move past an instant —
   more traces start there, with the rest of its millisecond, than the page keeps (50 to 200 at
   first, by `limit`), or more spans than its scan reads, ten a trace: the spans of the service the
   search is narrowed to, else of every service, whether they match or not — is asked again four
@@ -327,22 +333,36 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   of very many spans can take much of a call's time budget: a call whose time ran out in such a read
   before it moved at all — no row sent, no page done — names the trace, and `traces_get` reads it
   alone, with a call's whole budget; a call that moved hands on its cursor. A stored file the read
-  cannot open leaves its spans out without a word from the store, but a read that leaves out a span
-  the page met is known to be short: it returns fewer of the trace's matches than the page
-  counted, or places the trace above where the page met it. Such a trace stands no higher than
-  where the page met it — the lowest start of the page's rows up to its own. Placed under the
-  cursor, it is sent, and the answer names it as read short: its row may hold fewer spans and
-  services than the trace has, stand out of order, and be one an earlier call sent higher, and once
-  the file reads it may come again, lower. Placed at or above the cursor — the page of a call that
-  goes on met it among other rows than the call before did — whether an earlier call sent it is
-  not known, and it is not sent: at a cursor that does not move up it would come in every call. The
-  answer names it instead, as it names a trace whose read returned none of its matches in the
-  window: the first five trace ids, and how many more, each the profile's to read with `traces_get`,
-  which may read it whole once the file reads; every later answer of the search says that an
-  earlier one named traces it does not hold. A read that leaves out only spans the page did not
-  meet is not known to be short: the row is made of the rest without a word, and the trace may
-  stand higher than it should — at or above the cursor, taken as sent. The store does not yet say
-  whether a read was whole.
+  cannot open leaves its spans out without a word from the store, and so does a store that changed
+  between the scan and the read — a merge, or retention. A read is held to what the page met of
+  the trace: the span the page's row is of, as many matches where the page's lay — from that span's
+  start to the page's top, or anywhere in the band the page read when the row is of the trace's
+  root, for the scan also hands over spans from under where it stopped —, and none placing the
+  trace above where the page met it. A read short of any of them is known to be short. Such a trace
+  stands no higher than where the page met it — the lowest start of the page's rows up to its own.
+  A trace a page read and did not send — placed under where the page stopped, or short — is read
+  again by a later page of the call that meets it lower, and that read is held to what every earlier
+  page that read the trace met as well: a span such a page met may lie above what the later one
+  reads, and the row is said to be short unless the read returns it. Placed under the cursor, a
+  trace read short is sent, and the answer
+  names it as read short: its row may hold fewer spans and services than the trace has, stand out
+  of order, and be one an earlier call sent higher, and once the file reads it may come again,
+  lower. Placed at or above the cursor — the page of a call that goes on met it among other rows
+  than the call before did — whether an earlier call sent it is not known, and it is not sent: at a
+  cursor that does not move up it would come in every call. The answer names it instead, as one
+  that may not be in the search's results, and it names a trace whose read returned none of its
+  matches in the window as not in them — the first five trace ids of each, and how many more, each
+  the profile's to read with `traces_get`, which may read it whole once the file reads. The trace
+  the cursor itself names, the last row an earlier answer sent, is not named: it was sent. Every
+  later answer of the search says that an earlier one named traces that may be missing from its
+  results. Not known to be short: a read that leaves out only spans no page met — the row is made
+  of the rest without a word, and the trace may stand higher than it should, at or above the
+  cursor, taken as sent —; for a row of the trace's root, one that leaves out a span the page met
+  other than the root while the trace holds as many matches in the band that the page did not
+  meet; one that leaves out a span the page met, other than the one its row is of, while matches
+  of the trace written since the scan, where the page's lay, make up for it, none placing the trace
+  above where the page met it; and one whose loss only a page of an earlier call met. The store
+  does not yet say whether a read was whole.
 - **`traces_overview`** adds up the totals the trace store keeps with each stored segment, so a
   segment that overlaps the window is counted whole: the counts by service and of the calls
   between services may hold spans from outside the window, and the answer says so. How far
@@ -362,7 +382,9 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   `all` every span's in order; with `none` no span's. A tree cut by the budget says how many spans
   it left out and how many of those failed; `span` shows any one of them with all of its
   attributes. It reads up to 10 000 spans of one trace. A call whose time ran out before it read
-  the trace, or the span asked for, says so (`Timed out`), and not that there is no such trace.
+  the trace, or the span asked for, says so (`Timed out`), and not that there is no such trace;
+  so does one that found no span of it while the store was not whole — still reading its disk, or
+  unable to read a part of it —: it says the trace was not in what the store read (`unavailable`).
 - **`traces_fields`** reads up to the 1 000 most recent spans of the window the profile sees and
   lists the 60 most frequent attributes. Out of time, it lists what the spans read until then hold,
   says so, and is recorded as `Timed out`.
@@ -834,10 +856,11 @@ stops the search too, while the fault lasts, and the answer does not tell it fro
 millisecond: it names both. A stop costs a call up to 15 pages in an hour's window and 19 in a
 week's, most of them 10 000 spans, and each call that goes on and meets it pays that again.
 
-A trace search reads each trace it meets by id. A read that leaves out spans the scan met — a
-stored file it could not open — is said: the row is named as read short, or, when it cannot be
-sent, the trace is named by id. One that leaves out only spans the scan did not meet is not, until
-the store says whether a read was whole.
+A trace search reads each trace it meets by id. A read that leaves out a span the scan met — a
+stored file it could not open, or a store that changed between the scan and the read — is said,
+but for the few cases [Trace tools](#trace-tools) names: the row is named as read short, or, when
+it cannot be sent, the trace is named by id. One that leaves out only spans the scan did not meet
+is not, until the store says whether a read was whole.
 
 ## The record of calls
 

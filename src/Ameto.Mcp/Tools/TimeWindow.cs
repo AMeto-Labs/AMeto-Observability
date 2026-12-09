@@ -21,11 +21,22 @@ internal static class TimeWindow
     /// </summary>
     public static bool TryResolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error) =>
+        TryResolve(from, to, now, max, defaultSpan, fromDefault: null, toDefault: null, out fromUtc, out toUtc, out note, out error);
+
+    /// <summary>
+    /// The same, with the ends a call does not name taken from a window it goes on in
+    /// (<paramref name="fromDefault"/>, <paramref name="toDefault"/>) — a trace search's cursor
+    /// carries the one it was handed on in — before the default window.
+    /// </summary>
+    public static bool TryResolve(
+        string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         try
         {
-            return Resolve(from, to, now, max, defaultSpan, out fromUtc, out toUtc, out note, out error);
+            return Resolve(from, to, now, max, defaultSpan, fromDefault, toDefault, out fromUtc, out toUtc, out note, out error);
         }
         catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException)
         {
@@ -40,6 +51,7 @@ internal static class TimeWindow
 
     private static bool Resolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         fromUtc = toUtc = default;
@@ -50,18 +62,23 @@ internal static class TimeWindow
             error = $"'to' is not a time: '{Clip(to)}'. Use an ISO-8601 timestamp, 'now', or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        toUtc = parsedTo ?? now;
+        toUtc = parsedTo ?? toDefault ?? now;
 
         if (!TryParseInstant(from, now, out var parsedFrom))
         {
             error = $"'from' is not a time: '{Clip(from)}'. Use an ISO-8601 timestamp or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        fromUtc = parsedFrom ?? toUtc - (defaultSpan < max ? defaultSpan : max);
+        fromUtc = parsedFrom ?? fromDefault ?? toUtc - (defaultSpan < max ? defaultSpan : max);
 
         if (fromUtc > toUtc)
         {
-            error = "'from' is later than 'to'.";
+            // An end the call did not name came from the window it goes on in: say which.
+            error = parsedFrom is null && fromDefault is not null
+                ? $"'to' is earlier than the start of the window the cursor was handed on in, {Stamp(fromUtc)} UTC. Pass 'from' as well, or a later 'to'."
+                : parsedTo is null && toDefault is not null
+                    ? $"'from' is later than the end of the window the cursor was handed on in, {Stamp(toUtc)} UTC. Pass 'to' as well, or an earlier 'from'."
+                    : "'from' is later than 'to'.";
             return false;
         }
         Hold(ref fromUtc, toUtc, max, out note);
@@ -123,6 +140,9 @@ internal static class TimeWindow
         value = parsed.ToUniversalTime();
         return true;
     }
+
+    private static string Stamp(DateTimeOffset instant) =>
+        instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     /// <summary>An argument as a refusal quotes it: its beginning, when it is long.</summary>
     private static string Clip(string? raw) =>
