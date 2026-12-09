@@ -358,7 +358,7 @@ internal sealed class TraceIndexBackfillWorker(
     /// it was, and the tick that follows reckons it again (<see cref="IdleWait"/>). That work comes from a
     /// query, not from a restart, and a read meanwhile answers "unreadable" for it.</item>
     /// <item>While the cold scan is still running, its end: it can defer a segment at any moment, due for
-    /// its first retry ten seconds later. The worker used to sleep Quiet whenever nothing was deferred
+    /// its first retry ten seconds after the scan ends. The worker used to sleep Quiet whenever nothing was deferred
     /// YET: on a data directory whose scan outlasted the start delay, a file deferred a second after the
     /// first tick waited five minutes for a retry documented as coming within ten seconds.</item>
     /// </list>

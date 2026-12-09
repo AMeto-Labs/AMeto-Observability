@@ -1537,6 +1537,36 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// THE FIRST WAIT STARTS WHEN THE SCAN ENDS (#183 round 4). A scan defers a held file first and runs
+    /// on for a minute after it — a slow share. Stamped from that deferral, the file was due before the
+    /// load had ended, and the first pass opened it at once; now it is due ten seconds after the scan's
+    /// end, and a pass before that opens nothing.
+    /// </summary>
+    [Fact]
+    public void A_file_the_scan_deferred_is_first_due_ten_seconds_after_the_scan_ends()
+    {
+        string dir   = Dir("first-wait");
+        var    files = WriteSegments(dir, 3);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(files[0]);
+        reads.OnOpen = (_, path) => { if (path == files[2]) clock.Advance(60_000); };   // the scan runs on a minute
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+        reads.OnOpen = null;
+
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        reads.ResetCount();
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                    // not due yet: nothing opened
+        clock.Advance(10_000);
+        reads.ReleaseAll();
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+    }
+
+    /// <summary>
     /// A SCAN THAT FAILED AS A WHOLE HOLDS DEGRADED, whatever a retry reads later. The scan deferred a
     /// held file and then failed — late, after its listing — so the segments it read were never
     /// published. The retry that reads the held file joins it; the store stays Degraded until a

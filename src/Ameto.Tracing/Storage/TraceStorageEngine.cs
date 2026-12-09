@@ -3184,6 +3184,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         var  sw          = System.Diagnostics.Stopwatch.StartNew();
         var  loaded      = new List<SpanSegmentInfo>();
         long? cohortDueMs = null;                // see DeferColdSegment's call below
+        List<DeferredColdSegment>? deferred = null;   // what this scan defers: due again from its end
         // The unreadable ranges this listing records are rebuilt ONCE, when it ends — before the
         // publish below and before the load completes (UnreadableRegionLog.Batch): a volume gone
         // mid-listing records every file after it, and a rebuild per file is quadratic in them.
@@ -3285,10 +3286,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                       + "serves it: its own flush published it before the listing", file);
                     continue;
                 }
-                // ONE DUE TIME FOR EVERY FILE THIS SCAN DEFERS: ten seconds after the first. Each with
-                // its own, the listing's order — oldest window first — became the first pass's, the
-                // reverse of what a pass means to open first (RetryDeferredColdSegmentsCore).
-                DeferColdSegment(file, last, cohortDueMs ??= NowMs() + DeferredRetryDelayMs(0));
+                // ONE DUE TIME FOR EVERY FILE THIS SCAN DEFERS. Each with its own, the listing's order —
+                // oldest window first — became the first pass's, the reverse of what a pass means to open
+                // first (RetryDeferredColdSegmentsCore). Ten seconds after the first deferral for now: the
+                // scan's end stamps them all again, below.
+                (deferred ??= []).Add(DeferColdSegment(file, last, cohortDueMs ??= NowMs() + DeferredRetryDelayMs(0)));
                 continue;
             }
             catch (Exception ex)
@@ -3326,6 +3328,19 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         foreach (var s in added)
             if (s.SegmentId == 0)
                 lock (_unnamedSegments) _unnamedSegments.Add(s.FilePath);
+
+        // THE FIRST WAIT STARTS WHEN THE SCAN ENDS (#183 round 4): ten seconds from now, for every file
+        // it deferred. Stamped from the first deferral, a file deferred late in a long scan — a slow
+        // share, thousands of files — was due before the load had ended, and the first pass opened it at
+        // once, without the pause that gives whatever held it time to let go; failing again, it waited
+        // twenty seconds more. No retry runs before the load ends (RetryDeferredColdSegments), so nothing
+        // has looked at them yet. A scan that throws after a deferral keeps the first stamp.
+        if (deferred is not null)
+        {
+            long due = NowMs() + DeferredRetryDelayMs(0);
+            lock (_deferredGate)
+                foreach (var d in deferred) d.DueMs = due;
+        }
 
         _logger.LogInformation("Loaded {Count} cold span segments in {Ms} ms",
             _coldSegments.Length, sw.ElapsedMilliseconds);
@@ -3644,10 +3659,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// The scan's verdict on a segment it could not open, for a reason that is not its bytes. See
-    /// <see cref="DeferredColdSegment"/>. <paramref name="dueMs"/> is the scan's, one for every file it
-    /// defers (<see cref="ScanColdSegments"/>).
+    /// <see cref="DeferredColdSegment"/>, which it returns. <paramref name="dueMs"/> is the scan's, one
+    /// for every file it defers, and stamped again for all of them when it ends (<see cref="ScanColdSegments"/>).
     /// </summary>
-    private void DeferColdSegment(string file, Exception last, long dueMs)
+    private DeferredColdSegment DeferColdSegment(string file, Exception last, long dueMs)
     {
         // The range BEFORE the queue entry: a retry can only ever remove a range that is there.
         // A file whose window nothing names is every window — recorded BY PATH all the same, not as
@@ -3659,9 +3674,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         // Degraded (#94) while it waits: the store says its load is unfinished and the alert evaluator
         // skips it — until a retry has read the file and published it (see _coldScanShort).
+        var deferred = new DeferredColdSegment(file, ranged, minNano, maxNano, dueMs);
         lock (_deferredGate)
         {
-            _deferredCold.Add(new DeferredColdSegment(file, ranged, minNano, maxNano, dueMs));
+            _deferredCold.Add(deferred);
             PublishColdScanShortLocked();
         }
 
@@ -3690,6 +3706,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "Ameto:Alerts:EvaluateOnDegradedStore is set). If the retries never read it, or a restart "
               + "names the same file again, the failure is not transient — check the file's permissions "
               + "and its volume, or move it aside and restart the service", file);
+        return deferred;
     }
 
     /// <summary>
