@@ -1240,12 +1240,14 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// A LOOK THAT COULD NOT BE HAD SETTLES NOTHING. Damage seen, but the file system would not say the
-    /// file's size and last write: nothing for the next look to agree with, however often it happens —
-    /// the file stays on the queue, and two looks that can be compared are needed after it.
+    /// A LOOK THE FILE SYSTEM WOULD NOT GIVE IS A FAILURE, AND SETTLES NOTHING (#183 round 4). Damage
+    /// seen, but the file system would not be asked about the file: nothing for the next look to agree
+    /// with. Taken as a first look, it came round every ten seconds for ever — the store Degraded all the
+    /// while — for a file whose metadata never reads. A failure: the wait doubles each time, the file
+    /// stays on the queue, and two looks that can be compared are needed after it.
     /// </summary>
     [Fact]
-    public void A_look_whose_size_and_last_write_could_not_be_had_settles_nothing()
+    public void A_look_the_file_system_would_not_give_is_a_failure_and_settles_nothing()
     {
         string dir  = Dir("look-unknown");
         string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
@@ -1258,22 +1260,101 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         reads.ReleaseAll();
         CorruptFooter(busy);
-        e._lookAtDeferredForTest = _ => null;
-        for (int i = 0; i < 3; i++)
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try
         {
-            clock.Advance(10_000);
-            e.RetryDeferredColdSegments();
-            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            foreach (int seconds in new[] { 20, 40, 80 })
+            {
+                clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                e.RetryDeferredColdSegments();
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+                Assert.Equal(TimeSpan.FromSeconds(seconds), e.NextDeferredRetryIn());   // a failure's wait
+            }
         }
+        finally { FileRefusal.ForTest.Value = null; }
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
 
-        e._lookAtDeferredForTest = null;
-        clock.Advance(10_000);
+        clock.Advance(80_000);
         e.RetryDeferredColdSegments();                                   // the first look that can be compared
         Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
         clock.Advance(10_000);
         e.RetryDeferredColdSegments();
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+    }
+
+    /// <summary>
+    /// LOOKS OF TWO KINDS DO NOT AGREE (#183 round 4). Damage and then no file, or no file and then
+    /// damage, is a file somebody is moving or writing: the second look starts the count again, and only
+    /// a third that agrees with it settles. And a read that found damage, followed by a look at the file
+    /// that finds it gone, is no "no file" look: the read had the file open a moment before. Taken as one,
+    /// it confirmed the "no file" before it, and the file was settled as gone; it is no look, a failure.
+    /// </summary>
+    [Theory]
+    [InlineData("damage, then no file")]
+    [InlineData("no file, then damage")]
+    [InlineData("no file, then damage gone by its look")]
+    public void Looks_of_two_kinds_do_not_agree(string order)
+    {
+        string dir  = Dir("kinds-" + order.Replace(", ", "-").Replace(' ', '-'));
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);
+        string away = Path.Combine(Dir("kinds-away-" + order.Replace(", ", "-").Replace(' ', '-')), Path.GetFileName(busy));
+
+        var lines = new Lines();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, new Clock(), lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        bool Gone() => lines.All.Any(l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        bool Damaged() => lines.All.Any(l => l.Level == MsLogLevel.Error && l.Message.Contains("its bytes are damaged", StringComparison.Ordinal));
+        void NotFound() => reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("moved out", path); };
+
+        if (order == "damage, then no file")
+        {
+            e.RetryDeferredColdSegmentsForTest();                        // damage
+            File.Move(busy, away);
+            e.RetryDeferredColdSegmentsForTest();                        // no file: not the same
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.False(Gone());
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            e.RetryDeferredColdSegmentsForTest();                        // no file again: settled
+            Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+            Assert.True(Gone());
+            return;
+        }
+
+        NotFound();
+        e.RetryDeferredColdSegmentsForTest();                            // no file
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        if (order == "no file, then damage")
+        {
+            reads.OnOpen = null;
+            e.RetryDeferredColdSegmentsForTest();                        // damage: not the same
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.False(Damaged());
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            e.RetryDeferredColdSegmentsForTest();                        // damage again, unchanged: settled
+            Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+            Assert.True(Damaged());
+            Assert.False(Gone());
+            return;
+        }
+
+        reads.OnOpen = (_, path) =>
+        {
+            if (path != busy) return;
+            File.Move(busy, away);                                       // gone between the read and its look
+            throw new InvalidDataException("damaged");
+        };
+        e.RetryDeferredColdSegmentsForTest();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // no look: not a second "no file"
+        Assert.False(Gone());
+        Assert.Equal(TimeSpan.FromSeconds(20), e.NextDeferredRetryIn()); // a failure's wait
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
     }
 
     /// <summary>

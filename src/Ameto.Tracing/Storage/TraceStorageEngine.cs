@@ -3512,15 +3512,17 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         public static DeferredLook NoFile => new(true, 0, 0);
 
         /// <summary>
-        /// The file as the file system describes it now: <see cref="NoFile"/> when it says the file is not
-        /// there (<see cref="FileLook.Of"/>), its length and last-write time when it is — or null when it
-        /// could not be asked, which compares with nothing.
+        /// The file as the file system describes it now, after a read found its bytes damaged: its length
+        /// and last-write time — or null, which is no look (<see cref="MeetDeferredLook"/>), when it could not
+        /// be asked (<see cref="FileLook.Of"/>), and when it says the file is NOT there: the read had it open
+        /// a moment ago, so it went between the two. Taken as "no file", that look confirmed a "no file"
+        /// before it, though the open in between had found the file there (#183 round 4).
         /// </summary>
         public static DeferredLook? Of(string path)
         {
             switch (FileLook.Of(path))
             {
-                case FilePresence.Gone: return NoFile;
+                case FilePresence.Gone: return null;
                 case FilePresence.Unknown: return null;
             }
             try
@@ -3625,13 +3627,6 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>Test hook: a retry pass with every deferred segment due, whatever its backoff says; how many joined.</summary>
     internal int RetryDeferredColdSegmentsForTest() => RetryDeferredColdSegments(everyOne: true).Joined;
-
-    /// <summary>
-    /// Test seam: what the file system says of a deferred file a retry has just found damaged — its
-    /// length and last write, or null for "could not say" — in place of <see cref="DeferredLook.Of"/>,
-    /// which says null only when the file system refuses to be asked. Null in production.
-    /// </summary>
-    internal Func<string, DeferredLook?>? _lookAtDeferredForTest;
 
     /// <summary>
     /// Test seam: called by a retry pass on its own thread after the deferred segments it read are
@@ -3816,7 +3811,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // DAMAGE — by this look, at a file somebody held moments ago: a restore or a copy still
                 // writing it shows a header with no end. What the file system says of it now (its
                 // length, its last write) is what the second look compares; see MeetDeferredLook.
-                MeetDeferredLook(d, _lookAtDeferredForTest is { } lookAt ? lookAt(file) : DeferredLook.Of(file), ex);
+                MeetDeferredLook(d, DeferredLook.Of(file), ex);
                 inARow = 0; answered = true;
             }
             catch (Exception ex)
@@ -3890,8 +3885,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// A look at a deferred file that saw what no retry reads: no file, or damage (<paramref name="look"/>
-    /// is then the file's length and last-write time; null when the file system could not say them).
-    /// Settled only when the look before it saw THE SAME; otherwise kept on the queue — the store stays
+    /// is then the file's length and last-write time). Null is no look — the file system would not say
+    /// them, or said the file had gone since the read (<see cref="DeferredLook.Of"/>) — and a failure
+    /// (<see cref="RescheduleDeferred"/>). Settled only when the look before it saw THE SAME; otherwise kept on the queue — the store stays
     /// Degraded — and looked at again after the first pause, ten seconds, whatever its failures had grown
     /// the backoff to.
     ///
@@ -3910,11 +3906,22 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     private void MeetDeferredLook(DeferredColdSegment d, DeferredLook? look, Exception ex)
     {
+        if (look is null)
+        {
+            // NO LOOK (#183 round 4): the file system would not say the file's size and last write, or
+            // that it is there at all, so there is nothing for the next look to agree with. Taken as a
+            // first look, it came round every ten seconds for ever for a damaged file whose metadata never
+            // reads, the store Degraded all the while. A failure, with the failure's growing pause; what
+            // an earlier look saw is forgotten.
+            RescheduleDeferred(d, ex);
+            return;
+        }
+
         bool confirmed;
         long now = NowMs();
         lock (_deferredGate)
         {
-            confirmed = look is not null && d.Seen == look;
+            confirmed = d.Seen == look;
             if (!confirmed)
             {
                 // Answered: the file is not on a volume that stays away, so its failures start again.
