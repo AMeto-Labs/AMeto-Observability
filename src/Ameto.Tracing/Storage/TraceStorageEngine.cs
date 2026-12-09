@@ -3898,9 +3898,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// A look at a deferred file that saw what no retry reads: no file, or damage (<paramref name="look"/>
     /// is then the file's length and last-write time). Null is no look — the file system would not say
     /// them, or said the file had gone since the read (<see cref="DeferredLook.Of"/>) — and a failure
-    /// (<see cref="RescheduleDeferred"/>). Settled only when the look before it saw THE SAME; otherwise kept on the queue — the store stays
-    /// Degraded — and looked at again after the first pause, ten seconds, whatever its failures had grown
-    /// the backoff to.
+    /// (<see cref="RescheduleDeferred"/>). Settled only when the look before it saw THE SAME; otherwise
+    /// kept on the queue — the store stays Degraded — and looked at again after the first pause, ten
+    /// seconds, whatever its failures had grown the backoff to.
     ///
     /// <para><b>ONE LOOK IS NOT A VERDICT.</b> The file was held by somebody until moments ago. On Linux,
     /// where nothing is locked, a restore or a copy still writing it shows a header with no end, which the
@@ -4335,7 +4335,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <summary>Test hook: the paths queued for adoption.</summary>
     internal string[] UnnamedSegmentsForTest { get { lock (_unnamedSegments) return [.. _unnamedSegments]; } }
 
-    /// <summary>Test hook: queues <paramref name="path"/> for adoption, as a flush whose registration failed queues its segment.</summary>
+    /// <summary>
+    /// Test hook: queues <paramref name="path"/> for adoption, as a flush whose registration failed
+    /// queues its segment.
+    /// </summary>
     internal void QueueForAdoptionForTest(string path)
     {
         lock (_unnamedSegments) _unnamedSegments.Add(path);
