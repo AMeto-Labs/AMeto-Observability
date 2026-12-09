@@ -570,7 +570,8 @@ public sealed partial class TraceWindowStatsTests
 
         var warning = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
         Assert.Contains("the segment file has changed since its sidecar was written, and is probably damaged", warning.Message);
-        Assert.Contains("The sidecar is kept and not rebuilt before the server restarts", warning.Message);
+        Assert.Contains("The sidecar is kept and never rebuilt from this segment", warning.Message);
+        Assert.Contains("Said once per process", warning.Message);
         Assert.Contains("a merge of this segment carries its spans as they now read into the new segment", warning.Message);
 
         Assert.True(e.RebuildNextStatsSidecar());
@@ -737,6 +738,53 @@ public sealed partial class TraceWindowStatsTests
         Assert.Equal(sidecar, File.ReadAllBytes(StatsOf(trc)));              // the one put back, kept
         Assert.Equal(0, e.StatsRebuildQueuedForTest);
         Assert.Single(log.Entries, x => x.Message.Contains("has changed since its sidecar was written"));
+    }
+
+    /// <summary>
+    /// A SETTLE THAT A REBUILD BEAT TO THE GATE SAYS WHICH SIDECAR IS IN PLACE (#189). The sidecar of a
+    /// segment queued for one is put back by hand, and the segment's <c>.trc</c> has changed in its last
+    /// block since that sidecar was written. A read cuts the first block, which agrees, and the last,
+    /// which does not; between the two the rebuild runs and puts a sidecar written from the changed spans
+    /// in place. The read's verdict settles the segment all the same, and its Warning says that a rebuild
+    /// took the sidecar's place under the read and is read as exact — not that the sidecar is kept.
+    /// </summary>
+    [Fact]
+    public async Task A_settle_a_rebuild_beat_to_the_gate_says_the_rebuilt_sidecar_is_in_place()
+    {
+        var    all     = Corpus(12_000);
+        var    other   = Corpus(12_000, status: i => i == 11_000 || i % 7 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        string dir     = Dir("settled-after-rebuild");
+        string trc     = SpanWriter.Write(dir, all).FilePath;
+        string swap    = SpanWriter.Write(Dir("settled-after-rebuild-other"), other).FilePath;
+        byte[] sidecar = File.ReadAllBytes(StatsOf(trc));
+        File.Delete(StatsOf(trc));
+        File.Copy(swap, trc, overwrite: true);
+
+        var log = new Captured<TraceStorageEngine>();
+        var e   = Open(dir, logger: log);
+        var w   = W(1_000, 10_000);
+        Assert.True((await Read(e, w)).Unreadable);                          // missing: queued
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+        File.WriteAllBytes(StatsOf(trc), sidecar);                           // put back by hand while it waits
+
+        bool rebuilt = false;
+        _onBlockRead = () =>
+        {
+            if (rebuilt) return;
+            rebuilt = e.RebuildNextStatsSidecar();                           // between the read's two cut blocks
+        };
+        TraceStatsRead read;
+        try     { read = await Read(e, w); }
+        finally { _onBlockRead = null; }
+
+        Assert.True(rebuilt);
+        Assert.True(read.Unreadable);
+        Assert.NotEqual(sidecar, File.ReadAllBytes(StatsOf(trc)));           // the rebuild's, from the changed spans
+        Assert.Single(log.Entries, x => x.Message.StartsWith("Rebuilt the span statistics sidecar", StringComparison.Ordinal));
+        var settle = Assert.Single(log.Entries, x => x.Level >= LogLevel.Warning);
+        Assert.Contains("A rebuild put a new sidecar in its place while the read ran", settle.Message);
+        Assert.DoesNotContain("The sidecar is kept", settle.Message);
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
     }
 
     /// <summary>

@@ -163,7 +163,7 @@ public sealed partial class TraceStorageEngine
                         QueueStatsRebuild(seg, StatsRebuildPriority.Missing, key.SidecarGeneration);
                         break;
                     case StatsSidecar.Condition.Disagrees:
-                        SettleChangedSegment(seg);
+                        SettleChangedSegment(seg, key.SidecarGeneration);
                         break;
                     case StatsSidecar.Condition.CountedWhole:
                         QueueStatsRebuild(seg, StatsRebuildPriority.CountedWhole, key.SidecarGeneration);
@@ -382,15 +382,18 @@ public sealed partial class TraceStorageEngine
     /// that the .trc changed, even if a rebuild replaced it under this read — which takes a sidecar
     /// put back by hand while its segment waited for one. That rebuild was written from the changed
     /// spans, and windows read it as exact: the limit of any rebuild over a damaged .trc until
-    /// segment blocks carry a checksum of their own.</para>
+    /// segment blocks carry a checksum of their own. The Warning says which: a rebuild published
+    /// after this read's snapshot (<paramref name="readGeneration"/> older than its
+    /// <see cref="StatsRebuild.PublishedAt"/>) is the one in place.</para>
     /// </summary>
-    private void SettleChangedSegment(SpanSegmentInfo seg)
+    private void SettleChangedSegment(SpanSegmentInfo seg, long readGeneration)
     {
-        bool tmpLeft;
+        bool tmpLeft, rebuiltUnder;
         lock (_statsRebuildGate)
         {
             var r = StatsRebuildLocked(seg.FilePath);
             if (r.Final) return;
+            rebuiltUnder = readGeneration < r.PublishedAt;
 
             // A rebuild under way is not put in place: PublishRebuiltSidecar asks for Final under this
             // gate before each rename, and nothing puts a Final entry back on the queue. One whose new
@@ -400,14 +403,27 @@ public sealed partial class TraceStorageEngine
             SettleFinalLocked(r);
         }
         if (tmpLeft) TryDeleteQuietly(StatsTmpOf(seg.FilePath));
+        if (rebuiltUnder)
+        {
+            _logger.LogWarning(
+                "The spans of a block a window edge cuts in {File} were not the ones its span statistics sidecar "
+              + "described, though that sidecar passed every check it carries: the segment file has changed since that "
+              + "sidecar was written, and is probably damaged. A rebuild put a new sidecar in its place while the read "
+              + "ran: written from the spans as they now read, it is read as exact, the limit of any rebuild over a "
+              + "damaged segment until segment blocks carry a checksum of their own. The segment is not rebuilt again. "
+              + "Said once per process",
+                seg.FilePath);
+            return;
+        }
         _logger.LogWarning(
             "The spans of a block a window edge cuts in {File} are not the ones its span statistics sidecar "
           + "describes, though the sidecar passes every check it carries: the segment file has changed since its "
           + "sidecar was written, and is probably damaged. That block is counted whole from the sidecar and said, "
-          + "and the window reported as unreadable, at every read until the segment is merged or expires. The "
-          + "sidecar is kept and not rebuilt before the server restarts: a rebuild would describe the changed spans "
-          + "and count them as exact. Until segment blocks carry a checksum of their own, a merge of this segment "
-          + "carries its spans as they now read into the new segment, whose new sidecar describes them",
+          + "and a window whose edge cuts it reported as unreadable, until the segment is merged or expires. The "
+          + "sidecar is kept and never rebuilt from this segment: a rebuild would describe the changed spans and "
+          + "count them as exact. Until segment blocks carry a checksum of their own, a merge of this segment "
+          + "carries its spans as they now read into the new segment, whose new sidecar describes them. Said once "
+          + "per process",
             seg.FilePath);
     }
 
