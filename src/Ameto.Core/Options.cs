@@ -638,12 +638,13 @@ public sealed class TracesOptions
     /// <see cref="DefaultCompactionMinAge"/>; <c>00:00:00</c> merges as soon as there is something to
     /// merge.
     ///
-    /// <para><b>WHY THERE IS AN AGE AT ALL.</b> Per-service latency, the error rate and every trace
-    /// alert rule are answered from each segment's <c>.stats</c> sidecar, which describes the WHOLE
-    /// segment: a window that touches a segment counts all of it. A flush covers a few minutes, so a
-    /// five-minute alert window is answered to within a flush; a merged segment covers up to an hour
-    /// or more, and a window touching it would count the hour. Leaving the newest hour as flushes keeps
-    /// every recent window — the ones alerts and the default page ask about — as exact as it was.</para>
+    /// <para><b>WHY THERE IS AN AGE AT ALL.</b> It was the span statistics: per-service latency, the
+    /// error rate and every trace alert rule counted each segment's <c>.stats</c> sidecar WHOLE, so a
+    /// window touching a merged segment counted the hour it covers. They no longer do — a window's
+    /// edges cut a segment block by block (the sidecar's format 2) — and what is left is the service
+    /// graph, whose edges still come from each segment's <c>.svcgraph</c> whole. Leaving the newest
+    /// hour as flushes keeps a recent window's graph as close as it was; the age can go once the graph
+    /// is cut at the edges too.</para>
     /// </summary>
     public TimeSpan? CompactionMinAge { get; init; }
 

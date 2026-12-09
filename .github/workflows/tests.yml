@@ -38,11 +38,12 @@ concurrency:
 jobs:
   backend:
     runs-on: windows-latest
-    # The suite is ~11 minutes when its projects run one after another and ~20 when Storage and
-    # Integration overlap on the two cores; the default is six hours. A test that hangs should cost
-    # a coffee, not a runner-day. 40, not 30: a hang late in a ~20 minute run needs its 15-minute
-    # blame timeout (below) to fire and report before the job limit cancels everything silently.
-    timeout-minutes: 40
+    # The job took 29–34 minutes in December 2026 (Storage alone about 18 on the runner) and 38–40 on
+    # a slow day; the default is six hours. A test that hangs should cost a coffee, not a runner-day.
+    # 60, not 40: a hang late in a ~40 minute run needs its 15-minute blame timeout (below) to fire and
+    # report before the job limit cancels everything silently — on 2026-12-09 a limit of 40 cancelled
+    # main's run before Integration had finished.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -215,8 +216,9 @@ jobs:
   # This job runs that test's class, and the span ring's arena facts (its trim gives memory back with
   # madvise(MADV_DONTNEED) on Linux — see the second step), and the span bloom under invariant
   # globalization, the Docker image's mode (the third step), and the WALs' durable upgrade rename and
-  # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the WALs'
-  # block reservation (the sixth), and log-merge recovery (the seventh). The whole
+  # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the startup
+  # sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the eighth),
+  # and the trace store's deferred cold segments (the ninth). The whole
   # suite already runs above; this job exists for the code that only does anything on Linux, or only
   # in production's mode, or whose tests were written on Windows' share modes.
   #
@@ -229,8 +231,9 @@ jobs:
   # renamed test method by running only its neighbours.
   backend-linux:
     runs-on: ubuntu-latest
-    # Restore, Debug builds of Ameto.Perf and Ameto.Storage.Tests and their references, and a few
-    # seconds of tests.
+    # Restore, Debug builds of Ameto.Perf and Ameto.Storage.Tests and their references, and their
+    # tests: 2 min 21 s for the whole job on a8621ee0's run, 51 s of it the trace store's deferred cold
+    # segments (48 s of tests).
     timeout-minutes: 15
     env:
       AMETO_REQUIRE_THP: '1'
@@ -499,6 +502,54 @@ jobs:
               echo "::error::StreamingMergeCrashSafetyTests.$t did not run and pass on Linux; the filter no longer reaches it."
               exit 1
             fi
+          done
+
+      # THE TRACE STORE'S DEFERRED COLD SEGMENTS, ON LINUX (#183). A segment the startup scan could
+      # not open for a reason other than its bytes is kept, its window reported unreadable, the store
+      # Degraded, and it is tried again in the background until a retry reads it or finds it newer, or
+      # two retries at least ten seconds apart agree that it is gone or damaged and unchanged, or
+      # retention passes it. The facts hold a file open with FileShare.None —
+      # which .NET emulates here with advisory locks its own opens honour, where Windows has share
+      # modes — and take a data volume away and back through a link: an NTFS junction on Windows, a
+      # symbolic link here, and a link that cannot be made fails the fact rather than returning early.
+      # Same guard as above, with the names read from the three classes' sources, so a fact added
+      # there is held here too: the reading must find as many as the sources declare, each must
+      # appear as Passed, and none may be skipped.
+      - name: Test the trace store's deferred cold segments (Debug)
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
+            --filter "FullyQualifiedName~DeferredColdSegmentRetryTests|FullyQualifiedName~ColdUnreadableRangeTests|FullyQualifiedName~TraceColdScanFailureLogTests" \
+            --logger "console;verbosity=normal" 2>&1 | tee deferred-output.txt
+
+          if grep -qE '^\s+Skipped Ameto\.' deferred-output.txt; then
+            echo "::error::a deferred-segment fact was skipped on Linux; each one must run here."
+            exit 1
+          fi
+          for c in DeferredColdSegmentRetryTests ColdUnreadableRangeTests TraceColdScanFailureLogTests; do
+            src="tests/Ameto.Storage.Tests/$c.cs"
+            if [ ! -f "$src" ]; then
+              echo "::error::$src is gone; point this step at the class's new name."
+              exit 1
+            fi
+            names=$(awk '/^[[:space:]]*\[(Fact|Theory)/ { want = 1; next }
+                         want && match($0, /public (async )?[A-Za-z]+ [A-Za-z0-9_]+\(/) {
+                           s = substr($0, RSTART, RLENGTH - 1); n = split(s, w, " "); print w[n]; want = 0 }' "$src")
+            # `grep -c` counts zero lines with exit status 1, which ends this step under bash -e
+            # before the line below that says why; `|| true` lets that line say it.
+            found=$(printf '%s\n' "$names" | grep -c . || true)
+            declared=$(grep -cE '^[[:space:]]*\[(Fact|Theory)' "$src" || true)
+            if [ "$declared" -eq 0 ] || [ "$found" -ne "$declared" ]; then
+              echo "::error::read $found fact names from $src, which declares $declared; the guard's reading broke."
+              exit 1
+            fi
+            for t in $names; do
+              if ! grep -qE "Passed Ameto\.Storage\.Tests\.$c\.$t( |\(|$)" deferred-output.txt; then
+                echo "::error::$c.$t did not run and pass on Linux; the filter no longer reaches it."
+                exit 1
+              fi
+            done
           done
 
   client:
