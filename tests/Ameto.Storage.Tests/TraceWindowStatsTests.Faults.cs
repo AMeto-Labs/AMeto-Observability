@@ -6,6 +6,7 @@ using Ameto.Core;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using K4os.Compression.LZ4;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ameto.Storage.Tests;
 
@@ -978,6 +979,38 @@ public sealed partial class TraceWindowStatsTests
         AssertExact(free, w);
     }
     // ── A cold tier that is short ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// A WINDOW READ BEFORE THE LOAD HAS ENDED IS UNREADABLE — whatever the window. Until the load
+    /// publishes the cold tier, no segment on disk is in the snapshot: a window over one would count
+    /// none of its spans, only what came in since the start, and call that exact. Any window may reach
+    /// a segment on disk, so every window is said to be short — one far from every span too. Once the
+    /// load has ended the same window is exact, at once: the memo (left on here) is keyed by the
+    /// snapshot the load's publish replaces, so the answer memoised during the load is not served.
+    /// </summary>
+    [Fact]
+    public async Task A_window_read_before_the_load_has_ended_is_unreadable_and_exact_once_it_has()
+    {
+        string dir = Dir("before-load");
+        var    all = Corpus(3_000, seed: 1);
+        SpanWriter.Write(dir, all);
+        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+        _engines.Add(e);
+        var w   = W(1_000, 2_000);
+        var far = W(100_000_000, 100_001_000);
+
+        var before = await Read(e, w);
+        Assert.True(before.Unreadable, "a window read before the load has ended is called whole");
+        Assert.False(before.Exact);
+        Assert.Empty(before.Services);                                       // the segment on disk is not counted yet
+        Assert.True((await Read(e, far)).Unreadable, "a window far from every span is called whole before the load has ended");
+
+        e.LoadColdSegments();
+        var after = await Read(e, w);
+        AssertCounts(Count(all, w.FromNano, w.ToNano), after);
+        AssertExact(after, w);
+        AssertExact(await Read(e, far), far);
+    }
 
     /// <summary>
     /// A SEGMENT A NEWER BUILD WROTE COSTS THE WINDOW ITS NAME DECLARES — OR EVERY WINDOW, WHEN IT

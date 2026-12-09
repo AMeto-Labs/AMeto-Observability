@@ -197,8 +197,8 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
 /// and are not the ones its sidecar's entries describe (the segment changed since its sidecar was
 /// written).</param>
 /// <param name="Unreadable">Part of the window could not be read — a segment lost or unreadable; a
-/// sidecar missing, held shut by another program, or whose body does not read; the cold tier not
-/// wholly scanned; a segment retired under the read twice in a row. Spans there are missing from the
+/// sidecar missing, held shut by another program, or whose body does not read; the cold tier not yet
+/// loaded after a start, or not wholly scanned; a segment retired under the read twice in a row. Spans there are missing from the
 /// counts, not estimated. A missing or damaged sidecar is queued for a rebuild from its segment's
 /// spans, which the trace index worker makes on a later tick — a read after that has it, not the next
 /// read as such; a fault of the machine's is tried again, but a segment whose own spans do not read

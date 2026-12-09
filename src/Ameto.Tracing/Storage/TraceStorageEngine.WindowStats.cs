@@ -67,13 +67,22 @@ public sealed partial class TraceStorageEngine
       : ms * 1_000_000L;
 
     /// <summary>
-    /// Part of the cold tier this window reaches is not in the snapshot: a segment startup could not
-    /// open, by the window its file claims (<see cref="_unreadable"/>) — held by another program until a
-    /// retry reads it, or one this build will never read; one that claims no window, or a load left
-    /// unfinished (<see cref="_coldTierIncomplete"/>); a segment that vanished from disk.
+    /// Part of the cold tier this window reaches is not in the snapshot: the load has not ended — the
+    /// cold tier is empty until <see cref="LoadColdSegments"/> publishes it whole, and before that any
+    /// window may reach a segment on disk; a segment startup could not open, by the window its file
+    /// claims (<see cref="_unreadable"/>) — held by another program until a retry reads it, or one this
+    /// build will never read; one that claims no window, or a load left unfinished
+    /// (<see cref="_coldTierIncomplete"/>); a segment that vanished from disk.
+    /// <para>The load publishes the tier BEFORE it says it has ended (<see cref="_coldLoaded"/>, set in
+    /// <see cref="LoadColdSegments"/>'s <c>finally</c>), so a read that finds it ended and then takes its
+    /// snapshot has the tier. An answer memoised under a snapshot from before the publish is not served
+    /// after it: the publish changes the snapshot the memo is keyed by. A read that asked while the load
+    /// was under way and took its snapshot after the publish is memoised as unreadable under the new
+    /// key — for the memo's life (a second at most), on the safe side.</para>
     /// </summary>
     private bool ColdWindowUnreadable(long fromNano, long toNano) =>
-        _coldTierIncomplete || _unreadable.Overlaps(fromNano, toNano) || _vanished.Overlaps(fromNano, toNano);
+        !_coldLoaded.Task.IsCompleted
+     || _coldTierIncomplete || _unreadable.Overlaps(fromNano, toNano) || _vanished.Overlaps(fromNano, toNano);
 
     private TraceStatsRead GetWindowStatsCore(DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
