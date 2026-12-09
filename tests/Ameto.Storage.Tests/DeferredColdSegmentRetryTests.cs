@@ -935,6 +935,57 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// …AND ONE THAT BEGINS WHILE THE PASS DRAFTS ENDS IT AT THE NEXT PATH (#183 round 4). Each path a
+    /// pass drafts costs a look at the file system under the adoption gate — a queue the size of the load
+    /// on a slow share is thousands of them, out of the time a shutdown waits. The host stops at the
+    /// first look: the pass looks at no other path, writes nothing and leaves the queue as it was.
+    /// </summary>
+    [Fact]
+    public async Task A_shutdown_that_begins_while_an_adoption_pass_drafts_ends_it_at_the_next_path()
+    {
+        string dir   = Dir("adopt-close-drafting");
+        var    files = WriteSegments(dir, 3);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        var  e       = Open(dir, new Reads());
+        Task closing = Task.CompletedTask;
+        try
+        {
+            e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+            e.LoadColdSegments();
+            e._beforeCatalogRegistrationForTest = null;
+            Assert.Equal(3, e.UnnamedSegmentsForTest.Length);
+
+            int writes = 0, looks = 0, adopting = Environment.CurrentManagedThreadId;
+            e._beforeAdoptionRegistrationForTest = () => writes++;
+            FileRefusal.ForTest.Value = (path, access) =>
+            {
+                if (access != FileRefusal.Access.Look || Environment.CurrentManagedThreadId != adopting
+                    || !files.Contains(path)) return null;
+                if (++looks == 1)
+                {
+                    closing = Task.Run(e.Dispose);                       // the host stops
+                    SpinWait.SpinUntil(() => e.WritesClosedForTest, TimeSpan.FromSeconds(30));
+                }
+                return null;
+            };
+            try     { e.AdoptUnnamedSegments(); }
+            finally { FileRefusal.ForTest.Value = null; }
+
+            Assert.True(e.WritesClosedForTest);
+            Assert.Equal(1, looks);                                      // no path looked at after the first
+            Assert.Equal(0, writes);
+            Assert.Equal(0, e.AdoptionSnapshotSwapsForTest);
+            Assert.Equal(files.Order(StringComparer.Ordinal), e.UnnamedSegmentsForTest.Order(StringComparer.Ordinal));
+        }
+        finally
+        {
+            if (!e.WritesClosedForTest) e.Dispose();
+            await closing.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+    }
+
+    /// <summary>
     /// A RETRY THAT FINDS A FILE NEWER OR DAMAGED KEEPS IT, and the store is not Degraded for it: what
     /// the disk holds for this build is not a load left unfinished. A newer format is kept and its window
     /// unreadable, as at startup — one look: a version word is not a file half written. Damage is kept

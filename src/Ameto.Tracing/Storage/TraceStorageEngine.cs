@@ -4344,6 +4344,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             List<string>? done = null;
             foreach (string path in pending)
             {
+                // A SHUTDOWN THAT BEGINS WHILE THE DRAFTS ARE MADE ends the pass at the next path (#183
+                // round 4): each one costs a look at the file system under this gate, and a queue the
+                // size of the load on a slow share is thousands of them, out of the time a shutdown
+                // waits. The paths stay queued, and the next start's reconcile names them.
+                if (Volatile.Read(ref _writesClosed) != 0) return;
+
                 // A merge has claimed it: it is leaving the catalog and the disk. Left queued; the
                 // next pass finds it gone from the snapshot (or its file gone) and drops it.
                 if (_mergingPaths.Contains(path)) continue;
