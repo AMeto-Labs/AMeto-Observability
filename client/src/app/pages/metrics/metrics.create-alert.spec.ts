@@ -69,7 +69,7 @@ describe('the Metrics page\'s Alert button', () => {
 
     expect(toEditor()).toEqual([{ queryParams: {
       from: 'metrics', metric: 'http.server.request.duration', agg: 'quantile', q: '0.99',
-      gb: 'http.route,env', filters: 'env=prod|staging',
+      by: ['http.route', 'env'], filters: 'env=prod|staging',
     } }]);
     fixture.destroy();
   });
@@ -80,7 +80,7 @@ describe('the Metrics page\'s Alert button', () => {
     fixture.detectChanges();
     (el.querySelector('.b-alert') as HTMLButtonElement).click();
     expect(toEditor()).toEqual([{ queryParams: {
-      from: 'metrics', metric: 'http.server.request.duration', agg: 'max', q: null, gb: null, filters: null,
+      from: 'metrics', metric: 'http.server.request.duration', agg: 'max', q: null, by: null, filters: null,
     } }]);
     fixture.destroy();
   });

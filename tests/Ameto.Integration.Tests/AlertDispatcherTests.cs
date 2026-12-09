@@ -3,6 +3,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Ameto.Alerts;
+using Ameto.Testing;
 
 namespace Ameto.Integration.Tests;
 
@@ -200,30 +201,39 @@ public sealed class AlertDispatcherTests
 
     private static AlertGroupNotice Group(int i) => new() { Id = "g" + i, Key = ["/p" + i], Label = "/p" + i, Value = 9 };
 
+    /// <summary>A trigger of <paramref name="groups"/> groups of <see cref="PagerDutyRule"/>, g1 on.</summary>
+    private static AlertFiredEvent PagerDutyEvent(int groups = 1) => new()
+    {
+        Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow,
+        Groups = [.. Enumerable.Range(1, groups).Select(Group)],
+    };
+
+    /// <summary>What the log says of an event not sent again because another of its notification's found PagerDuty down.</summary>
+    private const string NotSentAgain = "; not sent again: another of the check's events was not taken within its 15 s";
+
     /// <summary>
     /// PagerDuty gets each group's event on its own: one that fails — the receiver out of reach for
     /// it, at every try until its time is up — keeps no other group of the notification from its
-    /// own, before it or after it.
+    /// own, before it or after it. On the dispatcher's clock: its tries at 0, 1, 3 and 7 s, then given
+    /// up, as the wait after them, 8 s, would end past its 15 s.
     /// </summary>
     [Fact]
     public async Task PagerDuty_gets_each_groups_event_on_its_own_and_one_that_fails_keeps_no_other_from_its_own()
     {
-        var fired = new AlertFiredEvent
-        {
-            Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow,
-            Groups = [.. Enumerable.Range(1, 6).Select(Group)],
-        };
-        var wire = new FailsFor("ameto-split-g2");
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((key, _, _) =>
+            key == "ameto-split-g2" ? throw new HttpRequestException("unreachable") : PagerDutyTries.Status(HttpStatusCode.Accepted));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent(6)]);
 
-        var dispatcher = new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire)
-        {
-            PagerDutyBudget = TimeSpan.FromMilliseconds(500), PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10),
-        };
-        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+        foreach (var at in new[] { 1, 3, 7 }) await clock.Advance(at);
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
 
-        Assert.Equal(new[] { "ameto-split-g1", "ameto-split-g3", "ameto-split-g4", "ameto-split-g5", "ameto-split-g6" }, wire.Answered.Order());
-        Assert.NotEmpty(wire.Failed);
-        Assert.All(wire.Failed, key => Assert.Equal("ameto-split-g2", key));
+        Assert.Equal(new[] { "ameto-split-g1", "ameto-split-g3", "ameto-split-g4", "ameto-split-g5", "ameto-split-g6" }, wire.Taken.Order());
+        Assert.Equal(4, wire.Keys.Count(k => k == "ameto-split-g2"));
+        Assert.Equal("PagerDuty did not take the event for rule Errors by path, group g2: the request failed, after 4 attempt(s)",
+            Assert.Single(log.Said));
+        Assert.Equal(TimeSpan.FromSeconds(7), clock.Now);
     }
 
     /// <summary>
@@ -251,9 +261,10 @@ public sealed class AlertDispatcherTests
     }
 
     /// <summary>
-    /// PagerDuty's answer decides a retry: an event it may take later — 429, a 5xx — is sent again,
-    /// and taken then, with nothing in the log; one it refused — any other 4xx — is not sent again,
-    /// and the log says so: the rule, the group's id, PagerDuty's answer.
+    /// PagerDuty's answer decides a retry: an event it may take later — 429, a 5xx — is sent again
+    /// after a wait of 1 s on the dispatcher's clock, and taken then, with nothing in the log; one it
+    /// refused — any other 4xx — is not sent again, and the log says so: the rule, the group's id,
+    /// PagerDuty's answer.
     /// </summary>
     [Theory]
     [InlineData(HttpStatusCode.InternalServerError, true)]
@@ -263,42 +274,213 @@ public sealed class AlertDispatcherTests
     [InlineData(HttpStatusCode.NotFound,            false)]
     public async Task PagerDuty_gets_again_an_event_it_may_take_later_and_not_one_it_refused(HttpStatusCode first, bool again)
     {
+        var clock = new NotingClock();
         var log = new Lines();
-        var wire = new PagerDutyAnswers(first, HttpStatusCode.Accepted);
-        var dispatcher = new AlertDispatcher(log, wire) { PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10) };
-        var fired = new AlertFiredEvent { Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
+        var wire = new PagerDutyTries((_, i, _) => PagerDutyTries.Status(i == 0 ? first : HttpStatusCode.Accepted));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
 
-        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+        if (again) await clock.Advance(1);
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal(again ? 2 : 1, wire.Asked);
+        Assert.Equal(TimeSpan.FromSeconds(again ? 1 : 0), clock.Now);
         if (again) Assert.Empty(log.Said);
         else Assert.Equal($"PagerDuty did not take the event for rule Errors by path, group g1: {(int)first} ({first}), after 1 attempt(s)", Assert.Single(log.Said));
     }
 
     /// <summary>
-    /// An event PagerDuty keeps answering 500 is sent again until its time is up, then given up, and
-    /// the log says so: the rule, the group's id — not its label, data from the source — PagerDuty's
+    /// An event PagerDuty answers 503 at once is sent again after 1, 2 and 4 s, and given up at its
+    /// fourth try, at 7 s: the wait after it, 8 s, would end past its 15 s, so it is not begun. The
+    /// log says so: the rule, the group's id — not its label, data from the source — PagerDuty's
     /// answer, and how many times it was sent.
     /// </summary>
     [Fact]
-    public async Task PagerDuty_gives_an_event_up_when_its_time_is_up_and_the_log_says_so()
+    public async Task PagerDuty_gives_an_event_up_at_the_try_after_which_no_wait_fits_its_time()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, _, _) => PagerDutyTries.Status(HttpStatusCode.ServiceUnavailable));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
+
+        foreach (var at in new[] { 1, 3, 7 }) await clock.Advance(at);
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(4, wire.Asked);
+        string line = Assert.Single(log.Said);
+        Assert.Equal("PagerDuty did not take the event for rule Errors by path, group g1: 503 (ServiceUnavailable), after 4 attempt(s)", line);
+        Assert.DoesNotContain("/p1", line);
+        Assert.Equal(TimeSpan.FromSeconds(7), clock.Now);
+    }
+
+    /// <summary>
+    /// An event PagerDuty does not answer is sent again at each try's limit, 5 s, while its 15 s last
+    /// — a request lost on the way is not its last — and given up when they are up: tries at 0, 6 and
+    /// 13 s, the last one cut at 15 s, and the log says the time that try had.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_sends_again_an_event_it_did_not_answer_and_gives_it_up_at_its_time()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, _, ct) => PagerDutyTries.Silence(ct));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
+
+        await clock.Advance(5);            // the first try's limit
+        await clock.Advance(6);            // the wait of 1 s
+        await clock.Advance(11);           // the second try's limit
+        await clock.Advance(13);           // the wait of 2 s
+        await clock.Advance(18, to: 15);   // the third try on the wire, cut by the event's 15 s
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(3, wire.Asked);
+        Assert.Equal("PagerDuty did not take the event for rule Errors by path, group g1: no answer within 2 s, after 3 attempt(s)",
+            Assert.Single(log.Said));
+        Assert.Equal(TimeSpan.FromSeconds(15), clock.Now);
+    }
+
+    /// <summary>
+    /// The log says PagerDuty's last answer, and what the last try came to when that was not its
+    /// answer: a 500, then tries it did not answer, each cut at its limit — "500
+    /// (InternalServerError), then no answer within 5 s", the time the last try had.
+    /// </summary>
+    [Fact]
+    public async Task PagerDutys_last_answer_and_what_the_last_try_came_to_are_both_said()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, i, ct) => i == 0 ? PagerDutyTries.Status(HttpStatusCode.InternalServerError) : PagerDutyTries.Silence(ct));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
+
+        await clock.Advance(1);    // the wait of 1 s
+        await clock.Advance(6);    // the second try's limit
+        await clock.Advance(8);    // the wait of 2 s
+        await clock.Advance(13);   // the third try's limit: the wait after it, 4 s, would end past 15 s
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(3, wire.Asked);
+        Assert.Equal(
+            "PagerDuty did not take the event for rule Errors by path, group g1: 500 (InternalServerError), then no answer within 5 s, after 3 attempt(s)",
+            Assert.Single(log.Said));
+        Assert.Equal(TimeSpan.FromSeconds(13), clock.Now);
+    }
+
+    /// <summary>A request that failed — the receiver out of reach for a moment — is sent again after its wait, and an event taken then is not said.</summary>
+    [Fact]
+    public async Task PagerDuty_gets_again_an_event_whose_request_failed()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, i, _) => i == 0 ? throw new HttpRequestException("unreachable") : PagerDutyTries.Status(HttpStatusCode.Accepted));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
+
+        await clock.Advance(1);
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, wire.Asked);
+        Assert.Empty(log.Said);
+    }
+
+    /// <summary>
+    /// A request cut by the client's own time limit — a TaskCanceledException over a TimeoutException,
+    /// which neither the try's limit nor the event's time caused — is a try PagerDuty did not answer,
+    /// not a request that failed: sent again, and said as no answer within the time the try had.
+    /// </summary>
+    [Fact]
+    public async Task A_request_cut_by_the_clients_own_time_limit_is_a_try_with_no_answer()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries(async (_, _, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3), clock, ct);
+            throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout elapsing.", new TimeoutException());
+        });
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent()]);
+
+        await clock.Advance(3);            // the first try cut
+        await clock.Advance(4);            // the wait of 1 s
+        await clock.Advance(7);            // the second try cut
+        await clock.Advance(9, made: 2);   // the wait of 2 s — not the second try's limit, due then too
+        await clock.Advance(12);           // the third try cut: the wait after it, 4 s, would end past 15 s
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(3, wire.Asked);
+        Assert.Equal("PagerDuty did not take the event for rule Errors by path, group g1: no answer within 3 s, after 3 attempt(s)",
+            Assert.Single(log.Said));
+        Assert.Equal(TimeSpan.FromSeconds(12), clock.Now);
+    }
+
+    /// <summary>A rule not split sends one event, keyed by the rule: one PagerDuty refused is said with the rule alone.</summary>
+    [Fact]
+    public async Task PagerDutys_refusal_of_a_rules_own_event_is_said_with_the_rule_alone()
     {
         var log = new Lines();
-        var wire = new PagerDutyAnswers(HttpStatusCode.InternalServerError);
-        var dispatcher = new AlertDispatcher(log, wire)
+        var wire = new PagerDutyTries((_, _, _) => PagerDutyTries.Status(HttpStatusCode.BadRequest));
+        var rule = new AlertRule
         {
-            PagerDutyBudget = TimeSpan.FromMilliseconds(500), PagerDutyRetryDelay = TimeSpan.FromMilliseconds(10),
+            Id = "split", Name = "Errors by path", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 3,
+            Window = TimeSpan.FromMinutes(5), Channels = [new PagerDutyChannel { RoutingKey = "rk" }],
         };
-        var fired = new AlertFiredEvent { Rule = PagerDutyRule(), State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow, Groups = [Group(1)] };
 
-        await dispatcher.DispatchAsync([fired]).WaitAsync(TimeSpan.FromSeconds(30));
+        await new AlertDispatcher(log, wire).DispatchAsync([new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 9, At = DateTimeOffset.UtcNow }])
+            .WaitAsync(TimeSpan.FromSeconds(10));
 
-        string line = Assert.Single(log.Said);
-        Assert.StartsWith("PagerDuty did not take the event for rule Errors by path, group g1: 500 (InternalServerError)", line);
-        var attempts = System.Text.RegularExpressions.Regex.Match(line, @"after (\d+) attempt\(s\)$");
-        Assert.True(attempts.Success && int.Parse(attempts.Groups[1].Value) >= 2, line);
-        Assert.True(wire.Asked >= 2);
-        Assert.DoesNotContain("/p1", line);
+        Assert.Equal("ameto-split", Assert.Single(wire.Keys));
+        Assert.Equal("PagerDuty did not take the event for rule Errors by path: 400 (BadRequest), after 1 attempt(s)", Assert.Single(log.Said));
+    }
+
+    /// <summary>
+    /// PagerDuty found down by one of a notification's events is down for the rest of it: a hundred
+    /// groups it answers 503 at once end at 7 s — the first four given up at their fourth try, each of
+    /// the others tried once — not at a time per four groups. The log says each group's event, and
+    /// why the ones after the first four were not sent again.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_found_down_by_an_event_gets_each_other_event_of_the_notification_once()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, _, _) => PagerDutyTries.Status(HttpStatusCode.ServiceUnavailable));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent(100)]);
+
+        foreach (var at in new[] { 1, 3, 7 }) await clock.Advance(at, count: 4);   // the first four groups, side by side
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(TimeSpan.FromSeconds(7), clock.Now);
+        Assert.Equal(4 * 4 + 96, wire.Asked);
+        var expected = Enumerable.Range(1, 100).Select(i => i <= 4
+            ? $"PagerDuty did not take the event for rule Errors by path, group g{i}: 503 (ServiceUnavailable), after 4 attempt(s)"
+            : $"PagerDuty did not take the event for rule Errors by path, group g{i}: 503 (ServiceUnavailable){NotSentAgain}, after 1 attempt(s)");
+        Assert.Equal(expected.Order(StringComparer.Ordinal), log.Said.Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// The same for a PagerDuty that does not answer: the first four groups take their 15 s, each of
+    /// the other 96 one try's limit, 5 s, four at a time — 2 min 15 s for the notification, the bound
+    /// API.md names — not 15 s per four groups, 6 min 15 s.
+    /// </summary>
+    [Fact]
+    public async Task PagerDuty_that_does_not_answer_holds_a_notification_of_a_hundred_groups_no_longer_than_its_bound()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var wire = new PagerDutyTries((_, _, ct) => PagerDutyTries.Silence(ct));
+        var dispatch = new AlertDispatcher(log, wire) { Time = clock }.DispatchAsync([PagerDutyEvent(100)]);
+
+        await clock.Advance(5, count: 4);
+        await clock.Advance(6, count: 4);
+        await clock.Advance(11, count: 4);
+        await clock.Advance(13, count: 4);
+        await clock.Advance(18, count: 4, to: 15);   // the first four cut at their 15 s: PagerDuty is down
+        for (int at = 20; at <= 135; at += 5) await clock.Advance(at, count: 4);   // the others, four at a time, one try each
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(TimeSpan.FromSeconds(135), clock.Now);
+        Assert.Equal(4 * 3 + 96, wire.Asked);
+        var expected = Enumerable.Range(1, 100).Select(i => i <= 4
+            ? $"PagerDuty did not take the event for rule Errors by path, group g{i}: no answer within 2 s, after 3 attempt(s)"
+            : $"PagerDuty did not take the event for rule Errors by path, group g{i}: no answer within 5 s{NotSentAgain}, after 1 attempt(s)");
+        Assert.Equal(expected.Order(StringComparer.Ordinal), log.Said.Order(StringComparer.Ordinal));
     }
 
     /// <summary>
@@ -330,7 +512,7 @@ public sealed class AlertDispatcherTests
 
     /// <summary>
     /// A mail server that takes the connection and never answers holds an email no longer than its
-    /// limit: the email is given up, and the log says so.
+    /// limit, 30 s on the dispatcher's clock: the email is given up, and the log says so.
     /// </summary>
     [Fact]
     public async Task An_email_to_a_mail_server_that_does_not_answer_is_given_up_at_its_limit()
@@ -340,22 +522,51 @@ public sealed class AlertDispatcherTests
         try
         {
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var clock = new NotingClock();
             var log = new Lines();
-            var dispatcher = new AlertDispatcher(log) { SmtpTimeout = TimeSpan.FromMilliseconds(300) };
-            var rule = new AlertRule
-            {
-                Id = "mail", Name = "mail", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1,
-                Channels = [new SmtpChannel { Host = "127.0.0.1", Port = port, UseSsl = false, From = "ameto@example.invalid", To = "ops@example.invalid" }],
-            };
+            var dispatcher = new AlertDispatcher(log) { Time = clock };
+            var dispatch = dispatcher.DispatchAsync(MailEvent("127.0.0.1", port));
 
-            await dispatcher.DispatchAsync(new AlertFiredEvent { Rule = rule, State = AlertState.Firing, Value = 1, At = DateTimeOffset.UtcNow })
-                .WaitAsync(TimeSpan.FromSeconds(30));
+            using var taken = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(10));   // and never answered
+            await clock.Advance(30);
+            await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal("SMTP dispatch to ops@example.invalid for rule mail was given up: the mail server did not take the email within 0.3 s",
+            Assert.Equal("SMTP dispatch to ops@example.invalid for rule mail was given up: the mail server did not take the email within 30 s",
                 Assert.Single(log.Said));
         }
         finally { listener.Stop(); }
     }
+
+    /// <summary>
+    /// An email whose sending does not end on its token — a connection still being made, which
+    /// SmtpClient does not cut: 21 s on Windows until the system gave it up, about two minutes on
+    /// Linux — is given up at the limit all the same: the dispatcher waits for it no longer than its
+    /// own 30 s.
+    /// </summary>
+    [Fact]
+    public async Task An_email_whose_sending_does_not_end_on_its_token_is_given_up_at_the_limit_all_the_same()
+    {
+        var clock = new NotingClock();
+        var log = new Lines();
+        var dispatcher = new AlertDispatcher(log) { Time = clock, SendMail = static (_, _, _) => new TaskCompletionSource().Task };
+        var dispatch = dispatcher.DispatchAsync(MailEvent("mail.invalid", 25));
+
+        await clock.Advance(30);
+        await dispatch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("SMTP dispatch to ops@example.invalid for rule mail was given up: the mail server did not take the email within 30 s",
+            Assert.Single(log.Said));
+    }
+
+    private static AlertFiredEvent MailEvent(string host, int port) => new()
+    {
+        Rule = new AlertRule
+        {
+            Id = "mail", Name = "mail", Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1,
+            Channels = [new SmtpChannel { Host = host, Port = port, UseSsl = false, From = "ameto@example.invalid", To = "ops@example.invalid" }],
+        },
+        State = AlertState.Firing, Value = 1, At = DateTimeOffset.UtcNow,
+    };
 
     /// <summary>
     /// A channel that answers one of a check's notifications with an error still gets the ones after
@@ -415,22 +626,6 @@ public sealed class AlertDispatcherTests
             var dispatcher = new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire);
             await (batch ? dispatcher.DispatchAsync([fired]) : dispatcher.DispatchAsync(fired));
             Assert.Equal(taken ? 1 : 0, wire.Sent.Count);
-        }
-    }
-
-    /// <summary>Throws for PagerDuty's event of one dedup key, as an unreachable receiver does; holds the others a moment, then answers 200.</summary>
-    private sealed class FailsFor(string failing) : HttpMessageHandler
-    {
-        public readonly ConcurrentQueue<string> Answered = new();
-        public readonly ConcurrentQueue<string> Failed   = new();
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-        {
-            string key = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement.GetProperty("dedup_key").GetString()!;
-            if (key == failing) { Failed.Enqueue(key); throw new HttpRequestException("unreachable"); }
-            await Task.Delay(200, ct);   // the failure comes while the others are on the wire
-            Answered.Enqueue(key);
-            return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 
@@ -509,16 +704,130 @@ public sealed class AlertDispatcherTests
         }
     }
 
-    /// <summary>Answers PagerDuty's requests in the order given — the last answer to every request after them — and counts them.</summary>
-    private sealed class PagerDutyAnswers(params HttpStatusCode[] answers) : HttpMessageHandler
+    /// <summary>
+    /// Answers PagerDuty's requests as <paramref name="answer"/> says — by the event's dedup key and
+    /// the request's place among all of them, from 0 — and keeps the dedup key of each request, and of
+    /// each it answered with a 2xx.
+    /// </summary>
+    private sealed class PagerDutyTries(Func<string, int, CancellationToken, Task<HttpResponseMessage>> answer) : HttpMessageHandler
     {
         private int _asked;
         public int Asked => Volatile.Read(ref _asked);
+        public readonly ConcurrentQueue<string> Keys  = new();
+        public readonly ConcurrentQueue<string> Taken = new();
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            int i = Interlocked.Increment(ref _asked) - 1;
-            return Task.FromResult(new HttpResponseMessage(answers[Math.Min(i, answers.Length - 1)]));
+            string key = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)).RootElement.GetProperty("dedup_key").GetString()!;
+            Keys.Enqueue(key);
+            var resp = await answer(key, Interlocked.Increment(ref _asked) - 1, ct);
+            if (resp.IsSuccessStatusCode) Taken.Enqueue(key);
+            return resp;
+        }
+
+        public static Task<HttpResponseMessage> Status(HttpStatusCode code) => Task.FromResult(new HttpResponseMessage(code));
+
+        /// <summary>No answer: the request waits until it is cancelled — at its try's limit, or its event's time.</summary>
+        public static async Task<HttpResponseMessage> Silence(CancellationToken ct)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);   // ends only by the request's cancellation, which throws
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        }
+    }
+
+    /// <summary>
+    /// The test's clock, which moves only when the test moves it (<see cref="ManualTimeProvider"/>),
+    /// noting each timer made on it — when it is due, counted from the clock's start, how long it was
+    /// made for, and whether it has fired or was disposed — so the test moves it only once the code it
+    /// drives waits on it for what the test expects next: no real time decides what happens.
+    /// </summary>
+    private sealed class NotingClock : TimeProvider
+    {
+        private readonly ManualTimeProvider _clock = new();
+        private readonly List<Noted> _timers = [];
+        private readonly long _start;
+
+        public NotingClock() => _start = _clock.GetTimestamp();
+
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+        public override long GetTimestamp() => _clock.GetTimestamp();
+        public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
+
+        /// <summary>The time since the clock was made.</summary>
+        public TimeSpan Now => _clock.GetElapsedTime(_start);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var noted = new Noted(this);
+            lock (_timers)
+            {
+                noted.Set(dueTime);
+                noted.Timer = _clock.CreateTimer(s => { noted.Fired = true; callback(s); }, state, dueTime, period);
+                _timers.Add(noted);
+            }
+            return noted;
+        }
+
+        /// <summary>How many timers due at <paramref name="at"/> — made for <paramref name="made"/>, when given — wait to fire.</summary>
+        private int Waiting(TimeSpan at, TimeSpan? made)
+        {
+            lock (_timers) return _timers.Count(t => t.Due == at && (made is null || t.Made == made) && !t.Fired && !t.Disposed);
+        }
+
+        /// <summary>
+        /// Moves the clock to <paramref name="to"/> seconds from its start — <paramref name="at"/> unless
+        /// said — once <paramref name="count"/> timers due at <paramref name="at"/>, made for
+        /// <paramref name="made"/> seconds when given, wait to fire: the code driven waits for that time.
+        /// Fails after 10 s of waiting.
+        /// </summary>
+        public async Task Advance(double at, int count = 1, double? to = null, double? made = null)
+        {
+            var due = TimeSpan.FromSeconds(at);
+            TimeSpan? length = made is { } m ? TimeSpan.FromSeconds(m) : null;
+            var waited = global::System.Diagnostics.Stopwatch.StartNew();   // "System" in a TimeProvider is its clock
+            while (Waiting(due, length) < count)
+            {
+                if (waited.Elapsed > TimeSpan.FromSeconds(10))
+                    Assert.Fail($"waited 10 s for {count} timer(s) due at {at} s; the clock is at {Now.TotalSeconds} s");
+                await Task.Delay(1);
+            }
+            _clock.Advance(TimeSpan.FromSeconds(to ?? at) - Now);
+        }
+
+        private sealed class Noted(NotingClock owner) : ITimer
+        {
+            public TimeSpan Due, Made;
+            public ITimer Timer = null!;
+            public volatile bool Fired, Disposed;
+
+            /// <summary>Under the owner's lock.</summary>
+            public void Set(TimeSpan dueTime)
+            {
+                Made = dueTime;
+                Due  = dueTime == Timeout.InfiniteTimeSpan ? TimeSpan.MaxValue : owner.Now + dueTime;
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (owner._timers)
+                {
+                    Set(dueTime);
+                    Fired = false;
+                    return Timer.Change(dueTime, period);
+                }
+            }
+
+            public void Dispose()
+            {
+                Disposed = true;
+                Timer.Dispose();
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return default;
+            }
         }
     }
 

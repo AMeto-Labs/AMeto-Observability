@@ -21,7 +21,7 @@ import { FilterFieldComponent } from '../../../shared/components/filter-field/fi
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
 import { TRACEQL_KEYS, TRACEQL_TOKENS, nameCondition, tqlString } from '../../../shared/utils/traceql';
-import { metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
+import { groupByParam, metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
 import {
@@ -368,23 +368,20 @@ export class RuleEditorComponent implements MayLeave {
     return {
       metric: d.metric.trim(), agg: d.aggregation,
       q: d.aggregation === 'quantile' ? String(d.quantile) : null,
-      gb: d.groupBy.length ? d.groupBy.join(',') : null,
+      by: d.groupBy.length ? [...d.groupBy] : null,
       filters: metricFiltersText(d.labels) || null,
     };
   });
   /**
    * What the Metrics page cannot hold of a metric rule as the rule reads it, said where the link would
-   * be; null when it holds all of it. The label filter's pairs the field cannot write (labelsUnwritable),
-   * and a key to group by with a comma in it: the page's address joins the keys with commas and splits
-   * them at every comma, so such a key comes back as two.
+   * be; null when it holds all of it: the label filter's pairs the field cannot write (labelsUnwritable).
+   * A key to group by goes whole, a comma in it too — each in a 'by' of its own (groupByParam).
    */
   readonly metricsUnlinked = computed(() => {
     if (!this.isMetric()) return null;
     const why: string[] = [];
     const pairs = this.labelsUnwritable();
     if (pairs.length) why.push(`its label filter cannot hold ${pairs.join('; ')}`);
-    const keys = this.draft().groupBy.filter(k => k.includes(','));
-    if (keys.length) why.push(`its group by cannot hold ${keys.join('; ')}`);
     return why.length ? why.join(', and ') : null;
   });
   /**
@@ -548,12 +545,12 @@ export class RuleEditorComponent implements MayLeave {
    * The Metrics page's builder: the metric, its aggregation and quantile, the label filter as it
    * was written and the group-by, as they are — one alert per group of the split.
    */
-  private fromMetrics(qp: { get(name: string): string | null }): void {
+  private fromMetrics(qp: { getAll(name: string): string[]; get(name: string): string | null }): void {
     this.fromPage.set('Metrics');
     const metric = (qp.get('metric') ?? '').trim();
     const aggregation = (qp.get('agg') || 'last').toLowerCase();
     const quantile = Number(qp.get('q'));
-    const groupBy = (qp.get('gb') ?? '').split(',').map(k => k.trim()).filter(Boolean);
+    const groupBy = groupByParam(qp);
     const filters = (qp.get('filters') ?? '').trim();
     this.labelsInput.set(filters);
     this.labelsTyped.set(true);

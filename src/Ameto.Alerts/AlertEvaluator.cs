@@ -161,7 +161,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // service, the keys alone say, so a rule whose filter no longer parses keeps its groups too —
         // the rule's keys changed while the server was down. Such a row is held under its id, and
         // the first check that reads the rule's window closes it (GroupState.Stale). A row an earlier
-        // build wrote says no definition: its group is taken as tracked under the rule as it is now.
+        // build wrote says no definition: its group is taken as tracked under the rule as it is now,
+        // and the rule's first check writes that hash into its row (GroupState.Unwritten) — a quiet
+        // group's row is written by nothing else, and without it an edit made later and seen by no
+        // check before a restart would go unseen at that restart, and at every one after it.
         //
         // The hash is of GroupDefinition's text: a release that changes how that text is made closes
         // every split rule's groups ("rule changed") at its first check after the upgrade.
@@ -195,6 +198,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 WrittenKey = null,   // the row is there, with its key
                 Stale      = held,
                 DefinitionHash = row.Definition ?? rg.DefinitionHash,
+                Unwritten      = !held && row.Definition is null && rg.DefinitionHash is not null,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,
@@ -213,8 +217,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             _logger.LogWarning(
                 "Alert rule {Rule}: {Rows} group(s), {Firing} of them firing, restored from rows that no longer stand for a group "
               + "of the rule as it is now — {Edited} tracked under its definition before an edit no check saw, the rest with a key "
-              + "that does not give the id they were tracked by under its keys as they are now; the rule's first check resolves "
-              + "the firing ones (\"rule changed\") and drops them all", ruleId, n.Rows, n.Firing, n.Edited);
+              + "that does not give the id they were tracked by under its keys as they are now; the rule's first check that "
+              + "reads its window resolves the firing ones (\"rule changed\") and drops them all — a rule disabled or deleted "
+              + "since drops them with no word, as it does any group of its own", ruleId, n.Rows, n.Firing, n.Edited);
         foreach (var (ruleId, groupId) in unreadable)
             _groups.GetOrAdd(ruleId, static _ => new RuleGroups()).Unreadable.Add(groupId);
     }
@@ -612,8 +617,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (_store.GetById(id) is null) _skipped.TryRemove(id, out _);
         foreach (var id in _failedWarned.Keys)
             if (_store.GetById(id) is null) _failedWarned.TryRemove(id, out _);
-        foreach (var id in _orderWarned.Keys)
-            if (_store.GetById(id) is null) _orderWarned.TryRemove(id, out _);
+        foreach (var key in _orderWarned.Keys)
+            if (_store.GetById(key.Rule) is null) _orderWarned.TryRemove(key, out _);
+        foreach (var id in _unwrittenWarned.Keys)   // kept while the rows of a deleted rule wait to be deleted: said once a minute
+            if (_store.GetById(id) is null && !_undroppedRules.ContainsKey(id)) _unwrittenWarned.TryRemove(id, out _);
         foreach (var id in _groups.Keys)
             if (_store.GetById(id) is null) DropGroupsOf(id);
         ForgetSentChains();
@@ -625,6 +632,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     /// <summary>Test hook: how many once-only non-finite warnings are remembered.</summary>
     internal int NonFiniteWarnedCountForTest => _nonFiniteWarned.Count;
+
+    /// <summary>Test hook: whether a rule's writes that did not go through are remembered (<see cref="WarnUnwritten"/>).</summary>
+    internal bool UnwrittenWarnedForTest(string ruleId) => _unwrittenWarned.ContainsKey(ruleId);
 
     // ── State machine ───────────────────────────────────────────────────────────
 
@@ -705,8 +715,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         if (o.Renotify) Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote);
         if (o.Escalate) Dispatch(outbox, rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
 
-        if (o.StateChanged) PersistState(rule.Id, st);
-        else                PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
+        if (o.StateChanged || st.Unsaved) PersistState(rule.Id, st);
+        else                              PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
     }
 
     /// <summary>What one step of the state machine decided: the transition, and what it owes the channels.</summary>
@@ -808,10 +818,22 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         return o;
     }
 
+    /// <summary>
+    /// Writes a rule's own state. A write that does not go through leaves the state to be written
+    /// again by the rule's next check that decides it (<see cref="MutableState.Unsaved"/>), whether or
+    /// not its state changes then: a Firing rule is written by nothing else, and a restart that found
+    /// the row it had before — Pending — would fire it a second time, or resolve it twice.
+    /// </summary>
     private void PersistState(string ruleId, MutableState st)
     {
         DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
-        _persist.SaveState(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated);
+        if (!_persist.SaveState(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated, out var error))
+        {
+            st.Unsaved = true;
+            WarnUnwritten(ruleId, "the write of its state did not go through; its next check that decides it writes it again", error);
+            return;
+        }
+        st.Unsaved = false;
         st.PersistedEvaluatedAt = evaluated;
     }
 
@@ -826,75 +848,127 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     /// <summary>
     /// Hands what one check of one rule decided to send to the channels as one, off the evaluating
-    /// thread: each channel gets it in the order it was decided — the rule's or its groups' close,
+    /// thread: each receiver gets it in the order it was decided — the rule's or its groups' close,
     /// then resolves, first notifications, re-sends, escalations
-    /// (<see cref="AlertDispatcher.DispatchAsync(IReadOnlyList{AlertFiredEvent})"/>). Each went out on
-    /// its own before, so a resolve and a trigger of one group could reach a receiver either way round.
+    /// (<see cref="AlertDispatcher.PartsOf"/>). Each went out on its own before, so a resolve and a
+    /// trigger of one group could reach a receiver either way round.
     ///
-    /// <para><b>One check after another.</b> A rule's batch starts when its previous batch has ended
-    /// — every channel answered it, or gave it up at its own time limit — so a slow receiver cannot get
-    /// a group's resolve of one check before the trigger of the check before it, which would leave
-    /// PagerDuty an incident nobody closes. Past <see cref="MaxWaitingBatches"/> batches waiting
-    /// behind a channel that does not answer, a batch goes at once, and the log says the order was
-    /// not kept (<see cref="WarnOrderNotKept"/>).</para>
+    /// <para><b>One check after another, at each receiver.</b> A receiver's part of a rule's check
+    /// goes when its part of the rule's check before has ended — answered, or given up at its own time
+    /// limit — so a slow receiver cannot get a group's resolve of one check before the trigger of the
+    /// check before it, which would leave PagerDuty an incident nobody closes. The rule's other
+    /// receivers do not wait for it: each has its own chain (<see cref="SendChain"/>), so a receiver
+    /// that does not answer holds back only its own notifications, as it did when each went on its
+    /// own. Past <see cref="MaxWaitingBatches"/> parts waiting at one receiver, the oldest of them
+    /// goes at once, beside the part it waited for, and the new one takes its place at the end: no
+    /// part overtakes one decided before it that still waits, only the answer of the one on the wire
+    /// is not waited for, and the log says so (<see cref="WarnOrderNotKept"/>).</para>
+    ///
+    /// <para>A receiver is known by where it sends (<see cref="AlertDispatcher.ReceiverOf"/>), not by
+    /// its place in the rule: an edit that keeps a channel's receiver — its tier, its least severity,
+    /// its place among the channels changed — keeps the order of what that receiver is sent across
+    /// the edit; one that changes where it sends starts a chain of its own, as the receiver is a
+    /// new one, and the old receiver's chain ends with what it was handed.</para>
     /// </summary>
     private void Send(AlertRule rule, List<AlertFiredEvent> outbox)
     {
         if (outbox.Count == 0) return;
         var batch = outbox.ToArray();
         _onSendForTest?.Invoke(batch);
+        _dispatcher.LogEvents(batch);
+        var parts = AlertDispatcher.PartsOf(batch);
+        if (parts.Count == 0) return;
 
-        Task sending;
-        bool unordered = false;
+        var sends = new Task[parts.Count];
+        List<AlertDispatcher.ReceiverPart>? unordered = null;
         lock (_chainLock)
-        {
-            _chains.TryGetValue(rule.Id, out var chain);
-            if (chain is null || chain.Tail.IsCompleted)
-            {
-                sending = Task.Run(() => _dispatcher.DispatchAsync(batch));
-                _chains[rule.Id] = new SendChain { Tail = sending };
-            }
-            else if (chain.Waiting < MaxWaitingBatches)
-            {
-                chain.Waiting++;
-                sending = chain.Tail.ContinueWith(_ =>
-                {
-                    lock (_chainLock) chain.Waiting--;
-                    return _dispatcher.DispatchAsync(batch);
-                }, CancellationToken.None, TaskContinuationOptions.DenyChildAttach, TaskScheduler.Default).Unwrap();
-                chain.Tail = sending;
-            }
-            else
-            {
-                sending = Task.Run(() => _dispatcher.DispatchAsync(batch));
-                chain.Tail = Task.WhenAll(chain.Tail, sending);
-                unordered = true;
-            }
-        }
-        if (unordered) WarnOrderNotKept(rule);
+            for (int i = 0; i < parts.Count; i++)
+                sends[i] = Chain(rule.Id, parts[i], ref unordered);
+        if (unordered is not null)
+            foreach (var part in unordered) WarnOrderNotKept(rule, part);
 
+        var sending = sends.Length == 1 ? sends[0] : Task.WhenAll(sends);
         _sending.TryAdd(sending, rule.Id);
         _ = sending.ContinueWith(
             static (t, all) => ((ConcurrentDictionary<Task, string>)all!).TryRemove(t, out _), _sending,
             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    /// <summary>One rule's batches in flight: the last one handed over, and how many wait for the one before them.</summary>
+    /// <summary>
+    /// Puts one receiver's part of a rule's check in its turn (<see cref="Send"/>): at once when the
+    /// receiver's part of the rule's check before has ended, else after it — or, past
+    /// <see cref="MaxWaitingBatches"/> parts waiting, the oldest waiting goes now and this one waits at
+    /// the end, added to <paramref name="unordered"/>. Under <see cref="_chainLock"/>.
+    /// </summary>
+    private Task Chain(string ruleId, AlertDispatcher.ReceiverPart part, ref List<AlertDispatcher.ReceiverPart>? unordered)
+    {
+        var key = (ruleId, part.Receiver);
+        if (!_chains.TryGetValue(key, out var chain) || chain.Tail.IsCompleted)
+        {
+            var now = Task.Run(() => _dispatcher.SendPartAsync(part));
+            _chains[key] = new SendChain { Tail = now };
+            return now;
+        }
+        if (chain.Waiting.Count >= MaxWaitingBatches)
+        {
+            var oldest = chain.Waiting.First!;
+            chain.Waiting.RemoveFirst();
+            oldest.Value.TrySetResult();
+            (unordered ??= []).Add(part);
+        }
+        var turn   = chain.Waiting.AddLast(new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var before = chain.Tail;
+        var sending = Task.Run(() => SendInTurnAsync(chain, turn, before, part));
+        chain.Tail = sending;
+        return sending;
+    }
+
+    /// <summary>
+    /// A part that waits its turn: it goes once the part before it has ended — or at once, let go as
+    /// the oldest waiting past <see cref="MaxWaitingBatches"/> — and is no longer counted as waiting.
+    /// </summary>
+    private async Task SendInTurnAsync(SendChain chain, LinkedListNode<TaskCompletionSource> turn, Task before, AlertDispatcher.ReceiverPart part)
+    {
+        await Task.WhenAny(before, turn.Value.Task).ConfigureAwait(false);
+        lock (_chainLock)
+            if (turn.List is not null) chain.Waiting.Remove(turn);
+        await _dispatcher.SendPartAsync(part).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One receiver's parts of a rule's checks in flight (<see cref="Chain"/>): the last one handed
+    /// over, which the next waits for, and the ones waiting their turn, oldest first — each let go by
+    /// its node when it goes. Under <see cref="_chainLock"/>.
+    /// </summary>
     private sealed class SendChain
     {
         public required Task Tail;
-        public int Waiting;
+        public readonly LinkedList<TaskCompletionSource> Waiting = new();
     }
 
+    /// <summary>Test seam: how many of a rule's checks' parts wait their turn at a channel's receiver (<see cref="Chain"/>).</summary>
+    internal int WaitingForTest(string ruleId, AlertChannel channel)
+    {
+        lock (_chainLock)
+            return _chains.TryGetValue((ruleId, AlertDispatcher.ReceiverOf(channel)), out var chain) ? chain.Waiting.Count : 0;
+    }
+
+    /// <summary>Test seam: how many checks' batches are handed to the channels and not all answered (<see cref="_sending"/>).</summary>
+    internal int SendingCountForTest => _sending.Count;
+
     private readonly Lock _chainLock = new();
-    /// <summary>By rule id; under <see cref="_chainLock"/>. A chain that has ended is dropped once a cycle (<see cref="ForgetSentChains"/>).</summary>
-    private readonly Dictionary<string, SendChain> _chains = new(StringComparer.Ordinal);
+    /// <summary>
+    /// By rule id and receiver (<see cref="AlertDispatcher.ReceiverOf"/>); under <see cref="_chainLock"/>.
+    /// A chain that has ended is dropped once a cycle (<see cref="ForgetSentChains"/>).
+    /// </summary>
+    private readonly Dictionary<(string Rule, string Receiver), SendChain> _chains = new();
 
     /// <summary>
-    /// How many of a rule's batches may wait for the one before them. Each send has a time limit of
-    /// its own — 15 s for a request (PagerDuty's retries within it), 30 s for an email — so a batch
-    /// ends; a receiver that takes its limit at every send holds the rule's next ones that long, and
-    /// past these the order gives way to the sending. Internal and settable for tests.
+    /// How many of a rule's checks' parts may wait at one receiver for the one before them. Each send
+    /// has a time limit of its own — 15 s for a request, PagerDuty's retries within a budget of their
+    /// own, 30 s for an email — so a part ends; a receiver that takes its limit at every send holds
+    /// the rule's next ones that long, and past these the oldest waiting stops waiting for the answer
+    /// of the one on the wire. Internal and settable for tests.
     /// </summary>
     internal int MaxWaitingBatches { get; set; } = 4;
 
@@ -902,26 +976,33 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     {
         lock (_chainLock)
         {
-            List<string>? ended = null;
-            foreach (var (id, chain) in _chains)
-                if (chain.Tail.IsCompleted) (ended ??= []).Add(id);
-            if (ended is not null) foreach (var id in ended) _chains.Remove(id);
+            List<(string, string)>? ended = null;
+            foreach (var (key, chain) in _chains)
+                if (chain.Tail.IsCompleted) (ended ??= []).Add(key);
+            if (ended is not null) foreach (var key in ended) _chains.Remove(key);
         }
     }
 
-    /// <summary>Says once a minute per rule that a batch went at once, without waiting for the rule's batches before it.</summary>
-    private void WarnOrderNotKept(AlertRule rule)
+    /// <summary>
+    /// Says, once a minute per rule and receiver, that the oldest of a receiver's waiting parts went
+    /// without waiting for the answer of the one before it. The receiver is named by its channel's
+    /// place in the rule and its type: its hook or key is a secret.
+    /// </summary>
+    private void WarnOrderNotKept(AlertRule rule, AlertDispatcher.ReceiverPart part)
     {
         long now = _time.GetTimestamp();
-        if (_orderWarned.TryGetValue(rule.Id, out var last) && _time.GetElapsedTime(last, now) < UnavailableWarnInterval) return;
-        _orderWarned[rule.Id] = now;
+        var key = (rule.Id, part.Receiver);
+        if (_orderWarned.TryGetValue(key, out var last) && _time.GetElapsedTime(last, now) < UnavailableWarnInterval) return;
+        _orderWarned[key] = now;
         _logger.LogWarning(
-            "Alert rule {Rule}: {Waiting} of its checks' notifications already wait for a channel that does not answer, so "
-          + "this check's went at once — a receiver may get them out of the order they were decided in. Said at most "
-          + "once a minute per rule", rule.Id, MaxWaitingBatches);
+            "Alert rule {Rule}: {Waiting} of its checks' notifications already wait for its channel {Position} ({Type}), which "
+          + "has not answered the one before them, so the oldest of them went without waiting for that answer — that receiver "
+          + "may get them out of the order they were decided in. The rule's other channels keep theirs. Said at most once a "
+          + "minute per channel", rule.Id, MaxWaitingBatches, part.Position, part.First.Type);
     }
 
-    private readonly ConcurrentDictionary<string, long> _orderWarned = new();
+    /// <summary>When the order of a rule's receiver was last said not kept (<see cref="WarnOrderNotKept"/>), by rule id and receiver.</summary>
+    private readonly ConcurrentDictionary<(string Rule, string Receiver), long> _orderWarned = new();
 
     /// <summary>
     /// What the checks have handed to the channels and the channels have not all answered yet, with
@@ -952,6 +1033,31 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             "Failed to evaluate alert rule {Rule}: it was passed by (skipped: failed). {Since} more of its checks failed since "
           + "the last such line. Said at most once a minute per rule", rule.Id, since);
         _failedWarned[rule.Id] = (now, 0);
+    }
+
+    /// <summary>When each rule's write that did not go through was last said, and how many failed since; see <see cref="WarnUnwritten"/>.</summary>
+    private readonly ConcurrentDictionary<string, (long At, int Since)> _unwrittenWarned = new();
+
+    /// <summary>
+    /// Says a rule's write to the alert store that did not go through — its state, its groups' rows,
+    /// their delete — and what writes it again (<paramref name="what"/>), with the error and its stack,
+    /// at most once a minute per rule, with how many of its writes failed since the last such line: a
+    /// store that refuses every write would otherwise say so at every check of every rule, each with
+    /// all its groups to write again, and at every cycle for a rule whose rows wait to be deleted.
+    /// </summary>
+    private void WarnUnwritten(string ruleId, string what, Exception? error)
+    {
+        long now = _time.GetTimestamp();
+        var (last, since) = _unwrittenWarned.GetValueOrDefault(ruleId);
+        if (last != 0 && _time.GetElapsedTime(last, now) < UnavailableWarnInterval)
+        {
+            _unwrittenWarned[ruleId] = (last, since + 1);
+            return;
+        }
+        _logger.LogError(error,
+            "Alert rule {Rule}: {What}. {Since} more of its writes to the alert store failed since the last such line. Said at "
+          + "most once a minute per rule", ruleId, what, since);
+        _unwrittenWarned[ruleId] = (now, 0);
     }
 
     /// <summary>
@@ -1635,8 +1741,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     /// <summary>
     /// Waits, up to <see cref="SendDrainLimit"/>, for what the checks handed to the channels before
-    /// the stop: the loop has ended, so nothing more is handed over. What is still unanswered then is
-    /// said in the log, and left — each send logs its own failure.
+    /// the stop: the loop has ended, so nothing more is handed over. A part waiting its turn at its
+    /// receiver goes only when the part before it there ends (<see cref="Send"/>): behind a receiver
+    /// that does not answer, it does not go in that time, and the receivers that answer are not held
+    /// by it. What is still unanswered then is said in the log, and left — each send logs its own failure.
     /// </summary>
     private async Task DrainSendsAsync()
     {
@@ -1650,8 +1758,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 var left  = sending.Where(static s => !s.Key.IsCompleted).ToList();
                 var rules = left.Select(static s => s.Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
                 _logger.LogWarning("Alert notifications still being sent at the stop were not waited for past {Limit}s — "
-                    + "{Batches} batch(es), one per check, sent or waiting their turn, of {RuleCount} rule(s): {Rules}. A receiver "
-                    + "may not have got them", SendDrainLimit.TotalSeconds, left.Count, rules.Count, string.Join(", ", rules));
+                    + "{Batches} batch(es), one per check, with a part on the wire or waiting its turn at its receiver, of {RuleCount} "
+                    + "rule(s): {Rules}. A receiver may not have got them", SendDrainLimit.TotalSeconds, left.Count, rules.Count, string.Join(", ", rules));
             }
             catch (Exception) { /* the line is lost; the teardown is not */ }
         }
@@ -1672,6 +1780,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         public string?         AckedBy;
         public DateTimeOffset? FiringSince;
         public bool            Escalated;
+        /// <summary>A rule's own state whose last write did not go through: its next check that decides it writes it (<see cref="PersistState"/>).</summary>
+        public bool            Unsaved;
     }
 }
 

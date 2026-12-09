@@ -8,8 +8,8 @@ namespace Ameto.Alerts;
 
 /// <summary>
 /// Dispatches an alert state-transition (firing or resolved) to every channel on the rule.
-/// Channels run concurrently; a channel failure is logged and does not affect the others. What one
-/// check sends reaches each channel in the order the check decided it.
+/// Receivers run concurrently; a channel failure is logged and does not affect the others. What one
+/// check sends reaches each receiver in the order the check decided it.
 /// </summary>
 public sealed class AlertDispatcher
 {
@@ -27,53 +27,123 @@ public sealed class AlertDispatcher
         _http   = handler is null ? SharedHttp : new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
     }
 
-    public async Task DispatchAsync(AlertFiredEvent fired)
-    {
-        LogEvent(fired);
-        await Task.WhenAll(fired.Rule.Channels.Where(ch => Takes(ch, fired)).Select(ch => DispatchOneAsync(ch, fired)));
-    }
+    /// <summary>
+    /// The clock of PagerDuty's limits and waits and of an email's limit — not of a request's own
+    /// 15 s, which is the client's. Internal and settable for tests.
+    /// </summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
+
+    /// <summary>One notification — a test's — to every channel of its rule that takes it (<see cref="DispatchAsync(IReadOnlyList{AlertFiredEvent})"/>).</summary>
+    public Task DispatchAsync(AlertFiredEvent fired) => DispatchAsync([fired]);
 
     /// <summary>
     /// What one check of one rule sends, in the order it decided it — a resolve before a trigger,
-    /// then a re-send, then an escalation — sent to each channel one after another, in that order.
+    /// then a re-send, then an escalation — sent to each receiver one after another, in that order.
     /// A receiver that keeps an incident by an id (PagerDuty's dedup key, a webhook's
     /// <c>groups[].id</c>) must not get a group's trigger before the resolve that came first, or it
-    /// closes what fires; and a chat must not end on "resolved" for a group that fires. The channels
-    /// run side by side, as for one notification: a channel that does not answer holds back only
-    /// its own.
+    /// closes what fires; and a chat must not end on "resolved" for a group that fires. The
+    /// receivers run side by side: one that does not answer holds back only its own
+    /// (<see cref="PartsOf"/>).
     /// </summary>
     /// <param name="events">One rule's: the channels are the first event's rule's.</param>
     public async Task DispatchAsync(IReadOnlyList<AlertFiredEvent> events)
     {
         if (events.Count == 0) return;
-        foreach (var e in events) LogEvent(e);
-
-        var sends = new List<Task>();
-        foreach (var channel in events[0].Rule.Channels)
-        {
-            List<AlertFiredEvent>? mine = null;
-            foreach (var e in events)
-                if (Takes(channel, e)) (mine ??= []).Add(e);
-            if (mine is not null) sends.Add(SendInOrderAsync(channel, mine));
-        }
-        await Task.WhenAll(sends);
+        LogEvents(events);
+        await Task.WhenAll(PartsOf(events).Select(SendPartAsync));
     }
 
     /// <summary>
-    /// One channel's part of a check: each send waits for the one before it. A send logs its own
-    /// failure; one that throws all the same is said here, and the sends after it still go.
+    /// One receiver's part of what a check sends: the sends its channels take, in the order the
+    /// check decided them. A channel is known by its receiver (<see cref="ReceiverOf"/>), so two
+    /// channels of a rule that send to one receiver — the same PagerDuty routing key, one of them for
+    /// escalations — make one part, and that receiver gets each notification after the ones decided
+    /// before it, whichever of the two sends it.
     /// </summary>
-    private async Task SendInOrderAsync(AlertChannel channel, List<AlertFiredEvent> events)
+    internal sealed class ReceiverPart
     {
-        foreach (var e in events)
+        /// <summary>Where it sends (<see cref="ReceiverOf"/>). Never said: a chat's hook and a routing key are secrets.</summary>
+        public required string       Receiver { get; init; }
+        /// <summary>The rule's first channel of this receiver — the one the log names, by its type and <see cref="Position"/>.</summary>
+        public required AlertChannel First    { get; init; }
+        /// <summary>Where <see cref="First"/> stands among the rule's channels, from 1.</summary>
+        public required int          Position { get; init; }
+        public List<(AlertChannel Channel, AlertFiredEvent Event)> Sends { get; } = [];
+    }
+
+    /// <summary>
+    /// Who a channel sends to — its type and its destination: a webhook's URL, a mail server's host
+    /// and port and the address, a Telegram bot and chat, a Slack, Discord or Teams hook, a PagerDuty
+    /// routing key, the methods and URLs of an HTTP flow's steps. What else a channel says — its tier,
+    /// its least severity, a webhook's headers, a flow's bodies — does not change who gets its sends:
+    /// an edit of the rule that keeps a channel's receiver keeps the order of what the receiver is sent
+    /// (<see cref="AlertEvaluator"/>'s chain of a rule's checks, one per receiver).
+    /// </summary>
+    internal static string ReceiverOf(AlertChannel channel) => channel switch
+    {
+        WebhookChannel   wh => "webhook\n" + wh.Url,
+        SmtpChannel      sm => "smtp\n" + sm.Host + "\n" + sm.Port.ToString(CultureInfo.InvariantCulture) + "\n" + sm.To,
+        TelegramChannel  tg => "telegram\n" + tg.BotToken + "\n" + tg.ChatId,
+        SlackChannel     sl => "slack\n" + sl.WebhookUrl,
+        DiscordChannel   dc => "discord\n" + dc.WebhookUrl,
+        TeamsChannel     tm => "teams\n" + tm.WebhookUrl,
+        PagerDutyChannel pd => "pagerduty\n" + pd.RoutingKey,
+        HttpFlowChannel  hf => "httpflow" + string.Concat(hf.Steps.Select(static s => "\n" + s.Method + " " + s.Url)),
+        _                   => channel.Type,
+    };
+
+    /// <summary>
+    /// The parts of a check's sends, one per receiver, in the order the rule's channels name their
+    /// receivers; a receiver no send of the check goes to has none. Each part holds, event by event in
+    /// the order given, the receiver's channels that take the event (<see cref="Takes"/>).
+    /// </summary>
+    internal static List<ReceiverPart> PartsOf(IReadOnlyList<AlertFiredEvent> events)
+    {
+        var parts = new List<ReceiverPart>();
+        if (events.Count == 0) return parts;
+        var channels = events[0].Rule.Channels;
+        var of       = new ReceiverPart[channels.Count];
+        var byKey    = new Dictionary<string, ReceiverPart>(StringComparer.Ordinal);
+        for (int i = 0; i < channels.Count; i++)
         {
-            try { await DispatchOneAsync(channel, e); }
+            string receiver = ReceiverOf(channels[i]);
+            if (!byKey.TryGetValue(receiver, out var part))
+            {
+                byKey[receiver] = part = new ReceiverPart { Receiver = receiver, First = channels[i], Position = i + 1 };
+                parts.Add(part);
+            }
+            of[i] = part;
+        }
+        foreach (var e in events)
+            for (int i = 0; i < channels.Count; i++)
+                if (Takes(channels[i], e)) of[i].Sends.Add((channels[i], e));
+        parts.RemoveAll(static p => p.Sends.Count == 0);
+        return parts;
+    }
+
+    /// <summary>
+    /// One receiver's part of a check: each send waits for the one before it. A send logs its own
+    /// failure; one that throws all the same is said here, and the sends after it still go. PagerDuty
+    /// found down by one of the part's events is tried once by each event after it (<see cref="PagerDutyPart"/>).
+    /// </summary>
+    internal async Task SendPartAsync(ReceiverPart part)
+    {
+        var pagerDuty = new PagerDutyPart();
+        foreach (var (channel, e) in part.Sends)
+        {
+            try { await DispatchOneAsync(channel, e, pagerDuty); }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Alert dispatch to a {Channel} channel failed for rule {Rule}; the notifications after it still go",
                     channel.GetType().Name, e.Rule.Name);
             }
         }
+    }
+
+    /// <summary>Says each of a check's notifications in the log, once, when the check hands them over.</summary>
+    internal void LogEvents(IReadOnlyList<AlertFiredEvent> events)
+    {
+        foreach (var e in events) LogEvent(e);
     }
 
     private void LogEvent(AlertFiredEvent fired)
@@ -96,7 +166,7 @@ public sealed class AlertDispatcher
     private static bool SeverityAllows(AlertChannel c, AlertSeverity ruleSeverity) =>
         c.MinSeverity is null || ruleSeverity >= c.MinSeverity.Value;
 
-    private Task DispatchOneAsync(AlertChannel channel, AlertFiredEvent fired) => channel switch
+    private Task DispatchOneAsync(AlertChannel channel, AlertFiredEvent fired, PagerDutyPart pagerDuty) => channel switch
     {
         WebhookChannel   wh => SendWebhookAsync(wh, fired),
         SmtpChannel      sm => SendSmtpAsync(sm, fired),
@@ -104,7 +174,7 @@ public sealed class AlertDispatcher
         SlackChannel     sl => SendSlackAsync(sl, fired),
         DiscordChannel   dc => SendDiscordAsync(dc, fired),
         TeamsChannel     tm => SendTeamsAsync(tm, fired),
-        PagerDutyChannel pd => SendPagerDutyAsync(pd, fired),
+        PagerDutyChannel pd => SendPagerDutyAsync(pd, fired, pagerDuty),
         HttpFlowChannel  hf => SendHttpFlowAsync(hf, fired),
         _                   => Task.CompletedTask,
     };
@@ -412,80 +482,119 @@ public sealed class AlertDispatcher
     /// group, its dedup key the rule's and the group's id. The groups are incidents apart, so they go
     /// <see cref="PagerDutyGroupsAtOnce"/> at a time, each on its own — one that fails, or takes its
     /// <see cref="PagerDutyBudget"/>, keeps no other from its own. The notification after this one
-    /// waits for all of them (<see cref="SendInOrderAsync"/>): a group's resolve is answered before
+    /// waits for all of them (<see cref="SendPartAsync"/>): a group's resolve is answered before
     /// its trigger.
     /// </summary>
-    private async Task SendPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired)
+    private async Task SendPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired, PagerDutyPart part)
     {
         if (fired.Groups.Count > 0)
         {
             await Parallel.ForEachAsync(fired.Groups, new ParallelOptions { MaxDegreeOfParallelism = PagerDutyGroupsAtOnce },
-                async (g, _) => await PostPagerDutyAsync(ch, fired, "ameto-" + fired.Rule.Id + "-" + g.Id, g.Value, g.Label, g.Id));
+                async (g, _) => await PostPagerDutyAsync(ch, fired, part, "ameto-" + fired.Rule.Id + "-" + g.Id, g.Value, g.Label, g.Id));
             return;
         }
         // dedup_key ties trigger↔resolve to the same incident.
-        await PostPagerDutyAsync(ch, fired, "ameto-" + fired.Rule.Id, fired.Value, null, null);
+        await PostPagerDutyAsync(ch, fired, part, "ameto-" + fired.Rule.Id, fired.Value, null, null);
     }
 
     /// <summary>The Events API v2 endpoint every PagerDuty event goes to.</summary>
     private const string PagerDutyEventsUrl = "https://events.pagerduty.com/v2/enqueue";
 
     /// <summary>
-    /// How long one PagerDuty event may take, its retries included: a request's own limit, 15 s.
-    /// Internal and settable for tests.
+    /// How long one PagerDuty event may take, its retries included, from its first try: no wait is
+    /// begun that would end past it, and a try it finds on the wire is cut. Internal and settable for tests.
     /// </summary>
     internal TimeSpan PagerDutyBudget { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// How long one try of a PagerDuty event waits for an answer: past it the try has had none, and
+    /// the event is sent again while its <see cref="PagerDutyBudget"/> lasts — so a request lost on
+    /// the way is not the event's last. Under the request's own 15 s. Internal and settable for tests.
+    /// </summary>
+    internal TimeSpan PagerDutyAttemptLimit { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>The wait before a PagerDuty event's first retry, doubled before each one after. Internal and settable for tests.</summary>
     internal TimeSpan PagerDutyRetryDelay { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// One PagerDuty event. PagerDuty takes it with a 2xx (202); an event it did not take is a failure
-    /// like a request that threw. One it may take later — 429, too many events; a 5xx; no answer — is
-    /// sent again while its <see cref="PagerDutyBudget"/> lasts, a wait that doubles between tries;
-    /// one it refused — any other 4xx: the body or the routing key — is not, as a retry gets the same
-    /// answer. An event that does not go is logged with the rule, the group's id — never its label,
-    /// data from the source — PagerDuty's last answer, and what the last try came to when it was not
-    /// that answer: "500 (InternalServerError), then no answer within 15 s".
+    /// What one receiver's part of a check (<see cref="SendPartAsync"/>) found of PagerDuty: once one of
+    /// its events was not taken within its <see cref="PagerDutyBudget"/> — a 429, a 5xx, no answer, a
+    /// failed request at every try — PagerDuty is down for the part, and no event of it is sent again
+    /// after a try that failed: each one not sent yet is tried once. So a part of a check ends within
+    /// one event's budget and then one <see cref="PagerDutyAttemptLimit"/> for each
+    /// <see cref="PagerDutyGroupsAtOnce"/> of its other events — 15 s and 2 min for a hundred groups
+    /// PagerDuty does not answer — not a budget per four groups.
     /// </summary>
-    private async Task PostPagerDutyAsync(PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group, string? groupId)
+    private sealed class PagerDutyPart
+    {
+        public volatile bool Down;
+    }
+
+    /// <summary>
+    /// One PagerDuty event. PagerDuty takes it with a 2xx (202); an event it did not take is a failure
+    /// like a request that threw. One it may take later — 429, too many events; a 5xx; no answer
+    /// within a try's <see cref="PagerDutyAttemptLimit"/>; a request that failed — is sent again while
+    /// its <see cref="PagerDutyBudget"/> lasts, a wait that doubles between tries, and not when the
+    /// part it is of found PagerDuty down (<see cref="PagerDutyPart"/>); one it refused — any other
+    /// 4xx: the body or the routing key — is not, as a retry gets the same answer. An event that does
+    /// not go is logged with the rule, the group's id — never its label, data from the source —
+    /// PagerDuty's last answer, and what the last try came to when it was not that answer:
+    /// "500 (InternalServerError), then no answer within 5 s" — the time that try had.
+    /// </summary>
+    private async Task PostPagerDutyAsync(
+        PagerDutyChannel ch, AlertFiredEvent fired, PagerDutyPart part, string dedupKey, double value, string? group, string? groupId)
     {
         string body = JsonSerializer.Serialize(PagerDutyBody(ch, fired, dedupKey, value, group), _json);
-        using var budget = new CancellationTokenSource(PagerDutyBudget);
+        var time  = Time;
+        long began = time.GetTimestamp();
+        using var budget = new CancellationTokenSource(PagerDutyBudget, time);
         var wait = PagerDutyRetryDelay;
         int attempts = 0;
         string? said = null;   // PagerDuty's last answer
         string answer;         // what the last try came to
         Exception? error = null;
+        bool down = false;     // not sent again: the part found PagerDuty down by another event
         while (true)
         {
             attempts++;
-            try
+            long tried = time.GetTimestamp();
+            using (var limit = new CancellationTokenSource(PagerDutyAttemptLimit, time))
+            using (var either = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, limit.Token))
             {
-                using var content = new StringContent(body, Encoding.UTF8, "application/json");
-                using var resp = await _http.PostAsync(PagerDutyEventsUrl, content, budget.Token);
-                if (resp.IsSuccessStatusCode) return;
-                int status = (int)resp.StatusCode;
-                said = answer = $"{status} ({resp.StatusCode})";
-                error  = null;
-                if (status != 429 && status < 500) break;   // refused: sent again, it is refused again
+                try
+                {
+                    using var content = new StringContent(body, Encoding.UTF8, "application/json");
+                    using var resp = await _http.PostAsync(PagerDutyEventsUrl, content, either.Token);
+                    if (resp.IsSuccessStatusCode) return;
+                    int status = (int)resp.StatusCode;
+                    said = answer = $"{status} ({resp.StatusCode})";
+                    error  = null;
+                    if (status != 429 && status < 500) break;   // refused: sent again, it is refused again
+                }
+                catch (OperationCanceledException ex) when (either.IsCancellationRequested || ex.InnerException is TimeoutException)
+                {
+                    // The try's limit, the event's budget — or the request's own 15 s, should a try be given more.
+                    answer = $"no answer within {time.GetElapsedTime(tried).TotalSeconds:0.#} s";
+                    error  = null;
+                }
+                catch (Exception ex)
+                {
+                    answer = "the request failed";
+                    error  = ex;
+                }
             }
-            catch (OperationCanceledException) when (budget.IsCancellationRequested)
-            {
-                answer = $"no answer within {PagerDutyBudget.TotalSeconds:0.#} s";
-                break;
-            }
-            catch (Exception ex)
-            {
-                answer = "the request failed";
-                error  = ex;
-            }
-            try { await Task.Delay(wait, budget.Token); }
-            catch (OperationCanceledException) { break; }   // no time left for another try
+            // The next try comes after the wait, within the budget: a wait that would end past it is not
+            // begun. The event's own budget is asked first, so an event whose time is up says its own
+            // answer, whichever of the part's events found PagerDuty down first.
+            if (wait >= PagerDutyBudget - time.GetElapsedTime(began)) { part.Down = true; break; }
+            if (part.Down) { down = true; break; }   // another of the part's events found PagerDuty down
+            try { await Task.Delay(wait, time, budget.Token); }
+            catch (OperationCanceledException) { part.Down = true; break; }
             wait *= 2;
         }
 
         string told = said is null || said == answer ? answer : said + ", then " + answer;
+        if (down) told += $"; not sent again: another of the check's events was not taken within its {PagerDutyBudget.TotalSeconds:0.#} s";
         if (groupId is null)
             _logger.LogError(error, "PagerDuty did not take the event for rule {Rule}: {Answer}, after {Attempts} attempt(s)",
                 fired.Rule.Name, told, attempts);
@@ -622,14 +731,18 @@ public sealed class AlertDispatcher
     /// <summary>
     /// How long one email may take to hand to its mail server, connection included; past it, it is
     /// given up and said. A mail server that does not answer would otherwise hold every notification
-    /// after it — the check's next ones on this channel, and the rule's next checks behind them.
+    /// after it — the check's next ones to this receiver, and the rule's next checks' behind them.
     /// Internal and settable for tests.
     /// </summary>
     internal TimeSpan SmtpTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>Test seam: hands an email to its mail server — <see cref="SmtpClient.SendMailAsync(MailMessage, CancellationToken)"/>.</summary>
+    internal Func<SmtpClient, MailMessage, CancellationToken, Task> SendMail { get; set; } =
+        static (client, msg, ct) => client.SendMailAsync(msg, ct);
+
     private async Task SendSmtpAsync(SmtpChannel ch, AlertFiredEvent fired)
     {
-        using var limit = new CancellationTokenSource(SmtpTimeout);
+        using var limit = new CancellationTokenSource(SmtpTimeout, Time);
         try
         {
             bool resolved = fired.State == AlertState.Ok;
@@ -642,7 +755,18 @@ public sealed class AlertDispatcher
                 client.Credentials = new System.Net.NetworkCredential(ch.Username, ch.Password);
 
             using var msg = new MailMessage(ch.From, ch.To, subject, RenderMessage(fired)) { IsBodyHtml = false };
-            await client.SendMailAsync(msg, limit.Token);
+            // Held to the limit by this wait, not by the token alone: SmtpClient does not end on it a
+            // connection still being made — one to an address that takes it nowhere held the email
+            // until the system gave the connection up, 21 s later on Windows (.NET 10), about two
+            // minutes on Linux. The client's disposal on the way out aborts it.
+            var sending = SendMail(client, msg, limit.Token);
+            try { await sending.WaitAsync(limit.Token); }
+            catch (OperationCanceledException) when (!sending.IsCompleted)
+            {
+                _ = sending.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
         }
         catch (Exception) when (limit.IsCancellationRequested)
         {

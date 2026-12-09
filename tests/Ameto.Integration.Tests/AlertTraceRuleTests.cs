@@ -1755,9 +1755,74 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal("/b", Assert.Single(Assert.Single(_sent, f => f.State == AlertState.Ok).Groups).Label);
     }
 
+    /// <summary>
+    /// A restart as the server makes one reads the rules again from the store, not the objects a test
+    /// saved: a TraceQL rule read back — its query, its measure, its keys — gives the definition its
+    /// groups' rows were written under, so they go on under their ids, firing, with nothing to send.
+    /// </summary>
+    [Fact]
+    public async Task A_TraceQL_rules_groups_go_on_after_a_restart_that_reads_the_rule_again()
+    {
+        Spans(6, status: SpanStatusCode.Error, attrs: [("http.route", "/pay")]);
+        Spans(7, status: SpanStatusCode.Error, attrs: [("http.route", "/cart")]);
+        TraceRule("reread", "{ status = error && .http.route != \"/health\" }", AlertMeasureKind.Count, 5, groupBy: [".http.route"], perGroup: true);
+        await Check();
+        var before = State("reread").Groups!.ToDictionary(g => g.Label, g => g.Id);
+        Assert.Equal(2, before.Count);
+
+        await RestartReadingTheRules();
+        _sent.Clear();
+        await Check();
+
+        Assert.Empty(_sent);
+        var after = State("reread").Groups!;
+        Assert.Equal(before, after.ToDictionary(g => g.Label, g => g.Id));
+        Assert.All(after, g => Assert.Equal(AlertState.Firing, g.State));
+    }
+
+    /// <summary>
+    /// The same for a metric rule read back: its label filters, its quantile and its keys give the
+    /// definition its groups' rows were written under.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_rules_groups_go_on_after_a_restart_that_reads_the_rule_again()
+    {
+        _metrics.Series = [Series(90, ("route", "/b")), Series(70, ("route", "/c"))];
+        Save(new AlertRule
+        {
+            Id = "reread-m", Name = "reread-m", Source = AlertSource.Metric, Metric = "http_latency", Aggregation = "quantile", Quantile = 0.95,
+            GroupBy = ["route"], PerGroup = true, Labels = new Dictionary<string, string> { ["region"] = "eu", ["env"] = "prod|staging" },
+            Threshold = 50, Window = TimeSpan.FromMinutes(10), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
+        });
+        await Check();
+        var before = State("reread-m").Groups!.ToDictionary(g => g.Label, g => g.Id);
+        Assert.Equal(2, before.Count);
+
+        await RestartReadingTheRules();
+        _sent.Clear();
+        await Check();
+
+        Assert.Empty(_sent);
+        var after = State("reread-m").Groups!;
+        Assert.Equal(before, after.ToDictionary(g => g.Label, g => g.Id));
+        Assert.All(after, g => Assert.Equal(AlertState.Firing, g.State));
+        Assert.Equal(MetricAggregation.Quantile, _metrics.LastRequest!.Aggregation);
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────────
 
     private Task Check() => _evaluator.EvaluateOnceAsync(_now);
+
+    /// <summary>
+    /// A restart as the server makes one: the evaluator stopped, the rules read again from the store's
+    /// database by a store of their own — not the objects the test saved — and an evaluator over them.
+    /// </summary>
+    private async Task RestartReadingTheRules()
+    {
+        await _evaluator.DisposeAsync();
+        _store = new AlertRuleStore(Path.Combine(_root, "alerts"), new NoopProtector(), NullLogger<AlertRuleStore>.Instance);
+        _evaluator = NewEvaluator();
+    }
 
     private AlertStateSnapshot State(string id) => _evaluator.GetStates().Single(s => s.RuleId == id);
 

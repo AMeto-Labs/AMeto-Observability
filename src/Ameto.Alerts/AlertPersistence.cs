@@ -223,9 +223,21 @@ public sealed class AlertPersistence
     /// When the rule was last evaluated — what a Pending rule's <c>For</c> credit is measured up to
     /// across a restart (#94). Null when unknown; a row written before the column existed reads as null.
     /// </param>
-    public void SaveState(string ruleId, AlertState state, double lastValue,
+    /// <returns>False when the write failed; the error is logged.</returns>
+    public bool SaveState(string ruleId, AlertState state, double lastValue,
         DateTimeOffset? pendingSince, DateTimeOffset? lastFired, DateTimeOffset? evaluatedAt = null)
     {
+        if (SaveState(ruleId, state, lastValue, pendingSince, lastFired, evaluatedAt, out var error)) return true;
+        _logger.LogError(error, "Failed to persist alert state");
+        return false;
+    }
+
+    /// <summary>A rule's own state, as the overload above writes it.</summary>
+    /// <param name="error">Why the write failed — not logged here: the caller says it (the evaluator, once a minute per rule).</param>
+    public bool SaveState(string ruleId, AlertState state, double lastValue,
+        DateTimeOffset? pendingSince, DateTimeOffset? lastFired, DateTimeOffset? evaluatedAt, out Exception? error)
+    {
+        error = null;
         lock (_lock)
         try
         {
@@ -245,13 +257,24 @@ public sealed class AlertPersistence
             cmd.Parameters.AddWithValue("@fired", (object?)lastFired?.UtcTicks ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@eval",  (object?)evaluatedAt?.UtcTicks ?? DBNull.Value);
             cmd.ExecuteNonQuery();
+            return true;
         }
-        catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert state"); }
+        catch (Exception ex) { error = ex; return false; }
     }
 
     /// <summary>Removes a rule's own state — the rule is split by groups now, and its groups carry it.</summary>
-    public void DeleteState(string ruleId)
+    /// <returns>False when the delete failed; the error is logged.</returns>
+    public bool DeleteState(string ruleId)
     {
+        if (DeleteState(ruleId, out var error)) return true;
+        _logger.LogError(error, "Failed to delete alert state");
+        return false;
+    }
+
+    /// <summary>As the overload above, with the error given back, not logged: the caller says it (the evaluator, once a minute per rule).</summary>
+    public bool DeleteState(string ruleId, out Exception? error)
+    {
+        error = null;
         lock (_lock)
         try
         {
@@ -260,8 +283,9 @@ public sealed class AlertPersistence
             cmd.CommandText = "DELETE FROM alert_state WHERE rule_id = @id";
             cmd.Parameters.AddWithValue("@id", ruleId);
             cmd.ExecuteNonQuery();
+            return true;
         }
-        catch (Exception ex) { _logger.LogError(ex, "Failed to delete alert state"); }
+        catch (Exception ex) { error = ex; return false; }
     }
 
     public IReadOnlyList<(string RuleId, AlertState State, double LastValue, DateTimeOffset? Pending, DateTimeOffset? Fired, DateTimeOffset? Evaluated)> LoadStates()
@@ -297,6 +321,10 @@ public sealed class AlertPersistence
     public bool SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows) =>
         ApplyGroupStates(ruleId, [], rows);
 
+    /// <summary>As <see cref="SaveGroupStates(string, IReadOnlyList{AlertGroupStateRow})"/>, with the error given back, not logged.</summary>
+    public bool SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows, out Exception? error) =>
+        ApplyGroupStates(ruleId, [], rows, deleteAll: false, keepOnly: null, out error);
+
     /// <summary>
     /// What one check did to a rule's rows, as one transaction: the rows of <paramref name="deletes"/>
     /// go — groups it forgot, rows to be written whole again; every row of the rule with
@@ -308,13 +336,29 @@ public sealed class AlertPersistence
     public bool ApplyGroupStates(
         string ruleId, IReadOnlyCollection<string> deletes, IReadOnlyList<AlertGroupStateRow> rows, bool deleteAll = false)
     {
-        if (rows.Count == 0 && deletes.Count == 0 && !deleteAll) return true;
+        if (ApplyGroupStates(ruleId, deletes, rows, deleteAll, keepOnly: null, out var error)) return true;
+        _logger.LogError(error, "Failed to persist alert group states");
+        return false;
+    }
+
+    /// <summary>
+    /// As the overload above, with the error given back, not logged — the caller says it (the
+    /// evaluator, once a minute per rule) — and, with <paramref name="keepOnly"/>, every row of the rule
+    /// whose group is not in it deleted with <paramref name="deletes"/>: the rows of groups forgotten
+    /// while the writes failed, past the number of them remembered one by one.
+    /// </summary>
+    public bool ApplyGroupStates(
+        string ruleId, IReadOnlyCollection<string> deletes, IReadOnlyList<AlertGroupStateRow> rows, bool deleteAll,
+        IReadOnlySet<string>? keepOnly, out Exception? error)
+    {
+        error = null;
+        if (rows.Count == 0 && deletes.Count == 0 && !deleteAll && keepOnly is null) return true;
         lock (_lock)
         try
         {
             using var conn = Open();
             using var tx   = conn.BeginTransaction();
-            if (deleteAll || deletes.Count > 0)
+            if (deleteAll || deletes.Count > 0 || keepOnly is not null)
             {
                 using var del = conn.CreateCommand();
                 del.Transaction = tx;
@@ -326,9 +370,17 @@ public sealed class AlertPersistence
                 }
                 else
                 {
+                    var ids = new HashSet<string>(deletes, StringComparer.Ordinal);
+                    if (keepOnly is not null)
+                    {
+                        del.CommandText = "SELECT group_id FROM alert_group_state WHERE rule_id = @rid";
+                        using var r = del.ExecuteReader();
+                        while (r.Read())
+                            if (r.GetString(0) is var id && !keepOnly.Contains(id)) ids.Add(id);
+                    }
                     del.CommandText = "DELETE FROM alert_group_state WHERE rule_id = @rid AND group_id = @gid";
                     var pDel = del.Parameters.Add("@gid", SqliteType.Text);
-                    foreach (var id in deletes) { pDel.Value = id; del.ExecuteNonQuery(); }
+                    foreach (var id in ids) { pDel.Value = id; del.ExecuteNonQuery(); }
                 }
             }
 
@@ -380,7 +432,7 @@ public sealed class AlertPersistence
             tx.Commit();
             return true;
         }
-        catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert group states"); return false; }
+        catch (Exception ex) { error = ex; return false; }
 
         static object Ticks(DateTimeOffset? t) => (object?)t?.UtcTicks ?? DBNull.Value;
     }
@@ -391,6 +443,15 @@ public sealed class AlertPersistence
     /// </summary>
     public bool DeleteGroupStates(string ruleId, IReadOnlyCollection<string>? groupIds = null)
     {
+        if (DeleteGroupStates(ruleId, groupIds, out var error)) return true;
+        _logger.LogError(error, "Failed to delete alert group states");
+        return false;
+    }
+
+    /// <summary>As the overload above, with the error given back, not logged: the caller says it (the evaluator, once a minute per rule).</summary>
+    public bool DeleteGroupStates(string ruleId, IReadOnlyCollection<string>? groupIds, out Exception? error)
+    {
+        error = null;
         if (groupIds is { Count: 0 }) return true;
         lock (_lock)
         try
@@ -414,7 +475,7 @@ public sealed class AlertPersistence
             tx.Commit();
             return true;
         }
-        catch (Exception ex) { _logger.LogError(ex, "Failed to delete alert group states"); return false; }
+        catch (Exception ex) { error = ex; return false; }
     }
 
     /// <param name="unreadable">Where the rows whose key cannot be read go, by their rule and group:

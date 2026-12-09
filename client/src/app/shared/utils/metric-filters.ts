@@ -28,3 +28,15 @@ export function unparsedMetricFilters(raw: string): string[] {
 export function metricFiltersText(labels: Record<string, string> | null | undefined): string {
   return Object.entries(labels ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
 }
+
+/**
+ * The keys to group by in the Metrics page's address — its own, and the one its alert button hands
+ * the rule editor — each in a <code>by</code> of its own: a key with a comma in it, which an OTLP
+ * attribute may have, comes back whole. An address made before <code>by</code> joined the keys with
+ * commas in one <code>gb</code>, and is read as it was written.
+ */
+export function groupByParam(params: { getAll(name: string): string[]; get(name: string): string | null }): string[] {
+  const by = params.getAll('by').filter(Boolean);
+  if (by.length) return by;
+  return (params.get('gb') ?? '').split(',').map(k => k.trim()).filter(Boolean);
+}

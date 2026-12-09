@@ -24,7 +24,7 @@ import { SearchHistoryComponent } from '../../shared/components/search-history/s
 import { ScopedSearchHistory, SearchHistoryService } from '../../core/services/search-history.service';
 import { SearchScope } from '../../core/models/search-history.model';
 import { AuthService } from '../../core/services/auth.service';
-import { parseMetricFilters } from '../../shared/utils/metric-filters';
+import { groupByParam, parseMetricFilters } from '../../shared/utils/metric-filters';
 
 const PRESETS: readonly [string, number][] = [
   ['15m', 0.25], ['30m', 0.5], ['1h', 1], ['3h', 3], ['6h', 6], ['12h', 12], ['24h', 24],
@@ -190,7 +190,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
       this.pending = {
         agg:     (q.get('agg') as MetricAggregation) || 'rate',
         q:       q.get('q') ? +q.get('q')! : 0.95,
-        gb:      q.get('gb') ? q.get('gb')!.split(',').filter(Boolean) : [],
+        gb:      groupByParam(q),
         filters: q.get('filters') ?? '',
       };
     }
@@ -199,14 +199,16 @@ export class MetricsComponent implements OnInit, OnDestroy {
   private syncUrl() {
     const m = this.selected();
     const inQuery = this.mode() === 'query';
-    const qp: Record<string, string | null> = {
+    const qp: Record<string, string | string[] | null> = {
       range:   this.preset() === '1h' ? null : this.preset(),
       cfrom:   this.preset() === 'custom' && this.customFrom ? this.customFrom : null,
       cto:     this.preset() === 'custom' && this.customTo   ? this.customTo   : null,
       metric:  inQuery && m ? m.name : null,
       agg:     inQuery && m ? this.aggregation() : null,
       q:       inQuery && m && this.aggregation() === 'quantile' ? String(this.quantile()) : null,
-      gb:      inQuery && m && this.groupBy().length ? this.groupBy().join(',') : null,
+      // Each key in a 'by' of its own (groupByParam); an address's 'gb' of an earlier build goes.
+      by:      inQuery && m && this.groupBy().length ? this.groupBy() : null,
+      gb:      null,
       filters: inQuery && m && this.filtersRaw().trim() ? this.filtersRaw().trim() : null,
     };
     this.router.navigate([], {
@@ -410,7 +412,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
       metric:  m.name,
       agg:     this.aggregation(),
       q:       this.aggregation() === 'quantile' ? String(this.quantile()) : null,
-      gb:      this.groupBy().length ? this.groupBy().join(',') : null,
+      by:      this.groupBy().length ? this.groupBy() : null,
       filters: this.filtersRaw().trim() || null,
     } });
   }
@@ -431,7 +433,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
     if (!p) return raw;
     const agg = p.agg === 'quantile' ? `p${Math.round(p.quantile * 100)}` : p.agg;
     let s = `${p.metric} · ${agg}`;
-    if (p.groupBy.length) s += ` by ${p.groupBy.join(',')}`;
+    if (p.groupBy.length) s += ` by ${p.groupBy.join(', ')}`;
     if (p.filters)        s += ` · ${p.filters}`;
     return s;
   };
@@ -618,13 +620,19 @@ function defaultAgg(m: MetricCatalogDto): MetricAggregation {
  * Expr A∘B mode has no canonical form here — syncUrl itself nulls every builder param
  * while in expr mode (nothing to serialise), so expr runs are deliberately never
  * recorded; see the mode guard in MetricsComponent.recordHistory.
+ *
+ * The keys to group by keep the spelling the rows saved before were written in — one gb,
+ * joined with commas — while no key has a comma: a saved row is matched by its text, so a
+ * pinned query run again stays one row. A key with a comma, which that spelling splits in
+ * two, puts each key in a by of its own (groupByParam reads both).
  */
 function serialiseQuery(metric: string, agg: MetricAggregation, quantile: number, groupBy: string[], filters: string): string {
   const p = new URLSearchParams();
   p.set('metric', metric);
   p.set('agg', agg);
   if (agg === 'quantile') p.set('q', String(quantile));
-  if (groupBy.length) p.set('gb', groupBy.join(','));
+  if (groupBy.some(k => k.includes(','))) for (const key of groupBy) p.append('by', key);
+  else if (groupBy.length)                  p.set('gb', groupBy.join(','));
   const f = filters.trim();
   if (f) p.set('filters', f);
   return p.toString();
@@ -643,7 +651,7 @@ function parseQuery(s: string): ParsedQuery | null {
     metric,
     agg:      (p.get('agg') as MetricAggregation) || 'rate',
     quantile: p.get('q') ? +p.get('q')! : 0.95,
-    groupBy:  p.get('gb') ? p.get('gb')!.split(',').filter(Boolean) : [],
+    groupBy:  groupByParam(p),
     filters:  p.get('filters') ?? '',
   };
 }

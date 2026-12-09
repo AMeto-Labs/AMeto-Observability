@@ -41,7 +41,7 @@ describe('the rule editor, for trace and metric rules', () => {
   let validated: AlertRuleUpsertRequest[];
   let updates: [string, AlertRuleUpsertRequest][];
 
-  function setup(params: Record<string, string>, query: Record<string, string>,
+  function setup(params: Record<string, string>, query: Record<string, string | string[]>,
                  opts: { rule?: AlertRule; api?: Partial<ApiService> } = {}) {
     previews = []; validated = []; updates = [];
     const api: Partial<ApiService> = {
@@ -564,7 +564,20 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(chips().map(c => c.getAttribute('aria-pressed'))).toEqual(['false', 'false', 'true']);
 
     // "Open in Metrics" opens the same query at the page's own address.
-    expect(ed.metricsParams()).toEqual({ metric: 'http_latency', agg: 'quantile', q: '0.99', gb: 'pod', filters: 'env=prod|staging' });
+    expect(ed.metricsParams()).toEqual({ metric: 'http_latency', agg: 'quantile', q: '0.99', by: ['pod'], filters: 'env=prod|staging' });
+  });
+
+  it('takes each key to group by the Metrics page hands over whole — a comma in it too — and the gb of an older address as written', async () => {
+    const { fixture, ed } = setup({}, { from: 'metrics', metric: 'http_latency', agg: 'max', by: ['region,zone', 'route'] });
+    await fixture.whenStable();
+    expect(ed.draft().groupBy).toEqual(['region,zone', 'route']);
+    expect(ed.draft().name).toBe('max(http_latency) by region,zone, route');
+    fixture.destroy();
+    TestBed.resetTestingModule();
+
+    const older = setup({}, { from: 'metrics', metric: 'http_latency', agg: 'max', gb: 'region,route' });
+    await older.fixture.whenStable();
+    expect(older.ed.draft().groupBy).toEqual(['region', 'route']);
   });
 
   it('says what it left out of a label filter the Metrics page hands over, as of one typed', async () => {
@@ -724,7 +737,7 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(el.querySelector('.metrics-unlinked')).toBeNull();
   });
 
-  it('opens no Metrics page for a key to group by with a comma in it, which the page\'s address would split in two', async () => {
+  it('opens the Metrics page for a key to group by with a comma in it, each key whole in a by of its own', async () => {
     const rule: AlertRule = {
       ...LEGACY, id: 'r4', source: 'Metric', service: undefined, metric: 'http_latency', aggregation: 'max',
       groupBy: ['region,zone', 'route'], perGroup: true,
@@ -733,23 +746,20 @@ describe('the rule editor, for trace and metric rules', () => {
     await fixture.whenStable();
     await wait(0);
     fixture.detectChanges();
-    const link = () => [...el.querySelectorAll('.q-box a')].find(a => text(a).includes('Open in Metrics')) ?? null;
-    expect(link()).toBeNull();
-    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
-      'Not opened on the Metrics page: its group by cannot hold region,zone as the rule reads it, so it would show another query.');
-
-    // With a label pair the field cannot write as well: both said, in one note.
-    ed.patch({ labels: { tags: 'a,b' } });
-    fixture.detectChanges();
-    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
-      'Not opened on the Metrics page: its label filter cannot hold tags=a,b, and its group by cannot hold region,zone as the rule '
-      + 'reads it, so it would show another query.');
-
-    // Keys without a comma: the link again.
-    ed.patch({ labels: {}, groupBy: ['region', 'route'] });
-    fixture.detectChanges();
+    const link = () => [...el.querySelectorAll<HTMLAnchorElement>('.q-box a')].find(a => text(a).includes('Open in Metrics')) ?? null;
     expect(link()).not.toBeNull();
     expect(el.querySelector('.metrics-unlinked')).toBeNull();
+    expect(ed.metricsParams().by).toEqual(['region,zone', 'route']);
+    const href = new URL(link()!.href, 'http://x').searchParams;
+    expect(href.getAll('by')).toEqual(['region,zone', 'route']);
+    expect(href.has('gb')).toBe(false);
+
+    // A label pair the field cannot write withholds it, and is the one thing said.
+    ed.patch({ labels: { tags: 'a,b' } });
+    fixture.detectChanges();
+    expect(link()).toBeNull();
+    expect(text(el.querySelector('.metrics-unlinked'))).toBe(
+      'Not opened on the Metrics page: its label filter cannot hold tags=a,b as the rule reads it, so it would show another query.');
   });
 
   // ── Leaving, refusals, and the rules of the old kind ──────────────────────
