@@ -667,6 +667,14 @@ public sealed partial class TraceWindowStatsTests
         Assert.Equal(0, e.StatsRebuildQueuedForTest);
         Assert.DoesNotContain(log.Entries, x => x.Message.StartsWith("Rebuilt the span statistics sidecar", StringComparison.Ordinal));
         Assert.Single(log.Entries, x => x.Message.Contains("has changed since its sidecar was written"));
+        if (when == "as its spans are read")
+        {
+            // The machine's fault comes after the settle: the Warning says the segment is not tried again,
+            // and promises no wait of its own (#189).
+            var fault = Assert.Single(log.Entries, x => x.Message.StartsWith("Could not rebuild the span statistics sidecar", StringComparison.Ordinal));
+            Assert.Contains("This segment is not tried again: a read settled it while its rebuild was under way", fault.Message);
+            Assert.DoesNotContain("this segment's not for", fault.Message);
+        }
 
         for (int hour = 0; hour < 2; hour++)
         {

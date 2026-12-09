@@ -657,6 +657,7 @@ public sealed partial class TraceStorageEngine
             // the older release's sidecars after an upgrade among them — for the process's life.
             int  faults;
             long wait, own;
+            bool settled;
             lock (_statsRebuildGate)
             {
                 var r = StatsRebuildLocked(trcPath);
@@ -667,6 +668,16 @@ public sealed partial class TraceStorageEngine
                 _statsRebuildPausedUntil = NowMs() + wait;
                 own       = StatsRebuildFaultDelayMs(++r.Faults);
                 RequeueLocked(r, _statsRebuildPausedUntil + own);
+                settled   = r.Final;     // a read settled it under this rebuild: not queued again, nothing to wait for
+            }
+            if (settled)
+            {
+                _logger.LogWarning(ex,
+                    "Could not rebuild the span statistics sidecar of {File} ({Failures} machine fault(s) in a row); no "
+                  + "sidecar is rebuilt for {Wait}. This segment is not tried again: a read settled it while its rebuild "
+                  + "was under way, its spans changed since its sidecar was written",
+                    trcPath, faults, TimeSpan.FromMilliseconds(wait));
+                return;
             }
             _logger.LogWarning(ex,
                 "Could not rebuild the span statistics sidecar of {File} ({Failures} machine fault(s) in a row); no "
