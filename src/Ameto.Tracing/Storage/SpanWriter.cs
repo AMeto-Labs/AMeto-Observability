@@ -101,6 +101,65 @@ internal static class SpanWriter
     internal const ushort NewestVersion  = 4;
 
     /// <summary>
+    /// The start-time range a segment's FILE NAME declares: <c>spans-{min}-{max}-{count}-{nonce}.trc</c>,
+    /// as a flush and a merge name it, or <c>spans-{min}-{max}-{count}.trc</c>, as the first builds did
+    /// (the nonce came in June 2026). Either bound may be negative — a start time is whatever the
+    /// producer sent — and the nonce is letters and digits.
+    ///
+    /// <para>WHAT IT IS FOR: the window of a file this build CANNOT read — a newer format, damage, a
+    /// handle someone else holds — so that a read over another window can still be called whole
+    /// (<c>UnreadableRegionLog</c>). The name is written from the same two values as the header, and
+    /// unlike the header no format change can move it.</para>
+    ///
+    /// <para>STRICT, because the answer narrows a claim of completeness: anything else — an operator's
+    /// copy, a name with two numbers — answers false, and the caller treats the file's window as
+    /// unknown, which is every window.</para>
+    /// </summary>
+    internal static bool TryParseSegmentName(string trcPath, out long minNano, out long maxNano)
+    {
+        minNano = maxNano = 0;
+        ReadOnlySpan<char> name = Path.GetFileName(trcPath.AsSpan());
+        if (!name.StartsWith("spans-", StringComparison.OrdinalIgnoreCase)
+         || !name.EndsWith(".trc", StringComparison.OrdinalIgnoreCase)) return false;
+        name = name["spans-".Length..^".trc".Length];
+
+        if (!TakeNumber(ref name, signed: true, out long min) || !TakeDash(ref name)
+         || !TakeNumber(ref name, signed: true, out long max) || !TakeDash(ref name)
+         || !TakeNumber(ref name, signed: false, out _)) return false;
+
+        if (!name.IsEmpty)
+        {
+            if (!TakeDash(ref name) || name.IsEmpty) return false;
+            foreach (char c in name)
+                if (!char.IsAsciiLetterOrDigit(c)) return false;
+        }
+
+        minNano = min;
+        maxNano = max;
+        return true;
+
+        static bool TakeDash(ref ReadOnlySpan<char> s)
+        {
+            if (s.IsEmpty || s[0] != '-') return false;
+            s = s[1..];
+            return true;
+        }
+
+        static bool TakeNumber(ref ReadOnlySpan<char> s, bool signed, out long value)
+        {
+            value = 0;
+            int i = signed && !s.IsEmpty && s[0] == '-' ? 1 : 0;
+            int digits = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            if (i == digits) return false;
+            if (!long.TryParse(s[..i], System.Globalization.NumberStyles.AllowLeadingSign,
+                               System.Globalization.CultureInfo.InvariantCulture, out value)) return false;
+            s = s[i..];
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Header flag (byte 26), bit 0: every span in the file is in start order ACROSS blocks, checked
     /// span by span by the writer that set it. Only the streaming merge sets it (<see cref="WriteMerged"/>
     /// refuses to publish a file it could not keep in order); a flush writes 0, byte for byte as before.
@@ -259,8 +318,9 @@ internal static class SpanWriter
 
         // Nonce keeps the name unique across a v2→v3 rewrite of the same span
         // batch (same min/max/count → same name) — otherwise two flushes would
-        // collide on one path. The name is never parsed back; sidecars share this
-        // base so they stay grouped.
+        // collide on one path. Sidecars share this base so they stay grouped. The
+        // name is parsed back in ONE place, TryParseSegmentName: the window of a
+        // file this build cannot read, which keeps the shape below a contract.
         string nonce    = Guid.NewGuid().ToString("N").Substring(0, 8);
         string baseName = $"spans-{minNano}-{maxNano}-{count}-{nonce}";
         string trcPath  = Path.Combine(dataDir, baseName + ".trc");

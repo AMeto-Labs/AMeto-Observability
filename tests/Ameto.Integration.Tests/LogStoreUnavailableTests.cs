@@ -259,7 +259,10 @@ public sealed class LogStoreUnavailableTests
             Assert.Equal(AlertState.Ok,     rig.StateOf("below"));
             Assert.Empty(rig.Dispatched);
             Assert.Equal(AlertState.Firing, rig.PersistedStateOf("above"));
-            Assert.Single(rig.Log.Lines, l => l.Level == LogLevel.Warning && l.Message.Contains("Log store is Degraded"));
+            var line = Assert.Single(rig.Log.Lines, l => l.Level == LogLevel.Warning && l.Message.Contains("Log store is Degraded"));
+            Assert.Contains("stays partial until a restart — unless all it waits for is the output of an interrupted "
+                          + "merge it could not read, which its maintenance commits once it can", line.Message);
+            Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         }
         finally
         {
@@ -366,6 +369,48 @@ public sealed class LogStoreUnavailableTests
             Assert.Equal("5", res.Headers.RetryAfter?.ToString());
         }
         finally { hold.TrySetResult(); }
+    }
+
+    /// <summary>
+    /// A DEGRADED LOG STORE'S PREVIEW SAYS HOW ITS DEGRADED ENDS: at a restart — unless all it waits for
+    /// is the output of an interrupted merge, which its maintenance commits once it can read it, with no
+    /// restart. The metric store's sentence, with no exception, was the log store's too. No Retry-After:
+    /// nothing here ends on a schedule. The host's log engine is started with its catalog scan made to
+    /// fail as a whole.
+    /// </summary>
+    [Fact]
+    public async Task A_degraded_log_store_s_preview_says_a_restart_ends_it_unless_it_waits_only_for_a_merge_s_output()
+    {
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var factory = new AmetoWebAppFactory();
+        HttpClient    client;
+        StorageEngine storage;
+        StorageEngine.HoldCatalogScanForTest.Value = hold.Task;
+        try
+        {
+            client  = factory.CreateClient();
+            storage = factory.Services.GetRequiredService<StorageEngine>();
+        }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+
+        storage._beforeCatalogScanForTest = static () => throw new IOException("injected: the segments directory cannot be listed");
+        hold.SetResult();
+        await Assert.ThrowsAsync<IOException>(() => storage.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.Equal(QueryAvailability.Degraded, storage.Availability);
+
+        using var res = await client.PostAsJsonAsync("/api/alerts/preview", new
+        {
+            name = "preview", source = "Log", comparator = "GreaterThan", threshold = 1, windowSeconds = 3600,
+        });
+        string body = await res.Content.ReadAsStringAsync();
+        Assert.True(res.StatusCode == HttpStatusCode.ServiceUnavailable, $"{(int)res.StatusCode} — {body}");
+        string error = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("error").GetString()!;
+        Assert.Equal(
+            "The log store could not load all of its data at startup, so the rule's value would be partial: "
+          + "rules over it are not evaluated until the server restarts — unless all it waits for is the output "
+          + "of an interrupted merge it could not read, which it commits once it can "
+          + "(see Ameto:Alerts:EvaluateOnDegradedStore).", error);
+        Assert.Null(res.Headers.RetryAfter);
     }
 
     /// <summary>
