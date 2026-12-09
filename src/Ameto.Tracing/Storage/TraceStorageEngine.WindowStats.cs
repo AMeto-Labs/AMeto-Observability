@@ -532,7 +532,7 @@ public sealed partial class TraceStorageEngine
                 {
                     if (builder.ServiceCount == 0)             // no spans, nothing to say — as the flush writes nothing
                     {
-                        ForgetStatsRebuild(trcPath);
+                        ForgetUnsettledStatsRebuild(trcPath);
                         MachineAnswered();
                         return;
                     }
@@ -836,6 +836,20 @@ public sealed partial class TraceStorageEngine
         lock (_statsRebuildGate)
         {
             if (_statsRebuilds.Remove(trcPath, out var r) && r.Queued) _statsRebuildQueued--;
+        }
+    }
+
+    /// <summary>
+    /// Forgotten as <see cref="ForgetStatsRebuild"/> does — unless a read has settled the segment for good
+    /// while its rebuild was under way (<see cref="StatsRebuild.Final"/>): for a segment still listed that
+    /// entry is what keeps the next read from settling it, and saying so, again.
+    /// </summary>
+    private void ForgetUnsettledStatsRebuild(string trcPath)
+    {
+        lock (_statsRebuildGate)
+        {
+            if (_statsRebuilds.TryGetValue(trcPath, out var r) && !r.Final && _statsRebuilds.Remove(trcPath) && r.Queued)
+                _statsRebuildQueued--;
         }
     }
 

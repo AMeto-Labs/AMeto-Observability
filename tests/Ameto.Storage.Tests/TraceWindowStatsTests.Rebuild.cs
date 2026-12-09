@@ -681,6 +681,57 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
+    /// A SEGMENT SETTLED WHILE ITS REBUILD FINDS NO SPANS STAYS SETTLED (#189). As above, a read settles
+    /// the segment while its rebuild reads the spans — and the rebuild then finds none (the <c>.trc</c>'s
+    /// header made to declare no spans and its footer to end the blocks where they begin): it ends with
+    /// nothing to write, and the entry it
+    /// would have let go is the settled one. Kept: with the changed spans back, the next read meets the
+    /// same disagreeing block and neither settles the segment again nor says so a second time.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_settled_while_its_rebuild_finds_no_spans_stays_settled()
+    {
+        var    all     = Corpus(12_000);
+        var    other   = Corpus(12_000, status: i => i == 1 || i % 7 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        string dir     = Dir("settled-no-spans");
+        string trc     = SpanWriter.Write(dir, all).FilePath;
+        string swap    = SpanWriter.Write(Dir("settled-no-spans-other"), other).FilePath;
+        byte[] sidecar = File.ReadAllBytes(StatsOf(trc));
+        File.Delete(StatsOf(trc));
+        File.Copy(swap, trc, overwrite: true);
+        byte[] changed = File.ReadAllBytes(trc);
+
+        var log = new Captured<TraceStorageEngine>();
+        var e   = Open(dir, logger: log);
+        var w   = W(1_000, 20_000);
+        Assert.True((await Read(e, w)).Unreadable);                          // missing: queued
+        Assert.Equal(1, e.StatsRebuildQueuedForTest);
+
+        TraceStatsRead? settling = null;
+        e._statsRebuildReadForTest = _ =>                                    // no Assert: the rebuild's catch would swallow it
+        {
+            File.WriteAllBytes(StatsOf(trc), sidecar);
+#pragma warning disable xUnit1031 // the seam is synchronous: the read runs inside the rebuild, as a request's would beside it
+            settling = e.GetWindowStatsAsync(w.From, w.To).GetAwaiter().GetResult();
+#pragma warning restore xUnit1031
+            using var fs = new FileStream(trc, FileMode.Open, FileAccess.ReadWrite);
+            fs.Seek(6, SeekOrigin.Begin);
+            fs.Write(BitConverter.GetBytes(0U));                             // the header declares no spans
+            fs.Seek(-28, SeekOrigin.End);
+            fs.Write(BitConverter.GetBytes(27UL));                           // and the blocks end where they begin
+        };
+
+        Assert.True(e.RebuildNextStatsSidecar());
+        File.WriteAllBytes(trc, changed);                                    // the changed spans back
+
+        Assert.True(settling?.Unreadable);
+        Assert.True((await Read(e, w)).Unreadable);
+        Assert.Equal(sidecar, File.ReadAllBytes(StatsOf(trc)));              // the one put back, kept
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
+        Assert.Single(log.Entries, x => x.Message.Contains("has changed since its sidecar was written"));
+    }
+
+    /// <summary>
     /// A REBUILT SIDECAR THAT DOES NOT READ BACK IS NOT PUT IN PLACE, NOR REBUILT AGAIN. The new sidecar
     /// is torn between its write and its read-back (a byte of its section's head): this release's
     /// reader would refuse what its writer just wrote, and a second rebuild would write the same. The
