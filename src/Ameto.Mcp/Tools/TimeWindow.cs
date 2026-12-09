@@ -334,28 +334,45 @@ internal static class SearchCursor
     }
 
     /// <summary>
-    /// The print of what a search searches with, as eight hex digits: the filter as the server reads
-    /// it — trimmed, none when blank; a published tool's with the call's values bound in —, the
-    /// service the call narrowed it to, the levels it is narrowed to — none when it is not: a call
-    /// that names all six is read as one that names none —, and its order. A call's fields and its limit are not in it: they change what an answer shows of the
-    /// events and how many it holds, never which events the search reads. A cursor carries the print
-    /// of its search, and a call that goes on from it with another one is refused: the events past
-    /// the cursor are, for that search, other ones, and none of them was read. A filter that differs
-    /// only in its spacing has another print too.
+    /// The print of what a search searches with, as eight hex digits: the filter as written — its
+    /// ends trimmed, none when blank; a published tool's with the call's values bound in —, the
+    /// service as the call wrote it, in its own case, the levels it is narrowed to — none when it is
+    /// not: a call that names all six is read as one that names none —, and its order. A call's
+    /// fields and its limit are not in it: they change what an answer shows of the events and how
+    /// many it holds, never which events the search reads. A cursor carries the print of its search,
+    /// and a call that goes on from it with another one is refused: the events past the cursor are,
+    /// for that search, other ones, and none of them was read. A filter written with other spaces
+    /// inside, or a service in another case, has another print too, and is refused though it would
+    /// find the same events: the safe side, where a print shared by two searches would lose events.
+    ///
+    /// <para>Each part goes in as its length, a colon and its characters: where a part ends is
+    /// written, not taken from a character that no part holds — a filter and a service may hold
+    /// any, a line break too —, so two searches never share a print by where their parts are cut.</para>
     /// </summary>
     public static string Print(string? filter, string? service, IReadOnlySet<LogLevel>? levels, bool oldestFirst)
     {
-        uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
-        foreach (char c in string.IsNullOrWhiteSpace(filter) ? "" : filter.Trim()) hash = (hash ^ c) * 16777619;
-        hash = (hash ^ '\n') * 16777619;
-        foreach (char c in service ?? "") hash = (hash ^ c) * 16777619;
-        hash = (hash ^ '\n') * 16777619;
         // The levels in their own order, whatever order the call named them in.
+        Span<char> named = stackalloc char[6];
+        int count = 0;
         for (var level = LogLevel.Verbose; level <= LogLevel.Fatal; level++)
-            if (levels?.Contains(level) == true) hash = (hash ^ (uint)('0' + (int)level)) * 16777619;
-        hash = (hash ^ '\n') * 16777619;
-        hash = (hash ^ (oldestFirst ? 'o' : 'n')) * 16777619;
+            if (levels?.Contains(level) == true) named[count++] = (char)('0' + (int)level);
+
+        uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
+        hash = Part(hash, string.IsNullOrWhiteSpace(filter) ? "" : filter.Trim());
+        hash = Part(hash, service);
+        hash = Part(hash, named[..count]);
+        hash = Part(hash, oldestFirst ? "o" : "n");
         return hash.ToString("x8", CultureInfo.InvariantCulture);
+
+        static uint Part(uint hash, ReadOnlySpan<char> part)
+        {
+            Span<char> length = stackalloc char[10];
+            part.Length.TryFormat(length, out int written, provider: CultureInfo.InvariantCulture);
+            foreach (char c in length[..written]) hash = (hash ^ c) * 16777619;
+            hash = (hash ^ ':') * 16777619;
+            foreach (char c in part) hash = (hash ^ c) * 16777619;
+            return hash;
+        }
     }
 
     /// <summary>An instant as UTC ticks in base 36, no later than the last a timestamp can hold.</summary>

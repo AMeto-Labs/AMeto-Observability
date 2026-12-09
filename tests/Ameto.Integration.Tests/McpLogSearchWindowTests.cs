@@ -51,9 +51,20 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
         public override DateTimeOffset GetUtcNow() => Fixed ?? base.GetUtcNow();
     }
 
+    /// <summary>The refusal of a cursor another search handed on, passed to <c>logs_search</c>.</summary>
     private const string OtherSearch =
         "'cursor' was handed on by a search with another filter, service, levels or order. " +
         "Pass them as the call that handed it on did, or leave the cursor out to start this search from its top.";
+
+    /// <summary>The same, passed to published tool <paramref name="tool"/>, which takes values: never a filter or an order.</summary>
+    private static string OtherValues(string tool) =>
+        $"'cursor' was handed on by another search: a call of {tool} with other values, a call of {tool} before it was changed, " +
+        "or a call of another tool. Pass the values the call that handed it on did, or leave the cursor out to start this search from its top.";
+
+    /// <summary>The same, passed to published tool <paramref name="tool"/>, which takes no values at all.</summary>
+    private static string ToolChanged(string tool) =>
+        $"'cursor' was handed on by another search: a call of {tool} before it was changed, or a call of another tool. " +
+        "Leave the cursor out to start this search from its top.";
 
     private static Task<(string Text, bool IsError)> Call(McpClient client, string tool, params (string Key, object? Value)[] args) =>
         McpTesting.CallAsync(client, tool, args.ToDictionary(static a => a.Key, static a => a.Value));
@@ -256,7 +267,8 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
         var t = DateTimeOffset.UtcNow.AddHours(-3);
         await McpTesting.IngestAsync(admin,
             At(service, "ev01", t.AddMinutes(-5)),
-            At(service, "ev02", t.AddMinutes(-30)));
+            At(service, "ev02", t.AddMinutes(-30)),
+            At(service, "ev03", t.AddMinutes(-40)));
         var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "a cursor of two parts", services = new[] { service } });
         await using var client = await McpTesting.ConnectAsync(host, key);
         try
@@ -284,6 +296,17 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
                 ("limit", 1), ("filter", "Window step"), ("levels", "Information,Warning"), ("cursor", place));
             Assert.False(otherError, other);
             Assert.Equal(["ev02"], Marks(other));
+
+            // ev02's place alone, 15 min later: the window the call resolves, 60 min to its now,
+            // holds nothing under the place — ev03 fell off its bottom. The end of what the
+            // answers before sent, as after any cursor; not that no events match.
+            string atEv02 = string.Join('.', Cursor(next)!.Split('.')[..2]);
+            host.Clock.Fixed = t.AddMinutes(25);
+            var (end, endError) = await Call(client, "logs_search", ("limit", 1), ("cursor", atEv02));
+            Assert.False(endError, end);
+            Assert.Empty(Marks(end));
+            Assert.Contains("\nend of results\n", end);
+            Assert.DoesNotContain("No events match", end);
         }
         finally
         {
@@ -354,6 +377,15 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
                 : LeftOut(t.AddHours(-2), handedTo, handedFrom, handedTo, "before " + MsUp(handedFrom)), outside);
             Assert.Equal(["ev02"], Marks(outside));
 
+            // A millisecond past it, in the same second as the cursor window's end (its start,
+            // oldest first): a part no call read all the same, and named.
+            var (msPast, msPastError) = await GoOn(newest ? ("to", Iso(handedTo.AddMilliseconds(1))) : ("from", Iso(handedFrom.AddMilliseconds(-1))));
+            Assert.False(msPastError, msPast);
+            Assert.Contains(newest
+                ? LeftOut(handedFrom, handedTo.AddMilliseconds(1), handedFrom, handedTo, "after " + Ms(handedTo))
+                : LeftOut(handedFrom.AddMilliseconds(-1), handedTo, handedFrom, handedTo, "before " + MsUp(handedFrom)), msPast);
+            Assert.Equal(["ev02"], Marks(msPast));
+
             // The window as the header writes it, in whole seconds: a part of a second off the
             // cursor's, which the note shows — and oldest first, a part under the cursor window's
             // start that no call read.
@@ -389,7 +421,7 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             At(service, "ev02", t.AddMinutes(-30)),
             At(service, "ev03", t.AddMinutes(-40)),
             At(neighbour, "ev09", t.AddMinutes(-10)));
-        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "another search", services = new[] { service, neighbour } });
+        var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = "another search", services = new[] { service, neighbour } });
         await using var client = await McpTesting.ConnectAsync(host, key);
         (string Key, object? Value)[] search = [("filter", "Window step"), ("service", service), ("levels", new[] { "Information", "Warning" }), ("order", "newest")];
         try
@@ -424,6 +456,18 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
                 ("filter", "  Window step "), ("service", service), ("levels", "warn, info"), ("fields", new[] { "Mark" }), ("limit", 2), ("cursor", cursor));
             Assert.False(nextError, next);
             Assert.Equal(["ev02", "ev03"], Marks(next));
+
+            // The seven refusals are recorded as refusals of the arguments: RefusalKind input. A
+            // record is stamped when it is written, not at the call's now: it is read with the
+            // clock let go.
+            host.Clock.Fixed = null;
+            var (_, auditorKey) = await McpTesting.CreateProfileAsync(admin, new { name = "reads the record of another search", services = new[] { "ameto-mcp" } });
+            await using var auditor = await McpTesting.ConnectAsync(host, auditorKey);
+            var (record, recordError) = await Call(auditor, "logs_search",
+                ("filter", $"ProfileId = '{profile}' and RefusalKind = 'input'"), ("fields", new[] { "Refusal" }));
+            Assert.False(recordError, record);
+            Assert.Contains("×7 · ", record);
+            Assert.Contains("Refusal = 'cursor' was handed on by a search with another filter", record);
         }
         finally
         {
@@ -468,7 +512,7 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
     }
 
     [Fact]
-    public async Task APublishedToolsCursor_WithOtherValuesForItsArguments_OrItsOrderChanged_IsRefused()
+    public async Task APublishedToolsCursor_WithOtherValues_OrHandedOnBeforeTheToolWasChanged_IsRefused_InTheWordsOfWhatTheToolTakes()
     {
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
@@ -478,7 +522,8 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             At(service, "ev02", t.AddMinutes(-30)),
             At(service, "ev03", t.AddMinutes(-40)));
         var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = "a published tool's values", services = new[] { service } });
-        string name = "all_but_" + Guid.NewGuid().ToString("N")[..8];
+        // A tool that takes a value, and one that takes none.
+        string name = "all_but_" + Guid.NewGuid().ToString("N")[..8], plain = "all_of_" + Guid.NewGuid().ToString("N")[..8];
         object Definition(string order) => new
         {
             name,
@@ -491,12 +536,24 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             published            = true,
             profiles             = new[] { profile },
         };
-        string id;
-        using (var saved = await admin.PostAsJsonAsync("/api/mcp/tools", Definition("newest")))
+        object Plain(string filter) => new
         {
+            name                 = plain,
+            description          = "The events of one service, one an answer.",
+            filter,
+            defaultWindowMinutes = 60,
+            maxEvents            = 1,
+            order                = "newest",
+            published            = true,
+            profiles             = new[] { profile },
+        };
+        async Task<string> SaveAsync(object definition)
+        {
+            using var saved = await admin.PostAsJsonAsync("/api/mcp/tools", definition);
             Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
-            id = (await saved.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>()).GetProperty("id").GetString()!;
+            return (await saved.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>()).GetProperty("id").GetString()!;
         }
+        string id = await SaveAsync(Definition("newest")), plainId = await SaveAsync(Plain($"@service = '{service}'"));
         await using var client = await McpTesting.ConnectAsync(host, key);
         try
         {
@@ -506,21 +563,45 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             Assert.Equal(["ev01"], Marks(first));
             string cursor = Cursor(first)!;
 
-            // Another value is another filter: past the cursor, another search's events.
+            // Another value is another filter: past the cursor, another search's events. The
+            // refusal asks for what the tool takes — its values, never a filter or an order.
             var (refused, refusedError) = await Call(client, name, ("skip", "ev02"), ("cursor", cursor));
             Assert.True(refusedError, refused);
-            Assert.Contains(OtherSearch, refused);
+            Assert.Contains(OtherValues(name), refused);
 
             var (next, nextError) = await Call(client, name, ("skip", "ev09"), ("cursor", cursor));
             Assert.False(nextError, next);
             Assert.Equal(["ev02"], Marks(next));
 
-            // The tool turned to oldest first between two calls: the same values, another search.
+            // A cursor logs_search handed on, passed to the tool, and the tool's passed to
+            // logs_search: each refused in the words of the tool it was passed to.
+            var (searched, searchedError) = await Call(client, "logs_search", ("limit", 1));
+            Assert.False(searchedError, searched);
+            var (passedIn, passedInError) = await Call(client, name, ("skip", "ev09"), ("cursor", Cursor(searched)!));
+            Assert.True(passedInError, passedIn);
+            Assert.Contains(OtherValues(name), passedIn);
+            var (passedOut, passedOutError) = await Call(client, "logs_search", ("limit", 1), ("cursor", cursor));
+            Assert.True(passedOutError, passedOut);
+            Assert.Contains(OtherSearch, passedOut);
+
+            // The tool saved again, turned to oldest first, between two calls: the same values,
+            // another search.
             using (var edited = await admin.PutAsJsonAsync($"/api/mcp/tools/{id}", Definition("oldest")))
                 Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
             var (turned, turnedError) = await Call(client, name, ("skip", "ev09"), ("cursor", cursor));
             Assert.True(turnedError, turned);
-            Assert.Contains(OtherSearch, turned);
+            Assert.Contains(OtherValues(name), turned);
+
+            // The tool that takes no values, saved again with another filter: no value a call
+            // passes sets the search right, and the refusal asks for none.
+            var (plainFirst, plainFirstError) = await Call(client, plain);
+            Assert.False(plainFirstError, plainFirst);
+            Assert.Equal(["ev01"], Marks(plainFirst));
+            using (var edited = await admin.PutAsJsonAsync($"/api/mcp/tools/{plainId}", Plain($"@service = '{service}' and Mark != 'ev09'")))
+                Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
+            var (changed, changedError) = await Call(client, plain, ("cursor", Cursor(plainFirst)!));
+            Assert.True(changedError, changed);
+            Assert.Contains(ToolChanged(plain), changed);
         }
         finally
         {
@@ -681,19 +762,32 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
     }
 
     [Fact]
-    public void APrint_IsOfTheSearchAsTheServerReadsIt_AndTheSameInEveryProcess()
+    public void APrint_IsOfTheSearchAsWritten_PartByPart_AndTheSameInEveryProcess()
     {
         HashSet<LogLevel> warnings = [LogLevel.Warning, LogLevel.Error];
         string print = SearchCursor.Print("Window step", "api", warnings, oldestFirst: false);
 
         // FNV-1a of the parts, not a hash a process seeds: a cursor one process of the server
         // handed on is read by the next, after a restart.
-        Assert.Equal("ba477b60", print);
-        Assert.Equal("06005939", SearchCursor.Print(null, null, null, oldestFirst: false));
+        Assert.Equal("add0d0dc", print);
+        Assert.Equal("d525e99a", SearchCursor.Print(null, null, null, oldestFirst: false));
+        // The search of the example answer in docs/MCP.md, whose cursor ends in this print.
+        Assert.Equal("ec534399", SearchCursor.Print(null, "payments-api", null, oldestFirst: false));
 
-        // The filter trimmed, and the levels in their own order: the same search.
+        // The filter's ends trimmed, and the levels in their own order: the same search.
         Assert.Equal(print, SearchCursor.Print("  Window step ", "api", new HashSet<LogLevel> { LogLevel.Error, LogLevel.Warning }, oldestFirst: false));
         Assert.Equal(SearchCursor.Print(null, null, null, false), SearchCursor.Print(" ", null, new HashSet<LogLevel>(), false));
+
+        // Each part as its length and its characters: a line break inside a filter or a service
+        // does not move where one ends and the next begins, nor does the colon written after a
+        // part's length.
+        Assert.NotEqual(SearchCursor.Print("x\ny", "z", null, false), SearchCursor.Print("x", "y\nz", null, false));
+        Assert.NotEqual(SearchCursor.Print("x:y", "z", null, false), SearchCursor.Print("x", "y:z", null, false));
+
+        // The filter and the service as written: other spaces inside, or another case, are
+        // another print — a refusal, though the search would find the same events.
+        Assert.NotEqual(SearchCursor.Print("@l = 'Error'", null, null, false), SearchCursor.Print("@l='Error'", null, null, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", "API", warnings, false));
 
         // Each of the four another: another print.
         Assert.NotEqual(print, SearchCursor.Print("Window", "api", warnings, false));

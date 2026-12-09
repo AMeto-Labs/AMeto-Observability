@@ -198,12 +198,21 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
     /// with another filter, service, levels or order would read past it the events of another
     /// search, none of which any call read, and end over them without a word. Refused — unless the
     /// cursor is one of two parts, which carries no print and goes on as in the releases before this one.
+    /// The refusal says what the tool it was passed to takes: <c>logs_search</c> takes the four; a
+    /// published tool (<paramref name="tool"/>) takes the values of its parameters and never its
+    /// filter or its order, which are its definition's, and one with no parameters takes nothing
+    /// that could set the search right.
     /// </summary>
-    private static ToolResult? OtherSearch(Resume resume, string print) =>
+    private static ToolResult? OtherSearch(Resume resume, string print, McpPublishedTool? tool = null) =>
         resume.Print is { } handed && handed != print
-            ? ToolResult.Refused(RefusalKind.Input,
-                "'cursor' was handed on by a search with another filter, service, levels or order. Pass them as the call that handed it on did, " +
-                "or leave the cursor out to start this search from its top.")
+            ? ToolResult.Refused(RefusalKind.Input, tool is null
+                ? "'cursor' was handed on by a search with another filter, service, levels or order. Pass them as the call that handed it on did, " +
+                  "or leave the cursor out to start this search from its top."
+                : tool.Parameters.Count > 0
+                    ? $"'cursor' was handed on by another search: a call of {tool.Name} with other values, a call of {tool.Name} before it was changed, " +
+                      "or a call of another tool. Pass the values the call that handed it on did, or leave the cursor out to start this search from its top."
+                    : $"'cursor' was handed on by another search: a call of {tool.Name} before it was changed, or a call of another tool. " +
+                      "Leave the cursor out to start this search from its top.")
             : null;
 
     /// <summary>
@@ -310,7 +319,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         if (resume.Bad) return BadCursor();
         // The filter with the call's values in it: a call with other values searches for other events.
         string print = SearchCursor.Print(bound, null, null, tool.OldestFirst);
-        if (OtherSearch(resume, print) is { } other) return other;
+        if (OtherSearch(resume, print, tool) is { } other) return other;
 
         return await RunSearchAsync(new SearchSpec
         {

@@ -185,7 +185,7 @@ ref           @t            CardNumber      Amount
 2ye282grx7nk  09:11:15.512  h:cfd0aed21d30  15120
 2ye27df0ktts  09:11:02.512  h:c2886f6f8ddc  15000
 
-more: call again with the same arguments and cursor=4uv1gil5don4.2ye27df0ktts.4uv1gjjo4728.4uv1g30an9a8.4uv1gjjo4728.f63bd177
+more: call again with the same arguments and cursor=4uv1gil5don4.2ye27df0ktts.4uv1gjjo4728.4uv1g30an9a8.4uv1gjjo4728.ec534399
 ```
 
 - **The message is not rendered.** The server does not store rendered messages; the assistant gets
@@ -198,10 +198,13 @@ more: call again with the same arguments and cursor=4uv1gil5don4.2ye27df0ktts.4u
   `cursor` to continue, or says `end of results`.
 - **The cursor holds the window and the search.** It is where the answer stopped; the window the
   search reads, with the instant its relative times were resolved against; and a print of what
-  the search searches with — the filter, `service`, `levels` and `order`, each as the server
-  reads it. A call that goes on from it reads the cursor's window at an end it does not name — the
-  default window is not taken — and resolves an end it names, a relative time too, against that
-  instant. So the call the `more:` line asks for, with the cursor and the first call's other
+  the search searches with: the filter as written, its ends trimmed; `service` as written, in its
+  own case; `levels` as a set, all six as none; and `order`. A filter written with other spaces
+  inside, or a service in another case, makes another print, and a call that goes on with it is
+  refused though it would find the same events: a refusal costs a call, while another search
+  taken for this one would lose events. A call that goes on from the cursor reads its window at
+  an end it does not name — the default window is not taken — and resolves an end it names, a
+  relative time too, against that instant. So the call the `more:` line asks for, with the cursor and the first call's other
   arguments — `from` and `to` may be left out —, reads the same window however long after the
   first it comes, and skips none of its events. A window resolved again at each call would move
   from under the cursor: newest first, the events near its start would fall below it before a
@@ -270,7 +273,8 @@ tool exists from the moment it is saved.
 
 Every published tool also takes `from`, `to` and `cursor`, as `logs_search` does — its cursor
 holds the window and the search the same way, the filter with the call's values in it: a call that
-goes on with other values is refused — and answers in the same form.
+goes on with other values is refused, and so is a cursor handed on before the tool was saved
+with another filter or order — and answers in the same form.
 
 **A parameter is a value, whatever it contains.** The server puts it into the filter as a literal
 — quoted and escaped for a string, checked for a number, matched against the list for an enum —
