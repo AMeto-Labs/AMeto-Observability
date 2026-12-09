@@ -275,8 +275,9 @@ internal sealed class TraceIndexBackfillWorker(
     /// retries ran out — is retried here, on its own backoff, rather than left until a restart; its
     /// window reads as unreadable until then. Not an index operation either, so outside the mode gate,
     /// and first: a segment that joins this tick can be adopted and indexed in the same one. True when
-    /// a pass its budget stopped has more due: the next tick comes round after the short pause, not the
-    /// floor — three thousand files back from a volume are read in passes a pause apart. In a try of its
+    /// a pass its budget stopped has more due and a file answered it: the next tick comes round after
+    /// the short pause, not the floor — three thousand files back from a volume are read in passes a
+    /// pause apart. A pass whose budget only failures spent says false, and the floor stands. In a try of its
     /// own, as the other steps are: one that throws on every tick must not starve the rest.
     /// </summary>
     private bool RetryStep()
@@ -358,7 +359,7 @@ internal sealed class TraceIndexBackfillWorker(
     /// it was, and the tick that follows reckons it again (<see cref="IdleWait"/>). That work comes from a
     /// query, not from a restart, and a read meanwhile answers "unreadable" for it.</item>
     /// <item>While the cold scan is still running, its end: it can defer a segment at any moment, due for
-    /// its first retry ten seconds later. The worker used to sleep Quiet whenever nothing was deferred
+    /// its first retry ten seconds after the scan ends. The worker used to sleep Quiet whenever nothing was deferred
     /// YET: on a data directory whose scan outlasted the start delay, a file deferred a second after the
     /// first tick waited five minutes for a retry documented as coming within ten seconds.</item>
     /// </list>
