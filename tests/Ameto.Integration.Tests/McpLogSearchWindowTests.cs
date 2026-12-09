@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.RegularExpressions;
+using Ameto.Core;
 using Ameto.Mcp;
 using Ameto.Mcp.Tools;
 using Microsoft.AspNetCore.Hosting;
@@ -12,14 +13,15 @@ using ModelContextProtocol.Client;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// A log search that goes on from a cursor reads the window of its first call. The cursor holds
-/// the window and the instant its relative times were resolved against, so a call that goes on
-/// later — its now moved on — reads the same window: newest first, the events near the window's
-/// start still come, which a window resolved again would leave below its start; oldest first, so
-/// do those a start that rose past the cursor would skip; and events after the window's end do not
-/// come. A published tool goes on the same way. A cursor of two parts, as the releases before this
-/// one gave it, is read as they read it. Before this, each call resolved its window against its
-/// own now, and said so only by the times in its header.
+/// A log search that goes on from a cursor reads the window of its first call, and is the search
+/// of its first call. The cursor holds the window and the instant its relative times were resolved
+/// against, so a call that goes on later — its now moved on — reads the same window: newest first,
+/// the events near the window's start still come, which a window resolved again would leave below
+/// its start; oldest first, so do those a start that rose past the cursor would skip; and events
+/// after the window's end do not come. It holds a print of the filter, the service, the levels and
+/// the order too: a call that goes on with others is refused, where before it read another search
+/// past the cursor and ended over it without a word. A published tool goes on the same way. A
+/// cursor of two parts, as the releases before this one gave it, is read as they read it.
 /// </summary>
 public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) : IClassFixture<McpLogSearchWindowTests.Host>
 {
@@ -49,10 +51,27 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
         public override DateTimeOffset GetUtcNow() => Fixed ?? base.GetUtcNow();
     }
 
+    private const string OtherSearch =
+        "'cursor' was handed on by a search with another filter, service, levels or order. " +
+        "Pass them as the call that handed it on did, or leave the cursor out to start this search from its top.";
+
     private static Task<(string Text, bool IsError)> Call(McpClient client, string tool, params (string Key, object? Value)[] args) =>
         McpTesting.CallAsync(client, tool, args.ToDictionary(static a => a.Key, static a => a.Value));
 
     private static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    /// <summary>An instant as a note writes it: to the millisecond, what is under it cut off.</summary>
+    private static string Ms(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+
+    /// <summary>An instant rounded up to its millisecond, and written so.</summary>
+    private static string MsUp(DateTimeOffset at) =>
+        Ms(new DateTimeOffset((at.UtcTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond * TimeSpan.TicksPerMillisecond, TimeSpan.Zero));
+
+    private static DateTimeOffset WholeSecond(DateTimeOffset at) =>
+        new(at.UtcTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+
+    /// <summary>Three hours ago, 734.5678 ms past a second: an instant that a window in whole seconds, or whole milliseconds, misses.</summary>
+    private static DateTimeOffset OddInstant() => WholeSecond(DateTimeOffset.UtcNow).AddHours(-3).AddTicks(7_345_678);
 
     private static string Iso(DateTimeOffset at) => at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
 
@@ -62,11 +81,30 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
 
     private static string? Cursor(string answer) => Regex.Match(answer, @"cursor=(\S+)") is { Success: true } m ? m.Groups[1].Value : null;
 
+    /// <summary>A cursor's parts with some put in others' place.</summary>
+    private static string With(string[] parts, params (int Index, string Value)[] swaps)
+    {
+        string[] copy = [.. parts];
+        foreach (var (index, value) in swaps) copy[index] = value;
+        return string.Join('.', copy);
+    }
+
     /// <summary>The marks of the events an answer shows (<c>ev01</c> …), in its order.</summary>
     private static List<string> Marks(string answer) => [.. Regex.Matches(answer, @"\bev\d\d\b").Select(static m => m.Value)];
 
     private static McpTesting.Event At(string service, string mark, DateTimeOffset at) =>
         new(service, "Window step {Mark}") { Properties = { ["Mark"] = mark }, At = at };
+
+    /// <summary>The note of a call that goes on from a cursor in another window, and leaves nothing of this one out.</summary>
+    private static string NothingLeftOut(DateTimeOffset from, DateTimeOffset to, DateTimeOffset handedFrom, DateTimeOffset handedTo) =>
+        $"note: this window, {Ms(from)} … {Ms(to)} UTC, is not the one the cursor was handed on in, {Ms(handedFrom)} … {Ms(handedTo)} UTC; " +
+        "the search goes on from the cursor in this one.\n";
+
+    /// <summary>The note of a call that goes on from a cursor in another window, and leaves <paramref name="part"/> of this one out.</summary>
+    private static string LeftOut(DateTimeOffset from, DateTimeOffset to, DateTimeOffset handedFrom, DateTimeOffset handedTo, string part) =>
+        $"note: this window, {Ms(from)} … {Ms(to)} UTC, is not the one the cursor was handed on in, {Ms(handedFrom)} … {Ms(handedTo)} UTC: " +
+        $"the search goes on from the cursor in this one, and its events {part} UTC, which no call before read, are not in these results. " +
+        "Pass from and to as the call that handed it on did, to go on in that window, or leave the cursor out to search this one afresh.\n";
 
     /// <summary>
     /// A search read out: its first call at <paramref name="first"/>, each call after it with the
@@ -138,6 +176,7 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
         Assert.Equal(["ev01", "ev02", "ev03"], answers.SelectMany(Marks));
         Assert.All(answers, answer => Assert.Equal($"{Stamp(t.AddHours(-1))} … {Stamp(t)}", Window(answer)));
         Assert.All(answers, static answer => Assert.DoesNotContain("note:", answer));
+        Assert.All(answers[..^1], static answer => Assert.Contains("\nmore: call again with the same arguments and cursor=", answer));
     }
 
     [Theory]
@@ -227,16 +266,261 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             Assert.False(firstError, first);
             Assert.Equal(["ev01"], Marks(first));
             string[] parts = Cursor(first)!.Split('.');
-            Assert.Equal(5, parts.Length);
+            Assert.Equal(6, parts.Length);
+            string place = string.Join('.', parts[..2]);
 
             // The place alone, as an earlier release handed it on: the call resolves its window
             // against its own now, and goes on after the place.
             host.Clock.Fixed = t.AddMinutes(10);
-            var (next, nextError) = await Call(client, "logs_search", ("limit", 1), ("cursor", string.Join('.', parts[..2])));
+            var (next, nextError) = await Call(client, "logs_search", ("limit", 1), ("cursor", place));
             Assert.False(nextError, next);
             Assert.Equal($"{Stamp(t.AddMinutes(-50))} … {Stamp(t.AddMinutes(10))}", Window(next));
             Assert.Equal(["ev02"], Marks(next));
             Assert.DoesNotContain("note:", next);
+
+            // With a filter and levels the first call did not pass: the place carries no print of
+            // a search, and the call searches with what it passes, as before.
+            var (other, otherError) = await Call(client, "logs_search",
+                ("limit", 1), ("filter", "Window step"), ("levels", "Information,Warning"), ("cursor", place));
+            Assert.False(otherError, other);
+            Assert.Equal(["ev02"], Marks(other));
+        }
+        finally
+        {
+            host.Clock.Fixed = null;
+        }
+    }
+
+    [Theory]
+    [InlineData("newest", false)]
+    [InlineData("oldest", false)]
+    [InlineData("newest", true)]
+    [InlineData("oldest", true)]
+    public async Task ACallThatGoesOnInAnotherWindow_SaysSoToTheMillisecond_AndNamesThePartNoCallRead(string order, bool published)
+    {
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        var t = OddInstant();
+        bool newest = order == "newest";
+        // Newest first, the first call sends ev01 and stops; oldest first, ev03. The next ones go
+        // on from its cursor 10 min later, over another window: one end named, the other the
+        // cursor window's — or both, as the header writes them.
+        await McpTesting.IngestAsync(admin,
+            At(service, "ev01", t.AddMinutes(-5)),
+            At(service, "ev02", t.AddMinutes(-30)),
+            At(service, "ev03", t.AddMinutes(-55)));
+        var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = $"another window {order}, published: {published}", services = new[] { service } });
+        string tool = published ? await PublishAsync(admin, service, profile, order) : "logs_search";
+        (string Key, object? Value)[] args = published ? [] : [("limit", 1), ("order", order)];
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        DateTimeOffset handedFrom = t.AddHours(-1), handedTo = t;
+        try
+        {
+            host.Clock.Fixed = t;
+            var (first, firstError) = await Call(client, tool, args);
+            Assert.False(firstError, first);
+            Assert.Equal([newest ? "ev01" : "ev03"], Marks(first));
+            string cursor = Cursor(first)!;
+            host.Clock.Fixed = t.AddMinutes(10);
+            Task<(string Text, bool IsError)> GoOn(params (string Key, object? Value)[] window) =>
+                Call(client, tool, [.. args, ("cursor", cursor), .. window]);
+
+            // Within the part the calls before read: the window is another, and nothing of it is left out.
+            var (inside, insideError) = await GoOn(newest ? ("to", Iso(t.AddMinutes(-1))) : ("from", Iso(t.AddMinutes(-59))));
+            Assert.False(insideError, inside);
+            Assert.Contains(newest
+                ? NothingLeftOut(handedFrom, t.AddMinutes(-1), handedFrom, handedTo)
+                : NothingLeftOut(t.AddMinutes(-59), handedTo, handedFrom, handedTo), inside);
+            Assert.Equal(["ev02"], Marks(inside));
+
+            // The end the calls before read from is the cursor window's own, the other end named:
+            // nothing is left out either. And with nothing left past the cursor in this window, the
+            // answer is the end of what the answers before sent — not that no events match.
+            var (atEdge, atEdgeError) = await GoOn(newest ? ("from", Iso(t.AddMinutes(-10))) : ("to", Iso(t.AddMinutes(-50))));
+            Assert.False(atEdgeError, atEdge);
+            Assert.Contains(newest
+                ? NothingLeftOut(t.AddMinutes(-10), handedTo, handedFrom, handedTo)
+                : NothingLeftOut(handedFrom, t.AddMinutes(-50), handedFrom, handedTo), atEdge);
+            Assert.Empty(Marks(atEdge));
+            Assert.Contains("\nend of results\n", atEdge);
+            Assert.DoesNotContain("No events match", atEdge);
+
+            // Past it: a part no call read, named to the millisecond — a start rounded up, so that
+            // the part named holds all of it.
+            var (outside, outsideError) = await GoOn(newest ? ("to", Iso(t.AddMinutes(10))) : ("from", Iso(t.AddHours(-2))));
+            Assert.False(outsideError, outside);
+            Assert.Contains(newest
+                ? LeftOut(handedFrom, t.AddMinutes(10), handedFrom, handedTo, "after " + Ms(handedTo))
+                : LeftOut(t.AddHours(-2), handedTo, handedFrom, handedTo, "before " + MsUp(handedFrom)), outside);
+            Assert.Equal(["ev02"], Marks(outside));
+
+            // The window as the header writes it, in whole seconds: a part of a second off the
+            // cursor's, which the note shows — and oldest first, a part under the cursor window's
+            // start that no call read.
+            var (copied, copiedError) = await GoOn(("from", Stamp(handedFrom)), ("to", Stamp(handedTo)));
+            Assert.False(copiedError, copied);
+            Assert.Equal($"{Stamp(handedFrom)} … {Stamp(handedTo)}", Window(copied));
+            Assert.Contains(newest
+                ? NothingLeftOut(WholeSecond(handedFrom), WholeSecond(handedTo), handedFrom, handedTo)
+                : LeftOut(WholeSecond(handedFrom), WholeSecond(handedTo), handedFrom, handedTo, "before " + MsUp(handedFrom)), copied);
+            Assert.Equal(["ev02"], Marks(copied));
+
+            // An end that leaves the window empty against the cursor's other end: refused, saying which.
+            var (empty, emptyError) = await GoOn(newest ? ("to", Iso(t.AddHours(-2))) : ("from", Iso(t.AddMinutes(30))));
+            Assert.True(emptyError, empty);
+            Assert.Contains(newest
+                ? "'to' is earlier than the start of the window the cursor was handed on in"
+                : "'from' is later than the end of the window the cursor was handed on in", empty);
+        }
+        finally
+        {
+            host.Clock.Fixed = null;
+        }
+    }
+
+    [Fact]
+    public async Task ACallThatGoesOn_WithAnotherFilterServiceLevelsOrOrder_IsRefused_AndWithOtherFieldsOrLimit_GoesOn()
+    {
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService(), neighbour = McpTesting.NewService();
+        var t = DateTimeOffset.UtcNow.AddHours(-3);
+        await McpTesting.IngestAsync(admin,
+            At(service, "ev01", t.AddMinutes(-5)),
+            At(service, "ev02", t.AddMinutes(-30)),
+            At(service, "ev03", t.AddMinutes(-40)),
+            At(neighbour, "ev09", t.AddMinutes(-10)));
+        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "another search", services = new[] { service, neighbour } });
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        (string Key, object? Value)[] search = [("filter", "Window step"), ("service", service), ("levels", new[] { "Information", "Warning" }), ("order", "newest")];
+        try
+        {
+            host.Clock.Fixed = t;
+            var (first, firstError) = await Call(client, "logs_search", [.. search, ("limit", 1)]);
+            Assert.False(firstError, first);
+            Assert.Equal(["ev01"], Marks(first));
+            string cursor = Cursor(first)!;
+
+            // Each of the four changed, or left out: past the cursor are another search's events,
+            // none of which was read.
+            foreach (var (name, value) in ((string, object?)[])
+                     [
+                         ("filter", "Window"), ("filter", null),
+                         ("service", neighbour), ("service", null),
+                         ("levels", new[] { "Information" }), ("levels", null),
+                         ("order", "oldest"),
+                     ])
+            {
+                List<(string Key, object? Value)> changed = [.. search.Where(a => a.Key != name)];
+                if (value is not null) changed.Add((name, value));
+                var (refused, refusedError) = await Call(client, "logs_search", [.. changed, ("limit", 1), ("cursor", cursor)]);
+                Assert.True(refusedError, $"{name} = {value}: {refused}");
+                Assert.Contains(OtherSearch, refused);
+            }
+
+            // The same search, spelled otherwise as the server reads alike — the filter's spaces
+            // trimmed, the levels in another order and by their short names, the order newest when
+            // none is named —, with fields and a limit of its own: it goes on.
+            var (next, nextError) = await Call(client, "logs_search",
+                ("filter", "  Window step "), ("service", service), ("levels", "warn, info"), ("fields", new[] { "Mark" }), ("limit", 2), ("cursor", cursor));
+            Assert.False(nextError, next);
+            Assert.Equal(["ev02", "ev03"], Marks(next));
+        }
+        finally
+        {
+            host.Clock.Fixed = null;
+        }
+    }
+
+    [Fact]
+    public async Task ACursorOfAnOldestFirstSearch_PassedAlone_IsRefused_NotReadNewestFirst()
+    {
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        var t = DateTimeOffset.UtcNow.AddHours(-3);
+        await McpTesting.IngestAsync(admin,
+            At(service, "ev01", t.AddMinutes(-5)),
+            At(service, "ev02", t.AddMinutes(-30)),
+            At(service, "ev03", t.AddMinutes(-55)));
+        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "oldest first, the cursor alone", services = new[] { service } });
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        try
+        {
+            host.Clock.Fixed = t;
+            var (first, firstError) = await Call(client, "logs_search", ("order", "oldest"), ("limit", 1));
+            Assert.False(firstError, first);
+            Assert.Equal(["ev03"], Marks(first));
+            string cursor = Cursor(first)!;
+
+            // Alone, the call is a newest-first search: it would read under the cursor, where the
+            // call before sent nothing, and never above it.
+            var (alone, aloneError) = await Call(client, "logs_search", ("cursor", cursor));
+            Assert.True(aloneError, alone);
+            Assert.Contains(OtherSearch, alone);
+
+            var (next, nextError) = await Call(client, "logs_search", ("order", "oldest"), ("limit", 1), ("cursor", cursor));
+            Assert.False(nextError, next);
+            Assert.Equal(["ev02"], Marks(next));
+        }
+        finally
+        {
+            host.Clock.Fixed = null;
+        }
+    }
+
+    [Fact]
+    public async Task APublishedToolsCursor_WithOtherValuesForItsArguments_OrItsOrderChanged_IsRefused()
+    {
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        var t = DateTimeOffset.UtcNow.AddHours(-3);
+        await McpTesting.IngestAsync(admin,
+            At(service, "ev01", t.AddMinutes(-5)),
+            At(service, "ev02", t.AddMinutes(-30)),
+            At(service, "ev03", t.AddMinutes(-40)));
+        var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = "a published tool's values", services = new[] { service } });
+        string name = "all_but_" + Guid.NewGuid().ToString("N")[..8];
+        object Definition(string order) => new
+        {
+            name,
+            description          = "The events of one service but one mark, one an answer.",
+            parameters           = new object[] { new { name = "skip", required = true } },
+            filter               = $"@service = '{service}' and Mark != {{skip}}",
+            defaultWindowMinutes = 60,
+            maxEvents            = 1,
+            order,
+            published            = true,
+            profiles             = new[] { profile },
+        };
+        string id;
+        using (var saved = await admin.PostAsJsonAsync("/api/mcp/tools", Definition("newest")))
+        {
+            Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+            id = (await saved.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>()).GetProperty("id").GetString()!;
+        }
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        try
+        {
+            host.Clock.Fixed = t;
+            var (first, firstError) = await Call(client, name, ("skip", "ev09"));
+            Assert.False(firstError, first);
+            Assert.Equal(["ev01"], Marks(first));
+            string cursor = Cursor(first)!;
+
+            // Another value is another filter: past the cursor, another search's events.
+            var (refused, refusedError) = await Call(client, name, ("skip", "ev02"), ("cursor", cursor));
+            Assert.True(refusedError, refused);
+            Assert.Contains(OtherSearch, refused);
+
+            var (next, nextError) = await Call(client, name, ("skip", "ev09"), ("cursor", cursor));
+            Assert.False(nextError, next);
+            Assert.Equal(["ev02"], Marks(next));
+
+            // The tool turned to oldest first between two calls: the same values, another search.
+            using (var edited = await admin.PutAsJsonAsync($"/api/mcp/tools/{id}", Definition("oldest")))
+                Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
+            var (turned, turnedError) = await Call(client, name, ("skip", "ev09"), ("cursor", cursor));
+            Assert.True(turnedError, turned);
+            Assert.Contains(OtherSearch, turned);
         }
         finally
         {
@@ -247,57 +531,33 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
     [Theory]
     [InlineData("newest")]
     [InlineData("oldest")]
-    public async Task ACallThatGoesOnInAnotherWindow_SaysSo_AndNamesThePartNoCallRead(string order)
+    public async Task ACursorWhoseWindowIsTheLastInstantATimestampHolds_IsAnswered_NotFailed(string order)
     {
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         var t = DateTimeOffset.UtcNow.AddHours(-3);
-        bool newest = order == "newest";
-        // Newest first, the first call sends ev01 and stops; oldest first, ev03. The next ones go
-        // on from its cursor 10 min later, over another window: one end named, the other the
-        // cursor window's.
-        await McpTesting.IngestAsync(admin,
-            At(service, "ev01", t.AddMinutes(-5)),
-            At(service, "ev02", t.AddMinutes(-30)),
-            At(service, "ev03", t.AddMinutes(-55)));
-        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "another window " + order, services = new[] { service } });
+        await McpTesting.IngestAsync(admin, At(service, "ev01", t.AddMinutes(-5)), At(service, "ev02", t.AddMinutes(-30)));
+        var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "the last instant, " + order, services = new[] { service } });
         await using var client = await McpTesting.ConnectAsync(host, key);
-        string handed = $"{Stamp(t.AddHours(-1))} … {Stamp(t)}";
         try
         {
             host.Clock.Fixed = t;
             var (first, firstError) = await Call(client, "logs_search", ("limit", 1), ("order", order));
             Assert.False(firstError, first);
-            Assert.Equal([newest ? "ev01" : "ev03"], Marks(first));
-            string cursor = Cursor(first)!;
-            host.Clock.Fixed = t.AddMinutes(10);
+            string[] parts = Cursor(first)!.Split('.');
 
-            // Within the part the first call read: the window is another, and nothing of it is left out.
-            var narrower = newest ? ("to", (object?)Iso(t.AddMinutes(-1))) : ("from", (object?)Iso(t.AddMinutes(-59)));
-            var (inside, insideError) = await Call(client, "logs_search", ("limit", 1), ("order", order), ("cursor", cursor), narrower);
-            Assert.False(insideError, inside);
-            Assert.Equal(newest ? $"{Stamp(t.AddHours(-1))} … {Stamp(t.AddMinutes(-1))}" : $"{Stamp(t.AddMinutes(-59))} … {Stamp(t)}", Window(inside));
-            Assert.Contains($"note: this is not the window the cursor was handed on in, {handed} UTC; the search goes on from the cursor in this one.\n", inside);
-            Assert.Equal(["ev02"], Marks(inside));
-
-            // Past it: a part no call read, named.
-            var wider = newest ? ("to", (object?)Iso(t.AddMinutes(10))) : ("from", (object?)Iso(t.AddHours(-2)));
-            var (outside, outsideError) = await Call(client, "logs_search", ("limit", 1), ("order", order), ("cursor", cursor), wider);
-            Assert.False(outsideError, outside);
-            Assert.Equal(newest ? $"{Stamp(t.AddHours(-1))} … {Stamp(t.AddMinutes(10))}" : $"{Stamp(t.AddHours(-2))} … {Stamp(t)}", Window(outside));
-            Assert.Contains(
-                $"note: this is not the window the cursor was handed on in, {handed} UTC: the search goes on from the cursor in this one, " +
-                $"and its events {(newest ? "after " + Stamp(t) : "before " + Stamp(t.AddHours(-1)))} UTC, which no call before read, are not in these results.",
-                outside);
-            Assert.Equal(["ev02"], Marks(outside));
-
-            // An end that leaves the window empty against the cursor's other end: refused, saying which.
-            var (empty, emptyError) = await Call(client, "logs_search", ("limit", 1), ("order", order), ("cursor", cursor),
-                newest ? ("to", Iso(t.AddHours(-2))) : ("from", Iso(t.AddMinutes(30))));
-            Assert.True(emptyError, empty);
-            Assert.Contains(newest
-                ? "'to' is earlier than the start of the window the cursor was handed on in"
-                : "'from' is later than the end of the window the cursor was handed on in", empty);
+            // A window of the last instant a timestamp holds, forged, and a start named an hour
+            // before the search began: the window is held to the day under that instant, whose
+            // start lies under the cursor window's. Oldest first, the note names the part under it
+            // — a start that, rounded up, would be past the last instant: the note writes that one.
+            string last = Base36Of((ulong)DateTime.MaxValue.Ticks);
+            var (text, isError) = await Call(client, "logs_search", ("limit", 1), ("order", order), ("from", "-1h"), ("cursor", With(parts, (3, last), (4, last))));
+            Assert.False(isError, text);
+            var max = new DateTimeOffset(DateTime.MaxValue.Ticks, TimeSpan.Zero);
+            Assert.Contains(order == "oldest"
+                ? LeftOut(max.AddDays(-1), max, max, max, "before 9999-12-31 23:59:59.999")
+                : NothingLeftOut(max.AddDays(-1), max, max, max), text);
+            Assert.Contains("\nend of results\n", text);
         }
         finally
         {
@@ -320,12 +580,11 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             var (first, firstError) = await Call(client, "logs_search", ("limit", 1));
             Assert.False(firstError, first);
             string[] parts = Cursor(first)!.Split('.');
-            Assert.Equal(5, parts.Length);
+            Assert.Equal(6, parts.Length);
 
             // The cursor's window starting three days down: wider than the day a profile may ask for
             // by default. The call reads the day up to its end, and says so.
-            parts[3] = Base36Of((ulong)t.AddDays(-3).UtcTicks);
-            var (held, heldError) = await Call(client, "logs_search", ("limit", 1), ("cursor", string.Join('.', parts)));
+            var (held, heldError) = await Call(client, "logs_search", ("limit", 1), ("cursor", With(parts, (3, Base36Of((ulong)t.AddDays(-3).UtcTicks)))));
             Assert.False(heldError, held);
             Assert.Equal($"{Stamp(t.AddDays(-1))} … {Stamp(t)}", Window(held));
             Assert.Contains("note: window narrowed to its last 1 d, the widest this profile may ask for\n", held);
@@ -357,17 +616,23 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
             Assert.False(firstError, first);
             Assert.Equal(["ev01"], Marks(first));
             string[] parts = Cursor(first)!.Split('.');
-            Assert.Equal(5, parts.Length);
+            Assert.Equal(6, parts.Length);
 
-            string beyond = Base36Of((ulong)DateTime.MaxValue.Ticks + 1);
+            string beyond   = Base36Of((ulong)DateTime.MaxValue.Ticks + 1);   // past the last instant a timestamp holds
+            string negative = Base36Of(ulong.MaxValue);                       // past the last a long holds: as one, below zero
             foreach (string bad in (string[])
                      [
                          string.Join('.', parts[..3]),                     // cut short
-                         string.Join('.', parts[..4]),
-                         string.Join('.', parts) + "." + parts[4],         // a part too many
-                         string.Join('.', parts[0], parts[1], parts[2], parts[4], parts[3]),   // a window that ends before it begins
-                         string.Join('.', parts[0], parts[1], beyond, parts[3], parts[4]),     // an instant no timestamp can hold
-                         string.Join('.', parts[0], parts[1], parts[2], parts[3], "not-base36"),
+                         string.Join('.', parts[..5]),                     // five parts: a form no release gave
+                         string.Join('.', parts) + "." + parts[5],         // a part too many
+                         With(parts, (3, parts[4]), (4, parts[3])),        // a window that ends before it begins
+                         With(parts, (0, beyond)),                         // an instant no timestamp can hold, at each place
+                         With(parts, (2, beyond)),
+                         With(parts, (3, negative)),
+                         With(parts, (4, beyond)),
+                         With(parts, (4, "not-base36")),
+                         With(parts, (5, "zzzzzzzz")),                     // a print that is not hex
+                         With(parts, (5, parts[5][..7])),                  // or not eight digits
                      ])
             {
                 var (refused, refusedError) = await Call(client, tool, [.. args, ("cursor", bad)]);
@@ -375,11 +640,20 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
                 Assert.Contains("'cursor' is not a cursor from an earlier answer.", refused);
             }
 
-            // As the answer gave it, and its two first parts, as an earlier release gave them: the search goes on.
-            foreach (string good in (string[]) [string.Join('.', parts), string.Join('.', parts[..2])])
+            // As the answer gave it; in capitals, which every part is read in; with a window of
+            // one instant, ev02's; and its two first parts, as an earlier release gave them: the
+            // search goes on.
+            string ev02 = Base36Of((ulong)t.AddMinutes(-30).UtcTicks);
+            foreach (string good in (string[])
+                     [
+                         string.Join('.', parts),
+                         string.Join('.', parts).ToUpperInvariant(),
+                         With(parts, (3, ev02), (4, ev02)),
+                         string.Join('.', parts[..2]),
+                     ])
             {
                 var (next, nextError) = await Call(client, tool, [.. args, ("cursor", good)]);
-                Assert.False(nextError, next);
+                Assert.False(nextError, $"{good}: {next}");
                 Assert.Equal(["ev02"], Marks(next));
             }
         }
@@ -390,16 +664,44 @@ public sealed class McpLogSearchWindowTests(McpLogSearchWindowTests.Host host) :
     }
 
     [Fact]
-    public void ACursor_CarriesItsWindowExactly_AndOneOfTwoPartsCarriesNone()
+    public void ACursor_CarriesItsWindowAndPrintExactly_AndOneOfTwoPartsCarriesNeither()
     {
         var frame = new SearchCursor.Frame(639_304_068_184_544_858, 639_304_032_184_544_858, 639_304_068_184_544_858);
-        string text = SearchCursor.Format(639_304_068_000_000_123, 987_654_321, frame);
-        Assert.True(SearchCursor.TryParse(text, out long ticks, out ulong id, out var back));
-        Assert.Equal((639_304_068_000_000_123, 987_654_321UL, frame), (ticks, id, back!.Value));
+        string print = SearchCursor.Print("Window step", "api", null, oldestFirst: false);
+        string text = SearchCursor.Format(639_304_068_000_000_123, 987_654_321, frame, print);
+        Assert.True(SearchCursor.TryParse(text, out long ticks, out ulong id, out var back, out string? printBack));
+        Assert.Equal((639_304_068_000_000_123, 987_654_321UL, frame, print), (ticks, id, back!.Value, printBack));
+        Assert.True(SearchCursor.TryParse(text.ToUpperInvariant(), out _, out _, out _, out printBack));
+        Assert.Equal(print, printBack);
 
-        Assert.True(SearchCursor.TryParse(SearchCursor.Format(639_304_068_000_000_123, 987_654_321), out ticks, out id, out back));
+        Assert.True(SearchCursor.TryParse(SearchCursor.Format(639_304_068_000_000_123, 987_654_321), out ticks, out id, out back, out printBack));
         Assert.Equal((639_304_068_000_000_123, 987_654_321UL), (ticks, id));
         Assert.Null(back);
+        Assert.Null(printBack);
+    }
+
+    [Fact]
+    public void APrint_IsOfTheSearchAsTheServerReadsIt_AndTheSameInEveryProcess()
+    {
+        HashSet<LogLevel> warnings = [LogLevel.Warning, LogLevel.Error];
+        string print = SearchCursor.Print("Window step", "api", warnings, oldestFirst: false);
+
+        // FNV-1a of the parts, not a hash a process seeds: a cursor one process of the server
+        // handed on is read by the next, after a restart.
+        Assert.Equal("ba477b60", print);
+        Assert.Equal("06005939", SearchCursor.Print(null, null, null, oldestFirst: false));
+
+        // The filter trimmed, and the levels in their own order: the same search.
+        Assert.Equal(print, SearchCursor.Print("  Window step ", "api", new HashSet<LogLevel> { LogLevel.Error, LogLevel.Warning }, oldestFirst: false));
+        Assert.Equal(SearchCursor.Print(null, null, null, false), SearchCursor.Print(" ", null, new HashSet<LogLevel>(), false));
+
+        // Each of the four another: another print.
+        Assert.NotEqual(print, SearchCursor.Print("Window", "api", warnings, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", "web", warnings, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", null, warnings, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", "api", new HashSet<LogLevel> { LogLevel.Error }, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", "api", null, false));
+        Assert.NotEqual(print, SearchCursor.Print("Window step", "api", warnings, true));
     }
 
     private static string Base36Of(ulong value)

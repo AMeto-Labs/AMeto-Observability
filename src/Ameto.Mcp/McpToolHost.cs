@@ -27,9 +27,11 @@ internal sealed class McpToolHost(
     StorageEngine storage, [FromKeyedServices(McpToolHost.ClockKey)] TimeProvider clock, ILogger<McpToolHost> logger)
 {
     /// <summary>
-    /// The key of the clock a call takes its "now" from — the instant a relative time window is
-    /// resolved against, and the one the call is recorded and counted at: <see cref="TimeProvider.System"/>,
-    /// and in tests a clock they set.
+    /// The key of the clock a call takes its "now" from: the instant a relative time window is
+    /// resolved against, the one the call is counted at in its profile's minute, and the one a
+    /// refusal over that minute is recorded at — any other call is recorded at the moment its record
+    /// is written (<see cref="McpAudit.Record"/>). <see cref="TimeProvider.System"/>, and in tests a
+    /// clock they set.
     /// </summary>
     public const string ClockKey = "ameto-mcp-clock";
 
