@@ -1185,6 +1185,12 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         string deferred = lines.About(MsLogLevel.Error, busy, "could not be read at startup");
         Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
+        // The rules as #181 reads them (#190 round 2, item 1): not among the reads that report the window
+        // unreadable while the file waits — they wait, or with EvaluateOnDegradedStore read it in part.
+        Assert.Contains("the window statistics (stats, latency) alike", deferred);
+        Assert.Contains("trace alert rules are not evaluated on the partial data unless "
+                      + "Ameto:Alerts:EvaluateOnDegradedStore is set, and then a rule over that window reads it "
+                      + "in part, its count a floor, and says so", deferred);
         string settled = lines.About(MsLogLevel.Error, busy, "two retries");
         Assert.Contains("was opened by two retries at least ten seconds apart and its bytes are damaged, "
                       + "its size and last write unchanged in between", settled);
@@ -1567,6 +1573,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
             e.LoadColdSegments();
         string deferred = lines.About(MsLogLevel.Error, nameless, "could not be read at startup");
         Assert.Contains("its name does not say which window it holds", deferred);
+        Assert.Contains("the window statistics (stats, latency) alike", deferred);
+        Assert.Contains("and then every rule reads its window in part, its count a floor, and says so", deferred);
         Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
 
         MakeHeaderless(nameless);

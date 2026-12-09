@@ -204,10 +204,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// unread by every start; one gone is not there for a restart to find. A damaged file a retry settled
     /// is the one a restart may yet read — if whatever was writing it went on after two looks agreed —
     /// and its window is reported unreadable until then by every read that has a word for it: the trace
-    /// list, the span search, the window statistics. A trace by id, the volume and the aggregates
+    /// list, the span search, the window statistics — and so by the trace alert rules, which read the
+    /// last two and read such a window in part. A trace by id, the volume and the aggregates
     /// (<see cref="GetTraceAsync"/>, <see cref="GetTraceVolumeAsync"/>, <see cref="GetAggregateStatsAsync"/>)
-    /// have none, and answer that window without the file — the trace alert rules among their callers,
-    /// while they read the aggregates. Held Degraded until a
+    /// have none, and answer that window without the file. Held Degraded until a
     /// restart, a file moved aside — an antivirus's quarantine, or the operator's own cure for a file
     /// that will not read — silenced every trace alert rule for the life of the process over a window
     /// reported unreadable anyway, and outlived even that window: retention forgets its range, nothing
@@ -3120,8 +3120,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         Message = "The cold trace segment scan of {DataDirectory} failed: the segments on disk are not served until a "
                 + "restart, and trace queries answer from the hot tier and what has been flushed since, reporting the "
                 + "window as unreadable. The trace store reports itself Degraded until then, and trace ALERT RULES are "
-                + "not evaluated on that partial data (unless Ameto:Alerts:EvaluateOnDegradedStore is set): a missing "
-                + "window would read as a quiet one. Restart once the cause is fixed")]
+                + "not evaluated on that partial data unless Ameto:Alerts:EvaluateOnDegradedStore is set — then every "
+                + "rule reads its window in part, its count a floor, and says so. Restart once the cause is fixed")]
     private static partial void LogColdScanFailed(ILogger logger, Exception exception, string dataDirectory);
 
     /// <summary>
@@ -3705,9 +3705,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "but it is missing from the cold tier until a background retry reads it, so every trace "
               + "query over the window it claims, [{MinNano}, {MaxNano}], reports an unreadable "
               + "region until then — the trace list, the span search and the window statistics (stats, "
-              + "latency, trace alert rules) alike — and the trace store reports itself "
-              + "Degraded until then: trace alert rules are not evaluated on the partial data (unless "
-              + "Ameto:Alerts:EvaluateOnDegradedStore is set). If the retries never read it, or a restart "
+              + "latency) alike — and the trace store reports itself Degraded until then: trace alert "
+              + "rules are not evaluated on the partial data unless Ameto:Alerts:EvaluateOnDegradedStore "
+              + "is set, and then a rule over that window reads it in part, its count a floor, and says "
+              + "so. If the retries never read it, or a restart "
               + "names the same file again, the failure is not transient — check the file's permissions "
               + "and its volume, or move it aside and restart the service", file, minNano, maxNano);
         else
@@ -3715,10 +3716,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 "Cold segment {File} could not be read at startup and is left on disk, not deleted — "
               + "but it is missing from the cold tier until a background retry reads it, and its name "
               + "does not say which window it holds, so every trace query reports an unreadable region "
-              + "until then — the trace list, the span search and the window statistics (stats, latency, "
-              + "trace alert rules) alike — and the trace store reports itself "
-              + "Degraded until then: trace alert rules are not evaluated on the partial data (unless "
-              + "Ameto:Alerts:EvaluateOnDegradedStore is set). If the retries never read it, or a restart "
+              + "until then — the trace list, the span search and the window statistics (stats, latency) "
+              + "alike — and the trace store reports itself Degraded until then: trace alert rules are "
+              + "not evaluated on the partial data unless Ameto:Alerts:EvaluateOnDegradedStore is set, "
+              + "and then every rule reads its window in part, its count a floor, and says so. If the "
+              + "retries never read it, or a restart "
               + "names the same file again, the failure is not transient — check the file's permissions "
               + "and its volume, or move it aside and restart the service", file);
         return deferred;
@@ -3918,8 +3920,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// reader calls damage — on Windows its writer's handle refuses the reader's open (FileShare.Read), a
     /// failure and not a look — and a restore that writes a copy and renames it over shows no file for an
     /// instant. Settled on one look, a file that was whole a minute later was read by
-    /// nobody until a restart, while the store said Available and every trace alert rule counted without
-    /// its window — where <c>main</c> stayed Degraded. Two looks at least ten seconds apart that agree on
+    /// nobody until a restart, while the store said Available and every trace alert rule read its
+    /// window in part — where <c>main</c> stayed Degraded. Two looks at least ten seconds apart that agree on
     /// a file's length and last write (or that it is not there) are a file nobody is writing. Any other
     /// answer in between — a different length or last write, a failed open, a read — starts again.</para>
     ///

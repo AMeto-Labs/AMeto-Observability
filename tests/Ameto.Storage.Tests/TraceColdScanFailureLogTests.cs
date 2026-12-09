@@ -40,6 +40,8 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
         Assert.Contains(_dir, line.Message, StringComparison.Ordinal);
         Assert.Contains("trace store reports itself Degraded", line.Message, StringComparison.Ordinal);
         Assert.Contains("trace ALERT RULES are not evaluated on that partial data", line.Message, StringComparison.Ordinal);
+        Assert.Contains("then every rule reads its window in part, its count a floor, and says so", line.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("quiet one", line.Message, StringComparison.Ordinal);
         Assert.True(e.ColdTierIncompleteForTest);                        // reads now report the window short
         Assert.Equal(QueryAvailability.Degraded, e.Availability);        // and the evaluator skips the store
     }
