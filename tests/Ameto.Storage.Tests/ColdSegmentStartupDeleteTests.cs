@@ -162,9 +162,12 @@ public sealed class ColdSegmentStartupDeleteTests : IDisposable
         Assert.True(File.Exists(trc), "a segment whose loss could not be recorded was deleted anyway");
         Assert.Equal(sizeBefore, new FileInfo(trc).Length);
 
-        // Loud instead: the cold tier is short for this process, and every query says so. That is
-        // recoverable — move the file aside and restart — which a deletion is not.
-        Assert.True(e.ColdTierIncompleteForTest);
+        // Loud instead: the cold tier is short for this process over the window the file's NAME
+        // declares — the one thing about it the damage did not reach — and every query over that
+        // window says so (ColdUnreadableRangeTests). That is recoverable — move the file aside and
+        // restart — which a deletion is not.
+        Assert.False(e.ColdTierIncompleteForTest);
+        Assert.True(e.ColdRangeUnreadableForTest(_baseNano, _baseNano + 39 * Ms));
 
         // Damage is what the disk holds, not a load left unfinished: the store is not Degraded (#94).
         Assert.Equal(Ameto.Core.QueryAvailability.Available, e.Availability);

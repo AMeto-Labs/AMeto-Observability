@@ -58,28 +58,35 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
     /// <summary>
     /// A SEGMENT STILL HELD BY ANOTHER PROCESS AFTER THE SCAN'S RETRIES IS A LOAD LEFT UNFINISHED
     /// (#94): kept on disk, missing from this run's cold tier, one Error naming it — and the store is
-    /// Degraded until the restart that reads it. Held here by a handle opened without sharing, which
-    /// fails the scan's open on Windows (a sharing violation) and on Linux (.NET's advisory lock)
-    /// alike, for as long as the test holds it; the scan's retries (~0.6 s) run out against it. The
-    /// next start, with the handle gone, loads the segment and is Available.
+    /// Degraded until a retry reads it (the index worker's tick), or a restart does. Held here by a
+    /// handle opened without sharing, which fails the scan's open on Windows (a sharing violation) and
+    /// on Linux (.NET's advisory lock) alike, for as long as the test holds it; the scan's retries
+    /// (~0.6 s) run out against it. With the handle gone, the retry loads it and the store is
+    /// Available — and so is the next start's.
     /// </summary>
     [Fact]
-    public void A_segment_held_open_through_the_retries_is_kept_and_leaves_the_store_degraded_until_a_restart()
+    public void A_segment_held_open_through_the_retries_is_kept_and_leaves_the_store_degraded_until_it_is_read()
     {
         string trc = WriteOneSegment();
 
         var logger = new CapturingLogger();
-        using (new FileStream(trc, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         using (var held = new TraceStorageEngine(_dir, logger))
         {
-            held.LoadColdSegments();
+            using (new FileStream(trc, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                held.LoadColdSegments();
 
-            Assert.True(File.Exists(trc), "a segment the scan could not open was deleted");
-            Assert.Equal(0, held.ColdSegmentCountForTest);
-            var error = Assert.Single(logger.Entries, static x => x.Level == LogLevel.Error);
-            Assert.Contains(trc, error.Message, StringComparison.Ordinal);
-            Assert.Contains("reports itself Degraded", error.Message, StringComparison.Ordinal);
-            Assert.Equal(QueryAvailability.Degraded, held.Availability);
+                Assert.True(File.Exists(trc), "a segment the scan could not open was deleted");
+                Assert.Equal(0, held.ColdSegmentCountForTest);
+                var error = Assert.Single(logger.Entries, static x => x.Level == LogLevel.Error);
+                Assert.Contains(trc, error.Message, StringComparison.Ordinal);
+                Assert.Contains("reports itself Degraded", error.Message, StringComparison.Ordinal);
+                Assert.Equal(QueryAvailability.Degraded, held.Availability);
+            }
+
+            Assert.Equal(1, held.RetryDeferredColdSegmentsForTest());
+            Assert.Equal(1, held.ColdSegmentCountForTest);
+            Assert.Equal(QueryAvailability.Available, held.Availability);   // no restart needed
         }
 
         using var restarted = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance);
@@ -172,7 +179,12 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
 
         Assert.Equal(4, attempts);                                       // the first and three retries
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
-        Assert.True(e.ColdTierIncompleteForTest);
+        // Short over the window the file's name declares — the name is what the listing left to go
+        // by — and retried on the maintenance tick (ColdUnreadableRangeTests).
+        Assert.False(e.ColdTierIncompleteForTest);
+        Assert.True(SpanWriter.TryParseSegmentName(trc, out long min, out long max));
+        Assert.True(e.ColdRangeUnreadableForTest(min, max));
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
         var error = Assert.Single(logger.Entries, static x => x.Level == LogLevel.Error);
         Assert.IsType<DirectoryNotFoundException>(error.Error);
         Assert.Contains(trc, error.Message, StringComparison.Ordinal);
@@ -234,7 +246,10 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
 
         Assert.Equal(2, attempts);                                       // one retry: the future is not retried again
         Assert.True(File.Exists(trc), "a segment a newer build wrote was deleted");
-        Assert.True(e.ColdTierIncompleteForTest);                        // queries report the window short
+        Assert.False(e.ColdTierIncompleteForTest);                       // not every window: the one its name declares,
+        Assert.True(SpanWriter.TryParseSegmentName(trc, out long min, out long max));
+        Assert.True(e.ColdRangeUnreadableForTest(min, max));             // where queries report the window short
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // and no retry: no restart of this build reads it
         Assert.Equal(QueryAvailability.Available, e.Availability);
         Assert.Contains(logger.Entries, static x => x.Level == LogLevel.Error && x.Message.Contains("NEWER format"));
     }
