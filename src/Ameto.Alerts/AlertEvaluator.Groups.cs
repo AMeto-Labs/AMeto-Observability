@@ -267,7 +267,11 @@ public sealed partial class AlertEvaluator
         /// the restart — the hash the rule's first check writes into its row (<see cref="Unwritten"/>).
         /// </summary>
         public string?        DefinitionHash { get; init; }
-        /// <summary>The last check whose window held the group.</summary>
+        /// <summary>
+        /// The last check whose window surely held the group — not one of statistics that may hold
+        /// none of its spans in the window (<see cref="AlertGroupValue.MayBeMissing"/>). None for a
+        /// group no check has seen so.
+        /// </summary>
         public DateTimeOffset? LastSeen;
         /// <summary>The <see cref="LastSeen"/> last written — see <see cref="SeenDue"/>.</summary>
         public DateTimeOffset? PersistedSeen;
@@ -312,8 +316,10 @@ public sealed partial class AlertEvaluator
 
     /// <summary>
     /// A check that cannot show a group gone — a sample no span of which can be as long as the
-    /// threshold, a log read cut short — adds no time to its absence: the start of the absence moves
-    /// on by this check's stretch of time — the time since the check before it, or since the absence
+    /// threshold, a log read cut short, statistics that hold the group but may hold none of its spans
+    /// in the window (<see cref="AlertGroupValue.MayBeMissing"/>) — adds no time to its absence: the
+    /// start of the absence moves on by this check's stretch of time — the time since the check
+    /// before it, or since the absence
     /// began when that is later (a watch that began at this check holds nothing) — as
     /// <see cref="HeldPastUnobservedTicks"/> moves a Pending rule's start past a tick that did not
     /// see it. The time the checks that could see it have counted stays counted; set to now instead,
@@ -665,14 +671,19 @@ public sealed partial class AlertEvaluator
 
         bool isCount = rule.CountsEvents;
         var present  = new Dictionary<string, double>(reading.Values.Count, StringComparer.Ordinal);
-        foreach (var v in reading.Values) present[v.Group.Id] = v.Value;
+        var unsure   = new HashSet<string>(StringComparer.Ordinal);   // in the reading, perhaps not in the window
+        foreach (var v in reading.Values)
+        {
+            present[v.Group.Id] = v.Value;
+            if (v.MayBeMissing) unsure.Add(v.Group.Id);
+        }
 
         foreach (var v in reading.Values)
         {
             if (rg.Groups.ContainsKey(v.Group.Id)) continue;
             if (rg.Groups.Count < rule.MaxGroups)
             {
-                Admit(v.Group);
+                Admit(v.Group, seen: !v.MayBeMissing);
                 continue;
             }
             // Past the threshold by the value the step would act on — a partial read's floor
@@ -687,7 +698,7 @@ public sealed partial class AlertEvaluator
             if (victim is null) { step.OverLimit++; step.NotTracked++; continue; }
             rg.Groups.Remove(victim.Group.Id);
             step.Forgotten.Add(victim.Group.Id);
-            Admit(v.Group);
+            Admit(v.Group, seen: !v.MayBeMissing);
         }
         rg.OverLimit   = step.OverLimit;
         rg.NotTracked  = step.NotTracked;
@@ -702,13 +713,19 @@ public sealed partial class AlertEvaluator
             var st = gs.State;
             gs.WatchedSince ??= now;
             bool here = present.TryGetValue(gs.Group.Id, out var read);
-            if (here) gs.LastSeen = now;
+            // A group the reading holds that the window may hold none of — statistics that counted its
+            // spans, every one of which may have started outside it — is neither seen nor missed: its
+            // last sighting stays, and the check adds no time to its absence, as one that cannot show
+            // it gone adds none.
+            bool seen = here && !unsure.Contains(gs.Group.Id);
+            if (seen) gs.LastSeen = now;
+            else if (here) HoldAbsence(gs, now, previousTick);
             double value = GroupValue(rule, reading, isCount, here, read);
             gs.Valued = !double.IsNaN(value);
             // A firing group that can be gone for its absence resolves "… since …" once it is, and the
             // time is its last sighting: written once a minute while it is seen — with a value or with
             // none, as a count's floor that proves nothing — so a restart restores it.
-            bool seenDue = here && canGo && st.State == AlertState.Firing && SeenDue(gs, now);
+            bool seenDue = seen && canGo && st.State == AlertState.Firing && SeenDue(gs, now);
 
             if (!gs.Valued)
             {
@@ -784,10 +801,11 @@ public sealed partial class AlertEvaluator
         void Write(GroupState gs) => toWrite.Add(gs);
 
         // A group the rule now tracks, under its definition, to be written: a restart must know it.
-        // One whose row a restart could not read gets a row of its own, key and all.
-        void Admit(AlertGroup group)
+        // One whose row a restart could not read gets a row of its own, key and all. Seen, unless the
+        // window may hold none of it.
+        void Admit(AlertGroup group, bool seen)
         {
-            rg.Groups[group.Id] = new GroupState(group) { LastSeen = now, Unwritten = true, DefinitionHash = rg.DefinitionHash };
+            rg.Groups[group.Id] = new GroupState(group) { LastSeen = seen ? now : null, Unwritten = true, DefinitionHash = rg.DefinitionHash };
             if (rg.Unreadable.Remove(group.Id)) step.Replaced.Add(group.Id);
         }
     }
