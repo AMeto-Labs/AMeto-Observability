@@ -2037,14 +2037,16 @@ public sealed class SpanReadDto
     public long  OutsideAtMost { get; init; }
     /// <summary>
     /// The earliest and the latest a counted span may have started, in ms — the window itself, or
-    /// wider where a segment was counted whole across an edge; null where the provider cannot bound it.
+    /// wider where a segment or a block was counted whole across an edge; null where the provider
+    /// cannot bound it.
     /// </summary>
     public long? CoveredFromMs { get; init; }
     public long? CoveredToMs   { get; init; }
     /// <summary>
     /// Part of the window could not be read: spans there are missing from the counts, not estimated —
-    /// except a block an edge cuts whose spans would not read, which is counted whole from its
-    /// sidecar and is in <see cref="OutsideAtMost"/>.
+    /// except a block an edge cuts whose spans would not read, or read and are not the ones its
+    /// sidecar describes (the segment changed since its sidecar was written), which is counted whole
+    /// from its sidecar and is in <see cref="OutsideAtMost"/>.
     /// </summary>
     public bool  Unreadable    { get; init; }
 

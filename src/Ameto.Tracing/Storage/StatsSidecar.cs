@@ -68,7 +68,10 @@ namespace Ameto.Tracing.Storage;
 /// torn from one that was written so, and the range decides whether a block is counted, skipped or
 /// cut. A block an edge cuts is held besides, before any of its spans is added, to what its own
 /// section entries say of it, service by service (<see cref="CutProof"/>): one whose spans come to
-/// anything else is counted whole from the section, said, and its sidecar rebuilt.</para>
+/// anything else is counted whole from the section, said, and the window unreadable. Its sidecar is
+/// NOT rebuilt: one that passed all of the above is what the writer wrote from this segment's spans,
+/// so what has changed since is the <c>.trc</c>, and a rebuild from it would describe the changed
+/// spans and call them exact (<c>TraceStorageEngine.SettleChangedSegment</c>).</para>
 /// </summary>
 internal static class StatsSidecar
 {
@@ -517,7 +520,8 @@ internal static class StatsSidecar
         /// <summary>
         /// The sidecar passed, and a block an edge cuts holds spans its own section entries do not
         /// describe (<see cref="CutProof"/>): that block counted whole from its entries, said, the
-        /// window unreadable — and the sidecar rebuilt first, from the spans it disagrees with.
+        /// window unreadable. The segment's <c>.trc</c> has changed since its sidecar was written from
+        /// it: the segment is settled, its sidecar kept and not rebuilt.
         /// </summary>
         Disagrees,
 
@@ -647,6 +651,13 @@ internal static class StatsSidecar
             var services = new Accumulators(body!, entries!, accs, into);
 
             // ── Inside the window: the body is the answer, with its sums ────────
+            //
+            // FROM THE SIDECAR ALONE — the .trc is not opened, here or for a version-1 sidecar inside
+            // the window. A .trc gone from under a listed segment is not noticed by window statistics:
+            // this path has no MeetMissingSegmentFile, and the segment's spans are counted, as exact,
+            // from the sidecar written from them — until a read that opens the .trc (a search, a trace
+            // by id, a merge) meets it missing and takes the segment out of the snapshot, after which
+            // its windows say "unreadable".
             if (head.Min >= fromNano && head.Max <= toNano)
             {
                 AddBody(entries!, body, count, in services, sums, outside: false);
@@ -871,7 +882,8 @@ internal static class StatsSidecar
                             // HELD TO ITS ENTRIES FIRST: the block's spans are counted service by
                             // service, as the writer counted them, and only a block that comes to what
                             // its own entries say is counted from its spans. One that does not is
-                            // counted whole from the entries, below, and its sidecar rebuilt.
+                            // counted whole from the entries, below, and its segment settled with its
+                            // sidecar kept: the .trc is what changed.
                             var proof = new CutProof(section, c.EntriesAt, c.Entries, c.Min, c.Max, body, entries);
                             try
                             {

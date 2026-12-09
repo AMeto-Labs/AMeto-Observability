@@ -353,8 +353,10 @@ internal sealed class TraceIndexBackfillWorker(
     /// Sleeps while there is nothing to do, for as long as nothing is what is coming
     /// (<see cref="IdleWait"/>); false when the host is stopping. Two things end the sleep early:
     /// <list type="bullet">
-    /// <item>A window read that queues a sidecar rebuild (<see cref="TraceStorageEngine.WaitForStatsRebuildAsync"/>):
-    /// that work comes from a query, not from a restart, and a read meanwhile answers "unreadable" for it.</item>
+    /// <item>A window read that queues a sidecar rebuild, due now or not
+    /// (<see cref="TraceStorageEngine.WaitForStatsRebuildAsync"/>): the wait was reckoned from the queue as
+    /// it was, and the tick that follows reckons it again (<see cref="IdleWait"/>). That work comes from a
+    /// query, not from a restart, and a read meanwhile answers "unreadable" for it.</item>
     /// <item>While the cold scan is still running, its end: it can defer a segment at any moment, due for
     /// its first retry ten seconds later. The worker used to sleep Quiet whenever nothing was deferred
     /// YET: on a data directory whose scan outlasted the start delay, a file deferred a second after the
@@ -393,8 +395,8 @@ internal sealed class TraceIndexBackfillWorker(
     /// <item>Once the cold scan has ended (<paramref name="loaded"/>), the earliest segment it could not
     /// open coming due for its retry (<see cref="IdleFor"/>). While it runs, its end wakes the worker
     /// instead (<see cref="IdleAsync"/>).</item>
-    /// <item>The next queued sidecar rebuild coming due — a fault's retry, a held rename's wait, the
-    /// whole queue's pause after a machine fault (<see cref="TraceStorageEngine.NextStatsRebuildIn"/>) —
+    /// <item>The next queued sidecar rebuild coming due — a held rename's wait, the whole queue's pause
+    /// after a machine fault, and past it the failed segment's own (<see cref="TraceStorageEngine.NextStatsRebuildIn"/>) —
     /// never sooner than the eager pause: a rebuild due now that the engine would not take (its
     /// teardown begun) is not a spin.</item>
     /// </list>

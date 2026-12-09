@@ -191,18 +191,23 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
 /// <param name="OutsideAtMost">How many of the counted spans may have started outside the window: 0
 /// when every span was placed by its own start. An upper bound, not a count — most of them are usually
 /// inside. What is counted whole across an edge: a segment whose sidecar has no block section (an older
-/// release's, or one whose section does not hold), and a block an edge cuts that the read did not
-/// decompress — past its budget (<c>StatsSidecar.MaxCutBlocksPerRead</c>) or because its spans would
-/// not read.</param>
+/// release's) or whose spans this build does not walk by block (a v2 segment's), and a block an edge
+/// cuts that the read did not count from its spans — past its budget
+/// (<c>StatsSidecar.MaxCutBlocksPerRead</c>), because its spans would not read, or because they read
+/// and are not the ones its sidecar's entries describe (the segment changed since its sidecar was
+/// written).</param>
 /// <param name="Unreadable">Part of the window could not be read — a segment lost or unreadable; a
 /// sidecar missing, held shut by another program, or whose body does not read; the cold tier not
 /// wholly scanned; a segment retired under the read twice in a row. Spans there are missing from the
 /// counts, not estimated. A missing or damaged sidecar is queued for a rebuild from its segment's
 /// spans, which the trace index worker makes on a later tick — a read after that has it, not the next
 /// read as such; a fault of the machine's is tried again, but a segment whose own spans do not read
-/// stays unreadable until it is merged or expires, and a v2 segment is left to compaction. The one
-/// thing counted rather than missing: a block an edge cuts whose spans would not read from its
-/// segment — counted whole from its sidecar, its spans in <paramref name="OutsideAtMost"/>.</param>
+/// stays unreadable until it is merged or expires, and a v2 segment is left to compaction. Counted
+/// rather than missing: a block an edge cuts whose spans would not read from its segment, or read and
+/// are not the ones its sidecar describes — counted whole from its sidecar, its spans in
+/// <paramref name="OutsideAtMost"/>. The second is a segment changed since its sidecar was written
+/// (damaged, most likely): it is not rebuilt, and its windows stay unreadable until it is merged or
+/// expires.</param>
 public sealed record TraceStatsRead(
     IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> Services,
     long CoveredFromNano,

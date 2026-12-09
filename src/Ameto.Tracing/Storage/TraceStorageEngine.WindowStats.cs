@@ -154,7 +154,7 @@ public sealed partial class TraceStorageEngine
                         QueueStatsRebuild(seg, StatsRebuildPriority.Missing, key.SidecarGeneration);
                         break;
                     case StatsSidecar.Condition.Disagrees:
-                        QueueStatsRebuild(seg, StatsRebuildPriority.Missing, key.SidecarGeneration, disagrees: true);
+                        SettleChangedSegment(seg);
                         break;
                     case StatsSidecar.Condition.CountedWhole:
                         QueueStatsRebuild(seg, StatsRebuildPriority.CountedWhole, key.SidecarGeneration);
@@ -189,11 +189,12 @@ public sealed partial class TraceStorageEngine
 
     // ── .stats sidecars rebuilt from their segments ───────────────────────────────
     //
-    // A sidecar that is missing, does not pass what its release put in it, disagrees with the spans
-    // of a block an edge cuts, or was written by a release before the block section is rebuilt from
-    // the segment's spans — in the background, by the index worker's tick (TraceIndexBackfillWorker)
-    // whatever its mode, and read from then on. A read that meets one queues it and answers honestly
-    // meanwhile: unreadable, or counted whole and said so.
+    // A sidecar that is missing, does not pass what its release put in it, or was written by a release
+    // before the block section is rebuilt from the segment's spans — in the background, by the index
+    // worker's tick (TraceIndexBackfillWorker) whatever its mode, and read from then on. A read that
+    // meets one queues it and answers honestly meanwhile: unreadable, or counted whole and said so.
+    // One that passes every check it carries and disagrees with the spans of a block an edge cuts is
+    // NOT rebuilt (SettleChangedSegment): its segment has changed since it was written.
     //
     // IN THE ORDER OF WHAT IT COSTS AN ANSWER: a missing or unreadable sidecar first (its window is
     // unreadable until it is back), then one counted whole across an edge (the answer says it is
@@ -205,10 +206,16 @@ public sealed partial class TraceStorageEngine
     // NOTHING HERE GIVES UP FOR GOOD ON THE MACHINE'S ACCOUNT. A fault of the machine's — a disk
     // error, a full disk, a handle limit — holds the WHOLE queue StatsRebuildRetryMs, and after
     // MaxStatsRebuildAttempts of them in a row StatsRebuildPauseMs, for the process's life: a full
-    // disk fails every segment alike, and is not to be met by reading each one whole in turn. Only
-    // the segment's own bytes are final — they will not change — and a rebuild's own sidecar that
-    // does not read back, or still disagrees with the spans it was written from: a second rebuild
-    // writes the same bytes. A segment whose .trc is gone is the missing-segment path's
+    // disk fails every segment alike, and is not to be met by reading each one whole in turn. The
+    // segment it failed waits longer than the queue (StatsRebuildFaultDelayMs, growing with its own
+    // faults), so that after the pause the others go first: a file only it cannot read — a bad
+    // sector, its permissions — does not hold the rest of the queue back for the process's life, and
+    // a machine that fails them all stops the queue again at the next. Only the segment's own bytes
+    // are final — they will not change — and a rebuild's own sidecar that does not read back: a
+    // second rebuild writes the same bytes. So is a segment one of whose cut blocks disagrees with a
+    // sidecar that passes every check it carries: that sidecar is what the writer wrote from this
+    // segment's spans, so the .trc has changed since — and a rebuild from it would describe the
+    // changed spans as exact. A segment whose .trc is gone is the missing-segment path's
     // (MeetMissingSegmentFile), not a fault. And a rename the old sidecar's readers hold off is no
     // fault at all: the new sidecar waits beside it.
 
@@ -226,6 +233,13 @@ public sealed partial class TraceStorageEngine
     /// </summary>
     internal const long StatsRebuildPauseMs = 10 * 60_000;
 
+    /// <summary>
+    /// How much longer than the queue's pause a segment whose rebuild the machine failed waits: 15 s
+    /// after its first fault in a row, doubling with each, at most <see cref="StatsRebuildPauseMs"/>.
+    /// </summary>
+    internal static long StatsRebuildFaultDelayMs(int faults) =>
+        Math.Min(StatsRebuildRetryMs << Math.Min(Math.Max(faults, 1) - 1, 6), StatsRebuildPauseMs);
+
     /// <summary>The first wait after the old sidecar's readers held a rename off; doubling, up to <see cref="StatsRebuildPauseMs"/>.</summary>
     internal const long StatsRenameRetryMs = 5_000;
 
@@ -235,7 +249,7 @@ public sealed partial class TraceStorageEngine
     /// <summary>The order the rebuild queue is taken in: what costs an answer most, first.</summary>
     private enum StatsRebuildPriority : byte
     {
-        /// <summary>Missing, not passing, or disagreeing with a cut block's spans: the window is unreadable until it is back.</summary>
+        /// <summary>Missing, or not passing what its release put in it: the window is unreadable until it is back.</summary>
         Missing,
 
         /// <summary>Counted whole across an edge: the answer says it is inexact until it is back.</summary>
@@ -258,7 +272,13 @@ public sealed partial class TraceStorageEngine
         public int Held;
         /// <summary>The Warning that its wait has reached the ceiling has been said: once an entry.</summary>
         public bool HeldWarned;
-        /// <summary>Not rebuilt again in this process: its own bytes say no, or a rebuild's sidecar of it would not do.</summary>
+        /// <summary>Machine faults of its own rebuilds in a row: how long after the queue's pause it waits (<see cref="StatsRebuildFaultDelayMs"/>).</summary>
+        public int Faults;
+        /// <summary>
+        /// Not rebuilt again in this process, nor put back on the queue: its own bytes say no, a rebuild's
+        /// sidecar of it would not read back, or its .trc has changed since a sidecar that passes was
+        /// written from it.
+        /// </summary>
         public bool Final;
         /// <summary>Its new sidecar is written (<c>.stats.tmp</c>) and waits to take the old one's place.</summary>
         public bool Written;
@@ -310,50 +330,73 @@ public sealed partial class TraceStorageEngine
         get { lock (_statsRebuildGate) return _statsRebuildQueued; }
     }
 
-    /// <param name="disagrees">
-    /// The read met a block an edge cuts whose spans its entries do not describe. When the sidecar
-    /// it met is a rebuild's own (the read's snapshot is no older than the rebuild), a second rebuild
-    /// would write the same bytes: the segment is not rebuilt again, and that is said once.
-    /// </param>
-    private void QueueStatsRebuild(SpanSegmentInfo seg, StatsRebuildPriority priority, long readGeneration, bool disagrees = false)
+    private void QueueStatsRebuild(SpanSegmentInfo seg, StatsRebuildPriority priority, long readGeneration)
     {
         // A v2 segment's spans are maps, and compaction rewrites it — sidecar and all.
         if (seg.FormatVersion < 3) return;
-        bool queued = false, settled = false;
         lock (_statsRebuildGate)
         {
-            ref var r = ref CollectionsMarshal.GetValueRefOrAddDefault(_statsRebuilds, seg.FilePath, out _);
-            r ??= new StatsRebuild();
+            var r = StatsRebuildLocked(seg.FilePath);
             if (r.Final || readGeneration < r.PublishedAt) return;
-            if (disagrees && r.PublishedAt >= 0)
+            if (r.Queued)
             {
-                SettleFinalLocked(r);
-                settled = true;
+                if (priority < r.Priority) r.Priority = priority;   // met again where it costs more
+                return;
             }
-            else if (!r.Queued)
-            {
-                r.Queued   = true;
-                r.Priority = priority;
-                r.Seq      = ++_statsRebuildSeq;
-                _statsRebuildQueued++;
-                queued     = true;
-            }
-            else if (priority < r.Priority) r.Priority = priority;   // met again where it costs more
+            r.Queued   = true;
+            r.Priority = priority;
+            r.Seq      = ++_statsRebuildSeq;
+            _statsRebuildQueued++;
         }
-
-        if (settled)
-            _logger.LogWarning(
-                "The span statistics sidecar of {File}, rebuilt from its spans, still disagrees with the spans of a "
-              + "block a window edge cuts: that block is counted whole and said, and the window reported as "
-              + "unreadable, until the segment is merged or expires. It is not rebuilt again before the server "
-              + "restarts", seg.FilePath);
-        if (!queued) return;
 
         // WOKEN FOR EVERY ENTRY IT QUEUES, due now or not: the worker's idle wait was reckoned from the
         // queue as it was, and an entry new to it — one waiting out the pause after its last rebuild,
         // say — may be due long before that wait ends. One already queued is in that reckoning.
         WakeStatsRebuild();
     }
+
+    /// <summary>
+    /// A read met a block an edge cuts whose spans its entries do not describe, in a sidecar that passes
+    /// every check it carries (<see cref="StatsSidecar.Condition.Disagrees"/>) — what the writer wrote
+    /// from this segment's spans. So the <c>.trc</c> has changed since, and a rebuild from it would
+    /// describe the changed spans and count them as exact: the segment is settled at once, never
+    /// rebuilt, and that is said once. Its sidecar stays; every read counts the block whole from it,
+    /// says so, and reports the window as unreadable.
+    /// <para>WHICHEVER SIDECAR IS IN PLACE BY THE VERDICT: one that passed and disagrees is evidence
+    /// that the .trc changed, even if a rebuild replaced it under this read — which takes a sidecar
+    /// put back by hand while its segment waited for one. That rebuild was written from the changed
+    /// spans, and windows read it as exact: the limit of any rebuild over a damaged .trc until
+    /// segment blocks carry a checksum of their own.</para>
+    /// </summary>
+    private void SettleChangedSegment(SpanSegmentInfo seg)
+    {
+        bool tmpLeft;
+        lock (_statsRebuildGate)
+        {
+            var r = StatsRebuildLocked(seg.FilePath);
+            if (r.Final) return;
+
+            // A rebuild under way is not put in place: PublishRebuiltSidecar asks for Final under this
+            // gate before each rename, and nothing puts a Final entry back on the queue. One whose new
+            // sidecar waits beside the old one (a held rename) is queued, and no rebuild has it: its
+            // temp goes now.
+            tmpLeft = r.Queued && r.Written;
+            SettleFinalLocked(r);
+        }
+        if (tmpLeft) TryDeleteQuietly(StatsTmpOf(seg.FilePath));
+        _logger.LogWarning(
+            "The spans of a block a window edge cuts in {File} are not the ones its span statistics sidecar "
+          + "describes, though the sidecar passes every check it carries: the segment file has changed since its "
+          + "sidecar was written, and is probably damaged. That block is counted whole from the sidecar and said, "
+          + "and the window reported as unreadable, at every read until the segment is merged or expires. The "
+          + "sidecar is kept and not rebuilt before the server restarts: a rebuild would describe the changed spans "
+          + "and count them as exact. Until segment blocks carry a checksum of their own, a merge of this segment "
+          + "carries its spans as they now read into the new segment, whose new sidecar describes them",
+            seg.FilePath);
+    }
+
+    /// <summary>The temp a rebuild writes the new sidecar of <paramref name="trcPath"/> to, swept at startup like every other temp.</summary>
+    private static string StatsTmpOf(string trcPath) => Path.ChangeExtension(trcPath, ".stats") + ".tmp";
 
     private void WakeStatsRebuild()
     {
@@ -363,9 +406,10 @@ public sealed partial class TraceStorageEngine
     }
 
     /// <summary>
-    /// The worker's idle wait: <paramref name="timeout"/>, or less when a read queues a rebuild — so a
-    /// sidecar a read found missing is back within seconds, not at the next five-minute tick, and one
-    /// that is not due yet is taken when it is.
+    /// The worker's idle wait: <paramref name="timeout"/>, or less when a read queues a rebuild — any
+    /// entry new to the queue, due now or not — so a sidecar a read found missing is back within
+    /// seconds, not at the next five-minute tick, and one that is not due yet is taken when it is
+    /// (the worker reckons its next wait from <see cref="NextStatsRebuildIn"/>).
     /// </summary>
     internal Task<bool> WaitForStatsRebuildAsync(TimeSpan timeout, CancellationToken ct) =>
         _statsRebuildWanted.WaitAsync(timeout, ct);
@@ -443,7 +487,7 @@ public sealed partial class TraceStorageEngine
     private void RebuildStatsSidecar(string trcPath, bool written, CancellationToken ct)
     {
         string statsPath = Path.ChangeExtension(trcPath, ".stats");
-        string tmp       = statsPath + ".tmp";   // swept at startup like every other temp
+        string tmp       = StatsTmpOf(trcPath);
 
         // Merged away or expired since a read queued it. Its path will not come back (a segment's name
         // carries a nonce), so neither does its entry.
@@ -502,26 +546,13 @@ public sealed partial class TraceStorageEngine
                 }
             }
 
-            switch (PublishRebuiltSidecar(trcPath, tmp, statsPath, ct))
+            switch (PublishRebuiltSidecar(trcPath, tmp, statsPath, out var held, ct))
             {
-                case Publish.Published:
-                {
-                    long generation = Interlocked.Increment(ref _statsSidecarGeneration);
-                    lock (_statsRebuildGate)
-                    {
-                        var r = StatsRebuildLocked(trcPath);
-                        if (r.Queued) { r.Queued = false; _statsRebuildQueued--; }   // a read that met the old sidecar
-                        r.Written     = false;
-                        r.Held        = 0;
-                        r.PublishedAt = generation;
-                        r.DueMs       = NowMs() + StatsRebuildPauseMs;
-                        _statsRebuildFaults = 0;
-                    }
+                case Publish.Published:   // its entry marked with the rename (PublishRebuiltSidecar)
                     _logger.LogInformation(
                         "Rebuilt the span statistics sidecar of {File} from its spans: window statistics read it "
                       + "block by block from now on", trcPath);
                     return;
-                }
 
                 case Publish.NotListed:
                     TryDeleteQuietly(tmp);
@@ -529,28 +560,27 @@ public sealed partial class TraceStorageEngine
                     MachineAnswered();
                     return;
 
-                default:   // Publish.Held
+                case Publish.Settled:
+                    // A read settled the segment while this rebuild ran (SettleChangedSegment): its .trc has
+                    // changed since a sidecar that passes was written from it, and this one was written
+                    // from the changed spans. Not put in place; the old sidecar stays.
+                    TryDeleteQuietly(tmp);
+                    MachineAnswered();
+                    return;
+
+                default:   // Publish.Held: its entry marked with the last try (PublishRebuiltSidecar)
                 {
-                    int  held;
-                    long wait;
-                    bool ceiling;
-                    lock (_statsRebuildGate)
-                    {
-                        var r = StatsRebuildLocked(trcPath);
-                        r.Written = true;
-                        held      = ++r.Held;
-                        wait      = Math.Min(StatsRenameRetryMs << Math.Min(held - 1, 16), StatsRebuildPauseMs);
-                        ceiling   = wait == StatsRebuildPauseMs && !r.HeldWarned;
-                        if (ceiling) r.HeldWarned = true;
-                        _statsRebuildFaults = 0;
-                        RequeueLocked(r, NowMs() + wait);
-                    }
-                    if (held == 1)
+                    if (held.Count == 1)
+                        // BOTH STORIES FROM THE FIRST LINE: "access denied" is a held file on Windows, and
+                        // a read-only target or a closed ACL there and everywhere — on Linux, where a
+                        // rename over an open file goes through, nothing else.
                         _logger.LogInformation(
-                            "The rebuilt span statistics sidecar of {File} could not take the old one's place: "
-                          + "the old one is held open (a window read, or another program). It waits beside it "
-                          + "and is renamed in on a later tick, without reading the segment again", trcPath);
-                    else if (ceiling)
+                            "The rebuilt span statistics sidecar of {File} could not take the old one's place: the "
+                          + "old one is held open (a window read, or another program), or the permissions on the "
+                          + "directory or on the file refuse the rename — on Linux, where a rename over an open file "
+                          + "goes through, always the latter. It waits beside it and is renamed in on a later tick, "
+                          + "without reading the segment again", trcPath);
+                    else if (held.Ceiling)
                         // ON LINUX A RENAME OVER AN OPEN FILE SUCCEEDS, and a read-only target or a closed
                         // ACL refuses it in the same words as a held file on Windows: past the ceiling, the
                         // likelier story is the permissions.
@@ -558,7 +588,7 @@ public sealed partial class TraceStorageEngine
                             "The rebuilt span statistics sidecar of {File} has not taken the old one's place in "
                           + "{Tries} tries; if no program holds the old one open, check the permissions on the "
                           + "directory and on the file. It is tried again every {Wait}, without reading the "
-                          + "segment again", trcPath, held * StatsRenameTries, TimeSpan.FromMilliseconds(wait));
+                          + "segment again", trcPath, held.Count * StatsRenameTries, TimeSpan.FromMilliseconds(held.WaitMs));
                     return;
                 }
             }
@@ -591,12 +621,26 @@ public sealed partial class TraceStorageEngine
         }
         catch (Exception ex)
         {
+            TryDeleteQuietly(tmp);
+
+            // MERGED AWAY OR EXPIRED UNDER THIS REBUILD, after the check above: its files are being
+            // deleted, and on Windows a file whose deletion waits on another program's handle answers
+            // "access denied" — a handover, as the cold scan calls it, not the machine's fault. Forgotten
+            // as above: no Warning, no pause, no count toward a run of faults.
+            if (!IsColdListed(trcPath))
+            {
+                ForgetStatsRebuild(trcPath);
+                return;
+            }
+
             // The machine's, not the file's: a disk error, a full disk, a handle limit. THE WHOLE QUEUE
             // waits — a few seconds, and after a run of faults a pause — for the process's life: what
-            // failed this segment would fail the next the same way, after reading it whole.
-            TryDeleteQuietly(tmp);
+            // failed this segment would fail the next the same way, after reading it whole. And this
+            // segment waits LONGER than the queue, by its own faults in a row: after the pause the rest
+            // goes first, so a file only it cannot read does not starve the segments queued behind it —
+            // the older release's sidecars after an upgrade among them — for the process's life.
             int  faults;
-            long wait;
+            long wait, own;
             lock (_statsRebuildGate)
             {
                 var r = StatsRebuildLocked(trcPath);
@@ -604,14 +648,15 @@ public sealed partial class TraceStorageEngine
                 faults    = ++_statsRebuildFaults;
                 wait      = faults >= MaxStatsRebuildAttempts ? StatsRebuildPauseMs : StatsRebuildRetryMs;
                 if (faults >= MaxStatsRebuildAttempts) _statsRebuildFaults = 0;
-                long now = NowMs();
-                _statsRebuildPausedUntil = now + wait;
-                RequeueLocked(r, now);   // behind the rest of its kind: after the pause another segment goes first
+                _statsRebuildPausedUntil = NowMs() + wait;
+                own       = StatsRebuildFaultDelayMs(++r.Faults);
+                RequeueLocked(r, _statsRebuildPausedUntil + own);
             }
             _logger.LogWarning(ex,
                 "Could not rebuild the span statistics sidecar of {File} ({Failures} machine fault(s) in a row); no "
-              + "sidecar is rebuilt for {Wait}. Window statistics report the segment as unreadable, or count it "
-              + "whole and say so, until it is", trcPath, faults, TimeSpan.FromMilliseconds(wait));
+              + "sidecar is rebuilt for {Wait}, and this segment's not for {Own} after that. Window statistics report "
+              + "the segment as unreadable, or count it whole and say so, until it is",
+                trcPath, faults, TimeSpan.FromMilliseconds(wait), TimeSpan.FromMilliseconds(own));
         }
     }
 
@@ -652,17 +697,21 @@ public sealed partial class TraceStorageEngine
         }
     }
 
-    private enum Publish : byte { Published, NotListed, Held }
+    private enum Publish : byte { Published, NotListed, Held, Settled }
+
+    /// <summary>A rename held off past its tries: the holds in a row, the wait before the next, and whether that wait's ceiling is to be said now.</summary>
+    private readonly record struct HeldRename(int Count, long WaitMs, bool Ceiling);
 
     /// <summary>
-    /// Renames the rebuilt sidecar into place — while the segment is listed, and trying again for a
-    /// moment when the old sidecar is held open: on Windows a rename over an open file is refused
+    /// Renames the rebuilt sidecar into place — while the segment is listed and not settled, and trying
+    /// again for a moment when the old sidecar is held open: on Windows a rename over an open file is refused
     /// even when every handle shares delete, as a window read's does (<c>StatsSidecar.AddWindow</c>).
     /// A read holds it for as long as it reads the sidecar's bytes; another program (an antivirus, a
     /// backup agent) may hold it longer, and then the new sidecar waits for a later tick.
     /// </summary>
-    private Publish PublishRebuiltSidecar(string trcPath, string tmp, string statsPath, CancellationToken ct)
+    private Publish PublishRebuiltSidecar(string trcPath, string tmp, string statsPath, out HeldRename held, CancellationToken ct)
     {
+        held = default;
         for (int attempt = 1; ; attempt++)
         {
             // UNDER THE READ LOCK, and only while the segment is still listed. Every deletion of a
@@ -675,15 +724,53 @@ public sealed partial class TraceStorageEngine
             try
             {
                 if (!IsColdListedLocked(trcPath)) return Publish.NotListed;
-                try
+
+                // AND UNDER THE GATE A READ SETTLES THE SEGMENT UNDER (SettleChangedSegment), with the
+                // entry marked in the same hold, whatever came of the try. Settled before it, the rebuild
+                // is not put in place: it was written from spans that have changed since a sidecar that
+                // passes was written from them. Settled after a rename held off past its tries, the read
+                // finds the new sidecar written and queued, and takes its temp away. Nothing takes the
+                // engine's lock under the gate, so the order — the lock, then the gate — is the only one.
+                lock (_statsRebuildGate)
                 {
-                    _beforeStatsRenameForTest?.Invoke(trcPath, attempt);
-                    File.Move(tmp, statsPath, overwrite: true);
-                    return Publish.Published;
-                }
-                catch (Exception ex) when (IsHeldOpen(ex))
-                {
-                    if (attempt >= StatsRenameTries) return Publish.Held;
+                    var  r     = StatsRebuildLocked(trcPath);
+                    bool moved = false;
+                    if (r.Final) return Publish.Settled;
+                    try
+                    {
+                        _beforeStatsRenameForTest?.Invoke(trcPath, attempt);
+                        File.Move(tmp, statsPath, overwrite: true);
+                        moved = true;
+                    }
+                    catch (Exception ex) when (IsHeldOpen(ex))
+                    {
+                        if (attempt >= StatsRenameTries)
+                        {
+                            // Waits beside the old one, due again after a wait that doubles. Not a fault:
+                            // the machine wrote it, so the runs of faults are over.
+                            r.Written = true;
+                            r.Faults  = 0;
+                            int  count   = ++r.Held;
+                            long wait    = Math.Min(StatsRenameRetryMs << Math.Min(count - 1, 16), StatsRebuildPauseMs);
+                            bool ceiling = wait == StatsRebuildPauseMs && !r.HeldWarned;
+                            if (ceiling) r.HeldWarned = true;
+                            _statsRebuildFaults = 0;
+                            RequeueLocked(r, NowMs() + wait);
+                            held = new HeldRename(count, wait, ceiling);
+                            return Publish.Held;
+                        }
+                    }
+                    if (moved)
+                    {
+                        if (r.Queued) { r.Queued = false; _statsRebuildQueued--; }   // a read that met the old sidecar
+                        r.Written     = false;
+                        r.Held        = 0;
+                        r.Faults      = 0;
+                        r.PublishedAt = Interlocked.Increment(ref _statsSidecarGeneration);
+                        r.DueMs       = NowMs() + StatsRebuildPauseMs;
+                        _statsRebuildFaults = 0;
+                        return Publish.Published;
+                    }
                 }
             }
             finally { _lock.ExitReadLock(); }
@@ -711,9 +798,14 @@ public sealed partial class TraceStorageEngine
         return r ??= new StatsRebuild();
     }
 
-    /// <summary>Back on the queue, due at <paramref name="dueMs"/>, keeping its priority. Caller holds the gate.</summary>
+    /// <summary>
+    /// Back on the queue, due at <paramref name="dueMs"/>, keeping its priority — unless it is
+    /// <see cref="StatsRebuild.Final"/>: a read may settle the segment while its rebuild runs, and a
+    /// rebuild that met a hold or a fault after that would otherwise queue it again. Caller holds the gate.
+    /// </summary>
     private void RequeueLocked(StatsRebuild r, long dueMs)
     {
+        if (r.Final) return;
         if (!r.Queued)
         {
             r.Queued = true;
