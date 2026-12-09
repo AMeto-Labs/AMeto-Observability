@@ -171,8 +171,15 @@ public sealed partial class TraceStorageEngine
                     case StatsSidecar.Condition.Stale:
                         QueueStatsRebuild(seg, StatsRebuildPriority.Inside, key.SidecarGeneration);
                         break;
-                    // Gone and Unreachable on a listed segment: the .trc lost, or a lock — nothing a
-                    // rebuild of the sidecar changes.
+                    case StatsSidecar.Condition.Gone:
+                        // THE .TRC LOST UNDER A BLOCK AN EDGE CUTS, the segment still listed: met as a
+                        // search or a trace by id meets it (MeetMissingSegmentFile) — a lost segment
+                        // leaves the snapshot and its range is recorded, so a window over the whole of
+                        // it, which its sidecar alone would answer, says unreadable from then on too.
+                        // A data directory out of reach is the machine's: the segment stays.
+                        MeetMissingSegmentFile(seg);
+                        break;
+                    // Unreachable on a listed segment: a lock — nothing a rebuild of the sidecar changes.
                 }
             }
             cutBlocksLeft = window.CutBlocksLeft;

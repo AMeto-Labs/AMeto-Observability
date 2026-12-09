@@ -656,8 +656,9 @@ internal static class StatsSidecar
             // the window. A .trc gone from under a listed segment is not noticed by window statistics:
             // this path has no MeetMissingSegmentFile, and the segment's spans are counted, as exact,
             // from the sidecar written from them — until a read that opens the .trc (a search, a trace
-            // by id, a merge) meets it missing and takes the segment out of the snapshot, after which
-            // its windows say "unreadable".
+            // by id, a window read whose edge cuts a block of it) meets it missing and takes the
+            // segment out of the snapshot, after which its windows say "unreadable". A merge does not:
+            // it skips a source it cannot open and keeps it listed.
             if (head.Min >= fromNano && head.Max <= toNano)
             {
                 AddBody(entries!, body, count, in services, sums, outside: false);

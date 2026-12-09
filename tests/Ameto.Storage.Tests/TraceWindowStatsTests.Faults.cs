@@ -1013,6 +1013,38 @@ public sealed partial class TraceWindowStatsTests
     }
 
     /// <summary>
+    /// A .TRC GONE UNDER A BLOCK AN EDGE CUTS TAKES ITS SEGMENT OUT, as a search or a trace by id would
+    /// (#189). Two segments; the second's .trc is deleted, its sidecar kept. A window over the whole of
+    /// the second is answered from its sidecar alone and is still exact: nothing has opened the file. A
+    /// window whose edge cuts a block of it opens the file, finds it gone and says unreadable — and the
+    /// segment leaves the snapshot with its range recorded: the window over the whole of it is
+    /// unreadable from then on, and a window over the first segment alone stays exact.
+    /// </summary>
+    [Fact]
+    public async Task A_trc_gone_under_a_cut_block_takes_its_segment_out_of_every_window()
+    {
+        string dir = Dir("gone-under-cut");
+        var    a   = Corpus(12_000, seed: 1);
+        SpanWriter.Write(dir, a);
+        string trc   = SpanWriter.Write(dir, Corpus(12_000, firstMs: 50_000, seed: 2)).FilePath;
+        var    e     = Open(dir);
+        var    whole = W(40_000, 70_000);
+        var    cut   = W(55_000, 70_000);
+        var    first = W(1_000, 9_000);
+        File.Delete(trc);
+
+        AssertExact(await Read(e, whole), whole);                            // the sidecar alone: the file not opened
+        Assert.True((await Read(e, cut)).Unreadable, "a window whose edge cuts a block of a segment without its .trc is called whole");
+
+        Assert.Single(e.ColdSegmentsForTest);                                // the segment left the snapshot
+        Assert.Equal(1, e.VanishedRegionCountForTest);                      // and its range is recorded
+        Assert.True((await Read(e, whole)).Unreadable, "a window over the whole of a lost segment is called whole once the loss is met");
+        var free = await Read(e, first);
+        AssertCounts(Count(a, first.FromNano, first.ToNano), free);
+        AssertExact(free, first);
+    }
+
+    /// <summary>
     /// A SEGMENT A NEWER BUILD WROTE COSTS THE WINDOW ITS NAME DECLARES — OR EVERY WINDOW, WHEN IT
     /// DECLARES NONE. The load leaves it out of the tier. Under its own name its window is known
     /// (#183): a window of the readable segment alone is exact, one over the newer segment's window is
