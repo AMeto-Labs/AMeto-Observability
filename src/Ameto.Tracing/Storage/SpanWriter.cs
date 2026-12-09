@@ -8,7 +8,8 @@ namespace Ameto.Tracing.Storage;
 
 /// <summary>
 /// Writes a batch of <see cref="SpanRecord"/> objects to a <c>.trc</c> columnar file
-/// and a companion <c>.stats</c> sidecar with per-service duration histograms.
+/// and a companion <c>.stats</c> sidecar with per-service duration histograms — per segment and,
+/// from sidecar format 2, per block (see <see cref="StatsSidecar"/>).
 ///
 /// <para>File format v4 — "RDTC":</para>
 /// <code>
@@ -364,8 +365,8 @@ internal static class SpanWriter
         // walk of the batch (6,3 ms and a 50 000-entry dictionary per flush, measured). Same walk
         // order, same last-writer-wins for a duplicated span id, so the same map.
         var spanSvc     = new Dictionary<SpanId, string>(count);
-        // Per-service stats accumulators (service → mutable stats)
-        var svcStats    = new Dictionary<string, MutableServiceStats>(StringComparer.Ordinal);
+        // The .stats sidecar, fed block by block as the blocks go out — see StatsSidecar.
+        var stats       = new StatsSidecar.Builder();
 
         // Finals already renamed, for rollback if a later step of the publish fails.
         var published = new List<string>(3);
@@ -404,7 +405,7 @@ internal static class SpanWriter
                     int batchCount = Math.Min(BlockSize, count - written);
                     uint blockIdx  = (uint)(written / BlockSize);
                     WriteBlock(bw, in spans, written, batchCount, written, blockBuf, blockIdx,
-                               traceRefs, svcBlockMap, spanSvc, bloomHashes, svcStats, blooms, pickler, level);
+                               traceRefs, svcBlockMap, spanSvc, bloomHashes, stats, blooms, pickler, level);
                     written += batchCount;
                 }
 
@@ -471,7 +472,7 @@ internal static class SpanWriter
 
             // ── Sidecars, at temp names (each fsyncs itself). Some legitimately write
             //    nothing — an empty stats/edge set produces no file at all.
-            WriteStatsSidecar(statsFinal + ".tmp", svcStats);
+            stats.WriteTo(statsFinal + ".tmp");
             ServiceGraphSidecar.WriteOrdered(trcPath, in spans, svcgraphFinal + ".tmp", spanSvc);
             TraceSummarySidecar.WriteOrdered(trcPath, in spans, tracesumFinal + ".tmp", scratch);
 
@@ -499,6 +500,7 @@ internal static class SpanWriter
         finally
         {
             pickler.Return();
+            stats.Dispose();
         }
 
         // After the publish, so a map only ever describes a segment that exists on disk. The
@@ -670,7 +672,7 @@ internal static class SpanWriter
         for (int i = 0; i < n; i++) queue.Enqueue(i, (sources[i].MinStartNano, i));
 
         var svcBlockMap = new Dictionary<string, List<uint>>(StringComparer.Ordinal);
-        var svcStats    = new Dictionary<string, MutableServiceStats>(StringComparer.Ordinal);
+        var stats       = new StatsSidecar.Builder();             // counts the OUTPUT's blocks: nothing merges sidecars
         var blooms      = new List<byte[]>();
         var bloomHashes = new HashSet<ulong>();
         var blockBuf    = new ArrayBufferWriter<byte>(1024 * 1024);
@@ -792,7 +794,7 @@ internal static class SpanWriter
             svcgraphFinal = Path.ChangeExtension(trcPath, ".svcgraph");
             tracesumFinal = Path.ChangeExtension(trcPath, ".tracesum");
 
-            WriteStatsSidecar(statsFinal + ".tmp", svcStats);
+            stats.WriteTo(statsFinal + ".tmp");
             edges.Write(svcgraphFinal + ".tmp");
             summary.Write(tracesumFinal + ".tmp");
             summaryRows = summary.Rows;
@@ -817,6 +819,7 @@ internal static class SpanWriter
         {
             for (int i = 0; i < n; i++) cursors[i]?.Dispose();
             pickler.Return();
+            stats.Dispose();
         }
 
         if (traceRefs is not null)
@@ -849,7 +852,7 @@ internal static class SpanWriter
             uint blockIdx = (uint)(first / BlockSize);
             var  batch    = new OrderedSpans(block);
             WriteBlock(bw, in batch, 0, block.Count, first, blockBuf, blockIdx,
-                       traceRefs, svcBlockMap, spanSvc: null, bloomHashes, svcStats, blooms, pickler, MergeLevel);
+                       traceRefs, svcBlockMap, spanSvc: null, bloomHashes, stats, blooms, pickler, MergeLevel);
             block.Clear();
             _afterMergedBlockForTest?.Invoke(count);
         }
@@ -1025,6 +1028,7 @@ internal static class SpanWriter
     /// <param name="spanSvc">span → service for <c>.svcgraph</c>, or null when the caller derives its
     /// edges another way (the merge — see <see cref="ServiceGraphSidecar.MergeEdges"/>).</param>
     /// <param name="bw">The segment, positioned at the block: its two lengths and its frame are written here.</param>
+    /// <param name="stats">The <c>.stats</c> sidecar: this block's totals, keyed by where the block starts in the file.</param>
     /// <param name="pickler">The frame buffer every block of the file shares — see <see cref="PooledLz4Pickler"/>.</param>
     private static void WriteBlock(
         BinaryWriter                             bw,
@@ -1038,11 +1042,15 @@ internal static class SpanWriter
         Dictionary<string, List<uint>>           svcBlockMap,
         Dictionary<SpanId, string>?              spanSvc,
         HashSet<ulong>                           bloomHashes,
-        Dictionary<string, MutableServiceStats>  svcStats,
+        StatsSidecar.Builder                     stats,
         List<byte[]>                             blooms,
         PooledLz4Pickler                         pickler,
         LZ4Level                                 level)
     {
+        // The FileStream's position counts what it still buffers, so this is where the block's
+        // length pair will land — the offset a window's cut block is read back from.
+        stats.BeginBlock(bw.BaseStream.Position);
+
         // Caller-owned buffer, reused across blocks: reset the index without
         // clearing the backing array (Clear() would memset the full capacity).
         bufWriter.ResetWrittenCount();
@@ -1079,17 +1087,8 @@ internal static class SpanWriter
             // ── span → service, for .svcgraph ────────────────────────────────
             if (spanSvc is not null) spanSvc[s.SpanId] = s.ServiceName;
 
-            // ── Per-service stats ────────────────────────────────────────────
-            if (!svcStats.TryGetValue(s.ServiceName, out var st))
-            {
-                st = new MutableServiceStats();
-                svcStats[s.ServiceName] = st;
-            }
-            st.SpanCount++;
-            if (s.Status == SpanStatusCode.Error) st.ErrorCount++;
-            if (s.DurationNanos < st.MinDuration) st.MinDuration = s.DurationNanos;
-            if (s.DurationNanos > st.MaxDuration) st.MaxDuration = s.DurationNanos;
-            st.Buckets[HistogramBuckets.IndexOf(s.DurationNanos)]++;
+            // ── Per-service stats, this block's ──────────────────────────────
+            stats.Add(s.ServiceName, s.StartTimeUnixNano, s.DurationNanos, s.Status);
 
             // ── Positional span array ────────────────────────────────────────
             writer.WriteArrayHeader(11);
@@ -1164,6 +1163,7 @@ internal static class SpanWriter
         bw.Write((uint)raw.Length);
         bw.Write((uint)compressed.Length);
         bw.Write(compressed);
+        stats.EndBlock();
     }
 
     /// <summary>Inline typed attribute map — no nested serializer, no per-span buffers.</summary>
@@ -1187,54 +1187,6 @@ internal static class SpanWriter
                 default:         w.Write(SpanAttributeBlob.InvariantText(v)); break;   // invariant, F2
             }
         }
-    }
-
-    // ── Stats sidecar ──────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Binary format: Magic(4) Version(2) ServiceCount(4)
-    ///   per-service: nameLen(2) name(UTF-8) spanCount(4) errorCount(4)
-    ///                minDur(8) maxDur(8) buckets(4×20)
-    /// </summary>
-    private static void WriteStatsSidecar(
-        string path, Dictionary<string, MutableServiceStats> stats)
-    {
-        if (stats.Count == 0) return;
-        const uint StatsMagic = 0x52_44_54_53; // "RDTS"
-
-        // Create (not CreateNew): a temp name may carry the residue of a flush that died.
-        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096);
-        using var bw = new BinaryWriter(fs);
-
-        bw.Write(StatsMagic);
-        bw.Write((ushort)1); // version
-        bw.Write((uint)stats.Count);
-
-        foreach (var (name, st) in stats)
-        {
-            var nameBytes = Encoding.UTF8.GetBytes(name);
-            bw.Write((ushort)nameBytes.Length);
-            bw.Write(nameBytes);
-            bw.Write(st.SpanCount);
-            bw.Write(st.ErrorCount);
-            bw.Write(st.MinDuration == long.MaxValue ? 0L : st.MinDuration);
-            bw.Write(st.MaxDuration == long.MinValue ? 0L : st.MaxDuration);
-            foreach (var b in st.Buckets) bw.Write(b);
-        }
-
-        bw.Flush();
-        fs.Flush(flushToDisk: true); // durable before the caller renames and resets the WAL
-    }
-
-    // ── Mutable accumulator (not exposed outside this class) ──────────────────
-
-    private sealed class MutableServiceStats
-    {
-        public uint   SpanCount  = 0;
-        public uint   ErrorCount = 0;
-        public long   MinDuration = long.MaxValue;
-        public long   MaxDuration = long.MinValue;
-        public uint[] Buckets    = new uint[HistogramBuckets.Count];
     }
 }
 

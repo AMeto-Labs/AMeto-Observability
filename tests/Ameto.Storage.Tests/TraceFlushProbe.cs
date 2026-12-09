@@ -88,6 +88,17 @@ public sealed class TraceFlushProbe : IDisposable
 
     // ── The golden constants ────────────────────────────────────────────────────
     //
+    // THE .stats CONSTANT WAS RE-RECORDED FOR SIDECAR FORMAT 2 (the block section, StatsSidecar),
+    // DELIBERATELY, AND ONLY IT: 1 388 → 2 683 B. Format 2 is format 1 with the version word set to 2
+    // and the block section and its tail appended — every release before it reads the body and stops,
+    // which is what a rollback stands on — and that is proved rather than hoped:
+    // The_stats_body_is_the_format_1_file cuts the section off today's file, writes the version back
+    // to 1 and gets the old constant (PreBlocksV3Stats) back, byte for byte. The .trc and the other two
+    // sidecars did not move. (Recorded three times on the branch: AF4A2BB3… at 2 671 B; 99561691… at
+    // 2 675 B, +4 bytes for the CRC-32C of the body the section's head keeps; then this, +8 bytes for
+    // the blocks' length the head keeps too — the body itself identical each time, which the body test
+    // above proves on its own.)
+    //
     // RE-RECORDED AGAIN FOR THE FLUSH'S LZ4 LEVEL (L09_HC → L03_HC, SpanWriter.FlushLevel), the two
     // .trc constants only: 415 544 → 423 433 B (v3) and 354 149 → 361 597 B (v4); the three sidecars
     // did not move. The block CONTENT is what it was — only its compression changed — and that is
@@ -112,10 +123,13 @@ public sealed class TraceFlushProbe : IDisposable
     // CURRENT culture.
 
     private const string V3Trc      = "00F9CD6748CC1D7216C31B0B52CE705F952BE62F6056C0197B0F8C3472EF4DF5";
-    private const string V3Stats    = "FAF48AB485397E0F3B65E3ADCE5413D6B8702E8AB8E3A044214D5CD0CB79C423";
+    private const string V3Stats    = "20337E856D3BA871937BEA75106AC09968BA26AADB9F51201CC082AFDFDD4CC9";
     private const string V3SvcGraph = "44BE43D931468E9C74F5177BA89CAA5D252FA87FDF744AA98BA4F848C56C5A9F";
     private const string V3TraceSum = "BB5C2FD272B3D86F3DB50870847F530601D234AE373A33D4AD0FD524FA54C773";
     private const string V4Trc      = "23902230D445D73F14AEA529049D6E6E37B296E9FE6EDFF362CA1717301FEA1D";
+
+    /// <summary>The format-1 <c>.stats</c> the writer produced for this corpus before the block section existed.</summary>
+    private const string PreBlocksV3Stats = "FAF48AB485397E0F3B65E3ADCE5413D6B8702E8AB8E3A044214D5CD0CB79C423";
 
     /// <summary>The pre-#86 <c>.trc</c> constants, as recorded under the invariant culture.</summary>
     private const string Pre86V3Trc = "81564E1FC2731519ABB87046EAB30D2EE23DDF5B7C96839261009FFDB992AA11";
@@ -150,6 +164,41 @@ public sealed class TraceFlushProbe : IDisposable
         Assert.Equal(V3Stats,    h.Stats);
         Assert.Equal(V3SvcGraph, h.SvcGraph);
         Assert.Equal(V3TraceSum, h.TraceSum);
+    }
+
+    /// <summary>
+    /// SIDECAR FORMAT 2 CHANGED NOTHING A FORMAT-1 READER READS, and this is where that sentence is a
+    /// fact. Cut today's <c>.stats</c> where its tail says the block section starts, write the version
+    /// word back to 1, and the result is the file the writer produced before the section existed — its
+    /// original SHA-256. So every release before this one, which reads the body and stops, reads the
+    /// same totals from a format-2 file as from its own; a rollback stands on exactly that.
+    /// </summary>
+    [Theory]
+    [InlineData("ru-KZ")]
+    [InlineData("")]
+    public void The_stats_body_is_the_format_1_file(string ambientCulture)
+    {
+        // Its own directory, removed by TestDataDirectory.Delete — not one of _dirs, whose teardown
+        // (older than the rule) deletes under an empty catch and leaves a held directory in TEMP in silence.
+        string dir = Path.Combine(Path.GetTempPath(), $"Ameto-flush-stats-body-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string trc   = UnderCulture(ambientCulture, () => SpanWriter.Write(dir, BuildCorpus(), version: 3).FilePath);
+            byte[] stats = File.ReadAllBytes(Path.ChangeExtension(trc, ".stats"));
+
+            Assert.Equal(2, BitConverter.ToUInt16(stats, 4));                                   // format 2 on disk
+            Assert.Equal(0x52_44_54_32u, BitConverter.ToUInt32(stats, stats.Length - 4));       // "RDT2" tail
+            long sectionAt = BitConverter.ToInt64(stats, stats.Length - 12);
+            Assert.InRange(sectionAt, 10, stats.Length - 12);
+
+            byte[] body = stats[..(int)sectionAt];
+            BitConverter.TryWriteBytes(body.AsSpan(4, 2), (ushort)1);
+            string sha = Convert.ToHexString(SHA256.HashData(body));
+            _out.WriteLine($".stats body {body.Length:N0} B of {stats.Length:N0}: {sha}");
+            Assert.Equal(PreBlocksV3Stats, sha);
+        }
+        finally { Ameto.Testing.TestDataDirectory.Delete(dir); }
     }
 
     /// <summary>
