@@ -792,6 +792,286 @@ internal static class SpanReader
         }
     }
 
+    // ── Span statistics from the spans (the .stats section's cut blocks and rebuild) ─
+
+    /// <summary>
+    /// What a statistics walk is handed for each span: start, duration, service and status, and
+    /// nothing else of it built.
+    /// </summary>
+    internal interface IScalarSpanSink
+    {
+        /// <summary>Whether the span starting at <paramref name="startNano"/> is wanted; its service is decoded only if so.</summary>
+        bool Wants(long startNano);
+
+        void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status);
+    }
+
+    /// <summary>
+    /// Walks a decompressed v3-or-later block reading only what span statistics need and stepping over
+    /// the rest: no record, no string, no attribute map — a service name is decoded into a stack (or,
+    /// past 256 characters, rented) buffer, and only for a span the sink wants. Every span's service is
+    /// still read as a string, wanted or not, so a walk that wants nothing checks the same bytes a walk
+    /// that wants everything reads.
+    /// </summary>
+    /// <returns>The spans the block holds.</returns>
+    private static int WalkScalars<TSink>(ReadOnlyMemory<byte> raw, ref TSink sink)
+        where TSink : struct, IScalarSpanSink
+    {
+        var r   = new MessagePackReader(raw);
+        int cnt = r.ReadArrayHeader();
+        if (cnt > 50_000) // the per-block sanity bound the other block walks enforce
+            throw new InvalidDataException($"Block contains too many spans: {cnt}");
+
+        Span<char> stack  = stackalloc char[256];
+        char[]?    rented = null;
+        try
+        {
+            long prevTs = 0;
+            for (int i = 0; i < cnt; i++)
+            {
+                int n = r.ReadArrayHeader();
+                if (n < 11) throw new InvalidDataException($"A span row holds {n} fields, not 11");
+                r.Skip();                                          // trace id
+                r.Skip();                                          // span id
+                r.Skip();                                          // parent id or nil
+                long ts = i == 0 ? r.ReadInt64() : prevTs + r.ReadInt64();
+                prevTs  = ts;
+                long dur = r.ReadInt64();
+                r.Skip();                                          // name
+
+                bool wanted = sink.Wants(ts);
+                scoped ReadOnlySpan<char> service = default;
+                if (!r.TryReadNil())
+                {
+                    var utf8 = r.ReadStringSequence() ?? default;
+                    if (wanted)
+                    {
+                        int max = Encoding.UTF8.GetMaxCharCount((int)utf8.Length);
+                        Span<char> chars = max <= stack.Length ? stack : RentChars(ref rented, max);
+                        service = chars[..Encoding.UTF8.GetChars(utf8, chars)];
+                    }
+                }
+                r.ReadByte();                                      // kind
+                var status = (SpanStatusCode)r.ReadByte();
+                r.ReadInt16();                                     // http status code
+                r.Skip();                                          // attributes or nil
+                for (int k = 11; k < n; k++) r.Skip();             // fields a later revision may append
+
+                if (wanted) sink.Span(ts, dur, service, status);
+            }
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+        }
+        return cnt;
+
+        static Span<char> RentChars(ref char[]? rented, int length)
+        {
+            if (rented is null || rented.Length < length)
+            {
+                if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+                rented = ArrayPool<char>.Shared.Rent(length);
+            }
+            return rented;
+        }
+    }
+
+    private readonly struct WindowSink(StatsSidecar.WindowStats into) : IScalarSpanSink
+    {
+        public bool Wants(long startNano) => startNano >= into.FromNano && startNano <= into.ToNano;
+
+        public void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status) =>
+            StatsSidecar.WindowStats.AddSpan(into.For(service), durationNanos, status);
+    }
+
+    private readonly struct BuilderSink(StatsSidecar.Builder into) : IScalarSpanSink
+    {
+        public bool Wants(long startNano) => true;
+
+        public void Span(long startNano, long durationNanos, ReadOnlySpan<char> service, SpanStatusCode status) =>
+            into.Add(service, startNano, durationNanos, status);
+    }
+
+    /// <summary>The most an LZ4 frame can expand: a match's length runs on at one byte per 255 it repeats.</summary>
+    private const int MaxLz4Expansion = 255;
+
+    /// <summary>
+    /// <paramref name="into"/> from <paramref name="offset"/>, whole: false only where the file ends
+    /// first. One positional read may return less than was asked without the file ending — a
+    /// network volume, a filter driver — and taken as the end it would call a sound block torn.
+    /// </summary>
+    private static bool ReadFullyAt(Microsoft.Win32.SafeHandles.SafeFileHandle handle, Span<byte> into, long offset)
+    {
+        while (!into.IsEmpty)
+        {
+            int n = RandomAccess.Read(handle, into, offset);
+            if (n <= 0) return false;
+            into    = into[n..];
+            offset += n;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the block at <paramref name="offset"/> of an open <c>.trc</c> — the 8-byte length pair and
+    /// its frame — into rented buffers, decompressed. Bounded against the file and the block ceiling
+    /// before anything is rented, as every block read here is.
+    /// </summary>
+    private static byte[] ReadBlockAt(
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle, long fileLength, long offset, string filePath, out int rawLength)
+    {
+        if (offset < 27 || offset > fileLength - 8)
+            throw new InvalidDataException($"A block offset of {offset} lies outside {filePath}");
+        Span<byte> head = stackalloc byte[8];
+        if (!ReadFullyAt(handle, head, offset))
+            throw new EndOfStreamException($"A block header is cut short in {filePath}");
+        uint compSize = BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
+        FileBounds.RequireLengthFits(compSize, fileLength - offset - head.Length, "Block", filePath);
+        FileBounds.RequireLengthFits(compSize, MaxBlockBytes, "Block", filePath);
+
+        byte[]  comp   = ArrayPool<byte>.Shared.Rent((int)compSize);
+        byte[]? rawBuf = null;
+        try
+        {
+            if (!ReadFullyAt(handle, comp.AsSpan(0, (int)compSize), offset + head.Length))
+                throw new EndOfStreamException($"A block is cut short in {filePath}");
+            var frame = comp.AsSpan(0, (int)compSize);
+            try
+            {
+                _unpickleForTest?.Invoke(filePath);
+                rawLength = LZ4Pickler.UnpickledSize(frame);
+                // No LZ4 frame expands past 255 to 1 (a run of matches costs a byte per 255 bytes it
+                // repeats): a header that claims more is torn, and is refused before it sizes a buffer.
+                if (rawLength < 0 || rawLength > MaxBlockBytes || rawLength > (long)compSize * MaxLz4Expansion + 64)
+                    throw new InvalidDataException($"A block of {compSize} bytes claims to decompress to {rawLength} in {filePath}");
+                rawBuf = ArrayPool<byte>.Shared.Rent(rawLength);
+                LZ4Pickler.Unpickle(frame, rawBuf.AsSpan(0, rawLength));
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException
+                                       && !FileBounds.DescribesContent(ex))
+            {
+                // The codec's word for a frame it cannot decode: the file's bytes, as every other
+                // fault of a block's content is said here.
+                throw new InvalidDataException($"A block does not decompress in {filePath}", ex);
+            }
+            var result = rawBuf;
+            rawBuf = null;
+            return result;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(comp);
+            if (rawBuf is not null) ArrayPool<byte>.Shared.Return(rawBuf);
+        }
+    }
+
+    /// <summary>
+    /// Adds the spans of ONE block whose start lies in the window of <paramref name="into"/> — the block
+    /// a window edge cuts, found by its file offset in the <c>.stats</c> section. ALL OR NOTHING: the
+    /// block is walked once to prove it whole and to hold it to what its own section entries say of it
+    /// (<paramref name="proof"/>: per service its spans, errors, buckets, sum and shortest and longest
+    /// duration, and the range of its starts — the very range that made it a block an edge cuts), and
+    /// only then walked again to add.
+    /// </summary>
+    /// <returns>False, having added nothing, when its spans are not the ones its entries describe.</returns>
+    /// <exception cref="InvalidDataException">The block does not read; nothing was added.</exception>
+    internal static bool AddBlockWindow(
+        Microsoft.Win32.SafeHandles.SafeFileHandle trc, long trcLength, long offset, ref StatsSidecar.CutProof proof,
+        StatsSidecar.WindowStats into, string filePath)
+    {
+        byte[] raw = ReadBlockAt(trc, trcLength, offset, filePath, out int rawLength);
+        try
+        {
+            var block = raw.AsMemory(0, rawLength);
+            WalkScalars(block, ref proof);
+            if (!proof.Holds()) return false;
+
+            var sink = new WindowSink(into);
+            WalkScalars(block, ref sink);
+            _statsBlockReadForTest?.Invoke(filePath, offset);
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(raw);
+        }
+    }
+
+    /// <summary>
+    /// A <c>.stats</c> for <paramref name="trcPath"/> from its spans: every block walked once, as the
+    /// writer walked them, so the result is the bytes the writer wrote — same service order, same
+    /// blocks. For a segment whose sidecar is missing, damaged or an older release's; the caller
+    /// writes it (<see cref="StatsSidecar.Builder.WriteTo"/>) and owns it.
+    /// </summary>
+    /// <exception cref="NotSupportedException">A v2 segment: its spans are maps, and compaction rewrites it.</exception>
+    /// <exception cref="InvalidDataException">The blocks do not hold the spans the header counts.</exception>
+    internal static StatsSidecar.Builder RebuildStats(string trcPath, CancellationToken ct)
+    {
+        using var fs = new FileStream(trcPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                                      4096, FileOptions.RandomAccess);
+        using var br = new BinaryReader(fs);
+        if (fs.Length < 27 || br.ReadUInt32() != Magic)
+            throw new InvalidDataException($"{trcPath} is not a .trc segment");
+        ushort version = br.ReadUInt16();
+        if (version > MaxKnownVersion) throw new NewerSpanFormatException(trcPath, version);
+        if (version < 3)
+            throw new NotSupportedException($"{trcPath} is .trc format v{version}; its statistics come back when compaction rewrites it");
+        uint declared = br.ReadUInt32();
+        var (blocksEnd, _, _) = ReadFooter(fs, br, version);
+        if (blocksEnd < 27 || blocksEnd > fs.Length)
+            throw new InvalidDataException($"{trcPath} declares its blocks end at {blocksEnd}, outside the file");
+
+        var  handle  = fs.SafeFileHandle;
+        long length  = fs.Length;
+        var  builder = new StatsSidecar.Builder();
+        try
+        {
+            long pos = 27, spans = 0;
+            Span<byte> head = stackalloc byte[8];
+            while (pos < blocksEnd)
+            {
+                ct.ThrowIfCancellationRequested();
+                byte[] raw = ReadBlockAt(handle, length, pos, trcPath, out int rawLength);
+                try
+                {
+                    builder.BeginBlock(pos);
+                    var sink = new BuilderSink(builder);
+                    spans += WalkScalars(raw.AsMemory(0, rawLength), ref sink);
+                    builder.EndBlock();
+                }
+                finally { ArrayPool<byte>.Shared.Return(raw); }
+
+                if (!ReadFullyAt(handle, head, pos))
+                    throw new EndOfStreamException($"A block header is cut short in {trcPath}");
+                pos += head.Length + BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
+            }
+            if (pos != blocksEnd || spans != declared)
+                throw new InvalidDataException(
+                    $"{trcPath}: its blocks hold {spans} spans and end at {pos}; its header says {declared} and its footer {blocksEnd}");
+            return builder;
+        }
+        catch
+        {
+            builder.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Test seam: called with the segment and the offset of every block the window statistics read
+    /// SPANS of — the blocks an edge cuts. Process-wide, like the other reader seams; never assigned in
+    /// production.
+    /// </summary>
+    internal static Action<string, long>? _statsBlockReadForTest;
+
+    /// <summary>
+    /// Test seam: called with the segment each time a block's frame is about to be decoded, inside the
+    /// catch that turns the codec's own exceptions into the file's — so a test can make the codec
+    /// throw as it does on a frame it cannot decode. Process-wide; never assigned in production.
+    /// </summary>
+    internal static Action<string>? _unpickleForTest;
+
     // ── ReadAll (compaction) ───────────────────────────────────────────────────
 
     /// <summary>

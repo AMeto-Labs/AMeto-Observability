@@ -470,12 +470,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// process, over a file sitting on the disk. The same lock met on a REQUEST reports Capped, so
     /// one fault was loud at one door and silent at the other.</para>
     ///
-    /// <para>WHICH READS SAY SO, precisely: the trace LIST and the span SEARCH, which are the two
-    /// that have somewhere to put it. <c>GetTraceAsync</c>, <c>GetTraceVolumeAsync</c> and
-    /// <c>GetAggregateStatsAsync</c> return plain data with no channel for a fault, so a trace
-    /// detail view still renders a truncated trace as a whole one — the same gap those three have
-    /// for a vanished region, and not one this flag introduced. Naming it here because an earlier
-    /// version of this comment claimed every read reports it, which was not true.</para>
+    /// <para>WHICH READS SAY SO, precisely: the trace LIST, the span SEARCH and the window
+    /// STATISTICS (<c>GetWindowStatsAsync</c>), which are the three that have somewhere to put it.
+    /// <c>GetTraceAsync</c>, <c>GetTraceVolumeAsync</c> and <c>GetAggregateStatsAsync</c> return
+    /// plain data with no channel for a fault, so a trace detail view still renders a truncated trace
+    /// as a whole one — the same gap those three have for a vanished region, and not one this flag
+    /// introduced. Naming it here because an earlier version of this comment claimed every read
+    /// reports it, which was not true.</para>
     ///
     /// <para>Process-wide and never cleared: a failed scan is not repeated, and no retry of this
     /// build reads a newer format or a damaged file. A restart — on a build that reads the format,
@@ -500,6 +501,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <summary>Retention's own call, reachable from a test: the wall clock cannot be moved, so
     /// proving a record is forgettable means handing Forget a cutoff past it.</summary>
     internal int ForgetVanishedForTest(long cutoffNano) => _vanished.Forget(cutoffNano);
+
+    /// <summary>
+    /// The record <c>RemoveColdSegment</c> makes AFTER it has published the snapshot without the
+    /// segment, reachable from a test on its own: what a read over that snapshot meets when it runs
+    /// between the two.
+    /// </summary>
+    internal void RecordVanishedForTest(long minNano, long maxNano) => _vanished.Record(minNano, maxNano);
 
     /// <summary>
     /// Test hook: does what a reader does when it opens a segment its own snapshot names and finds
@@ -3550,13 +3558,16 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     internal const int DeferredPassFailureRun = 8;
 
     /// <summary>
-    /// Test seam: the clock deferred segments are due by, and a retry pass spends its budget by, in
-    /// milliseconds, in place of <see cref="Environment.TickCount64"/> — so a test can say "not yet",
-    /// "now" and "out of time" without waiting seconds for any of them. Null in production.
+    /// Test seam: the clock deferred segments and sidecar rebuilds are due by, and a retry pass spends
+    /// its budget by, in milliseconds, in place of <see cref="Environment.TickCount64"/> — so a test can
+    /// say "not yet", "now" and "out of time" without waiting seconds for any of them. Null in production.
     /// </summary>
     internal Func<long>? _clockMsForTest;
 
-    /// <summary>The clock deferred segments are due by, and a retry pass's budget is spent by.</summary>
+    /// <summary>
+    /// The clock deferred segments and sidecar rebuilds (<c>TraceStorageEngine.WindowStats.cs</c>) are
+    /// due by, and a retry pass's budget is spent by.
+    /// </summary>
     private long NowMs() => _clockMsForTest?.Invoke() ?? Environment.TickCount64;
 
     /// <summary>Whether a segment startup could not open is still waiting for a retry.</summary>
@@ -5752,11 +5763,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// What an aggregate was computed over: the window, the cold array (every change to the cold
-    /// tier publishes a NEW array, so identity is enough), and the unflushed state. Two calls with
-    /// equal keys would read exactly the same spans and sidecars.
+    /// tier publishes a NEW array, so identity is enough), the unflushed state, and the
+    /// <c>.stats</c> sidecars rebuilt in place under that array (<see cref="_statsSidecarGeneration"/>).
+    /// Two calls with equal keys would read exactly the same spans and sidecars.
     /// </summary>
     private readonly record struct AggregateKey(
-        long FromMs, long ToMs, SpanSegmentInfo[] Cold, long UnflushedGeneration, int HotCount);
+        long FromMs, long ToMs, SpanSegmentInfo[] Cold, long UnflushedGeneration, int HotCount, long SidecarGeneration);
 
     private sealed class AggregateMemo<T>(AggregateKey key, T value, long storedAt)
     {
@@ -5772,8 +5784,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     internal long _aggregateMemoTicks = System.Diagnostics.Stopwatch.Frequency;
 
-    private AggregateMemo<IReadOnlyList<ServiceSegmentStats>>? _statsMemo;
-    private AggregateMemo<ServiceGraphDto>?                    _graphMemo;
+    private AggregateMemo<TraceStatsRead>?  _statsMemo;
+    private AggregateMemo<ServiceGraphDto>? _graphMemo;
 
     /// <summary>
     /// Test seam: called at the start of each aggregate's pass over the unflushed spans, with the
@@ -5797,25 +5809,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private static AggregateMemo<T> NewMemo<T>(in AggregateKey key, T value) =>
         new(key, value, System.Diagnostics.Stopwatch.GetTimestamp());
 
-    /// <summary>One service's running totals. The histogram is this accumulator's own array — never a sidecar's.</summary>
-    private sealed class ServiceAcc
-    {
-        public readonly uint[] Buckets = new uint[HistogramBuckets.Count];
-        public uint Spans, Errors;
-        public long MinDur = long.MaxValue, MaxDur = long.MinValue;
-    }
-
-    /// <summary>One directed edge's running totals. Same ownership rule as <see cref="ServiceAcc"/>.</summary>
+    /// <summary>One directed edge's running totals. The histogram is this accumulator's own array — never a sidecar's.</summary>
     private sealed class EdgeAcc
     {
         public readonly uint[] Buckets = new uint[HistogramBuckets.Count];
         public uint Calls, Errors;
-    }
-
-    private static ServiceAcc AccFor(Dictionary<string, ServiceAcc> agg, string service)
-    {
-        ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(agg, service, out _);
-        return slot ??= new ServiceAcc();
     }
 
     private static EdgeAcc EdgeFor(Dictionary<(string, string), EdgeAcc> agg, string from, string to)
@@ -5824,111 +5822,25 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         return slot ??= new EdgeAcc();
     }
 
-    /// <summary>
-    /// Adds the in-window spans of a run to the per-service totals, in place: a bucket increment
-    /// where there used to be a <c>new uint[19]</c> per span. Runs of one service skip the lookup.
-    /// </summary>
-    private static void AccumulateStats(
-        Dictionary<string, ServiceAcc> agg, ReadOnlySpan<SpanRecord> spans, long fromNano, long toNano)
-    {
-        string?     lastService = null;
-        ServiceAcc? last        = null;
-        foreach (var s in spans)
-        {
-            if (s.StartTimeUnixNano < fromNano || s.StartTimeUnixNano > toNano) continue;
-            if (!ReferenceEquals(s.ServiceName, lastService))
-            {
-                lastService = s.ServiceName;
-                last        = AccFor(agg, lastService);
-            }
-            var a = last!;
-            a.Spans++;
-            if (s.Status == SpanStatusCode.Error) a.Errors++;
-            if (s.DurationNanos < a.MinDur) a.MinDur = s.DurationNanos;
-            if (s.DurationNanos > a.MaxDur) a.MaxDur = s.DurationNanos;
-            a.Buckets[BucketIndex(s.DurationNanos)]++;
-        }
-    }
-
-    public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(
-        DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
-    {
-        if (!TryEnterEngine()) return Task.FromResult<IReadOnlyList<ServiceSegmentStats>>([]);
-        try { return Task.FromResult(GetAggregateStatsCore(from, to)); }
-        finally { ExitEngine(); }   // the core is synchronous to its last statement
-    }
-
-    private IReadOnlyList<ServiceSegmentStats> GetAggregateStatsCore(DateTimeOffset from, DateTimeOffset to)
-    {
-        long fromNano = from.ToUnixTimeMilliseconds() * 1_000_000L;
-        long toNano   = to.ToUnixTimeMilliseconds()   * 1_000_000L;
-
-        // The cold array and the unflushed view come from ONE hold: taken separately, a flush
-        // publishing in between would be counted twice (once from the detached snapshot, once from
-        // its sidecar). That is all the lock is held for.
-        SpanSegmentInfo[] statsSegs;
-        UnflushedRuns     runs;
-        AggregateKey      key;
-        _lock.EnterReadLock();
-        try
-        {
-            statsSegs = _coldSegments;
-            runs      = UnflushedRunsLocked();
-            key       = new(from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds(),
-                            statsSegs, _unflushedGeneration, _hotSpans.Count);
-        }
-        finally { _lock.ExitReadLock(); }
-
-        if (TryMemo(_statsMemo, in key, out var memoised)) return memoised;
-
-        _aggregatePassForTest?.Invoke(nameof(GetAggregateStatsAsync));
-        var agg = new Dictionary<string, ServiceAcc>(StringComparer.OrdinalIgnoreCase);
-        AccumulateStats(agg, runs.Flushing, fromNano, toNano);
-        AccumulateStats(agg, runs.Hot,      fromNano, toNano);
-
-        // Cold tier — the .stats sidecars only (no span deserialisation). Their arrays are ADDED
-        // into this call's own accumulators, never adopted: a sidecar's array must not become a
-        // total that the next segment is then summed into.
-        foreach (var seg in statsSegs)
-        {
-            if (seg.MaxStartNano < fromNano || seg.MinStartNano > toNano) continue;
-            foreach (var s in SpanReader.ReadStats(seg.FilePath))
-            {
-                var a = AccFor(agg, s.ServiceName);
-                var b = s.Buckets;
-                for (int i = 0; i < HistogramBuckets.Count; i++) a.Buckets[i] += b[i];
-                a.Spans  += s.SpanCount;
-                a.Errors += s.ErrorCount;
-                if (s.MinDurationNanos < a.MinDur) a.MinDur = s.MinDurationNanos;
-                if (s.MaxDurationNanos > a.MaxDur) a.MaxDur = s.MaxDurationNanos;
-            }
-        }
-
-        var result = new List<ServiceSegmentStats>(agg.Count);
-        foreach (var (name, a) in agg)
-            result.Add(new ServiceSegmentStats
-            {
-                ServiceName      = name,
-                SpanCount        = a.Spans,
-                ErrorCount       = a.Errors,
-                MinDurationNanos = a.MinDur == long.MaxValue ? 0 : a.MinDur,
-                MaxDurationNanos = a.MaxDur == long.MinValue ? 0 : a.MaxDur,
-                Buckets          = a.Buckets,
-            });
-
-        // SHARED between callers for as long as it is memoised: every consumer (the stats and
-        // latency endpoints, the alert evaluator, the graph's nodes) only reads it.
-        _statsMemo = NewMemo(in key, (IReadOnlyList<ServiceSegmentStats>)result);
-        return result;
-    }
-
     // ── IServiceGraphProvider ──────────────────────────────────────────────────
 
+    /// <summary>
+    /// The graph of <c>[from, to]</c>: its EDGES from each segment's <c>.svcgraph</c> whole — a
+    /// segment the window touches gives every edge it holds, a merged one its whole time range's —
+    /// and its NODES from the window's span statistics, exact at both edges
+    /// (<see cref="GetWindowStatsAsync"/>). Cancelled like those: the nodes' read decompresses the
+    /// block each edge cuts.
+    /// </summary>
     public Task<ServiceGraphDto> GetServiceGraphAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<ServiceGraphDto>(ct);
         if (!TryEnterEngine()) return Task.FromResult(new ServiceGraphDto());
-        try { return Task.FromResult(GetServiceGraphCore(from, to)); }
+        try { return Task.FromResult(GetServiceGraphCore(from, to, ct)); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<ServiceGraphDto>(ct);
+        }
         finally { ExitEngine(); }
     }
 
@@ -5959,13 +5871,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         }
     }
 
-    private ServiceGraphDto GetServiceGraphCore(DateTimeOffset from, DateTimeOffset to)
+    private ServiceGraphDto GetServiceGraphCore(DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
         long fromNano = from.ToUnixTimeMilliseconds() * 1_000_000L;
         long toNano   = to.ToUnixTimeMilliseconds()   * 1_000_000L;
 
         // Includes the in-flight flush snapshot, and takes the cold array under the same hold —
-        // see GetAggregateStatsCore for why both halves must come from one instant.
+        // see GetWindowStatsCore for why both halves must come from one instant.
         SpanSegmentInfo[] graphSegs;
         UnflushedRuns     runs;
         AggregateKey      key;
@@ -5975,7 +5887,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             graphSegs = _coldSegments;
             runs      = UnflushedRunsLocked();
             key       = new(from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds(),
-                            graphSegs, _unflushedGeneration, _hotSpans.Count);
+                            graphSegs, _unflushedGeneration, _hotSpans.Count,
+                            Interlocked.Read(ref _statsSidecarGeneration));
         }
         finally { _lock.ExitReadLock(); }
 
@@ -5996,10 +5909,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             AccumulateEdges(edgeAgg, spanSvc, runs.Hot,      fromNano, toNano);
         }
 
-        // Cold tier — read .svcgraph sidecars (no span deserialization). Added, never adopted.
+        // Cold tier — read .svcgraph sidecars (no span deserialization). Added, never adopted. WHOLE:
+        // the sidecar has no blocks to cut by, so a segment the window touches gives every edge of
+        // its time range — a merged one's reaching hours past the window. The nodes below are the
+        // window's own; docs/API.md says which is which.
         foreach (var seg in graphSegs)
         {
             if (seg.MaxStartNano < fromNano || seg.MinStartNano > toNano) continue;
+            ct.ThrowIfCancellationRequested();
             foreach (var e in ServiceGraphSidecar.ReadEdges(seg.FilePath))
             {
                 var acc = EdgeFor(edgeAgg, e.From, e.To);
@@ -6031,7 +5948,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // Node metrics from the per-service stats — the same window, so on a dashboard that asked
         // for the stats first this is the memoised result rather than a second pass over the tier.
         var statsMap = new Dictionary<string, ServiceSegmentStats>(StringComparer.OrdinalIgnoreCase);
-        foreach (var s in GetAggregateStatsCore(from, to))
+        foreach (var s in GetWindowStatsCore(from, to, ct).Services)
             statsMap[s.ServiceName] = s;
 
         var nodeDtos = new ServiceNodeDto[nodeNames.Count];

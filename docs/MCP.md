@@ -159,16 +159,38 @@ holds at most 24 plain words in all, however they are grouped.
 ### What an answer looks like
 
 ```
-16 events · 3 templates · 2026-11-16 08:14:31 … 2026-11-16 09:14:31 UTC · newest first
-date 2026-11-16 (UTC)
+16 events · 3 templates · 2026-12-09 08:14:31 … 2026-12-09 09:14:31 UTC · newest first
+date 2026-12-09 (UTC)
 
 [1] Payment {PaymentId} for card {CardNumber} declined: {Reason}
-×9 · Error · payments-api · Reason = insufficient_funds · Currency = KZT · MerchantId = h:9269d3828e5a
+×9 · Error · payments-api · Reason = insufficient_funds · Currency = KZT · MerchantId = h:221c49be40c9
 ref           @t            PaymentId   CardNumber      Amount  Elapsed
-2w3ki0jnxips  09:12:44.103  pay_8f31c8  h:92f7e6d86459  12580   836
-2w3khurke1og  09:12:41.103  pay_8f31c7  h:f20d54d5fa6b  12570   829
-…
-more: call again with cursor=4uuudmgf6pne.2w3khozgukn4
+2ye2ct5zmfpc  09:12:44.103  pay_8f31c8  h:8022f3a7a876  12580   836
+2ye2cndw2yo0  09:12:41.103  pay_8f31c7  h:c4496e1be0e8  12570   829
+2ye2chlsjhmo  09:12:38.103  pay_8f31c6  h:1500d0e1aa69  12560   822
+2ye2cbtp00lc  09:12:35.103  pay_8f31c5  h:eb4cf0510aa0  12550   815
+2ye2c61lgjk0  09:12:32.103  pay_8f31c4  h:f3200135b67a  12540   808
+2ye2c09hx2io  09:12:29.103  pay_8f31c3  h:8de256dd5928  12530   801
+2ye2buhedlhc  09:12:26.103  pay_8f31c2  h:a25d69f11749  12520   794
+2ye2bopau4g0  09:12:23.103  pay_8f31c1  h:e1f6f613f2d0  12510   787
+2ye2bix7aneo  09:12:20.103  pay_8f31c0  h:a591696520b0  12500   780
+
+[2] Retrying payment {PaymentId} after {Elapsed} ms
+×3 · Warning · payments-api
+ref           @t            PaymentId   Elapsed
+2ye2b3h5wcg0  09:12:12.087  pay_8f31b2  520
+2ye2atubzw1s  09:12:07.087  pay_8f31b1  460
+2ye2ak7i3fnk  09:12:02.087  pay_8f31b0  400
+
+[3] Card {CardNumber} authorised for {Amount} {Currency}
+×4 · Information · payments-api · Currency = KZT
+ref           @t            CardNumber      Amount
+2ye29gkalzb4  09:11:41.512  h:2e7f83190c3f  15360
+2ye28rij9lhc  09:11:28.512  h:9aca690697f1  15240
+2ye282grx7nk  09:11:15.512  h:cfd0aed21d30  15120
+2ye27df0ktts  09:11:02.512  h:c2886f6f8ddc  15000
+
+more: call again with the same arguments and cursor=4uv1gil5don4.2ye27df0ktts.4uv1gjjo4728.4uv1g30an9a8.4uv1gjjo4728.ec534399
 ```
 
 - **The message is not rendered.** The server does not store rendered messages; the assistant gets
@@ -179,6 +201,30 @@ more: call again with cursor=4uuudmgf6pne.2w3khozgukn4
 - **The answer is cut to a budget** (8 000 tokens by default, estimated at three characters a
   token). What is shown is a prefix of the result in the order asked for; the last line gives a
   `cursor` to continue, or says `end of results`.
+- **The cursor holds the window and the search.** It is where the answer stopped; the window the
+  search reads, with the instant its relative times were resolved against; and a print of what
+  the search searches with: the filter as written, its ends trimmed; `service` as written, in its
+  own case; `levels` as a set, all six as none; and `order`. A filter written with other spaces
+  inside, or a service in another case, makes another print, and a call that goes on with it is
+  refused though it would find the same events: a refusal costs a call, while another search
+  taken for this one would lose events. A call that goes on from the cursor reads its window at
+  an end it does not name — the default window is not taken — and resolves an end it names, a
+  relative time too, against that instant. So the call the `more:` line asks for, with the cursor and the first call's other
+  arguments — `from` and `to` may be left out —, reads the same window however long after the
+  first it comes, and skips none of its events. A window resolved again at each call would move
+  from under the cursor: newest first, the events near its start would fall below it before a
+  call reached them; oldest first, a start that rose past the cursor would skip those between
+  them. Either window is held to the widest the profile may ask for. A call that passes a cursor
+  with a window of its own goes on from the cursor in that one and says so, with both windows to
+  the millisecond, naming the part of it no call read when there is one: newest first, after the
+  end of the cursor's window; oldest first, before its start. A call that passes a cursor with
+  another filter, service, levels or order is refused: the events past the cursor would be another
+  search's, none of them read, and the answers would end over them without a word. `fields` and
+  `limit` change no event the search reads, and may differ. A cursor of two parts, as the
+  releases before this one gave it, holds neither: the call resolves its own window, and searches
+  with what it passes, as they did.
+- **After a cursor, an answer with nothing left says `end of results`**, never that no events
+  match: the answers before it sent events of the window.
 - At most 14 property columns are printed for a group; the rest are named, and `fields` selects
   which ones to see.
 
@@ -475,8 +521,10 @@ tool exists from the moment it is saved.
 | `published` | `false` keeps a draft: saved and editable, offered to nobody. |
 | `profiles` | The ids of the profiles that may call it. The same grant can be set from the profile's side, as its `publishedTools`. |
 
-Every published tool also takes `from`, `to` and `cursor`, as `logs_search` does, and answers in
-the same form.
+Every published tool also takes `from`, `to` and `cursor`, as `logs_search` does — its cursor
+holds the window and the search the same way, the filter with the call's values in it: a call that
+goes on with other values is refused, and so is a cursor handed on before the tool was saved
+with another filter or order — and answers in the same form.
 
 **A parameter is a value, whatever it contains.** The server puts it into the filter as a literal
 — quoted and escaped for a string, checked for a number, matched against the list for an enum —
@@ -896,7 +944,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | `Arguments` | As the assistant sent them, whole: a token stays a token. |
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
 | `Refusal` | Why a refused call was refused. |
-| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time), `limit` (calls per minute, AI searches at once, the server's search slots), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event or a trace the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
+| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event or a trace the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
 | `Client` | The client's name and version, when it gives them, and the protocol revision it spoke: `my-agent 1.4 · MCP 2026-07-28`. |
 

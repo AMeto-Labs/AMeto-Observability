@@ -431,7 +431,7 @@ internal static partial class PublishedToolBinder
             }
             Describe(w, "from", $"Start of the window: ISO-8601, or relative such as -15m, -2h, -1d. Default: {TimeWindow.Describe(TimeSpan.FromMinutes(tool.DefaultWindowMinutes))} before 'to'.");
             Describe(w, "to", "End of the window: ISO-8601, 'now', or relative. Default: now.");
-            Describe(w, "cursor", "The cursor from the previous answer, to continue after it.");
+            Describe(w, "cursor", "The cursor from the previous answer, to continue after it. An end of the window not passed is the one the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window. The other arguments are those of the call that handed it on: with other values it is refused. So is a cursor handed on before this tool was saved with another filter or order.");
             w.WriteEndObject();
             w.WriteEndObject();
         }

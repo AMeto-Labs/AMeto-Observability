@@ -28,10 +28,11 @@ internal sealed class McpToolHost(
 {
     /// <summary>
     /// The key of the clock a call takes its "now" from: the instant a relative time window is
-    /// resolved against, the one the call is counted at in its profile's minute, and the one a
-    /// refusal over that minute is recorded at — any other call is recorded at the moment its record
-    /// is written (<see cref="McpAudit.Record"/>). <see cref="TimeProvider.System"/>, and in tests a
-    /// clock they set.
+    /// resolved against, the one the call is counted at in its profile's minute, the one a refusal
+    /// over that minute is recorded at — any other call is recorded at the moment its record is
+    /// written (<see cref="McpAudit.Record"/>) —, and the one its profile is marked as last used at
+    /// (<see cref="McpStore.Touch"/>). The editor's test run of a tool takes its now from it too
+    /// (<see cref="TestAsync"/>). <see cref="TimeProvider.System"/>, and in tests a clock they set.
     /// </summary>
     public const string ClockKey = "ameto-mcp-clock";
 

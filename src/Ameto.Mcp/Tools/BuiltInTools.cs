@@ -58,7 +58,7 @@ public static class BuiltInTools
         new(Search, "Search log events",
             "Events matching a filter, grouped by message template: the template once, then a table of the properties that differ. " +
             "Each row has a 'ref' for logs_context. Values replaced by tokens (h:…) can be filtered on by the token. " +
-            "The answer is cut to a budget: when it says 'more', call again with the cursor it gives.",
+            "The answer is cut to a budget: when it says 'more', call again with the same arguments and the cursor it gives.",
             Schema($$"""
                 { "type": "object", "properties": {
                     "filter": { "type": "string", "description": "Filter expression, e.g. @l = 'Error' and StatusCode >= 500, or plain words: they are looked for in the message template and the exception, not in property values. Empty: every event." },
@@ -68,7 +68,7 @@ public static class BuiltInTools
                     "fields": { "type": "array", "items": { "type": "string" }, "description": "Only these properties in the answer. Default: all of them." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Most events to return. Default 50." },
                     "order": { "type": "string", "enum": ["newest", "oldest"], "description": "Default: newest first." },
-                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it." }
+                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it. An end of the window not passed is the one the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window. The other arguments are those of the call that handed it on: with another filter, service, levels or order it is refused." }
                 } }
                 """))
             { Signal = McpSignals.Logs, DefaultOn = true, TakesFreeFilter = true },
@@ -179,7 +179,7 @@ public static class BuiltInTools
 
         Hidden values: some values are replaced by tokens such as h:91c0e2aa5d17. One value has the same token wherever it is hidden the same way, so tokens can be compared, counted and grouped. To find other events with that value, filter with the token itself: UserId = 'h:91c0e2aa5d17'. A token may only stand as the value in =, != or in, and only with a property that hides the value wherever it is read: one logs_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked property it was found in. With a field that shows its values (a built-in field such as @service, a property kept as stored) it would find the value in the open, and is refused. A hidden property can only be tested with =, !=, in or has(). Do not try to work out the value behind a token.
 
-        Answers are cut to a budget. When one ends with 'more', call again with the cursor it gives.
+        Answers are cut to a budget. When one ends with 'more', call again with the same arguments and the cursor it gives.
         """;
 
     /// <summary>The filter reference <c>logs_fields</c> ends with.</summary>
