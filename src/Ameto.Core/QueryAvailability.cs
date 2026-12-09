@@ -17,10 +17,12 @@ namespace Ameto.Core;
 /// or straight from <see cref="Loading"/> to <see cref="Closed"/>, for a store whose teardown
 /// began while it was still loading: the load it cut short is neither a load that finished nor
 /// one that ended short. Two stores have one more edge, <see cref="Degraded"/> →
-/// <see cref="Available"/>, when what kept them partial is over: the trace store reads the files its
-/// load left behind again in the background, and is whole once none is left (#183); the log store
-/// commits the output of an interrupted merge that it could not read at the start, once a background
-/// maintenance pass can, when that output was all it waited for.
+/// <see cref="Available"/>, when what kept them partial is over: the trace store tries the files its
+/// load left behind again in the background, and is Available once none is left to try (#183) — read,
+/// or settled as something no retry reads, whose window its reads report unreadable from then on, so
+/// Available is not "whole" there; the log store, when all it waited for was the output of a merge
+/// interrupted before the start that it could not read then, once a background maintenance pass
+/// decides that output — commits it whole, sets it aside torn, or finds it gone.
 /// A store is Degraded from the instant its load ends, or never — never after it has been
 /// Available — so the two PARTIAL states are a prefix of its life, that edge included. That is
 /// what makes the question answerable around an asynchronous read with two volatile reads and no
@@ -54,13 +56,15 @@ public enum QueryAvailability : byte
     /// Unlike Loading, a metric store's part will not grow, because nothing scans again before a
     /// restart; nor will a log store's, with one exception: when all it waits for is the output of a
     /// merge interrupted before the start, which it could not read then and which holds the only copy
-    /// of some events — a background maintenance pass reads it again, commits it, and the store is
-    /// <see cref="Available"/>. The trace store tries the files it left behind again in the
-    /// background, at intervals of ten seconds doubling to ten minutes, and is
-    /// <see cref="Available"/> once none is left (#183): read, or settled as something no retry reads
-    /// — a newer format at the first look; damage or no file only when two looks at least ten seconds
-    /// apart agree — or passed by retention. A scan that failed as a whole is repaired, in every store,
-    /// only by a restart.
+    /// of some events — a background maintenance pass reads it again and decides it: commits it
+    /// whole, sets it aside torn, or finds it gone; either way the store is <see cref="Available"/>.
+    /// The trace store tries the files it left behind again in the background, at intervals of ten
+    /// seconds doubling to ten minutes, and is <see cref="Available"/> once none is left to try (#183):
+    /// read, or settled as something no retry reads — a newer format at the first look; damage or no
+    /// file only when two looks at least ten seconds apart agree — or passed by retention. A settled
+    /// file is not read: its reads report the window it claims unreadable until a restart or until
+    /// retention passes it. A scan that failed as a whole is repaired, in every store, only by a
+    /// restart.
     ///
     /// <para>A file whose BYTES are bad is not this: one deleted or set aside as unreadable, with a
     /// log line of its own, is the store's data from then on, not a load left unfinished.</para>

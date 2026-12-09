@@ -14,7 +14,8 @@ import {
   MaintenanceWindow, AlertGroupState, AlertSkip,
 } from '../../core/models/alert.model';
 import { serverSentence } from '../../shared/utils/unavailable';
-import { fmtThreshold, fmtValue, measureText, ruleToRequest } from './rule-draft';
+import { fmtThreshold, fmtValue, measureText, ruleToRequest, traceMeasureText, traceMeasureUnit } from './rule-draft';
+import { metricFiltersText } from '../../shared/utils/metric-filters';
 
 interface MaintDraft { name: string; days: boolean[]; startTime: string; durationMinutes: number; maxSeverity: string; }
 
@@ -218,18 +219,42 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     return this.fmtNum(s?.lastValue);
   }
 
-  /** Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store is loading". */
+  /**
+   * Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store
+   * is loading", "reading its spans took too long" — or read it and decide nothing: a part of the
+   * window that cannot decide the rule, such as a count's floor below a "more than" threshold.
+   */
   skippedText(r: AlertRule, s: AlertSkip): string {
+    if (s.reason === 'partial') {
+      const fewer = r.source === 'Trace' ? ' A narrower filter or a shorter window reads fewer spans.' : '';
+      if (s.groups) {
+        // Some groups decided, some not: how many the last check left, of the groups the rule tracks.
+        const total = this.stateOf(r.id)?.groupsTotal;
+        const one = s.groups === 1;
+        return `No verdict on ${s.groups}${total ? ` of ${total}` : ''} ${one && !total ? 'group' : 'groups'}: for ${this.fmtAgo(s.since, false)} each `
+          + `check has read only part of the window, and that part cannot decide ${one ? 'it' : 'them'}. `
+          + `${one ? 'It keeps its' : 'They keep their'} state until a check reads the window whole.${fewer}`;
+      }
+      return `No verdict for ${this.fmtAgo(s.since, false)}: each check read only part of the window, and that part cannot decide `
+        + `this rule. It keeps its state until a check reads the window whole.${fewer}`;
+    }
     const store = r.source === 'Metric' ? 'Metrics' : r.source === 'Trace' ? 'Traces' : 'Logs';
     const why = s.reason === 'busy'     ? 'every search slot of the server is busy'
+              : s.reason === 'failed'   ? 'its check fails each time — the server\'s log says why'
+              : s.reason === 'budget'   ? 'reading its spans takes longer than a check may spend on one rule — a narrower filter or a shorter window reads fewer'
               : s.reason === 'loading'  ? `the ${store} store is still loading`
               : s.reason === 'degraded' ? `the ${store} store could not load everything at startup`
               :                           `the ${store} store is closed`;
     return `Not checked for ${this.fmtAgo(s.since, false)}: ${why}. The rule keeps its state and cannot fire until it is checked again.`;
   }
 
-  /** A rule split by groups — its state carries them, or at least their counts. */
-  isSplit(r: AlertRule): boolean { return !!r.perGroup && (r.groupBy?.length ?? 0) > 0 && r.source === 'Log'; }
+  /**
+   * A rule split by groups — its state carries them, or at least their counts: a log rule, a TraceQL
+   * rule (a trace rule with a measure) or a metric rule, with keys and one alert per group.
+   */
+  isSplit(r: AlertRule): boolean {
+    return !!r.perGroup && (r.groupBy?.length ?? 0) > 0 && (r.source !== 'Trace' || !!r.measure);
+  }
 
   /** "2 of 6 firing" — what every reader may see, the group names or not. */
   groupsSummary(id: string): string {
@@ -282,12 +307,16 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
       if (r.noData) return { what: 'count', where: r.filter || null, by };
       return { what: m, where: r.filter || null, by };
     }
-    if (r.source === 'Metric') return { what: `${r.aggregation}(${r.metric})`, where: null, by: r.groupBy?.length ? r.groupBy.join(', ') : null };
+    if (r.source === 'Metric')
+      return { what: `${r.aggregation}(${r.metric})`, where: metricFiltersText(r.labels) || null, by: r.groupBy?.length ? r.groupBy.join(', ') : null };
+    // A TraceQL rule: its measure over the spans its filter selects; a rule saved before them, its service and statistic.
+    if (r.measure) return { what: traceMeasureText(r.measure.kind), where: r.filter?.trim() || null, by: r.groupBy?.length ? r.groupBy.join(', ') : null };
     return { what: `${r.service || '*'} · ${r.traceMetric}`, where: null, by: null };
   }
   condOp(r: AlertRule): string {
     if (r.source === 'Log' && r.noData) return '< 1';
-    return `${this.comparators.find(x => x.v === r.comparator)?.label ?? r.comparator} ${fmtThreshold(r.threshold)}`;
+    const unit = r.source === 'Trace' && r.measure ? traceMeasureUnit(r.measure.kind) : '';
+    return `${this.comparators.find(x => x.v === r.comparator)?.label ?? r.comparator} ${fmtThreshold(r.threshold)}${unit ? ' ' + unit : ''}`;
   }
 
   sevCls(s: AlertSeverity): string { return 'sev-' + s.toLowerCase(); }

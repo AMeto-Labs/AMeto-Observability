@@ -1,9 +1,11 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
 import { NEVER, of } from 'rxjs';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 
 /**
  * A filter-bar search with an HTTP status IS recorded in the search history (PR #107 review,
@@ -39,6 +41,8 @@ describe('traces filter bar — what a search records in the history', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
+        // The Alert button asks whether the user is an admin; these pages are read as a viewer.
+        { provide: AuthService, useValue: { isAdmin: signal(false) } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

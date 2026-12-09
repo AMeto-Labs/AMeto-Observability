@@ -33,7 +33,7 @@
   @if (tab() === 'rules') {
     @if (!rules().length && !loading()) {
       @if (canWrite()) {
-        <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs page to start from a filter.</div>
+        <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs, Traces or Metrics page to start from what it shows.</div>
       } @else {
         <div class="panel-empty">No alert rules yet. Rules are created by an admin.</div>
       }
@@ -130,7 +130,7 @@
                   <div class="g-row" role="row">
                     <span class="rule-state" [class]="stateClass(g.state)" role="cell"></span>
                     <span class="g-state state-text" [class]="stateClass(g.state)" role="cell">{{ g.value === null && g.state !== 'Firing' ? 'no data' : g.state }}</span>
-                    <span class="g-key" role="cell">{{ g.label }}
+                    <span class="g-key" role="cell" [title]="g.label">{{ g.label }}
                       @if (g.ackedAt) { <span class="ack-badge">✓ ack{{ g.ackedBy ? ' · ' + g.ackedBy : '' }}</span> }</span>
                     <span class="g-val" role="cell">{{ fmtNum(g.value) }}</span>
                     <span class="g-since" role="cell">{{ groupSince(g) }}</span>

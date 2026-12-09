@@ -28,6 +28,8 @@ import { EventListRowComponent } from '../events/components/event-list-row/event
 import { PropertyMenuComponent } from '../../shared/components/property-menu/property-menu';
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { SearchHistoryService } from '../../core/services/search-history.service';
+import { AuthService } from '../../core/services/auth.service';
+import { TRACEQL_TOKENS, TraceFilterFields, traceqlFromFilters } from '../../shared/utils/traceql';
 
 /**
  * Who asked for a load of the trace list.
@@ -161,22 +163,6 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
     + 'list. Narrow the time window to bring them back into reach.',
 };
 
-/** TraceQL vocabulary offered by the Ctrl+Space autocomplete: intrinsics, common OTel span
- *  attributes (dotted), status/kind enum values, and the comparison/boolean operators. */
-const TRACEQL_TOKENS: readonly string[] = [
-  // intrinsics
-  'status', 'duration', 'name', 'service', 'kind',
-  // common span / resource attributes
-  '.http.status_code', '.http.request.method', '.http.route', '.http.target', '.http.url',
-  '.http.response.status_code', '.rpc.method', '.rpc.service', '.db.system', '.db.statement',
-  '.db.name', '.net.peer.name', '.messaging.system', '.error',
-  // enum values
-  'error', 'ok', 'unset',
-  'server', 'client', 'producer', 'consumer', 'internal',
-  // operators / duration units
-  '&&', '||', '=', '!=', '>', '>=', '<', '<=', 'ms', 's',
-];
-
 @Component({
   selector: 'app-traces',
   imports: [FormsModule, LucideAngularModule, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
@@ -194,6 +180,8 @@ export class TracesComponent implements OnInit, OnDestroy {
   /** This page's slice of the shared per-user search history (scope keeps it apart
    *  from the Events/Metrics lists — see SearchHistoryService.forScope). */
   private history = inject(SearchHistoryService).forScope('traces');
+  /** Rules are an admin's to write: the Alert button is theirs. */
+  readonly canCreateAlert = inject(AuthService).isAdmin;
 
   // ── Loading / data ────────────────────────────────────────────────────────
   statsLoading  = signal(false);
@@ -1644,32 +1632,51 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   /**
-   * Builds the TraceQL predicate the populated filter-bar fields would mean, so a
-   * filter-mode Apply can be recorded in the same TraceQL vocabulary the history panel
-   * (and the manual TraceQL box) already speaks — same grammar tqlPredicate below
-   * targets (TraceQLParser.BuildIntrinsicPredicate / BuildAttrPredicate). Field order
-   * follows the bar's own left-to-right layout; empty fields are skipped, and '' comes
-   * back when nothing is set — a plain Clear (which blanks every field before calling
-   * applyFilters) records nothing.
+   * The TraceQL the populated filter-bar fields mean, so a filter-mode Apply can be recorded in
+   * the same TraceQL vocabulary the history panel (and the manual TraceQL box) already speaks —
+   * spelled by traceqlFromFilters, as the Alert button spells it. '' comes back when nothing is
+   * set — a plain Clear (which blanks every field before calling applyFilters) records nothing.
    */
   private synthesizeTraceql(): string {
-    // Two fields have no honest TraceQL form, and their treatment is ALL-or-nothing: the
-    // span-name box matches by case-insensitive SUBSTRING server-side while the grammar's
-    // `=` is exact, and the HTTP bucket picks ('2xx'/'4xx'/'5xx') have no single-value
-    // form. Dropping just the offending field from a COMBINED search would record a
-    // strictly WIDER query than the one that ran — replayed, it silently returns more
-    // than the user saw. A search touching either field is therefore not recorded at
-    // all: no entry beats an entry that lies about what it will find, in either direction.
+    // Two fields are ALL-or-nothing here: the span-name box matches by case-insensitive
+    // SUBSTRING server-side while the grammar's `=` is exact, and the history records an HTTP
+    // status only as one code, not a bucket pick ('2xx'/'4xx'/'5xx'). Dropping just the
+    // offending field from a COMBINED search would record a strictly WIDER query than the one
+    // that ran — replayed, it silently returns more than the user saw. A search touching
+    // either is therefore not recorded at all: no entry beats an entry that lies about what
+    // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
+    // A service no quote can hold is left out of the query, which is then wider than the search:
+    // not recorded either.
+    const tql = traceqlFromFilters(this.filterFields());
+    return tql.dropped.length ? '' : tql.query;
+  }
 
-    const parts: string[] = [];
-    if (this.filterService) parts.push(this.tqlPredicate('service', this.filterService, false));
-    if (this.filterStatus)  parts.push(`status = ${this.filterStatus.toLowerCase()}`);
-    if (this.filterMinDurationMs != null) parts.push(`duration >= ${this.filterMinDurationMs}ms`);
-    if (this.filterMaxDurationMs != null) parts.push(`duration <= ${this.filterMaxDurationMs}ms`);
-    if (this.filterHttpStatus) parts.push(this.tqlPredicate('.http.status_code', this.filterHttpStatus, false));
-    return parts.length ? `{ ${parts.join(' && ')} }` : '';
+  /** The Filter mode's fields, as traceqlFromFilters reads them. */
+  private filterFields(): TraceFilterFields {
+    return {
+      service: this.filterService, name: this.filterName, status: this.filterStatus,
+      minMs: this.filterMinDurationMs, maxMs: this.filterMaxDurationMs, http: this.filterHttpStatus,
+    };
+  }
+
+  /**
+   * A rule from the search on screen (design canvas, «Алерты», entry points): in TraceQL mode the
+   * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
+   * — the editor says that the page lists traces and the rule counts spans — the span name, which
+   * the bar matches as a part of a name and TraceQL whole, to mark, and the fields TraceQL cannot
+   * spell, which the query leaves out. The server's parser reads the query there, as it reads it here.
+   */
+  createAlert(): void {
+    if (this.traceqlMode()) {
+      void this.router.navigate(['/signals/rules/new'], { queryParams: { from: 'traces', q: this.traceqlInput.trim() || null } });
+      return;
+    }
+    const tql = traceqlFromFilters(this.filterFields());
+    void this.router.navigate(['/signals/rules/new'], { queryParams: {
+      from: 'traces', mode: 'filter', q: tql.query || null, inexact: tql.inexactName, dropped: tql.dropped.join(',') || null,
+    } });
   }
 
   toggleTraceQL() {

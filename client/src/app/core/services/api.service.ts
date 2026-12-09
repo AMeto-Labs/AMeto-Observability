@@ -4,7 +4,7 @@ import { Observable, filter, map } from 'rxjs';
 import { EventDto, EventQueryParams, StatsDto, EventCountsDto, AggregationDto } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft,
+  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
@@ -345,8 +345,8 @@ export class ApiService {
     return this.http.post<AlertPreviewResult>('/api/alerts/preview', req);
   }
   /** The checks a save makes, with nothing read: `{ ok, query }`, or a 400 carrying {@link AlertRuleError}. */
-  validateAlert(req: AlertRuleUpsertRequest): Observable<{ ok: true; query?: string | null }> {
-    return this.http.post<{ ok: true; query?: string | null }>('/api/alerts/validate', req);
+  validateAlert(req: AlertRuleUpsertRequest): Observable<AlertValidation> {
+    return this.http.post<AlertValidation>('/api/alerts/validate', req);
   }
   /** A Logs page query — a search or a `select` — taken apart into a rule's filter, measures and group-by. */
   draftAlert(query: string): Observable<AlertDraft> {

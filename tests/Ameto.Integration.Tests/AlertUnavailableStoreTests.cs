@@ -257,8 +257,10 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
         var line = Assert.Single(_log.Lines, l => l.Message.Contains("Trace store was Degraded"));
         Assert.Equal(LogLevel.Warning, line.Level);
         Assert.Contains("If it left files behind that it could not read, it tries them again in the background, "
-                      + "and once none is left the store is whole again, with no restart", line.Message);
+                      + "and once none is left to try its rules are evaluated again, with no restart — a window that "
+                      + "held a file it settled as damaged or gone is read in part from then on, and said so", line.Message);
         Assert.Contains("if it failed as a whole, it stays partial until a restart", line.Message);
+        Assert.DoesNotContain("whole again", line.Message);   // a settled file is not read again: Available is not "whole"
         Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         Assert.Contains("— 1 rule evaluation(s) skipped", line.Message);
 
@@ -524,6 +526,9 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
                 ? [new ServiceSegmentStats { ServiceName = "checkout", SpanCount = Spans }]
                 : []);
         }
+
+        public async Task<TraceStatsRead> GetWindowStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) =>
+            ExactTraceStats.Of(await GetAggregateStatsAsync(from, to, ct), from, to);
     }
 
     /// <summary>One gauge series peaking at <see cref="Peak"/> while Available; no series otherwise.</summary>
