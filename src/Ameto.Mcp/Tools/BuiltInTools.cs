@@ -53,7 +53,7 @@ public static class BuiltInTools
                     "fields": { "type": "array", "items": { "type": "string" }, "description": "Only these properties in the answer. Default: all of them." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Most events to return. Default 50." },
                     "order": { "type": "string", "enum": ["newest", "oldest"], "description": "Default: newest first." },
-                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it." }
+                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it. An end of the window not passed is the one the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window." }
                 } }
                 """))
             { TakesFreeFilter = true },

@@ -164,12 +164,53 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         public DateTimeOffset      From        { get; init; }
         public DateTimeOffset      To          { get; init; }
         public string?             WindowNote  { get; init; }
+
+        /// <summary>The window this call reads, with the instant its relative times were resolved against: what its cursor carries on.</summary>
+        public SearchCursor.Frame  Frame       { get; init; }
+
+        /// <summary>The window the cursor this call goes on from was handed on in, when it carries one.</summary>
+        public SearchCursor.Frame? Handed      { get; init; }
+    }
+
+    /// <summary>A cursor as a call passed it — where to go on from, and the window it was handed on in — or one that is not a cursor.</summary>
+    private readonly record struct Resume(bool Bad, long? AfterTicks, EventId? AfterId, SearchCursor.Frame? Frame);
+
+    private static Resume ReadCursor(ToolCall call) =>
+        call.Str("cursor") is not { } raw                                     ? default
+      : SearchCursor.TryParse(raw, out long ticks, out ulong id, out var frame) ? new Resume(false, ticks, new EventId(id), frame)
+      :                                                                         new Resume(true, null, null, null);
+
+    private static ToolResult BadCursor() =>
+        ToolResult.Refused(RefusalKind.Input, "'cursor' is not a cursor from an earlier answer. Pass it exactly as the answer gave it, or leave it out to start again.");
+
+    /// <summary>
+    /// The window a search reads. A call that goes on from a cursor reads the window the cursor was
+    /// handed on in: an end the call does not name is the cursor window's, and the times it names —
+    /// the default window's too — are resolved against the instant the search's first call was
+    /// made, which the cursor carries; not against this call's own, which would move the window
+    /// from under the cursor between two calls: newest first, the events of the part that fell off
+    /// its bottom would never be read, and oldest first, those between the cursor and a bottom that
+    /// rose past it. A cursor of the releases before this one carries no window: the call resolves
+    /// its own, as they did. Either way the window is held to the profile's widest. A cursor that
+    /// does not parse is resolved as none here, and refused where it was before.
+    /// </summary>
+    private static bool TryWindow(ToolCall call, Resume resume, TimeSpan defaultSpan, out DateTimeOffset from, out DateTimeOffset to,
+        out SearchCursor.Frame frame, out string? windowNote, out string? error)
+    {
+        var carried = resume.Frame;
+        var anchor  = carried is { } c ? new DateTimeOffset(c.AnchorTicks, TimeSpan.Zero) : call.Now;
+        bool ok = TimeWindow.TryResolve(call.Str("from"), call.Str("to"), anchor, call.MaxWindow, defaultSpan,
+            carried is { } f ? new DateTimeOffset(f.FromTicks, TimeSpan.Zero) : null,
+            carried is { } t ? new DateTimeOffset(t.ToTicks, TimeSpan.Zero) : null,
+            out from, out to, out windowNote, out error);
+        frame = new SearchCursor.Frame(anchor.UtcTicks, from.UtcTicks, to.UtcTicks);
+        return ok;
     }
 
     private async Task<ToolResult> SearchAsync(ToolCall call, CancellationToken ct)
     {
-        if (!TimeWindow.TryResolve(call.Str("from"), call.Str("to"), call.Now, call.MaxWindow, TimeWindow.Default,
-                out var from, out var to, out string? windowNote, out string? error))
+        var resume = ReadCursor(call);
+        if (!TryWindow(call, resume, TimeWindow.Default, out var from, out var to, out var frame, out string? windowNote, out string? error))
             return ToolResult.Refused(RefusalKind.Input, error!);
 
         var prepared = FilterGuard.Prepare(call.Str("filter"), call.Policy, store.Vault, call.Profile.Services);
@@ -192,7 +233,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             if (levels.Count == 6) levels = null;
         }
 
-        if (!TryCursor(call, out long? afterTicks, out EventId? afterId, out var badCursor)) return badCursor!;
+        if (resume.Bad) return BadCursor();
 
         return await RunSearchAsync(new SearchSpec
         {
@@ -202,11 +243,13 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             Fields      = call.Strings("fields") is { } f ? new HashSet<string>(f, StringComparer.OrdinalIgnoreCase) : null,
             Limit       = Math.Clamp(call.Int("limit") ?? 50, 1, call.MaxEvents),
             OldestFirst = string.Equals(call.Str("order"), "oldest", StringComparison.OrdinalIgnoreCase),
-            AfterTicks  = afterTicks,
-            AfterId     = afterId,
+            AfterTicks  = resume.AfterTicks,
+            AfterId     = resume.AfterId,
             From        = from,
             To          = to,
             WindowNote  = windowNote,
+            Frame       = frame,
+            Handed      = resume.Frame,
         }, call, ct);
     }
 
@@ -217,8 +260,9 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
     /// </summary>
     public async Task<ToolResult> RunPublishedAsync(McpPublishedTool tool, ToolCall call, CancellationToken ct)
     {
-        if (!TimeWindow.TryResolve(call.Str("from"), call.Str("to"), call.Now, call.MaxWindow,
-                TimeSpan.FromMinutes(tool.DefaultWindowMinutes), out var from, out var to, out string? windowNote, out string? error))
+        var resume = ReadCursor(call);
+        if (!TryWindow(call, resume, TimeSpan.FromMinutes(tool.DefaultWindowMinutes),
+                out var from, out var to, out var frame, out string? windowNote, out string? error))
             return ToolResult.Refused(RefusalKind.Input, error!);
 
         var (bound, reference, bindError) = PublishedToolBinder.Bind(tool, call.Args);
@@ -236,7 +280,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             return ToolResult.Refused(RefusalKind.Input,
                 $"These arguments would change the filter of {tool.Name} itself, not only the values in it. The call was not run.", bound);
 
-        if (!TryCursor(call, out long? afterTicks, out EventId? afterId, out var badCursor)) return badCursor!;
+        if (resume.Bad) return BadCursor();
 
         return await RunSearchAsync(new SearchSpec
         {
@@ -245,28 +289,38 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             Fields      = tool.Fields.Count == 0 ? null : new HashSet<string>(tool.Fields, StringComparer.OrdinalIgnoreCase),
             Limit       = Math.Clamp(tool.MaxEvents, 1, call.MaxEvents),
             OldestFirst = tool.OldestFirst,
-            AfterTicks  = afterTicks,
-            AfterId     = afterId,
+            AfterTicks  = resume.AfterTicks,
+            AfterId     = resume.AfterId,
             From        = from,
             To          = to,
             WindowNote  = windowNote,
+            Frame       = frame,
+            Handed      = resume.Frame,
         }, call, ct);
     }
 
-    private static bool TryCursor(ToolCall call, out long? afterTicks, out EventId? afterId, out ToolResult? refusal)
+    /// <summary>
+    /// The note of a call that goes on from a cursor over another window than the one the cursor
+    /// was handed on in (<paramref name="handed"/>). The calls before it read that window from its
+    /// end down to the cursor (newest first) or from its start up to it (oldest first); this call
+    /// reads this window from the cursor on. So nothing of this window is left out while the part
+    /// the calls before read lies within theirs; a part past their window's end (newest first), or
+    /// before its start (oldest first), no call read, and the note names it.
+    /// </summary>
+    private static void NoteOtherWindow(StringBuilder sb, SearchCursor.Frame handed, SearchCursor.Frame frame, bool oldestFirst)
     {
-        afterTicks = null;
-        afterId    = null;
-        refusal    = null;
-        if (call.Str("cursor") is not { } raw) return true;
-        if (!SearchCursor.TryParse(raw, out long ticks, out ulong id))
+        static string At(long ticks) => new DateTime(ticks, DateTimeKind.Utc).ToString(Stamp, CultureInfo.InvariantCulture);
+        sb.Append("note: this is not the window the cursor was handed on in, ")
+          .Append(At(handed.FromTicks)).Append(" … ").Append(At(handed.ToTicks)).Append(" UTC");
+        if (oldestFirst ? frame.FromTicks >= handed.FromTicks : frame.ToTicks <= handed.ToTicks)
         {
-            refusal = ToolResult.Refused(RefusalKind.Input, "'cursor' is not a cursor from an earlier answer. Pass it exactly as the answer gave it, or leave it out to start again.");
-            return false;
+            sb.Append("; the search goes on from the cursor in this one.\n");
+            return;
         }
-        afterTicks = ticks;
-        afterId    = new EventId(id);
-        return true;
+        sb.Append(": the search goes on from the cursor in this one, and its events ")
+          .Append(oldestFirst ? "before " : "after ").Append(At(oldestFirst ? handed.FromTicks : handed.ToTicks))
+          .Append(" UTC, which no call before read, are not in these results. Pass from and to as the call that handed it on did, ")
+          .Append("to go on in that window, or leave the cursor out to search this one afresh.\n");
     }
 
     private async Task<ToolResult> RunSearchAsync(SearchSpec spec, ToolCall call, CancellationToken ct)
@@ -308,6 +362,8 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
           .Append(" … ").Append(spec.To.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" UTC")
           .Append(spec.OldestFirst ? " · oldest first\n" : " · newest first\n");
         if (spec.WindowNote is not null) sb.Append("note: ").Append(spec.WindowNote).Append('\n');
+        if (spec.Handed is { } handed && (handed.FromTicks != spec.Frame.FromTicks || handed.ToTicks != spec.Frame.ToTicks))
+            NoteOtherWindow(sb, handed, spec.Frame, spec.OldestFirst);
         if (timedOut) sb.Append("note: the search ran out of its time budget, so this is a part of the result. Narrow the window or the filter.\n");
 
         EventTable.Write(sb, shown);
@@ -321,7 +377,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         sb.Append('\n');
         if (resume is { } next)
             sb.Append(trimmed ? "more: the answer reached its size budget. " : "more: ")
-              .Append("call again with cursor=").Append(SearchCursor.Format(next.Ticks, next.Id)).Append('\n');
+              .Append("call again with cursor=").Append(SearchCursor.Format(next.Ticks, next.Id, spec.Frame)).Append('\n');
         else if (shown.Count == 0)
             sb.Append("No events match in this window.\n");
         else

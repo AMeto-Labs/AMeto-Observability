@@ -21,11 +21,22 @@ internal static class TimeWindow
     /// </summary>
     public static bool TryResolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error) =>
+        TryResolve(from, to, now, max, defaultSpan, fromDefault: null, toDefault: null, out fromUtc, out toUtc, out note, out error);
+
+    /// <summary>
+    /// The same, with the ends a call does not name taken from a window it goes on in
+    /// (<paramref name="fromDefault"/>, <paramref name="toDefault"/>) — a search's cursor carries
+    /// the one it was handed on in — before the default window.
+    /// </summary>
+    public static bool TryResolve(
+        string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         try
         {
-            return Resolve(from, to, now, max, defaultSpan, out fromUtc, out toUtc, out note, out error);
+            return Resolve(from, to, now, max, defaultSpan, fromDefault, toDefault, out fromUtc, out toUtc, out note, out error);
         }
         catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException)
         {
@@ -40,6 +51,7 @@ internal static class TimeWindow
 
     private static bool Resolve(
         string? from, string? to, DateTimeOffset now, TimeSpan max, TimeSpan defaultSpan,
+        DateTimeOffset? fromDefault, DateTimeOffset? toDefault,
         out DateTimeOffset fromUtc, out DateTimeOffset toUtc, out string? note, out string? error)
     {
         fromUtc = toUtc = default;
@@ -50,26 +62,40 @@ internal static class TimeWindow
             error = $"'to' is not a time: '{Clip(to)}'. Use an ISO-8601 timestamp, 'now', or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        toUtc = parsedTo ?? now;
+        toUtc = parsedTo ?? toDefault ?? now;
 
         if (!TryParseInstant(from, now, out var parsedFrom))
         {
             error = $"'from' is not a time: '{Clip(from)}'. Use an ISO-8601 timestamp or a relative time such as -15m, -2h, -1d.";
             return false;
         }
-        fromUtc = parsedFrom ?? toUtc - (defaultSpan < max ? defaultSpan : max);
+        fromUtc = parsedFrom ?? fromDefault ?? toUtc - (defaultSpan < max ? defaultSpan : max);
 
         if (fromUtc > toUtc)
         {
-            error = "'from' is later than 'to'.";
+            // An end the call did not name came from the window it goes on in: say which.
+            error = parsedFrom is null && fromDefault is not null
+                ? $"'to' is earlier than the start of the window the cursor was handed on in, {Stamp(fromUtc)} UTC. Pass 'from' as well, or a later 'to'."
+                : parsedTo is null && toDefault is not null
+                    ? $"'from' is later than the end of the window the cursor was handed on in, {Stamp(toUtc)} UTC. Pass 'to' as well, or an earlier 'from'."
+                    : "'from' is later than 'to'.";
             return false;
         }
-        if (toUtc - fromUtc > max)
-        {
-            fromUtc = toUtc - max;
-            note = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
-        }
+        Hold(ref fromUtc, toUtc, max, out note);
         return true;
+    }
+
+    /// <summary>
+    /// A window no wider than <paramref name="max"/>: a wider one is narrowed to its most recent
+    /// part, and <paramref name="note"/> says so. Every window a call reads is held so — one resolved
+    /// from its arguments, and one a cursor carries, which a forged cursor could make of any width.
+    /// </summary>
+    public static void Hold(ref DateTimeOffset fromUtc, DateTimeOffset toUtc, TimeSpan max, out string? note)
+    {
+        note = null;
+        if (toUtc - fromUtc <= max) return;
+        fromUtc = toUtc - max;
+        note    = $"window narrowed to its last {Describe(max)}, the widest this profile may ask for";
     }
 
     /// <summary>Null for an absent value; false for one that is neither a timestamp nor relative.</summary>
@@ -114,6 +140,9 @@ internal static class TimeWindow
         value = parsed.ToUniversalTime();
         return true;
     }
+
+    private static string Stamp(DateTimeOffset instant) =>
+        instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     /// <summary>An argument as a refusal quotes it: its beginning, when it is long.</summary>
     private static string Clip(string? raw) =>
@@ -220,26 +249,69 @@ internal static class Base36
     }
 }
 
-/// <summary>Where a search stopped: the timestamp and id of the last event it returned.</summary>
+/// <summary>
+/// Where a search stopped — the timestamp and id of the last event it returned — and the window
+/// the search reads, with the instant its relative times were resolved against (<see cref="Frame"/>):
+/// a call that goes on from it reads that window, however long after the first call it comes. Each
+/// part in base 36, the instants as UTC ticks: <c>{timestamp}.{id}.{anchor}.{from}.{to}</c>. A cursor
+/// of the first two parts alone, as the releases before this one gave it, carries no window: a call
+/// that goes on from it resolves its own, as those releases did.
+/// </summary>
 internal static class SearchCursor
 {
-    public static string Format(long timestampTicks, ulong id)
+    /// <summary>
+    /// The window a search reads, and the instant its relative times — the default window's too —
+    /// were resolved against: the now of the search's first call. As UTC ticks.
+    /// </summary>
+    public readonly record struct Frame(long AnchorTicks, long FromTicks, long ToTicks);
+
+    public static string Format(long timestampTicks, ulong id, Frame? frame = null)
     {
-        Span<char> buffer = stackalloc char[32];
+        Span<char> buffer = stackalloc char[72];
         int n = Base36.Write((ulong)timestampTicks, buffer);
         buffer[n++] = '.';
         n += Base36.Write(id, buffer[n..]);
+        if (frame is { } f)
+            foreach (long ticks in (ReadOnlySpan<long>)[f.AnchorTicks, f.FromTicks, f.ToTicks])
+            {
+                buffer[n++] = '.';
+                n += Base36.Write((ulong)ticks, buffer[n..]);
+            }
         return new string(buffer[..n]);
     }
 
-    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id)
+    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id) =>
+        TryParse(text, out timestampTicks, out id, out _);
+
+    /// <summary>
+    /// A cursor of two parts (no window) or of five; anything else, an instant past the last a
+    /// timestamp can hold, or a window that ends before it begins, is not a cursor.
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<char> text, out long timestampTicks, out ulong id, out Frame? frame)
     {
         timestampTicks = 0;
         id = 0;
+        frame = null;
         text = text.Trim();
-        int dot = text.IndexOf('.');
-        if (dot <= 0 || !Base36.TryRead(text[..dot], out ulong ticks) || ticks > (ulong)DateTime.MaxValue.Ticks) return false;
-        timestampTicks = (long)ticks;
-        return Base36.TryRead(text[(dot + 1)..], out id);
+        Span<Range> parts = stackalloc Range[6];
+        int count = text.Split(parts, '.');
+        if (count is not (2 or 5)
+            || !TryTicks(text[parts[0]], out timestampTicks) || !Base36.TryRead(text[parts[1]], out id))
+            return false;
+        if (count == 2) return true;
+        if (!TryTicks(text[parts[2]], out long anchor) || !TryTicks(text[parts[3]], out long from)
+            || !TryTicks(text[parts[4]], out long to) || from > to)
+            return false;
+        frame = new Frame(anchor, from, to);
+        return true;
+    }
+
+    /// <summary>An instant as UTC ticks in base 36, no later than the last a timestamp can hold.</summary>
+    private static bool TryTicks(ReadOnlySpan<char> text, out long ticks)
+    {
+        ticks = 0;
+        if (!Base36.TryRead(text, out ulong value) || value > (ulong)DateTime.MaxValue.Ticks) return false;
+        ticks = (long)value;
+        return true;
     }
 }

@@ -163,7 +163,7 @@ ref           @t            PaymentId   CardNumber      Amount  Elapsed
 2w3ki0jnxips  09:12:44.103  pay_8f31c8  h:92f7e6d86459  12580   836
 2w3khurke1og  09:12:41.103  pay_8f31c7  h:f20d54d5fa6b  12570   829
 …
-more: call again with cursor=4uuudmgf6pne.2w3khozgukn4
+more: call again with cursor=4uuudmgf6pne.2w3khozgukn4.4uuueyh4e9q8.4uuuehxqxby8.4uuueyh4e9q8
 ```
 
 - **The message is not rendered.** The server does not store rendered messages; the assistant gets
@@ -174,6 +174,19 @@ more: call again with cursor=4uuudmgf6pne.2w3khozgukn4
 - **The answer is cut to a budget** (8 000 tokens by default, estimated at three characters a
   token). What is shown is a prefix of the result in the order asked for; the last line gives a
   `cursor` to continue, or says `end of results`.
+- **The cursor holds the window.** It is where the answer stopped, and the window the search
+  reads, with the instant its relative times were resolved against. A call that goes on from it
+  reads that window at an end it does not name, and resolves an end it names — a relative time,
+  the default window too — against that instant. So the call the `more:` line asks for, with the
+  cursor and the first call's arguments or none, reads the same window however long after the
+  first it comes, and skips none of its events. A window resolved again at each call would move
+  from under the cursor: newest first, the events near its start would fall below it before a
+  call reached them; oldest first, a start that rose past the cursor would skip those between
+  them. Either window is held to the widest the profile may ask for. A call that passes a cursor
+  with a window of its own goes on from the cursor in that one and says so, naming the part of it
+  no call read when there is one: newest first, after the end of the cursor's window; oldest
+  first, before its start. A cursor of two parts, as the releases before this one gave it, holds
+  no window: the call resolves its own, as they did.
 - At most 14 property columns are printed for a group; the rest are named, and `fields` selects
   which ones to see.
 
@@ -225,8 +238,8 @@ tool exists from the moment it is saved.
 | `published` | `false` keeps a draft: saved and editable, offered to nobody. |
 | `profiles` | The ids of the profiles that may call it. The same grant can be set from the profile's side, as its `publishedTools`. |
 
-Every published tool also takes `from`, `to` and `cursor`, as `logs_search` does, and answers in
-the same form.
+Every published tool also takes `from`, `to` and `cursor`, as `logs_search` does — its cursor
+holds the window the same way — and answers in the same form.
 
 **A parameter is a value, whatever it contains.** The server puts it into the filter as a literal
 — quoted and escaped for a string, checked for a number, matched against the list for an enum —
