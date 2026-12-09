@@ -1044,7 +1044,9 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     /// <item>"sidecars met first": their sidecars, the <c>.trc</c> of the block an edge cuts gone (Gone);</item>
     /// <item>"older sidecars met": format-1 sidecars — across an edge (CountedWhole), and with the
     /// window over both (Stale): exact counts from the bodies, but no duration sums, and queued;</item>
-    /// <item>"sidecars held shut": sidecars another program holds with no sharing (Unreachable).</item>
+    /// <item>"sidecars held shut": sidecars another program holds with no sharing (Unreachable);</item>
+    /// <item>"the .trc held shut": the sidecars, and the <c>.trc</c> of each block an edge cuts held with no
+    /// sharing — as Windows answers a file whose deletion is under way (Unreachable, #189).</item>
     /// </list>
     /// Each time the read starts over once, from the snapshot that has the merged segment, and is
     /// exact, sums and all — not unreadable, not short, nothing queued for a rebuild (the files are
@@ -1056,6 +1058,7 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     [InlineData("older sidecars met", false)]
     [InlineData("older sidecars met", true)]
     [InlineData("sidecars held shut", false)]
+    [InlineData("the .trc held shut", false)]
     public async Task Segments_merged_away_under_the_read_are_read_again_from_the_merge(string met, bool inside)
     {
         string dir = Dir("handover");
@@ -1071,6 +1074,7 @@ public sealed partial class TraceWindowStatsTests : IDisposable
             sidecars.Add((StatsOf(trc), bytes, File.ReadAllBytes(StatsOf(trc))));
             File.WriteAllBytes(StatsOf(trc), bytes);
         }
+        var trcs = new[] { (Path: ta, Bytes: File.ReadAllBytes(ta)), (Path: tb, Bytes: File.ReadAllBytes(tb)) };
         var e = Open(dir, new TracesOptions { CompactionMinAge = TimeSpan.Zero });
         Assert.Equal(2, e.ColdSegmentsForTest.Length);
 
@@ -1090,8 +1094,17 @@ public sealed partial class TraceWindowStatsTests : IDisposable
                         File.WriteAllBytes(path, bytes);
                         held.Add(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
                         break;
+                    case "the .trc held shut":
+                        File.WriteAllBytes(path, bytes);
+                        break;
                 }
             }
+            if (met == "the .trc held shut")
+                foreach (var (trc, bytes) in trcs)
+                {
+                    File.WriteAllBytes(trc, bytes);
+                    held.Add(new FileStream(trc, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+                }
         };
         var w = inside ? W(-1_000, 11_000) : W(2_500, 7_500);
 

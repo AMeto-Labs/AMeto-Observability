@@ -532,7 +532,12 @@ internal static class StatsSidecar
         /// </summary>
         Gone,
 
-        /// <summary>Not opened or not read for a reason that is not the file's — a lock, a sharing violation. Unreadable for this read; nothing to rebuild.</summary>
+        /// <summary>
+        /// Not opened or not read for a reason that is not the file's — a lock, a sharing violation:
+        /// the sidecar, or the <c>.trc</c> for a block an edge cuts (on Windows a file whose deletion is
+        /// under way answers so). Unreadable for this read; nothing to rebuild. Retired under the read
+        /// (a handover) or held — the snapshot tells which.
+        /// </summary>
         Unreachable,
     }
 
@@ -848,7 +853,7 @@ internal static class StatsSidecar
 
             SafeFileHandle? trc = null;
             long trcLength = 0;
-            bool found     = true, opened = false, disagrees = false;
+            bool found     = true, opened = false, disagrees = false, unreachable = false;
             try
             {
                 for (int i = 0; i < cutCount; i++)
@@ -874,8 +879,12 @@ internal static class StatsSidecar
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                             {
                                 trc?.Dispose();
-                                trc   = null;
-                                found = ex is not (FileNotFoundException or DirectoryNotFoundException);
+                                trc         = null;
+                                found       = ex is not (FileNotFoundException or DirectoryNotFoundException);
+                                // NOT THE FILE'S: a lock, a sharing violation — a deletion under way among
+                                // them. Said, so the walk asks whether the segment was retired under the
+                                // read before it calls the window short.
+                                unreachable = found;
                             }
                         }
                         if (trc is not null)
@@ -909,7 +918,10 @@ internal static class StatsSidecar
                 }
             }
             finally { trc?.Dispose(); }
-            return disagrees ? Condition.Disagrees : found ? Condition.Sound : Condition.Gone;
+            return disagrees   ? Condition.Disagrees
+                 : !found      ? Condition.Gone
+                 : unreachable ? Condition.Unreachable
+                 :               Condition.Sound;
         }
         finally
         {
