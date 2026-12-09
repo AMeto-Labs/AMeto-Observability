@@ -3142,6 +3142,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     internal Action? _beforeColdPublishForTest;
 
     /// <summary>
+    /// Test seam: called by the scan's publish and by a retry's, UNDER the write lock, before the
+    /// snapshot is replaced — the instant a segment being published is not in the snapshot yet, and so
+    /// must not be in the adoption queue either: queued now, an adoption pass meeting it there would
+    /// take it off the queue as a merge's (#186). The seams before the publish run before the lock, and
+    /// cannot see a queueing moved up to just above it. Null in production.
+    /// </summary>
+    internal Action? _coldPublishingForTest;
+
+    /// <summary>
     /// Test seam: reads a listed segment's header for the cold scan — its first attempt and every
     /// retry — in place of <see cref="SpanReader.ReadSegmentInfo"/>, so a test can fail one file's
     /// open the way a busy, vanishing or unreachable file fails it. Null in production.
@@ -3304,6 +3313,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             var next  = new List<SpanSegmentInfo>(added.Count + _coldSegments.Length);
             next.AddRange(added);
             next.AddRange(_coldSegments);
+            _coldPublishingForTest?.Invoke();
             _coldSegments = SortedByMaxStartDesc(next);
         }
         finally { _lock.ExitWriteLock(); }
@@ -3825,6 +3835,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 if (pending.Remove(c.FilePath) && pending.Count == 0) break;
             foreach (var s in read)
                 if (pending.Remove(s.FilePath)) joined.Add(s);
+            _coldPublishingForTest?.Invoke();
             if (joined.Count > 0) _coldSegments = SortedByMaxStartDesc([.. current, .. joined]);
         }
         finally { _lock.ExitWriteLock(); }

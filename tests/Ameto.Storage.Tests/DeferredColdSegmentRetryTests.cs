@@ -726,10 +726,14 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.Equal(1, e.CatalogCountsForTest.Segments);                // the stranger's old name was reconciled away
 
         reads.ReleaseAll();
+        bool queuedUnpublished = false;
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
         e._beforeDeferredPublishForTest     = () => e.AdoptUnnamedSegments();   // an adoption landing before the publish
+        e._coldPublishingForTest            = () => queuedUnpublished |= e.UnnamedSegmentsForTest.Contains(stranger);
         Assert.Equal(2, e.RetryDeferredColdSegmentsForTest());
         e._beforeDeferredPublishForTest = null;
+        e._coldPublishingForTest        = null;
+        Assert.False(queuedUnpublished, "the retry queued a segment for adoption before the snapshot held it");
 
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
         Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == stranger).SegmentId);
@@ -764,11 +768,15 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         File.Move(written, stranger);
 
         using var e = Open(dir, new Reads());
+        bool queuedUnpublished = false;
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
         e._beforeColdPublishForTest         = () => e.AdoptUnnamedSegments();   // the worker's tick, landing before the publish
+        e._coldPublishingForTest            = () => queuedUnpublished |= e.UnnamedSegmentsForTest.Contains(stranger);
         e.LoadColdSegments();
         e._beforeCatalogRegistrationForTest = null;
         e._beforeColdPublishForTest         = null;
+        e._coldPublishingForTest            = null;
+        Assert.False(queuedUnpublished, "the load queued a segment for adoption before the snapshot held it");
 
         Assert.Equal(2, e.ColdSegmentCountForTest);
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
