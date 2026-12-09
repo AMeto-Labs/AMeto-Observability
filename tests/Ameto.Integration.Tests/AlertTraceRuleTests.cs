@@ -2144,6 +2144,100 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A service the span read that sent a rule to the statistics placed in the window is there. But
+    /// when they could not read part of the window, its spans there may all be of that part — none of
+    /// them counted — while every span they counted of it may have started outside: no value of the
+    /// spans counted is its value there, whatever their bounds say, and nothing is decided by it. Here
+    /// billing's p95 above 500 ms fires on statistics read whole. Then they count only spans of it that
+    /// may have started outside the window, at 2 ms, while the span read, stopped at 5, places its spans
+    /// in it: the rule stays firing, and billing stays seen. It resolves on statistics read whole at
+    /// 2 ms, and does not fire when the spans they count perhaps outside the window ran 2 s. Split by
+    /// service, by its worst service, of every span and saved before measures alike.
+    /// </summary>
+    [Fact]
+    public async Task A_service_surely_in_the_window_whose_spans_there_the_statistics_may_not_have_counted_has_no_value()
+    {
+        Spans(6, service: "billing", agoMs: 30_000);
+        var stats = new StatsAlone([Timed("billing", 3, 2_000)]);
+        var ev = NewEvaluator(traces: stats, spans: _traces);
+        _more.Add(ev);
+        ev.TraceSpanLimit = 5;
+        AlertRule[] rules =
+        [
+            TraceRule("split", "{}", AlertMeasureKind.P95, 500, groupBy: ["service"], perGroup: true, cmp: AlertComparator.GreaterThan),
+            TraceRule("worst", "{}", AlertMeasureKind.P95, 500, groupBy: ["service"], cmp: AlertComparator.GreaterThan),
+            TraceRule("all",   "{}", AlertMeasureKind.P95, 500, cmp: AlertComparator.GreaterThan),
+            LegacyRule("old", "billing", TraceMetricKind.P95Ms, 500),
+        ];
+        string[] ids = [.. rules.Select(static r => r.Id).Order()];
+        AlertStateSnapshot StateOf(string id) => ev.GetStates().Single(s => s.RuleId == id);
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(ids, _sent.Where(static f => f.State == AlertState.Firing).Select(static f => f.Rule.Id).Order());
+
+        // billing's spans counted at 2 ms, every one perhaps outside the window, part of it unread.
+        _sent.Clear();
+        stats.Rows = [Timed("billing", 3, 2, outside: 3)];
+        stats.Unreadable = true;
+        foreach (var rule in rules)
+        {
+            var reading = await Read(rule, ev);
+            Assert.Equal((rule.Id, AlertReadRoad.Stats, true, double.NaN), (rule.Id, reading.Road, reading.Partial, ValueOf(rule, reading)));
+        }
+        Assert.False(Assert.Single((await Read(rules[0], ev)).Values).MayBeMissing);
+        await ev.EvaluateOnceAsync(_now.AddMinutes(1));
+        Assert.Empty(_sent);
+        foreach (var id in ids)
+            Assert.Equal((id, AlertState.Firing), (id, StateOf(id).State));
+        var billing = Assert.Single(StateOf("split").Groups!);
+        Assert.Equal(("billing", AlertState.Firing, (DateTimeOffset?)_now.AddMinutes(1)), (billing.Label, billing.State, billing.LastSeen));
+
+        // Read whole at 2 ms, it resolves...
+        stats.Rows = [Timed("billing", 3, 2)];
+        stats.Unreadable = false;
+        await ev.EvaluateOnceAsync(_now.AddMinutes(2));
+        Assert.Equal(ids, _sent.Where(static f => f.State == AlertState.Ok).Select(static f => f.Rule.Id).Order());
+
+        // ...and its spans counted at 2 s, every one perhaps outside the window, part of it unread, do
+        // not fire it.
+        _sent.Clear();
+        stats.Rows = [Timed("billing", 3, 2_000, outside: 3)];
+        stats.Unreadable = true;
+        await ev.EvaluateOnceAsync(_now.AddMinutes(3));
+        Assert.Empty(_sent);
+        foreach (var id in ids)
+            Assert.Equal((id, AlertState.Ok), (id, StateOf(id).State));
+    }
+
+    /// <summary>
+    /// A rule saved before measures reads 0 for a window that holds no span, as it always did — but a
+    /// window the span read that sent it to the statistics placed its service's spans in holds some,
+    /// though statistics that could not read part of it count none: it has no value then, and keeps
+    /// its state, as a TraceQL rule does for a group they do not hold.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_saved_before_measures_has_no_value_for_a_service_only_the_span_read_placed_in_the_window()
+    {
+        Spans(6, service: "billing", status: SpanStatusCode.Error, agoMs: 30_000);
+        var stats = new StatsAlone([new ServiceSegmentStats { ServiceName = "billing", SpanCount = 6, ErrorCount = 6 }]);
+        var ev = NewEvaluator(traces: stats, spans: _traces);
+        _more.Add(ev);
+        ev.TraceSpanLimit = 5;
+        var old = LegacyRule("old", "billing", TraceMetricKind.ErrorRatePct, 50);
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+
+        _sent.Clear();
+        stats.Rows = [new ServiceSegmentStats { ServiceName = "checkout", SpanCount = 50 }];
+        stats.Unreadable = true;
+        var reading = await Read(old, ev);
+        Assert.Equal((AlertReadRoad.Stats, true, double.NaN), (reading.Road, reading.Partial, ValueOf(old, reading)));
+        await ev.EvaluateOnceAsync(_now.AddMinutes(1));
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Firing, ev.GetStates().Single(s => s.RuleId == "old").State);
+    }
+
+    /// <summary>
     /// A history says every reason it is not whole, as a check's note says both of its own: where it
     /// stopped, a point read in part, and the spans a point's statistics could not place in its window —
     /// the most any point could not — though the point read in part came first.
@@ -2659,12 +2753,15 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         /// <summary>What every read answers; a test may change it between checks.</summary>
         public ServiceSegmentStats[] Rows { get; set; } = stats;
 
+        /// <summary>Whether every read says part of the window could not be read; a test may change it between checks.</summary>
+        public bool Unreadable { get; set; } = unreadable;
+
         public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<ServiceSegmentStats>>(Rows);
 
         public Task<TraceStatsRead> GetWindowStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
             => Task.FromResult(new TraceStatsRead(Rows, from.ToUnixTimeMilliseconds() * 1_000_000L, to.ToUnixTimeMilliseconds() * 1_000_000L,
-                   Rows.Sum(static r => (long)r.OutsideAtMost), unreadable));
+                   Rows.Sum(static r => (long)r.OutsideAtMost), Unreadable));
     }
 
     /// <summary>

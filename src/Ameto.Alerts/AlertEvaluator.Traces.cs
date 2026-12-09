@@ -198,13 +198,15 @@ public sealed partial class AlertEvaluator
     /// below what the span read that sent the rule here counted (<paramref name="spans"/>): each span
     /// it counted started in the window, of a group the statistics may not hold at all
     /// (<see cref="SpanFigures.Proven"/>) — which is in the reading then, with no value of any other
-    /// measure.</item>
+    /// measure. Nor has one they hold, every span counted of which may have started outside the
+    /// window: the span read's spans of it may all be of the part they could not read
+    /// (<see cref="SpanFigures.HoldsCounted"/>).</item>
     /// <item>Spans counted that may have started outside the window
     /// (<see cref="ServiceSegmentStats.OutsideAtMost"/>): each value is held only where the threshold
     /// lies outside what those spans allow (<see cref="BoundedValue"/>) — a count never below what the
     /// span read placed in the window — and the reading says how many they are
     /// (<see cref="AlertReading.OutsideAtMost"/>). A group whose every span counted may be one of them,
-    /// none of which the span read placed in the window, may be missing from it
+    /// and none of whose spans the span read placed in the window, may be missing from it
     /// (<see cref="AlertGroupValue.MayBeMissing"/>).</item>
     /// </list>
     /// </summary>
@@ -259,7 +261,7 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
-    /// What a window that holds none of a group's counted spans reads as (<see cref="BoundedValue"/>):
+    /// What a window that holds no span of a group reads as (<see cref="BoundedValue"/>):
     /// what a whole read of such a window reads.
     /// </summary>
     private enum EmptyWindow
@@ -318,8 +320,8 @@ public sealed partial class AlertEvaluator
     /// span it counted started in the window. When up to <see cref="SpanFigures.Outside"/> of them may
     /// have started outside it, the window's own value is known only between bounds
     /// (<see cref="SpanFigures.Bounds"/>) — and, when that many are all it counted and the span read
-    /// placed none of them in the window, it may hold none (<paramref name="empty"/>). The value is
-    /// held as counted where every value the window can have gives the verdict it gives: the
+    /// placed no span of the group in the window, it may hold none (<paramref name="empty"/>). The
+    /// value is held as counted where every value the window can have gives the verdict it gives: the
     /// threshold lies outside the bounds, and an empty window reads the same. It is NaN, no value,
     /// where they part: the group, or the rule, is left undecided, and a check says so
     /// (<c>skipped: partial</c>). Comparators are monotone, so the two bounds stand for every value
@@ -327,12 +329,20 @@ public sealed partial class AlertEvaluator
     /// <para>On a read that missed part of the window (<paramref name="unread"/>) a count is held as
     /// its floor — what is left when every span that may have started outside did, and never less
     /// than the span read that sent the rule here counted (<see cref="SpanFigures.Proven"/>) — which
-    /// decides what a floor can (<see cref="UsableOnPartial"/>), the spans of the part missed uncounted.</para>
+    /// decides what a floor can (<see cref="UsableOnPartial"/>), the spans of the part missed uncounted.
+    /// Any other measure of a group the span read placed in the window is NaN when every span counted
+    /// of it may have started outside — or none was counted: the group is there, but its spans there
+    /// may all be of the part missed, and the spans counted say nothing of them
+    /// (<see cref="SpanFigures.HoldsCounted"/>) — of a rule saved before measures too, whose window
+    /// reads 0 only when it holds no span. Nor is it a group that may be missing
+    /// (<paramref name="empty"/>): held where it is not past the threshold, it would be decided by
+    /// spans that may all have started outside.</para>
     /// </summary>
     private static double BoundedValue(
         AlertRule rule, SpanFigures f, double counted, AlertMeasureKind kind, bool unread, EmptyWindow empty)
     {
         if (kind == AlertMeasureKind.Count && unread) return Math.Max(Math.Max(f.Count - f.Outside, 0), f.Proven);
+        if (!f.MayBeEmpty && !f.HoldsCounted(unread)) return double.NaN;
         if (f.Outside == 0 || double.IsNaN(counted)) return counted;
         var (lo, hi) = f.Bounds(kind);
         if (double.IsNaN(lo) || double.IsNaN(hi)) return double.NaN;
@@ -422,7 +432,8 @@ public sealed partial class AlertEvaluator
     /// A rule saved before measures, from the statistics: the services it names — every one, when it
     /// names none — summed, held as <see cref="StatsReading"/> holds a TraceQL rule's value, a count's
     /// floor never below the spans the span read that sent the rule here counted (<paramref name="spans"/>);
-    /// an empty window 0.
+    /// an empty window 0. A window that span read placed spans in is not empty, though statistics that
+    /// could not read part of it count none: any other statistic has no value then (<see cref="BoundedValue"/>).
     /// </summary>
     private AlertReading LegacyStatsReading(AlertRule rule, TraceStatsRead stats, string? service, bool preview, SpanAggregation? spans = null)
     {
@@ -590,18 +601,37 @@ public sealed partial class AlertEvaluator
         public long   Outside;
 
         /// <summary>
-        /// How many of the group's spans the span read that sent the rule to the statistics counted:
-        /// each started in the window. So the window holds the group (<see cref="MayBeEmpty"/>), and
-        /// a count of it at least that many — the floor of a count read in part (<see cref="BoundedValue"/>),
-        /// the low bound of one read whole (<see cref="Bounds"/>). 0 where there was no such read.
+        /// How many spans of the group the span read that sent the rule to the statistics counted, by
+        /// its own count — apart from <see cref="Count"/>: each started in the window. So the window
+        /// holds the group (<see cref="MayBeEmpty"/>), and a count of it at least that many — the floor
+        /// of a count read in part (<see cref="BoundedValue"/>), the low bound of one read whole
+        /// (<see cref="Bounds"/>). They are not always among the spans counted
+        /// (<see cref="HoldsCounted"/>): not a span of a part of the window the statistics could not
+        /// read, nor one stored after they were read, which a span read made after them may count. Such
+        /// a span may show a group the statistics read whole hold in the window while every span they
+        /// counted of it started outside — its bounds still those of the spans they counted: a race over
+        /// the time between the two reads, left as it is. 0 where there was no such read.
         /// </summary>
         public long   Proven;
 
         /// <summary>
-        /// Every span counted may have started outside the window, and the span read placed none of the
-        /// group's in it: the window may hold none of them.
+        /// The window may hold no span of the group at all: every span counted may have started outside
+        /// it, and the span read placed no span of the group in it. Otherwise the group is surely in
+        /// the window (<see cref="Proven"/>) — but a measure other than a count is known from the spans
+        /// counted only where one of them surely is (<see cref="HoldsCounted"/>).
         /// </summary>
         public bool   MayBeEmpty => Outside >= Count && Proven == 0;
+
+        /// <summary>
+        /// The window surely holds one of the spans counted, which the bounds of a measure stand on
+        /// (<see cref="Bounds"/>): more were counted than may have started outside it, or the span read
+        /// placed a span of the group in it while the statistics read the window whole — a span they
+        /// counted, but for one stored between the two reads (<see cref="Proven"/>). When they could not
+        /// read part of the window (<paramref name="unread"/>), the span read's spans may all be of that
+        /// part, none of them counted: the group is in the window, and its value there is not known
+        /// from the spans counted.
+        /// </summary>
+        public bool   HoldsCounted(bool unread) => Count > Outside || Proven > 0 && !unread;
 
         public void Add(ServiceSegmentStats s)
         {
@@ -639,10 +669,11 @@ public sealed partial class AlertEvaluator
         }
 
         /// <summary>
-        /// The least and the most the measure can be over the spans that started in the window, when
-        /// up to <see cref="Outside"/> of those counted may not have and the window holds one at least
-        /// (<see cref="MayBeEmpty"/> is the case of none). In the measure's unit; NaN for a measure with
-        /// no bounds here — a mean, never read from the statistics.
+        /// The least and the most the measure can be over the spans counted that started in the window,
+        /// when up to <see cref="Outside"/> of them may not have and the window holds one of them at least
+        /// (<see cref="HoldsCounted"/>) — <see cref="MayBeEmpty"/> is the case of a window that may hold no
+        /// span of the group at all. In the measure's unit; NaN for a measure with no bounds here — a
+        /// mean, never read from the statistics.
         /// <list type="bullet">
         /// <item>A count: down to what is left when all of them go — or to what the span read placed in
         /// the window (<see cref="Proven"/>), when more — but not above the count: a span read made after
