@@ -39,16 +39,21 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
     {
         public RecordingTraces Engine { get; } = new();
 
+        /// <summary>The window statistics the trace tools are given: the engine's, or what a test makes of them.</summary>
+        public RecordingStats Stats { get; } = new();
+
         /// <summary>The clock an AI call takes its now from: the system's, until a test fixes it.</summary>
         public CallClock Clock { get; } = new();
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
-            // Registered last: the ITraceProvider the trace tools and the preview are given.
+            // Registered last: the ITraceProvider the trace tools and the preview are given, and the
+            // ITraceStatsProvider the trace tools are.
             builder.ConfigureTestServices(services =>
             {
                 services.AddSingleton<ITraceProvider>(sp => Engine.Over(sp.GetRequiredService<TraceStorageEngine>()));
+                services.AddSingleton<ITraceStatsProvider>(sp => Stats.Over(sp.GetRequiredService<TraceStorageEngine>()));
                 services.AddKeyedSingleton<TimeProvider>(McpToolHost.ClockKey, Clock);
             });
         }
@@ -66,6 +71,41 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         }
 
         public override DateTimeOffset GetUtcNow() => Fixed ?? base.GetUtcNow();
+    }
+
+    /// <summary>
+    /// The engine's window statistics, or — while a test sets <see cref="Reading"/> — what the test
+    /// makes of them: a read that counted spans whole across an edge of the window, or that could not
+    /// read a part of it, which the engine does not make on demand.
+    /// </summary>
+    public sealed class RecordingStats : ITraceStatsProvider
+    {
+        private ITraceStatsProvider _inner = null!;
+        private volatile Func<TraceStatsRead, TraceStatsRead>? _reading;
+
+        internal RecordingStats Over(ITraceStatsProvider inner)
+        {
+            _inner = inner;
+            return this;
+        }
+
+        /// <summary>What a read of a window is made of the engine's; null: the engine's read as it is.</summary>
+        public Func<TraceStatsRead, TraceStatsRead>? Reading
+        {
+            get => _reading;
+            set => _reading = value;
+        }
+
+        public QueryAvailability Availability => _inner.Availability;
+
+        public Task<IReadOnlyList<ServiceSegmentStats>> GetAggregateStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default) =>
+            _inner.GetAggregateStatsAsync(from, to, ct);
+
+        public async Task<TraceStatsRead> GetWindowStatsAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
+        {
+            var read = await _inner.GetWindowStatsAsync(from, to, ct);
+            return _reading is { } reading ? reading(read) : read;
+        }
     }
 
     /// <summary>A call has 3 s: for the tests of a call the budget cuts (<see cref="McpTraceScanBudgetTests"/>).</summary>
@@ -1569,6 +1609,77 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.EndsWith("\nend of results\n", answer);
     }
 
+    [Theory]
+    [InlineData(true, 376)]
+    [InlineData(false, 378)]
+    public async Task ATraceAPageMetNoHigherThanItsFloorAndDidNotRead_ReadLaterOverANarrowerBand_IsHeldToWhereThatPageMetIt(
+        bool lost, int minutesAgo)
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
+        // T's root at 30 s past t0 and a child at 40 s before it — another host's clock, or a span
+        // sent ahead of its parent —; K, a trace of one span, at 5 s before t0; all of them match.
+        // A stored file the first page cannot read just then holds its floor at t0, while its scan
+        // gives the spans under the floor as well: the page meets K, and then T by its root's row,
+        // and the lowest start of its rows up to T's is K's, under the floor: it reads neither. The
+        // pages after it, asked up to t0, meet the file's floor there and cannot move past it: they
+        // are asked larger, up to 1 000 traces, and then over a quarter of the window, 15 s. Before
+        // that page the file reads again, and T gets a child at 2 s before t0, which the page meets
+        // T by — its band does not reach the child at 40 s. T's read leaves that child out, and
+        // returns the root and the new child: whole by the page's own meeting, and, by the first
+        // page's, the span of its row and as many matches in its band as it met. It places T at
+        // 2 s before t0, higher than the first page met it, at K: held to where that page met it,
+        // the read is short, and T comes said to be so.
+        //   Or the read leaves nothing out: T stands at its child at 40 s, under the narrower
+        // page, comes whole from the page after it, and no row is said to be short.
+        var  t     = McpTraceTesting.NewTraceId();
+        var  k     = McpTraceTesting.NewTraceId();
+        var  root  = McpTraceTesting.NewSpanId();
+        long early = t0 - 40_000 * Ms;
+        McpTraceTesting.Write(host,
+            new McpTraceTesting.Span(t, root, service, "match", t0 + 30_000 * Ms),
+            new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", early) { Parent = root },
+            new McpTraceTesting.Span(k, McpTraceTesting.NewSpanId(), service, "match", t0 - 5_000 * Ms));
+        if (lost) host.Engine.LeaveOut(t, early);
+        host.Engine.Fault(service, t0, permanent: false);
+        host.Engine.Before(service, page: 5, _ =>
+        {
+            host.Engine.Fault(service, long.MinValue, permanent: false);
+            McpTraceTesting.Write(host, new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", t0 - 2_000 * Ms) { Parent = root });
+        });
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, $"met under the floor, read over a narrower band, lost {lost}", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        int reads = host.Engine.Reads;
+        var (answer, error) = await McpTraceTesting.Call(client, "traces_search", Around(t0, ("filter", "{ name = \"match\" }"), ("limit", 10)));
+        Assert.False(error, answer);
+        // Pages 0 to 4 over the whole window — 1 to 4, up to t0, stuck at the file's floor, each
+        // asked larger than the one before it but the first —, 5 at the largest over the last 15 s
+        // under t0, and 6 over the rest.
+        var asked = host.Engine.AskedFor(service);
+        Assert.Equal([500, 500, 2_000, 8_000, 10_000, 10_000, 10_000], asked.Select(static a => a.Limit));
+        Assert.All(asked.Take(5), a => Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(t0 / Ms - 60_000), a.From));
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(t0 / Ms - 15_000), asked[5].From);
+        if (lost)
+        {
+            // Each trace read once, by page 5: T sent short, and K.
+            Assert.Equal(2, host.Engine.Reads - reads);
+            Assert.Equal([t.ToString(), k.ToString()], Refs(answer));
+            Assert.Contains(ShortNote(t), answer);
+        }
+        else
+        {
+            // T read by page 5, placed under it, and read again by page 6, which sends it.
+            Assert.Equal(3, host.Engine.Reads - reads);
+            Assert.Equal([k.ToString(), t.ToString()], Refs(answer));
+            Assert.DoesNotContain("note:", answer);
+        }
+        Assert.DoesNotContain("in these results:", answer);
+        Assert.EndsWith("\nend of results\n", answer);
+    }
+
     [Fact]
     public async Task ATraceTwoPagesOfOneCallMeet_AndReadEmptyEachTime_IsNamedOnce()
     {
@@ -1987,6 +2098,33 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.EndsWith("\nend of results\n", next);
     }
 
+    [Fact]
+    public void APrint_IsOfTheFilterAsTheServerReadsIt_AndOfTheServiceAsTheEngineComparesIt_PartByPart_AndTheSameInEveryProcess()
+    {
+        // FNV-1a over each part's length, a colon and its characters: the same on every server and
+        // in every process, so that a cursor one server handed on goes on on another.
+        Assert.Equal("281a7003", TraceCursor.Print("{ name = \"match\" }", null));
+        Assert.Equal("faea63b5", TraceCursor.Print(null, null));
+        Assert.Equal("c4dcdcbe", TraceCursor.Print("name = \"match\"", "payments-api"));
+
+        // The filter as the server reads it: its ends trimmed, in its braces. Other spaces inside
+        // it make another print.
+        Assert.Equal(TraceCursor.Print("{ name = \"match\" }", null), TraceCursor.Print("  name = \"match\"\n", null));
+        Assert.NotEqual(TraceCursor.Print("{ name = \"match\" }", null), TraceCursor.Print("{ name=\"match\" }", null));
+
+        // The service as the engine compares names, case aside — in upper case, as OrdinalIgnoreCase
+        // does: one named in another case is the same search, and one the engine tells apart has
+        // another print. The Kelvin sign is not a k to the engine, though in lower case it is one.
+        Assert.Equal(TraceCursor.Print(null, "payments-api"), TraceCursor.Print(null, " Payments-API "));
+        Assert.False(string.Equals("Kafka", "kafka", StringComparison.OrdinalIgnoreCase));
+        Assert.NotEqual(TraceCursor.Print(null, "kafka"), TraceCursor.Print(null, "Kafka"));
+
+        // No part ends where another begins: a line break or a colon in the filter does not make it
+        // another filter and service.
+        Assert.NotEqual(TraceCursor.Print("{ X }\nY", "Z"), TraceCursor.Print("{ X }", "Y\nZ"));
+        Assert.NotEqual(TraceCursor.Print("{ X }:Y", "Z"), TraceCursor.Print("{ X }", "Y:Z"));
+    }
+
     [Theory]
     [InlineData(0L, 0L)]
     [InlineData(1L, 1L)]
@@ -2126,22 +2264,42 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
     private const string WhileBoth =
         "The trace store was still reading what it holds on disk, and could not read a part of it" + Unseen + "call again once the store has read what it holds.";
 
+    /// <summary>The refusal of a trace none of whose spans the profile sees in what the store can read.</summary>
+    private const string NoSuchTrace =
+        "There is no trace with this id among the traces this profile sees, in what the trace store can read. The id comes from a " +
+        "traces_search row or a log event's @tr; the trace may also have passed its retention, or lie in a stored file the store " +
+        "could not read — the server's log names such files.";
+
+    /// <summary>
+    /// The kind the record of calls sorts the profile's last call under (<c>RefusalKind</c>), as
+    /// <c>GET /api/mcp/activity</c> gives it: what an alert rule on the kind would see. Null for a
+    /// call that was not refused.
+    /// </summary>
+    private static async Task<string?> LastRefusalKind(HttpClient admin, string profileId)
+    {
+        var activity = await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profileId}&count=1");
+        var call = Assert.Single(activity.GetProperty("calls").EnumerateArray());
+        return call.TryGetProperty("refusalKind", out var kind) && kind.ValueKind == JsonValueKind.String ? kind.GetString() : null;
+    }
+
     [Theory]
     [InlineData(QueryAvailability.Loading, null, WhileLoading)]
     [InlineData(null, QueryAvailability.Loading, WhileLoading)]
     [InlineData(QueryAvailability.Degraded, null, WhileDegraded)]
     [InlineData(null, QueryAvailability.Degraded, WhileDegraded)]
     [InlineData(QueryAvailability.Loading, QueryAvailability.Degraded, WhileBoth)]
-    public async Task ATraceNotFoundWhileTheStoreWasNotWhole_IsNotSaidToBeAbsent(QueryAvailability? before, QueryAvailability? after, string said)
+    public async Task ATraceNotFoundWhileTheStoreWasNotWhole_IsNotSaidToBeAbsent_AndIsRecordedAsTheStores(
+        QueryAvailability? before, QueryAvailability? after, string said)
     {
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
-        var (_, key) = await McpTraceTesting.ProfileAsync(admin, $"get, {before} before, {after} after", [service]);
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, $"get, {before} before, {after} after", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
         // A trace the store does not hold, asked for while the store is not whole — as the read
-        // begins, by its end, or both: the trace may lie in what the store had not read. Once it
-        // is whole, there is no such trace.
+        // begins, by its end, or both: the trace may lie in what the store had not read, and the
+        // store is to answer for it (unavailable). Once it is whole, there is no such trace for
+        // this profile (scope).
         var trace = McpTraceTesting.NewTraceId();
         host.Engine.Forced = before;
         host.Engine.OnRead(trace, () => host.Engine.Forced = after);
@@ -2150,15 +2308,14 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             var (answer, error) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()));
             Assert.True(error, answer);
             Assert.Equal(after, host.Engine.Forced);
-            Assert.DoesNotContain("There is no trace with this id", answer);
-            Assert.Contains(said, answer);
+            Assert.Equal(said, answer);
+            Assert.Equal("unavailable", await LastRefusalKind(admin, profileId));
 
             host.Engine.Forced = null;
             var (absent, absentError) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()));
             Assert.True(absentError, absent);
-            Assert.Contains("There is no trace with this id among the traces this profile sees, in what the trace store can read.", absent);
-            Assert.Contains("the trace may also have passed its retention, or lie in a stored file the store could not read — " +
-                            "the server's log names such files.", absent);
+            Assert.Equal(NoSuchTrace, absent);
+            Assert.Equal("scope", await LastRefusalKind(admin, profileId));
         }
         finally
         {
@@ -2166,9 +2323,15 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         }
     }
 
-    /// <summary>The refusal of a span not among those a read of its trace returned, when the read was not whole.</summary>
+    /// <summary>The refusal of a span not among those a read of its trace returned, when the read was not whole: whole, from why on.</summary>
     private static string SpanNotRead(SpanId span, string why) =>
         $"Span {span} is not among the spans of this trace that this call read, and whether the trace holds it is not known: {why}";
+
+    /// <summary>The refusal of a span a whole read of its trace did not return, to a profile that sees the trace.</summary>
+    private static string NoSuchSpan(SpanId span) =>
+        $"The trace has no span {span} among the spans this profile sees, in what the trace store can read. Span ids are the " +
+        "bracketed ones of a traces_get line; a span may also lie in a stored file the store could not read — the server's " +
+        "log names such files.";
 
     [Theory]
     [InlineData(QueryAvailability.Loading, null,
@@ -2177,7 +2340,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         "the trace store could not read a part of what it holds on disk. It may lie in the part the store could not read.")]
     [InlineData(QueryAvailability.Loading, QueryAvailability.Degraded,
         "the trace store was still reading what it holds on disk, and could not read a part of it. Call again once the store has read what it holds.")]
-    public async Task ASpanNotInWhatAReadReturned_WhileTheStoreWasNotWhole_IsNotSaidToBeAbsent(
+    public async Task ASpanNotInWhatAReadReturned_WhileTheStoreWasNotWhole_IsNotSaidToBeAbsent_AndIsRecordedAsTheStores(
         QueryAvailability? before, QueryAvailability? after, string said)
     {
         await McpTraceTesting.ReadyAsync(host);
@@ -2189,11 +2352,14 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         McpTraceTesting.Write(host,
             new McpTraceTesting.Span(trace, root, service, "root", t0),
             new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "child", t0 + Ms) { Parent = root });
-        var (_, key) = await McpTraceTesting.ProfileAsync(admin, $"span, {before} before, {after} after", [service]);
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, $"span, {before} before, {after} after", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
         // A span the trace does not hold, asked for while the store is not whole — as the read
-        // begins, by its end, or both: the span may lie in what the store had not read. Once it
-        // is whole, the trace has no such span in what the store can read.
+        // begins, by its end, or both: the span may lie in what the store had not read, and the
+        // store is to answer for it (unavailable). The refusal says why, and what to do — once:
+        // a store still reading is called again, whatever else it could not read —, and of no cut
+        // the trace did not have. Once the store is whole, the trace has no such span in what it
+        // can read (scope).
         var other = McpTraceTesting.NewSpanId();
         host.Engine.Forced = before;
         host.Engine.OnRead(trace, () => host.Engine.Forced = after);
@@ -2202,14 +2368,14 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             var (answer, error) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()), ("span", other.ToString()));
             Assert.True(error, answer);
             Assert.Equal(after, host.Engine.Forced);
-            Assert.Contains(SpanNotRead(other, said), answer);
-            Assert.DoesNotContain("has no span", answer);
+            Assert.Equal(SpanNotRead(other, said), answer);
+            Assert.Equal("unavailable", await LastRefusalKind(admin, profileId));
 
             host.Engine.Forced = null;
             var (absent, absentError) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()), ("span", other.ToString()));
             Assert.True(absentError, absent);
-            Assert.Contains($"The trace has no span {other} among the spans this profile sees, in what the trace store can read. ", absent);
-            Assert.Contains("a span may also lie in a stored file the store could not read — the server's log names such files.", absent);
+            Assert.Equal(NoSuchSpan(other), absent);
+            Assert.Equal("scope", await LastRefusalKind(admin, profileId));
         }
         finally
         {
@@ -2218,7 +2384,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
     }
 
     [Fact]
-    public async Task ASpanPastTheSpansOneAnswerReadsOfItsTrace_IsNotSaidToBeAbsent()
+    public async Task ASpanPastTheSpansOneAnswerReadsOfItsTrace_IsNotSaidToBeAbsent_AndIsRecordedAsTheAnswersLimit_UnlessTheStoreWasNotWhole()
     {
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
@@ -2227,7 +2393,8 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         // A trace of one span more than one answer reads: the store hands its spans over by their
         // start, and the call stops at the first 10 000. A span not among those it read — the last
         // by its start, or one the trace does not hold at all — may be among the spans it did not:
-        // whether the trace holds it is not known.
+        // whether the trace holds it is not known. The store is whole: what kept the span out is
+        // the limit of one answer (limit), and the refusal says nothing of the store.
         var trace = McpTraceTesting.NewTraceId();
         var root  = McpTraceTesting.NewSpanId();
         var spans = new McpTraceTesting.Span[TraceTools.MaxTraceSpans + 1];
@@ -2235,17 +2402,34 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         for (int i = 1; i < spans.Length; i++)
             spans[i] = new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "child", t0 + i * 1_000L) { Parent = root };
         McpTraceTesting.Write(host, spans);
-        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "a span past what one answer reads", [service]);
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "a span past what one answer reads", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
+        string cut = $"the trace has more spans than one answer reads, and only the first {TraceTools.MaxTraceSpans} by their start were read";
+        string noMore = $" No answer reads more than {TraceTools.MaxTraceSpans} spans of one trace.";
 
         foreach (var asked in (SpanId[])[spans[^1].Id, McpTraceTesting.NewSpanId()])
         {
             var (answer, error) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()), ("span", asked.ToString()));
             Assert.True(error, answer);
-            Assert.Contains(SpanNotRead(asked,
-                $"the trace has more spans than one answer reads, and only the first {TraceTools.MaxTraceSpans} by their start were read. " +
-                $"No answer reads more than {TraceTools.MaxTraceSpans} spans of one trace."), answer);
-            Assert.DoesNotContain("has no span", answer);
+            Assert.Equal(SpanNotRead(asked, cut + "." + noMore), answer);
+            Assert.Equal("limit", await LastRefusalKind(admin, profileId));
+        }
+
+        // Cut, and asked for while the store could not read a part of what it holds: the span may
+        // lie in that part as well, and the store is to answer for it (unavailable).
+        host.Engine.Forced = QueryAvailability.Degraded;
+        try
+        {
+            var (answer, error) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()), ("span", spans[^1].Id.ToString()));
+            Assert.True(error, answer);
+            Assert.Equal(SpanNotRead(spans[^1].Id,
+                "the trace store could not read a part of what it holds on disk; " + cut + ". It may lie in the part the store could not read." + noMore),
+                answer);
+            Assert.Equal("unavailable", await LastRefusalKind(admin, profileId));
+        }
+        finally
+        {
+            host.Engine.Forced = null;
         }
 
         // The last span the call reads is shown.
@@ -2287,6 +2471,128 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         finally
         {
             host.Engine.Forced = null;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="read"/>, with <paramref name="outside"/> of <paramref name="service"/>'s spans
+    /// counted whole across an edge, and the spans counted said to have started from
+    /// <paramref name="from"/> to <paramref name="to"/>.
+    /// </summary>
+    private static TraceStatsRead Outside(TraceStatsRead read, string service, uint outside, long from, long to) => read with
+    {
+        Services =
+        [
+            .. read.Services.Select(s => !s.ServiceName.Equals(service, StringComparison.OrdinalIgnoreCase) ? s : new ServiceSegmentStats
+            {
+                ServiceName      = s.ServiceName,
+                SpanCount        = s.SpanCount,
+                ErrorCount       = s.ErrorCount,
+                MinDurationNanos = s.MinDurationNanos,
+                MaxDurationNanos = s.MaxDurationNanos,
+                Buckets          = s.Buckets,
+                OutsideAtMost    = outside,
+                DurationSumNanos = null,
+            }),
+        ],
+        CoveredFromNano = from,
+        CoveredToNano   = to,
+        OutsideAtMost   = read.OutsideAtMost + outside,
+    };
+
+    [Fact]
+    public async Task AnOverview_SaysWhatItsCountsByServiceVouchFor_AsTheStoresReadOfTheWindowSaysIt_AndThatItsCallsAreCountedWhole()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService(), caller = McpTesting.NewService(), callee = McpTesting.NewService(), other = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(382));
+        var call = One(caller, "call", t0 + 2 * Ms);
+        McpTraceTesting.Write(host,
+            One(service, "a", t0), One(service, "b", t0 + Ms), call,
+            new McpTraceTesting.Span(call.Trace, McpTraceTesting.NewSpanId(), callee, "called", t0 + 3 * Ms) { Parent = call.Id },
+            One(other, "c", t0 + 4 * Ms));
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "what an overview vouches for", [service, caller, callee]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        const string Exact = "\nnote: the counts by service are exact: each span counted started in the window, and the whole window was read.\n";
+        const string Why   = ": the store counted a stored segment, or a block of one, whole across an edge of the window, where it could not place its spans one by one.\n";
+        const string Unread = "\nnote: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): " +
+                              "the spans there are missing from the counts by service, not estimated.\n";
+        const string Calls = "\nnote: the calls from one service to another include whole stored segments that overlap the window, so they may " +
+                             "hold calls from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet " +
+                             "server's, and up to a day once small segments are merged.\n";
+
+        // Each span placed by its own start: the counts by service are exact. The calls between
+        // services are added up from whole segments, which is said when a call is shown.
+        var (all, allError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
+        Assert.False(allError, all);
+        Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", all);
+        Assert.Matches($@"(?m)^{caller}\s+1\s+0\s+0%\s", all);
+        Assert.Matches($@"(?m)^{callee}\s+1\s+0\s+0%\s", all);
+        Assert.Matches($@"(?m)^{caller}\s+{callee}\s+1\s+0\s", all);
+        Assert.Contains(Exact, all);
+        Assert.Contains(Calls, all);
+        Assert.DoesNotContain(other, all);
+
+        // No call shown, nothing said of calls.
+        var (exact, exactError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+        Assert.False(exactError, exact);
+        Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", exact);
+        Assert.Contains(Exact, exact);
+        Assert.DoesNotContain("calls from one service to another", exact);
+        Assert.DoesNotContain("calls between services", exact);
+
+        long coveredFrom = t0 - 3_600_000 * Ms - Ms / 2, coveredTo = t0 + 120_000 * Ms + Ms / 2;
+        try
+        {
+            // A read that counted whole the spans of a service the profile sees and the call did not
+            // ask for, and of one it does not see: the counts shown are exact all the same.
+            host.Stats.Reading = read => Outside(Outside(read, caller, 5, coveredFrom, coveredTo), other, 7, coveredFrom, coveredTo);
+            var (theirs, theirsError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(theirsError, theirs);
+            Assert.Contains(Exact, theirs);
+            Assert.DoesNotContain("outside the window", theirs);
+
+            // Its own: how many may have started outside the window, and between which instants —
+            // out to whole milliseconds.
+            string between = $", between {McpTraceTesting.Stamp(coveredFrom - Ms / 2)} and {McpTraceTesting.Stamp(coveredTo + Ms / 2)} UTC";
+            host.Stats.Reading = read => Outside(read, service, 2, coveredFrom, coveredTo);
+            var (outside, outsideError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(outsideError, outside);
+            Assert.Contains("\nnote: up to 2 of the spans counted by service may have started outside the window" + between + Why, outside);
+            Assert.DoesNotContain(Exact, outside);
+            Assert.DoesNotContain("could not be read", outside);
+
+            // A read that cannot bound them — every span counted whole —, or bounds them on one side
+            // only: how many, and not where.
+            host.Stats.Reading = read => TraceStatsRead.CountedWhole(read.Services);
+            var (whole, wholeError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(wholeError, whole);
+            Assert.Contains("\nnote: up to 2 of the spans counted by service may have started outside the window" + Why, whole);
+            host.Stats.Reading = read => Outside(read, service, 2, long.MinValue, coveredTo);
+            var (half, halfError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(halfError, half);
+            Assert.Contains("\nnote: up to 2 of the spans counted by service may have started outside the window" + Why, half);
+
+            // A part of the window not read: said, beside what was counted whole...
+            host.Stats.Reading = read => Outside(read, service, 2, coveredFrom, coveredTo) with { Unreadable = true };
+            var (both, bothError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(bothError, both);
+            Assert.Contains("\nnote: up to 2 of the spans counted by service may have started outside the window" + between + Why[..^1] + Unread, both);
+            Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", both);
+
+            // ...and alone, where a read of no span is not "no spans".
+            host.Stats.Reading = read => read with { Services = [], Unreadable = true };
+            var (unread, unreadError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
+            Assert.False(unreadError, unread);
+            Assert.Contains(Unread, unread);
+            Assert.DoesNotContain(Exact, unread);
+            Assert.DoesNotContain("outside the window", unread);
+            Assert.EndsWith("\nNo spans in the part of the window that was read.\n", unread);
+        }
+        finally
+        {
+            host.Stats.Reading = null;
         }
     }
 }

@@ -150,12 +150,16 @@ internal sealed class TraceTools
             FilterGuard.MaySee(profile, name) && (service is null || name.Equals(service, StringComparison.OrdinalIgnoreCase));
 
         var state = Availability;
-        IReadOnlyList<ServiceSegmentStats> byService = [];
+        TraceStatsRead? read = null;
         ServiceGraphDto? graph = null;
         TraceVolume? volume = null;
         try
         {
-            if (_stats is not null) byService = await _stats.GetAggregateStatsAsync(from, to, ct).ConfigureAwait(false);
+            // The spans that started in the window, by service, and what the read vouches for: each
+            // span placed by its own start where the store can, a segment or a block of one counted
+            // whole across an edge where it cannot, a part of the window it could not read — the
+            // read the Traces page's statistics make (TraceStatsRead).
+            if (_stats is not null) read = await _stats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
             if (_graph is not null) graph = await _graph.GetServiceGraphAsync(from, to, ct).ConfigureAwait(false);
 
             // The number of traces is counted over every service, so only a profile that sees them
@@ -165,9 +169,18 @@ internal sealed class TraceTools
         }
         catch (OperationCanceledException) when (call.TimedOut()) { }
 
-        var rows = byService.Where(s => Shown(s.ServiceName)).OrderByDescending(static s => s.SpanCount).ToList();
-        long spans  = rows.Sum(static s => (long)s.SpanCount);
-        long errors = rows.Sum(static s => (long)s.ErrorCount);
+        var rows = (read?.Services ?? []).Where(s => Shown(s.ServiceName)).OrderByDescending(static s => s.SpanCount).ToList();
+        long spans   = rows.Sum(static s => (long)s.SpanCount);
+        long errors  = rows.Sum(static s => (long)s.ErrorCount);
+        // How many of the spans counted for the services shown may have started outside the window:
+        // the read's own figure is every service's, and a profile is told of the services it sees.
+        long outside = rows.Sum(static s => (long)s.OutsideAtMost);
+
+        // A call between two services is shown when the profile sees both: an edge to a service it
+        // does not see would name that service, and its numbers are made of that service's spans.
+        var edges = (graph?.Edges ?? []).Where(e => FilterGuard.MaySee(profile, e.From) && FilterGuard.MaySee(profile, e.To)
+                                                  && (service is null || Shown(e.From) || Shown(e.To)))
+                                         .OrderByDescending(static e => e.CallCount).ToList();
 
         var sb = new StringBuilder(1_024);
         sb.Append("traces ").Append(from.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" … ")
@@ -181,19 +194,21 @@ internal sealed class TraceTools
               .Append(Percent(volume.ErrorTraces, volume.TotalTraces)).Append('\n');
         if (windowNote is not null) sb.Append("note: ").Append(windowNote).Append('\n');
         if (profile.Services.Count > 0) sb.Append("note: only the services this profile sees are counted.\n");
-        // The engine adds up a stored segment's totals whole when it overlaps the window, for the
-        // services and for the calls between them alike: a short window says more than it held.
+        if (read is not null) NoteSpanRead(sb, read, outside);
+        // The engine adds up a stored segment's calls between services whole when it overlaps the
+        // window — its .svcgraph sidecar cannot be cut —: a short window may say more than it held.
         // How much more is the time a segment covers: the hot tier is written after five minutes
         // with 500 spans (HotTierFlushAge), else after an hour (MaxHotAge), and compaction merges
         // segments older than an hour (CompactionMinAge) into ones that cover up to a day (the
-        // 24 h window of SelectStreamingBatch and SelectCompactionBatch).
+        // 24 h window of SelectStreamingBatch and SelectCompactionBatch). Said when calls are shown.
         // The number of traces is not among them: it counts the traces that start in the window.
-        sb.Append("note: the counts by service and of the calls from one service to another include whole stored segments that overlap the window, so they may hold spans from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet server's, and up to a day once small segments are merged.\n");
+        if (edges.Count > 0)
+            sb.Append("note: the calls from one service to another include whole stored segments that overlap the window, so they may hold calls from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet server's, and up to a day once small segments are merged.\n");
         NoteAvailability(sb, state);
         if (call.TimedOut()) sb.Append("note: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n");
 
         if (rows.Count == 0)
-            sb.Append("No spans in this window.\n");
+            sb.Append(read is { Unreadable: true } ? "No spans in the part of the window that was read.\n" : "No spans in this window.\n");
         else
         {
             var grid = new List<string?[]>(Math.Min(rows.Count, 30));
@@ -212,11 +227,6 @@ internal sealed class TraceTools
             if (rows.Count > 30) sb.Append("… ").Append(rows.Count - 30).Append(" more services with fewer spans\n");
         }
 
-        // A call between two services is shown when the profile sees both: an edge to a service it
-        // does not see would name that service, and its numbers are made of that service's spans.
-        var edges = (graph?.Edges ?? []).Where(e => FilterGuard.MaySee(profile, e.From) && FilterGuard.MaySee(profile, e.To)
-                                                  && (service is null || Shown(e.From) || Shown(e.To)))
-                                         .OrderByDescending(static e => e.CallCount).ToList();
         if (edges.Count > 0)
         {
             var grid = new List<string?[]>(Math.Min(edges.Count, 20));
@@ -238,6 +248,40 @@ internal sealed class TraceTools
             Status = call.TimedOut() ? ToolResult.TimedOut : ToolResult.Ok,
             Events = rows.Count,
         };
+    }
+
+    /// <summary>
+    /// What the counts by service vouch for, as the store's read of the window says
+    /// (<see cref="TraceStatsRead"/>; the Traces page's statistics say the same, <c>spanRead</c>):
+    /// that they are exact — each span counted started in the window, and the whole window was
+    /// read —, or how many of the spans counted for the services shown (<paramref name="outside"/>)
+    /// may have started outside it, and between which instants, and that a part of it could not be
+    /// read, its spans not counted.
+    /// </summary>
+    private static void NoteSpanRead(StringBuilder sb, TraceStatsRead read, long outside)
+    {
+        if (outside == 0 && !read.Unreadable)
+        {
+            sb.Append("note: the counts by service are exact: each span counted started in the window, and the whole window was read.\n");
+            return;
+        }
+        if (outside > 0)
+        {
+            sb.Append("note: up to ").Append(outside).Append(" of the spans counted by service may have started outside the window");
+            // The earliest and the latest a counted span may have started, out to whole milliseconds,
+            // when the store bounds both: long.MinValue and long.MaxValue are its "unbounded", and the
+            // latter has no millisecond above it a span's time can hold (TryCeilToMillisecond).
+            if (read.CoveredFromNano != long.MinValue && TryCeilToMillisecond(read.CoveredToNano, out var coveredTo))
+            {
+                long fromMs = Math.DivRem(read.CoveredFromNano, 1_000_000L, out long below) - (below < 0 ? 1 : 0);
+                sb.Append(", between ")
+                  .Append(DateTimeOffset.FromUnixTimeMilliseconds(fromMs).UtcDateTime.ToString(StampMs, CultureInfo.InvariantCulture))
+                  .Append(" and ").Append(coveredTo.UtcDateTime.ToString(StampMs, CultureInfo.InvariantCulture)).Append(" UTC");
+            }
+            sb.Append(": the store counted a stored segment, or a block of one, whole across an edge of the window, where it could not place its spans one by one.\n");
+        }
+        if (read.Unreadable)
+            sb.Append("note: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): the spans there are missing from the counts by service, not estimated.\n");
     }
 
     // ── traces_search ─────────────────────────────────────────────────────────
@@ -590,9 +634,11 @@ internal sealed class TraceTools
     /// that cursor names, the last row an earlier answer sent, which is not named. A trace a page of
     /// the call met and did not send — read and placed under its floor, or short, or met no higher
     /// than its floor and not read — is read again by a later page that meets it lower, which holds
-    /// the read to what every earlier page that met it met as well: a span such a page met may lie
-    /// above the band the later one reads, where its own meeting does not reach, and the row is
-    /// short unless the read returns it. A read that leaves out a span no page met, placing the
+    /// the read to what every earlier page whose rows the call went through met of it as well: a
+    /// span such a page met may lie above the band the later one reads, where its own meeting does
+    /// not reach, and the row is short unless the read returns it. A page that could not move past
+    /// the boundary is asked again before its rows are gone through (below), and holds no read to
+    /// what it met. A read that leaves out a span no page met, placing the
     /// trace no higher than a page met it, is not known to be short, nor are the ones
     /// <see cref="Meeting"/> names: whether a read was whole is the engine's to say (its D5). With
     /// every read whole, no trace is sent short or named.</item>
@@ -640,12 +686,13 @@ internal sealed class TraceTools
         var named      = new List<string>();
         var namedAbove = new List<string>();
         var namedSet   = new HashSet<string>(StringComparer.Ordinal);
-        // What each page of this call met of a trace it read, or met no higher than its floor and
-        // did not read. Such a trace, not sent — placed under the page's floor, short, or not
-        // read —, is read by a later page that meets it lower, whose own meeting does not reach the
-        // spans the earlier pages met, above its band: the read is held to their meetings too, and
-        // the row it sends is short unless it returns what they met — left out from the first, or
-        // since.
+        // What each page of this call whose rows it went through met of a trace it read, or met no
+        // higher than its floor and did not read — a page that could not move past the boundary is
+        // asked again before its rows are gone through, and meets nothing here. Such a trace, not
+        // sent — placed under the page's floor, short, or not read —, is read by a later page that
+        // meets it lower, whose own meeting does not reach the spans the earlier pages met, above
+        // its band: the read is held to their meetings too, and the row it sends is short unless it
+        // returns what they met — left out from the first, or since.
         var metBefore  = new Dictionary<string, List<Meeting>>(StringComparer.Ordinal);
         if (boundary.Nano < fromNano) return Done();
 
@@ -1187,8 +1234,8 @@ internal sealed class TraceTools
         // A store that said it was not whole while it was read — still loading what it holds on
         // disk, or unable to read a part of it — says nothing of a trace it did not find: the trace
         // may lie in what it had not read. Said so, and never "there is no such trace". A store that
-        // settled a stored file as one it cannot read after it started, or found one of a newer
-        // format, says it is whole all the same (Available), and whether a read missed such a file
+        // settled a stored file as one no retry reads — damaged, gone, or of a newer format — says
+        // it is whole all the same (Available), and whether a read missed such a file
         // is the engine's to say (its D5): the answer below says what is known — the trace is not
         // in what the store can read.
         var after = Availability;
@@ -1246,9 +1293,12 @@ internal sealed class TraceTools
                 // Not among the spans read, when the read was not whole — the store said it was
                 // not, as the read began or by its end, or the trace has more spans than one answer
                 // reads —: whether the trace holds the span is not known. Said so, and never "no
-                // such span".
+                // such span". Recorded as the store's when it was not whole, cut or not, and as the
+                // answer's limit when the cut alone kept the span out: an alert rule on
+                // `unavailable` watches the store, not a large trace.
                 if (loading || degraded || cut)
-                    return ToolResult.Refused(RefusalKind.Unavailable, SpanNotRead(spanId, loading, degraded, cut));
+                    return ToolResult.Refused(loading || degraded ? RefusalKind.Unavailable : RefusalKind.Limit,
+                        SpanNotRead(spanId, loading, degraded, cut));
                 return ToolResult.Refused(RefusalKind.Scope,
                     $"The trace has no span {spanId} among the spans this profile sees, in what the trace store can read. Span ids are the " +
                     "bracketed ones of a traces_get line; a span may also lie in a stored file the store could not read — the server's " +
@@ -1788,19 +1838,35 @@ internal static class TraceCursor
 
     /// <summary>
     /// The print of what a search searches with: the filter as the server reads it — trimmed, in
-    /// its braces — and the service the call narrowed it to, as eight hex digits. A cursor carries
-    /// the print of its search, and a call that goes on from it with another filter or service is
-    /// refused: the traces above the cursor are, for that search, other ones, and none of them was
-    /// read. A filter that differs only in its spacing has another print too.
+    /// its braces — and the service the call narrowed it to, trimmed and in upper case, as eight hex
+    /// digits. A cursor carries the print of its search, and a call that goes on from it with
+    /// another filter or service is refused: the traces above the cursor are, for that search, other
+    /// ones, and none of them was read. A filter that differs only in its spacing has another print
+    /// too. The engine compares service names case aside, as
+    /// <see cref="StringComparison.OrdinalIgnoreCase"/> does — in upper case —, so a service named
+    /// in another case is the same search, and one the engine tells apart has another print: in
+    /// lower case, the Kelvin sign and a k would be one.
+    /// <para>Each part goes in as its length, a colon and its characters, so no part can end where
+    /// another begins: a filter and a service never make the print of another filter and
+    /// service.</para>
     /// </summary>
     public static string Print(string? filter, string? service)
     {
         string text = string.IsNullOrWhiteSpace(filter) ? "" : filter.Trim();
         if (text.Length > 0 && !text.StartsWith('{')) text = string.Concat("{ ", text, " }");
         uint hash = 2166136261;                                // FNV-1a, 32 bits: the same on every server and in every process
-        foreach (char c in text) hash = (hash ^ c) * 16777619;
-        hash = (hash ^ '\n') * 16777619;
-        foreach (char c in service?.Trim().ToLowerInvariant() ?? "") hash = (hash ^ c) * 16777619;
+        hash = Part(hash, text);
+        hash = Part(hash, service?.Trim().ToUpperInvariant());
         return hash.ToString("x8", CultureInfo.InvariantCulture);
+
+        static uint Part(uint hash, ReadOnlySpan<char> part)
+        {
+            Span<char> length = stackalloc char[10];
+            part.Length.TryFormat(length, out int written, provider: CultureInfo.InvariantCulture);
+            foreach (char c in length[..written]) hash = (hash ^ c) * 16777619;
+            hash = (hash ^ ':') * 16777619;
+            foreach (char c in part) hash = (hash ^ c) * 16777619;
+            return hash;
+        }
     }
 }

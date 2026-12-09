@@ -315,8 +315,9 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   the note of a stop advises — loses nothing and repeats nothing; any other may leave a trace out
   where the two windows differ, or send one again. And it holds a print of the filter and the
   service the search was made with: a call that passes the cursor with another filter or service —
-  the same filter spelled with other spaces too — is refused, since the traces above the cursor
-  would be other ones, none of them read. Within one window no trace is sent twice, and none is
+  the same filter spelled with other spaces too, though not the same service in another case, which
+  the trace store does not tell apart — is refused, since the traces above the cursor would be
+  other ones, none of them read. Within one window no trace is sent twice, and none is
   left out without a word, but for four cases: a read by id that leaves out spans of a trace in a
   way the search cannot see (see the next point); a span written while the search goes on that
   moves a trace already sent under the cursor — it comes again in a later call (below); retention
@@ -325,9 +326,12 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   and a profile whose services change between two calls — the print is of the filter and the
   service, not of the profile's services, so a call that goes on reads the traces of the services
   the profile sees then: a trace of a service added since may be left out above the cursor, and
-  one sent before may come again. A window, or a cursor, that reaches past 2262-04-11 or before
-  1677-09-21 is refused: a span's time is a count of nanoseconds since 1970, and no other instant
-  can be told. A page is asked up to the millisecond above the cursor, over the window under it.
+  one sent before may come again; and a trace stands at its lowest match of the services the
+  profile sees, so one whose lowest match was of a service taken away since stands higher, and may
+  be left out above the cursor too — with a match of A at 09:00 and one of B at 01:00 it stands at
+  01:00, under a cursor at 05:00, and with B taken away at 09:00, above it. A window, or a cursor,
+  that reaches past 2262-04-11 or before 1677-09-21 is refused: a span's time is a count of
+  nanoseconds since 1970, and no other instant can be told. A page is asked up to the millisecond above the cursor, over the window under it.
   One that cannot move past an instant —
   more traces start there, with the rest of its millisecond, than the page keeps (50 to 200 at
   first, by `limit`), or more spans than its scan reads, ten a trace: the spans of the service the
@@ -395,9 +399,11 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   stands no higher than where the page met it — the lowest start of the page's rows up to its own.
   A trace a page met and did not send — read and placed under where the page stopped, read short,
   or met at or under where the page stopped and so not read — is read again by a later page of the
-  call that meets it lower, and that read is held to what every earlier page that met the trace met
-  as well: a span such a page met may lie above what the later one reads, and the row is said to
-  be short unless the read returns it. What a page met of a trace it did not read counts the
+  call that meets it lower, and that read is held to what every earlier page whose rows the call
+  went through met of the trace as well: a span such a page met may lie above what the later one
+  reads, and the row is said to be short unless the read returns it. A page that could not move
+  past the cursor is asked again (below) before its rows are gone through, and holds no read to
+  what it met. What a page met of a trace it did not read counts the
   matches its scan gave, and the scan need not give every match under where it stopped: a read
   that is whole never falls short of it. Placed under the cursor, a trace read short is sent, and
   the answer names it as read short: its row may hold fewer spans and services than the trace has,
@@ -420,19 +426,28 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   of the trace written since the scan, where the page's lay, make up for it, none placing the trace
   above where the page met it; and one whose loss only a page of an earlier call met. The store
   does not yet say whether a read was whole.
-- **`traces_overview`** adds up the totals the trace store keeps with each stored segment, so a
-  segment that overlaps the window is counted whole: the counts by service and of the calls
-  between services may hold spans from outside the window, and the answer says so. How far
-  outside is the time one segment covers. The store writes the spans it holds to a segment once
-  the oldest of them is five minutes old and there are at least 500 (`HotTierFlushAge`), at once
-  when its memory budget fills, and after an hour whatever their number: so a segment of the last
-  hour covers a few minutes on a busy server and up to an hour on a quiet one. Segments older than
-  an hour (`CompactionMinAge`) are merged in the background, and a merged segment covers up to a
-  day — so an hour's window a day back may count a whole day's spans
-  ([Traces options](CONFIGURATION.md#traces-options-ametotraces)). Spans not yet written to a
-  segment are counted by their start, and the number of traces counts the traces that start in
-  the window. A segment whose totals cannot be read is left out of them without a note: the
-  store's totals have no way to say so.
+- **`traces_overview`** counts, by service, the spans that started in the window, as the Traces
+  page's statistics do (`spanRead` of `GET /api/traces/stats`, see [API.md](API.md#traces)): a
+  stored segment inside the window from the totals kept with it, the block each edge of the window
+  falls in span by span, and the spans not yet written to a segment by their start. The answer
+  says what its counts by service vouch for: that they are exact — each span counted started in
+  the window, and the whole window was read —; or how many of the spans counted for the services
+  it shows may have started outside the window, and between which instants, where the store
+  counted a segment or a block of one whole across an edge (a segment an earlier release wrote, a
+  block past what one read decompresses, or one whose spans would not read); and that a part of
+  the window could not be read (a stored file lost or unreadable, or the store not yet done
+  loading its disk after a start), the spans there missing from the counts, not estimated. The
+  calls between services are added up from the totals kept with every stored segment that
+  overlaps the window, whole, and the answer says so when it shows a call. How far outside is the
+  time one segment covers. The store writes the spans it holds to a segment once the oldest of
+  them is five minutes old and there are at least 500 (`HotTierFlushAge`), at once when its
+  memory budget fills, and after an hour whatever their number: so a segment of the last hour
+  covers a few minutes on a busy server and up to an hour on a quiet one. Segments older than an
+  hour (`CompactionMinAge`) are merged in the background, and a merged segment covers up to a day
+  — so an hour's window a day back may count a whole day's calls
+  ([Traces options](CONFIGURATION.md#traces-options-ametotraces)). The calls of spans not yet
+  written to a segment are the window's own, and the number of traces counts the traces that
+  start in the window.
 - **`traces_get`** writes every span on a line — its id, service, kind, offset from the trace's
   start, duration, status and name — indented by depth, and then attributes: with `auto` (the
   default) the root's and the failed spans' first, then the others' while the budget lasts; with
@@ -444,8 +459,9 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   unable to read a part of it, as the read began or by its end (`tracesAvailability` `"loading"`
   or `"degraded"` in `GET /api/diagnostics`) —: it says the trace was not in what the store read
   (`unavailable`). So does a call for a span that is not among the spans it read, when the store
-  was not whole or the trace has more than 10 000. A store that has settled a stored file as one
-  no retry reads — damaged, or of a newer format — is `"available"` again, and the file's spans
+  was not whole (`unavailable`, though the trace has more than 10 000 too) or the trace has more
+  than 10 000 (`limit`: no answer reads more). A store that has settled a stored file as one no
+  retry reads — damaged, gone, or of a newer format — is `"available"` again, and the file's spans
   are not in what it reads: a trace, or a span, not found then is said to be not among those the
   profile sees in what the store can read — it may also have passed its retention, or lie in such
   a file, which the server's log names.
@@ -456,9 +472,10 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
 **A trace call takes no search slot.** The Traces page takes none of the log store's slots, and
 neither does a trace tool: it holds one of the AI places and runs under the search time budget, as
 every AI call does. A trace store that has shut down is said to be shut down (`RefusalKind`
-`unavailable`), not answered as empty; one still reading its disk after a start says that older
-spans may be missing, and one that could not read a part of what it holds says that spans may be
-missing. A call reads the store's state as it begins and as it ends, and says it when either was
+`unavailable`, the kind a `traces_get` call that did not find what it asked for while the store
+was not whole is recorded as too — above), not answered as empty; one still reading its disk
+after a start says that older spans may be missing, and one that could not read a part of what it
+holds says that spans may be missing. A call reads the store's state as it begins and as it ends, and says it when either was
 not whole: a search begun while the store was still reading says so though the reading ended
 under it, and its answer without a row says that no trace matches in the part of the window that
 was read.
@@ -944,7 +961,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | `Arguments` | As the assistant sent them, whole: a token stays a token. |
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
 | `Refusal` | Why a refused call was refused. |
-| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event or a trace the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
+| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event or a trace the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
 | `Client` | The client's name and version, when it gives them, and the protocol revision it spoke: `my-agent 1.4 · MCP 2026-07-28`. |
 

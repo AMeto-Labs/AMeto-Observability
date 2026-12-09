@@ -414,10 +414,12 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         NothingForeign(overview);
         Assert.Matches($@"(?m)^{a}\s+1\s+0\s+0%\s", overview);
         Assert.DoesNotContain("calls between services", overview);
-        // A sidecar is a segment's whole: the answer says that its counts may reach past the window,
-        // and how far — a merged segment covers up to a day.
-        Assert.Contains("include whole stored segments that overlap the window", overview);
-        Assert.Contains("up to a day once small segments are merged", overview);
+        // The counts by service are the window's — a segment an edge cuts is read span by span at
+        // the edge — and the answer says what they vouch for: the server here holds other tests'
+        // segments, and whether a read placed every span by its own start is the store's to say. No
+        // call is shown, and nothing is said of calls.
+        Assert.Matches(@"\nnote: (the counts by service are exact: |up to \d+ of the spans counted by service may have started outside the window|a part of the window could not be read )", overview);
+        Assert.DoesNotContain("calls from one service to another", overview);
     }
 
     [Fact]
