@@ -1498,7 +1498,7 @@ public sealed class TraceHotTierWindowTests : IDisposable
 
                 var floor  = new SpanScanFloor();
                 var actual = engine.SearchSpansAsync(From, pageTo, f.Service, f.Name, f.Status, f.MinDur, f.MaxDur,
-                                                     f.Http, f.Limit, null, floor).ToBlockingEnumerable().ToList();
+                                                     f.Http, f.Limit, null, scanFloor: floor).ToBlockingEnumerable().ToList();
                 var (kept, evicted) = ReferenceHotPass(unflushed, s => QlMatch(s, f, fromNano, toNano), f.Limit);
 
                 string where = $"{state}, {f}, page {page}";

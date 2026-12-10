@@ -52,6 +52,13 @@ public sealed class SearchHints
     public short?           HttpStatusCode   { get; set; }
     /// <summary>Necessary attribute conditions (AND-chain only) — drive per-block bloom skip.</summary>
     public List<AttrHint>?  AttrHints        { get; set; }
+
+    /// <summary>
+    /// Only root spans can match (<c>nestedSetParent &lt; 0</c> in the AND-chain): the scan steps over
+    /// every other span by its parent id, before its name and service are read, and its limit is
+    /// spent on roots alone.
+    /// </summary>
+    public bool             RootOnly         { get; set; }
 }
 
 /// <summary>
@@ -147,6 +154,21 @@ public static partial class TraceQLExecutor
             case AttributePresencePredicate presence when presence.Present:
                 (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(presence.Key, null));
                 break;
+
+            // A ROOT TEST IN THE AND-CHAIN: no span with a parent can match, so the scan need not
+            // hand one over. The other half — `nestedSetParent >= 0` — is no hint: almost every span
+            // has a parent, and the scan has nothing cheaper to skip by.
+            case RootSpanPredicate { Root: true }:
+                h.RootOnly = true;
+                break;
+
+            // A regular expression on an attribute answers unknown — never true — where the key is
+            // absent, under =~ and !~ alike, so it requires the key as every attribute comparison
+            // does. Only the key: what a pattern matches cannot be looked up in a bloom of values.
+            // On the name or the service it gives nothing — a pattern is no service to look up.
+            case RegexPredicate { Target: RegexTarget.Attribute } regex:
+                (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(regex.Key!, null));
+                break;
         }
     }
 
@@ -177,6 +199,9 @@ public static partial class TraceQLExecutor
     /// produce a page far short of <paramref name="limit"/> with plenty more matching traces
     /// deeper in the window.</para>
     /// </summary>
+    /// <exception cref="TraceQLException">A regular expression of the query ran past its clock on one
+    /// value, or the page's matches past its <see cref="TraceQLMatchBudget"/> — a budget of the page's
+    /// own; a caller running one query over several pages hands each page's evaluator the same one.</exception>
     public static Task<TraceQueryPage> ExecuteAsync(
         ITraceProvider  provider,
         SpanPredicate   predicate,
@@ -240,6 +265,7 @@ public static partial class TraceQLExecutor
             httpStatusCode   : hints.HttpStatusCode,
             limit            : spanLimit,
             attrHints        : hints.AttrHints,
+            rootOnly         : hints.RootOnly,
             scanFloor        : scanFloor,
             ct               : ct))
             spans.Add(s);
@@ -255,6 +281,10 @@ public static partial class TraceQLExecutor
         var traces = new Dictionary<TraceId, List<SpanRecord>>(capacity: spans.Count / 4);
         foreach (var s in spans)
         {
+            // A CLIENT THAT HAS GONE, asked at every span: the scan is over by now, so nothing else
+            // asks, and ten thousand matches each inside its clock are minutes of a pooled thread.
+            ct.ThrowIfCancellationRequested();
+
             // ONLY TRUE SELECTS. Evaluate is three-valued (issue #74): null means the span could
             // not answer — the field the query asks about is not on it — and an unanswered question
             // is not a match. Writing this as `!Evaluate(s)` would not compile against bool? and

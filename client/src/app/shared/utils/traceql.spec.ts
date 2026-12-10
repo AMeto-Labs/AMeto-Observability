@@ -1,6 +1,18 @@
-import { describe, it, expect } from 'vitest';
+import { Component, provideZonelessChangeDetection } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { describe, it, expect, afterEach } from 'vitest';
 
-import { TRACEQL_KEYS, TraceFilterFields, nameCondition, tqlString, traceqlFromFilters } from './traceql';
+import { SuggestInputDirective } from '../suggest/suggest-input.directive';
+import { TRACEQL_KEYS, TRACEQL_TOKENS, TraceFilterFields, nameCondition, tqlString, traceqlFromFilters } from './traceql';
+
+/** A TraceQL field with the Ctrl+Space popup, as the Traces page and a trace rule's editor have it. */
+@Component({
+  imports: [SuggestInputDirective],
+  template: `<input [appSuggestInput]="tokens" />`,
+})
+class TraceqlField {
+  readonly tokens = TRACEQL_TOKENS as string[];
+}
 
 const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
 
@@ -68,6 +80,41 @@ describe('a Traces filter as TraceQL', () => {
     expect(TRACEQL_KEYS.slice(0, 4)).toEqual(['service', 'name', 'kind', 'status']);
     expect(TRACEQL_KEYS).toContain('.http.route');
     expect(TRACEQL_KEYS).not.toContain('duration');
+    // The root test is a condition on a span, not a value it carries: nothing to split by.
+    expect(TRACEQL_KEYS).not.toContain('nestedSetParent');
     expect(TRACEQL_KEYS.every(k => !['error', '&&', 'ms'].includes(k))).toBe(true);
+  });
+});
+
+/**
+ * The TraceQL vocabulary as the Ctrl+Space popup offers it. The popup completes the word under the
+ * caret; an operator is no word, so it is offered only with nothing typed, among the first
+ * candidates the popup shows — the regular-expression pair as much as `=`.
+ */
+describe('the TraceQL vocabulary in the Ctrl+Space popup', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  /** The candidates the popup shows with the caret at the end of `text`. */
+  async function offered(text: string): Promise<string[]> {
+    TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection()] });
+    const fixture = TestBed.createComponent(TraceqlField);
+    fixture.detectChanges();
+    const input = (fixture.nativeElement as HTMLElement).querySelector('input')!;
+    input.value = text;
+    input.setSelectionRange(text.length, text.length);
+    input.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
+    await fixture.whenStable();
+    fixture.detectChanges();
+    return [...(fixture.nativeElement as HTMLElement).querySelectorAll('.suggest-item')].map(i => i.textContent!.trim());
+  }
+
+  it('offers every operator with nothing typed, =~ and !~ among them', async () => {
+    const shown = await offered('{ name ');
+    for (const op of ['=', '!=', '=~', '!~', '<', '<=', '>', '>=', '&&', '||'])
+      expect(shown).toContain(op);
+  });
+
+  it('completes the root test from its first letters', async () => {
+    expect(await offered('{ nes')).toEqual(['nestedSetParent']);
   });
 });

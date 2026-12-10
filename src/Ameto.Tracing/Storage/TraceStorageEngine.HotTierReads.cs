@@ -28,9 +28,10 @@ public sealed partial class TraceStorageEngine
         private readonly short?          _httpStatusCode;
         private readonly long?           _minDurationNanos;
         private readonly long?           _maxDurationNanos;
+        private readonly bool            _rootOnly;
 
         public SpanMatch(long fromNano, long toNano, string? serviceName, string? spanName, SpanStatusCode? status,
-                         short? httpStatusCode, long? minDurationNanos, long? maxDurationNanos)
+                         short? httpStatusCode, long? minDurationNanos, long? maxDurationNanos, bool rootOnly = false)
         {
             FromNano          = fromNano;
             ToNano            = toNano;
@@ -40,11 +41,13 @@ public sealed partial class TraceStorageEngine
             _httpStatusCode   = httpStatusCode;
             _minDurationNanos = minDurationNanos;
             _maxDurationNanos = maxDurationNanos;
+            _rootOnly         = rootOnly;
         }
 
         public bool Matches(SpanRecord s) =>
             s.StartTimeUnixNano >= FromNano &&
             s.StartTimeUnixNano <= ToNano   &&
+            (!_rootOnly || s.ParentSpanId.IsEmpty) &&
             (_serviceName      is null || s.ServiceName.Equals(_serviceName, StringComparison.OrdinalIgnoreCase)) &&
             (_spanName         is null || s.Name.Contains(_spanName, StringComparison.OrdinalIgnoreCase)) &&
             (_status           is null || s.Status == _status.Value) &&
