@@ -8,6 +8,7 @@ using Ameto.Core;
 using Ameto.Ingestion;
 using Ameto.Metrics;
 using Ameto.Otel;
+using Ameto.Testing;
 using Google.Protobuf;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -68,6 +69,11 @@ public sealed class OtlpMetricPointBudgetTests : IClassFixture<OtlpMetricPointBu
 
     // ── The counts ────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// The counts are read in up to five windows (<see cref="AllocationWindows"/>). One window read 7 256 B in
+    /// #194's Windows CI. That is as much as a collection's suspension moves the thread's count with nothing
+    /// allocated.
+    /// </summary>
     [Fact]
     public void The_counts_allocate_nothing_and_count_every_point()
     {
@@ -76,14 +82,16 @@ public sealed class OtlpMetricPointBudgetTests : IClassFixture<OtlpMetricPointBu
         Assert.Equal(200_000, OtlpMetricPointBudget.CountProto(proto));         // warm
         Assert.Equal(200_000, OtlpMetricPointBudget.CountJson(json));
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        int  p = OtlpMetricPointBudget.CountProto(proto);
-        int  j = OtlpMetricPointBudget.CountJson(json);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        int p = 0, j = 0;
+        var counting = AllocationWindows.Measure(below: 1024, _ =>
+        {
+            p = OtlpMetricPointBudget.CountProto(proto);
+            j = OtlpMetricPointBudget.CountJson(json);
+        });
 
         Assert.Equal(200_000, p);
         Assert.Equal(200_000, j);
-        Assert.True(allocated < 1024, $"counting 400 000 points allocated {allocated:N0} B");
+        Assert.True(counting.Fewest < 1024, $"counting 400 000 points allocated on the heap in every window: {counting}");
     }
 
     /// <summary>Every point the parsers build is counted: gauges, sums and histograms, across resources and scopes.</summary>
@@ -423,7 +431,8 @@ public sealed class OtlpMetricPointBudgetTests : IClassFixture<OtlpMetricPointBu
     /// ONE POINT OF 8 300 001 PACKED BUCKETS IS 413, AND NEVER PARSED. An 8.3 MB body inside the byte
     /// limit, counted as one point, allocated 200 MB to parse and kept a 66 MB array; two of them at
     /// once, about 8 KB each as gzip uploads, would have passed the 512 MB stand's heap. Weighed, it is
-    /// refused by a walk that allocates nothing, over HTTP and over gRPC.
+    /// refused by a walk that allocates nothing, over HTTP and over gRPC. The walk is read in up to five
+    /// windows, as the counts are (<see cref="AllocationWindows"/>).
     /// </summary>
     [Fact]
     public async Task One_point_of_8_300_001_packed_buckets_is_refused_by_a_walk_that_allocates_nothing()
@@ -432,11 +441,10 @@ public sealed class OtlpMetricPointBudgetTests : IClassFixture<OtlpMetricPointBu
         Assert.True(body.Length < 8 * 1024 * 1024, "setup: inside the byte limit");
 
         OtlpMetricPointBudget.WeighProto(body);                                // warm
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        var weight  = OtlpMetricPointBudget.WeighProto(body);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        OtlpMetricPointBudget.Weight weight = default;
+        var weighing = AllocationWindows.Measure(below: 1024, _ => weight = OtlpMetricPointBudget.WeighProto(body));
         Assert.Equal(8_300_001, weight.Buckets);
-        Assert.True(allocated < 1024, $"weighing allocated {allocated:N0} B");
+        Assert.True(weighing.Fewest < 1024, $"weighing allocated on the heap in every window: {weighing}");
 
         using var refused = await PostAsync(body, protobuf: true);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
