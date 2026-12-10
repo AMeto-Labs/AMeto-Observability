@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Xunit.Abstractions;
@@ -575,11 +576,15 @@ public sealed class TraceAggregateLockTests : IDisposable
         engine._aggregateMemoTicks = 0;
         await engine.GetAggregateStatsAsync(From, To);                              // warm
 
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows). The pass
+        // makes small allocations of its own (1 760-1 936 B measured), so a collection's suspension
+        // can move any of its windows, by up to 14 240 B measured (#196). The bound leaves ~14 450 B
+        // above the pass: less than two 8 KB quanta, too little for one window.
+        IReadOnlyList<ServiceSegmentStats> stats = [];
 #pragma warning disable xUnit1031 // synchronous ON PURPOSE: the per-thread counter must see the whole call
-        long a0 = GC.GetAllocatedBytesForCurrentThread();
-        var stats = engine.GetAggregateStatsAsync(From, To).GetAwaiter().GetResult();
+        var passes = AllocationWindows.Measure(below: 16 * 1024,
+            _ => stats = engine.GetAggregateStatsAsync(From, To).GetAwaiter().GetResult());
 #pragma warning restore xUnit1031
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
 
         Assert.Equal(10_000, SpanTotal(stats));
 
@@ -589,6 +594,6 @@ public sealed class TraceAggregateLockTests : IDisposable
         var got = new uint[HistogramBuckets.Count];
         foreach (var s in stats) for (int i = 0; i < got.Length; i++) got[i] += s.Buckets[i];
         Assert.Equal(want, got);
-        Assert.True(allocated < 16 * 1024, $"the stats pass allocated {allocated:N0} B over 10 000 spans");
+        Assert.True(passes.Fewest < 16 * 1024, $"the stats pass allocated {passes} over 10 000 spans");
     }
 }

@@ -48,18 +48,22 @@ public sealed class FlushSortSplitProbe
         // ONE WINDOW, WITH A COLLECTION JUST BEFORE IT. This window cannot be read again. After it
         // the pool is warm, so a sort key rented on the identity path would show in no later window,
         // and the fewest of several (AllocationWindows) would hide it. A collection's suspension
-        // inside a window moves this thread's count by what is left of its allocation quantum: up to
-        // 8 KB, twice the room the bound leaves. Right after a collection nothing is left. The
-        // identity path makes no small allocation that would take another quantum: its one
-        // allocation is the order, on the large object heap. Measured on windows of this shape (an
-        // int[200 000] and 4 ms, nothing small) beside ten allocating threads and a collection every
-        // 20-100 ms:
+        // inside a window can move this thread's count by up to 8 KB, twice the room the bound
+        // leaves: that is measured. Why it moves is a reading, NOT MEASURED (AllocationWindows): the
+        // rest of the thread's 8 KB allocation quantum, counted when a collection takes it back, and
+        // nothing left to count right after a collection. The identity path makes no small
+        // allocation: its one allocation is the order, on the large object heap. Measured on windows
+        // of this shape (an int[200 000] and 4 ms, nothing small) beside ten allocating threads and a
+        // collection every 20-100 ms:
         //   - with GC.Collect(0) just before them, none of 3 000 moved, though 2 122 had a
         //     suspension in them;
-        //   - without it, 379 moved, by 6 192-8 112 B;
-        //   - with a 64 B allocation in each window, 854 of 3 000 moved even after the collection.
+        //   - with a full GC.Collect() just before them, 2 of 3 000 moved, by 6 192 B;
+        //   - with no collection before them, 379 moved, by 6 192-8 112 B;
+        //   - with a 64 B allocation in each window, 854 of 3 000 moved even after GC.Collect(0).
         // So the identity path must stay free of small allocations, or this window can move again.
-        // A gen0 collection, because the array pool is trimmed after a gen2 one.
+        // A gen0 collection, not a full one: after GC.Collect(0) no window moved, after a full one
+        // two did. A full one would also run the shared array pool's trim, which the tests after
+        // this one rent from.
         GC.Collect(0);
         long coldBefore = GC.GetAllocatedBytesForCurrentThread();
         int[] coldOrder = SegmentWriter.ComputeSortOrder(arrived);
