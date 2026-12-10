@@ -423,14 +423,14 @@ public sealed partial class TraceStorageEngine
           + "describes, though the sidecar passes every check it carries: the segment file has changed since its "
           + "sidecar was written, and is probably damaged. That block is counted whole from the sidecar and said, "
           + "and a window whose edge cuts it reported as unreadable, until the segment is merged or expires — by "
-          + "each read that decompresses the block: one that has spent its budget of 16 cut blocks counts it whole "
-          + "without decompressing it, as it counts every cut block past that budget, and does not call the window "
-          + "unreadable for it. The "
+          + "each read that decompresses the block: one that has spent its budget of {Budget} cut blocks counts it "
+          + "whole without decompressing it, as it counts every cut block past that budget, and does not call the "
+          + "window unreadable for it. The "
           + "sidecar is kept and never rebuilt from this segment: a rebuild would describe the changed spans and "
           + "count them as exact. Until segment blocks carry a checksum of their own, a merge of this segment "
           + "carries its spans as they now read into the new segment, whose new sidecar describes them. Said once "
           + "per process",
-            seg.FilePath);
+            seg.FilePath, StatsSidecar.MaxCutBlocksPerRead);
     }
 
     /// <summary>The temp a rebuild writes the new sidecar of <paramref name="trcPath"/> to, swept at startup like every other temp.</summary>

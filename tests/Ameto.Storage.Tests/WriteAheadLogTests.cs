@@ -601,6 +601,11 @@ public sealed class WriteAheadLogTests
     /// kept the largest exception its thread ever wrote — megabytes on each writer thread, for the life of
     /// the thread. There is no scratch any more: the exception arrives as bytes and is copied into the
     /// entry once, whatever its size, and comes back from the log byte for byte.
+    /// <para>The log has room for both entries (#193), so the append measured maps nothing. Opened at 1 MB,
+    /// the first append grew it to about 4 MB and the measured one to about 8 MB — a new mapping, its view
+    /// and their handles, 216–344 B on the heap here and once 2 088 B in a full run, which failed the
+    /// threshold — probably the growth rather than the append: that reading was not seen again. Without
+    /// growth the append measured 0 B in 25 runs of 25.</para>
     /// </summary>
     [Fact]
     public void A_large_exception_is_copied_into_its_entry_once_with_no_scratch()
@@ -610,12 +615,15 @@ public sealed class WriteAheadLogTests
         byte[] exc   = new ExceptionInfo { Type = "System.Exception", Message = "boom", StackTrace = stack }.ToBytes();
         try
         {
-            using (var wal = WriteAheadLog.Open(path, new NodeId(3), new SegmentId(42UL), initialCapacity: 1024 * 1024))
+            using (var wal = WriteAheadLog.Open(path, new NodeId(3), new SegmentId(42UL), initialCapacity: 16 * 1024 * 1024))
             {
-                wal.Append(1_000, LogLevel.Error, 0, "failed {n}", [1], exc);   // the mapping grows: not counted below
+                int maps = 0;
+                wal.MapHookForTest = _ => maps++;
+                wal.Append(1_000, LogLevel.Error, 0, "failed {n}", [1], exc);   // the first append's first-time costs: not counted below
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 wal.Append(2_000, LogLevel.Error, 0, "failed {n}", [2], exc);
                 long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(0, maps);                                          // neither append grew the mapping: the append is what was counted
                 Assert.True(allocated < 1024, $"appending a 4 MB exception allocated {allocated:N0} B on the heap");
             }
 

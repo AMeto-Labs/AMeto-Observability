@@ -228,9 +228,15 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
         // test left running. CI's Windows runner read one block as about -13.8 MB that way, and the
         // floors below, held to a quarter of it, failed as a pool that had moved. A reading of zero
         // or less is no measurement, so it is taken once more; a second is INCONCLUSIVE in words
-        // about the yardstick (Yardstick) — never a verdict on the reader, and never about a floor.
-        long materialised = Yardstick("the whole file", wholeFileProbe, _out.WriteLine);
-        long oneBlock     = Yardstick("one block", oneBlockProbe, _out.WriteLine);
+        // about the yardsticks (Yardsticks) — never a verdict on the reader, and never about a floor.
+        //
+        // …AND WHEN THE TWO DISAGREE (#193). A heap that shrinks by a little less than the probe holds
+        // leaves a small yardstick of some size, and the bounds below — half a block above the floor,
+        // a quarter of the whole file — then fail as a verdict on the reader. The two measure the same
+        // decoded spans, one block's and the whole file's, so each checks the other: one block is a
+        // BlockSize-th share of the whole file's Spans, and a pair outside the band YardstickBand names
+        // is taken as one of no size is.
+        (long materialised, long oneBlock) = Yardsticks(wholeFileProbe, oneBlockProbe, _out.WriteLine);
 
         // THE FLOOR, MEASURED, NOT ASSUMED (#89). Every trace read goes through pooled buffers — the
         // trace index's two (2 MB and 512 KB buckets for this file) and the block's — and whether
@@ -345,61 +351,139 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
     }
 
     /// <summary>
-    /// A yardstick of live bytes, taken again when it is no size (#190 round 2, item 7). A reading
-    /// of zero or less says the heap shrank under the probe by more than it held — not what holding
-    /// <paramref name="what"/>'s decoded spans costs — so it is measured once more; two in a row
-    /// fail as INCONCLUSIVE, in words about the yardstick and not about a floor.
+    /// How far one block's yardstick may stand from its share of the whole file's and still be taken
+    /// (#193): <see cref="YardstickRatio"/> between these, both included. Measured on this machine (Debug,
+    /// 84 % memory load, three runs, 2026-12-10): one block 2.64–2.65 MB against a share of 2.59 MB — the
+    /// whole file 31.62 MB × 4 096 / 50 000 — 1.02 times; on the box #89 was reported from (the shape
+    /// assertion's comment), 2.38–2.56 MB against 2.59 MB, 0.92–0.99 times. Both hold the same decoded
+    /// records, so little but a list's own overhead parts them.
+    /// <para><b>THE LOWER EDGE, AND A YARDSTICK TOO SMALL.</b> A heap that shrinks under a probe by a little
+    /// less than it holds puts its yardstick far outside: the bounds fail as a verdict on the reader only
+    /// with one block read at an eighth of itself or less (an honest walk sits up to 0.06 blocks above its
+    /// floor: 0.12 of a block against half of what was read) or the whole file at a third (an honest peak
+    /// is 8.5 % of it, against a quarter) — a ratio of 0.12 or of 3. Half leaves the honest pairs room of
+    /// almost half below them.</para>
+    /// <para><b>THE UPPER EDGE, AND A YARDSTICK TOO BIG (#194 round 2).</b> One block read too big lets the
+    /// defect through: the shape assertion allows half a block above the floor, and #89's defect sits
+    /// 0.80–0.86 blocks above it, so one block read 1.6–1.72 times its size passes it. Read too big alone,
+    /// that is a ratio 1.6 times the honest one at the least — 1.47 at #89's 0.92. Read too big by the same
+    /// bytes as the whole file — the pool's buffers, 1.6–3.1 MB, counted in both readings — it is less,
+    /// for the bytes add to the whole file too: <c>2d·h / (1 + (2d − 1)·h·BlockSize/Spans)</c> for the
+    /// defect <c>d</c> blocks above its floor and the honest ratio <c>h</c>, 1.41 at the least (d 0.80,
+    /// h 0.92: 0.6 of a block more in each; 1.6 MB more on #89's box reads 1.46, and lets a defect of up to
+    /// 0.83 through). Twice let all of that through, and 1.5 the lower part of it. So the edge sits below
+    /// 1.41: 1.3. The honest pairs keep room under it, about a sixth at the highest yet seen: 38 more runs
+    /// here (78 % memory load, 2026-12-10) read 0.998–1.003 and once 1.111, one block 0.26 MB heavier —
+    /// a pooled buffer counted in it, probably. A whole file read at a third, at 3, is past it as it was.</para>
     /// </summary>
-    internal static long Yardstick(string what, Func<long> probe, Action<string> log)
-    {
-        long first = probe();
-        if (first > 0) return first;
-        log($"{what}: {first / 1048576.0:N2} MB held — no size, the heap shrank under the probe; measured once more");
+    internal const double YardstickBandLow = 0.5, YardstickBandHigh = 1.3;
 
-        long second = probe();
-        Assert.True(second > 0,
-            $"INCONCLUSIVE — not a verdict on the trace reader: twice, holding {what}'s decoded spans read as "
-          + $"{first / 1048576.0:N2} MB and then {second / 1048576.0:N2} MB of live heap, which is no size at all. "
-          + "The yardstick this test's bounds are drawn against could not be taken: the heap shrank under the "
-          + "probe by more than it held — memory released elsewhere in this process while it measured "
-          + "(ArrayPool.Shared trimming its buffers after a full collection, as it does under memory pressure, "
-          + "or work an earlier test left running). Re-run on a machine that is not at the edge of its memory.");
-        return second;
+    /// <summary>
+    /// One block's yardstick over its share of the whole file's — <c>block ÷ (whole × BlockSize ÷ Spans)</c>,
+    /// about 1 — or NaN when either is no size (#193): a pair of shrunk heaps can stand in proportion.
+    /// </summary>
+    internal static double YardstickRatio(long whole, long block) =>
+        whole > 0 && block > 0
+            ? block * (double)TraceLookupSegmentFixture.Spans / (whole * (double)TraceLookupSegmentFixture.BlockSize)
+            : double.NaN;
+
+    /// <summary>Whether a pair of yardsticks is taken: both of some size, and in the band.</summary>
+    internal static bool YardsticksAgree(long whole, long block) =>
+        YardstickRatio(whole, block) is >= YardstickBandLow and <= YardstickBandHigh;
+
+    /// <summary>
+    /// The two yardsticks of live bytes — holding the whole file's decoded spans, and one block's — each
+    /// checked against the other (#190 round 2, item 7; #193). A reading of zero or less says the heap
+    /// shrank under the probe by more than it held, and a pair out of the band
+    /// (<see cref="YardstickBandLow"/>–<see cref="YardstickBandHigh"/>) that it shrank by about what it held
+    /// — neither what holding those spans costs — so both are measured once more; two pairs in a row that
+    /// are not taken fail as INCONCLUSIVE, in words about the yardsticks and not about a floor.
+    /// </summary>
+    internal static (long Whole, long Block) Yardsticks(Func<long> wholeProbe, Func<long> blockProbe, Action<string> log)
+    {
+        long whole = wholeProbe(), block = blockProbe();
+        if (YardsticksAgree(whole, block)) return (whole, block);
+        log($"the whole file {whole / 1048576.0:N2} MB held, one block {block / 1048576.0:N2} MB — {Disagreement(whole, block)}; "
+          + "both measured once more");
+
+        long whole2 = wholeProbe(), block2 = blockProbe();
+        Assert.True(YardsticksAgree(whole2, block2),
+            $"INCONCLUSIVE — not a verdict on the trace reader: twice, the yardsticks this test's bounds are drawn "
+          + $"against could not be taken. Holding the whole file's decoded spans read as {whole / 1048576.0:N2} MB and "
+          + $"then {whole2 / 1048576.0:N2} MB of live heap, holding one block's as {block / 1048576.0:N2} MB and then "
+          + $"{block2 / 1048576.0:N2} MB: {Disagreement(whole, block)}, and then {Disagreement(whole2, block2)}. The "
+          + "heap shrank under a probe by about what it held, or by more — memory released elsewhere in this process "
+          + "while it measured (ArrayPool.Shared trimming its buffers after a full collection, as it does under memory "
+          + "pressure, or work an earlier test left running). Re-run on a machine that is not at the edge of its memory.");
+        return (whole2, block2);
+
+        static string Disagreement(long whole, long block) =>
+            whole <= 0 || block <= 0
+                ? "no size, the heap shrank under the probe"
+                : $"one block {YardstickRatio(whole, block):N2} times its share of the whole file "
+                + $"({TraceLookupSegmentFixture.BlockSize:N0} of its {TraceLookupSegmentFixture.Spans:N0} spans), "
+                + $"outside {YardstickBandLow:N1}–{YardstickBandHigh:N1}";
     }
 
     // ── The yardsticks, through the seam ──────────────────────────────────────
 
     [Fact]
-    public void A_yardstick_of_no_size_is_measured_once_more_and_twice_is_inconclusive_about_itself()
+    public void Yardsticks_of_no_size_or_out_of_proportion_are_measured_once_more_and_twice_are_inconclusive_about_themselves()
     {
-        // SCRIPTED READINGS, NO MEMORY PRESSURE (#190 round 2, item 7): the rule is pinned without
+        // SCRIPTED READINGS, NO MEMORY PRESSURE (#190 round 2, item 7; #193): the rule is pinned without
         // having to shrink a heap under a probe.
+        const long Whole = 33_000_000;
+        const long Share = Whole / TraceLookupSegmentFixture.Spans * TraceLookupSegmentFixture.BlockSize;   // 2 703 360, exact
         var log = new List<string>();
 
-        // A size is the yardstick at once: one reading, nothing said.
-        var readings = new Queue<long>(new long[] { 2_500_000 });
-        Assert.Equal(2_500_000, Yardstick("one block", readings.Dequeue, log.Add));
-        Assert.Empty(readings);
-        Assert.Empty(log);
-
-        // Zero, or less — as CI read it — is measured once more, and the second reading is the yardstick.
-        foreach (long none in new long[] { 0, -14_428_160 })
+        // A pair in proportion is taken at once: one reading each, nothing said — the band's edges in it.
+        foreach (long block in new[] { 2_700_000, Share / 2, Share * 13 / 10 })
         {
-            log.Clear();
-            readings = new Queue<long>(new long[] { none, 2_400_000 });
-            Assert.Equal(2_400_000, Yardstick("one block", readings.Dequeue, log.Add));
-            Assert.Empty(readings);
-            Assert.Contains("measured once more", Assert.Single(log));
+            Assert.Equal((Whole, block), Run(Whole, block));
+            Assert.Empty(log);
         }
 
-        // Twice no size: INCONCLUSIVE, about the yardstick and both its readings — not about a floor.
-        readings = new Queue<long>(new long[] { -14_428_160, 0 });
-        var ex = Assert.Throws<Xunit.Sdk.TrueException>(() => Yardstick("one block", readings.Dequeue, log.Add));
+        // Out of the band, or of no size — as CI read one block — both are measured once more, and the
+        // second pair is the yardsticks.
+        foreach (var (whole, block, said) in new (long, long, string)[]
+        {
+            (Whole,       Share / 2 - 1,   "outside"),         // one block just under half its share
+            (Whole,       Share * 13 / 10 + 1, "outside"),     // just over 1.3 times
+            (34_600_000,  4_150_000,       "outside"),         // #89's box, 1.6 MB of the pool in both: 1.46, the defect through
+            (10_000_000,  2_700_000,       "outside"),         // the whole file shrank by two thirds
+            (Whole,       1_000_000,       "outside"),         // one block by more than half
+            (0,           2_700_000,       "no size"),
+            (Whole,       -14_428_160,     "no size"),
+            (-31_000_000, -2_540_000,      "no size"),         // two of no size, in proportion: no yardsticks
+        })
+        {
+            log.Clear();
+            Assert.Equal((Whole, 2_650_000L), Run(whole, block, Whole, 2_650_000));
+            Assert.Contains(said, Assert.Single(log));
+            Assert.Contains("both measured once more", log[0]);
+        }
+
+        // Twice not taken: INCONCLUSIVE, about the yardsticks and all four readings — not about a floor.
+        log.Clear();
+        var ex = Assert.Throws<Xunit.Sdk.TrueException>(() => Run(Whole, 1_000_000, Whole, -14_428_160));
         Assert.StartsWith("INCONCLUSIVE — not a verdict on the trace reader", ex.Message);
-        Assert.Contains($"holding one block's decoded spans read as {-14_428_160 / 1048576.0:N2} MB and then "
-                      + $"{0 / 1048576.0:N2} MB", ex.Message);
-        Assert.Contains("The yardstick", ex.Message);
+        Assert.Contains($"Holding the whole file's decoded spans read as {Whole / 1048576.0:N2} MB and then "
+                      + $"{Whole / 1048576.0:N2} MB of live heap, holding one block's as {1_000_000 / 1048576.0:N2} MB "
+                      + $"and then {-14_428_160 / 1048576.0:N2} MB", ex.Message);
+        Assert.Contains($"one block {YardstickRatio(Whole, 1_000_000):N2} times its share of the whole file", ex.Message);
+        Assert.Contains("and then no size", ex.Message);
+        Assert.Contains("the yardsticks this test's bounds are drawn against could not be taken", ex.Message);
         Assert.DoesNotContain("floor", ex.Message);
+
+        (long, long) Run(params long[] pairs)
+        {
+            var wholes = new Queue<long>(pairs.Where((_, i) => i % 2 == 0));
+            var blocks = new Queue<long>(pairs.Where((_, i) => i % 2 == 1));
+            var taken  = Yardsticks(wholes.Dequeue, blocks.Dequeue, log.Add);
+            Assert.Empty(wholes);                                        // every reading scripted was taken, and no more
+            Assert.Empty(blocks);
+            return taken;
+        }
     }
 
     // The probe's own body runs here, and it asserts an unoptimised build first — so this stands
@@ -411,20 +495,25 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
 #endif
     public async Task The_peak_probe_takes_both_its_yardsticks_by_that_rule()
     {
-        // The probe's own body, its yardsticks scripted (#190 round 2, item 7): each goes through
-        // Yardstick, so two readings of no size end it INCONCLUSIVE about that yardstick — before
-        // the bounds are drawn against it, and in no words about a floor.
-        var whole = await Assert.ThrowsAsync<Xunit.Sdk.TrueException>(
-            () => PeakOfATraceRead(Script(0, -1), Script(2_500_000)));
-        Assert.Contains("holding the whole file's decoded spans read as", whole.Message);
-        Assert.DoesNotContain("floor", whole.Message);
-
-        var block = await Assert.ThrowsAsync<Xunit.Sdk.TrueException>(
-            () => PeakOfATraceRead(Script(33_000_000), Script(-14_428_160, -1)));
-        Assert.Contains("holding one block's decoded spans read as", block.Message);
-        Assert.DoesNotContain("floor", block.Message);
-
-        static Func<long> Script(params long[] readings) => new Queue<long>(readings).Dequeue;
+        // The probe's own body, its yardsticks scripted (#190 round 2, item 7; #193): they go through
+        // Yardsticks, so two pairs not taken — the whole file of no size, one block of no size, or one
+        // block a sixth of its share, small and of some size: what the rule before #193 took — end it
+        // INCONCLUSIVE about the yardsticks, before the bounds are drawn against them, and in no words
+        // about a floor.
+        foreach (var (wholes, blocks, said) in new (long[], long[], string)[]
+        {
+            ([0, -1],                     [2_500_000, 2_500_000], "no size"),
+            ([33_000_000, 33_000_000],    [-14_428_160, -1],      "no size"),
+            ([33_000_000, 33_000_000],    [400_000, 500_000],     "times its share of the whole file"),
+        })
+        {
+            var ex = await Assert.ThrowsAsync<Xunit.Sdk.TrueException>(
+                () => PeakOfATraceRead(new Queue<long>(wholes).Dequeue, new Queue<long>(blocks).Dequeue));
+            Assert.StartsWith("INCONCLUSIVE — not a verdict on the trace reader", ex.Message);
+            Assert.Contains("the yardsticks this test's bounds are drawn against could not be taken", ex.Message);
+            Assert.Contains(said, ex.Message);
+            Assert.DoesNotContain("floor", ex.Message);
+        }
     }
 
     [Fact]

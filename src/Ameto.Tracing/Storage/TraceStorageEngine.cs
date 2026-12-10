@@ -201,7 +201,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// settled as damaged or gone. Reads report each as unreadable all the same (<see cref="_unreadable"/>,
     /// <see cref="_coldTierIncomplete"/>, <see cref="_vanished"/>), but the load has reached what the disk
     /// holds: no restart of this build reads a newer segment; one damaged at startup is deleted or kept
-    /// unread by every start; one gone is not there for a restart to find. A damaged file a retry settled
+    /// unread by every start; one gone is not there for a restart to find — save a link whose target is
+    /// gone, which the next start finds and defers, and two looks settle again unless its target is back
+    /// (#194 round 2). A damaged file a retry settled
     /// is the one a restart may yet read — if whatever was writing it went on after two looks agreed —
     /// and its window is reported unreadable until then by every read that has a word for it: the trace
     /// list, the span search, the window statistics — and so by the trace alert rules, which read the
@@ -2298,8 +2300,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// throws <see cref="InvalidDataException"/> on a segment holding a block over 64 MB — a file
     /// this engine could have written — so that one really is about the file, and really is
     /// permanent until someone rewrites it.</para>
+    ///
+    /// <para>WHAT COMES NEXT IS THE CALLER'S TO SAY (#194 round 3). A request leaves the segment in its
+    /// snapshot, and the next request reads it again; the startup scan (<paramref name="byTheScan"/>) holds it
+    /// in no snapshot — it tries the file again at once and defers what those tries leave unread
+    /// (<see cref="ScanColdSegments"/>). The scan said a request's words, and since #194 round 2 it says them
+    /// at every start of a link whose target is gone.</para>
     /// </summary>
-    private ColdReadFault ClassifyReadFailure(Exception ex, string what, string filePath)
+    private ColdReadFault ClassifyReadFailure(Exception ex, string what, string filePath, bool byTheScan = false)
     {
         bool content = FileBounds.DescribesContent(ex);
 
@@ -2309,9 +2317,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             return ColdReadFault.Corrupt;
         }
 
-        _logger.LogWarning(ex,
-            "{What}: segment {File} could not be read right now — treated as transient, the segment " +
-            "stays in the snapshot and the next request retries it", what, filePath);
+        if (byTheScan)
+            _logger.LogWarning(ex,
+                "{What}: segment {File} could not be read right now — treated as transient: the startup scan " +
+                "tries it again at once, and a file those tries leave unread — not found gone, damaged or in a " +
+                "newer format — is deferred and tried again in the background", what, filePath);
+        else
+            _logger.LogWarning(ex,
+                "{What}: segment {File} could not be read right now — treated as transient, the segment " +
+                "stays in the snapshot and the next request retries it", what, filePath);
         return ColdReadFault.Transient;
     }
 
@@ -3206,7 +3220,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 loaded.Add(info);
                 NoteSuspectHeaderRange(info);
             }
-            catch (FileNotFoundException)
+            catch (FileNotFoundException) when (FileLook.Of(file) == FilePresence.Gone)
             {
                 // GONE IS NOT BUSY. Between EnumerateFiles above and ReadSegmentInfo here, a
                 // compaction can publish its merged output and unlink the sources — the ordinary
@@ -3223,6 +3237,20 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // and the store read Available over none of it: the #94 hazard. It falls to the
                 // catch below instead — retried, and the store Degraded if it stays gone — which is
                 // the reading MeetMissingSegmentFile gives the same evidence on a request.
+                //
+                // NOR IS A FILE THE FILE SYSTEM STILL SHOWS (#194 round 2): no open finds it, and the path is
+                // there — a link whose target is gone. A handover unlinks its sources, and they are gone by
+                // the look in this filter. Skipped here at Debug, such a link was read as nothing at all: no
+                // window unreadable, the store not Degraded, every trace alert rule counting its window as
+                // whole — while the retry settles the same link with a Warning, its window unreadable, and
+                // says the next start tries it again. It falls to the catch below, as a missing directory
+                // does: retried, then deferred, and the retry's two looks settle it (MeetDeferredLook).
+                //
+                // NOR ONE THE FILE SYSTEM WILL NOT DESCRIBE (#194 round 3). Only a look that finds the path gone
+                // proves a handover: a merge's sources are gone by then (a delete-pending one refuses the open
+                // with access denied, not "not found"). A look refused — a share that did not answer, an access
+                // check — is no verdict, as the retry takes it; skipped here, its window was read as whole while
+                // the file may be there. It falls to the catch below as well, and the retry's looks decide.
                 _logger.LogDebug("Cold segment {File} vanished while loading — retired by the engine", file);
                 continue;
             }
@@ -3232,7 +3260,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 MeetNewerColdSegment(file, ex);
                 continue;
             }
-            catch (Exception ex) when (ClassifyReadFailure(ex, "Cold segment load", file) is not ColdReadFault.Corrupt)
+            catch (Exception ex) when (ClassifyReadFailure(ex, "Cold segment load", file, byTheScan: true) is not ColdReadFault.Corrupt)
             {
                 // Retried first, because most of what lands here clears by itself: an antivirus
                 // scanning a freshly written file, a backup agent's handle, the compactor's own
@@ -3248,8 +3276,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // is damage, and takes the damage path. Raising the flags below for either made the
                 // store Degraded, and every trace alert rule silent, until a restart, over a file
                 // that is not there or not readable by any restart.
-                if (last is FileNotFoundException)
+                if (last is FileNotFoundException && FileLook.Of(file) == FilePresence.Gone)
                 {
+                    // Gone by the file system's word: a link whose target is gone, and a path no look could
+                    // describe, are deferred (above).
                     _logger.LogDebug(last, "Cold segment {File} vanished while it was being retried — retired by the engine", file);
                     continue;
                 }
@@ -3508,7 +3538,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         /// <summary>
         /// The verdicts in a row that found the file there after two opens had found no file
         /// (<see cref="MeetDeferredLook"/>): the file system shows it, and no open finds it. Back to 0 when an
-        /// open finds bytes. From the second, each is a failure. Under <see cref="_deferredGate"/>.
+        /// open finds bytes, whether the file system then describes the file or not (#193). From the second,
+        /// each is a failure. Under <see cref="_deferredGate"/>.
         /// </summary>
         public int    ShownNotFound { get; set; }
         /// <summary>
@@ -3548,6 +3579,32 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             catch (Exception) { return null; }
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is a LINK TO NOTHING (#193): a link whose final target the file system
+    /// says is not there — what a look at a deferred file sees as there, the look reading the link, and no
+    /// open finds, an open following it (<see cref="MeetDeferredLook"/>). False for a path that is no link,
+    /// a target that is there or could not be asked (<see cref="FileLook.Of"/>), and a link that does not
+    /// resolve: a loop of links, or one the file system refuses to follow.
+    /// </summary>
+    internal static bool LinkLeadsNowhere(string path)
+    {
+        try
+        {
+            return new FileInfo(path).ResolveLinkTarget(returnFinalTarget: true) is { } target
+                && FileLook.Of(target.FullName) == FilePresence.Gone;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// <see cref="LinkLeadsNowhere"/>, unless a test says otherwise: a machine that cannot make a file link
+    /// without a privilege — Windows outside Developer Mode — tests the engine's answer to one through this.
+    /// </summary>
+    private Func<string, bool> _linkLeadsNowhere = LinkLeadsNowhere;
+
+    /// <summary>Test seam: what <see cref="_linkLeadsNowhere"/> answers. Never set in production.</summary>
+    internal Func<string, bool> LinkLeadsNowhereForTest { set => _linkLeadsNowhere = value; }
 
     /// <summary>
     /// What one retry pass did: how many deferred segments joined the cold tier, and whether it stopped
@@ -3819,6 +3876,31 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 MeetDeferredLook(d, DeferredLook.NoFile, ex);
                 inARow = 0; answered = true;
             }
+            catch (DirectoryNotFoundException ex) when (FileLook.Of(file) == FilePresence.There && !DataVolumeLooksAbsent())
+            {
+                // NO FILE, BY A PATH THAT LEADS THROUGH A DIRECTORY THAT IS NOT THERE (#194 round 2), from a path
+                // the file system shows: a link whose target's directory, or drive, is gone. Windows answers the
+                // open of such a link with a path not found (ERROR_PATH_NOT_FOUND) — for a target in a directory
+                // that is gone and for one on a drive letter with no drive alike, measured — where Linux says the
+                // file is not found (ENOENT, the link's own directory being there). Failed here, the same link that
+                // Linux settled kept the store Degraded on Windows for the life of the process, every trace alert
+                // rule silent and nothing said above Debug. A look like any that found no file: two of them, the
+                // file system asked again, and the link's own rule (LinkLeadsNowhere) decide.
+                //
+                // ONLY A PATH THE FILE SYSTEM SHOWS ITSELF (#194 round 3). A data directory that is a link — a
+                // junction, a directory link, a mounted folder — whose volume dropped answers the same open with
+                // the same path not found, for every file behind it, and DataVolumeLooksAbsent cannot see that
+                // volume go on Windows: the file system reports on the link, so Directory.Exists says the directory
+                // is there, and the listing behind it throws, which NoSegmentFilesLeft answers "not empty" —
+                // measured. Taken for a look, two of them found the path gone through the link that leads nowhere
+                // and settled every deferred file behind it as gone: the store Available, and nobody read them when
+                // the volume came back. The file system shows the link of the rule above (There); a path through a
+                // directory link that leads nowhere it does not (Gone), nor one it will not describe (Unknown) —
+                // a failure, as any other: tried again on the failure's backoff, the store Degraded until a pass
+                // reads it.
+                MeetDeferredLook(d, DeferredLook.NoFile, ex);
+                inARow = 0; answered = true;
+            }
             catch (NewerSpanFormatException ex)
             {
                 // What the disk holds for this build — kept, its window unreadable — and, as at startup,
@@ -3932,19 +4014,25 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// worst: not twenty, which a second grown wait would have made it.</para>
     ///
     /// <para><b>SHOWN, NOT FOUND.</b> Two opens that found no file are no verdict while the file system
-    /// still shows the file. The first time, it is a file moved out and straight back: looked at twice
-    /// again from the first pause. The second time in a row, it is a file no open finds — a link whose
-    /// target is gone, for one: the look reads the link, an open follows it — and a failure, its pause
-    /// growing to ten minutes across the looks, said once as a Warning; the store stays Degraded until an
-    /// open finds it, or the file system no longer shows it.</para>
+    /// still shows the file — unless it is a link whose target the file system says is gone, which is
+    /// settled as gone (<see cref="LinkLeadsNowhere"/>, #193). The first time, it is a file moved out and
+    /// straight back: looked at twice again from the first pause. The second time in a row, it is a file no
+    /// open finds, and a failure, its pause growing to ten minutes across the looks, said once as a Warning.
+    /// The store stays Degraded until an open finds the file and reads it, finds it in a newer format or
+    /// damaged at two looks; until the file system no longer shows it and two looks settle it as gone; or
+    /// until retention passes the window it claims (<see cref="ExpireDeferredBelow"/>) — never, for a file
+    /// that claims none. Its window is reported unreadable until an open reads it or retention passes the
+    /// window (<see cref="UnreadableRegionLog.Forget"/>), settled or not; once two looks have settled it,
+    /// a restart ends it too.</para>
     ///
     /// <para><b>TWO LOOKS ARE A LIMIT, NOT A PROOF.</b> What they can still mistake: on Linux, a writer
     /// that stalls for ten seconds or more between them — or one that sized the whole file first and
     /// fills it later — settled as damage; and a file moved away for longer than both looks and brought
     /// back only after the second, settled as gone, its catalog entry dropped and its index run deleted.
     /// Either is read by nobody until a restart: the store says Available, the trace list, the span
-    /// search and the window statistics report its window unreadable, and what reads the aggregates,
-    /// which have no word for a short window (<see cref="GetAggregateStatsAsync"/>), counts without it.</para>
+    /// search and the window statistics report its window unreadable, and a trace alert rule over it
+    /// reads it in part and says so. The aggregates (<see cref="GetAggregateStatsAsync"/>) have no word
+    /// for a short window and count without it; nothing in the server reads them since #181 (#193).</para>
     /// </summary>
     private void MeetDeferredLook(DeferredColdSegment d, DeferredLook? look, Exception ex)
     {
@@ -3955,6 +4043,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // first look, it came round every ten seconds for ever for a damaged file whose metadata never
             // reads, the store Degraded all the while. A failure, with the failure's growing pause; what
             // an earlier look saw is forgotten.
+            //
+            // It ENDS A RUN of "shown, not found" (#193): only an open that found bytes gives no look — the
+            // read of a damaged file (DeferredLook.Of) — and a file an open found is no file "no open finds".
+            // Kept, the next verdict that found the file shown and not found counted as the second in a row.
+            lock (_deferredGate) d.ShownNotFound = 0;
             RescheduleDeferred(d, ex);
             return;
         }
@@ -3996,7 +4089,26 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // unread on disk until a restart, its window unreadable and the store Available, its catalog
             // entry kept only by DropCatalogEntryOfGoneFile's own look. There: not settled — a first look
             // again after the first pause, which reads it. Not to be asked: no answer, a failure.
-            switch (FileLook.Of(d.Path))
+            //
+            // A LINK TO NOTHING (#193): the file system shows a link, and an open follows it to a target the
+            // file system says is not there. Its data is not behind the link and does not come back by itself,
+            // so it is settled as gone after the two looks, as before #190 round 2: the store leaves Degraded,
+            // and its catalog entry is kept — DropCatalogEntryOfGoneFile sees the link — for the next start to
+            // try it again. Its window stays reported unreadable until retention passes it, or until a restart
+            // finds the link's target back or the link removed: a start that finds the link still leading
+            // nowhere defers it and settles it again, the store Degraded meanwhile (#194 round 3).
+            // Taken for "shown, not found" (below), it held the store Degraded for the life of the process, and
+            // a file whose name claims no window never expires: every trace alert rule silent until a restart
+            // (_coldScanShort, #183 review 2). A link that does not resolve — a loop, a target the file system
+            // will not describe — is not this case: it stays "shown, not found".
+            //
+            // A LINK INTO A VOLUME NOT MOUNTED IS ONE TOO (#194 round 2): an empty mount point on Linux, a
+            // directory or a drive letter with no drive behind it on Windows — the file system says its target
+            // is not there, and it is settled as a link to nothing. Its data does come back when the volume is
+            // mounted again, but this process does not look for it any more: the next start reads it.
+            var  presence      = FileLook.Of(d.Path);
+            bool linkToNothing = presence == FilePresence.There && _linkLeadsNowhere(d.Path);
+            switch (linkToNothing ? FilePresence.Gone : presence)
             {
                 case FilePresence.There:
                     int  shown;
@@ -4019,26 +4131,51 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                         return;
                     }
 
-                    // SHOWN, AND NOT FOUND, TWICE IN A ROW (#190 round 2): the file system shows the file and
-                    // no open finds it — a link whose target is gone, for one: the look reads the link, an
-                    // open follows it. Taken for a file moved out and straight back every time, it was reset
-                    // to a first look every ten seconds until a restart, the store Degraded and nothing said
-                    // above Debug. A failure, with the failure's growing pause; said once.
+                    // SHOWN, AND NOT FOUND, TWICE IN A ROW (#190 round 2): the file system shows the file, it is
+                    // no link to nothing (above), and no open finds it. Taken for a file moved out and straight
+                    // back every time, it was reset to a first look every ten seconds until a restart, the store
+                    // Degraded and nothing said above Debug. A failure, with the failure's growing pause; said
+                    // once — with what ends what (#193, #194 round 2). The store's Degraded ends when an open
+                    // finds the file and reads it, finds it in a newer format or damaged at two looks; when the
+                    // file system no longer shows it and two looks settle it as gone; or when retention passes
+                    // the window it claims (ExpireDeferredBelow) — never, for one that claims none. Its window
+                    // is reported unreadable until an open reads the file or retention passes the window
+                    // (UnreadableRegionLog.Forget, settled or not); once two looks have settled it, a restart
+                    // ends it too.
                     if (say)
-                        _logger.LogWarning(ex,
-                            "Cold segment {File}, unreadable since startup, is on disk by the file system's word, but "
-                          + "no open finds it: twice in a row, two retries at least ten seconds apart found no file "
-                          + "where the file system shows one — a link whose target is gone, for one. It is tried "
-                          + "again with a pause that doubles up to ten minutes, and its window stays reported "
-                          + "unreadable and the trace store Degraded until an open finds it, or the file system no "
-                          + "longer shows it. Said once per file", d.Path);
+                    {
+                        if (d.Ranged)
+                            _logger.LogWarning(ex,
+                                "Cold segment {File}, unreadable since startup, is on disk by the file system's word, "
+                              + "but no open finds it: twice in a row, two retries at least ten seconds apart found no "
+                              + "file where the file system shows one, and it is not a link whose target is gone (such "
+                              + "a link is settled as gone). It is tried again with a pause that doubles up to ten "
+                              + "minutes. The trace store stays Degraded until an open finds the file and reads it, finds "
+                              + "it in a newer format or damaged at two looks; until the file system no longer shows it "
+                              + "and two looks settle it as gone; or until retention passes the window recorded for it "
+                              + "at startup, [{MinNano}, {MaxNano}]. That window is reported unreadable until an open "
+                              + "reads the file or retention passes it — or, once two looks have settled the file, "
+                              + "until the service restarts. Said once per file", d.Path, d.ClaimMinNano, d.ClaimMaxNano);
+                        else
+                            _logger.LogWarning(ex,
+                                "Cold segment {File}, unreadable since startup, is on disk by the file system's word, "
+                              + "but no open finds it: twice in a row, two retries at least ten seconds apart found no "
+                              + "file where the file system shows one, and it is not a link whose target is gone (such "
+                              + "a link is settled as gone). It is tried again with a pause that doubles up to ten "
+                              + "minutes. The trace store stays Degraded until an open finds the file and reads it, finds "
+                              + "it in a newer format or damaged at two looks, or until the file system no longer shows "
+                              + "it and two looks settle it as gone. Neither its name nor its header said which window "
+                              + "it held, so retention ends neither that nor the unreadable region every trace query "
+                              + "reports for it: that lasts until an open reads the file — or, once two looks have "
+                              + "settled the file, until the service restarts. Said once per file", d.Path);
+                    }
                     RescheduleDeferred(d, ex);
                     return;
                 case FilePresence.Unknown:
                     RescheduleDeferred(d, ex);
                     return;
             }
-            MeetGoneDeferredSegment(d, ex);
+            MeetGoneDeferredSegment(d, ex, linkToNothing);
         }
         else MeetDamagedDeferredSegment(d, ex);
         SettleDeferred(d);
@@ -4046,10 +4183,39 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// A deferred segment two looks have found gone (<see cref="MeetDeferredLook"/>): settled, its window
-    /// left unreadable, its catalog entry dropped.
+    /// left unreadable, its catalog entry dropped — or, for a <paramref name="linkToNothing"/>, a link
+    /// whose target is gone (#193), kept: <see cref="DropCatalogEntryOfGoneFile"/> sees the link.
     /// </summary>
-    private void MeetGoneDeferredSegment(DeferredColdSegment d, Exception ex)
+    private void MeetGoneDeferredSegment(DeferredColdSegment d, Exception ex, bool linkToNothing = false)
     {
+        if (linkToNothing)
+        {
+            // WHAT A RESTART ENDS (#194 round 3): the report of its window, only if the link's target is back by
+            // then or the link removed. A start that finds the link still leading nowhere defers it again, as
+            // this one did, and two looks settle it again — the store Degraded meanwhile, its window unreadable.
+            if (d.Ranged)
+                _logger.LogWarning(ex,
+                    "Cold segment {File}, unreadable since startup, is a link whose target is gone: two retries at "
+                  + "least ten seconds apart found nothing behind it, and the file system says its target is not "
+                  + "there. The trace store is not held Degraded for it, and the link is left where it is. The window "
+                  + "recorded for it at startup, [{MinNano}, {MaxNano}], stays reported as unreadable until retention "
+                  + "passes that window, or until a restart finds the link's target back or the link removed; a start "
+                  + "that finds the link still leading nowhere defers it again, and the trace store is Degraded until "
+                  + "two looks settle it the same way",
+                    d.Path, d.ClaimMinNano, d.ClaimMaxNano);
+            else
+                _logger.LogWarning(ex,
+                    "Cold segment {File}, unreadable since startup, is a link whose target is gone: two retries at "
+                  + "least ten seconds apart found nothing behind it, and the file system says its target is not "
+                  + "there. The trace store is not held Degraded for it, and the link is left where it is. Neither its "
+                  + "name nor its header said which window it held, so every trace query reports an unreadable region "
+                  + "until a restart finds the link's target back or the link removed; a start that finds the link "
+                  + "still leading nowhere defers it again, and the trace store is Degraded until two looks settle it "
+                  + "the same way", d.Path);
+            DropCatalogEntryOfGoneFile(d.Path);
+            return;
+        }
+
         // The exception to "moved aside" is a file that LEFT the snapshot between the scan's listing and
         // its check of it, because retention took it while it was held — not a merge, which starts a
         // minute after the load (TraceCompactionWorker): deferred all the same, and gone now by this
