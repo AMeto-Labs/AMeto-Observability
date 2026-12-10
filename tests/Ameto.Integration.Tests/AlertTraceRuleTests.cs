@@ -1480,6 +1480,33 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A trace rule the store could not read at a restart — its row damaged — with a group whose service
+    /// is not written upper-case: without the rule its stored keys are not folded as its reads fold
+    /// them, and the group's row does not give its id. The restart does not say that the rule's first
+    /// check closes it: no check reads a rule the store does not hold, and what is said of it is that
+    /// its rows are kept, with nothing sent (#203).
+    /// </summary>
+    [Fact]
+    public async Task A_trace_rule_the_store_could_not_read_is_said_kept_and_not_closed_by_a_first_check()
+    {
+        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
+        var rule = TraceRule("unread-trace", "{ status = error }", AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
+        await Check();
+        Assert.Equal(AlertState.Firing, Assert.Single(State("unread-trace").Groups!).State);
+        var rows = GroupRows(rule.Id);
+
+        DamageRuleRow(rule.Id);
+        await RestartReadingTheRules();
+        _sent.Clear();
+        await Check();
+
+        Assert.Empty(_sent);
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("no longer stand for a group", StringComparison.Ordinal));
+        Assert.Single(_log.Lines, l => l.Contains("Alert rule unread-trace has a state on disk", StringComparison.Ordinal));
+        Assert.Equal(rows, GroupRows(rule.Id));
+    }
+
+    /// <summary>
     /// A restart reads every stored rule's keys as it starts, and a key no parser takes — one stored as
     /// null — throws nothing there: the server starts, the rule's row is held under its id, and its
     /// checks say what is wrong with the rule.
@@ -3296,6 +3323,23 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         cmd.Parameters.AddWithValue("$rule", ruleId);
         Assert.True(cmd.ExecuteNonQuery() > 0);
     }
+
+    /// <summary>Writes a rule's row as no build reads it: the store's next start does not hold the rule.</summary>
+    private void DamageRuleRow(string ruleId)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE alert_rules SET data = 'damaged' WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", ruleId);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>A rule's group rows as they are on disk, by group: what a test compares before and after.</summary>
+    private List<(string GroupId, AlertState State, double LastValue, DateTimeOffset? FiringSince)> GroupRows(string ruleId) =>
+        [.. _persist.LoadGroupStates().Where(r => r.RuleId == ruleId)
+            .Select(r => (r.Row.GroupId, r.Row.State, r.Row.LastValue, r.Row.FiringSince))
+            .OrderBy(r => r.GroupId, StringComparer.Ordinal)];
 
     private static AlertRule WithWebhook(AlertRule r) => new()
     {

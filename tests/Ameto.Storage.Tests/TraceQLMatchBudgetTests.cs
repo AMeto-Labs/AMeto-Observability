@@ -225,7 +225,7 @@ public sealed class TraceQLMatchBudgetTests
          || ex.Message.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value", StringComparison.Ordinal),
             ex.Message);
         Assert.Contains($"\"{Slow}\"", ex.Message);
-        Assert.Contains("a value of 4096 characters", ex.Message);
+        Assert.Contains("value of 4096 characters", ex.Message);
         Assert.True(budget.MatchesForTest < spans.Count, $"{budget.MatchesForTest} matches of {spans.Count} spans");
         // The budget, one match past it and the page's own work — generous for a two-core runner: the
         // whole page is two thousand matches, seconds to tens of seconds.

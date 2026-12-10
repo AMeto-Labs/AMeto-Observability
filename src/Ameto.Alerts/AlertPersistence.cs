@@ -227,15 +227,17 @@ public sealed class AlertPersistence
     public bool SaveState(string ruleId, AlertState state, double lastValue,
         DateTimeOffset? pendingSince, DateTimeOffset? lastFired, DateTimeOffset? evaluatedAt = null)
     {
-        if (SaveState(ruleId, state, lastValue, pendingSince, lastFired, evaluatedAt, out var error)) return true;
+        if (SaveState(new AlertStateRow(ruleId, state, lastValue, pendingSince, lastFired, evaluatedAt), out var error)) return true;
         _logger.LogError(error, "Failed to persist alert state");
         return false;
     }
 
-    /// <summary>A rule's own state, as the overload above writes it.</summary>
+    /// <summary>
+    /// A rule's own state, whole: every column of its row, the incident's — when it began firing, its
+    /// acknowledgement, its escalation — with the rest.
+    /// </summary>
     /// <param name="error">Why the write failed — not logged here: the caller says it (the evaluator, once a minute per rule).</param>
-    public bool SaveState(string ruleId, AlertState state, double lastValue,
-        DateTimeOffset? pendingSince, DateTimeOffset? lastFired, DateTimeOffset? evaluatedAt, out Exception? error)
+    public bool SaveState(AlertStateRow row, out Exception? error)
     {
         error = null;
         lock (_lock)
@@ -244,18 +246,24 @@ public sealed class AlertPersistence
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO alert_state (rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks)
-                VALUES (@id, @state, @val, @pend, @fired, @eval)
+                INSERT INTO alert_state (rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
+                                         firing_since_ticks, acked_ticks, acked_by, escalated)
+                VALUES (@id, @state, @val, @pend, @fired, @eval, @since, @acked, @by, @esc)
                 ON CONFLICT(rule_id) DO UPDATE SET state=excluded.state, last_value=excluded.last_value,
                     pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
-                    evaluated_ticks=excluded.evaluated_ticks
+                    evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
+                    acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by, escalated=excluded.escalated
                 """;
-            cmd.Parameters.AddWithValue("@id",    ruleId);
-            cmd.Parameters.AddWithValue("@state", (int)state);
-            cmd.Parameters.AddWithValue("@val",   lastValue);
-            cmd.Parameters.AddWithValue("@pend",  (object?)pendingSince?.UtcTicks ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@fired", (object?)lastFired?.UtcTicks ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@eval",  (object?)evaluatedAt?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@id",    row.RuleId);
+            cmd.Parameters.AddWithValue("@state", (int)row.State);
+            cmd.Parameters.AddWithValue("@val",   row.LastValue);
+            cmd.Parameters.AddWithValue("@pend",  (object?)row.Pending?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@fired", (object?)row.Fired?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@eval",  (object?)row.Evaluated?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@since", (object?)row.FiringSince?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@acked", (object?)row.AckedAt?.UtcTicks ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@by",    (object?)row.AckedBy ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@esc",   row.Escalated ? 1 : 0);
             cmd.ExecuteNonQuery();
             return true;
         }
@@ -288,24 +296,30 @@ public sealed class AlertPersistence
         catch (Exception ex) { error = ex; return false; }
     }
 
-    public IReadOnlyList<(string RuleId, AlertState State, double LastValue, DateTimeOffset? Pending, DateTimeOffset? Fired, DateTimeOffset? Evaluated)> LoadStates()
+    public IReadOnlyList<AlertStateRow> LoadStates()
     {
-        var list = new List<(string, AlertState, double, DateTimeOffset?, DateTimeOffset?, DateTimeOffset?)>();
+        var list = new List<AlertStateRow>();
         try
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks FROM alert_state";
+            cmd.CommandText = """
+                SELECT rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
+                       firing_since_ticks, acked_ticks, acked_by, escalated
+                FROM alert_state
+                """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
-                list.Add((
+                list.Add(new AlertStateRow(
                     r.GetString(0), (AlertState)r.GetInt32(1), r.GetDouble(2),
-                    r.IsDBNull(3) ? null : new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero),
-                    r.IsDBNull(4) ? null : new DateTimeOffset(r.GetInt64(4), TimeSpan.Zero),
-                    r.IsDBNull(5) ? null : new DateTimeOffset(r.GetInt64(5), TimeSpan.Zero)));
+                    TimeAt(r, 3), TimeAt(r, 4), TimeAt(r, 5),
+                    FiringSince: TimeAt(r, 6), AckedAt: TimeAt(r, 7),
+                    AckedBy: r.IsDBNull(8) ? null : r.GetString(8), Escalated: r.GetInt64(9) != 0));
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load alert states"); }
         return list;
+
+        static DateTimeOffset? TimeAt(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : new DateTimeOffset(r.GetInt64(i), TimeSpan.Zero);
     }
 
     // ── Per-group state (rules split by groups) ─────────────────────────────────
@@ -588,6 +602,14 @@ public sealed class AlertPersistence
         // restart sees an edit no check saw before the stop. Null on a row an earlier build wrote:
         // such a group is taken as tracked under the rule as it is stored.
         AddColumn(conn, "alert_group_state", "definition_hash TEXT");
+        // A rule's own incident, as a group's is kept: when it began firing, its acknowledgement and
+        // its escalation (#180). Null and 0 on a row an earlier build wrote — and left as they were by
+        // an earlier build's write over a row this one wrote, which names none of them; the evaluator
+        // takes them back only with the incident they were written with (AlertEvaluator.LoadFromDb).
+        AddColumn(conn, "alert_state", "firing_since_ticks INTEGER");
+        AddColumn(conn, "alert_state", "acked_ticks INTEGER");
+        AddColumn(conn, "alert_state", "acked_by TEXT");
+        AddColumn(conn, "alert_state", "escalated INTEGER NOT NULL DEFAULT 0");
 
         PruneHistory();
     }
@@ -613,6 +635,26 @@ public sealed class AlertPersistence
         return conn;
     }
 }
+
+/// <summary>A rule's own state — a rule not split by groups — as <c>alert_state</c> holds it.</summary>
+/// <param name="Pending">When the rule's condition began to hold: the start of its Pending, kept while it fires.</param>
+/// <param name="Fired">When it was last notified: its first notification, or the last re-send.</param>
+/// <param name="Evaluated">When it was last evaluated, for a Pending rule's <c>For</c> credit across a restart (#94).</param>
+/// <param name="FiringSince">When its firing incident began, so its escalation is counted from then across a restart, not from it.</param>
+/// <param name="AckedAt">When that incident was acknowledged — kept across a restart, so an acknowledged rule is not
+/// re-sent and escalated at the first check after one.</param>
+/// <param name="Escalated">Whether that incident has been escalated — kept for the same reason.</param>
+public sealed record AlertStateRow(
+    string          RuleId,
+    AlertState      State,
+    double          LastValue,
+    DateTimeOffset? Pending,
+    DateTimeOffset? Fired,
+    DateTimeOffset? Evaluated,
+    DateTimeOffset? FiringSince = null,
+    DateTimeOffset? AckedAt     = null,
+    string?         AckedBy     = null,
+    bool            Escalated   = false);
 
 /// <summary>One group's state of a rule split by groups, as <c>alert_group_state</c> holds it.</summary>
 /// <param name="AckedAt">When the group's firing incident was acknowledged — kept across a restart,
