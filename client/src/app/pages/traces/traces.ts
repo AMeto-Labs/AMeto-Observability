@@ -1647,6 +1647,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
+    // So is a duration bound the query cannot spell yet, see unspelledBound.
+    if (unspelledBound(this.filterMinDurationMs, 'min') || unspelledBound(this.filterMaxDurationMs, 'max')) return '';
     // A service no quote can hold is left out of the query, which is then wider than the search:
     // not recorded either.
     const tql = traceqlFromFilters(this.filterFields());
@@ -2117,6 +2119,18 @@ export class TracesComponent implements OnInit, OnDestroy {
 
 function isZeroId(id: string): boolean {
   return !id || /^0+$/.test(id);
+}
+
+/**
+ * A duration bound the search applies that the history's TraceQL leaves out: the list applies any
+ * bound it is sent (D7) — a part of a millisecond, "at most 0" — and refuses a negative one, while
+ * traceqlFromFilters spells a duration only as a whole number of milliseconds above 0, until the
+ * alerts' hand-over spells the rest. A minimum of 0 bounds nothing, so leaving it out is exact.
+ */
+function unspelledBound(ms: number | null, end: 'min' | 'max'): boolean {
+  if (ms == null) return false;
+  if (Number.isInteger(ms) && ms > 0) return false;
+  return !(end === 'min' && ms === 0);
 }
 
 /** datetime-local ("yyyy-MM-ddTHH:mm") → ISO-8601, or '' when empty/invalid. */

@@ -75,4 +75,36 @@ describe('traces filter bar — what a search records in the history', () => {
     c.applyFilters();
     expect(recorded).toEqual([]);
   });
+
+  // The list applies every duration bound it is sent (D7), while the history's TraceQL spells one
+  // only as a whole number of milliseconds above 0. A search with a bound it leaves out would be
+  // recorded wider than it ran: it is not recorded. A minimum of 0 bounds nothing, so leaving it
+  // out is exact, and a whole number above 0 is spelled as before.
+  it('records nothing for a duration bound the query cannot spell yet', () => {
+    for (const [min, max] of [[null, 0.5], [0.5, null], [null, 0], [-5, null], [null, -5]] as const) {
+      const c = boot();
+      c.filterService       = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      c.applyFilters();
+      expect({ min, max, recorded }).toEqual({ min, max, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('leaves out a minimum of 0, and spells a whole number above 0', () => {
+    let c = boot();
+    c.filterService       = 'checkout';
+    c.filterMinDurationMs = 0;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" }']);
+    TestBed.resetTestingModule();
+
+    c = boot();
+    c.filterService       = 'checkout';
+    c.filterMinDurationMs = 250;
+    c.filterMaxDurationMs = 1000;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" && duration >= 250ms && duration <= 1000ms }']);
+  });
 });

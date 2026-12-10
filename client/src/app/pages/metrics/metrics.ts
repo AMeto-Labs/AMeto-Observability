@@ -496,8 +496,11 @@ export class MetricsComponent implements OnInit, OnDestroy {
     this.api.searchTraces({
       from: new Date(e.tsMs - half).toISOString(),
       to:   new Date(e.tsMs + half).toISOString(),
-      minDurationMs: Math.max(1, Math.floor(e.loMs)),
-      maxDurationMs: isFinite(e.hiMs) ? Math.ceil(e.hiMs) : undefined,
+      // Whole milliseconds around the cell, never below 0: the list applies 0 (D7), and refuses a
+      // minimum above the maximum — which a floor of 1 made of the first cell of OTel's default
+      // bounds, (−∞, 0], and the refusal would have reached this panel as no traces at all.
+      minDurationMs: Math.max(0, Math.floor(e.loMs)),
+      maxDurationMs: isFinite(e.hiMs) ? Math.max(0, Math.ceil(e.hiMs)) : undefined,
       limit: 50,
     }).pipe(catchError(() => of([] as TraceRowDto[]))).subscribe(rows => {
       this.corrTraces.set([...rows].sort((a, b) => b.durationNanos - a.durationNanos));
