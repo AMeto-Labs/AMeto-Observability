@@ -33,12 +33,21 @@ namespace Ameto.Testing;
 ///   <item>Only under a suspension, in the 193 windows that moved in the last three runs. In each, a
 ///   collection was counted, or the GC's total pause grew with none counted: a background
 ///   collection's.</item>
-///   <item>At most once per run of windows. Of those 193, 175 were an iteration's first window, 18
-///   its second and none its third. No iteration out of 3 023 had two windows that moved.</item>
-///   <item>Of three windows, the fewest read 0 in all 8 258 iterations.</item>
-///   <item>A window whose call made a small allocation of its own could move twice, by up to
-///   14 240 B: a suspension before the allocation and another after it (#196, 4 ms windows beside
-///   a collection every 20–100 ms).</item>
+///   <item>For a call that allocates nothing, at most once per run of windows: every window of
+///   those runs held such a call. Of those 193, 175 were an iteration's first window, 18 its second
+///   and none its third. No iteration out of 3 023 had two windows that moved. Of three windows,
+///   the fewest read 0 in all 8 258 iterations.</item>
+///   <item>For a call that makes a small allocation of its own, in any window, and by up to
+///   14 240 B: more than one quantum. Windows of 4 ms with a 64 B allocation in each, beside a
+///   collection every 20–100 ms (#196): after a GC.Collect(0) just before each, 854 of 3 000 moved,
+///   by 344–8 136 B; with no collection before them, 259 moved, by 7 984–14 240 B. For such a call
+///   no window is spared: the fewest of five rests on how rarely a suspension falls into a
+///   window.</item>
+///   <item>Not by more for more collections (#198). Of the tests' own windows beside one or four
+///   threads allocating flat out and a gen0 collection every 5–50 ms, 2 128 had a collection in
+///   them, one as many as 1 464. None grew by more than 8 216 B but those that allocated more
+///   (arrays rented anew, powers of two in size, or a larger thread snapshot) or had a gen2
+///   collection in them, which trims the shared array pool.</item>
 /// </list>
 /// <para>Nothing else ran on the thread. One run kept an in-process listener on the runtime's
 /// events. It saw no JIT, type load, lock contention, exception or ArrayPool event of the thread
@@ -46,9 +55,11 @@ namespace Ameto.Testing;
 /// <para>NOT MEASURED, A READING not checked against the runtime's source: the move is the unused
 /// rest of the thread's allocation context, an 8 KB quantum. A collection would count that rest as
 /// allocated when it takes the context back. That would also explain why a later window does not
-/// move again: until the thread allocates, it has nothing left to give back. #196 measured what
-/// the reading predicts. The windows held an int[200 000], on the large object heap, and nothing
-/// small:</para>
+/// move again: until the thread allocates, it has nothing left to give back. And why a call that
+/// allocates small objects can move in any window, by up to two quanta: its allocation takes a new
+/// quantum, so a suspension before the allocation can count the old one and another after it the
+/// new. #196 measured what the reading predicts. The windows held an int[200 000], on the large
+/// object heap, and nothing small:</para>
 /// <list type="bullet">
 ///   <item>after a GC.Collect(0) just before each, none of 3 000 moved, though 2 122 had a
 ///   suspension in them;</item>

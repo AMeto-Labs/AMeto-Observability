@@ -4,6 +4,7 @@ using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using Ameto.Otel;
+using Ameto.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -33,13 +34,24 @@ public sealed class OtlpResponseWriterProbe
         const int iters = 20_000;
         Measure(iters, i => ViaFormatter(sink, i, i % 7));            // both fully warm before either counts
         Measure(iters, i => ViaJsonWriter(sink, i, i % 7));
-        var (fmtUs,   fmtBytes)  = Measure(iters, i => ViaFormatter(sink, i, i % 7));
+        var (fmtUs,   _)         = Measure(iters, i => ViaFormatter(sink, i, i % 7));
         var (jsonUs,  jsonBytes) = Measure(iters, i => ViaJsonWriter(sink, i, i % 7));
 
-        _out.WriteLine($"Utf8JsonWriter : {jsonUs:F3} us/reply | {jsonBytes} B/reply");
-        _out.WriteLine($"Utf8Formatter  : {fmtUs:F3} us/reply | {fmtBytes} B/reply");
+        // The formatter's bytes are read in up to five windows, the fewest held to 0 B a reply
+        // (AllocationWindows). A window of 20 000 replies makes small allocations of its own
+        // (4 160 B measured), so a collection's suspension can move any of its windows, by up to
+        // 14 240 B measured (#196). 0 B a reply leaves 15 840 B above them: less than two 8 KB
+        // quanta, too little for one window.
+        var formatting = AllocationWindows.Measure(below: iters,
+            _ => { for (int i = 0; i < iters; i++) ViaFormatter(sink, i, i % 7); });
+        long fmtBytes = formatting.Fewest / iters;
 
-        Assert.Equal(0, fmtBytes);
+        _out.WriteLine($"Utf8JsonWriter : {jsonUs:F3} us/reply | {jsonBytes} B/reply");
+        _out.WriteLine($"Utf8Formatter  : {fmtUs:F3} us/reply | {fmtBytes} B/reply "
+                     + $"({formatting} a window of {iters:N0})");
+
+        Assert.True(formatting.Fewest < iters,
+            $"the formatter allocated {formatting} over {iters:N0} replies: more than 0 B a reply");
     }
 
     [Fact]
