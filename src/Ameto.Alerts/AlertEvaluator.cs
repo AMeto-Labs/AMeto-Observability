@@ -44,6 +44,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly StorageEngine         _storage;
     private readonly IMetricAggregator     _metrics;
     private readonly ITraceStatsProvider   _traceStats;
+    /// <summary>The span store a TraceQL rule reads; null only for a host without one (a test).</summary>
+    private readonly ITraceProvider?       _traces;
     private readonly ILogger<AlertEvaluator> _logger;
 
     /// <summary>
@@ -58,7 +60,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <summary>The server's search slots (QueryGuard), which every read of the log store takes; null = no limit.</summary>
     private readonly IAlertSearchGate? _gate;
 
+    /// <summary>
+    /// The rules' own states — of the rules not split by groups — by rule id. A state's row is
+    /// written by one writer at a time, under the state itself (<see cref="MutableState.Dropped"/>).
+    /// </summary>
     private readonly ConcurrentDictionary<string, MutableState> _states = new();
+
+    /// <summary>
+    /// Each rule as the cycles last read it, by id — the store's at the start for a rule no cycle has
+    /// read yet: a rule deleted since is closed with it, its channels among it
+    /// (<see cref="CloseDeletedRules"/>). Read and written by the evaluating thread.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, AlertRule> _rulesSeen = new();
 
     /// <summary>The groups of the rules split by groups, by rule id. See <see cref="RuleGroups"/>.</summary>
     private readonly ConcurrentDictionary<string, RuleGroups> _groups = new();
@@ -98,15 +111,17 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <param name="searchGate">The server's search slots; a rule's read of the log store takes one
     /// (a check cycle holds one for all of its rules). Null — a test, or a host without a query
     /// guard — reads without a limit.</param>
+    /// <param name="traces">The span store TraceQL rules read. Null: <paramref name="traceStats"/>, when it is one.</param>
     public AlertEvaluator(
         AlertRuleStore store, AlertDispatcher dispatcher, AlertPersistence persist,
         IQueryExecutor logQuery, StorageEngine storage,
         IMetricAggregator metrics, ITraceStatsProvider traceStats,
         ILogger<AlertEvaluator> logger, TimeProvider? time = null, AlertEvaluatorOptions? options = null,
-        IAlertSearchGate? searchGate = null)
+        IAlertSearchGate? searchGate = null, ITraceProvider? traces = null)
     {
         _store = store; _dispatcher = dispatcher; _persist = persist;
         _logQuery = logQuery; _storage = storage; _metrics = metrics; _traceStats = traceStats;
+        _traces = traces ?? traceStats as ITraceProvider;
         _logger = logger;
         _time   = time ?? TimeProvider.System;
         _evaluateOnDegraded = options?.EvaluateOnDegradedStore ?? false;
@@ -125,14 +140,47 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         foreach (var m in _persist.LoadMaintenance())
             _maintenance[m.Id] = m;
 
-        foreach (var (ruleId, state, lastValue, pending, fired, evaluated) in _persist.LoadStates())
-            _states[ruleId] = new MutableState
+        // A rule's own state, and its incident with it — when it began firing, its acknowledgement, its
+        // escalation (#180) — so an acknowledged rule is not re-sent after a restart, an escalated one
+        // is not escalated again, and an escalation is counted from when the incident began, not from
+        // the restart. They are taken back only with the incident they were written with: a build
+        // before this one writes its rows without them and leaves them as they were, so a rollback and
+        // an upgrade again can leave a row with one incident's acknowledgement beside the next one's
+        // state. An incident begins to fire no sooner than its condition began to hold (Pending, kept
+        // while it fires), and the next one's condition begins after the last one ended: a row whose
+        // incident began to fire before its condition held is another incident's, and is taken as a
+        // row of that build is — not acknowledged, not escalated.
+        //
+        // Such an incident, and one a build before this one began, whose row says nothing of when it
+        // began, is taken as begun at this start — and written so (Unsaved): by the rule's first check
+        // that decides it, or by an acknowledgement before then, which writes the state whole. So the
+        // next restart counts its escalation from this one, not from itself, and keeps an
+        // acknowledgement made before that check, which a row with no beginning would not give back.
+        // On the clock of the checks and the acknowledgements, not the rate limits' (_time). Every
+        // release since the unified engine keeps a firing row's Pending, which the guard reads.
+        var startedAt = DateTimeOffset.UtcNow;
+        foreach (var row in _persist.LoadStates())
+        {
+            bool itsIncident = row.State == AlertState.Firing
+                && row.FiringSince is { } since && row.Pending is { } held && since >= held;
+            bool carried = row.State == AlertState.Firing && !itsIncident;
+            _states[row.RuleId] = new MutableState
             {
-                State = state, LastValue = lastValue, PendingSince = pending,
-                LastFiredAt = fired, Notified = state == AlertState.Firing,
+                State = row.State, LastValue = row.LastValue, PendingSince = row.Pending,
+                LastFiredAt = row.Fired, Notified = row.State == AlertState.Firing,
                 // When it was last evaluated, so a Pending rule's For credit survives the restart (#94).
-                EvaluatedAt = evaluated ?? default, PersistedEvaluatedAt = evaluated,
+                EvaluatedAt = row.Evaluated ?? default, PersistedEvaluatedAt = row.Evaluated,
+                FiringSince = itsIncident ? row.FiringSince : carried ? startedAt : null,
+                AckedAt     = itsIncident ? row.AckedAt : null,
+                AckedBy     = itsIncident ? row.AckedBy : null,
+                Escalated   = itsIncident && row.Escalated,
+                Unsaved     = carried,
             };
+        }
+
+        // The rules as the store holds them at the start: what a rule deleted before the first cycle
+        // closes with (CloseDeletedRules), as the cycles keep it for one deleted later.
+        foreach (var rule in _store.GetAll()) _rulesSeen[rule.Id] = rule;
 
         var hist = _persist.LoadHistory(HistoryCapacity);
         // LoadHistory returns newest-first; fill ring oldest-first so newest-first read works.
@@ -145,15 +193,56 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
         // The groups of rules split by groups, restored the way a rule's own state is: a Pending
         // group keeps the For credit it was seen to earn before the restart (#94), a Firing one is
-        // taken as notified. Which rule definition they were tracked under is not known yet: the
-        // first check adopts the rule as it finds it (see RuleGroups.Definition).
-        foreach (var (ruleId, row) in _persist.LoadGroupStates())
+        // taken as notified. The rule's definition as the store holds it now is the one they are
+        // tracked under (RuleGroups.Definition), so an edit after the restart is a new definition,
+        // as any edit is, even one made before a check reads the rule, which a filter that no longer
+        // parses keeps every check from doing. A row says the definition it was tracked under, by
+        // its hash (GroupState.DefinitionHash): one tracked under another — the rule edited after its
+        // last check before the stop — no longer stands for a group of the rule. Nor does a row whose
+        // key does not give back the id it was tracked by, as the rule's kind hashes a key (KeyOf): a
+        // log or a metric group's whole, as every release writes it; a trace group's as its read cuts
+        // and folds it — the service, kept as it was read, hashed in upper case; which part is the
+        // service, the keys alone say, so a rule whose filter no longer parses keeps its groups too —
+        // the rule's keys changed while the server was down. Such a row is held under its id, and
+        // the first check that reads the rule's window closes it (GroupState.Stale). A row an earlier
+        // build wrote says no definition: its group is taken as tracked under the rule as it is now,
+        // and the rule's first check writes that hash into its row (GroupState.Unwritten) — a quiet
+        // group's row is written by nothing else, and without it an edit made later and seen by no
+        // check before a restart would go unseen at that restart, and at every one after it.
+        //
+        // The hash is of GroupDefinition's text: a release that changes how that text is made closes
+        // every split rule's groups ("rule changed") at its first check after the upgrade.
+        //
+        // A row whose key cannot be read is skipped, and said with its rule and group; the check that
+        // takes its group in again replaces it whole (RuleGroups.Unreadable). It is not deleted here:
+        // a row a later build wrote is read again by that build after a rollback.
+        var kinds = new Dictionary<string, (bool Trace, bool[] Folded)>(StringComparer.Ordinal);
+        var stale = new Dictionary<string, (int Rows, int Firing, int Edited)>(StringComparer.Ordinal);
+        var unreadable = new List<(string RuleId, string GroupId)>();
+        foreach (var (ruleId, row) in _persist.LoadGroupStates(unreadable))
         {
             var rg = _groups.GetOrAdd(ruleId, static _ => new RuleGroups());
-            var group = AlertGroup.Of(row.Key);
-            if (group.Id != row.GroupId) continue;   // a key that no longer hashes to its id: not ours to trust
+            if (!kinds.TryGetValue(ruleId, out var kind))
+            {
+                var rule = _store.GetById(ruleId);
+                kinds[ruleId] = kind = KeyOf(rule);
+                if (rg.Definition is null && rule is not null) rg.SetDefinition(GroupDefinition(rule));
+            }
+            var group = kind.Trace ? AlertGroup.OfTrace(row.Key, kind.Folded) : AlertGroup.Of(row.Key);
+            bool edited = row.Definition is { } was && rg.DefinitionHash is { } current && was != current;
+            bool held = edited || group.Id != row.GroupId;
+            if (held)
+            {
+                group = AlertGroup.Held(row.GroupId, row.Key);
+                stale.TryGetValue(ruleId, out var n);
+                stale[ruleId] = (n.Rows + 1, n.Firing + (row.State == AlertState.Firing ? 1 : 0), n.Edited + (edited ? 1 : 0));
+            }
             rg.Groups[group.Id] = new GroupState(group)
             {
+                WrittenKey = null,   // the row is there, with its key
+                Stale      = held,
+                DefinitionHash = row.Definition ?? rg.DefinitionHash,
+                Unwritten      = !held && row.Definition is null && rg.DefinitionHash is not null,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,
@@ -168,7 +257,30 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 PersistedSeen = row.LastSeen,
             };
         }
+        // A rule the store does not hold is not checked: one deleted is dropped (DropUnknownRule), one it
+        // could not read kept (KeepUnread), and each says so — not that its first check closes them.
+        foreach (var (ruleId, n) in stale)
+            if (_store.GetById(ruleId) is not null)
+                _logger.LogWarning(
+                    "Alert rule {Rule}: {Rows} group(s), {Firing} of them firing, restored from rows that no longer stand for a group "
+                  + "of the rule as it is now — {Edited} tracked under its definition before an edit no check saw, the rest with a key "
+                  + "that does not give the id they were tracked by under its keys as they are now; the rule's first check that "
+                  + "reads its window resolves the firing ones (\"rule changed\") and drops them all — a rule disabled since "
+                  + "resolves them (\"rule disabled\") as it does any group of its own", ruleId, n.Rows, n.Firing, n.Edited);
+        foreach (var (ruleId, groupId) in unreadable)
+            _groups.GetOrAdd(ruleId, static _ => new RuleGroups()).Unreadable.Add(groupId);
     }
+
+    /// <summary>
+    /// How a restart hashes a rule's stored keys back to their ids: by the rule's source — a trace
+    /// rule's cut and folded as its read folds them (<see cref="AlertGroup.OfTrace"/>), by its keys
+    /// alone, a key that does not parse folding nothing (<see cref="AlertTraceQuery.FoldedOf(string[])"/>,
+    /// which does not throw); any other's whole (<see cref="AlertGroup.Of"/>), a rule that is gone's too.
+    /// </summary>
+    private static (bool Trace, bool[] Folded) KeyOf(AlertRule? rule) =>
+        rule is { Source: AlertSource.Trace }
+            ? (true, rule.IsTraceQuery ? AlertTraceQuery.FoldedOf(rule.GroupBy) : [])
+            : (false, []);
 
     // ── Public API (read by endpoints) ─────────────────────────────────────────
 
@@ -229,25 +341,68 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     public bool Acknowledge(string ruleId, string? by, string? groupId = null)
     {
         if (_groups.TryGetValue(ruleId, out var rg))
-            return SaveChanged(ruleId, rg.Acknowledge(groupId, DateTimeOffset.UtcNow, by));
+        {
+            var at = DateTimeOffset.UtcNow;
+            return ChangeGroups(ruleId, rg, "acknowledgement", g => g.Acknowledge(groupId, at, by));
+        }
         if (groupId is not null) return false;
-        if (!_states.TryGetValue(ruleId, out var st) || st.State != AlertState.Firing) return false;
-        st.AckedAt = DateTimeOffset.UtcNow;
-        st.AckedBy = by;
-        return true;
+        if (!_states.TryGetValue(ruleId, out var st)) return false;
+        var ackedAt = DateTimeOffset.UtcNow;
+        return ChangeRuleState(ruleId, st, "acknowledgement", s =>
+        {
+            if (s.State != AlertState.Firing) return false;
+            s.AckedAt = ackedAt;
+            s.AckedBy = by;
+            return true;
+        });
     }
 
     /// <summary>Clear an acknowledgement (re-notify resumes on the next repeat interval) — of one group, or of the rule and all its groups.</summary>
     public bool Unacknowledge(string ruleId, string? groupId = null)
     {
         if (_groups.TryGetValue(ruleId, out var rg))
-            return SaveChanged(ruleId, rg.Unacknowledge(groupId));
+            return ChangeGroups(ruleId, rg, "withdrawn acknowledgement", g => g.Unacknowledge(groupId));
         if (groupId is not null) return false;
-        if (!_states.TryGetValue(ruleId, out var st) || st.AckedAt is null) return false;
-        st.AckedAt = null;
-        st.AckedBy = null;
-        return true;
+        if (!_states.TryGetValue(ruleId, out var st)) return false;
+        return ChangeRuleState(ruleId, st, "withdrawn acknowledgement", static s =>
+        {
+            if (s.AckedAt is null) return false;
+            s.AckedAt = null;
+            s.AckedBy = null;
+            return true;
+        });
     }
+
+    /// <summary>
+    /// An acknowledgement, or its withdrawal, of a rule's own state (<paramref name="change"/>),
+    /// written at once so a restart keeps it (#180) — under the state, from the change to the end of
+    /// its write, so no check's write of the state lands between them: a check that took the state
+    /// before it writes it before the change, one that comes after it waits and writes the state
+    /// changed. A write that does not go through leaves the change in effect and the state to the
+    /// rule's next check, which writes it though it does not change it then; the log says that a
+    /// restart before then loses it. False when nothing changed: the rule not firing, not
+    /// acknowledged — or its state closed meanwhile (<see cref="MutableState.Dropped"/>), whose row
+    /// is not written again.
+    /// </summary>
+    private bool ChangeRuleState(string ruleId, MutableState st, string what, Func<MutableState, bool> change)
+    {
+        _onAckStateFoundForTest?.Invoke(ruleId);
+        lock (st)
+        {
+            if (st.Dropped || !change(st)) return false;
+            if (WriteState(ruleId, st, out var error)) return true;
+            _logger.LogWarning(error,
+                "Alert rule {Rule}: the {What} could not be written. It is in effect; the rule's next check writes it, and a "
+              + "restart before then loses it", ruleId, what);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Test seam: an acknowledgement, or its withdrawal, has found the rule's own state and not taken
+    /// it yet — on the caller's thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onAckStateFoundForTest;
 
     /// <summary>The label of a tracked group of a rule, for a silence's display; null when the rule tracks no such group.</summary>
     public string? GroupLabel(string ruleId, string groupId) =>
@@ -416,15 +571,30 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         using var slot = new AlertSearchSlot(_gate, RuleEvaluationBudget);
         var rules    = _store.GetAll();
         int lastScan = LastScanningRule(rules);
+        foreach (var rule in rules) _rulesSeen[rule.Id] = rule;   // what a rule deleted from now on closes with
 
         for (int i = 0; i < rules.Count; i++)
         {
             var rule = rules[i];
             if (IsStopping) return;
             if (i > lastScan) slot.Release();   // no read after this one scans: the slot goes back
-            if (!rule.Enabled) { _states.TryRemove(rule.Id, out _); DropGroupsOf(rule.Id); _skipped.TryRemove(rule.Id, out _); continue; }
+            // What this rule's check sends, kept in the order it is decided and sent as one (Send).
+            var outbox = new List<AlertFiredEvent>();
             try
             {
+                // A RULE DISABLED CLOSES WHAT IT HAD OPEN (#180): its firing state, or each firing group
+                // of it, is resolved — "rule disabled" — in the history and at its channels, so the
+                // incident a receiver opened under it (PagerDuty's dedup key, a ticket) is closed where
+                // it was opened; its state and its groups go, in memory and on disk. Once: a later
+                // cycle finds nothing to close — only a delete that did not go through, done again.
+                if (!rule.Enabled)
+                {
+                    _skipped.TryRemove(rule.Id, out _);
+                    CloseRuleState(rule, now, outbox, RuleDisabled);
+                    CloseGroupsOf(rule, now, outbox, RuleDisabled);
+                    continue;
+                }
+
                 var reading = await ReadAsync(rule, now - rule.Window, now, slot, ct, preview: false);
 
                 // CHECKED AFTER THE VALUE, NOT ONLY BEFORE THE CYCLE. An engine closes only after
@@ -440,7 +610,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // loading without having reached everything on disk (#94) — because the store says
                 // so itself. Nothing about the rule changes: not its state, not its last value, not
                 // its evaluation time. A skipped tick is a tick that did not happen, so it adds
-                // nothing to a Pending rule's For either (see HeldPastUnobservedTicks).
+                // nothing to a Pending rule's For either (see HeldPastUnobservedTicks), nor to the
+                // absence of a split rule's groups (EvaluateGroups).
                 if (reading.Availability != QueryAvailability.Available)
                 {
                     WarnUnavailable(rule, reading.Availability);
@@ -468,15 +639,23 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     NoteSkipped(rule, "busy", now);
                     continue;
                 }
-                _skipped.TryRemove(rule.Id, out _);   // read: checked again
+
+                // A span read that ran out of the rule's budget (WarnOutOfTime has said so): passed by
+                // the same way — nothing was read to act on.
+                if (reading.OutOfTime)
+                {
+                    NoteSkipped(rule, "budget", now);
+                    continue;
+                }
 
                 if (rule.IsPerGroup)
                 {
-                    CloseRuleState(rule, now);   // split now: the state it had as a whole is closed
-                    TransitionGroups(rule, reading, now);
+                    CloseRuleState(rule, now, outbox, RuleChanged);   // split now: the state it had as a whole is closed
+                    var (decided, undecided) = TransitionGroups(rule, reading, now, outbox);
+                    NoteChecked(rule, reading, decided > 0, now, undecided);
                     continue;
                 }
-                CloseGroupsOf(rule, now);   // no longer split: its groups are closed
+                CloseGroupsOf(rule, now, outbox, RuleChanged);   // no longer split: its groups are closed
 
                 double value = ValueOf(rule, reading);
 
@@ -485,9 +664,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // nothing to compute from, or a partial read that cannot decide the rule. The rule
                 // keeps its state: a comparison against NaN is false, and "not breached" would
                 // resolve it. A SEPARATE test from the ones above — NaN is never the availability test.
-                if (double.IsNaN(value)) continue;
+                bool hasValue = !double.IsNaN(value);
+                NoteChecked(rule, reading, hasValue, now);
+                if (!hasValue) continue;
 
-                Transition(rule, value, now);
+                Transition(rule, value, now, outbox, reading.ReadNote);
             }
             catch (OperationCanceledException) when (IsStopping)
             {
@@ -495,7 +676,16 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to evaluate alert rule {Rule}", rule.Id);
+                // A check that fails is a check that passed the rule by, as one with no slot or no
+                // time: said in the rule's state, and in the log once a minute — not with a stack at
+                // every cycle for as long as it fails.
+                NoteSkipped(rule, "failed", now);
+                WarnFailed(rule, ex);
+            }
+            finally
+            {
+                // What was decided is sent, as each notice was the moment it was decided before.
+                SendDecided(rule, outbox);
             }
         }
 
@@ -503,14 +693,129 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // short by the host stopping returns above and says nothing).
         FlushUnavailableWarnings();
         FlushBusyWarning();
+        CloseDeletedRules(now);
         ForgetDeletedRules();
+        RetryDrops();
+    }
+
+    /// <summary>
+    /// A RULE DELETED CLOSES WHAT IT HAD OPEN (#180), as a disabled one does: its firing state, or
+    /// each firing group of it, is resolved — "rule deleted" — in the history and at its channels,
+    /// with the rule as the cycles last read it (<see cref="_rulesSeen"/>), so the incident a receiver
+    /// opened under it is closed where it was opened; its state and its groups go, in memory and on
+    /// disk. Once a cycle, after its last rule: a rule deleted while the cycle checked it is closed by
+    /// that cycle, and one deleted after this scan by the next — the rule as last read is kept while
+    /// anything of it is. A delete of its rows that does not go through is done again at every cycle,
+    /// with nothing sent again. The resolve goes through a silence or a maintenance window
+    /// (<see cref="PassesSilence"/>). A rule this run never read — the store did not hold it at the start: it was
+    /// deleted after the last check before the stop, or under an earlier release, which left its
+    /// state on disk — is not known any more, its channels with it: what it had is dropped with
+    /// nothing sent (<see cref="DropUnknownRule"/>); unless the store could not read it, which is not
+    /// deleted (<see cref="KeepUnread"/>).
+    /// </summary>
+    private void CloseDeletedRules(DateTimeOffset now)
+    {
+        HashSet<string>? gone = null;
+        foreach (var id in _states.Keys)
+            if (_store.GetById(id) is null) (gone ??= new(StringComparer.Ordinal)).Add(id);
+        foreach (var id in _groups.Keys)
+            if (_store.GetById(id) is null) (gone ??= new(StringComparer.Ordinal)).Add(id);
+        if (gone is not null)
+            foreach (var id in gone)
+            {
+                if (!_rulesSeen.TryGetValue(id, out var rule)) { DropUnknownRule(id); continue; }
+                var outbox = new List<AlertFiredEvent>();
+                try
+                {
+                    CloseRuleState(rule, now, outbox, RuleDeleted);
+                    CloseGroupsOf(rule, now, outbox, RuleDeleted);
+                }
+                finally { SendDecided(rule, outbox); }
+            }
+        _onDeletedRulesClosedForTest?.Invoke();
+
+        // A deleted rule is kept while anything of it is left: its state, closed, waiting for the
+        // delete of its row, which the next cycle does again with it — and a state or groups the scan
+        // above did not see, the rule deleted after it, which the next cycle closes through it.
+        foreach (var id in _rulesSeen.Keys)
+            if (_store.GetById(id) is null && !_states.ContainsKey(id) && !_groups.ContainsKey(id))
+                _rulesSeen.TryRemove(id, out _);
+    }
+
+    /// <summary>
+    /// Test seam: the end of a cycle has closed the deleted rules it found, and not yet let go of the
+    /// rules it read that are deleted — on the evaluating thread. Null in production.
+    /// </summary>
+    internal Action? _onDeletedRulesClosedForTest;
+
+    /// <summary>
+    /// The state and the groups of a rule this run never read (<see cref="CloseDeletedRules"/>): gone,
+    /// in memory and on disk, with nothing sent — its channels are not known. The log says so when one
+    /// of them was firing: an incident a receiver opened under it stays open until it is closed there,
+    /// unless its close went out before the stop — a rule closed, deleted, whose rows a delete that did
+    /// not go through left behind, which nothing on disk tells apart. A rule the store could not read
+    /// is not taken as deleted (<see cref="KeepUnread"/>).
+    /// </summary>
+    private void DropUnknownRule(string ruleId)
+    {
+        if (_store.MayHoldUnread(ruleId)) { KeepUnread(ruleId); return; }
+        int firing = 0;
+        if (_states.TryGetValue(ruleId, out var st))
+            lock (st)
+            {
+                if (st.State == AlertState.Firing) firing++;
+                DeleteRuleState(ruleId, st, DeletedStateNotDeleted);
+            }
+        if (_groups.TryGetValue(ruleId, out var rg))
+        {
+            lock (rg.Gate) firing += rg.Groups.Values.Count(static g => g.State.State == AlertState.Firing);
+            DropGroupsOf(ruleId);
+        }
+        if (firing > 0)
+            _logger.LogWarning(
+                "Alert rule {Rule} is deleted, and {Firing} incident(s) of it were firing in the state the server started with — "
+              + "it was deleted after the last check before a stop, or under an earlier release, which left its state behind, or "
+              + "it was closed before the stop and the delete of its rows did not go through: its channels are not known any "
+              + "more, so nothing is sent from here; an incident a receiver opened under it is closed only if that close went "
+              + "out before the stop — see the receiver", ruleId, firing);
+    }
+
+    /// <summary>
+    /// The state and the groups of a rule the store could not read (<see cref="AlertRuleStore.MayHoldUnread"/>
+    /// — a rule a later build wrote, a damaged row, or a read of the rules that failed): not deleted.
+    /// This run lets go of them in memory, as it does not check the rule, and keeps their rows as they
+    /// are, for a build that reads the rule; nothing is sent. Said once, when there was something.
+    /// </summary>
+    private void KeepUnread(string ruleId)
+    {
+        bool had = _states.TryRemove(ruleId, out _);
+        had |= _groups.TryRemove(ruleId, out _);
+        if (had)
+            _logger.LogWarning(
+                "Alert rule {Rule} has a state on disk, and is not among the rules this server could read — its row did not "
+              + "parse (a rule a later build wrote, or a damaged row), or the read of the rules failed: it is not taken as "
+              + "deleted. Its state and its groups are kept on disk as they are, nothing is sent, and this run does not check "
+              + "it", ruleId);
+    }
+
+    /// <summary>
+    /// Hands what was decided for a rule to its channels (<see cref="Send"/>). A failure to hand it
+    /// over is said, and does not end the tick: the rules after this one are still checked.
+    /// </summary>
+    private void SendDecided(AlertRule rule, List<AlertFiredEvent> outbox)
+    {
+        try { Send(rule, outbox); }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Alert rule {Rule}: what its check decided to send could not be handed to its channels", rule.Id);
+        }
     }
 
     /// <summary>
     /// Drops the once-only non-finite warnings of rules that no longer exist — a rule deleted, or
     /// replaced under a new id — so the set holds at most the saved rules' entries (two each). Once a
-    /// tick, and only when the set is not empty. A deleted rule's groups and filter error go too,
-    /// its groups' rows with them.
+    /// tick, and only when the set is not empty. A deleted rule's filter error goes too; its state
+    /// and its groups are closed before (<see cref="CloseDeletedRules"/>).
     /// </summary>
     private void ForgetDeletedRules()
     {
@@ -518,8 +823,16 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (_store.GetById(id) is null) _ruleErrors.TryRemove(id, out _);
         foreach (var id in _skipped.Keys)
             if (_store.GetById(id) is null) _skipped.TryRemove(id, out _);
-        foreach (var id in _groups.Keys)
-            if (_store.GetById(id) is null) DropGroupsOf(id);
+        foreach (var id in _failedWarned.Keys)
+            if (_store.GetById(id) is null) _failedWarned.TryRemove(id, out _);
+        foreach (var key in _orderWarned.Keys)
+            if (_store.GetById(key.Rule) is null) _orderWarned.TryRemove(key, out _);
+        // Kept while the rows of a deleted rule wait to be deleted — its groups' or its own state's:
+        // said once a minute.
+        foreach (var id in _unwrittenWarned.Keys)
+            if (_store.GetById(id) is null && !_undroppedRules.ContainsKey(id) && !_states.ContainsKey(id))
+                _unwrittenWarned.TryRemove(id, out _);
+        ForgetSentChains();
 
         if (_nonFiniteWarned.IsEmpty) return;
         foreach (var entry in _nonFiniteWarned)
@@ -528,6 +841,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     /// <summary>Test hook: how many once-only non-finite warnings are remembered.</summary>
     internal int NonFiniteWarnedCountForTest => _nonFiniteWarned.Count;
+
+    /// <summary>Test hook: whether a rule's writes that did not go through are remembered (<see cref="WarnUnwritten"/>).</summary>
+    internal bool UnwrittenWarnedForTest(string ruleId) => _unwrittenWarned.ContainsKey(ruleId);
 
     // ── State machine ───────────────────────────────────────────────────────────
 
@@ -594,21 +910,45 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         PersistState(ruleId, st);
     }
 
-    private void Transition(AlertRule rule, double value, DateTimeOffset now)
+    /// <param name="outbox">What this check sends (<see cref="Send"/>).</param>
+    /// <param name="readNote">The reading's <see cref="AlertReading.ReadNote"/>: said in what this check sends.</param>
+    private void Transition(AlertRule rule, double value, DateTimeOffset now, List<AlertFiredEvent> outbox, string? readNote = null)
     {
         var st = _states.GetOrAdd(rule.Id, _ => new MutableState());
-        var o  = Step(rule, st, value, now, PreviousTick(now));
+        // One writer of the rule's row at a time, from the step to the end of its write (the state
+        // itself, as an acknowledgement takes it): an acknowledgement is written before this check
+        // steps the state, or after this check's write — which does not overwrite it with a row
+        // taken before it.
+        _onCheckStateAtGateForTest?.Invoke(rule.Id);
+        lock (st)
+        {
+            var o = Step(rule, st, value, now, PreviousTick(now));
 
-        // In the order the state machine has always acted in: a resolve, or a first notification;
-        // then a re-send; then an escalation; then the write.
-        if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(rule, AlertState.Ok, value, now); }
-        if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(rule, AlertState.Firing, value, now); }
-        if (o.Renotify) Dispatch(rule, AlertState.Firing, value, now);
-        if (o.Escalate) Dispatch(rule, AlertState.Firing, value, now, escalation: true);
+            // In the order the state machine has always acted in: a resolve, or a first notification;
+            // then a re-send; then an escalation; then the write.
+            if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(outbox, rule, AlertState.Ok, value, now, readNote: readNote); }
+            if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote); }
+            if (o.Renotify) Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote);
+            if (o.Escalate) Dispatch(outbox, rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
 
-        if (o.StateChanged) PersistState(rule.Id, st);
-        else                PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
+            // Written too: an escalation, so a restart does not escalate the incident again (#180).
+            if (o.StateChanged || o.Escalate || st.Unsaved) PersistState(rule.Id, st);
+            else                                            PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
+        }
     }
+
+    /// <summary>
+    /// Test seam: a check of a rule not split by groups is about to take the rule's own state — on
+    /// the evaluating thread, which takes it next. Null in production.
+    /// </summary>
+    internal Action<string>? _onCheckStateAtGateForTest;
+
+    /// <summary>
+    /// Test seam: a write of a rule's own state has taken its row and not written it yet — under the
+    /// state, on the writing thread: a check's (the evaluating thread) or an acknowledgement's (the
+    /// caller's). Null in production.
+    /// </summary>
+    internal Action<string>? _onStateRowTakenForTest;
 
     /// <summary>What one step of the state machine decided: the transition, and what it owes the channels.</summary>
     private struct StepOutcome
@@ -709,37 +1049,320 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         return o;
     }
 
+    /// <summary>
+    /// A check's write of a rule's own state. A write that does not go through leaves the state to be
+    /// written again by the rule's next check that decides it (<see cref="MutableState.Unsaved"/>),
+    /// whether or not its state changes then: a Firing rule is written by nothing else, and a restart
+    /// that found the row it had before — Pending — would fire it a second time, or resolve it twice.
+    /// Under the state.
+    /// </summary>
     private void PersistState(string ruleId, MutableState st)
     {
-        DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
-        _persist.SaveState(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated);
-        st.PersistedEvaluatedAt = evaluated;
+        if (!WriteState(ruleId, st, out var error))
+            WarnUnwritten(ruleId, "the write of its state did not go through; its next check that decides it writes it again", error);
     }
 
-    private void Dispatch(AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null)
+    /// <summary>
+    /// One write of a rule's own state, whole — its incident's beginning, acknowledgement and
+    /// escalation with the rest (<see cref="AlertStateRow"/>) — so whatever wrote last, a check or an
+    /// acknowledgement, leaves the row the state as it stands. False, with the error, when it did not
+    /// go through: the state is left <see cref="MutableState.Unsaved"/>. Under the state.
+    /// </summary>
+    private bool WriteState(string ruleId, MutableState st, out Exception? error)
     {
-        if (IsSilenced(rule.Id)) return;
-        if (IsInMaintenance(rule, now)) return;
-        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note };
-        _onDispatchForTest?.Invoke(fired);
-        _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
+        DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
+        var row = new AlertStateRow(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated,
+            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated);
+        _onStateRowTakenForTest?.Invoke(ruleId);
+        if (!_persist.SaveState(row, out error))
+        {
+            st.Unsaved = true;
+            return false;
+        }
+        st.Unsaved = false;
+        st.PersistedEvaluatedAt = evaluated;
+        return true;
     }
+
+    /// <summary>
+    /// THE ONE PLACE THAT DECIDES WHICH CLOSE GOES THROUGH A SILENCE (#203). A silence of the rule or
+    /// of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send, an
+    /// escalation, and a close a check decided — the condition no longer met, a group gone. A close an
+    /// operator's act made goes through them, known by its note: the rule changed, disabled or
+    /// deleted. Its state, or its group, is forgotten with it, so nothing after it would close the
+    /// incident a receiver opened under the rule's or the group's id. Only a firing one is closed; one
+    /// that fired under the silence is closed all the same, as nothing kept tells whether its trigger
+    /// went out.
+    ///
+    /// <para>But for a group the same check took again under the same id, pending or firing — a rule
+    /// changed with its keys kept (<see cref="GroupStep.GoOn"/>): the incident a receiver holds under
+    /// that id goes on, so its close keeps to the silence with what the check decided for the group,
+    /// and its own resolve closes it, once it is heard.</para>
+    ///
+    /// <para><see cref="Dispatch"/> and <see cref="DispatchGroups"/> ask it of every notice, the rule's
+    /// and each group's, and nothing else decides: a close that is to go through a silence is said
+    /// here — a group forgotten (#202) by its note, and a close a check decided (#204), should it go
+    /// through, by what tells it apart.</para>
+    /// </summary>
+    /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
+    /// <param name="note">Why it was closed, when not by a check of the rule.</param>
+    /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
+    /// took the group again, pending or firing. Never for a rule's own state, whose incident is under
+    /// the rule's id: a rule split now opens its groups under theirs.</param>
+    internal static bool PassesSilence(AlertState state, string? note, bool goesOn) =>
+        state == AlertState.Ok && !goesOn && note is RuleChanged or RuleDisabled or RuleDeleted;
+
+    private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
+    {
+        if (!PassesSilence(state, note, goesOn: false) && (IsSilenced(rule.Id) || IsInMaintenance(rule, now))) return;
+        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
+        _onDispatchForTest?.Invoke(fired);
+        outbox.Add(fired);
+    }
+
+    /// <summary>
+    /// Hands what one check of one rule decided to send to the channels as one, off the evaluating
+    /// thread: each receiver gets it in the order it was decided — the rule's or its groups' close,
+    /// then resolves, first notifications, re-sends, escalations
+    /// (<see cref="AlertDispatcher.PartsOf"/>). Each went out on its own before, so a resolve and a
+    /// trigger of one group could reach a receiver either way round.
+    ///
+    /// <para><b>One check after another, at each receiver.</b> A receiver's part of a rule's check
+    /// goes when its part of the rule's check before has ended — answered, or given up at its own time
+    /// limit — so a slow receiver cannot get a group's resolve of one check before the trigger of the
+    /// check before it, which would leave PagerDuty an incident nobody closes. The rule's other
+    /// receivers do not wait for it: each has its own chain (<see cref="SendChain"/>), so a receiver
+    /// that does not answer holds back only its own notifications, as it did when each went on its
+    /// own. Past <see cref="MaxWaitingBatches"/> parts waiting at one receiver, the oldest of them
+    /// goes at once, beside the part it waited for, and the new one takes its place at the end: no
+    /// part overtakes one decided before it that still waits, only the answer of the one on the wire
+    /// is not waited for, and the log says so (<see cref="WarnOrderNotKept"/>).</para>
+    ///
+    /// <para>A receiver is known by where it sends (<see cref="AlertDispatcher.ReceiverOf"/>), not by
+    /// its place in the rule: an edit that keeps a channel's receiver — its tier, its least severity,
+    /// its place among the channels changed — keeps the order of what that receiver is sent across
+    /// the edit; one that changes where it sends starts a chain of its own, as the receiver is a
+    /// new one, and the old receiver's chain ends with what it was handed.</para>
+    /// </summary>
+    private void Send(AlertRule rule, List<AlertFiredEvent> outbox)
+    {
+        if (outbox.Count == 0) return;
+        var batch = outbox.ToArray();
+        _onSendForTest?.Invoke(batch);
+        _dispatcher.LogEvents(batch);
+        var parts = AlertDispatcher.PartsOf(batch);
+        if (parts.Count == 0) return;
+
+        var sends = new Task[parts.Count];
+        List<AlertDispatcher.ReceiverPart>? unordered = null;
+        lock (_chainLock)
+            for (int i = 0; i < parts.Count; i++)
+                sends[i] = Chain(rule.Id, parts[i], ref unordered);
+        if (unordered is not null)
+            foreach (var part in unordered) WarnOrderNotKept(rule, part);
+
+        var sending = sends.Length == 1 ? sends[0] : Task.WhenAll(sends);
+        _sending.TryAdd(sending, rule.Id);
+        _ = sending.ContinueWith(
+            static (t, all) => ((ConcurrentDictionary<Task, string>)all!).TryRemove(t, out _), _sending,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Puts one receiver's part of a rule's check in its turn (<see cref="Send"/>): at once when the
+    /// receiver's part of the rule's check before has ended, else after it — or, past
+    /// <see cref="MaxWaitingBatches"/> parts waiting, the oldest waiting goes now and this one waits at
+    /// the end, added to <paramref name="unordered"/>. Under <see cref="_chainLock"/>.
+    /// </summary>
+    private Task Chain(string ruleId, AlertDispatcher.ReceiverPart part, ref List<AlertDispatcher.ReceiverPart>? unordered)
+    {
+        var key = (ruleId, part.Receiver);
+        if (!_chains.TryGetValue(key, out var chain) || chain.Tail.IsCompleted)
+        {
+            var now = Task.Run(() => _dispatcher.SendPartAsync(part));
+            _chains[key] = new SendChain { Tail = now };
+            return now;
+        }
+        if (chain.Waiting.Count >= MaxWaitingBatches)
+        {
+            var oldest = chain.Waiting.First!;
+            chain.Waiting.RemoveFirst();
+            oldest.Value.TrySetResult();
+            (unordered ??= []).Add(part);
+        }
+        var turn   = chain.Waiting.AddLast(new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var before = chain.Tail;
+        var sending = Task.Run(() => SendInTurnAsync(chain, turn, before, part));
+        chain.Tail = sending;
+        return sending;
+    }
+
+    /// <summary>
+    /// A part that waits its turn: it goes once the part before it has ended — or at once, let go as
+    /// the oldest waiting past <see cref="MaxWaitingBatches"/> — and is no longer counted as waiting.
+    /// </summary>
+    private async Task SendInTurnAsync(SendChain chain, LinkedListNode<TaskCompletionSource> turn, Task before, AlertDispatcher.ReceiverPart part)
+    {
+        await Task.WhenAny(before, turn.Value.Task).ConfigureAwait(false);
+        lock (_chainLock)
+            if (turn.List is not null) chain.Waiting.Remove(turn);
+        await _dispatcher.SendPartAsync(part).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One receiver's parts of a rule's checks in flight (<see cref="Chain"/>): the last one handed
+    /// over, which the next waits for, and the ones waiting their turn, oldest first — each let go by
+    /// its node when it goes. Under <see cref="_chainLock"/>.
+    /// </summary>
+    private sealed class SendChain
+    {
+        public required Task Tail;
+        public readonly LinkedList<TaskCompletionSource> Waiting = new();
+    }
+
+    /// <summary>Test seam: how many of a rule's checks' parts wait their turn at a channel's receiver (<see cref="Chain"/>).</summary>
+    internal int WaitingForTest(string ruleId, AlertChannel channel)
+    {
+        lock (_chainLock)
+            return _chains.TryGetValue((ruleId, AlertDispatcher.ReceiverOf(channel)), out var chain) ? chain.Waiting.Count : 0;
+    }
+
+    /// <summary>Test seam: how many checks' batches are handed to the channels and not all answered (<see cref="_sending"/>).</summary>
+    internal int SendingCountForTest => _sending.Count;
+
+    private readonly Lock _chainLock = new();
+    /// <summary>
+    /// By rule id and receiver (<see cref="AlertDispatcher.ReceiverOf"/>); under <see cref="_chainLock"/>.
+    /// A chain that has ended is dropped once a cycle (<see cref="ForgetSentChains"/>).
+    /// </summary>
+    private readonly Dictionary<(string Rule, string Receiver), SendChain> _chains = new();
+
+    /// <summary>
+    /// How many of a rule's checks' parts may wait at one receiver for the one before them. Each send
+    /// has a time limit of its own — 15 s for a request, PagerDuty's retries within a budget of their
+    /// own, 30 s for an email — so a part ends; a receiver that takes its limit at every send holds
+    /// the rule's next ones that long, and past these the oldest waiting stops waiting for the answer
+    /// of the one on the wire. Internal and settable for tests.
+    /// </summary>
+    internal int MaxWaitingBatches { get; set; } = 4;
+
+    private void ForgetSentChains()
+    {
+        lock (_chainLock)
+        {
+            List<(string, string)>? ended = null;
+            foreach (var (key, chain) in _chains)
+                if (chain.Tail.IsCompleted) (ended ??= []).Add(key);
+            if (ended is not null) foreach (var key in ended) _chains.Remove(key);
+        }
+    }
+
+    /// <summary>
+    /// Says, once a minute per rule and receiver, that the oldest of a receiver's waiting parts went
+    /// without waiting for the answer of the one before it. The receiver is named by its channel's
+    /// place in the rule and its type: its hook or key is a secret.
+    /// </summary>
+    private void WarnOrderNotKept(AlertRule rule, AlertDispatcher.ReceiverPart part)
+    {
+        long now = _time.GetTimestamp();
+        var key = (rule.Id, part.Receiver);
+        if (_orderWarned.TryGetValue(key, out var last) && _time.GetElapsedTime(last, now) < UnavailableWarnInterval) return;
+        _orderWarned[key] = now;
+        _logger.LogWarning(
+            "Alert rule {Rule}: {Waiting} of its checks' notifications already wait for its channel {Position} ({Type}), which "
+          + "has not answered the one before them, so the oldest of them went without waiting for that answer — that receiver "
+          + "may get them out of the order they were decided in. The rule's other channels keep theirs. Said at most once a "
+          + "minute per channel", rule.Id, MaxWaitingBatches, part.Position, part.First.Type);
+    }
+
+    /// <summary>When the order of a rule's receiver was last said not kept (<see cref="WarnOrderNotKept"/>), by rule id and receiver.</summary>
+    private readonly ConcurrentDictionary<(string Rule, string Receiver), long> _orderWarned = new();
+
+    /// <summary>
+    /// What the checks have handed to the channels and the channels have not all answered yet, with
+    /// the rule each is of (<see cref="Send"/>) — a batch waiting its turn too.
+    /// </summary>
+    private readonly ConcurrentDictionary<Task, string> _sending = new();
+
+    // ── A check that fails ───────────────────────────────────────────────────
+
+    /// <summary>When each rule's failure was last said, and how many of its checks failed since; see <see cref="WarnFailed"/>.</summary>
+    private readonly ConcurrentDictionary<string, (long At, int Since)> _failedWarned = new();
+
+    /// <summary>
+    /// Says a rule's failed check with its stack, at most once a minute per rule, with how many of its
+    /// checks failed since the last such line — not at every cycle, 5 760 lines a day for a rule that
+    /// always fails. A line that cannot be said is tried again at the next failure.
+    /// </summary>
+    private void WarnFailed(AlertRule rule, Exception ex)
+    {
+        long now = _time.GetTimestamp();
+        var (last, since) = _failedWarned.GetValueOrDefault(rule.Id);
+        if (last != 0 && _time.GetElapsedTime(last, now) < UnavailableWarnInterval)
+        {
+            _failedWarned[rule.Id] = (last, since + 1);
+            return;
+        }
+        _logger.LogWarning(ex,
+            "Failed to evaluate alert rule {Rule}: it was passed by (skipped: failed). {Since} more of its checks failed since "
+          + "the last such line. Said at most once a minute per rule", rule.Id, since);
+        _failedWarned[rule.Id] = (now, 0);
+    }
+
+    /// <summary>When each rule's write that did not go through was last said, and how many failed since; see <see cref="WarnUnwritten"/>.</summary>
+    private readonly ConcurrentDictionary<string, (long At, int Since)> _unwrittenWarned = new();
+
+    /// <summary>
+    /// Says a rule's write to the alert store that did not go through — its state, its groups' rows,
+    /// their delete — and what writes it again (<paramref name="what"/>), with the error and its stack,
+    /// at most once a minute per rule, with how many of its writes failed since the last such line: a
+    /// store that refuses every write would otherwise say so at every check of every rule, each with
+    /// all its groups to write again, and at every cycle for a rule whose rows wait to be deleted.
+    /// </summary>
+    private void WarnUnwritten(string ruleId, string what, Exception? error)
+    {
+        long now = _time.GetTimestamp();
+        var (last, since) = _unwrittenWarned.GetValueOrDefault(ruleId);
+        if (last != 0 && _time.GetElapsedTime(last, now) < UnavailableWarnInterval)
+        {
+            _unwrittenWarned[ruleId] = (last, since + 1);
+            return;
+        }
+        _logger.LogError(error,
+            "Alert rule {Rule}: {What}. {Since} more of its writes to the alert store failed since the last such line. Said at "
+          + "most once a minute per rule", ruleId, what, since);
+        _unwrittenWarned[ruleId] = (now, 0);
+    }
+
+    /// <summary>
+    /// How long a stop waits for what the last checks handed to the channels (<see cref="DisposeAsync"/>):
+    /// a resolve cut off by the stop leaves an incident open at its receiver. Short — a channel that
+    /// does not answer must not hold the server's stop, whose whole budget is the host's.
+    /// </summary>
+    internal TimeSpan SendDrainLimit { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Test seam: what one check of one rule hands to the channels as one (<see cref="Send"/>), on the
+    /// evaluating thread. Null in production.
+    /// </summary>
+    internal Action<IReadOnlyList<AlertFiredEvent>>? _onSendForTest;
 
     /// <summary>
     /// ONE notification for the groups of a rule that did the same thing at this check — fired,
     /// resolved, were re-sent or escalated together — rather than one per group: a rule over a
     /// hundred services must not send a hundred messages in one breath. A group silenced on its
-    /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them.
+    /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them —
+    /// but for a close an operator's act made, which goes through them (<see cref="PassesSilence"/>).
     /// </summary>
     private void DispatchGroups(
-        AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
-        int firing, int overLimit, bool escalation = false)
+        List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
+        int firing, int overLimit, bool escalation = false, string? readNote = null, IReadOnlySet<string>? goOn = null)
     {
         if (groups.Count == 0) return;
-        if (IsSilenced(rule.Id)) return;
-        if (IsInMaintenance(rule, now)) return;
-
-        var audible = groups.Where(g => !IsSilenced(rule.Id, g.Id)).ToList();
+        // A silence of the rule or of the group (IsSilenced, with the group's id, reads both), or a
+        // maintenance window, mutes a group's notice; the close of an operator's act goes through.
+        bool inMaintenance = IsInMaintenance(rule, now);
+        var audible = groups.Where(g => PassesSilence(state, g.Note, goOn?.Contains(g.Id) == true) || !inMaintenance && !IsSilenced(rule.Id, g.Id)).ToList();
         if (audible.Count == 0) return;
         audible.Sort((a, b) => rule.FiresAbove ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value));
 
@@ -749,9 +1372,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             Groups = audible,
             OtherFiring = Math.Max(0, firing - (state == AlertState.Ok ? 0 : audible.Count)),
             GroupsOverLimit = overLimit,
+            ReadNote = readNote,
         };
         _onDispatchForTest?.Invoke(fired);
-        _ = Task.Run(() => _dispatcher.DispatchAsync(fired));
+        outbox.Add(fired);
     }
 
     /// <summary>
@@ -813,9 +1437,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para><b>Asked twice, around the read, and each question catches one state.</b> The partial
     /// states are a prefix of a store's life — Loading, then Degraded from the end of its load or
     /// never; a trace store's Degraded can end in Available once its background retries have read or
-    /// settled what its load could not (#183), a log store's once its maintenance has committed the
-    /// interrupted merge's output that was all it waited for, and nothing goes back to a partial
-    /// state — so:</para>
+    /// settled what its load could not (#183), a log store's once its maintenance has decided the
+    /// interrupted merge's output that was all it waited for — committed it whole, set it aside torn,
+    /// or found it gone — and nothing goes back to a partial state — so:</para>
     /// <list type="bullet">
     /// <item>BEFORE the read catches <see cref="QueryAvailability.Loading"/> and
     /// <see cref="QueryAvailability.Degraded"/>. A read that ran while the store was partial began
@@ -846,8 +1470,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     /// <param name="preview">The editor's preview, not an evaluation: says nothing in the log (see
     /// <see cref="WarnNonFinite"/>).</param>
+    /// <param name="readAt">When the read is made — <paramref name="to"/> for a check and a preview, the
+    /// moment of the replay for a history point. A span read that stops at its limit holds no span
+    /// longer than from where it stopped to this (<see cref="AlertReading.SampleLongestMs"/>).</param>
     internal async ValueTask<AlertReading> ReadAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false,
+        DateTimeOffset? readAt = null)
     {
         IQueryAvailability? store = rule.Source switch
         {
@@ -874,8 +1502,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         {
             reading = rule.Source switch
             {
+                AlertSource.Metric when rule.IsPerGroup => await MetricGroupsAsync(rule, from, to, ct, preview),
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
-                AlertSource.Trace            => AlertReading.Single(await TraceValueAsync(rule, from, to, ct)),
+                AlertSource.Trace            => await TraceReadingAsync(rule, from, to, readAt ?? to, ct, preview),
                 _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview),
                 _                            => await LogCountAsync(rule, from, to, ct, preview),
             };
@@ -925,12 +1554,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     ///
     /// <para>A Degraded line says what Loading's need not: how it ends — a metric store's at a restart;
     /// a log store's at a restart too, unless all it waits for is an interrupted merge's output, which
-    /// its maintenance commits once it can read it; a trace store's once its background retries have
-    /// read or settled the files its load left behind (#183) — if that is why it is Degraded: a load
-    /// that failed as a whole also ends at a restart, and the evaluator cannot tell the two apart, so
-    /// the line says both — and the setting that evaluates the rules anyway. The trace store's line is
-    /// in the past tense: held for up to a minute, it can be said after the store has become
-    /// Available.</para>
+    /// its maintenance decides once it can read it — commits it whole, or sets it aside torn — or finds
+    /// it gone; a trace store's once its background retries have read or settled the files its load left
+    /// behind (#183) — if that is why it is Degraded: a load that failed as a whole also ends at a
+    /// restart, and the evaluator cannot tell the two apart, so the line says both — and the setting
+    /// that evaluates the rules anyway. A trace file settled as damaged or gone is not read: the
+    /// window it claims is read in part from then on, and said so (<see cref="AlertReading.UnreadData"/>),
+    /// so the line does not call the store whole. The trace store's line is in the past tense: held
+    /// for up to a minute, it can be said after the store has become Available.</para>
     /// </summary>
     private void FlushUnavailableWarnings()
     {
@@ -951,8 +1582,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 _logger.LogWarning(
                     "Alert rule {Rule} was not evaluated: the {Source} store was {Availability} (its startup "
                   + "read did not reach everything on disk. If it left files behind that it could not read, "
-                  + "it tries them again in the background, and once none is left the store is whole again, "
-                  + "with no restart; if it failed as a whole, it stays partial until a restart), so its "
+                  + "it tries them again in the background, and once none is left to try its rules are "
+                  + "evaluated again, with no restart — a window that held a file it settled as damaged or "
+                  + "gone is read in part from then on, and said so; if it failed as a whole, it stays "
+                  + "partial until a restart), so its "
                   + "answer would have been {Answer}, not a value — {Skipped} rule evaluation(s) skipped for "
                   + "this reason since the last such line. Rules keep their state and nothing is sent; set "
                   + "Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what the store has instead. "
@@ -963,7 +1596,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     "Alert rule {Rule} was not evaluated: the {Source} store is {Availability} (it could not "
                   + "load everything on disk at startup, and stays partial until a restart — unless all it "
                   + "waits for is the output of an interrupted merge it could not read, which its maintenance "
-                  + "commits once it can), so its answer would be {Answer}, not a value — {Skipped} rule "
+                  + "decides once it can — commits it whole, or sets it aside torn — or finds it gone), so its "
+                  + "answer would be {Answer}, not a value — {Skipped} rule "
                   + "evaluation(s) skipped for this reason since the last such line. Rules keep their state "
                   + "and nothing is sent; set Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what "
                   + "the store has instead. Said at most once a minute per source and state",
@@ -1133,15 +1767,29 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     private void WarnPartialCount(AlertRule rule, int count, string why)
     {
-        var now = DateTimeOffset.UtcNow;
-        if (_partialWarned.TryGetValue(rule.Id, out var last) && now - last < TimeSpan.FromMinutes(1)) return;
-        _partialWarned[rule.Id] = now;
+        if (!PartialWarnDue(rule)) return;
         _logger.LogWarning(
             "Alert rule {Rule} matched at least {Count} events — {Why}, so the value is a floor, not a count",
             rule.Id, count, why);
     }
 
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _partialWarned = new();
+    /// <summary>
+    /// Whether a line about how a rule's window was read is due: at most one a minute per rule, of
+    /// every kind together, timed by the evaluator's clock (<see cref="_time"/>) as its other
+    /// once-a-minute lines are.
+    /// </summary>
+    private bool PartialWarnDue(AlertRule rule)
+    {
+        long now = _time.GetTimestamp();
+        if (_partialWarned.TryGetValue(rule.Id, out var last) && _time.GetElapsedTime(last, now) < PartialWarnInterval) return false;
+        _partialWarned[rule.Id] = now;
+        return true;
+    }
+
+    private static readonly TimeSpan PartialWarnInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>Last <see cref="_time"/> timestamp a line about a rule's read was logged, per rule (<see cref="PartialWarnDue"/>).</summary>
+    private readonly ConcurrentDictionary<string, long> _partialWarned = new();
 
     /// <summary>
     /// Wall-clock a single rule may spend SCANNING (the header-count path has no budget — see
@@ -1238,38 +1886,35 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly record struct HeaderShape(bool HeaderOnly, HashSet<LogLevel>? Levels, string? Service);
 
+    /// <summary>
+    /// A metric rule's aggregation as the engine reads it — one it does not know is <c>last</c>, as it
+    /// always was: the request, the groups' definition and the notification all read it here.
+    /// </summary>
+    internal static MetricAggregation AggregationOf(AlertRule rule) =>
+        Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last;
+
+    /// <summary>The metric engine's query for a rule: its metric, aggregation, label filter and keys.</summary>
+    private static MetricQueryRequest MetricRequest(AlertRule rule, DateTimeOffset from, DateTimeOffset to) => new()
+    {
+        Metric = rule.Metric!,
+        From = from, To = to,
+        Aggregation = AggregationOf(rule),
+        Quantile = rule.Quantile,
+        GroupBy = rule.GroupBy,
+        Filters = rule.Labels,
+    };
+
     private async Task<double> MetricValueAsync(AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
     {
         if (string.IsNullOrWhiteSpace(rule.Metric)) return 0;
-        var series = await _metrics.QueryAsync(new MetricQueryRequest
-        {
-            Metric = rule.Metric,
-            From = from, To = to,
-            Aggregation = Enum.TryParse<MetricAggregation>(rule.Aggregation, true, out var a) ? a : MetricAggregation.Last,
-            Quantile = rule.Quantile,
-            GroupBy = rule.GroupBy,
-            Filters = rule.Labels,
-        }, ct);
+        var series = await _metrics.QueryAsync(MetricRequest(rule, from, to), ct);
 
         // Reduce over the whole window (not just the last point — a quiet final
         // interval would read 0 and miss the spike). For ">" thresholds take the
         // peak; for "<" thresholds take the trough.
-        //
-        // A NaN or ±Infinity point is SKIPPED (#92): it is no measurement — an exporter's division
-        // by zero, an empty histogram's mean — and the panel shows it as a gap (the JSON writes it
-        // as null). Folded in, it did damage both ways: Math.Max(acc, NaN) is NaN, which reset the
-        // reduction and dropped the peak before it, and a NaN last in the window came out as 0 —
-        // resolving a firing ">" rule, or firing a "<" rule, with nothing in the log.
-        bool wantMax = rule.FiresAbove;
         double acc = double.NaN;
         int skipped = 0;
-        foreach (var s in series)
-            foreach (var p in s.Points)
-            {
-                if (!double.IsFinite(p.Value)) { skipped++; continue; }
-                if (double.IsNaN(acc)) acc = p.Value;
-                else acc = wantMax ? Math.Max(acc, p.Value) : Math.Min(acc, p.Value);
-            }
+        foreach (var s in series) acc = Fold(acc, s.Points, rule.FiresAbove, ref skipped);
 
         if (skipped > 0 && !preview) WarnNonFinite(rule, skipped, undetermined: double.IsNaN(acc));
 
@@ -1278,6 +1923,69 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // to leave the rule's state as it is (see EvaluateAllAsync).
         if (double.IsNaN(acc)) return skipped > 0 ? double.NaN : 0;
         return acc;
+    }
+
+    /// <summary>
+    /// Folds a series' points into <paramref name="acc"/>: the peak for a rule that fires above its
+    /// threshold, the trough below — over the whole window, not its last point.
+    ///
+    /// <para>A NaN or ±Infinity point is SKIPPED (#92): it is no measurement — an exporter's division
+    /// by zero, an empty histogram's mean — and the panel shows it as a gap (the JSON writes it as
+    /// null). Folded in, it did damage both ways: Math.Max(acc, NaN) is NaN, which reset the reduction
+    /// and dropped the peak before it, and a NaN last in the window came out as 0 — resolving a firing
+    /// "&gt;" rule, or firing a "&lt;" rule, with nothing in the log.</para>
+    /// </summary>
+    private static double Fold(double acc, IReadOnlyList<MetricDataPoint> points, bool wantMax, ref int skipped)
+    {
+        foreach (var p in points)
+        {
+            if (!double.IsFinite(p.Value)) { skipped++; continue; }
+            if (double.IsNaN(acc)) acc = p.Value;
+            else acc = wantMax ? Math.Max(acc, p.Value) : Math.Min(acc, p.Value);
+        }
+        return acc;
+    }
+
+    /// <summary>
+    /// A metric rule split by its label keys: the metric engine groups the series itself
+    /// (<see cref="MetricQueryRequest.GroupBy"/> — one series per combination of the keys' values,
+    /// the label filter applied first), and each group's series is folded over the window as a rule
+    /// that is not split folds them all (<see cref="Fold"/>). A group whose every point is NaN or
+    /// infinite has no value; a group the window holds no series of is not in the reading — no value,
+    /// as for any measure that is not a count.
+    /// </summary>
+    private async Task<AlertReading> MetricGroupsAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+    {
+        if (string.IsNullOrWhiteSpace(rule.Metric)) return new AlertReading();
+        var series = await _metrics.QueryAsync(MetricRequest(rule, from, to), ct);
+
+        var keys    = rule.GroupBy!;
+        var byGroup = new Dictionary<string, AlertGroupValue>(series.Count, StringComparer.Ordinal);
+        int skipped = 0;
+        foreach (var s in series)
+        {
+            var group = AlertGroup.Of(LabelValues(s.Labels, keys));
+            double acc = byGroup.TryGetValue(group.Id, out var known) ? known.Value : double.NaN;
+            byGroup[group.Id] = new AlertGroupValue(group, Fold(acc, s.Points, rule.FiresAbove, ref skipped));
+        }
+
+        var values = byGroup.Values.ToList();
+        if (skipped > 0 && !preview) WarnNonFinite(rule, skipped, undetermined: values.TrueForAll(v => double.IsNaN(v.Value)));
+        SortWorstFirst(values, rule);
+        return new AlertReading { Values = values, GroupsFound = values.Count };
+    }
+
+    /// <summary>A series' values of <paramref name="keys"/>, in order — null for a key it does not carry.</summary>
+    private static string?[] LabelValues(LabelSet labels, string[] keys)
+    {
+        var parts = new string?[keys.Length];
+        foreach (var (key, value) in labels)
+        {
+            int i = Array.IndexOf(keys, key);
+            if (i >= 0) parts[i] = value;
+        }
+        return parts;
     }
 
     /// <summary>
@@ -1312,25 +2020,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly ConcurrentDictionary<(string RuleId, bool Undetermined), byte> _nonFiniteWarned = new();
     private const int MaxNonFiniteWarned = 512;
-
-    private async Task<double> TraceValueAsync(AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
-    {
-        var stats = await _traceStats.GetAggregateStatsAsync(from, to, ct);
-        var svc = stats.FirstOrDefault(s =>
-            string.IsNullOrEmpty(rule.Service) ||
-            s.ServiceName.Equals(rule.Service, StringComparison.OrdinalIgnoreCase));
-        if (svc is null) return 0;
-
-        return rule.TraceMetric switch
-        {
-            TraceMetricKind.ErrorRatePct => svc.SpanCount > 0 ? (double)svc.ErrorCount / svc.SpanCount * 100.0 : 0,
-            TraceMetricKind.SpanCount    => svc.SpanCount,
-            TraceMetricKind.P50Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.50),
-            TraceMetricKind.P95Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.95),
-            TraceMetricKind.P99Ms        => HistogramBuckets.Percentile(svc.Buckets, 0.99),
-            _                            => HistogramBuckets.Percentile(svc.Buckets, 0.50),
-        };
-    }
 
     private static bool Compare(double value, AlertComparator cmp, double threshold) => cmp switch
     {
@@ -1369,8 +2058,36 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 catch (Exception) { /* the line is lost; the teardown is not */ }
             }
             _cts.Dispose();
+            await DrainSendsAsync().ConfigureAwait(false);
         }
         finally { _disposeCompleted.TrySetResult(); }
+    }
+
+    /// <summary>
+    /// Waits, up to <see cref="SendDrainLimit"/>, for what the checks handed to the channels before
+    /// the stop: the loop has ended, so nothing more is handed over. A part waiting its turn at its
+    /// receiver goes only when the part before it there ends (<see cref="Send"/>): behind a receiver
+    /// that does not answer, it does not go in that time, and the receivers that answer are not held
+    /// by it. What is still unanswered then is said in the log, and left — each send logs its own failure.
+    /// </summary>
+    private async Task DrainSendsAsync()
+    {
+        var sending = _sending.ToArray();
+        if (sending.Length == 0) return;
+        try { await Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            try
+            {
+                var left  = sending.Where(static s => !s.Key.IsCompleted).ToList();
+                var rules = left.Select(static s => s.Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+                _logger.LogWarning("Alert notifications still being sent at the stop were not waited for past {Limit}s — "
+                    + "{Batches} batch(es), one per check, with a part on the wire or waiting its turn at its receiver, of {RuleCount} "
+                    + "rule(s): {Rules}. A receiver may not have got them", SendDrainLimit.TotalSeconds, left.Count, rules.Count, string.Join(", ", rules));
+            }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
+        }
+        catch (Exception) { /* a send logs its own failure */ }
     }
 
     private sealed class MutableState
@@ -1387,6 +2104,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         public string?         AckedBy;
         public DateTimeOffset? FiringSince;
         public bool            Escalated;
+        /// <summary>A rule's own state whose last write did not go through: its next check that decides it writes it (<see cref="PersistState"/>).</summary>
+        public bool            Unsaved;
+        /// <summary>
+        /// A rule's own state that was closed — the rule disabled, deleted, or split by groups — and
+        /// whose row is deleted, or waits to be: nothing writes it any more, so an acknowledgement
+        /// that found it before the close does not bring the row back (<see cref="ChangeRuleState"/>).
+        /// A rule's own state is written by one writer at a time, under the state itself: a check
+        /// (<see cref="Transition"/>), an acknowledgement or its withdrawal, its close
+        /// (<see cref="CloseRuleState"/>). A group's state is not: its rule's rows are written under
+        /// <see cref="RuleGroups.SaveGate"/>.
+        /// </summary>
+        public bool            Dropped;
     }
 }
 

@@ -28,6 +28,16 @@ public sealed class AlertRuleStore : IDisposable
 
     private volatile IReadOnlyList<AlertRule>  _rules = [];
 
+    /// <summary>
+    /// The ids of the rules whose rows the store could not read at its start — a rule a later build
+    /// wrote, with a channel this build does not know, or a damaged row: not known to this run, and
+    /// not deleted (<see cref="MayHoldUnread"/>). Replaced whole, under <see cref="_lock"/>.
+    /// </summary>
+    private volatile IReadOnlySet<string>      _unread = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>False when the read of the rules at the start failed before its end: a rule not known may be one it did not reach.</summary>
+    private volatile bool                      _readWhole = true;
+
     // Fired whenever the rule list changes.
     public event Action? RulesChanged;
 
@@ -55,6 +65,13 @@ public sealed class AlertRuleStore : IDisposable
 
     public AlertRule? GetById(string id) =>
         _rules.FirstOrDefault(r => r.Id == id);
+
+    /// <summary>
+    /// Whether a rule this store does not hold may be in its database all the same: its row did not
+    /// parse at the start, or the read of the rules failed before it. Such a rule is not deleted, and
+    /// what is kept of it — its state, its groups — is kept (#203).
+    /// </summary>
+    public bool MayHoldUnread(string id) => !_readWhole || _unread.Contains(id);
 
     /// <summary>Upserts a rule (its own row) and refreshes the in-memory list.</summary>
     public IReadOnlyList<AlertRule> Upsert(AlertRule rule)
@@ -84,7 +101,11 @@ public sealed class AlertRuleStore : IDisposable
             cmd.Parameters.AddWithValue("@id", id);
             removed = cmd.ExecuteNonQuery() > 0;
             if (removed)
+            {
                 _rules = _rules.Where(r => r.Id != id).ToList().AsReadOnly();
+                // A rule whose row the start could not read, deleted by its id: deleted now.
+                if (_unread.Contains(id)) _unread = _unread.Where(u => u != id).ToHashSet(StringComparer.Ordinal);
+            }
         }
         if (removed) RulesChanged?.Invoke();
         return removed;
@@ -118,7 +139,8 @@ public sealed class AlertRuleStore : IDisposable
 
     private void LoadFromDb()
     {
-        var rules = new List<AlertRule>();
+        var rules  = new List<AlertRule>();
+        var unread = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             using var conn = Open();
@@ -134,18 +156,22 @@ public sealed class AlertRuleStore : IDisposable
                     // Row-level isolation: a single corrupt rule is skipped, not fatal.
                     var dto = JsonSerializer.Deserialize<AlertRuleDto>(raw, _jsonOpts);
                     if (dto is not null) rules.Add(FromDto(dto));
+                    else                 unread.Add(id);
                 }
                 catch (Exception ex)
                 {
+                    unread.Add(id);
                     _logger.LogError(ex, "Skipping unparseable alert rule {Id}", id);
                 }
             }
         }
         catch (Exception ex)
         {
+            _readWhole = false;
             _logger.LogError(ex, "Failed to load alert rules from the database");
         }
-        _rules = rules.AsReadOnly();
+        _unread = unread;
+        _rules  = rules.AsReadOnly();
         _logger.LogInformation("Loaded {Count} alert rule(s) from the database", _rules.Count);
     }
 

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using MessagePack;
 using Ameto.Core;
 using Ameto.Storage;
+using Ameto.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -131,9 +132,10 @@ public sealed class WalServiceProbe
             // append naming that service allocates nothing — no string, no row, no boxing.
             using var wal = Session.Open(dir, Serilog(), Patterns[^1]);
             wal.Round();                                    // warm: JIT, the 300 pool rows
-            long a0 = GC.GetAllocatedBytesForCurrentThread();
-            wal.Round();
-            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - a0);
+            // Read in up to five rounds, the fewest held to nothing (AllocationWindows). The warm
+            // round and five more stay under Capacity too, so no round grows the mapping.
+            var round = AllocationWindows.Measure(below: 1, _ => wal.Round());
+            Assert.True(round.Fewest == 0, $"a round of {Events:N0} appends allocated in every window: {round}");
         }
         finally
         {

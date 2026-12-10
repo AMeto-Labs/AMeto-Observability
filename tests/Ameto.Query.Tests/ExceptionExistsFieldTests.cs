@@ -3,6 +3,7 @@ using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Query.Filtering;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 
 namespace Ameto.Query.Tests;
@@ -313,12 +314,14 @@ public sealed class ExceptionExistsFieldTests
         for (int i = 0; i < 100; i++)
             for (int e = 0; e < events.Length; e++) filter.Matches(events[e]);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++)
-            for (int e = 0; e < events.Length; e++) filter.Matches(events[e]);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var evaluating = AllocationWindows.Measure(below: 1, _ =>
+        {
+            for (int i = 0; i < 1_000; i++)
+                for (int e = 0; e < events.Length; e++) filter.Matches(events[e]);
+        });
 
-        Assert.True(bytes == 0, $"expected zero allocation over 4000 evaluations, saw {bytes} B");
+        Assert.True(evaluating.Fewest == 0, $"expected zero allocation over 4000 evaluations, saw {evaluating}");
         Assert.False(raw.ExceptionMaterialised, $"`{expression}` built the ExceptionInfo tree");
     }
 

@@ -1,6 +1,7 @@
 using Ameto.Core;
 using Ameto.Metrics;
 using Ameto.Metrics.Storage;
+using Ameto.Testing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using Xunit.Abstractions;
@@ -519,7 +520,10 @@ public sealed class MetricHotTierRetentionProbe
     [Fact]
     public async Task The_stale_sweep_allocates_nothing_for_its_log_line_with_debug_off()
     {
-        const int Series = 200;   // one eviction per measured sweep
+        const int Series = 200;   // one eviction per measured sweep; a window is Series sweeps
+        // Each phase is read in up to five windows (AllocationWindows), and a window of phase B
+        // evicts a block of Series: a block for each window it may take.
+        const int Blocks = AllocationWindows.Most;
 
         string dir = Path.Combine(Path.GetTempPath(), "ameto-mhotswalloc-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -532,50 +536,63 @@ public sealed class MetricHotTierRetentionProbe
 
             // One series a second, so the stale bar crosses them one at a time and each measured
             // sweep evicts exactly one.
-            for (int i = 0; i < Series; i++)
+            for (int i = 0; i < Series * Blocks; i++)
             {
                 engine.Ingest([Point("s" + i, baseNano + i * 1_000_000L)]);
                 clock.Advance(TimeSpan.FromSeconds(1));
             }
             await engine.ScheduleThresholdFlushForTest();
-            Assert.Equal(Series, engine.HotSeriesCount);
+            Assert.Equal(Series * Blocks, engine.HotSeriesCount);
             Assert.Equal(0, engine.StaleSeriesEvicted);   // none is anywhere near the bar yet
 
             _ = engine.SweepStaleSeriesForTest();         // JIT the whole path before either phase
 
-            // PHASE A — the same walk, nothing past the bar, so the log line is never reached.
-            long a0 = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < Series; i++)
+            // Each phase at its fewest: a collection inside a window adds kilobytes, against a bound
+            // of 8 B a sweep.
+
+            // PHASE A — the same walk, nothing past the bar, so the log line is never reached. The
+            // baseline: its windows end only at one that reads nothing.
+            var quiet = AllocationWindows.Measure(below: 1, _ =>
             {
-                _ = engine.SweepStaleSeriesForTest();
-                clock.Advance(TimeSpan.FromTicks(1));
-            }
-            long quiet = GC.GetAllocatedBytesForCurrentThread() - a0;
+                for (int i = 0; i < Series; i++)
+                {
+                    _ = engine.SweepStaleSeriesForTest();
+                    clock.Advance(TimeSpan.FromTicks(1));
+                }
+            });
             Assert.Equal(0, engine.StaleSeriesEvicted);
 
             // PHASE B — the bar is put just past the oldest series and walks forward one second a
-            // sweep, so every sweep evicts exactly one and reaches the line.
+            // sweep, so every sweep evicts exactly one and reaches the line. A window evicts the next
+            // block; the blocks no window took are evicted after the windows, unmeasured.
             var bar = start + engine.ConfiguredOptions.MaxHotAge * 2 + TimeSpan.FromMilliseconds(500);
             clock.Advance(bar - clock.GetUtcNow());
 
-            long a1 = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < Series; i++)
+            var evicting = AllocationWindows.Measure(below: quiet.Fewest + Series * 8, _ =>
+            {
+                for (int i = 0; i < Series; i++)
+                {
+                    _ = engine.SweepStaleSeriesForTest();
+                    clock.Advance(TimeSpan.FromSeconds(1));
+                }
+            });
+            for (int i = Series * evicting.Count; i < Series * Blocks; i++)
             {
                 _ = engine.SweepStaleSeriesForTest();
                 clock.Advance(TimeSpan.FromSeconds(1));
             }
-            long evicting = GC.GetAllocatedBytesForCurrentThread() - a1;
 
-            _out.WriteLine($"STALE SWEEP  {Series} sweeps, Debug off");
-            _out.WriteLine($"  evicting nothing : {quiet,8:N0} B  ({quiet / (double)Series,6:N1} B/sweep)");
-            _out.WriteLine($"  evicting one     : {evicting,8:N0} B  ({evicting / (double)Series,6:N1} B/sweep)");
-            _out.WriteLine($"  the log line     : {(evicting - quiet) / (double)Series,6:N1} B/sweep");
+            _out.WriteLine($"STALE SWEEP  {Series} sweeps a window, Debug off");
+            _out.WriteLine($"  evicting nothing : {quiet.Fewest,8:N0} B  ({quiet.Fewest / (double)Series,6:N1} B/sweep; the windows {quiet})");
+            _out.WriteLine($"  evicting one     : {evicting.Fewest,8:N0} B  ({evicting.Fewest / (double)Series,6:N1} B/sweep; the windows {evicting})");
+            _out.WriteLine($"  the log line     : {(evicting.Fewest - quiet.Fewest) / (double)Series,6:N1} B/sweep");
 
-            Assert.Equal(Series, engine.StaleSeriesEvicted);
+            Assert.Equal(Series * Blocks, engine.StaleSeriesEvicted);
             Assert.Equal(0, engine.HotSeriesCount);
-            Assert.True(evicting - quiet < Series * 8,
-                $"a sweep that evicts allocates {(evicting - quiet) / (double)Series:N1} B more than one that "
-              + "does not, with Debug off — the log line is still boxing its arguments at the call site");
+            Assert.True(evicting.Fewest - quiet.Fewest < Series * 8,
+                $"a sweep that evicts allocates {(evicting.Fewest - quiet.Fewest) / (double)Series:N1} B more than one that "
+              + "does not, with Debug off — the log line is still boxing its arguments at the call site "
+              + $"(the windows: {quiet}; {evicting})");
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

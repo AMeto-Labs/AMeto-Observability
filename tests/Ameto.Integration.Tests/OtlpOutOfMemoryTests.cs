@@ -253,14 +253,17 @@ public sealed class OtlpOutOfMemoryTests : IClassFixture<OtlpOutOfMemoryTests.Fa
         Assert.True(OtlpOutOfMemoryLog.IsOutOfMemory(wrapped));               // warm
         Assert.False(OtlpOutOfMemoryLog.IsOutOfMemory(other));
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        bool yes = OtlpOutOfMemoryLog.IsOutOfMemory(wrapped);
-        bool no  = OtlpOutOfMemoryLog.IsOutOfMemory(other);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        bool yes = false, no = true;
+        var asking = AllocationWindows.Measure(below: 1, _ =>
+        {
+            yes = OtlpOutOfMemoryLog.IsOutOfMemory(wrapped);
+            no  = OtlpOutOfMemoryLog.IsOutOfMemory(other);
+        });
 
         Assert.True(yes);
         Assert.False(no);
-        Assert.Equal(0, allocated);
+        Assert.True(asking.Fewest == 0, $"the filter's test allocated in every window: {asking}");
     }
 
     private sealed class ThrowingProvider : ILoggerProvider

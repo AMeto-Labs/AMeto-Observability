@@ -44,6 +44,7 @@ describe('the rule editor', () => {
     const admin = opts.admin ?? true;
     const api: Partial<ApiService> = {
       getPropertyNames: () => of(['Elapsed', 'RequestPath']),
+      getMetricCatalog: () => of([]),
       getAlert: (id: string) => id === 'r1' ? of(stored) : throwError(() => new HttpErrorResponse({ status: 404 })),
       draftAlert: (q: string): Observable<AlertDraft> => {
         drafts.push(q);

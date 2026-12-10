@@ -229,9 +229,11 @@ public sealed class TraceStoreUnavailableTests
     }
 
     /// <summary>
-    /// A DEGRADED TRACE STORE'S PREVIEW SAYS HOW IT ENDS (#183). A log or metric store stays degraded
-    /// until a restart, and its 503 says so; the trace store reads what its load could not again in
-    /// the background and is whole again with no restart — only a load that failed as a whole, as
+    /// A DEGRADED TRACE STORE'S PREVIEW SAYS HOW IT ENDS (#183). A metric store stays degraded until a
+    /// restart, and its 503 says so — a log store too, unless all it waits for is an interrupted merge's
+    /// output; the trace store reads what its load could not again in the background, and its rules come
+    /// back with no restart — a window that held a file it settled without reading it is read in part
+    /// from then on, and said so, not "whole again" (#186) — only a load that failed as a whole, as
     /// here, waits for one. The trace store's sentence used to be theirs, and sent the operator of a
     /// file an antivirus held for twenty seconds to restart a server that would have mended itself.
     /// No Retry-After: the retries are ten seconds to ten minutes apart, so no time can be promised.
@@ -257,7 +259,8 @@ public sealed class TraceStoreUnavailableTests
         Assert.Equal(
             "The trace store could not load all of its data at startup, so the rule's value would be partial "
           + "and rules over it are not evaluated. If it left files behind that it could not read, it tries them "
-          + "again in the background, and its rules are evaluated again once none is left, with no restart; if "
+          + "again in the background, and its rules are evaluated again once none is left to try, with no restart "
+          + "— a window that held a file it settled as damaged or gone is read in part from then on, and said so; if "
           + "its startup read failed as a whole, only a restart ends it (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
         Assert.Null(res.Headers.RetryAfter);
     }

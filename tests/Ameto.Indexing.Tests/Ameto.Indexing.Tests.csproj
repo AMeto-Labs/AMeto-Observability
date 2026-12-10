@@ -22,6 +22,8 @@
   <ItemGroup>
     <Compile Include="..\Shared\ManualTimeProvider.cs" Link="Shared\ManualTimeProvider.cs" />
     <Compile Include="..\Shared\ExceptionShapes.cs" Link="Shared\ExceptionShapes.cs" />
+    <!-- What a call allocates, read in up to five windows: a collection can move the count by kilobytes. -->
+    <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
   </ItemGroup>
 
   <ItemGroup>

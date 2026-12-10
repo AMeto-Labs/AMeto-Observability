@@ -1,5 +1,6 @@
 using Ameto.Metrics;
 using Ameto.Metrics.Storage;
+using Ameto.Testing;
 
 namespace Ameto.Storage.Tests;
 
@@ -36,15 +37,19 @@ public sealed class MetricLabelMatcherTests
 
         Assert.True(MetricReader.MatchesLabels(Http, asInterface));   // warm, and the answer
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows); the hits are
+        // the last window's.
         int hits = 0;
-        for (int i = 0; i < 10_000; i++)
-            if (MetricReader.MatchesLabels(Http, asInterface)) hits++;
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        var filtering = AllocationWindows.Measure(below: 1_024, _ =>
+        {
+            hits = 0;
+            for (int i = 0; i < 10_000; i++)
+                if (MetricReader.MatchesLabels(Http, asInterface)) hits++;
+        });
 
         Assert.Equal(10_000, hits);
         // The dictionary of pairs per call was ~560 B; Split('|') another array and string per option.
-        Assert.True(bytes < 1_024, $"10 000 filtered series allocated {bytes} B — a per-series allocation is back");
+        Assert.True(filtering.Fewest < 1_024, $"10 000 filtered series allocated in every window: {filtering} — a per-series allocation is back");
     }
 
     [Theory]

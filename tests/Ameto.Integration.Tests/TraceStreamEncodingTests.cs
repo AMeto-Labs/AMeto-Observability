@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Xunit.Abstractions;
@@ -302,24 +303,45 @@ public sealed class TraceStreamEncodingTests : IClassFixture<AmetoWebAppFactory>
         int thread = Environment.CurrentManagedThreadId;
 
         for (int i = 0; i < Warmup; i++) await sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None);
-        long wire   = sink.Written;
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Rows; i++) await sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None);
-        long oldFrames = GC.GetAllocatedBytesForCurrentThread() - before;
-        long oldWire   = (sink.Written - wire) / Rows;
+        // The base is the fewest of five windows (AllocationWindows): a bound of 0 lets no window
+        // end the reading early. A move of this thread's count in the base would loosen the gate
+        // below by as much, so the gate rests on the fewest. The writes complete inline (Inline),
+        // so all of a window is this thread's.
+        long wire = sink.Written;
+        var old = AllocationWindows.Measure(below: 0, _ =>
+        {
+            for (int i = 0; i < Rows; i++)
+                Inline(sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None));
+        });
+        long oldFrames = old.Fewest;
+        long oldWire   = (sink.Written - wire) / (Rows * old.Count);
 
         for (int i = 0; i < Warmup; i++) await rowJson.WriteAsync(sse, row, CancellationToken.None);
-        wire   = sink.Written;
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Rows; i++) await rowJson.WriteAsync(sse, row, CancellationToken.None);
-        long newFrames = GC.GetAllocatedBytesForCurrentThread() - before;
-        long newWire   = (sink.Written - wire) / Rows;
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows). The frames
+        // make small allocations of their own (168 B a row measured), so a collection's suspension
+        // can move any of their windows, by up to 14 240 B measured (#196). The bound leaves 16 000 B
+        // above them: less than two 8 KB quanta, too little for one window. A window's writes must
+        // complete inline (Inline), so all of a window is this thread's.
+        wire = sink.Written;
+        var frames = AllocationWindows.Measure(below: oldFrames + Rows * 24, _ =>
+        {
+            for (int i = 0; i < Rows; i++) Inline(rowJson.WriteAsync(sse, row, CancellationToken.None));
+        });
+        long newFrames = frames.Fewest;
+        long newWire   = (sink.Written - wire) / (Rows * frames.Count);
 
         Assert.True(thread == Environment.CurrentManagedThreadId, "a write hopped threads — the counter no longer covers it");
-        _out.WriteLine($"{Rows:N0} row frames: default encoder (before) {oldFrames:N0} B allocated, {oldWire:N0} B per frame; "
-                     + $"host encoder {newFrames:N0} B allocated, {newWire:N0} B per frame");
+        _out.WriteLine($"{Rows:N0} row frames: default encoder (before) {old} allocated, {oldWire:N0} B per frame; "
+                     + $"host encoder {frames} allocated, {newWire:N0} B per frame");
         Assert.True(newFrames - oldFrames < Rows * 24,
-            $"{Rows:N0} row frames in the host encoding allocated {newFrames:N0} B against {oldFrames:N0} B for the "
+            $"{Rows:N0} row frames in the host encoding allocated {frames} against {oldFrames:N0} B for the "
             + "default-encoder frame — the row is allocating per frame");
+
+        static void Inline(Task write)
+        {
+            if (!write.IsCompletedSuccessfully)
+                throw new InvalidOperationException(
+                    "a row frame did not complete inline — the thread's counter would miss part of it");
+        }
     }
 }

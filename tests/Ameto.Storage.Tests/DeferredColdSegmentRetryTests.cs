@@ -140,6 +140,17 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     /// </summary>
     internal static void Link(string link, string target)
     {
+        MakeLink(link, target);
+        Assert.True(Directory.Exists(link), "the link does not lead to a directory");
+    }
+
+    /// <summary>
+    /// The link <see cref="Link"/> makes, whether or not anything is at <paramref name="target"/>: a data
+    /// directory left where it is while what it leads to is gone (#194 round 3). Windows makes the
+    /// junction all the same, measured.
+    /// </summary>
+    private static void MakeLink(string link, string target)
+    {
         if (OperatingSystem.IsWindows())
         {
             var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
@@ -152,16 +163,17 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
             Assert.True(p.ExitCode == 0, $"mklink /J failed ({p.ExitCode}): {said}");
         }
         else Directory.CreateSymbolicLink(link, target);
-        Assert.True(Directory.Exists(link), "the link does not lead to a directory");
     }
 
     /// <summary>
     /// Removes the link itself, not what it points at: <see cref="Directory.Delete(string)"/> on a
-    /// junction, or on a symbolic link to a directory, takes the link alone.
+    /// junction, or on a symbolic link to a directory, takes the link alone. A symbolic link that leads
+    /// nowhere is no directory on Linux, and File.Delete takes that link alone.
     /// </summary>
     internal static void Unlink(string link)
     {
         if (Directory.Exists(link)) Directory.Delete(link);
+        else if (File.Exists(link)) File.Delete(link);
     }
 
     private static async Task<bool> WaitUntil(Func<bool> done, TimeSpan within)
@@ -701,6 +713,66 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// A DATA DIRECTORY WHOSE LINK LEADS NOWHERE IS A VOLUME THAT DROPPED, NOT A FILE GONE (#194 round 3). The
+    /// link stays where it is and what it leads to goes: a junction or a directory link whose volume went
+    /// offline. On Windows the file system reports on the link — Directory.Exists says the directory is there,
+    /// and the listing behind it throws — so the volume does not look absent (DataVolumeLooksAbsent), and the
+    /// open of a deferred file through the link meets a path not found. That is no look: the file system
+    /// shows no path there either. A failure, then — tried again on the failure's backoff, twenty seconds and
+    /// then forty, the store Degraded — and read once the link leads to the volume again. Taken for a look
+    /// (round 2), two of them settled every deferred file behind the link as gone: the store Available, and
+    /// nobody read them when the volume came back. On Linux a link that leads nowhere is no directory, and the
+    /// volume looks absent: a failure there too.
+    /// </summary>
+    [Fact]
+    public void A_file_missing_behind_a_data_directory_link_that_leads_nowhere_is_retried_not_given_up()
+    {
+        string real    = Dir("dangling-real");
+        string nowhere = Path.Combine(_root, "dangling-nowhere");          // never made
+        string link    = Path.Combine(_root, "dangling");
+        Link(link, real);
+        try
+        {
+            string written = WriteSegment(link, 1_000, _baseNano, count: 20);
+            var clock = new Clock();
+            var lines = new Lines();
+            var reads = new Reads();
+            reads.Hold(written);
+            using (var e = Open(link, reads, clock, lines))
+            {
+                e.LoadColdSegments();
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+                reads.ReleaseAll();
+
+                // The link stays, and leads nowhere: its volume dropped.
+                Unlink(link);
+                MakeLink(link, nowhere);
+                Assert.Equal(OperatingSystem.IsWindows(), Directory.Exists(link));   // Windows reports on the link itself
+                for (int pass = 0, pause = 20; pass < 2; pass++, pause *= 2)
+                {
+                    clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                    Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
+                    Assert.Equal(1, e.DeferredColdSegmentCountForTest);                // not settled
+                    Assert.Equal(QueryAvailability.Degraded, e.Availability);
+                    Assert.Equal(TimeSpan.FromSeconds(pause), e.NextDeferredRetryIn()); // a failure's pause, not a look's ten seconds
+                }
+                Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+                Assert.DoesNotContain(lines.All, l => l.Message.Contains("is a link whose target is gone", StringComparison.Ordinal));
+
+                // The volume is back behind the link.
+                Unlink(link);
+                Link(link, real);
+                clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+                Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+                Assert.Equal(QueryAvailability.Available, e.Availability);
+                Assert.Equal(1, e.ColdSegmentCountForTest);
+            }
+        }
+        finally { Unlink(link); }
+    }
+
+    /// <summary>
     /// A CATALOG THAT WILL NOT TAKE THE RETRY'S WRITE costs only what it must. A file the catalog
     /// already names keeps its id — that needs no write. One it has never named (a file copied back
     /// from a backup) joins with id 0, queryable, and is queued for the index worker's adoption, as a
@@ -726,10 +798,14 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.Equal(1, e.CatalogCountsForTest.Segments);                // the stranger's old name was reconciled away
 
         reads.ReleaseAll();
+        bool queuedUnpublished = false;
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
         e._beforeDeferredPublishForTest     = () => e.AdoptUnnamedSegments();   // an adoption landing before the publish
+        e._coldPublishingForTest            = () => queuedUnpublished |= e.UnnamedSegmentsForTest.Contains(stranger);
         Assert.Equal(2, e.RetryDeferredColdSegmentsForTest());
         e._beforeDeferredPublishForTest = null;
+        e._coldPublishingForTest        = null;
+        Assert.False(queuedUnpublished, "the retry queued a segment for adoption before the snapshot held it");
 
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
         Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == stranger).SegmentId);
@@ -764,11 +840,15 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         File.Move(written, stranger);
 
         using var e = Open(dir, new Reads());
+        bool queuedUnpublished = false;
         e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
         e._beforeColdPublishForTest         = () => e.AdoptUnnamedSegments();   // the worker's tick, landing before the publish
+        e._coldPublishingForTest            = () => queuedUnpublished |= e.UnnamedSegmentsForTest.Contains(stranger);
         e.LoadColdSegments();
         e._beforeCatalogRegistrationForTest = null;
         e._beforeColdPublishForTest         = null;
+        e._coldPublishingForTest            = null;
+        Assert.False(queuedUnpublished, "the load queued a segment for adoption before the snapshot held it");
 
         Assert.Equal(2, e.ColdSegmentCountForTest);
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == known).SegmentId);
@@ -823,7 +903,7 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.Equal(1, e.AdoptionSnapshotSwapsForTest);
         Assert.Empty(e.UnnamedSegmentsForTest);
         Assert.Equal("Trace catalog adopted 6 segment(s) it had not named — their registration had failed at a flush, "
-                   + "at the load or when a retry read them",
+                   + "at the load, when a retry read them or at the merge that wrote them",
             Assert.Single(lines.All, l => l.Level == MsLogLevel.Information
                                        && l.Message.StartsWith("Trace catalog adopted", StringComparison.Ordinal)).Message);
         var ids = e.ColdSegmentsForTest.Select(s => s.SegmentId).ToArray();
@@ -876,6 +956,42 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
+    /// A QUEUED PATH WITH NOTHING TO NAME LEAVES THE QUEUE UNNAMED (#183 round 4): one the snapshot does
+    /// not hold — a merge retired it — and one whose file the file system says is gone. Adopted, the
+    /// catalog would name a file nobody serves; kept, it would be drafted again on every tick for the
+    /// life of the process. The rest of the queue is adopted as ever.
+    /// </summary>
+    [Theory]
+    [InlineData("not in the snapshot")]
+    [InlineData("its file gone")]
+    public void A_queued_path_with_nothing_to_name_leaves_the_queue_unnamed(string why)
+    {
+        string dir   = Dir("adopt-leave-" + why.Replace(' ', '-'));
+        var    files = WriteSegments(dir, 2);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        using var e = Open(dir, new Reads());
+        e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+        e.LoadColdSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(2, e.UnnamedSegmentsForTest.Length);
+
+        string leaving = files[1];
+        if (why == "not in the snapshot")
+        {
+            leaving = Path.Combine(dir, "spans-retired-by-a-merge.trc");
+            e.QueueForAdoptionForTest(leaving);
+        }
+        else File.Delete(leaving);
+        e.AdoptUnnamedSegments();
+
+        Assert.Empty(e.UnnamedSegmentsForTest);
+        Assert.DoesNotContain(leaving, e.CatalogPathsForTest);
+        Assert.Contains(files[0], e.CatalogPathsForTest);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == files[0]).SegmentId);
+    }
+
+    /// <summary>
     /// A SHUTDOWN THAT BEGINS DURING AN ADOPTION PASS ENDS IT BEFORE ITS CATALOG WRITE. The host stops
     /// once a pass has drafted what it would name: the pass writes nothing — no catalog write, no
     /// snapshot replacement — so the shutdown, which waits for the pass, does not also wait behind a
@@ -924,6 +1040,57 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         Assert.Empty(next.UnnamedSegmentsForTest);
         Assert.Equal(3, next.CatalogCountsForTest.Segments);
         Assert.DoesNotContain(next.ColdSegmentsForTest, s => s.SegmentId == 0);
+    }
+
+    /// <summary>
+    /// …AND ONE THAT BEGINS WHILE THE PASS DRAFTS ENDS IT AT THE NEXT PATH (#183 round 4). Each path a
+    /// pass drafts costs a look at the file system under the adoption gate — a queue the size of the load
+    /// on a slow share is thousands of them, out of the time a shutdown waits. The host stops at the
+    /// first look: the pass looks at no other path, writes nothing and leaves the queue as it was.
+    /// </summary>
+    [Fact]
+    public async Task A_shutdown_that_begins_while_an_adoption_pass_drafts_ends_it_at_the_next_path()
+    {
+        string dir   = Dir("adopt-close-drafting");
+        var    files = WriteSegments(dir, 3);
+        File.Delete(Path.Combine(dir, TraceManifest.FileName));
+
+        var  e       = Open(dir, new Reads());
+        Task closing = Task.CompletedTask;
+        try
+        {
+            e._beforeCatalogRegistrationForTest = () => throw new IOException("injected: the manifest write failed");
+            e.LoadColdSegments();
+            e._beforeCatalogRegistrationForTest = null;
+            Assert.Equal(3, e.UnnamedSegmentsForTest.Length);
+
+            int writes = 0, looks = 0, adopting = Environment.CurrentManagedThreadId;
+            e._beforeAdoptionRegistrationForTest = () => writes++;
+            FileRefusal.ForTest.Value = (path, access) =>
+            {
+                if (access != FileRefusal.Access.Look || Environment.CurrentManagedThreadId != adopting
+                    || !files.Contains(path)) return null;
+                if (++looks == 1)
+                {
+                    closing = Task.Run(e.Dispose);                       // the host stops
+                    SpinWait.SpinUntil(() => e.WritesClosedForTest, TimeSpan.FromSeconds(30));
+                }
+                return null;
+            };
+            try     { e.AdoptUnnamedSegments(); }
+            finally { FileRefusal.ForTest.Value = null; }
+
+            Assert.True(e.WritesClosedForTest);
+            Assert.Equal(1, looks);                                      // no path looked at after the first
+            Assert.Equal(0, writes);
+            Assert.Equal(0, e.AdoptionSnapshotSwapsForTest);
+            Assert.Equal(files.Order(StringComparer.Ordinal), e.UnnamedSegmentsForTest.Order(StringComparer.Ordinal));
+        }
+        finally
+        {
+            if (!e.WritesClosedForTest) e.Dispose();
+            await closing.WaitAsync(TimeSpan.FromSeconds(60));
+        }
     }
 
     /// <summary>
@@ -1090,12 +1257,19 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         string deferred = lines.About(MsLogLevel.Error, busy, "could not be read at startup");
         Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
+        // The rules as #181 reads them (#190 round 2, item 1): not among the reads that report the window
+        // unreadable while the file waits — they wait, or with EvaluateOnDegradedStore read it in part.
+        Assert.Contains("the window statistics (stats, latency) alike", deferred);
+        Assert.Contains("trace alert rules are not evaluated on the partial data unless "
+                      + "Ameto:Alerts:EvaluateOnDegradedStore is set, and then a rule over that window reads it "
+                      + "in part, its count a floor, and says so", deferred);
         string settled = lines.About(MsLogLevel.Error, busy, "two retries");
         Assert.Contains("was opened by two retries at least ten seconds apart and its bytes are damaged, "
                       + "its size and last write unchanged in between", settled);
         Assert.Contains($"[{_baseNano}, {_baseNano + 19 * Ms}]", settled);
         Assert.Contains("until the next start, which deletes it if its header can still be read then and keeps it "
-                      + "otherwise. If something was still writing it, restart once that is done", settled);
+                      + "otherwise, or until retention passes that window. If something was still writing it, restart "
+                      + "once that is done", settled);
     }
 
     /// <summary>
@@ -1232,12 +1406,14 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// A LOOK THAT COULD NOT BE HAD SETTLES NOTHING. Damage seen, but the file system would not say the
-    /// file's size and last write: nothing for the next look to agree with, however often it happens —
-    /// the file stays on the queue, and two looks that can be compared are needed after it.
+    /// A LOOK THE FILE SYSTEM WOULD NOT GIVE IS A FAILURE, AND SETTLES NOTHING (#183 round 4). Damage
+    /// seen, but the file system would not be asked about the file: nothing for the next look to agree
+    /// with. Taken as a first look, it came round every ten seconds for ever — the store Degraded all the
+    /// while — for a file whose metadata never reads. A failure: the wait doubles each time, the file
+    /// stays on the queue, and two looks that can be compared are needed after it.
     /// </summary>
     [Fact]
-    public void A_look_whose_size_and_last_write_could_not_be_had_settles_nothing()
+    public void A_look_the_file_system_would_not_give_is_a_failure_and_settles_nothing()
     {
         string dir  = Dir("look-unknown");
         string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
@@ -1250,22 +1426,101 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
 
         reads.ReleaseAll();
         CorruptFooter(busy);
-        e._lookAtDeferredForTest = _ => null;
-        for (int i = 0; i < 3; i++)
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try
         {
-            clock.Advance(10_000);
-            e.RetryDeferredColdSegments();
-            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            foreach (int seconds in new[] { 20, 40, 80 })
+            {
+                clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                e.RetryDeferredColdSegments();
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+                Assert.Equal(TimeSpan.FromSeconds(seconds), e.NextDeferredRetryIn());   // a failure's wait
+            }
         }
+        finally { FileRefusal.ForTest.Value = null; }
         Assert.Equal(QueryAvailability.Degraded, e.Availability);
 
-        e._lookAtDeferredForTest = null;
-        clock.Advance(10_000);
+        clock.Advance(80_000);
         e.RetryDeferredColdSegments();                                   // the first look that can be compared
         Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
         clock.Advance(10_000);
         e.RetryDeferredColdSegments();
         Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+    }
+
+    /// <summary>
+    /// LOOKS OF TWO KINDS DO NOT AGREE (#183 round 4). Damage and then no file, or no file and then
+    /// damage, is a file somebody is moving or writing: the second look starts the count again, and only
+    /// a third that agrees with it settles. And a read that found damage, followed by a look at the file
+    /// that finds it gone, is no "no file" look: the read had the file open a moment before. Taken as one,
+    /// it confirmed the "no file" before it, and the file was settled as gone; it is no look, a failure.
+    /// </summary>
+    [Theory]
+    [InlineData("damage, then no file")]
+    [InlineData("no file, then damage")]
+    [InlineData("no file, then damage gone by its look")]
+    public void Looks_of_two_kinds_do_not_agree(string order)
+    {
+        string dir  = Dir("kinds-" + order.Replace(", ", "-").Replace(' ', '-'));
+        string busy = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);
+        string away = Path.Combine(Dir("kinds-away-" + order.Replace(", ", "-").Replace(' ', '-')), Path.GetFileName(busy));
+
+        var lines = new Lines();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, new Clock(), lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        CorruptFooter(busy);
+        bool Gone() => lines.All.Any(l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        bool Damaged() => lines.All.Any(l => l.Level == MsLogLevel.Error && l.Message.Contains("its bytes are damaged", StringComparison.Ordinal));
+        void NotFound() => reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("moved out", path); };
+
+        if (order == "damage, then no file")
+        {
+            e.RetryDeferredColdSegmentsForTest();                        // damage
+            File.Move(busy, away);
+            e.RetryDeferredColdSegmentsForTest();                        // no file: not the same
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.False(Gone());
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            e.RetryDeferredColdSegmentsForTest();                        // no file again: settled
+            Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+            Assert.True(Gone());
+            return;
+        }
+
+        NotFound();
+        e.RetryDeferredColdSegmentsForTest();                            // no file
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        if (order == "no file, then damage")
+        {
+            reads.OnOpen = null;
+            e.RetryDeferredColdSegmentsForTest();                        // damage: not the same
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.False(Damaged());
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            e.RetryDeferredColdSegmentsForTest();                        // damage again, unchanged: settled
+            Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+            Assert.True(Damaged());
+            Assert.False(Gone());
+            return;
+        }
+
+        reads.OnOpen = (_, path) =>
+        {
+            if (path != busy) return;
+            File.Move(busy, away);                                       // gone between the read and its look
+            throw new InvalidDataException("damaged");
+        };
+        e.RetryDeferredColdSegmentsForTest();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // no look: not a second "no file"
+        Assert.False(Gone());
+        Assert.Equal(TimeSpan.FromSeconds(20), e.NextDeferredRetryIn()); // a failure's wait
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
     }
 
     /// <summary>
@@ -1367,7 +1622,7 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
         string settled = lines.About(MsLogLevel.Error, nameless, "two retries");
         Assert.Contains("its bytes are damaged, its header too", settled);
         Assert.Contains($"the window recorded for it at startup, [{min}, {max}], reports an unreadable region until the "
-                      + "file is moved aside and the service restarted", settled);
+                      + "file is moved aside and the service restarted, or until retention passes that window", settled);
     }
 
     /// <summary>
@@ -1390,6 +1645,8 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
             e.LoadColdSegments();
         string deferred = lines.About(MsLogLevel.Error, nameless, "could not be read at startup");
         Assert.Contains("its name does not say which window it holds", deferred);
+        Assert.Contains("the window statistics (stats, latency) alike", deferred);
+        Assert.Contains("and then every rule reads its window in part, its count a floor, and says so", deferred);
         Assert.EndsWith("check the file's permissions and its volume, or move it aside and restart the service", deferred);
 
         MakeHeaderless(nameless);
@@ -1481,33 +1738,771 @@ public sealed class DeferredColdSegmentRetryTests : IDisposable
     }
 
     /// <summary>
-    /// GONE WHEN OPENED, BACK BY THE TIME ITS ENTRY WOULD GO: the entry stays. The catalog entry of a
-    /// file two retries saw gone is dropped only when the file system says the file is gone — a file
-    /// that is there again keeps its id for the next start, which reads it. The opens here say "not
+    /// GONE AT TWO OPENS, BACK BY THE VERDICT: NOT SETTLED, AND READ (#183 round 4). The file system is
+    /// asked before a file two opens found gone is settled — it says the file is there: a file moved out
+    /// and straight back. It is not said to be gone and stays on the queue, the store Degraded, a first
+    /// look again after the first pause; the next pass reads it, and it joins with its catalog id. A file
+    /// system that cannot be asked gives no answer: a failure, its pause doubled. The opens here say "not
     /// found" for a file that never left, the way a file moved out and straight back looks.
     /// </summary>
-    [Fact]
-    public void A_file_back_by_the_time_its_entry_would_be_dropped_keeps_its_catalog_entry()
+    [Theory]
+    [InlineData("there")]
+    [InlineData("not to be asked")]
+    public void A_file_back_by_the_time_two_opens_found_it_gone_is_not_settled_and_the_next_pass_reads_it(string verdict)
     {
-        string dir  = Dir("gone-and-back");
+        string dir  = Dir("gone-and-back-" + verdict.Replace(' ', '-'));
         string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
         WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
 
+        var lines = new Lines();
+        var clock = new Clock();
         var reads = new Reads();
         reads.Hold(busy);
-        using var e = Open(dir, reads);
+        using var e = Open(dir, reads, clock, lines);
         e.LoadColdSegments();
         Assert.Equal(2, e.CatalogCountsForTest.Segments);
 
         reads.ReleaseAll();
         reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("moved out", path); };
         Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
-        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
-        Assert.Equal(0, e.RetryDeferredColdSegmentsForTest());
+        if (verdict == "not to be asked")
+            FileRefusal.ForTest.Value = (p, a) =>
+                a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try     { Assert.Equal(0, e.RetryDeferredColdSegmentsForTest()); }
+        finally { FileRefusal.ForTest.Value = null; }
 
-        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // settled as gone…
-        Assert.True(File.Exists(busy));
-        Assert.Equal(2, e.CatalogCountsForTest.Segments);                // …but its entry kept: the file is there
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // not settled
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        Assert.Equal(TimeSpan.FromSeconds(verdict == "there" ? 10 : 20), e.NextDeferredRetryIn());
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+
+        reads.OnOpen = null;
+        Assert.Equal(1, e.RetryDeferredColdSegmentsForTest());           // the next pass reads it
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest, s => s.FilePath == busy).SegmentId);
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+    }
+
+    /// <summary>
+    /// AFTER A VERDICT THAT FOUND THE FILE BACK, TWO LOOKS AGAIN FROM THE FIRST PAUSE (#190 round 2). Two
+    /// opens ten seconds apart find no file, and the file system shows it: not settled, and the next
+    /// attempt is due ten seconds after that verdict — a pass 9 999 ms on opens nothing. What the two opens
+    /// saw is forgotten: the file gone for real by the next open, that open is a first look, and it takes
+    /// a second, ten seconds on, to settle the file as gone.
+    /// </summary>
+    [Fact]
+    public void A_verdict_that_finds_the_file_back_starts_two_looks_again_from_the_first_pause()
+    {
+        string dir  = Dir("back-then-gone");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: moved out", path); };
+
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // a first look: no file
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // the second, and the file system shows it
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());  // from the verdict, not from the first look
+
+        reads.ResetCount();
+        clock.Advance(9_999);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                     // not due yet: nothing opened
+
+        File.Move(busy, busy + ".aside");                                 // gone for real now
+        clock.Advance(1);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(1, reads.Opens);
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);               // a first look, not a verdict
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+
+        clock.Advance(10_000);
+        e.RetryDeferredColdSegments();                                    // the second agrees: gone
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        lines.About(MsLogLevel.Warning, busy, "is gone from disk");
+    }
+
+    /// <summary>
+    /// A FILE THE FILE SYSTEM SHOWS AND NO OPEN FINDS WAITS A GROWING PAUSE, SAID ONCE (#190 round 2). Here
+    /// every open of a file that never left, and is no link, says "not found". The first verdict that finds
+    /// it there is a file moved out and straight back: two looks again from ten seconds later. The second
+    /// in a row is a failure, and so is each after it, the pause doubling up to ten minutes across the
+    /// looks; one Warning says what the file system shows and no open finds, and — apart (#193) — until
+    /// what the store stays Degraded and until what its window stays unreadable; the store stays Degraded,
+    /// and nothing calls the file gone. Once an open finds it, the pass it is due at reads it. (A link whose
+    /// target is gone is settled as gone: see the next fact.) The Warning names what ends what (#194 round 2):
+    /// retention, for a file that claims a window, and for one that claims none, nothing but a read.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_file_the_file_system_shows_and_no_open_finds_waits_a_growing_pause_and_is_said_once(bool named)
+    {
+        string dir     = Dir("shown-not-found-" + named);
+        string written = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        string busy    = named ? written : Path.Combine(dir, "spans-copy.trc");
+        if (!named) File.Move(written, busy);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        using var e = Open(dir, reads, clock, lines);
+        using (new FileStream(busy, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e.LoadColdSegments();                                        // held: not even its header read
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: the target is not there", path); };
+
+        var   wait   = TimeSpan.FromSeconds(10);                          // the scan's first
+        int[] pauses = [10, 20, 40, 80, 160, 320, 600, 600];             // after each verdict
+        foreach (int seconds in pauses)
+        {
+            clock.Advance((long)wait.TotalMilliseconds);
+            Assert.Equal(0, e.RetryDeferredColdSegments().Joined);       // a first look: no file
+            Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+            clock.Advance(10_000);
+            Assert.Equal(0, e.RetryDeferredColdSegments().Joined);       // the second, and the file system shows it
+            wait = e.NextDeferredRetryIn()!.Value;
+            Assert.Equal(TimeSpan.FromSeconds(seconds), wait);
+            Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+            Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        }
+        string said = lines.About(MsLogLevel.Warning, busy, "no open finds it");
+        Assert.Contains("it is not a link whose target is gone (such a link is settled as gone)", said);
+        Assert.Contains("doubles up to ten minutes", said);
+        Assert.Contains("The trace store stays Degraded until an open finds the file and reads it, finds it in a newer "
+                      + "format or damaged at two looks", said);
+        if (named)
+        {
+            Assert.Contains("; until the file system no longer shows it and two looks settle it as gone; or until retention "
+                          + $"passes the window recorded for it at startup, [{_baseNano}, {_baseNano + 19 * Ms}]. That window "
+                          + "is reported unreadable until an open reads the file or retention passes it — or, once two "
+                          + "looks have settled the file, until the service restarts", said);
+        }
+        else
+        {
+            Assert.Contains(", or until the file system no longer shows it and two looks settle it as gone. Neither its "
+                          + "name nor its header said which window it held, so retention ends neither that nor the "
+                          + "unreadable region every trace query reports for it: that lasts until an open reads the file "
+                          + "— or, once two looks have settled the file, until the service restarts", said);
+        }
+        Assert.EndsWith("Said once per file", said);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is a link whose target is gone", StringComparison.Ordinal));
+
+        reads.OnOpen = null;                                              // the target is back
+        reads.ResetCount();
+        clock.Advance((long)wait.TotalMilliseconds - 1);
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                     // its pause holds
+        clock.Advance(1);
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+    }
+
+    /// <summary>
+    /// A LINK WHOSE TARGET IS GONE IS SETTLED AS GONE AFTER TWO LOOKS, ITS CATALOG ENTRY KEPT (#193). The
+    /// file the scan deferred becomes a link to nothing: the look reads the link and says it is there, every
+    /// open follows it and finds no file. Taken for "shown, not found", it held the store Degraded until a
+    /// restart — for ever, under a file whose name claims no window. Now the two looks settle it as gone, in
+    /// words that say it is a link: nothing waits on it, the store leaves Degraded, its window stays
+    /// unreadable, and its catalog entry stays for the next start, which tries it again. A real link where the
+    /// platform makes one without a privilege — Linux; Windows in Developer Mode or elevated; elsewhere the
+    /// engine is told through its seam that the path is one, and the test says which in its output.
+    /// </summary>
+    [Fact]
+    public void A_link_whose_target_is_gone_is_settled_as_gone_after_two_looks_its_catalog_entry_kept()
+    {
+        string dir  = Dir("link-to-nothing");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+
+        bool real = TryLinkToNothing(busy, Path.Combine(dir, "moved-away.trc"));
+        if (!real)
+        {
+            reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: the link's target is not there", path); };
+            e.LinkLeadsNowhereForTest = path => path == busy;
+        }
+        _out.WriteLine(real ? "a real link to nothing"
+                            : "this machine makes no file link without a privilege: the engine is told through its seam");
+
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // no file: a first look
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // no file again, and the file system shows the link
+
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // settled: nothing waits on it
+        Assert.Null(e.NextDeferredRetryIn());
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.Equal(1, e.UnreadableFileCountForTest);                   // its window still reported unreadable
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);                // its entry kept: the link is on disk
+        string said = lines.About(MsLogLevel.Warning, busy, "is a link whose target is gone");
+        Assert.Contains("The trace store is not held Degraded for it, and the link is left where it is.", said);
+        Assert.Contains("stays reported as unreadable until retention passes that window, or until a restart finds the "
+                      + "link's target back or the link removed; a start that finds the link still leading nowhere "
+                      + "defers it again", said);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("no open finds it", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// NO FILE, BY A DIRECTORY THAT IS NOT THERE (#194 round 2). Windows answers the open of a link whose
+    /// target's directory — or drive — is gone with a path not found (DirectoryNotFoundException), where
+    /// Linux says the file is not found. With the data directory there, that is a look like any that found
+    /// no file: the first one's pause is a look's, ten seconds, and two of them settle the link as gone.
+    /// Taken for a failure, the link Linux settled held the store Degraded on Windows for the life of the
+    /// process, every trace alert rule silent and nothing said above Debug. Through the seam, so it runs
+    /// everywhere; a real link is the fact after it.
+    /// </summary>
+    [Fact]
+    public void An_open_that_finds_no_directory_on_the_way_is_a_look_and_two_settle_a_link_to_nothing()
+    {
+        using var e = DeferredAtStartup("no-dir-seam", out string busy, out var clock, out var lines, out var reads);
+        reads.OnOpen = (_, path) =>
+        {
+            if (path == busy) throw new DirectoryNotFoundException($"test: Could not find a part of the path '{path}'.");
+        };
+        e.LinkLeadsNowhereForTest = path => path == busy;
+
+        string said = SettledAsALinkToNothingAfterTwoLooks(e, clock, lines, busy, segments: 2);
+        Assert.Contains("stays reported as unreadable until retention passes that window, or until a restart finds the "
+                      + "link's target back or the link removed", said);
+    }
+
+    /// <summary>
+    /// …BUT NOT FROM A PATH THE FILE SYSTEM DOES NOT SHOW (#194 round 3). An open that meets a path not found,
+    /// where the look at the path itself finds it gone too — a path through a directory link that leads nowhere,
+    /// a data directory whose volume dropped, which DataVolumeLooksAbsent cannot see behind the link on Windows —
+    /// or will not describe it, is no look: a failure, tried again after twenty seconds and then forty, the store
+    /// Degraded, nothing settled and nothing said of it as gone. Taken for a look, every deferred file of the
+    /// volume was settled as gone and read by nobody when it came back. Through the seam, so it runs
+    /// everywhere; a real link that leads nowhere is the data directory's fact above.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_open_that_finds_no_directory_on_the_way_to_a_path_not_shown_is_a_failure_not_a_look(bool lookFindsItGone)
+    {
+        using var e = DeferredAtStartup("no-dir-not-shown", out string busy, out var clock, out var lines, out var reads);
+        reads.OnOpen = (_, path) =>
+        {
+            if (path == busy) throw new DirectoryNotFoundException($"test: Could not find a part of the path '{path}'.");
+        };
+        FileRefusal.ForTest.Value = (p, a) => a != FileRefusal.Access.Look || p != busy ? null
+            : lookFindsItGone ? new DirectoryNotFoundException($"test: Could not find a part of the path '{p}'.")
+            : new IOException("test: the share did not answer");
+        try
+        {
+            for (int pass = 0, pause = 20; pass < 2; pass++, pause *= 2)
+            {
+                clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);              // not settled
+                Assert.Equal(QueryAvailability.Degraded, e.Availability);
+                Assert.Equal(TimeSpan.FromSeconds(pause), e.NextDeferredRetryIn()); // a failure's pause, not a look's ten seconds
+            }
+        }
+        finally { FileRefusal.ForTest.Value = null; }
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);                    // its entry kept
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is a link whose target is gone", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// …AND A REAL LINK WHOSE TARGET'S DIRECTORY IS GONE: the open meets a path not found on Windows, as
+    /// measured, and a file not found on Linux; two looks settle the link as gone on both.
+    /// </summary>
+    [FactWhereFileLinks]
+    public void A_link_whose_target_directory_is_gone_is_settled_as_gone_after_two_looks()
+    {
+        using var e = DeferredAtStartup("no-dir-link", out string busy, out var clock, out var lines, out var reads);
+        Assert.True(TryLinkToNothing(busy, Path.Combine(Path.GetDirectoryName(busy)!, "gone-dir", "seg.trc")));
+        var met = new List<Type>();
+        e._readColdSegmentInfoForTest = path =>
+        {
+            try { return reads.Read(path); }
+            catch (Exception ex) when (path == busy) { lock (met) met.Add(ex.GetType()); throw; }
+        };
+
+        SettledAsALinkToNothingAfterTwoLooks(e, clock, lines, busy, segments: 2);
+        Assert.Equal(2, met.Count);
+        Assert.All(met, t => Assert.Equal(OperatingSystem.IsWindows() ? typeof(DirectoryNotFoundException)
+                                                                      : typeof(FileNotFoundException), t));
+    }
+
+    /// <summary>
+    /// SHOWN AT STARTUP, NOT FOUND: NO HANDOVER (#194 round 2). The scan lists a file, no open finds it, and
+    /// the file system still shows it — a link whose target is gone. A handover's source is gone by the look
+    /// and is skipped as before (TraceColdScanFailureLogTests); this one is deferred, its window unreadable
+    /// and the store Degraded, and the retry's two looks settle it, its window still unreadable. Skipped at
+    /// Debug, it was read as nothing: no window unreadable, the store Available, every trace alert rule
+    /// counting its window as whole. Through the seam; a real link is the fact after it.
+    /// </summary>
+    [Fact]
+    public async Task A_file_shown_but_not_found_at_startup_is_deferred_not_taken_for_a_handover()
+    {
+        string dir  = Dir("startup-shown");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: the link's target is not there", path); };
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+
+        StartupDeferredIt(e, lines, busy);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+
+        e.LinkLeadsNowhereForTest = path => path == busy;
+        SettledAsALinkToNothingAfterTwoLooks(e, clock, lines, busy, segments: 2);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+    }
+
+    /// <summary>
+    /// NOT FOUND AT STARTUP, AND NOT TO BE LOOKED AT: NO HANDOVER EITHER (#194 round 3). The scan lists a file, no
+    /// open finds it, and the file system will not say whether the path is there — a look refused, a share that
+    /// did not answer. Only a look that finds the path gone proves a handover (a merge's sources are gone by
+    /// then), at the first open and after the retries alike: this one is deferred, its window unreadable and the
+    /// store Degraded, and the retry's looks decide. Skipped as a handover, its window was read as whole while
+    /// the file may be there. Through the seam.
+    /// </summary>
+    [Fact]
+    public async Task A_file_not_found_at_startup_whose_look_is_refused_is_deferred_not_taken_for_a_handover()
+    {
+        string dir  = Dir("startup-unlooked");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: not found", path); };
+        using var e = Open(dir, reads, clock, lines);
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try { e.LoadColdSegments(); }
+        finally { FileRefusal.ForTest.Value = null; }
+
+        StartupDeferredIt(e, lines, busy);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+    }
+
+    /// <summary>…AND A REAL LINK TO NOTHING MET AT STARTUP: deferred, and settled as gone by two looks.</summary>
+    [FactWhereFileLinks]
+    public async Task A_link_to_nothing_met_at_startup_is_deferred_and_two_looks_settle_it()
+    {
+        string dir  = Dir("startup-link");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+        Assert.True(TryLinkToNothing(busy, Path.Combine(dir, "moved-away.trc")));
+        var lines = new Lines();
+        var clock = new Clock();
+        using var e = Open(dir, new Reads(), clock, lines);
+        e.LoadColdSegments();
+
+        StartupDeferredIt(e, lines, busy);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+
+        SettledAsALinkToNothingAfterTwoLooks(e, clock, lines, busy, segments: 2);
+        Assert.True((await ListAsync(e, _baseNano - Second, _baseNano + Second)).Unreadable);
+    }
+
+    /// <summary>
+    /// A LINK TO NOTHING THAT CLAIMS NO WINDOW (#194 round 2): its name says none and its header was not
+    /// read at startup, so it claims every window. Two looks settle it as any link to nothing, and its line
+    /// says what that leaves: every trace query reports an unreadable region until a restart finds the link's
+    /// target back or the link removed — no retention ends it — and a start that finds the link still leading
+    /// nowhere defers it again (#194 round 3).
+    /// </summary>
+    [Fact]
+    public async Task A_link_to_nothing_that_claims_no_window_says_every_query_stays_unreadable_until_a_restart()
+    {
+        string dir     = Dir("link-unranged");
+        string written = WriteSegment(dir, 1_000, _baseNano, count: 20);
+        string file    = Path.Combine(dir, "spans-copy.trc");
+        File.Move(written, file);
+        WriteSegment(dir, 2_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        using var e = Open(dir, reads, clock, lines);
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            e.LoadColdSegments();                                        // held: not even its header read
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+
+        reads.OnOpen = (_, path) => { if (path == file) throw new FileNotFoundException("test: the link's target is not there", path); };
+        e.LinkLeadsNowhereForTest = path => path == file;
+        string said = SettledAsALinkToNothingAfterTwoLooks(e, clock, lines, file, segments: null);
+        Assert.Contains("Neither its name nor its header said which window it held, so every trace query reports "
+                      + "an unreadable region until a restart finds the link's target back or the link removed", said);
+        Assert.DoesNotContain("retention", said);
+        Assert.True((await ListAsync(e, _baseNano + 2 * Hour - Second, _baseNano + 2 * Hour + Second)).Unreadable);
+    }
+
+    /// <summary>
+    /// A LINK WHOSE OWN LOOK IS REFUSED IS NOT SETTLED (#194 round 2). No open finds the file, and its target,
+    /// by the seam, is gone — but the file system will not describe the path itself, so nothing says it shows
+    /// a link at all. That is no verdict: a failure, retried, the store Degraded, and no line says it is a
+    /// link to nothing. Settled on its target's word alone, a path no look reached was given up on.
+    /// </summary>
+    [Fact]
+    public void A_link_whose_own_look_is_refused_is_not_settled_though_its_target_is_gone()
+    {
+        using var e = DeferredAtStartup("link-unlooked", out string busy, out var clock, out var lines, out var reads);
+        reads.OnOpen = (_, path) => { if (path == busy) throw new FileNotFoundException("test: the link's target is not there", path); };
+        e.LinkLeadsNowhereForTest = path => path == busy;
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == busy ? new IOException("test: the share did not answer") : null;
+        try
+        {
+            for (int pass = 0; pass < 3; pass++)                         // a look, a second that settles nothing, and on
+            {
+                clock.Advance((long)e.NextDeferredRetryIn()!.Value.TotalMilliseconds);
+                Assert.Equal(0, e.RetryDeferredColdSegments().Joined);
+                Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+                Assert.Equal(QueryAvailability.Degraded, e.Availability);
+            }
+        }
+        finally { FileRefusal.ForTest.Value = null; }
+        Assert.NotNull(e.NextDeferredRetryIn());
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is a link whose target is gone", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Two segments, the first held at startup and so deferred, then let go: the engine over them, its clock,
+    /// its lines and its seam. Its catalog names both.
+    /// </summary>
+    private TraceStorageEngine DeferredAtStartup(string name, out string busy, out Clock clock, out Lines lines, out Reads reads)
+    {
+        string dir = Dir(name);
+        busy  = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+        lines = new Lines();
+        clock = new Clock();
+        reads = new Reads();
+        reads.Hold(busy);
+        var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(2, e.CatalogCountsForTest.Segments);
+        return e;
+    }
+
+    /// <summary>
+    /// The scan deferred <paramref name="busy"/>, not skipped it as a handover: the store Degraded. And its first
+    /// Warning says what the scan does (#194 round 3): it tries the file again at once and defers what that leaves
+    /// unread — not a request's "stays in the snapshot, the next request retries it".
+    /// </summary>
+    private static void StartupDeferredIt(TraceStorageEngine e, Lines lines, string busy)
+    {
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("retired by the engine", StringComparison.Ordinal));
+        lines.About(MsLogLevel.Error, busy, "could not be read at startup");
+        string warned = lines.About(MsLogLevel.Warning, busy, "Cold segment load: segment ");
+        Assert.Contains("treated as transient: the startup scan tries it again at once, and a file those tries leave "
+                      + "unread — not found gone, damaged or in a newer format — is deferred and tried again in the "
+                      + "background", warned);
+        Assert.DoesNotContain("snapshot", warned);
+        Assert.DoesNotContain("next request", warned);
+    }
+
+    /// <summary>
+    /// The deferred <paramref name="busy"/>, a link to nothing by now, through two retries ten seconds apart:
+    /// the first a look, its pause a look's ten seconds and not a failure's twenty; the second settles it as
+    /// gone, in a link's words — nothing waits on it, the store Available, its window still unreadable, and,
+    /// where the test counts them, its catalog entry kept. Returns that line.
+    /// </summary>
+    private static string SettledAsALinkToNothingAfterTwoLooks(TraceStorageEngine e, Clock clock, Lines lines, string busy, int? segments)
+    {
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // no file: a first look
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn()); // a look's pause, not a failure's
+        Assert.Equal(QueryAvailability.Degraded, e.Availability);
+        clock.Advance(10_000);
+        Assert.Equal(0, e.RetryDeferredColdSegments().Joined);           // no file again, and the file system shows the link
+
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);              // settled: nothing waits on it
+        Assert.Null(e.NextDeferredRetryIn());
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.Equal(1, e.UnreadableFileCountForTest);                   // its window still reported unreadable
+        if (segments is int n) Assert.Equal(n, e.CatalogCountsForTest.Segments);   // its entry kept: the link is on disk
+        string said = lines.About(MsLogLevel.Warning, busy, "is a link whose target is gone");
+        Assert.Contains("The trace store is not held Degraded for it, and the link is left where it is.", said);
+        Assert.EndsWith("a start that finds the link still leading nowhere defers it again, and the trace store is "
+                      + "Degraded until two looks settle it the same way", said);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("no open finds it", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("is gone from disk", StringComparison.Ordinal));
+        return said;
+    }
+
+    /// <summary>
+    /// WHAT IS NO LINK TO NOTHING (#193): a file that is no link, and a path with nothing at it. Everywhere.
+    /// </summary>
+    [Fact]
+    public void A_file_that_is_no_link_and_a_path_with_nothing_at_it_are_no_link_to_nothing()
+    {
+        string dir  = Dir("link-probe-none");
+        string file = Path.Combine(dir, "file.trc");
+        File.WriteAllBytes(file, [1, 2, 3]);
+        Assert.False(TraceStorageEngine.LinkLeadsNowhere(file));                              // no link
+        Assert.False(TraceStorageEngine.LinkLeadsNowhere(Path.Combine(dir, "none.trc")));     // nothing at all
+    }
+
+    /// <summary>
+    /// WHAT A LINK TO NOTHING IS (#193): a link whose final target the file system says is not there — the
+    /// file gone, or a directory on its way to it, or on Windows its drive (#194 round 2) — and so a link to
+    /// such a link. Not a link to a file that is there, a link whose target the file system will not
+    /// describe, or a loop. Where the machine makes no file link this is reported skipped, not passed.
+    /// </summary>
+    [FactWhereFileLinks]
+    public void A_link_to_nothing_is_a_link_whose_final_target_the_file_system_says_is_not_there()
+    {
+        string dir  = Dir("link-probe");
+        string file = Path.Combine(dir, "file.trc");
+        File.WriteAllBytes(file, [1, 2, 3]);
+
+        string toFile = Path.Combine(dir, "to-file.trc");
+        Assert.True(TryFileLink(toFile, file));
+        Assert.False(TraceStorageEngine.LinkLeadsNowhere(toFile));                            // its target is there
+
+        string gone      = Path.Combine(dir, "gone.trc");
+        string toNothing = Path.Combine(dir, "to-nothing.trc");
+        string toLink    = Path.Combine(dir, "to-link.trc");
+        string toNoDir   = Path.Combine(dir, "to-no-dir.trc");
+        Assert.True(TryFileLink(toNothing, gone));
+        Assert.True(TryFileLink(toLink, toNothing));
+        Assert.True(TryFileLink(toNoDir, Path.Combine(dir, "gone-dir", "seg.trc")));
+        Assert.True(TraceStorageEngine.LinkLeadsNowhere(toNothing));
+        Assert.True(TraceStorageEngine.LinkLeadsNowhere(toLink));                             // a link to a link to nothing
+        Assert.True(TraceStorageEngine.LinkLeadsNowhere(toNoDir));                            // its target's directory gone
+        if (OperatingSystem.IsWindows() && FreeDriveLetter() is char free)
+        {
+            string toNoDrive = Path.Combine(dir, "to-no-drive.trc");
+            Assert.True(TryFileLink(toNoDrive, $@"{free}:\archive\seg.trc"));
+            Assert.True(TraceStorageEngine.LinkLeadsNowhere(toNoDrive));                      // a drive letter with no drive behind it
+        }
+
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == gone ? new IOException("test: the share did not answer") : null;
+        try { Assert.False(TraceStorageEngine.LinkLeadsNowhere(toNothing)); }                 // its target not to be asked
+        finally { FileRefusal.ForTest.Value = null; }
+
+        string loopA = Path.Combine(dir, "loop-a.trc"), loopB = Path.Combine(dir, "loop-b.trc");
+        Assert.True(TryFileLink(loopA, loopB));
+        Assert.True(TryFileLink(loopB, loopA));
+        Assert.False(TraceStorageEngine.LinkLeadsNowhere(loopA));                             // a loop: resolving it throws
+    }
+
+    /// <summary>
+    /// Makes <paramref name="path"/> a file link to <paramref name="target"/>, which is not there, in place of
+    /// the file at it; false, the file put back as it was, where the platform makes no file link without a
+    /// privilege (Windows outside Developer Mode, not elevated).
+    /// </summary>
+    private static bool TryLinkToNothing(string path, string target)
+    {
+        string aside = path + ".aside";
+        File.Move(path, aside);
+        if (TryFileLink(path, target))
+        {
+            File.Delete(aside);
+            return true;
+        }
+        File.Move(aside, path);
+        return false;
+    }
+
+    /// <summary>A file symbolic link at <paramref name="link"/> to <paramref name="target"/>; false where the platform makes none without a privilege.</summary>
+    private static bool TryFileLink(string link, string target)
+    {
+        try { File.CreateSymbolicLink(link, target); return true; }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { return false; }
+    }
+
+    /// <summary>A drive letter with no drive behind it, from Z down; null when every one has a drive.</summary>
+    private static char? FreeDriveLetter()
+    {
+        var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
+        for (char c = 'Z'; c >= 'D'; c--)
+            if (!used.Contains(c)) return c;
+        return null;
+    }
+
+    /// <summary>
+    /// A fact about file links (#194 round 2): run where this machine makes a file symbolic link without a
+    /// privilege — Linux; Windows in Developer Mode or elevated — and reported SKIPPED elsewhere, not passed
+    /// by returning early: a skip is in the tally CI's skip guard reads, and a pass that asserted nothing is
+    /// not. Its name begins with "Fact", so the Linux step that holds every fact of this class to running and
+    /// passing there counts these too; there a file link is always made.
+    /// </summary>
+    public sealed class FactWhereFileLinksAttribute : FactAttribute
+    {
+        private static readonly Lazy<bool> Made = new(MakesAFileLink);
+
+        public FactWhereFileLinksAttribute()
+        {
+            if (!Made.Value)
+                Skip = "This machine makes no file symbolic link without a privilege (Windows outside Developer Mode, not elevated)";
+        }
+
+        /// <summary>Whether this machine makes a file link: one made in a directory of its own, which is then removed.</summary>
+        private static bool MakesAFileLink()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "ameto-link-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try     { return TryFileLink(Path.Combine(dir, "link.trc"), Path.Combine(dir, "target.trc")); }
+            finally { TestDataDirectory.Delete(dir); }
+        }
+    }
+
+    /// <summary>
+    /// AN OPEN THAT FINDS BYTES ENDS A RUN OF "SHOWN, NOT FOUND" (#190 round 2). A verdict finds the file
+    /// there after two opens found none; the next open finds it — damaged, something still at it — and the
+    /// two after that find no file again: that verdict is the first of a new run, not the second in a row.
+    /// Two looks again from ten seconds later, and nothing said.
+    /// </summary>
+    [Fact]
+    public void An_open_that_finds_bytes_ends_a_run_of_a_file_shown_and_not_found()
+    {
+        string dir  = Dir("shown-found-shown");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        bool notFound = true;
+        reads.OnOpen = (_, path) =>
+        {
+            if (path != busy) return;
+            if (notFound) throw new FileNotFoundException("test: not found", path);
+            throw new InvalidDataException("test: a header with no end");
+        };
+
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: the first verdict
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+
+        notFound = false;
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // bytes, damaged: a first look
+        notFound = true;
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file: another kind, a first look again
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: a new run's first
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("no open finds it", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// …AND SO DOES ONE THE FILE SYSTEM THEN WILL NOT DESCRIBE (#193). As above, but the open that finds the
+    /// damaged bytes gets no look: the file system refuses to say the file's size and last write — no look,
+    /// a failure, its pause growing. The file was found all the same, so the run ends there: the verdict
+    /// that next finds it shown and not found is a new run's first — two looks again from ten seconds
+    /// later, and nothing said — not the second in a row, which waited forty seconds and said a Warning.
+    /// </summary>
+    [Fact]
+    public void An_open_that_finds_bytes_ends_a_run_of_a_file_shown_and_not_found_when_no_look_follows()
+    {
+        string dir  = Dir("shown-found-nolook-shown");
+        string busy = WriteSegment(dir, 6_000, _baseNano, count: 20);
+        WriteSegment(dir, 7_000, _baseNano + 2 * Hour, count: 10);
+
+        var lines = new Lines();
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(busy);
+        using var e = Open(dir, reads, clock, lines);
+        e.LoadColdSegments();
+        reads.ReleaseAll();
+        bool notFound = true;
+        reads.OnOpen = (_, path) =>
+        {
+            if (path != busy) return;
+            if (notFound) throw new FileNotFoundException("test: not found", path);
+            throw new InvalidDataException("test: a header with no end");
+        };
+
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: the first verdict
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+
+        notFound = false;
+        FileRefusal.ForTest.Value = (p, a) =>
+            a == FileRefusal.Access.Look && p == busy ? new IOException("test: the file system did not answer") : null;
+        try
+        {
+            clock.Advance(10_000); e.RetryDeferredColdSegments();        // bytes, damaged, and no look: a failure
+        }
+        finally { FileRefusal.ForTest.Value = null; }
+        TimeSpan failed = e.NextDeferredRetryIn()!.Value;
+        Assert.Equal(TimeSpan.FromSeconds(20), failed);                  // the failure's pause, doubled once
+
+        notFound = true;
+        clock.Advance((long)failed.TotalMilliseconds); e.RetryDeferredColdSegments();   // no file: a first look
+        clock.Advance(10_000); e.RetryDeferredColdSegments();            // no file, and shown: a new run's first
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.DoesNotContain(lines.All, l => l.Message.Contains("no open finds it", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// THE FIRST WAIT STARTS WHEN THE SCAN ENDS (#183 round 4). A scan defers a held file first and runs
+    /// on for a minute after it — a slow share. Stamped from that deferral, the file was due before the
+    /// load had ended, and the first pass opened it at once; now it is due ten seconds after the scan's
+    /// end, and a pass before that opens nothing.
+    /// </summary>
+    [Fact]
+    public void A_file_the_scan_deferred_is_first_due_ten_seconds_after_the_scan_ends()
+    {
+        string dir   = Dir("first-wait");
+        var    files = WriteSegments(dir, 3);
+
+        var clock = new Clock();
+        var reads = new Reads();
+        reads.Hold(files[0]);
+        reads.OnOpen = (_, path) => { if (path == files[2]) clock.Advance(60_000); };   // the scan runs on a minute
+        using var e = Open(dir, reads, clock);
+        e.LoadColdSegments();
+        reads.OnOpen = null;
+
+        Assert.Equal(1, e.DeferredColdSegmentCountForTest);
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextDeferredRetryIn());
+        reads.ResetCount();
+        e.RetryDeferredColdSegments();
+        Assert.Equal(0, reads.Opens);                                    // not due yet: nothing opened
+        clock.Advance(10_000);
+        reads.ReleaseAll();
+        Assert.Equal(1, e.RetryDeferredColdSegments().Joined);
     }
 
     /// <summary>

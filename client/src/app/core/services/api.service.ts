@@ -4,7 +4,7 @@ import { Observable, filter, map } from 'rxjs';
 import { EventDto, EventQueryParams, StatsDto, EventCountsDto, AggregationDto } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft,
+  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
@@ -345,8 +345,8 @@ export class ApiService {
     return this.http.post<AlertPreviewResult>('/api/alerts/preview', req);
   }
   /** The checks a save makes, with nothing read: `{ ok, query }`, or a 400 carrying {@link AlertRuleError}. */
-  validateAlert(req: AlertRuleUpsertRequest): Observable<{ ok: true; query?: string | null }> {
-    return this.http.post<{ ok: true; query?: string | null }>('/api/alerts/validate', req);
+  validateAlert(req: AlertRuleUpsertRequest): Observable<AlertValidation> {
+    return this.http.post<AlertValidation>('/api/alerts/validate', req);
   }
   /** A Logs page query — a search or a `select` — taken apart into a rule's filter, measures and group-by. */
   draftAlert(query: string): Observable<AlertDraft> {
@@ -512,9 +512,11 @@ export class ApiService {
   /**
    * The filter-bar query string, shared by the buffered GET and the SSE stream so the two
    * cannot drift into disagreeing about what the same filter bar means. Note that `spanName`
-   * goes over the wire as `name`, and that the falsy guards drop a literal 0 for the duration
-   * bounds — kept deliberately: a 0 ms floor selects everything, so sending it changes nothing.
-   * The row limit is NOT set here; the two endpoints spell it differently (`limit` vs `max`).
+   * goes over the wire as `name`, and that a duration bound goes whenever it is set, 0 and a
+   * part of a millisecond included: the server applies it exactly — "at most 0 ms" is the traces
+   * that took no time — and refuses one it cannot apply, which the stream reports as a
+   * query-error (D7). The row limit is NOT set here; the two endpoints spell it differently
+   * (`limit` vs `max`).
    */
   private traceListParams(params: SpanQueryParams): URLSearchParams {
     const p = new URLSearchParams();
@@ -523,8 +525,8 @@ export class ApiService {
     if (params.service) p.set('service', params.service);
     if (params.spanName) p.set('name', params.spanName);
     if (params.status) p.set('status', params.status);
-    if (params.minDurationMs) p.set('minDurationMs', String(params.minDurationMs));
-    if (params.maxDurationMs) p.set('maxDurationMs', String(params.maxDurationMs));
+    if (params.minDurationMs != null) p.set('minDurationMs', String(params.minDurationMs));
+    if (params.maxDurationMs != null) p.set('maxDurationMs', String(params.maxDurationMs));
     if (params.httpStatus) p.set('httpStatus', params.httpStatus);
     return p;
   }

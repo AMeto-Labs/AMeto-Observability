@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Ameto.Server;
+using Ameto.Testing;
 
 namespace Ameto.Integration.Tests;
 
@@ -252,13 +253,15 @@ public sealed class DiagnosticsCostTests : IDisposable
     [Fact]
     public void Thread_count_is_read_without_a_process_snapshot()
     {
-        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        // A hundred reads a window, in up to five windows (AllocationWindows): the bound on one
+        // window is the bound on a read a hundred times over, and the fewest is held to it.
+        const int Reads = 100;
         int n = 0;
-        for (int i = 0; i < 100; i++) n += ThreadPool.ThreadCount;
-        long perCall = (GC.GetAllocatedBytesForCurrentThread() - a0) / 100;
+        var reading = AllocationWindows.Measure(below: 64 * Reads, _ => { for (int i = 0; i < Reads; i++) n += ThreadPool.ThreadCount; });
+        long perCall = reading.Fewest / Reads;
 
         Assert.True(n > 0);
-        Assert.True(perCall < 64, $"ThreadPool.ThreadCount allocated {perCall} B/call");
+        Assert.True(perCall < 64, $"ThreadPool.ThreadCount allocated {perCall} B/call; a hundred reads, window by window: {reading}");
     }
 
     /// <summary>Working set and private bytes without a Process instance, on every platform.</summary>

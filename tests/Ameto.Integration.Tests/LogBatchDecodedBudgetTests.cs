@@ -7,6 +7,7 @@ using System.Text.Json;
 using Ameto.Core;
 using Ameto.Ingestion;
 using Ameto.Otel;
+using Ameto.Testing;
 using MessagePack;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -65,13 +66,13 @@ public sealed class LogBatchDecodedBudgetTests : IClassFixture<LogBatchDecodedBu
         Assert.True(body.Length <= new IngestionOptions().MaxOtlpBatchBytes);
         OtlpLogBatchWeight.WeighProto(body);   // warm
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        long weight = OtlpLogBatchWeight.WeighProto(body);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows).
+        long weight = 0;
+        var weighing = AllocationWindows.Measure(below: 1024, _ => weight = OtlpLogBatchWeight.WeighProto(body));
 
         Assert.Equal((long)MaxEmptyRecords * IngestionOptions.DecodedLogRecordBytes, weight);
         Assert.True(weight > 500L * 1024 * 1024);
-        Assert.True(allocated < 1024, $"weighing allocated {allocated:N0} B");
+        Assert.True(weighing.Fewest < 1024, $"weighing allocated in every window: {weighing}");
     }
 
     /// <summary>

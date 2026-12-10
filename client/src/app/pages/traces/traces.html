@@ -152,12 +152,12 @@
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="1" [(ngModel)]="filterMinDurationMs" placeholder="Min ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms" />
             </div>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="1" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms" />
             </div>
 
             <select class="filter-select filter-select--http" [(ngModel)]="filterHttpStatus">
@@ -178,6 +178,12 @@
             <button class="btn-clear" (click)="clearFilters()">
               Clear
             </button>
+            @if (canCreateAlert()) {
+              <button class="btn-alert" (click)="createAlert()" title="Create an alert rule from this search">
+                <lucide-icon name="bell-plus" [size]="12" />
+                Alert
+              </button>
+            }
           </div>
 
         } @else {
@@ -202,6 +208,12 @@
               <lucide-icon name="play" [size]="12" />
               Run
             </button>
+            @if (canCreateAlert()) {
+              <button class="btn-alert" (click)="createAlert()" title="Create an alert rule from this search">
+                <lucide-icon name="bell-plus" [size]="12" />
+                Alert
+              </button>
+            }
           </div>
           <div class="tql-hints">
             <span class="tql-hint-label">Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> for suggestions · Examples:</span>

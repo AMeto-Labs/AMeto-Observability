@@ -4,6 +4,7 @@ using System.Text;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 
 namespace Ameto.Indexing.Tests;
@@ -210,7 +211,8 @@ public sealed class SegmentInvertedBuildParityTests
     public void Add_DoesNotAllocatePerPosting()
     {
         var rng = new Random(1);
-        Span<byte> hex = stackalloc byte[32];
+        // Not stackalloc: the measured build below is a lambda, and a lambda cannot capture a span.
+        byte[] hex = new byte[32];
         // Warm the pool with builds of the same shape, released: the arrays they rented are
         // what the measured build rents back. A cold pool would show every slab and every
         // table doubling as a fresh allocation — the cost of the FIRST group in a process.
@@ -228,21 +230,30 @@ public sealed class SegmentInvertedBuildParityTests
             }
             warm.ReleaseBuildBuffers();
         }
-        var idx = new SegmentInvertedIndex();
-        for (int i = 0; i < 2_000; i++) idx.AddUtf8((uint)i, "@tr"u8, Fill(hex, rng));
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 2_000; i < 100_000; i++)
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows), each a
+        // whole build released at its end. The builds rent from IndexBuildPool, which at every
+        // gen2 collection keeps, in each size, as many arrays as were out at once since the one
+        // before: two collections with no build between them empty it, and the next build
+        // allocates every slab and table anew, 18 824 472 B measured (#200). That build gives them
+        // all back, so the window after it reads 240 B: the index object, all a build on a warm
+        // pool allocates.
+        var builds = AllocationWindows.Measure(below: 64 * 1024, _ =>
         {
-            idx.AddUtf8((uint)i, "@tr"u8, Fill(hex, rng));         // unique: a new term each time
-            idx.AddUtf8((uint)i, "@l"u8, "Information"u8);         // repeat: one dense bucket
-        }
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            var idx = new SegmentInvertedIndex();
+            for (int i = 0; i < 2_000; i++) idx.AddUtf8((uint)i, "@tr"u8, Fill(hex, rng));
+            for (int i = 2_000; i < 100_000; i++)
+            {
+                idx.AddUtf8((uint)i, "@tr"u8, Fill(hex, rng));     // unique: a new term each time
+                idx.AddUtf8((uint)i, "@l"u8, "Information"u8);     // repeat: one dense bucket
+            }
+            idx.ReleaseBuildBuffers();
+        });
 
-        // 98k new 32-byte terms: the old build allocated a string, a list, an int[] and a
+        // 100k new 32-byte terms: the old build allocated a string, a list, an int[] and a
         // dictionary entry per term (~150 B each, ~15 MB) plus the dictionary doublings. The
         // arena stores them in pooled slabs and allocates nothing per term.
-        Assert.True(bytes < 64 * 1024, $"{bytes} B allocated for 98k new terms");
+        Assert.True(builds.Fewest < 64 * 1024, $"{builds} allocated for 100k new terms");
 
         static ReadOnlySpan<byte> Fill(Span<byte> hex, Random rng)
         {

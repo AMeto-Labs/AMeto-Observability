@@ -236,7 +236,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
             DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
             SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null,
-            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
+            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null,
             [EnumeratorCancellation] CancellationToken ct = default)
         {
             int page = serviceName is null ? -1 : AskedFor(serviceName).Count;
@@ -246,7 +246,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             if (serviceName is not null && _waits.TryGetValue(serviceName, out var wait)) await Task.Delay(wait, ct);
 
             await foreach (var span in _inner.SearchSpansAsync(from, to, serviceName, spanName, status, minDurationNanos,
-                               maxDurationNanos, httpStatusCode, limit, attrHints, scanFloor, ct))
+                               maxDurationNanos, httpStatusCode, limit, attrHints, rootOnly, scanFloor, ct))
                 yield return span;
 
             if (serviceName is not null && _faults.TryGetValue(serviceName, out var fault) && to is { } ceiling)

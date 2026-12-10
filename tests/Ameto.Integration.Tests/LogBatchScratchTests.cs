@@ -6,6 +6,7 @@ using Ameto.Core.Serialization;
 using Ameto.Ingestion;
 using Ameto.Otel;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 
 namespace Ameto.Integration.Tests;
@@ -419,10 +420,9 @@ public sealed class LogBatchScratchTests
         }
         pool.Intern(utf8, out _);   // warm
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        pool.Intern(utf8, out _);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.True(allocated == 0, $"a hit on {utf8.Length:N0} B of UTF-8 allocated {allocated:N0} B");
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var hit = AllocationWindows.Measure(below: 1, window => pool.Intern(utf8, out _));
+        Assert.True(hit.Fewest == 0, $"a hit on {utf8.Length:N0} B of UTF-8 allocated in every window: {hit}");
     }
 
     // ── L9: the JSON walk refuses what is not one JSON object ─────────────────

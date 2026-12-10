@@ -206,8 +206,11 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
 /// rather than missing: a block an edge cuts whose spans would not read from its segment, or read and
 /// are not the ones its sidecar describes — counted whole from its sidecar, its spans in
 /// <paramref name="OutsideAtMost"/>. The second is a segment changed since its sidecar was written
-/// (damaged, most likely): it is not rebuilt, and its windows stay unreadable until it is merged or
-/// expires.</param>
+/// (damaged, most likely): it is not rebuilt, and a window whose edge cuts that block stays unreadable
+/// until the segment is merged or expires — at a read that decompresses the block: past the read's
+/// budget (<c>StatsSidecar.MaxCutBlocksPerRead</c>) a cut block is counted whole without being
+/// decompressed, and the window is not called unreadable for it; one over the whole segment is answered from its sidecar's
+/// body, exact.</param>
 public sealed record TraceStatsRead(
     IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> Services,
     long CoveredFromNano,
@@ -495,6 +498,11 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// "everything down to the oldest of them" — see <see cref="SpanScanFloor"/>. An
     /// implementation that leaves it untouched is asserting it read the window out.
     /// </param>
+    /// <param name="rootOnly">
+    /// Only root spans — no parent id — are handed over, and only they count to
+    /// <paramref name="limit"/>: a hint, as the others are, that storage may use to step over every
+    /// other span before reading its name and service (TraceQL's <c>nestedSetParent &lt; 0</c>).
+    /// </param>
     IAsyncEnumerable<SpanRecord> SearchSpansAsync(
         DateTimeOffset?  from             = null,
         DateTimeOffset?  to               = null,
@@ -506,6 +514,7 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
         short?           httpStatusCode   = null,
         int              limit            = 200,
         IReadOnlyList<AttrHint>? attrHints = null,
+        bool             rootOnly         = false,
         SpanScanFloor?   scanFloor        = null,
         CancellationToken ct              = default);
 }

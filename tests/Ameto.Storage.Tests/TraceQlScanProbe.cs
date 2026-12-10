@@ -67,10 +67,13 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
         await TraceQLExecutor.ExecuteAsync(engine, pred, from, to, 200, CancellationToken.None); // warm
 
         // PROCESS-WIDE ON PURPOSE, unlike the per-row gate below: this page reaches cold segments
-        // and so has a yielding await, which would bill part of itself to another thread. The
-        // other-thread noise it therefore admits is xUnit's output drain — 6 288 B a printed line,
-        // and even the whole suite's backlog (~24 lines ≈ 150 kB) is ~3 B per span scanned against
-        // a 700 B gate.
+        // through async reads, and a read that yields could bill the rest of the page to another
+        // thread. None did when measured (#198): other threads added 0 B in every quiet run, and
+        // beside threads allocating flat out this thread's own count was still the whole page,
+        // 18.7 MB.
+        // The window does not rest on that. The other-thread noise it therefore admits is xUnit's
+        // output drain — 6 288 B a printed line, and even the whole suite's backlog (~24 lines ≈
+        // 150 kB) is ~3 B per span scanned against a 700 B gate.
         long a0   = GC.GetTotalAllocatedBytes(precise: true);
         long loh0 = GC.GetGCMemoryInfo().GenerationInfo[^1].SizeAfterBytes;
         var  sw   = Stopwatch.StartNew();

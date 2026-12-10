@@ -1044,7 +1044,9 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     /// <item>"sidecars met first": their sidecars, the <c>.trc</c> of the block an edge cuts gone (Gone);</item>
     /// <item>"older sidecars met": format-1 sidecars — across an edge (CountedWhole), and with the
     /// window over both (Stale): exact counts from the bodies, but no duration sums, and queued;</item>
-    /// <item>"sidecars held shut": sidecars another program holds with no sharing (Unreachable).</item>
+    /// <item>"sidecars held shut": sidecars another program holds with no sharing (Unreachable);</item>
+    /// <item>"the .trc held shut": the sidecars, and the <c>.trc</c> of each block an edge cuts held with no
+    /// sharing — as Windows answers a file whose deletion is under way (Unreachable, #189).</item>
     /// </list>
     /// Each time the read starts over once, from the snapshot that has the merged segment, and is
     /// exact, sums and all — not unreadable, not short, nothing queued for a rebuild (the files are
@@ -1056,6 +1058,7 @@ public sealed partial class TraceWindowStatsTests : IDisposable
     [InlineData("older sidecars met", false)]
     [InlineData("older sidecars met", true)]
     [InlineData("sidecars held shut", false)]
+    [InlineData("the .trc held shut", false)]
     public async Task Segments_merged_away_under_the_read_are_read_again_from_the_merge(string met, bool inside)
     {
         string dir = Dir("handover");
@@ -1071,6 +1074,7 @@ public sealed partial class TraceWindowStatsTests : IDisposable
             sidecars.Add((StatsOf(trc), bytes, File.ReadAllBytes(StatsOf(trc))));
             File.WriteAllBytes(StatsOf(trc), bytes);
         }
+        var trcs = new[] { (Path: ta, Bytes: File.ReadAllBytes(ta)), (Path: tb, Bytes: File.ReadAllBytes(tb)) };
         var e = Open(dir, new TracesOptions { CompactionMinAge = TimeSpan.Zero });
         Assert.Equal(2, e.ColdSegmentsForTest.Length);
 
@@ -1090,8 +1094,17 @@ public sealed partial class TraceWindowStatsTests : IDisposable
                         File.WriteAllBytes(path, bytes);
                         held.Add(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
                         break;
+                    case "the .trc held shut":
+                        File.WriteAllBytes(path, bytes);
+                        break;
                 }
             }
+            if (met == "the .trc held shut")
+                foreach (var (trc, bytes) in trcs)
+                {
+                    File.WriteAllBytes(trc, bytes);
+                    held.Add(new FileStream(trc, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+                }
         };
         var w = inside ? W(-1_000, 11_000) : W(2_500, 7_500);
 
@@ -1463,6 +1476,42 @@ public sealed partial class TraceWindowStatsTests : IDisposable
 
         Assert.Equal(0, e.StatsRebuildQueuedForTest);
         Assert.Null(e.NextStatsRebuildIn());
+    }
+
+    /// <summary>
+    /// … AND ITS 0 IS NOT THE SHORTEST OF A WINDOW THAT HOLDS ANOTHER SEGMENT TOO (#189). The body's 0
+    /// for such a service is the writer's mark of none; read as a duration, it would be the shortest
+    /// of every window over the whole of that segment and any other span of the service. Its duration
+    /// sum — spans × long.MaxValue — says every span lasts that long: the shortest is the other
+    /// spans', whether they are read from another body or from the blocks an edge cuts. A body whose
+    /// 0 is a span's own — some spans of the service last 0, the others long.MaxValue — keeps it: its
+    /// sum is not every span that long.
+    /// </summary>
+    [Fact]
+    public async Task A_service_whose_every_span_lasts_long_MaxValue_leaves_the_shortest_to_its_other_spans()
+    {
+        string dir     = Dir("longest-and-another");
+        var    longest = Corpus(12_000, duration: i => i % Spellings.Length == 1 ? long.MaxValue : Durations[i % Durations.Length]);
+        var    another = Corpus(12_000, firstMs: 50_000, seed: 2);
+        var    mixed   = Corpus(12_000, firstMs: 100_000, seed: 3,
+                                duration: i => i % Spellings.Length != 1 ? Durations[i % Durations.Length] : i % 2 == 0 ? 0 : long.MaxValue);
+        SpanWriter.Write(dir, longest);
+        SpanWriter.Write(dir, another);
+        SpanWriter.Write(dir, mixed);
+        var e   = Open(dir);
+        var all = longest.Concat(another).Concat(mixed).ToList();
+
+        // Two bodies, then a body and a segment an edge cuts: the other segment's shortest, never the
+        // mark of none. Then a body whose 0 is a span's own, beside another: 0.
+        foreach (var (w, shortest) in new[] { (W(-1_000, 70_000), 1_000L), (W(-1_000, 55_000), 1_000L), (W(40_000, 120_000), 0L) })
+        {
+            var read = await Read(e, w);
+            var want = Count(all, w.FromNano, w.ToNano);
+            Assert.Equal(shortest, want["ledger"].Min);
+            AssertCounts(want, read);
+            AssertExact(read, w);
+        }
+        Assert.Equal(0, e.StatsRebuildQueuedForTest);
     }
 
     // ── Merges, rebuilds and the rollback's reader ─────────────────────────────

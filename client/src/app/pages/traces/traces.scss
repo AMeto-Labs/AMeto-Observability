@@ -416,6 +416,23 @@
   &:hover { border-color: var(--error); color: var(--error); }
 }
 
+// A rule from the search on screen: the editor opens with it (design canvas, «Алерты», entry points).
+.btn-alert {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ctl-h);
+  padding: 0 10px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+  &:hover { border-color: var(--accent); color: var(--accent); }
+}
+
 // ── TraceQL bar ───────────────────────────────────────────────────────────────
 // 28px — a little taller than the filter controls, because it is the one box a whole query is
 // typed into (design canvas).
@@ -425,6 +442,7 @@
   gap: 8px;
 
   .btn-apply { display: flex; align-items: center; gap: 5px; height: 28px; }
+  .btn-alert { height: 28px; }
 }
 
 .tql-wrap {

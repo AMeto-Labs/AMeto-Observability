@@ -1082,7 +1082,7 @@ public sealed class McpStalledTraceStoreTests(McpStalledTraceStoreTests.Host hos
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
             DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
             SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null,
-            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
+            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);

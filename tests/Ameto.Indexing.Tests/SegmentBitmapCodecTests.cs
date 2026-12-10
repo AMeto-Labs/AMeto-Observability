@@ -137,6 +137,14 @@ public sealed class SegmentBitmapCodecTests
         for (int i = 0; i < 2_000; i++) { int w = SegmentBitmapCodec.Encode(offsets, buf); SegmentBitmapCodec.Decode(buf.AsSpan(0, w), outBuf); }
 
         const int iters = 100_000;
+        // ONE WINDOW, NOT THE FEWEST OF SEVERAL (AllocationWindows), because the loop allocates
+        // nothing: 0 B in all 7 windows measured (#198), in the full suite, alone, and beside one or
+        // four threads allocating flat out with a gen0 collection every 5-50 ms, up to 358
+        // collections inside one window. A call that allocates nothing moves this thread's count at
+        // most once, by at most 8 112 B in #196's probe; of the tests' own windows beside noise
+        // threads, none grew by more than 8 216 B but those that allocated more themselves or had a
+        // gen2 collection in them (#198). Both are under the bound of 10 000 B. Nor can a trim of
+        // the pool reach this loop (#200): its buffers are rented before the window.
         // The sum is consumed by an assertion after the loop rather than by GC.KeepAlive:
         // KeepAlive takes an object, so passing a long BOXED it — 24 B per iteration, all of
         // it charged to the codec, which made this test report 24 B/call for a codec that

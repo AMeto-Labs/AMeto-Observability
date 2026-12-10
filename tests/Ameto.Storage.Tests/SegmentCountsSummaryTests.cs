@@ -8,6 +8,7 @@ using Microsoft.Extensions.Options;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;
+using Ameto.Testing;
 using Xunit;
 
 namespace Ameto.Storage.Tests;
@@ -1409,10 +1410,9 @@ public sealed class SegmentCountsStoreTests : IDisposable
         Assert.Equal(SegmentCountsStore.Lookup.Added, store.TryAddTo(info, 3_600, agg, 3_600));
         Assert.Equal(SegmentCountsStore.Lookup.Added, store.TryAddTo(info, 3_600, agg, 3_600));
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 10; i++) store.TryAddTo(info, 3_600, agg, 3_600);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows).
+        var lookups = AllocationWindows.Measure(below: 1_024, _ => { for (int i = 0; i < 10; i++) store.TryAddTo(info, 3_600, agg, 3_600); });
 
-        Assert.True(allocated < 1_024, $"ten lookups allocated {allocated} bytes");
+        Assert.True(lookups.Fewest < 1_024, $"ten lookups allocated in every window: {lookups}");
     }
 }

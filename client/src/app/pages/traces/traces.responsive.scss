@@ -370,7 +370,8 @@
 
     .filter-search,
     .btn-apply,
-    .btn-clear { display: none; }
+    .btn-clear,
+    .btn-alert { display: none; }
 
     .filter-select { grid-column: 1 / -1; width: 100%; height: 36px; }
     .dur-input     { width: 100%; height: 36px; }
@@ -378,7 +379,8 @@
 
   .traceql-bar {
     .tql-input { height: 36px; }
-    .btn-apply { display: none; }
+    .btn-apply,
+    .btn-alert { display: none; }
   }
 
   .jump-bar {

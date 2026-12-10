@@ -23,6 +23,8 @@ import { SuggestInputDirective } from '../../shared/suggest/suggest-input.direct
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { ScopedSearchHistory, SearchHistoryService } from '../../core/services/search-history.service';
 import { SearchScope } from '../../core/models/search-history.model';
+import { AuthService } from '../../core/services/auth.service';
+import { groupByParam, parseMetricFilters } from '../../shared/utils/metric-filters';
 
 const PRESETS: readonly [string, number][] = [
   ['15m', 0.25], ['30m', 0.5], ['1h', 1], ['3h', 3], ['6h', 6], ['12h', 12], ['24h', 24],
@@ -56,6 +58,8 @@ export class MetricsComponent implements OnInit, OnDestroy {
   private router         = inject(Router);
   private route          = inject(ActivatedRoute);
   private historyService = inject(SearchHistoryService);
+  /** Rules are an admin's to write: the Alert button is theirs. */
+  readonly canCreateAlert = inject(AuthService).isAdmin;
   /** The one place this page names its scope; the template binds [scope]="historyScope",
    *  so the component and the panel cannot quietly disagree. */
   readonly historyScope: SearchScope = 'metrics';
@@ -186,7 +190,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
       this.pending = {
         agg:     (q.get('agg') as MetricAggregation) || 'rate',
         q:       q.get('q') ? +q.get('q')! : 0.95,
-        gb:      q.get('gb') ? q.get('gb')!.split(',').filter(Boolean) : [],
+        gb:      groupByParam(q),
         filters: q.get('filters') ?? '',
       };
     }
@@ -195,14 +199,16 @@ export class MetricsComponent implements OnInit, OnDestroy {
   private syncUrl() {
     const m = this.selected();
     const inQuery = this.mode() === 'query';
-    const qp: Record<string, string | null> = {
+    const qp: Record<string, string | string[] | null> = {
       range:   this.preset() === '1h' ? null : this.preset(),
       cfrom:   this.preset() === 'custom' && this.customFrom ? this.customFrom : null,
       cto:     this.preset() === 'custom' && this.customTo   ? this.customTo   : null,
       metric:  inQuery && m ? m.name : null,
       agg:     inQuery && m ? this.aggregation() : null,
       q:       inQuery && m && this.aggregation() === 'quantile' ? String(this.quantile()) : null,
-      gb:      inQuery && m && this.groupBy().length ? this.groupBy().join(',') : null,
+      // Each key in a 'by' of its own (groupByParam); an address's 'gb' of an earlier build goes.
+      by:      inQuery && m && this.groupBy().length ? this.groupBy() : null,
+      gb:      null,
       filters: inQuery && m && this.filtersRaw().trim() ? this.filtersRaw().trim() : null,
     };
     this.router.navigate([], {
@@ -305,7 +311,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
     this.syncUrl();
 
     const from = this.fromIso(), to = this.toIso(), step = this.stepStr();
-    const filters = this.parseFilters(this.filtersRaw());
+    const filters = parseMetricFilters(this.filtersRaw());
     const histogram = m.type === 'Histogram';
     const noGroup   = this.groupBy().length === 0;
 
@@ -367,7 +373,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
 
     const from = this.fromIso(), to = this.toIso(), step = this.stepStr();
     const side = (s: ExprSide): MetricQueryRequest =>
-      ({ metric: s.metric, from, to, step, aggregation: s.agg, filters: this.parseFilters(s.filters) });
+      ({ metric: s.metric, from, to, step, aggregation: s.agg, filters: parseMetricFilters(s.filters) });
 
     this.api.queryMetricExpr({
       left: side(this.exprLeft), right: side(this.exprRight),
@@ -392,6 +398,25 @@ export class MetricsComponent implements OnInit, OnDestroy {
     this.runQuery();
   }
 
+  /**
+   * A rule from the builder's query (design canvas, «Алерты», entry points): the metric, its
+   * aggregation and quantile, the label filter as written and the group-by go over as they are, in
+   * the names this page's own address uses. The expression mode has none to give: it sums each
+   * side to one series, so it cannot split by group.
+   */
+  createAlert(): void {
+    const m = this.selected();
+    if (this.mode() !== 'query' || !m) return;
+    void this.router.navigate(['/signals/rules/new'], { queryParams: {
+      from:    'metrics',
+      metric:  m.name,
+      agg:     this.aggregation(),
+      q:       this.aggregation() === 'quantile' ? String(this.quantile()) : null,
+      by:      this.groupBy().length ? this.groupBy() : null,
+      filters: this.filtersRaw().trim() || null,
+    } });
+  }
+
   private recordHistory(): void {
     if (this.mode() !== 'query') return; // expr mode has no canonical form — see serialiseQuery
     const m = this.selected();
@@ -408,7 +433,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
     if (!p) return raw;
     const agg = p.agg === 'quantile' ? `p${Math.round(p.quantile * 100)}` : p.agg;
     let s = `${p.metric} · ${agg}`;
-    if (p.groupBy.length) s += ` by ${p.groupBy.join(',')}`;
+    if (p.groupBy.length) s += ` by ${p.groupBy.join(', ')}`;
     if (p.filters)        s += ` · ${p.filters}`;
     return s;
   };
@@ -471,8 +496,11 @@ export class MetricsComponent implements OnInit, OnDestroy {
     this.api.searchTraces({
       from: new Date(e.tsMs - half).toISOString(),
       to:   new Date(e.tsMs + half).toISOString(),
-      minDurationMs: Math.max(1, Math.floor(e.loMs)),
-      maxDurationMs: isFinite(e.hiMs) ? Math.ceil(e.hiMs) : undefined,
+      // Whole milliseconds around the cell, never below 0: the list applies 0 (D7), and refuses a
+      // minimum above the maximum — which a floor of 1 made of the first cell of OTel's default
+      // bounds, (−∞, 0], and the refusal would have reached this panel as no traces at all.
+      minDurationMs: Math.max(0, Math.floor(e.loMs)),
+      maxDurationMs: isFinite(e.hiMs) ? Math.max(0, Math.ceil(e.hiMs)) : undefined,
       limit: 50,
     }).pipe(catchError(() => of([] as TraceRowDto[]))).subscribe(rows => {
       this.corrTraces.set([...rows].sort((a, b) => b.durationNanos - a.durationNanos));
@@ -491,16 +519,6 @@ export class MetricsComponent implements OnInit, OnDestroy {
   }
   private toIso(): string | undefined {
     return this.preset() === 'custom' ? (localToIso(this.customTo) || undefined) : undefined;
-  }
-  private parseFilters(raw: string): Record<string, string> | undefined {
-    const out: Record<string, string> = {};
-    for (const pair of (raw || '').split(',')) {
-      const eq = pair.indexOf('=');
-      if (eq <= 0) continue;
-      const k = pair.slice(0, eq).trim(), v = pair.slice(eq + 1).trim();
-      if (k && v) out[k] = v;
-    }
-    return Object.keys(out).length ? out : undefined;
   }
 
   // ── Chart ─────────────────────────────────────────────────────────────────
@@ -605,13 +623,19 @@ function defaultAgg(m: MetricCatalogDto): MetricAggregation {
  * Expr A∘B mode has no canonical form here — syncUrl itself nulls every builder param
  * while in expr mode (nothing to serialise), so expr runs are deliberately never
  * recorded; see the mode guard in MetricsComponent.recordHistory.
+ *
+ * The keys to group by keep the spelling the rows saved before were written in — one gb,
+ * joined with commas — while no key has a comma: a saved row is matched by its text, so a
+ * pinned query run again stays one row. A key with a comma, which that spelling splits in
+ * two, puts each key in a by of its own (groupByParam reads both).
  */
 function serialiseQuery(metric: string, agg: MetricAggregation, quantile: number, groupBy: string[], filters: string): string {
   const p = new URLSearchParams();
   p.set('metric', metric);
   p.set('agg', agg);
   if (agg === 'quantile') p.set('q', String(quantile));
-  if (groupBy.length) p.set('gb', groupBy.join(','));
+  if (groupBy.some(k => k.includes(','))) for (const key of groupBy) p.append('by', key);
+  else if (groupBy.length)                  p.set('gb', groupBy.join(','));
   const f = filters.trim();
   if (f) p.set('filters', f);
   return p.toString();
@@ -630,7 +654,7 @@ function parseQuery(s: string): ParsedQuery | null {
     metric,
     agg:      (p.get('agg') as MetricAggregation) || 'rate',
     quantile: p.get('q') ? +p.get('q')! : 0.95,
-    groupBy:  p.get('gb') ? p.get('gb')!.split(',').filter(Boolean) : [],
+    groupBy:  groupByParam(p),
     filters:  p.get('filters') ?? '',
   };
 }

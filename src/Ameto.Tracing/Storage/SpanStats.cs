@@ -3,8 +3,8 @@ using System.Runtime.InteropServices;
 namespace Ameto.Tracing.Storage;
 
 /// <summary>
-/// Histogram boundaries (upper-exclusive) in nanoseconds — 19 edges = 20 buckets.
-/// Bucket 19 catches everything ≥ 1800s.
+/// Histogram boundaries (upper-exclusive) in nanoseconds — 18 bounds = 19 buckets (<see cref="Count"/>).
+/// Bucket 18, the last, catches everything ≥ 1800 s.
 /// </summary>
 public static class HistogramBuckets
 {
