@@ -257,13 +257,16 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 PersistedSeen = row.LastSeen,
             };
         }
+        // A rule the store does not hold is not checked: one deleted is dropped (DropUnknownRule), one it
+        // could not read kept (KeepUnread), and each says so — not that its first check closes them.
         foreach (var (ruleId, n) in stale)
-            _logger.LogWarning(
-                "Alert rule {Rule}: {Rows} group(s), {Firing} of them firing, restored from rows that no longer stand for a group "
-              + "of the rule as it is now — {Edited} tracked under its definition before an edit no check saw, the rest with a key "
-              + "that does not give the id they were tracked by under its keys as they are now; the rule's first check that "
-              + "reads its window resolves the firing ones (\"rule changed\") and drops them all — a rule disabled since "
-              + "resolves them (\"rule disabled\") as it does any group of its own", ruleId, n.Rows, n.Firing, n.Edited);
+            if (_store.GetById(ruleId) is not null)
+                _logger.LogWarning(
+                    "Alert rule {Rule}: {Rows} group(s), {Firing} of them firing, restored from rows that no longer stand for a group "
+                  + "of the rule as it is now — {Edited} tracked under its definition before an edit no check saw, the rest with a key "
+                  + "that does not give the id they were tracked by under its keys as they are now; the rule's first check that "
+                  + "reads its window resolves the firing ones (\"rule changed\") and drops them all — a rule disabled since "
+                  + "resolves them (\"rule disabled\") as it does any group of its own", ruleId, n.Rows, n.Firing, n.Edited);
         foreach (var (ruleId, groupId) in unreadable)
             _groups.GetOrAdd(ruleId, static _ => new RuleGroups()).Unreadable.Add(groupId);
     }
@@ -1086,10 +1089,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send, an
     /// escalation, and a close a check decided — the condition no longer met, a group gone. A close an
     /// operator's act made goes through them, known by its note: the rule changed, disabled or
-    /// deleted. Its state, or its group, is forgotten with it, so nothing after it could close the
+    /// deleted. Its state, or its group, is forgotten with it, so nothing after it would close the
     /// incident a receiver opened under the rule's or the group's id. Only a firing one is closed; one
     /// that fired under the silence is closed all the same, as nothing kept tells whether its trigger
     /// went out.
+    ///
+    /// <para>But for a group the same check took again under the same id, pending or firing — a rule
+    /// changed with its keys kept (<see cref="GroupStep.GoOn"/>): the incident a receiver holds under
+    /// that id goes on, so its close keeps to the silence with what the check decided for the group,
+    /// and its own resolve closes it, once it is heard.</para>
     ///
     /// <para><see cref="Dispatch"/> and <see cref="DispatchGroups"/> ask it of every notice, the rule's
     /// and each group's, and nothing else decides: a close that is to go through a silence is said
@@ -1098,12 +1106,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
     /// <param name="note">Why it was closed, when not by a check of the rule.</param>
-    internal static bool PassesSilence(AlertState state, string? note) =>
-        state == AlertState.Ok && note is RuleChanged or RuleDisabled or RuleDeleted;
+    /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
+    /// took the group again, pending or firing. Never for a rule's own state, whose incident is under
+    /// the rule's id: a rule split now opens its groups under theirs.</param>
+    internal static bool PassesSilence(AlertState state, string? note, bool goesOn) =>
+        state == AlertState.Ok && !goesOn && note is RuleChanged or RuleDisabled or RuleDeleted;
 
     private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
     {
-        if (!PassesSilence(state, note) && (IsSilenced(rule.Id) || IsInMaintenance(rule, now))) return;
+        if (!PassesSilence(state, note, goesOn: false) && (IsSilenced(rule.Id) || IsInMaintenance(rule, now))) return;
         var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
         _onDispatchForTest?.Invoke(fired);
         outbox.Add(fired);
@@ -1345,13 +1356,13 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     private void DispatchGroups(
         List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
-        int firing, int overLimit, bool escalation = false, string? readNote = null)
+        int firing, int overLimit, bool escalation = false, string? readNote = null, IReadOnlySet<string>? goOn = null)
     {
         if (groups.Count == 0) return;
         // A silence of the rule or of the group (IsSilenced, with the group's id, reads both), or a
         // maintenance window, mutes a group's notice; the close of an operator's act goes through.
         bool inMaintenance = IsInMaintenance(rule, now);
-        var audible = groups.Where(g => PassesSilence(state, g.Note) || !inMaintenance && !IsSilenced(rule.Id, g.Id)).ToList();
+        var audible = groups.Where(g => PassesSilence(state, g.Note, goOn?.Contains(g.Id) == true) || !inMaintenance && !IsSilenced(rule.Id, g.Id)).ToList();
         if (audible.Count == 0) return;
         audible.Sort((a, b) => rule.FiresAbove ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value));
 

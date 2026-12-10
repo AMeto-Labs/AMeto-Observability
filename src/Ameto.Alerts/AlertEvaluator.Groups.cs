@@ -493,6 +493,13 @@ public sealed partial class AlertEvaluator
         /// <summary>The groups <see cref="Rows"/> are of, in the same order: settled by the write (<see cref="WriteStep"/>).</summary>
         public readonly List<GroupState>         Written    = [];
         public readonly List<string>             Forgotten  = [];
+        /// <summary>
+        /// Groups the check closed, "rule changed", and took again under the same id, pending or
+        /// firing — a rule changed with its keys kept: the incident a receiver holds under that id goes
+        /// on, so the close keeps to a silence, as what the check decided for the group does
+        /// (<see cref="PassesSilence"/>). Null when there are none.
+        /// </summary>
+        public HashSet<string>? GoOn;
         /// <summary>Groups taken in again whose row a restart could not read (<see cref="RuleGroups.Unreadable"/>): the row is replaced whole.</summary>
         public readonly List<string>             Replaced   = [];
         /// <summary>Groups firing after the check.</summary>
@@ -540,7 +547,7 @@ public sealed partial class AlertEvaluator
         foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
-        DispatchGroups(outbox, rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote, goOn: step.GoOn);
         DispatchGroups(outbox, rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         DispatchGroups(outbox, rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         DispatchGroups(outbox, rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
@@ -793,6 +800,13 @@ public sealed partial class AlertEvaluator
 
         foreach (var gs in rg.Groups.Values)
             if (gs.State.State == AlertState.Firing) step.Firing++;
+
+        // A group closed by this check that it took again under the same id, pending or firing: its
+        // incident goes on at the receivers (GoOn). A close of a group the check resolved or forgot
+        // leaves it quiet, or gone.
+        foreach (var n in step.Resolved)
+            if (rg.Groups.TryGetValue(n.Id, out var again) && again.State.State is AlertState.Pending or AlertState.Firing)
+                (step.GoOn ??= new HashSet<string>(StringComparer.Ordinal)).Add(n.Id);
 
         // The rows are those of the groups the check keeps: a group forgotten after it was changed —
         // quiet for a day after its resolve — has its row deleted, and not written back after the
