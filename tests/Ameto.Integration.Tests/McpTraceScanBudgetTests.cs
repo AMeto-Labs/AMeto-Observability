@@ -21,8 +21,8 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(50));
-        // 1 500 spans a millisecond apart; one in a hundred matches. The pages of the default limit
-        // read 500 spans each, so the window takes four of them — and each page waits 800 ms, so
+        // 1 500 spans a millisecond apart; one in a hundred matches. The pages hand over four
+        // matching spans each, so the 15 matches take four of them — and each page waits 800 ms, so
         // the first call, with 3 s, runs out of time before its fourth.
         var spans   = new List<McpTraceTesting.Span>(1500);
         var needles = new HashSet<string>(StringComparer.Ordinal);
@@ -34,6 +34,7 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
             spans.Add(span);
         }
         McpTraceTesting.Write(host, [.. spans]);
+        host.Engine.Shrink(service, 125);
         host.Engine.Slow(service, TimeSpan.FromMilliseconds(800));
 
         var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "slow pages", [service]);
@@ -217,30 +218,32 @@ public sealed class McpTraceScanBudgetTests(ShortBudgetHost host) : IClassFixtur
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
-        // T's root at 600.5 ms past t0 and its child at 530; spans that do not match at 600.2, and
-        // 498 a millisecond apart from 601 up; a row a call. The first page reads 500 spans, down
-        // to 600.2: it meets T by its root and reads it whole, placed at its child, under the
-        // page's floor — the next page sends it. That page waits past the 3 s the call has: the
-        // call hands on the floor, 600.2, under T's root, as its cursor.
+        // T's root at 600.5 ms past t0 and its child at 530; a row a call. A stored file the first
+        // page cannot read just then holds its floor at 600.2, and its scan gives the spans under
+        // the floor as well: the page meets T at its child, under the floor, and leaves it for the
+        // page whose window reaches its place. That page, the file read again, waits past the 3 s
+        // the call has: the call hands on the floor, 600.2, under T's root, as its cursor.
         //   The next call's page meets T by both spans, and T's read now leaves the child out: one
         // match of the two the page met, at the root, above the cursor. Taken by its read, T was
         // sent; it never was. The read is short, and T is named — as one an earlier answer may
         // have sent: T stands at or above the cursor.
-        //   With a match of T at 700, above the cursor — and a span that does not match fewer, so
-        // that the first page stops where it did —, the read returns two matches, as many as the
+        //   With a match of T at 700, above the cursor, the read returns two matches, as many as the
         // page met: the one at 700 lies above the page's top, which the page did not read, and is
         // not counted. T is named all the same.
         var t    = McpTraceTesting.NewTraceId();
         var root = McpTraceTesting.NewSpanId();
         McpTraceTesting.Write(host,
             new McpTraceTesting.Span(t, root, service, "match", t0 + 600 * Ms + Ms / 2),
-            new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", t0 + 530 * Ms) { Parent = root },
-            One(service, "noise", t0 + 600 * Ms + Ms / 5));
+            new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", t0 + 530 * Ms) { Parent = root });
         if (matchAbove)
             McpTraceTesting.Write(host,
                 new McpTraceTesting.Span(t, McpTraceTesting.NewSpanId(), service, "match", t0 + 700 * Ms) { Parent = root });
-        McpTraceTesting.Write(host, Noise(service, t0 + 601 * Ms, matchAbove ? 497 : 498));
-        host.Engine.Before(service, page: 1, _ => host.Engine.Slow(service, TimeSpan.FromSeconds(5)));
+        host.Engine.Fault(service, t0 + 600 * Ms + Ms / 5, permanent: false);
+        host.Engine.Before(service, page: 1, _ =>
+        {
+            host.Engine.Fault(service, long.MinValue, permanent: false);
+            host.Engine.Slow(service, TimeSpan.FromSeconds(5));
+        });
 
         var (_, key) = await McpTraceTesting.ProfileAsync(admin, "short after a cut", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);

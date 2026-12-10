@@ -436,26 +436,26 @@ internal sealed class TraceTools
         if (found.Skipped)
             sb.Append("note: a part of the window was passed over by the scan; some traces in it may be missing from these results. Narrow the window to read it.\n");
         if (found.Stalled is { } stall)
-            // A page reads at most MaxPage traces and ten times as many spans — the spans its scan
-            // reads, by the hints, not the ones that match —, over a band of the window down to a
-            // millisecond (Band): a millisecond that holds more cannot be read past; exactly as
-            // many are read through. A floor a stored file it could not read put there is held
-            // whatever the band and the size, in every window that reaches into the file's time.
-            // A file the store could not read just then — one a merge was handing over, a mount
-            // that blinked — holds it too while the fault lasts, but the engine gives such a fault
-            // as a floor alone, not as a page that is unreadable: until it says why a page stopped,
-            // that stop is not told from a crowd's, and the words name both, and a later call. A
-            // page said to be unreadable may have stopped at a crowd all the same — a store that
-            // lost a file says so of every page —, and a narrower window passes a crowd.
+            // Why the last page could not move past, as its scan says (Asking): a crowd of matches —
+            // more traces of one instant than the executor keeps, or more matching spans than the
+            // scan hands over —, the scan's budget, spent within the millisecond of the instant, or a
+            // stored file the store could not read just then, which holds its floor while the fault
+            // lasts. A window that ends a millisecond before the instant passes each of them; a later
+            // call passes the file once it reads. A file it cannot read at all holds no floor (Д1):
+            // the search reads on under it, and the note above says that part apart.
             sb.Append("note: the search could not move past ").Append(FormatNano(stall.At)).Append(" UTC: ")
-              .Append(stall.Unreadable ? "a stored file there could not be read, or " : "")
-              .Append("within a millisecond of that instant lie more than 1 000 matching traces, or more than 10 000 spans the scan reads, ")
-              .Append("matching or not (of the service the search is narrowed to, else of every service) — more than a page reads")
-              .Append(stall.Unreadable
-                  ? ". Narrow the window to end at least a millisecond before it, or call again; neither passes a stored file " +
-                    "that cannot be read, which stops every window that reaches into its time.\n"
-                  : " —, or a stored file there could not be read just then. " +
-                    "Narrow the window to end at least a millisecond before it, or call again.\n");
+              .Append(stall.Cause switch
+              {
+                  SpanScanStop.Fault =>
+                      "a stored file there could not be read just then. Call again, or narrow the window to end at least a millisecond before it.\n",
+                  SpanScanStop.Budget =>
+                      "within a millisecond of that instant lie more than about 100 000 spans of the services the search reads, matching " +
+                      "or not — more than a page tests its filter on. Narrow the filter by service, status or duration, which a page " +
+                      "tests first, or the window to end at least a millisecond before it.\n",
+                  _ =>
+                      "within a millisecond of that instant lie more than 1 000 matching traces, or more than 10 000 matching spans — " +
+                      "more than the largest page holds. Narrow the window to end at least a millisecond before it.\n",
+              });
         // Met by a page, read by id, and not sent: the read returned none of the trace's matches in
         // the window, or it was short and placed the trace at or above the boundary (PageAsync).
         // The profile's own predicate found them, so their ids are its to see, as a trace whose
@@ -601,12 +601,15 @@ internal sealed class TraceTools
     }
 
     /// <summary>
-    /// The instant a search could not move past, and whether the page that could not was said to be
-    /// unreadable — one that met a stored file that cannot be read, whose floor no page moves, larger
-    /// or narrower. One that was not may have met a file the store could not read just then: the
-    /// engine gives such a fault as a floor alone, which a page does not tell from a crowd's.
+    /// The instant a search could not move past, and what held the last page asked there, as its scan
+    /// says (<see cref="TraceQueryPage.StoppedBy"/>, <see cref="Asking"/>): the limit of the largest
+    /// page or the executor's cut of it — a crowd of matches —, its budget, or a stored file the store
+    /// could not read just then, asked again once (<see cref="SpanScanStop.Fault"/>). The soft stop
+    /// (<see cref="SpanScanStop.Time"/>) is never one: a search asks its pages without one, and its
+    /// own time runs out as the call's. <see cref="SpanScanStop.None"/>: the instant is the last a
+    /// span's time can hold, and no page is asked above it.
     /// </summary>
-    private sealed record Stall(long At, bool Unreadable);
+    private sealed record Stall(long At, SpanScanStop Cause);
 
     /// <summary>
     /// A trace as a search shows it: one row made of every span of it in the window that the
@@ -686,18 +689,17 @@ internal sealed class TraceTools
     /// trace no higher than a page met it, is not known to be short, nor are the ones
     /// <see cref="Meeting"/> names: whether a read was whole is the engine's to say (its D5). With
     /// every read whole, no trace is sent short or named.</item>
-    /// <item>A page is asked up to the millisecond above the boundary, over a band of the window
-    /// under it (<see cref="Band"/>). When its floor is not below the boundary, it can send nothing,
-    /// and the next page would be the same one: more traces placed at the boundary's instant than
-    /// the page kept — the executor cuts the groups of one instant by trace id, and says only where —,
-    /// more spans there than its scan read, or a scan that filled with spans from under the boundary
-    /// and stopped above a stored file it did not open. The page is asked again larger, up to
-    /// <see cref="MaxPage"/> traces and ten times as many spans, and then over a narrower band, down
-    /// to a millisecond; a millisecond that holds more than the largest page reads, or a stored file
-    /// that cannot be read — or could not just then —, stops the search there (<see cref="Stall"/>).
-    /// The traces the cut left at the floor are not sent as they are: the page does not say whether
-    /// its cut or its scan put the floor there, and under a scan's floor a higher id of the same
-    /// instant may be unread.</item>
+    /// <item>A page is asked up to the millisecond above the boundary, over the window under it: the
+    /// band it reads. When its floor is not below the boundary, it can send nothing, and the next page
+    /// would be the same one. Its scan says what held it (<see cref="Asking"/>): its limit — more
+    /// traces placed at the boundary's instant than the page kept, the executor cutting the groups of
+    /// one instant by trace id and saying only where, or more matching spans there than the scan hands
+    /// over —, and the page is asked again larger, up to <see cref="MaxPage"/> traces; a stored file
+    /// that did not open just then, and it is asked again once; or its budget, which no page passes.
+    /// What still holds it stops the search there (<see cref="Stall"/>). A trace placed at a page's
+    /// floor is not sent from that page: the page does not say whether its scan or its own cut of the
+    /// traces put the floor there, and a scan hands over no span that starts at its floor, so a trace
+    /// of that instant with a higher id may be one the page did not meet.</item>
     /// <item>A trace a page meets above the boundary that no call sent arrived, or moved, after its
     /// band was read — a span written between two pages — and is said to be passed over.</item>
     /// <item>Out of time, the call ends where the boundary stands: a trace whose read was cut is not
@@ -719,7 +721,7 @@ internal sealed class TraceTools
         bool skipped = resume.Skipped, unreadable = resume.Unreadable;
         Stall? stalled = null;
         string? cutRead = null;                            // the trace whose read the time budget cut
-        var  band = new Band(fromNano, Math.Clamp(limit + 10, 50, 200));
+        var  asking = new Asking(Math.Clamp(limit + 10, 50, 200));
 
         var rows  = new List<Hit>(limit);
         var marks = new List<TraceCursor.Mark>(limit);     // the boundary once each row was sent
@@ -743,15 +745,13 @@ internal sealed class TraceTools
         while (true)
         {
             if (call.TimedOut() || ct.IsCancellationRequested) return OutOfTime();
-            if (!TryCeilToMillisecond(boundary.Nano, out var pageTo)) { stalled = new Stall(boundary.Nano, Unreadable: false); return Stopped(); }
-            long top      = pageTo.ToUnixTimeMilliseconds() * 1_000_000L;
-            long bandFrom = band.From(top);
+            if (!TryCeilToMillisecond(boundary.Nano, out var pageTo)) { stalled = new Stall(boundary.Nano, SpanScanStop.None); return Stopped(); }
+            long top = pageTo.ToUnixTimeMilliseconds() * 1_000_000L;
 
             TraceQueryPage page;
             try
             {
-                page = await TraceQLExecutor.ExecuteAsync(_traces!, predicate,
-                    DateTimeOffset.FromUnixTimeMilliseconds(bandFrom / 1_000_000L), pageTo, band.Size, ct).ConfigureAwait(false);
+                page = await TraceQLExecutor.ExecuteAsync(_traces!, predicate, from, pageTo, asking.Size, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (call.TimedOut())
             {
@@ -759,22 +759,22 @@ internal sealed class TraceTools
             }
             unreadable |= page.Unreadable;
 
-            long floor  = band.Floor(page, bandFrom);
-            bool capped = floor != long.MinValue;          // what lies under the floor is still to read
+            long floor  = page.ScanFloorNano;              // long.MinValue: the page read the window out
+            bool capped = page.Capped;                     // what lies under the floor is still to read
             var  above  = boundary;                        // the boundary as the page began
 
             // A floor at the boundary or above it: the page can send nothing — a trace placed above
             // the floor is placed above the boundary, and was sent — and the next page, asked the
-            // same way, would be this one. It is asked larger, up to MaxPage, and then over a
-            // narrower band (Band); the call keeps the size, and the band widens again once a page
-            // settles something.
+            // same way, would be this one. It is asked again as what held it says (Asking): larger
+            // after its limit, the same once after a file that did not open just then; the call
+            // keeps the size.
             if (floor >= above.Nano)
             {
-                if (band.Stuck(top)) continue;
-                stalled = new Stall(above.Nano, page.Unreadable);
+                if (asking.Stuck(page.StoppedBy)) continue;
+                stalled = new Stall(above.Nano, page.StoppedBy);
                 return Stopped();
             }
-            band.Moved();
+            asking.Moved();
 
             var ready = new List<Hit>();                   // met, placed above the floor and below the boundary, not sent
             long met  = long.MaxValue;                     // the highest a row the page gave so far was met at
@@ -797,7 +797,7 @@ internal sealed class TraceTools
                         // A read that leaves out a span the page met — a stored file the read
                         // could not open, or a store that changed between the scan and the read —
                         // is short (Meeting): the trace stands no higher than where the page met it.
-                        var meeting = Meeting.Of(row, bandFrom, top, met);
+                        var meeting = Meeting.Of(row, fromNano, top, met);
                         metBefore.TryGetValue(id, out var earlier);
                         hit = await ReadWholeAsync(traceId, predicate, fromNano, toNano, meeting, earlier, ct).ConfigureAwait(false);
                         (earlier ?? (metBefore[id] = [])).Add(meeting);
@@ -819,7 +819,7 @@ internal sealed class TraceTools
                     // page may not reach the spans this one met — above its band —, and its read is
                     // held to them all the same.
                     if (!metBefore.TryGetValue(id, out var meetings)) metBefore[id] = meetings = [];
-                    meetings.Add(Meeting.Of(row, bandFrom, top, met));
+                    meetings.Add(Meeting.Of(row, fromNano, top, met));
                 }
 
                 // No hit and not named: not read.
@@ -891,79 +891,72 @@ internal sealed class TraceTools
 
     /// <summary>
     /// The most traces a page asks the executor for when a page cannot move past an instant — as
-    /// many as <c>POST /api/traces/query</c> reads, ten times as many spans (10 000, about 6 MB).
+    /// many as <c>POST /api/traces/query</c> reads. Its scan hands over ten matching spans a trace,
+    /// 10 000 (about 6 MB), and up to as many again of the instant it stops at.
     /// </summary>
     private const int MaxPage = 1000;
 
     /// <summary>
-    /// What a search asks the executor for, page after page, from the top of its window down: how
-    /// many traces a page keeps, and the band of the window under the page's top that it reads.
+    /// How a search asks the executor for its pages, from the top of its window down: how many traces
+    /// a page keeps, and whether a page that could not move was asked again as it was. A page whose
+    /// floor is not under the boundary it was asked from settled nothing under it, and the next page,
+    /// asked the same way, would be the same one; its scan says what held it
+    /// (<see cref="TraceQueryPage.StoppedBy"/>), and so what may pass it (Д1):
     /// <list type="bullet">
-    /// <item>A page whose floor is not under the boundary it was asked from settles nothing under
-    /// it, and the next page, asked the same way, would be the same one. It is asked again four times
-    /// larger, up to <see cref="MaxPage"/> traces — more traces placed at the boundary's instant than
-    /// the page kept, or more spans there than its scan read —, and then over a band a quarter as
-    /// wide, down to a millisecond: a scan that fills with spans from all over its window stops above
-    /// the stored files it did not open, at the top of the first of them, however far under that top
-    /// the spans it read lie. A narrower band holds fewer of them, and the scan reaches the file.</item>
-    /// <item>A page over a band read nothing under it: the band's bottom is its floor, as the scan's
-    /// is — the higher of the two —, and only a page whose band reaches the window's bottom can read
-    /// the window out.</item>
-    /// <item>Once a page settles something, the next band is four times as wide, up to the whole
-    /// window. So in one call the pages that settle nothing are at most as many as those that do,
-    /// and up to three that grow the size and about log₄ of the window's milliseconds more — a stop
-    /// at a crowd takes 15 pages in an hour's window, 17 in a day's, 19 in a week's, all but the
-    /// first three at the largest size —; the call's time budget bounds them all. Neither the size
-    /// nor the band goes into the cursor: a call that goes on starts at the first size over the
-    /// whole window, and pays the growing and the narrowing again when it meets the same crowd.</item>
-    /// <item>A page said to be unreadable is asked narrower too, down to a millisecond: a stored
-    /// file it could not read holds its floor in every band that reaches it, but the engine says a
-    /// page is unreadable also with no floor at all — a part of the stored files it lost, or could
-    /// not load at start — and so whether a file or a crowd held the floor, the page does not say.
-    /// A file that cannot be read costs about log₄ of the window's milliseconds of pages more.</item>
+    /// <item>Its limit: a crowd of matches. More traces placed at the boundary's instant than the page
+    /// keeps — the executor cuts the traces of one instant by trace id, and says only where —, or more
+    /// matching spans in the millisecond above the boundary, or at its instant, than its scan hands
+    /// over: ten a trace the page keeps, and up to as many again of the instant it stops at, past which
+    /// it cuts that instant (<see cref="TraceQueryPage.InstantCut"/>). The scan counts only the spans
+    /// the filter selects, so a larger page holds more of them: it is asked again four times larger, up
+    /// to <see cref="MaxPage"/> traces — three pages at most.</item>
+    /// <item>A stored file that did not open just then — a merge handing it over, a mount that
+    /// blinked —, which holds its floor while the fault lasts, whatever the page; the next read
+    /// usually opens it, as the engine says: it is asked again once, as it was.</item>
+    /// <item>Its budget: some 100 000 spans the filter was asked about — every span of the services
+    /// the search reads, past the hints, matching or not —, which a larger page has no more of.
+    /// Nothing passes it.</item>
     /// </list>
+    /// <para>What still holds a page stops the search there, and the answer says which
+    /// (<see cref="Stall"/>). A page is asked over the whole window under its top: a narrower band
+    /// would pass nothing either. The scan reads the window from its top down, the newest first, every
+    /// part of the store in one walk, so what stops a page — its limit, its budget, the executor's
+    /// cut — is decided at the top, whatever the bottom; a file that could not open just then lies in
+    /// every band that reaches the boundary; and a file that cannot be read at all holds no floor: the
+    /// scan reads on under it, and says so. Neither the size nor the asking again goes into the
+    /// cursor: a call that goes on starts at the first size, and pays them again when it meets the
+    /// same stop.</para>
     /// </summary>
-    private sealed class Band(long windowFrom, int size)
+    private struct Asking(int size)
     {
-        private const long Ms = 1_000_000L;
-
-        /// <summary>Of the band under a page's top, in nanoseconds: whole milliseconds, or <see cref="long.MaxValue"/> — down to the window's bottom.</summary>
-        private long _width = long.MaxValue;
-
         /// <summary>The traces a page keeps: grown, never shrunk, for the rest of the call.</summary>
         public int Size { get; private set; } = size;
 
-        /// <summary>The bottom of the band a page asked up to <paramref name="top"/> reads: the window's, or a whole millisecond above it.</summary>
-        public long From(long top) => top - windowFrom <= _width ? windowFrom : top - _width;
+        /// <summary>The page that could not move was asked again as it was; cleared once one moves.</summary>
+        private bool _again;
+
+        /// <summary>A page settled something under its boundary: the next that cannot move may be asked again.</summary>
+        public void Moved() => _again = false;
 
         /// <summary>
-        /// Where a page asked over the band from <paramref name="bandFrom"/> up stopped, an exclusive
-        /// bound — it settled what is placed above it —, or <see cref="long.MinValue"/> when it read the
-        /// window out: the higher of its scan's floor and, under a band, the band's bottom.
+        /// A page settled nothing under its boundary, held by <paramref name="cause"/>: true when the
+        /// next one may pass — four times larger after its limit, up to <see cref="MaxPage"/>; as it
+        /// was, once, after a file that did not open just then. False when nothing will: the largest
+        /// page held by its limit, a file still shut, or the budget.
         /// </summary>
-        public long Floor(TraceQueryPage page, long bandFrom) => Math.Max(
-            page.Capped ? page.ScanFloorNano : long.MinValue,
-            bandFrom > windowFrom ? bandFrom - 1 : long.MinValue);
-
-        /// <summary>A page settled something under its boundary: the next band is four times as wide.</summary>
-        public void Moved() => _width = _width > long.MaxValue / 4 ? long.MaxValue : _width * 4;
-
-        /// <summary>
-        /// A page asked up to <paramref name="top"/> settled nothing under its boundary: the next one
-        /// is asked four times larger or, at the largest size, over a band a quarter as wide. False when
-        /// it can be neither: the page was the largest, over a millisecond.
-        /// </summary>
-        public bool Stuck(long top)
+        public bool Stuck(SpanScanStop cause)
         {
-            if (Size < MaxPage)
+            if (cause == SpanScanStop.Limit && Size < MaxPage)
             {
                 Size = Math.Min(Size * 4, MaxPage);
                 return true;
             }
-            long width = top - From(top);
-            if (width <= Ms) return false;
-            _width = Math.Max(Ms, width / 4 / Ms * Ms);
-            return true;
+            if (cause == SpanScanStop.Fault && !_again)
+            {
+                _again = true;
+                return true;
+            }
+            return false;
         }
     }
 
@@ -1098,11 +1091,11 @@ internal sealed class TraceTools
     /// that reads the trace later: counted from the row's start, it is a lower bound then, not
     /// exact — the scan does not give every match under its floor —, and a read that is whole
     /// returns as many or more. A row of the root says only that the others lay in the band: the
-    /// scan also gives spans under its floor — those of one wide stored file it read whole before a
-    /// narrower one stopped it, a late span of the hot tier (the executor's
-    /// <see cref="TraceQueryPage"/> says so) —, and counted from the floor, a read that is whole
-    /// would count fewer than the page met and be called short. So a row of the root is counted
-    /// over the band.</item>
+    /// scan also gives spans under the page's floor when a stored file it could not open just then
+    /// holds that floor above where the scan itself stopped
+    /// (<see cref="TraceQueryPage.RetryAboveNano"/>), and counted from the floor, a read that is
+    /// whole would count fewer than the page met and be called short. So a row of the root is
+    /// counted over the band.</item>
     /// <item>What is not seen. For a row of the root: a read that left out a span the page met
     /// other than the root while the trace holds as many matches in the band that the page did not
     /// meet — under the page's floor, or at it —, none of them placing it higher than where the page
@@ -1155,14 +1148,14 @@ internal sealed class TraceTools
 
     /// <summary>
     /// The newest trace of the window with a span <paramref name="predicate"/> matches — or none,
-    /// and whether that is known. One page of the executor is not the window: it reads
-    /// <c>limit × 10</c> spans by the hints alone (none for an attribute in the hot tier, none for an
-    /// OR of services) and filters only those, so a page without a row says nothing of what lies
-    /// under its floor. Pages down the window as <see cref="PageAsync"/> does — a page that settles
-    /// nothing is asked larger, then over a narrower band (<see cref="Band"/>) —, until a row, a page
-    /// that read its window out, or <paramref name="ct"/>. <c>Partial</c>: it stopped before the
-    /// window was read — out of time, at a millisecond that holds more than the largest page reads,
-    /// or at a file it could not read, for good or just then — and "none" is then no answer.
+    /// and whether that is known. One page of the executor is not the window: its scan stops at its
+    /// budget of some 100 000 spans the filter is asked about, or at a stored file the store could not
+    /// read just then, so a page without a row says nothing of what lies under its floor. Pages down
+    /// the window as <see cref="PageAsync"/> does — a page that settles nothing is asked again as what
+    /// held it says (<see cref="Asking"/>) —, until a row, a page that read its window out, or
+    /// <paramref name="ct"/>. <c>Partial</c>: it stopped before the window was read — out of time, at
+    /// an instant where the spans a page asks its filter about ran out, or at a file it could not read
+    /// just then —, or a part of the window could not be read at all, and "none" is then no answer.
     /// </summary>
     /// <exception cref="TraceQLException">The predicate could not be run to its end: a regular
     /// expression past its clock on one value, or a page's matches past their budget — the query's
@@ -1173,29 +1166,26 @@ internal sealed class TraceTools
         long fromNano   = from.ToUnixTimeMilliseconds() * 1_000_000L;
         long cursorNano = to.ToUnixTimeMilliseconds() * 1_000_000L;
         bool unreadable = false;
-        var  band       = new Band(fromNano, NewestMatchPage);
+        var  asking     = new Asking(NewestMatchPage);
         try
         {
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!TryCeilToMillisecond(cursorNano, out var pageTo)) return (null, true);
-                long top      = pageTo.ToUnixTimeMilliseconds() * 1_000_000L;
-                long bandFrom = band.From(top);
-                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate,
-                    DateTimeOffset.FromUnixTimeMilliseconds(bandFrom / 1_000_000L), pageTo, band.Size, ct).ConfigureAwait(false);
+                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate, from, pageTo, asking.Size, ct).ConfigureAwait(false);
                 unreadable |= page.Unreadable;
 
-                // Newest first, and every band above this page was read without a match.
+                // Newest first, and every page above this one was read without a match.
                 if (page.Rows.Count > 0) return (page.Rows[0], false);
-                long floor = band.Floor(page, bandFrom);
+                long floor = page.ScanFloorNano;
                 if (floor < fromNano) return (null, unreadable);
                 if (floor >= cursorNano)
                 {
-                    if (band.Stuck(top)) continue;
+                    if (asking.Stuck(page.StoppedBy)) continue;
                     return (null, true);
                 }
-                band.Moved();
+                asking.Moved();
                 cursorNano = floor;
             }
         }
@@ -1776,13 +1766,13 @@ internal sealed class TraceTools
 /// <summary>
 /// Where a <c>traces_search</c> call left off: the nanosecond the search reached — the place of the
 /// last row it sent (its earliest matching span's start) or, when a page was done, the floor that
-/// page stopped at: where its scan stopped, or under the band of the window it was asked over —
+/// page stopped at: where its scan stopped, or the cut the executor made —
 /// and, at a row, that row's trace: the traces of one place go out by trace id, highest first, so
 /// every trace placed at that nanosecond with that id or a higher one was sent, and none with a
 /// lower one. How many traces one instant may hold is not the cursor's to bound but a page's: a
 /// page that cannot move past an instant is asked again larger, up to 1 000 traces
-/// (TraceTools.MaxPage), then over a narrower band, down to a millisecond, and a millisecond that
-/// holds more stops the search, saying so. With it, whether a page so far passed over part of the
+/// (TraceTools.MaxPage), and a millisecond that holds more stops the search, saying so. With it,
+/// whether a page so far passed over part of the
 /// window or met a part it could not read, and whether an answer so far named traces it may not
 /// hold, each said once more by every later call, so that an answer never claims "end of results"
 /// over a window it did not read without a word. Every trace placed above the nanosecond was sent,
@@ -1794,19 +1784,19 @@ internal sealed class TraceTools
 /// (1 passed over, 2 unreadable, 4 named), the last trace id or nothing, the instant and the two
 /// ends of the window in Unix milliseconds — each one a span's time can hold —, and the print.
 ///
-/// <para>A page's floor is where its scan stopped — the start of the last span it read, or the top of
-/// a stored file it did not open or could not read, no higher than the page's top —, the cut the
-/// executor made, or the bottom of the band the page was asked over. A file's top is the start of
-/// its newest span, whatever its service — a file holds the spans of every service written with
-/// it —, so the instant a floor, a stop or a cursor names can be the start of a span of a service
-/// the profile does not see, for a profile of one service too: an instant, never a value. A profile
-/// of one service, or a call narrowed to one, has the engine's scan read that service alone
-/// (<see cref="TraceGuard.Compose"/>); for a profile of several services, or of all, the scan reads
-/// every service — it takes no set of services as a hint — so a floor can also be the last span it
-/// read, of any service, and the spans a page reads, 10 000 at most, are every service's. And every
-/// trace a page meets is read whole, by id, every service's spans of it: the time a search takes
-/// depends on spans the profile does not see whatever its services.
-/// docs/MCP.md says so where it lists the limits.</para>
+/// <para>A page's floor is where its scan stopped — at its limit, the first match it did not hand
+/// over; at its budget, the top of the next part of the store it would have read; or the top of a
+/// stored file it could not open just then, no higher than the page's top — or the cut the executor
+/// made. The top of a part of the store is the start of its newest span, whatever its service — a
+/// stored file, and a block of the hot tier, hold the spans of every service written with them —,
+/// so the instant a floor, a stop or a cursor names can be the start of a span of a service the
+/// profile does not see, for a profile of one service too: an instant, never a value. The scan reads
+/// the services the profile and the filter can select and no others (Д1,
+/// <see cref="TraceGuard.Compose"/>): of a profile of one service, or a call narrowed to one, that
+/// service; of a profile of several, those; of a profile of all, every service — and only their
+/// spans count to a page's budget. And every trace a page meets is read whole, by id, every
+/// service's spans of it: the time a search takes depends on spans the profile does not see
+/// whatever its services. docs/MCP.md says so where it lists the limits.</para>
 /// </summary>
 internal static class TraceCursor
 {
