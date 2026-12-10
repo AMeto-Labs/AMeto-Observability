@@ -252,4 +252,22 @@ public sealed class McpTraceGuardTests
         Assert.DoesNotContain("(a.{0,9}){9}", general);
         Assert.DoesNotContain("99 characters", general);
     }
+
+    // ── A string the filter never closes ──────────────────────────────────────
+
+    [Theory]
+    [InlineData("{ .a = \"x\\")]       // ends right after the backslash that escapes its last character
+    [InlineData(".a = \"x\\")]         // the same without the braces the guard adds
+    [InlineData("{ .a = \"x\\\" }")]   // the escaped quote closes nothing
+    public void AStringTheFilterNeverCloses_IsRefusedAsUnreadable_InTheLexersWords(string filter)
+    {
+        // Before #181 the lexer stepped past the end on the first of these and threw no
+        // TraceQLException: past the guard's catch, the call failed on the server.
+        var refused = Judge(filter, Every);
+        Assert.Null(refused.Predicate);
+        Assert.Equal(RefusalKind.Input, refused.Kind);
+        Assert.StartsWith(
+            "The filter is not TraceQL this server reads: The string opened at position 7 is not closed: it needs a closing \"",
+            refused.Error);
+    }
 }
