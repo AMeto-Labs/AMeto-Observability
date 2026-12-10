@@ -75,4 +75,64 @@ describe('traces filter bar — what a search records in the history', () => {
     c.applyFilters();
     expect(recorded).toEqual([]);
   });
+
+  // The list applies every duration bound it is sent (D7), while the history's TraceQL spells one
+  // only as a whole number of milliseconds above 0. A search with a bound it leaves out would be
+  // recorded wider than it ran: it is not recorded. A minimum of 0 bounds nothing, so leaving it
+  // out is exact, and a whole number above 0 is spelled as before.
+  it('records nothing for a duration bound the query cannot spell yet', () => {
+    for (const [min, max] of [[null, 0.5], [0.5, null], [null, 0], [-5, null], [null, -5]] as const) {
+      const c = boot();
+      c.filterService       = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      c.applyFilters();
+      expect({ min, max, recorded }).toEqual({ min, max, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+  });
+
+  // The list refuses a minimum above the maximum, and a bound above the longest a span can last —
+  // 9223372036854.775807 ms, long.MaxValue nanoseconds (D7). Recorded, such a search would replay as
+  // an empty list, not as the refusal. A minimum equal to the maximum, or a bound at the longest, is
+  // a search like any other.
+  it('records nothing for a search the list refuses: a minimum above the maximum, a bound above the longest', () => {
+    for (const [min, max] of [[5, 2], [1e20, null], [null, 9_223_372_036_855]] as const) {
+      const c = boot();
+      c.filterService       = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      c.applyFilters();
+      expect({ min, max, recorded }).toEqual({ min, max, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+
+    let c = boot();
+    c.filterMinDurationMs = 5;
+    c.filterMaxDurationMs = 5;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ duration >= 5ms && duration <= 5ms }']);
+    TestBed.resetTestingModule();
+
+    c = boot();
+    c.filterMaxDurationMs = 9_223_372_036_854;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ duration <= 9223372036854ms }']);
+  });
+
+  it('leaves out a minimum of 0, and spells a whole number above 0', () => {
+    let c = boot();
+    c.filterService       = 'checkout';
+    c.filterMinDurationMs = 0;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" }']);
+    TestBed.resetTestingModule();
+
+    c = boot();
+    c.filterService       = 'checkout';
+    c.filterMinDurationMs = 250;
+    c.filterMaxDurationMs = 1000;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" && duration >= 250ms && duration <= 1000ms }']);
+  });
 });
