@@ -333,6 +333,76 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(AlertState.Firing, State("floor").State);
     }
 
+    /// <summary>
+    /// THE BUDGET COUNTS ONLY THE SPANS A FILTER IS ASKED ABOUT (Д1, round 2). A quarter of a million spans in the
+    /// window, one in 2 500 an error on /pay: a count of <c>status = error</c> — a filter its hints express whole —
+    /// reads the window to its end, past the read's budget of 200 000, and fires on the hundred errors, exactly. A
+    /// count of the route — a filter its hints do not express, and one no block can be stepped over by, since every
+    /// span carries the key — asks about the newest 200 000 and stops there: its read is a sample, its eighty a
+    /// floor — past 50, and it fires on it, saying how it was read; proving nothing about 95, and that rule waits.
+    /// Counted before the hints, the first stopped at the same 200 000, and never fired.
+    /// </summary>
+    [Fact]
+    public async Task A_count_its_hints_express_reads_past_the_budget_exactly_and_one_they_do_not_is_a_sample()
+    {
+        const int Window = 250_000, Every = 2_500;
+        Assert.True(Ameto.Tracing.TraceQL.TraceQLExecutor.AggregateBudget < Window);
+        for (int k = 0; k < Window / Every; k++)
+        {
+            Spans(Every - 1, attrs: [("http.route", "/cart")]);
+            Spans(1, status: SpanStatusCode.Error, attrs: [("http.route", "/pay")]);
+        }
+        _traces.FlushHotTier();
+        TraceRule("errors", "{ status = error }", AlertMeasureKind.Count, 95);
+        TraceRule("pay-floor", "{ .http.route != \"/cart\" }", AlertMeasureKind.Count, 50);
+        var pay = TraceRule("pay", "{ .http.route != \"/cart\" }", AlertMeasureKind.Count, 95);
+
+        await Check();
+
+        Assert.Equal(["errors", "pay-floor"], _sent.Select(f => f.Rule.Id).Order(StringComparer.Ordinal).ToArray());
+        var errors = _sent.Single(f => f.Rule.Id == "errors");
+        Assert.Equal((100.0, (string?)null), (errors.Value, errors.ReadNote));
+        // From the first span not asked about — 200 001 ms before the newest, which started a minute before the check.
+        var floor = _sent.Single(f => f.Rule.Id == "pay-floor");
+        Assert.Equal((80.0, "by the newest 80 spans of the window — its last 4 min 20 s"), (floor.Value, floor.ReadNote));
+        Assert.Equal(new AlertSkip("partial", _now), State("pay").Skipped);
+
+        var reading = await Read(pay);
+        Assert.Equal((true, true, (int?)80, 200_000L), (reading.Partial, reading.Sampled, reading.SpansRead, reading.Scanned));
+        Assert.True(double.IsNaN(AlertEvaluator.RuleValue(pay, reading)));   // a floor of 80 proves nothing about 95
+        Assert.Equal("only the newest 80 spans of the window were read", reading.PartialReason);
+        Assert.Equal("by the newest 80 spans of the window — its last 4 min 20 s", reading.ReadNote);
+    }
+
+    /// <summary>
+    /// AN INSTANT THE SPAN READ CUTS IS READ AS A SAMPLE (Д1, round 2): thirty errors stamped with one nanosecond,
+    /// under a span limit of five — the read keeps the limit and as many again, ten, says it stopped at its limit,
+    /// and its count of ten is a floor: past five, it decides that much.
+    /// </summary>
+    [Fact]
+    public async Task An_instant_the_span_read_cuts_is_read_as_a_sample()
+    {
+        var ev = Narrow();
+        long at = (_now.ToUnixTimeMilliseconds() - 60_000) * 1_000_000L;
+        for (int i = 0; i < 30; i++)
+        {
+            ulong id = ++_nextId;
+            Assert.True(_traces.WriteSpan(new SpanIngestItem
+            {
+                TraceId = new TraceId(0, id), SpanId = new SpanId(id), StartTimeUnixNano = at, DurationNanos = 5_000_000L,
+                Name = "GET /pay", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Error,
+                AttributesBytes = [],
+            }));
+        }
+        var rule = TraceRule("cut", "{ status = error }", AlertMeasureKind.Count, 5);
+
+        var reading = await Read(rule, ev);
+
+        Assert.Equal((true, true, (int?)10), (reading.Partial, reading.Sampled, reading.SpansRead));
+        Assert.Equal(10, AlertEvaluator.RuleValue(rule, reading));
+        Assert.Equal("by the newest 10 spans of the window — its last 1 min", reading.ReadNote);
+    }
+
     [Fact]
     public async Task A_store_with_a_segment_it_cannot_read_decides_by_the_spans_it_can_and_says_so()
     {

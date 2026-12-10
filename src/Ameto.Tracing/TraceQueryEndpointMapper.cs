@@ -877,9 +877,9 @@ public static class TraceQueryEndpointMapper
             //     rate ?httpStatus=5xx&max=2000 fills ~20 rows of a 500-row page;
             //   * GetTraceListAsync merges summaries UNFILTERED up to its own scan cap and only
             //     then applies status/service/duration, so ?status=Error does the same;
-            //   * TraceQL asks for limit*10 SPANS and truncates to limit TRACES — an OR
-            //     predicate extracts no hints at all, and a span-rich service yields far fewer
-            //     traces than spans.
+            //   * TraceQL asks its scan for limit*10 SELECTED spans and truncates to limit TRACES —
+            //     a span-rich trace turns those spans into far fewer traces, and the scan stops on
+            //     its budget and its time as well as on its limit.
             // Ending there sent `done` — a positive assertion that the list is complete — after
             // 20 of the 2000 error traces the user asked for, which is the exact complaint this
             // feature exists to answer. The honest signal is Capped: the fetch itself says
@@ -890,9 +890,10 @@ public static class TraceQueryEndpointMapper
             // and it arrives for exactly the reasons the essay above lists. `?httpStatus=5xx`
             // over a month whose only 5xx traces are the OLDEST: the provider merges unfiltered,
             // truncates to the newest 1000 and reports Capped, and the post-filter here then
-            // matches NOTHING among them. An OR-predicate in TraceQL does the same — no hints
-            // are extracted, so the scan returns the newest limit*10 spans whatever the query
-            // asked, and none of them may satisfy it. Ending on `page.Rows.Count == 0` sent
+            // matches NOTHING among them. TraceQL comes back empty too: a filter its hints do not
+            // express — an attribute, an OR — over a busy window can spend the scan's budget, or
+            // its time, before it meets one span the query selects, and the scan says where it
+            // stopped. Ending on `page.Rows.Count == 0` sent
             // `done` with zero rows over a window full of matches, and the page rendered
             // "No traces found" for an incident three weeks back.
             //

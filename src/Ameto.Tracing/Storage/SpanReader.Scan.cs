@@ -88,7 +88,8 @@ internal static partial class SpanReader
     ///
     /// <para><b>Only what the filter can select is read.</b> A block the service index or the attribute blooms
     /// rule out is never unpacked; a row of a service the filter cannot select is stepped over at its service,
-    /// nothing of it made into a string, and is not examined (<see cref="SpanScanRun.Examined"/>).</para>
+    /// nothing of it made into a string, and a row the filter's scalar hints turn away right after it: the
+    /// filter is not asked about either, and the budget does not count them (<see cref="SpanScanRun.Examined"/>).</para>
     ///
     /// <para><b>A sorted segment</b> (<see cref="SpanWriter.SortedByStartFlag"/>, its header range believable)
     /// <b>is read newest first</b>, from the last block that starts at or below the window's top. Any other
@@ -150,7 +151,8 @@ internal static partial class SpanReader
     /// <summary>
     /// One step of a cursor: a sorted segment's next block the filter can select — its rows newest first —
     /// or a whole unsorted segment. A sorted read pauses at the first row the scan can no longer take: older
-    /// than every span kept once the heap is full, or older than the instant the budget ran out in.
+    /// than every span kept once the heap is full — or of its oldest instant, once that is cut — or older than
+    /// the instant the budget ran out in.
     /// </summary>
     internal static ScanStepEnd ScanStep(ScanCursor c, SpanScanRun run, ScanBuffers buffers) =>
         c.Sorted ? StepNewestFirst(c, run, buffers) : StepWhole(c, run, buffers);
@@ -182,7 +184,7 @@ internal static partial class SpanReader
 
             // Nothing from here down can be taken: pause on this row, and the scan stops on it once it is
             // the newest thing left anywhere.
-            if ((run.Full && ts < run.Oldest) || (run.Spent && ts < run.SpentAt))
+            if (run.ClosedAt(ts) || (run.Spent && ts < run.SpentAt))
             {
                 c.Upper     = ts;
                 c.ResumeRow = i;
@@ -237,8 +239,8 @@ internal static partial class SpanReader
 
     /// <summary>
     /// One v3 row, its start already known: read up to its service — a service the filter cannot select
-    /// is stepped over there — then examined: the scalar hints, then the whole filter on the scan's draft,
-    /// and a selected span the heap keeps copied out.
+    /// is stepped over there — then the scalar hints, then the whole filter on the scan's draft, asked and
+    /// counted (<see cref="SpanScanRun.Examined"/>), and a selected span the heap keeps copied out.
     /// </summary>
     private static void ScanRowV3(ReadOnlyMemory<byte> raw, int at, long ts, SpanScanRun run)
     {
@@ -257,15 +259,16 @@ internal static partial class SpanReader
         var  name = ReadUtf8(ref r);
         var  svc  = ReadUtf8(ref r);
 
-        // ANOTHER SERVICE: stepped over here, before a string is made of anything in it, and not examined.
+        // ANOTHER SERVICE: stepped over here, before a string is made of anything in it, and not counted.
         if (!run.Services.IsAny && !AdmitsService(run.Services, svc)) return;
-        run.Examined++;
         run.Ct.ThrowIfCancellationRequested();
 
         var   kind   = (SpanKind)r.ReadByte();
         var   status = (SpanStatusCode)r.ReadByte();
         short hsc    = r.ReadInt16();
+        // TURNED AWAY BY THE HINTS: not counted either — the filter is not asked about it.
         if (!run.PassesHints(parent, dur, status, hsc)) return;
+        run.Examined++;
 
         // The map as a slice of the block, read by the filter in place; copied only for a span kept.
         ReadOnlyMemory<byte> attrs = default;
@@ -311,9 +314,9 @@ internal static partial class SpanReader
         {
             var s = DeserializeSpan(ref r, filter);
             if (s is null || !run.Services.Admits(s.ServiceName)) continue;
-            run.Examined++;
             run.Ct.ThrowIfCancellationRequested();
             if (!run.PassesHints(s.ParentSpanId, s.DurationNanos, s.Status, s.HttpStatusCode)) continue;
+            run.Examined++;
             if (run.Evaluator.Evaluate(s) != true) continue;
             if (run.Judge(s.TraceId, s.SpanId, s.StartTimeUnixNano) != SpanScanRun.Verdict.Keep) continue;
             run.Add(run.WithAttributes || s.AttributesBytes.IsEmpty ? s : WithoutAttributes(s));

@@ -427,10 +427,22 @@ public sealed class SpanScanFloor
     /// <summary>
     /// Where the scan's OWN stop left it, exclusive: its limit, its budget or its time
     /// (<see cref="StopCause"/>). Every matching span above it, in every segment the scan could read,
-    /// was handed over. <c>long.MinValue</c> — nothing of the scan's own stopped it: the window was
-    /// read out, but for what <see cref="RetryAboveNano"/> and <see cref="UnreadableAboveNano"/> name.
+    /// was handed over — and, when <see cref="InstantCut"/>, part of the instant at it. <c>long.MinValue</c>
+    /// — nothing of the scan's own stopped it: the window was read out, but for what
+    /// <see cref="RetryAboveNano"/> and <see cref="UnreadableAboveNano"/> name.
     /// </summary>
     public long StopFloorNano { get; private set; } = long.MinValue;
+
+    /// <summary>
+    /// THE INSTANT AT THE FLOOR WAS CUT: more selected spans start at <see cref="StopFloorNano"/> itself than
+    /// the scan keeps — <see cref="SpanScan.Limit"/>, and as many again of its oldest instant — and the ones it
+    /// kept are handed over: the only spans at the floor that are, the rest of that instant not. Its stop is
+    /// the limit's (<see cref="SpanScanStop.Limit"/>), so a caller that reads a stop as a sample or a part reads
+    /// this one so. A pager that asks for the instant again meets the same cut: it pages on strictly below it,
+    /// and the spans of the instant not handed over are lost to it — said, as a stream says a timestamp it
+    /// cannot page past.
+    /// </summary>
+    public bool InstantCut { get; private set; }
 
     /// <summary>
     /// What set <see cref="StopFloorNano"/>: <see cref="SpanScanStop.Limit"/>, <see cref="SpanScanStop.Budget"/>
@@ -464,16 +476,18 @@ public sealed class SpanScanFloor
     public SpanScanStop StoppedBy { get; private set; }
 
     /// <summary>
-    /// The spans of the window the scan examined whose service could match its filter
-    /// (<see cref="SpanScan.Budget"/> counts these): a span of a service the filter rules out is not
-    /// counted, a span the scalar hints turned away is.
+    /// The spans the scan asked its filter about (<see cref="SpanScan.Budget"/> counts these): in the window,
+    /// of a service the filter can select, and let through by its scalar hints — status, HTTP status code,
+    /// duration, a root where only roots match. A span of a service the filter rules out is not counted, nor
+    /// is one the hints turned away: the filter was not asked about it. Each copy of a span met twice is
+    /// counted.
     /// </summary>
     public long Examined { get; private set; }
 
     /// <summary>
-    /// The selected spans HANDED OVER — answered TRUE by the filter, above <see cref="StopFloorNano"/>, each once: the
-    /// N of "the newest N". A selected span the limit turned away, or one below the floor the scan met on its way,
-    /// is not counted.
+    /// The selected spans HANDED OVER — answered TRUE by the filter, above <see cref="StopFloorNano"/> (and, cut,
+    /// of the instant at it: <see cref="InstantCut"/>), each once: the N of "the newest N". A selected span the
+    /// limit turned away, or one below the floor the scan met on its way, is not counted.
     /// </summary>
     public long Selected { get; private set; }
 
@@ -546,6 +560,9 @@ public sealed class SpanScanFloor
         Selected = selected;
     }
 
+    /// <summary>The scan hands over part of the instant at its floor (<see cref="InstantCut"/>).</summary>
+    internal void CutInstant() => InstantCut = true;
+
     private void Raise(long nano, SpanScanStop cause)
     {
         if (nano <= FloorNano) return;
@@ -574,9 +591,17 @@ public enum SpanScanStop : byte
 {
     /// <summary>It did not: the window was read out.</summary>
     None,
-    /// <summary>Its limit: it holds the newest <see cref="SpanScan.Limit"/> spans its filter selected — "the newest N".</summary>
+    /// <summary>
+    /// Its limit: it holds the newest <see cref="SpanScan.Limit"/> spans its filter selected — "the newest N" — and,
+    /// when more of its oldest instant were selected than it keeps, part of that instant
+    /// (<see cref="SpanScanFloor.InstantCut"/>).
+    /// </summary>
     Limit,
-    /// <summary>Its budget of examined spans (<see cref="SpanScan.Budget"/>): every matching span above the floor — "the matching spans of the last X".</summary>
+    /// <summary>
+    /// Its budget of spans the filter was asked about (<see cref="SpanScan.Budget"/>): every matching span above
+    /// the floor — "the matching spans of the last X". Only a filter its hints do not express whole — an
+    /// attribute, an <c>||</c> — reaches it before its limit.
+    /// </summary>
     Budget,
     /// <summary>Its time (<see cref="SpanScan.Stop"/>): every matching span above the floor, as for <see cref="Budget"/>.</summary>
     Time,
@@ -596,7 +621,7 @@ public enum SpanScanStop : byte
 /// </summary>
 public sealed class SpanScan
 {
-    /// <summary>The budget a scan takes when it is given none: 100 000 examined spans.</summary>
+    /// <summary>The budget a scan takes when it is given none: 100 000 spans the filter is asked about.</summary>
     public const int DefaultBudget = 100_000;
 
     /// <summary>The window's lower bound, a span's start in nanoseconds, INCLUSIVE.</summary>
@@ -610,14 +635,19 @@ public sealed class SpanScan
 
     /// <summary>
     /// The most SELECTED spans handed over, the newest — at least 1. More when the oldest instant kept
-    /// holds more: an instant is handed over whole, so the floor never splits one.
+    /// holds more: an instant is handed over whole, so the floor never splits one — up to as many again of
+    /// it. Past those the instant is cut, and the cut said (<see cref="SpanScanFloor.InstantCut"/>): a scan
+    /// holds at most twice its limit, however many spans start in one nanosecond.
     /// </summary>
     public required int Limit { get; init; }
 
     /// <summary>
-    /// The most spans the scan examines (<see cref="SpanScanFloor.Examined"/>) before it stops — at least 1.
-    /// A span of a service the filter rules out is not examined; the instant the budget runs out in is
-    /// read to its end all the same.
+    /// The most spans the scan asks its filter about (<see cref="SpanScanFloor.Examined"/>) before it stops —
+    /// at least 1. A span the filter's hints turn away — another service, another status or HTTP status code,
+    /// a duration out of its bounds, a child where only roots match — is not asked about and not counted, so
+    /// under a filter its hints express whole the budget counts only what the filter selects, as the search
+    /// before the scan counted it; what it bounds is the filter's own work on the rest — an attribute, an
+    /// <c>||</c>. The instant the budget runs out in is read to its end all the same.
     /// </summary>
     public int Budget { get; init; } = DefaultBudget;
 
@@ -642,10 +672,10 @@ public sealed class SpanScan
 }
 
 /// <summary>
-/// What a caller of a span read bounds it by, beside its limit: a budget of examined spans
-/// (<see cref="SpanScan.Budget"/>) and a soft stop (<see cref="SpanScan.Stop"/>).
+/// What a caller of a span read bounds it by, beside its limit: a budget of spans its filter is asked
+/// about (<see cref="SpanScan.Budget"/>) and a soft stop (<see cref="SpanScan.Stop"/>).
 /// </summary>
-/// <param name="Budget">The most spans examined; 0 or less — the read's own default.</param>
+/// <param name="Budget">The most spans the filter is asked about; 0 or less — the read's own default.</param>
 /// <param name="Stop">Cancelled, the read stops and answers what it read (<see cref="SpanScanStop.Time"/>).</param>
 public readonly record struct SpanScanLimits(int Budget, CancellationToken Stop);
 
@@ -713,9 +743,10 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
 
     /// <summary>
     /// The newest spans of <c>[scan.FromNano, scan.ToNano]</c> that <see cref="SpanScan.Predicate"/>
-    /// selects — at most <see cref="SpanScan.Limit"/>, but for the whole of the oldest instant kept —
-    /// newest first, and in <paramref name="floor"/> where the scan stopped, why, and what it examined.
-    /// Every selected span above <see cref="SpanScanFloor.FloorNano"/> is handed over.
+    /// selects — at most <see cref="SpanScan.Limit"/>, but for the rest of the oldest instant kept, up to
+    /// as many again — newest first, and in <paramref name="floor"/> where the scan stopped, why, and how
+    /// many spans it asked the filter about. Every selected span above <see cref="SpanScanFloor.FloorNano"/>
+    /// is handed over.
     ///
     /// <para>The store reads what the filter can select and no more: a service the filter rules out is
     /// not read, a sorted segment is read from its newest blocks down to where nothing older can make

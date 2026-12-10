@@ -7,12 +7,19 @@ namespace Ameto.Tracing.Storage;
 /// the newest selected spans — shared by the engine's pass over the unflushed spans and the reader's
 /// pass over a segment (<see cref="SpanReader.ScanSegment"/>). One per scan, on the scan's own flow.
 ///
-/// <para><b>An instant is kept whole.</b> The heap holds the newest <see cref="Limit"/> selected spans
-/// and, beyond them, every other span that starts at the same nanosecond as the oldest it holds — so the
-/// floor it leaves, the highest start it turned away, is always BELOW every span it keeps, and the next
-/// page, asked strictly below its oldest instant, loses none of that instant. A heap that kept exactly
+/// <para><b>An instant is kept whole</b> — up to a bound. The heap holds the newest <see cref="Limit"/>
+/// selected spans and, beyond them, the other spans that start at the same nanosecond as the oldest it
+/// holds — so the floor it leaves, the highest start it turned away, is BELOW every span it keeps, and the
+/// next page, asked strictly below its oldest instant, loses none of that instant. A heap that kept exactly
 /// <see cref="Limit"/> split an instant of more spans than fit, and the pager stood on it for ever or
 /// stepped over its rest.</para>
+///
+/// <para><b>An instant of more than twice the limit is CUT</b> (<see cref="CutAt"/>). Beside the limit the
+/// heap keeps at most <see cref="MaxTies"/> spans of its oldest instant — the limit again, so a scan holds
+/// at most twice what its caller asked for. Unbounded, an exporter that stamps a whole batch with one time
+/// had the scan hold every span of it: a million spans, some 600 MB, for one page. Past the bound the
+/// instant is cut: the spans kept of it are handed over, the floor is that instant, and the cut is said
+/// (<see cref="SpanScanFloor.InstantCut"/>).</para>
 /// </summary>
 internal sealed class SpanScanRun
 {
@@ -27,7 +34,10 @@ internal sealed class SpanScanRun
     public readonly CancellationToken       Stop;
     public readonly CancellationToken       Ct;
 
-    /// <summary>The spans examined: in the window, of a service the filter can select (<see cref="SpanScanFloor.Examined"/>).</summary>
+    /// <summary>
+    /// The spans the filter was asked about: in the window, of a service it can select, past its scalar
+    /// hints (<see cref="PassesHints"/>) — what the budget counts (<see cref="SpanScanFloor.Examined"/>).
+    /// </summary>
     public long Examined;
 
     /// <summary>The unflushed spans read, in the window or not — what the hot pass's test seam reports.</summary>
@@ -55,6 +65,7 @@ internal sealed class SpanScanRun
     private readonly List<SpanRecord>                  _ties    = [];
     private readonly HashSet<(TraceId Trace, ulong Span)> _present = [];
     private long _turnedAway = long.MinValue;
+    private long _cutAt      = long.MinValue;
 
     public SpanScanRun(SpanScan scan, SpanPredicateEvaluator evaluator, SpanServiceScope services, SearchHints hints,
                        int budget, CancellationToken ct)
@@ -71,7 +82,7 @@ internal sealed class SpanScanRun
         Ct             = ct;
     }
 
-    /// <summary>The budget is spent: the scan examines no new instant.</summary>
+    /// <summary>The budget is spent: the scan asks its filter about no new instant.</summary>
     public bool BudgetSpent => Examined >= Budget;
 
     /// <summary>Marks the budget spent in the instant <paramref name="at"/> the first time it is.</summary>
@@ -94,21 +105,53 @@ internal sealed class SpanScanRun
     /// <summary>The spans kept.</summary>
     public int Kept => _top.Count + _ties.Count;
 
+    /// <summary>The most spans kept beside the limit, all of the oldest instant: the limit again.</summary>
+    public int MaxTies => Limit;
+
+    /// <summary>
+    /// The oldest instant kept, CUT: more of its selected spans were met than fit beside the limit
+    /// (<see cref="MaxTies"/>), and the rest of it is not handed over. <c>long.MinValue</c> when no instant
+    /// is cut; <see cref="Oldest"/> when one is — an instant that leaves the heap whole is no longer cut.
+    /// </summary>
+    public long CutAt => _cutAt;
+
+    /// <summary>
+    /// No span that starts at <paramref name="start"/> — or below it — can get in any more: the heap is full,
+    /// and it is older than every span kept, or of the oldest instant once that is cut.
+    /// </summary>
+    public bool ClosedAt(long start)
+    {
+        if (!Full) return false;
+        long oldest = Oldest;
+        return start < oldest || start == _cutAt;
+    }
+
     /// <summary>
     /// What becomes of a span the filter selected, before anything of it is copied:
     /// <see cref="Verdict.Keep"/> — copy it out and <see cref="Add"/> it; <see cref="Verdict.Copy"/> — the
     /// same span is kept already (a re-sent span, a replay, the snapshot beside the tier it came from);
-    /// <see cref="Verdict.TurnedAway"/> — older than every span kept, and the heap is full.
+    /// <see cref="Verdict.TurnedAway"/> — the heap is full, and it is older than every span kept, or of the
+    /// oldest instant with no room left beside the limit: that instant is cut (<see cref="CutAt"/>).
     /// </summary>
     public Verdict Judge(TraceId trace, SpanId span, long start)
     {
         if (!span.IsEmpty && _present.Contains((trace, span.RawValue))) return Verdict.Copy;
-        if (!Full || start >= Oldest) return Verdict.Keep;
+        if (!Full) return Verdict.Keep;
+        long oldest = Oldest;
+        if (start > oldest) return Verdict.Keep;
+        if (start == oldest)
+        {
+            if (_ties.Count < MaxTies) return Verdict.Keep;   // beside the limit, while there is room
+            _cutAt = start;                                    // none left: the instant is cut
+        }
         if (start > _turnedAway) _turnedAway = start;
         return Verdict.TurnedAway;
     }
 
-    /// <summary>Adds a span <see cref="Judge"/> said to keep — pushing out the oldest instant whole once the rest fill the limit without it.</summary>
+    /// <summary>
+    /// Adds a span <see cref="Judge"/> said to keep — pushing out the oldest instant whole once the rest fill
+    /// the limit without it, or cutting a span off it when no room is left beside the limit.
+    /// </summary>
     public void Add(SpanRecord r)
     {
         long start = r.StartTimeUnixNano;
@@ -116,17 +159,26 @@ internal sealed class SpanScanRun
         if (_top.Count < Limit) { _top.Enqueue(r, start); return; }
 
         long oldest = Oldest;
-        if (start == oldest) { _ties.Add(r); return; }   // the oldest instant, kept whole
+        if (start == oldest) { _ties.Add(r); return; }   // the oldest instant, beside the limit: Judge saw room for it
 
-        // Newer: the oldest span makes room. While others share its instant it stays beside them;
-        // once none does, the instant leaves whole — it and the spans that waited beside it.
+        // Newer: the oldest span makes room. While others share its instant it stays beside them — or, no
+        // room left there, is cut off it; once none does, the instant leaves whole — it and the spans that
+        // waited beside it.
         var pushed = _top.EnqueueDequeue(r, start);
-        if (_top.TryPeek(out _, out long now) && now == oldest) { _ties.Add(pushed); return; }
+        if (_top.TryPeek(out _, out long now) && now == oldest)
+        {
+            if (_ties.Count < MaxTies) { _ties.Add(pushed); return; }
+            Forget(pushed);
+            _cutAt = oldest;
+            if (oldest > _turnedAway) _turnedAway = oldest;
+            return;
+        }
 
         Forget(pushed);
         foreach (var t in _ties) Forget(t);
         _ties.Clear();
         if (oldest > _turnedAway) _turnedAway = oldest;
+        if (_cutAt == oldest) _cutAt = long.MinValue;   // the cut instant left whole: none of it is handed over
     }
 
     private void Forget(SpanRecord r)
@@ -150,7 +202,10 @@ internal sealed class SpanScanRun
 
     /// <summary>
     /// The scalar hints of the filter — necessary conditions, cheaper than the filter — on a span's own
-    /// fields. A span they turn away is examined all the same (<see cref="Examined"/>).
+    /// fields. A span they turn away is never asked about, and the budget does not count it
+    /// (<see cref="Examined"/>), as it does not count a span of another service: under a filter its hints
+    /// express whole, the budget counts only the spans the filter selects — as the search before the scan
+    /// counted them.
     /// </summary>
     public bool PassesHints(SpanId parent, long duration, SpanStatusCode status, short httpStatusCode)
     {

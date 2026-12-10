@@ -10,7 +10,8 @@ namespace Ameto.Tracing.Storage;
 // caller: a filter the hints cannot express — an OR, an attribute — spent the limit on spans it then
 // threw away, and a page of the newest spans of any route held one match in a hundred. ScanSpansAsync
 // takes the filter itself and asks it inside the read, so the limit counts selected spans only, the
-// budget counts the spans examined, and every selected span above the floor it reports is handed over.
+// budget counts the spans the filter is asked about — those its hints let through, as the search's limit
+// counted them — and every selected span above the floor it reports is handed over.
 
 public sealed partial class TraceStorageEngine
 {
@@ -26,7 +27,8 @@ public sealed partial class TraceStorageEngine
     /// after page, and the pager stood still.</para>
     ///
     /// <para><b>WHERE IT STOPS</b> (<see cref="SpanScanFloor"/>): at the height of the next item, when the heap is
-    /// full and nothing there could get in (<see cref="SpanScanStop.Limit"/>), when the budget ran out in an
+    /// full and nothing there could get in (<see cref="SpanScanStop.Limit"/> — nothing of the oldest instant either,
+    /// once that is cut: <see cref="SpanScanRun.CutAt"/>), when the budget ran out in an
     /// instant above it (<see cref="SpanScanStop.Budget"/> — the instant is read whole: everything that might hold
     /// it is read first), or at the soft stop (<see cref="SpanScanStop.Time"/>). A segment that would not open
     /// right now holds <see cref="SpanScanFloor.RetryAboveNano"/>; one damaged or gone, or a range startup could
@@ -35,7 +37,8 @@ public sealed partial class TraceStorageEngine
     ///
     /// <para><b>What is handed over</b>: every selected span above <see cref="SpanScanFloor.StopFloorNano"/>,
     /// newest first, once each — none at or below it, so a reading of the spans handed over is a reading of
-    /// <c>(StopFloorNano, to]</c>.</para>
+    /// <c>(StopFloorNano, to]</c>; and, when the instant at the floor was cut
+    /// (<see cref="SpanScanFloor.InstantCut"/>), the spans the heap kept of it.</para>
     /// </summary>
     public IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, CancellationToken ct = default)
     {
@@ -140,7 +143,7 @@ public sealed partial class TraceStorageEngine
                 if (hasSeg  && segTop  > top) top = segTop;
 
                 // THE STOPS, on the height of the newest thing left — everything not read lies at or below it.
-                if (run.Full && top < run.Oldest)       { floor.StoppedAbove(top, SpanScanStop.Limit);  break; }
+                if (run.ClosedAt(top))                  { floor.StoppedAbove(top, SpanScanStop.Limit);  break; }
                 if (run.Spent && top < run.SpentAt)     { floor.StoppedAbove(top, SpanScanStop.Budget); break; }
                 if (scan.Stop.IsCancellationRequested)  { floor.StoppedAbove(top, SpanScanStop.Time);   break; }
                 ct.ThrowIfCancellationRequested();
@@ -255,19 +258,23 @@ public sealed partial class TraceStorageEngine
     /// <summary>
     /// The heap's own floor recorded, and the spans kept handed over newest first — those at or below the
     /// scan's own floor left out: the reading is of <c>(StopFloorNano, to]</c>, and a span below it was met
-    /// on the way, not read to.
+    /// on the way, not read to. All but the spans of an instant the heap CUT when the floor is that instant:
+    /// those are handed over, and the cut said (<see cref="SpanScanFloor.InstantCut"/>) — dropped, a page of
+    /// that instant alone would hand over nothing and come back to it for ever.
     /// </summary>
     private static List<SpanRecord> Finish(SpanScanRun run, SpanScanFloor floor)
     {
         if (run.TurnedAway != long.MinValue) floor.StoppedAbove(run.TurnedAway, SpanScanStop.Limit);
         var kept = run.TakeNewestFirst();
         long stop = floor.StopFloorNano;
+        bool cut  = run.CutAt != long.MinValue && run.CutAt == stop;
         if (stop != long.MinValue)
         {
             int keep = kept.Count;
-            while (keep > 0 && kept[keep - 1].StartTimeUnixNano <= stop) keep--;
+            while (keep > 0 && (kept[keep - 1].StartTimeUnixNano < stop || (!cut && kept[keep - 1].StartTimeUnixNano == stop))) keep--;
             if (keep < kept.Count) kept.RemoveRange(keep, kept.Count - keep);
         }
+        if (cut) floor.CutInstant();
         floor.Counted(run.Examined, kept.Count);
         return kept;
     }
@@ -367,16 +374,16 @@ public sealed partial class TraceStorageEngine
         }
     }
 
-    /// <summary>One unflushed span: the window, the service, then examined — the hints, the filter, the heap.</summary>
+    /// <summary>One unflushed span: the window, the service, the hints, then the filter — asked, and counted — and the heap.</summary>
     private static void OfferHot(SpanRecord s, SpanScanRun run)
     {
         run.HotRead++;
         long ts = s.StartTimeUnixNano;
         if (ts < run.FromNano || ts > run.ToNano) return;
         if (!run.Services.Admits(s.ServiceName)) return;
-        run.Examined++;
         run.Ct.ThrowIfCancellationRequested();
         if (!run.PassesHints(s.ParentSpanId, s.DurationNanos, s.Status, s.HttpStatusCode)) return;
+        run.Examined++;
         if (run.Evaluator.Evaluate(s) != true) return;
         // Kept as it is: an unflushed record is never changed, and the search hands it over the same way.
         if (run.Judge(s.TraceId, s.SpanId, ts) == SpanScanRun.Verdict.Keep) run.Add(s);

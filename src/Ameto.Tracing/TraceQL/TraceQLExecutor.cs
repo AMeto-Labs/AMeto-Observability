@@ -61,8 +61,18 @@ public readonly record struct TraceQueryPage(
     /// <summary>The top of the highest place the store cannot read at all (<see cref="SpanScanFloor.UnreadableAboveNano"/>); it holds no floor.</summary>
     public long? UnreadableAboveNano { get; init; }
 
-    /// <summary>The spans the page's scan examined (<see cref="SpanScanFloor.Examined"/>).</summary>
+    /// <summary>
+    /// The spans the page's scan asked its filter about (<see cref="SpanScanFloor.Examined"/>): in the window, of a
+    /// service the filter can select, let through by its hints — what the scan's budget counts.
+    /// </summary>
     public long SpansExamined { get; init; }
+
+    /// <summary>
+    /// The instant at <see cref="StopFloorNano"/> was cut by the scan (<see cref="SpanScanFloor.InstantCut"/>): more of
+    /// its spans were selected than the scan keeps, and the rows of it here are some of its traces, not all. A
+    /// caller paging on asks strictly below it, and says the rest of the instant is not shown.
+    /// </summary>
+    public bool InstantCut { get; init; }
 }
 
 /// <summary>Hints extracted from the AST to accelerate <see cref="ITraceProvider.SearchSpansAsync"/>.</summary>
@@ -235,8 +245,8 @@ public static partial class TraceQLExecutor
         ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, default, ct);
 
     /// <summary>
-    /// The same, bounded beside its limit by <paramref name="limits"/>: the most spans its scan examines
-    /// (<see cref="SpanScan.DefaultBudget"/> when 0 or less) and a soft stop — cancelled, the page answers what
+    /// The same, bounded beside its limit by <paramref name="limits"/>: the most spans its scan asks the filter
+    /// about (<see cref="SpanScan.DefaultBudget"/> when 0 or less) and a soft stop — cancelled, the page answers what
     /// was read, with a floor (<see cref="SpanScanStop.Time"/>), not an exception.
     /// </summary>
     /// <exception cref="TraceQLException">As for the overload without limits.</exception>
@@ -279,12 +289,16 @@ public static partial class TraceQLExecutor
         // writing down. A SpanRecord carrying an ordinary eight-attribute OTel attribute map
         // weighs about 607 bytes — the 375-byte msgpack blob, two strings and the record
         // (SpanSearchBoundTests measures it on its fixture) — so the scan's heap peaks at
-        // spanLimit × ~0.6 KB, and at the spans of one more instant when its oldest holds more:
+        // spanLimit × ~0.6 KB, and at twice that when its oldest instant holds more spans than
+        // fit: it keeps as many again of that instant, and past them cuts it, said
+        // (SpanScanFloor.InstantCut) — a batch stamped with one time no longer makes the peak
+        // the batch's size:
         //   * the SSE route (GET /api/traces/query/stream) pages at QlStreamPageSize = 200, so
-        //     2 000 spans ≈ 1.2 MB per connected client, and the stream is one page at a time;
-        //   * POST /api/traces/query clamps limit to 1 000, so 10 000 spans ≈ 5.8 MB — PER
-        //     CONCURRENT REQUEST, and the trace endpoints take no slot from QueryGuard by
-        //     design, so nothing serialises them.
+        //     2 000 spans ≈ 1.2 MB per connected client (2.4 MB at most, over such an instant),
+        //     and the stream is one page at a time;
+        //   * POST /api/traces/query clamps limit to 1 000, so 10 000 spans ≈ 5.8 MB (11.6 MB at
+        //     most) — PER CONCURRENT REQUEST, and the trace endpoints take no slot from QueryGuard
+        //     by design, so nothing serialises them.
         //
         // LEFT AS IT IS, deliberately. The peak is proportional to what the caller asked for and
         // bounded by it — this is not the unbounded-in-the-match-count shape that killed the
@@ -392,6 +406,8 @@ public static partial class TraceQLExecutor
             RetryAboveNano      = scanFloor.RetryAboveNano,
             UnreadableAboveNano = scanFloor.UnreadableAboveNano,
             SpansExamined       = scanFloor.Examined,
+            // The page's own cut above the scan's leaves none of the cut instant on the page.
+            InstantCut          = scanFloor.InstantCut && stopFloorNano == scanFloor.StopFloorNano,
         };
     }
 
