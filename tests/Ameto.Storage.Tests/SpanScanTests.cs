@@ -886,7 +886,100 @@ public sealed class SpanScanTests : IDisposable
         Assert.Equal(((long)N, 2L * N, SpanScanStop.None), (floor.Selected, floor.Examined, floor.StopCause));
     }
 
+    /// <summary>
+    /// A READ THAT ENDS INSIDE A SEGMENT LETS ITS FILE GO: cancelled part-way through a segment's block, or ended
+    /// there by its filter's fault — here the query's matches past their budget — the page throws, and the
+    /// segment it was reading is closed by then. The segment's cursor is out of the scan's line for the step it
+    /// was in, so the scan's own clean-up never sees it. Two ways to tell:
+    /// <list type="bullet">
+    ///   <item>"opened alone": the segment opens with <see cref="FileShare.None"/> — refused while another handle
+    ///   has it open, on Windows by its share mode and on Linux by the advisory lock .NET takes there;</item>
+    ///   <item>"pruned": retention deletes it, its <c>.trc</c> with its sidecars. While the engine's readers opened a
+    ///   <c>.trc</c> without sharing delete, a Windows delete under a leaked one failed, best effort and silent, so
+    ///   it stayed on disk without its sidecars and the next start took it in again. The readers share delete now
+    ///   (<c>SpanReader.OpenRead</c>), as an open file is unlinked on Linux all the same: this one passes either way
+    ///   and stands for "retention still takes it"; the first tells.</item>
+    /// </list>
+    /// </summary>
+    [Theory]
+    [InlineData("cancelled",    "opened alone")]
+    [InlineData("filter fault", "opened alone")]
+    [InlineData("cancelled",    "pruned")]
+    [InlineData("filter fault", "pruned")]
+    public async Task A_read_that_ends_inside_a_segment_lets_its_file_go(string how, string then)
+    {
+        var e = Engine($"ends-inside-{how}-{then}".Replace(' ', '-'));
+        for (int i = 1; i <= 50; i++) Write(e, (ulong)i, BaseNano + i * Ms);
+        Flush(e);
+        string file = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.True(File.Exists(Path.ChangeExtension(file, ".stats")));
+
+        using var cts   = new CancellationTokenSource();
+        var       query = TraceQLParser.Parse("""{ name =~ "GET.*" }""");
+        SpanPredicateEvaluator walk;
+        if (how == "cancelled")
+        {
+            walk = new SpanPredicateEvaluator(query);
+            e._scanBlockDecodedForTest = _ => cts.Cancel();   // before the block's first row
+        }
+        else walk = new SpanPredicateEvaluator(query, new TraceQLMatchBudget(TimeSpan.Zero, new TickingClock()));   // its first match
+
+        var ended = await Record.ExceptionAsync(() => TraceQLExecutor.ExecuteAsync(
+            e, walk, BaseNano, BaseNano + 100 * Ms, 10, default, cts.Token));
+        Assert.IsAssignableFrom(how == "cancelled" ? typeof(OperationCanceledException) : typeof(TraceQLException), ended);
+
+        if (then == "opened alone")
+        {
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)) { }
+            return;
+        }
+
+        // The window is months past a TTL of a day.
+        Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));
+        Assert.Empty(e.ColdSegmentsForTest);
+        Assert.False(File.Exists(file), "the .trc a read ended inside is still on disk");
+        Assert.False(File.Exists(Path.ChangeExtension(file, ".stats")));
+    }
+
+    /// <summary>
+    /// A SEGMENT THE OPEN IS REFUSED, ACCESS DENIED, IS ASKED AGAIN — not lost, not damaged. It is how Windows
+    /// answers an open of a file deleted while a handle that shares delete still holds it, where the volume has no
+    /// POSIX delete semantics: a merge or retention took the segment while a read had it. The page stops above it
+    /// with a fault the next ask clears, the segment stays where it was, and the next page reads it.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_whose_open_is_refused_access_denied_is_asked_again()
+    {
+        var e = Engine("access-denied");
+        for (int i = 1; i <= 20; i++) Write(e, (ulong)i, BaseNano + i * Ms);
+        Flush(e);
+        var seg = Assert.Single(e.ColdSegmentsForTest);
+
+        e._scanSegmentOpeningForTest = _ => throw new UnauthorizedAccessException($"Access to the path '{seg.FilePath}' is denied.");
+        var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 100 * Ms, limit: 1_000);
+        Assert.Empty(spans);
+        Assert.Equal(SpanScanStop.Fault, floor.StoppedBy);              // ask again …
+        Assert.Equal(seg.MaxStartNano, floor.RetryAboveNano);           // … from the segment's top down
+        Assert.False(floor.Unreadable);                                 // not lost, not damaged
+        Assert.Null(floor.UnreadableAboveNano);
+        Assert.Same(seg, Assert.Single(e.ColdSegmentsForTest));         // and kept where it was
+
+        e._scanSegmentOpeningForTest = null;
+        (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 100 * Ms, limit: 1_000);
+        Assert.Equal(20, spans.Count);
+        Assert.Equal(SpanScanStop.None, floor.StoppedBy);
+        Assert.Null(floor.RetryAboveNano);
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────────
+
+    /// <summary>A clock that moves a millisecond at every reading: a match, timed by two readings, takes one.</summary>
+    private sealed class TickingClock : TimeProvider
+    {
+        private long _now;
+        public override long TimestampFrequency => ManualTimeProvider.NanosecondFrequency;
+        public override long GetTimestamp() => Interlocked.Add(ref _now, Ms);
+    }
 
     private TraceStorageEngine Engine(string name)
     {

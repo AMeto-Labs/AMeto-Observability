@@ -3350,6 +3350,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         if (_failColdScanAfterListingForTest is { } late) throw late;
 
+        loaded = SetAsideRedundantSegments(loaded);   // a merge's source that outlived its delete is not adopted
         loaded = ReconcileCatalog(loaded);
         _beforeColdPublishForTest?.Invoke();
 
@@ -4964,6 +4965,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// entry with no file is DROPPED, and with it any claim that the index covers it, because an
     /// index vouching for a file that is not there is the silent under-report this engine keeps
     /// closing.</para>
+    ///
+    /// <para>One file with no entry does not reach this method: a merge's source that outlived its
+    /// delete, every span of which a catalogued segment holds. The start has moved it aside by then
+    /// (<see cref="SetAsideRedundantSegments"/>) — adopted, it was those spans a second time.</para>
     ///
     /// <para>"No file" means the file system said so (<see cref="FileLook.Of"/> answered Gone, not
     /// Unknown), not merely "absent from this scan". The
@@ -7251,10 +7256,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private static void DeleteSegmentFiles(string trcPath)
     {
         TryDelete(trcPath);
-        TryDelete(Path.ChangeExtension(trcPath, ".stats"));
-        TryDelete(Path.ChangeExtension(trcPath, ".svcgraph"));
-        TryDelete(Path.ChangeExtension(trcPath, ".tracesum"));
-        TryDelete(Path.ChangeExtension(trcPath, ".tix"));
+        foreach (string ext in SegmentSidecarExtensions)
+            TryDelete(Path.ChangeExtension(trcPath, ext));
 
         static void TryDelete(string path)
         {
