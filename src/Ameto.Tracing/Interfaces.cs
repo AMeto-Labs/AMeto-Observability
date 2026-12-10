@@ -385,19 +385,31 @@ public readonly record struct TraceListPage(
 
 /// <summary>
 /// Where a bounded span scan actually stopped, filled in by
-/// <see cref="ITraceProvider.SearchSpansAsync"/> for a caller that has to page past it.
+/// <see cref="ITraceProvider.ScanSpansAsync"/> and <see cref="ITraceProvider.SearchSpansAsync"/>
+/// for a caller that has to page past it.
 ///
 /// <para>An async iterator cannot return a second value, and the caller cannot work this one
 /// out for itself: only the scan knows which tier evicted, which segment it broke inside, and
 /// which segment it never opened. Allocated by the caller and passed in, because the alternative
 /// — inferring the floor from the spans that came back — is precisely the unsound rule this type
 /// exists to replace.</para>
+///
+/// <para><b>THREE HEIGHTS, NOT ONE</b> (Д1). A scan stops for reasons of its own — its limit, its
+/// budget, its time — at <see cref="StopFloorNano"/>; a segment that would not open RIGHT NOW holds
+/// <see cref="RetryAboveNano"/>, which the next ask usually makes good; data the store cannot read
+/// at all lifts <see cref="UnreadableAboveNano"/>, which holds no floor — nothing below it is
+/// waiting to be read, so a pager goes on past it. <see cref="FloorNano"/> is the highest of the
+/// first two, as one floor always was; <see cref="StoppedBy"/> says which. One height hid the
+/// difference: a segment that did not open, then a limit, read as a limit — "the newest N" — while
+/// the segment's spans were newer than some of the N.</para>
 /// </summary>
 public sealed class SpanScanFloor
 {
     /// <summary>
     /// EXCLUSIVE lower bound of the region the scan speaks for: every MATCHING span whose start
     /// is STRICTLY GREATER than this was yielded. <c>long.MinValue</c> — the window was read out.
+    /// The highest of <see cref="StopFloorNano"/> and <see cref="RetryAboveNano"/>, and of a
+    /// <see cref="StoppedAboveUnreadable"/> of the search that predates them.
     /// </summary>
     public long FloorNano { get; private set; } = long.MinValue;
 
@@ -413,31 +425,132 @@ public sealed class SpanScanFloor
     public bool Unreadable { get; private set; }
 
     /// <summary>
-    /// Records one place the scan stopped short. Always the MAXIMUM of what it is told: each
-    /// call names a height above which everything was handed over, so the highest is the only
-    /// one every other sits below — and a floor that is too LOW is a floor a pager jumps past.
+    /// Where the scan's OWN stop left it, exclusive: its limit, its budget or its time
+    /// (<see cref="StopCause"/>). Every matching span above it, in every segment the scan could read,
+    /// was handed over. <c>long.MinValue</c> — nothing of the scan's own stopped it: the window was
+    /// read out, but for what <see cref="RetryAboveNano"/> and <see cref="UnreadableAboveNano"/> name.
     /// </summary>
-    public void StoppedAbove(long nano)
+    public long StopFloorNano { get; private set; } = long.MinValue;
+
+    /// <summary>
+    /// What set <see cref="StopFloorNano"/>: <see cref="SpanScanStop.Limit"/>, <see cref="SpanScanStop.Budget"/>
+    /// or <see cref="SpanScanStop.Time"/> — never <see cref="SpanScanStop.Fault"/>; <see cref="SpanScanStop.None"/>
+    /// when it is not set. A caller that words its reading by the stop reads this, not <see cref="StoppedBy"/>:
+    /// a fault above the stop takes the maximum, and with it the stop's own cause.
+    /// </summary>
+    public SpanScanStop StopCause { get; private set; }
+
+    /// <summary>
+    /// The top of the highest segment that did not open RIGHT NOW — a compaction handing it over, a
+    /// file another process held, a volume that blipped — inside the window: ASK AGAIN, the next read
+    /// usually opens it. Null when none. It outlives any stop: the segment's spans may be newer than
+    /// what the scan read after it.
+    /// </summary>
+    public long? RetryAboveNano { get; private set; }
+
+    /// <summary>
+    /// The top of the highest place in the window the store cannot read at all — a damaged segment,
+    /// one that is gone, a range startup could not load — once <see cref="Unreadable"/> has a height.
+    /// It holds no floor: there is nothing below it a later read would make good, and a pager that
+    /// stopped at it would stand still. Null when no such place has a height of its own.
+    /// </summary>
+    public long? UnreadableAboveNano { get; private set; }
+
+    /// <summary>
+    /// What set <see cref="FloorNano"/>, the highest floor: <see cref="SpanScanStop.Fault"/> for a segment
+    /// that did not open right now, the stop's own cause otherwise; <see cref="SpanScanStop.None"/> when the
+    /// window was read out. At equal heights the cause that reached it first stays.
+    /// </summary>
+    public SpanScanStop StoppedBy { get; private set; }
+
+    /// <summary>
+    /// The spans of the window the scan examined whose service could match its filter
+    /// (<see cref="SpanScan.Budget"/> counts these): a span of a service the filter rules out is not
+    /// counted, a span the scalar hints turned away is.
+    /// </summary>
+    public long Examined { get; private set; }
+
+    /// <summary>
+    /// The selected spans HANDED OVER — answered TRUE by the filter, above <see cref="StopFloorNano"/>, each once: the
+    /// N of "the newest N". A selected span the limit turned away, or one below the floor the scan met on its way,
+    /// is not counted.
+    /// </summary>
+    public long Selected { get; private set; }
+
+    /// <summary>
+    /// Records one place the scan stopped short of its window at its LIMIT — the call the search
+    /// always made, <see cref="StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Limit"/>.
+    /// </summary>
+    public void StoppedAbove(long nano) => StoppedAbove(nano, SpanScanStop.Limit);
+
+    /// <summary>
+    /// Records one place the scan stopped short, and why. Always the MAXIMUM of what it is told: each
+    /// call names a height above which everything was handed over, so the highest is the only one every
+    /// other sits below — and a floor that is too LOW is a floor a pager jumps past. A
+    /// <see cref="SpanScanStop.Fault"/> raises <see cref="RetryAboveNano"/>; any other cause
+    /// <see cref="StopFloorNano"/>. <c>long.MinValue</c> names no height and changes nothing.
+    /// </summary>
+    public void StoppedAbove(long nano, SpanScanStop cause)
     {
-        if (nano > FloorNano) FloorNano = nano;
+        ArgumentOutOfRangeException.ThrowIfEqual((int)cause, (int)SpanScanStop.None, nameof(cause));
+        if (nano == long.MinValue) return;
+        if (cause == SpanScanStop.Fault)
+        {
+            if (RetryAboveNano is not { } retry || nano > retry) RetryAboveNano = nano;
+        }
+        else if (nano > StopFloorNano)
+        {
+            StopFloorNano = nano;
+            StopCause     = cause;
+        }
+        Raise(nano, cause);
     }
 
     /// <summary>
-    /// The same, for a segment that could not be READ. Sets <see cref="Unreadable"/> as well —
-    /// and sets it even when the height it names is below one already recorded, because the
-    /// fault is not a height at all.
+    /// The same, for a segment that could not be READ — the search's call (<see cref="ITraceProvider.SearchSpansAsync"/>),
+    /// which holds its floor at a damaged segment. Sets <see cref="Unreadable"/> and
+    /// <see cref="UnreadableAboveNano"/>, and raises <see cref="FloorNano"/> by itself, as a
+    /// <see cref="SpanScanStop.Fault"/>: not <see cref="RetryAboveNano"/> — asking again changes nothing.
+    /// A span scan calls <see cref="MetUnreadable"/> instead and holds no floor.
     ///
     /// <para>CALL IT ONLY FOR A PERMANENT FAULT. Because it sets both at once it is the wrong
     /// call for a segment the NEXT request will read perfectly well — a compaction handover or a
     /// data directory that blipped — and being the unconditional call for every abandoned segment
-    /// is exactly how those came to be reported as data loss. Those get plain
-    /// <see cref="StoppedAbove"/>: they owe the caller a height and nothing more. See
-    /// <see cref="TraceListPage.Unreadable"/> for the full split.</para>
+    /// is exactly how those came to be reported as data loss. Those get
+    /// <see cref="StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Fault"/>: they owe the
+    /// caller a height and nothing more. See <see cref="TraceListPage.Unreadable"/> for the full split.</para>
     /// </summary>
     public void StoppedAboveUnreadable(long nano)
     {
+        MetUnreadable(nano);
+        if (nano != long.MinValue) Raise(nano, SpanScanStop.Fault);
+    }
+
+    /// <summary>
+    /// A PERMANENT FAULT, WITH ITS HEIGHT AND WITHOUT A FLOOR (Д1): a segment that will not parse or is
+    /// gone, met at <paramref name="aboveNano"/>. Sets <see cref="Unreadable"/> and raises
+    /// <see cref="UnreadableAboveNano"/>; the scan goes on below it, and every page over that height and
+    /// under it says so — none stands still on it.
+    /// </summary>
+    public void MetUnreadable(long aboveNano)
+    {
         Unreadable = true;
-        StoppedAbove(nano);
+        if (aboveNano == long.MinValue) return;
+        if (UnreadableAboveNano is not { } above || aboveNano > above) UnreadableAboveNano = aboveNano;
+    }
+
+    /// <summary>The scan's counts, set once as it ends (<see cref="Examined"/>, <see cref="Selected"/>).</summary>
+    internal void Counted(long examined, long selected)
+    {
+        Examined = examined;
+        Selected = selected;
+    }
+
+    private void Raise(long nano, SpanScanStop cause)
+    {
+        if (nano <= FloorNano) return;
+        FloorNano = nano;
+        StoppedBy = cause;
     }
 
     /// <summary>
@@ -455,6 +568,86 @@ public sealed class SpanScanFloor
     /// </summary>
     public void MetUnreadableRegion() => Unreadable = true;
 }
+
+/// <summary>Why a span scan stopped short of its window (<see cref="SpanScanFloor"/>).</summary>
+public enum SpanScanStop : byte
+{
+    /// <summary>It did not: the window was read out.</summary>
+    None,
+    /// <summary>Its limit: it holds the newest <see cref="SpanScan.Limit"/> spans its filter selected — "the newest N".</summary>
+    Limit,
+    /// <summary>Its budget of examined spans (<see cref="SpanScan.Budget"/>): every matching span above the floor — "the matching spans of the last X".</summary>
+    Budget,
+    /// <summary>Its time (<see cref="SpanScan.Stop"/>): every matching span above the floor, as for <see cref="Budget"/>.</summary>
+    Time,
+    /// <summary>A segment that did not open right now: ask again (<see cref="SpanScanFloor.RetryAboveNano"/>).</summary>
+    Fault,
+}
+
+/// <summary>
+/// One span scan (<see cref="ITraceProvider.ScanSpansAsync"/>): the window, the filter that decides, and
+/// how much the scan may do.
+///
+/// <para><b>THE FILTER DECIDES INSIDE THE SCAN</b> (Д1). A span is handed over only when
+/// <see cref="Predicate"/> answers TRUE for it — unknown is no match — and only those count to
+/// <see cref="Limit"/>. The search the scan replaces counted every span its hints let through, and a
+/// filter its hints could not express — an OR, an attribute — spent its limit on spans it then threw
+/// away: a page of the newest spans of any route, of which one in a hundred matched.</para>
+/// </summary>
+public sealed class SpanScan
+{
+    /// <summary>The budget a scan takes when it is given none: 100 000 examined spans.</summary>
+    public const int DefaultBudget = 100_000;
+
+    /// <summary>The window's lower bound, a span's start in nanoseconds, INCLUSIVE.</summary>
+    public required long FromNano { get; init; }
+
+    /// <summary>The window's upper bound, a span's start in nanoseconds, INCLUSIVE.</summary>
+    public required long ToNano { get; init; }
+
+    /// <summary>The filter: a span is handed over only when it answers TRUE (<see cref="TraceQL.SpanPredicate.Evaluate"/>).</summary>
+    public required TraceQL.SpanPredicate Predicate { get; init; }
+
+    /// <summary>
+    /// The most SELECTED spans handed over, the newest — at least 1. More when the oldest instant kept
+    /// holds more: an instant is handed over whole, so the floor never splits one.
+    /// </summary>
+    public required int Limit { get; init; }
+
+    /// <summary>
+    /// The most spans the scan examines (<see cref="SpanScanFloor.Examined"/>) before it stops — at least 1.
+    /// A span of a service the filter rules out is not examined; the instant the budget runs out in is
+    /// read to its end all the same.
+    /// </summary>
+    public int Budget { get; init; } = DefaultBudget;
+
+    /// <summary>
+    /// A SOFT stop: cancelled, the scan stops where it is and answers what it read, with a floor
+    /// (<see cref="SpanScanStop.Time"/>) — not an exception, as the <c>CancellationToken</c> of the call is.
+    /// Cancelled before the scan starts, it answers nothing, its floor the top of the window.
+    /// </summary>
+    public CancellationToken Stop { get; init; }
+
+    /// <summary>Whether the spans handed over carry their attributes; a caller that reads none passes false and none are copied.</summary>
+    public bool WithAttributes { get; init; } = true;
+
+    /// <summary>
+    /// The evaluator the scan asks: one the caller built for the filter, so that a query of many pages
+    /// times all its matches against one <see cref="TraceQL.TraceQLMatchBudget"/>. Null — one of the scan's own.
+    /// </summary>
+    internal TraceQL.SpanPredicateEvaluator? Evaluator { get; init; }
+
+    /// <summary>The nanosecond a window bound in milliseconds starts at — how every reader turns a <see cref="DateTimeOffset"/> into a scan's bound.</summary>
+    public static long NanosOf(DateTimeOffset t) => t.ToUnixTimeMilliseconds() * 1_000_000L;
+}
+
+/// <summary>
+/// What a caller of a span read bounds it by, beside its limit: a budget of examined spans
+/// (<see cref="SpanScan.Budget"/>) and a soft stop (<see cref="SpanScan.Stop"/>).
+/// </summary>
+/// <param name="Budget">The most spans examined; 0 or less — the read's own default.</param>
+/// <param name="Stop">Cancelled, the read stops and answers what it read (<see cref="SpanScanStop.Time"/>).</param>
+public readonly record struct SpanScanLimits(int Budget, CancellationToken Stop);
 
 /// <summary>Trace-volume result: totals + per-bucket sparklines.</summary>
 public sealed class TraceVolume
@@ -517,6 +710,23 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
         bool             rootOnly         = false,
         SpanScanFloor?   scanFloor        = null,
         CancellationToken ct              = default);
+
+    /// <summary>
+    /// The newest spans of <c>[scan.FromNano, scan.ToNano]</c> that <see cref="SpanScan.Predicate"/>
+    /// selects — at most <see cref="SpanScan.Limit"/>, but for the whole of the oldest instant kept —
+    /// newest first, and in <paramref name="floor"/> where the scan stopped, why, and what it examined.
+    /// Every selected span above <see cref="SpanScanFloor.FloorNano"/> is handed over.
+    ///
+    /// <para>The store reads what the filter can select and no more: a service the filter rules out is
+    /// not read, a sorted segment is read from its newest blocks down to where nothing older can make
+    /// the cut. The default, for a provider with nothing better, asks <see cref="SearchSpansAsync"/> with
+    /// the filter's hints and its limit, and the filter after — the search's own floors carried as they
+    /// are.</para>
+    /// </summary>
+    /// <param name="ct">The caller's end — the host stopping, the client gone: an
+    /// <see cref="OperationCanceledException"/>, not a floor. A soft stop is <see cref="SpanScan.Stop"/>.</param>
+    IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, CancellationToken ct = default) =>
+        TraceQL.SpanScanOverSearch.ScanAsync(this, scan, floor, ct);
 }
 
 /// <summary>

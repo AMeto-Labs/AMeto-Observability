@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Globalization;
+using System.Security.Cryptography;
 using Ameto.Tracing.Storage;
 
 namespace Ameto.Tracing.TraceQL;
@@ -18,15 +19,20 @@ public static partial class TraceQLExecutor
     public const int MaxAggregateKeys = 4;
 
     /// <summary>
+    /// The spans one <see cref="AggregateAsync"/> examines when its caller names no budget
+    /// (<see cref="SpanScanLimits.Budget"/> 0 or less): twice a page's (<see cref="SpanScan.DefaultBudget"/>) —
+    /// an aggregation keeps no spans, only its groups.
+    /// </summary>
+    public const int AggregateBudget = 200_000;
+
+    /// <summary>
     /// The window's spans that <paramref name="predicate"/> selects, by group: each group's count,
     /// errors, duration histogram, longest and summed duration.
     ///
-    /// <para><b>The road <see cref="ExecuteAsync(ITraceProvider, SpanPredicate, DateTimeOffset, DateTimeOffset, int, CancellationToken)"/>
-    /// takes, without its list.</b> The predicate's hints (<see cref="ExtractHints"/>) narrow
-    /// <see cref="ITraceProvider.SearchSpansAsync"/>, which hands over the window's newest
-    /// <paramref name="spanLimit"/> spans and says where it stopped (<see cref="SpanScanFloor"/>);
-    /// a <see cref="SpanPredicateEvaluator"/> keeps only the spans it answers TRUE for — unknown is
-    /// no match — and each is folded into its group as it arrives.</para>
+    /// <para><b>The scan selects</b> (<see cref="ITraceProvider.ScanSpansAsync"/>): the predicate is asked
+    /// inside it — unknown is no match — so its limit, <paramref name="spanLimit"/>, counts the spans it
+    /// selects, the newest first, and each is folded into its group as it is handed over. Where it stopped,
+    /// and why, is the answer's (<see cref="SpanAggregation.StopFloorNano"/>, <see cref="SpanAggregation.StopCause"/>).</para>
     ///
     /// <para><b>Read from the bytes.</b> The attributes a key names are read out of the span's
     /// attribute blob, all of them in one walk (<see cref="SpanAttributeBlob.TryFindValues"/>, the last
@@ -34,7 +40,8 @@ public static partial class TraceQLExecutor
     /// asked key by key (<see cref="SpanAttributeBlob.TryFind"/>), as the evaluator asks it. A key's text
     /// is the text a filter compares: a string as stored, a number and a boolean as
     /// <c>AttributePredicate</c> formats them (<see cref="SpanAttributeBlob.InvariantText"/>). Nothing is
-    /// allocated per span but a new group.</para>
+    /// allocated per span but a new group. A part longer than <see cref="SpanKeyPart.MaxPartLength"/>
+    /// is kept shortened, with the hash of the whole (<see cref="SpanKeyPart.Shortened"/>).</para>
     ///
     /// <para><b>A service in any case is one group</b>, as the engine reads a service everywhere —
     /// <c>service = "x"</c> (<see cref="ServicePredicate"/>), the per-service statistics, the graph — so
@@ -51,12 +58,11 @@ public static partial class TraceQLExecutor
     /// smaller than the span limit, which drops none, and picks them itself.</para>
     /// </summary>
     /// <param name="groupBy">Up to <see cref="MaxAggregateKeys"/> keys; none for one group of every matching span.</param>
-    /// <param name="spanLimit">The most spans read, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>
+    /// <param name="spanLimit">The most spans selected, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>
     /// <param name="groupLimit">The most groups returned (at least 1); <see cref="SpanAggregation.GroupsFound"/> says how many there were.</param>
-    /// <param name="ct">The caller's time budget, asked between spans as well as by the scan. Cancelled, the
-    /// read throws <see cref="OperationCanceledException"/> and answers nothing — not a floor, as a log
-    /// count cut short is: a cancelled scan leaves no <see cref="SpanScanFloor"/>, so nothing says how far
-    /// down the window it had read.</param>
+    /// <param name="ct">The host's end, asked by the scan at every span it examines. Cancelled, the read
+    /// throws <see cref="OperationCanceledException"/> and answers nothing. A caller's own time is
+    /// <see cref="SpanScanLimits.Stop"/> — the overload with limits.</param>
     /// <exception cref="TraceQLException">A regular expression of the filter ran past its clock on one
     /// value, or the read's matches past its <see cref="TraceQLMatchBudget"/>: the filter's own fault,
     /// in words that name the pattern.</exception>
@@ -69,7 +75,7 @@ public static partial class TraceQLExecutor
         int                         spanLimit,
         int                         groupLimit,
         CancellationToken           ct) =>
-        AggregateAsync(provider, predicate, from, to, groupBy, spanLimit, groupLimit, matches: null, ct);
+        AggregateAsync(provider, predicate, from, to, groupBy, spanLimit, groupLimit, limits: default, matches: null, ct);
 
     /// <summary>
     /// The aggregation above, its matches timed against <paramref name="matches"/>: the one budget of a
@@ -79,6 +85,43 @@ public static partial class TraceQLExecutor
     /// </summary>
     /// <exception cref="TraceQLException">As above; the matches past <paramref name="matches"/> — this
     /// read's together with those of the reads that charged it before.</exception>
+    public static Task<SpanAggregation> AggregateAsync(
+        ITraceProvider              provider,
+        SpanPredicate               predicate,
+        DateTimeOffset              from,
+        DateTimeOffset              to,
+        IReadOnlyList<SpanGroupKey> groupBy,
+        int                         spanLimit,
+        int                         groupLimit,
+        TraceQLMatchBudget?         matches,
+        CancellationToken           ct) =>
+        AggregateAsync(provider, predicate, from, to, groupBy, spanLimit, groupLimit, limits: default, matches, ct);
+
+    /// <summary>
+    /// The same, bounded beside its limit by <paramref name="limits"/>: the most spans examined
+    /// (<see cref="AggregateBudget"/> when 0 or less) and a SOFT stop — a caller's own time. Cancelled, the
+    /// read stops and answers what it read: the groups of <c>(StopFloorNano, to]</c>, with
+    /// <see cref="SpanAggregation.StopCause"/> <see cref="SpanScanStop.Time"/>; cancelled before it starts, it
+    /// answers no group and the floor at the window's top — not an exception.
+    /// </summary>
+    /// <exception cref="TraceQLException">As for the overload without limits.</exception>
+    public static Task<SpanAggregation> AggregateAsync(
+        ITraceProvider              provider,
+        SpanPredicate               predicate,
+        DateTimeOffset              from,
+        DateTimeOffset              to,
+        IReadOnlyList<SpanGroupKey> groupBy,
+        int                         spanLimit,
+        int                         groupLimit,
+        SpanScanLimits              limits,
+        CancellationToken           ct) =>
+        AggregateAsync(provider, predicate, from, to, groupBy, spanLimit, groupLimit, limits, matches: null, ct);
+
+    /// <summary>
+    /// The two above in one: bounded by <paramref name="limits"/>, its matches timed against
+    /// <paramref name="matches"/> — null, a budget of this read's own.
+    /// </summary>
+    /// <exception cref="TraceQLException">As for the overload with <paramref name="matches"/>.</exception>
     public static async Task<SpanAggregation> AggregateAsync(
         ITraceProvider              provider,
         SpanPredicate               predicate,
@@ -87,6 +130,7 @@ public static partial class TraceQLExecutor
         IReadOnlyList<SpanGroupKey> groupBy,
         int                         spanLimit,
         int                         groupLimit,
+        SpanScanLimits              limits,
         TraceQLMatchBudget?         matches,
         CancellationToken           ct)
     {
@@ -97,33 +141,39 @@ public static partial class TraceQLExecutor
         ArgumentOutOfRangeException.ThrowIfLessThan(groupLimit, 1);
         spanLimit = Math.Clamp(spanLimit, 1, MaxAggregateSpans);
 
-        var hints     = ExtractHints(predicate);
-        var evaluator = matches is null ? new SpanPredicateEvaluator(predicate) : new SpanPredicateEvaluator(predicate, matches);
+        long toNano = SpanScan.NanosOf(to);
+        if (limits.Stop.IsCancellationRequested)
+        {
+            // The host's end comes before the caller's own time: cancelled, the read answers nothing.
+            ct.ThrowIfCancellationRequested();
+            // Its time was up before it began: nothing read, and said so — the floor at the window's top.
+            return new SpanAggregation([], 0, 0, 0, toNano, unreadable: false,
+                                       toNano, SpanScanStop.Time, retryAboveNano: null, SpanScanStop.Time, unreadableAboveNano: null);
+        }
+
+        bool withAttributes = false;
+        foreach (var k in groupBy) withAttributes |= k.Field == SpanGroupField.Attribute;
+
         var folder    = new SpanGroupFolder(groupBy);
         var scanFloor = new SpanScanFloor();
-        int read = 0, matched = 0;
+        var scan      = new SpanScan
+        {
+            FromNano       = SpanScan.NanosOf(from),
+            ToNano         = toNano,
+            Predicate      = predicate,
+            Limit          = spanLimit,
+            Budget         = limits.Budget > 0 ? limits.Budget : AggregateBudget,
+            Stop           = limits.Stop,
+            // The filter reads the attributes inside the scan; a span handed over needs them only for a key.
+            WithAttributes = withAttributes,
+            // A budget shared with the query's other asks; none — the scan makes one of its own.
+            Evaluator      = matches is null ? null : new SpanPredicateEvaluator(predicate, matches),
+        };
+        int matched = 0;
         try
         {
-            await foreach (var s in provider.SearchSpansAsync(
-                from, to,
-                serviceName      : hints.ServiceName,
-                status           : hints.Status,
-                minDurationNanos : hints.MinDurationNanos,
-                maxDurationNanos : hints.MaxDurationNanos,
-                httpStatusCode   : hints.HttpStatusCode,
-                limit            : spanLimit,
-                attrHints        : hints.AttrHints,
-                rootOnly         : hints.RootOnly,
-                scanFloor        : scanFloor,
-                ct               : ct).ConfigureAwait(false))
+            await foreach (var s in provider.ScanSpansAsync(scan, scanFloor, ct).ConfigureAwait(false))
             {
-                // The caller's budget, asked at every span: a read whose spans are slow to match stops
-                // at the next one, not after the last — an alert rule's budget bounds its matching as
-                // well as its reading.
-                ct.ThrowIfCancellationRequested();
-                read++;
-                // ONLY TRUE SELECTS, as on every TraceQL road: unknown is no match (#74).
-                if (evaluator.Evaluate(s) != true) continue;
                 matched++;
                 folder.Add(s);
             }
@@ -135,7 +185,10 @@ public static partial class TraceQLExecutor
         ct.ThrowIfCancellationRequested();
 
         return new SpanAggregation(
-            folder.Largest(groupLimit), folder.GroupCount, read, matched, scanFloor.FloorNano, scanFloor.Unreadable);
+            folder.Largest(groupLimit), folder.GroupCount, (int)Math.Min(int.MaxValue, scanFloor.Examined), matched,
+            scanFloor.FloorNano, scanFloor.Unreadable,
+            scanFloor.StopFloorNano, scanFloor.StopCause, scanFloor.RetryAboveNano, scanFloor.StoppedBy,
+            scanFloor.UnreadableAboveNano);
     }
 }
 
@@ -143,9 +196,11 @@ public static partial class TraceQLExecutor
 /// One <see cref="TraceQLExecutor.AggregateAsync"/>'s groups: each span's key written into one buffer
 /// of the call, looked up without a string, and a group made only for a key not met before.
 ///
-/// <para><b>The composite key.</b> Each part is written as its kind — <c>V</c>, <c>A</c> (absent) or
-/// <c>C</c> (complex) — and a value's length before its text, so no value can reach into the next
-/// part, whatever characters it holds.</para>
+/// <para><b>The composite key.</b> Each part is written as its kind — <c>V</c>, <c>A</c> (absent),
+/// <c>C</c> (complex) or <c>L</c> (a value longer than <see cref="SpanKeyPart.MaxPartLength"/>, kept
+/// shortened) — and a value's length before its text, so no value can reach into the next part,
+/// whatever characters it holds; and a value that reads like another's shortened form is still a
+/// group of its own.</para>
 /// </summary>
 internal sealed class SpanGroupFolder : IDisposable
 {
@@ -198,12 +253,18 @@ internal sealed class SpanGroupFolder : IDisposable
     {
         _len = 0;
         bool walked = ReadAttributes(s);
-        for (int i = 0; i < _keys.Length; i++) WritePart(s, i, walked);
+        int shortened = 0;   // a bit per part kept shortened (MaxAggregateKeys of them)
+        for (int i = 0; i < _keys.Length; i++)
+        {
+            int at = _len;
+            WritePart(s, i, walked);
+            if (ShortenPart(at, fold: _keys[i].Field == SpanGroupField.Service)) shortened |= 1 << i;
+        }
 
         var composite = _buf.AsSpan(0, _len);
         if (!_lookup.TryGetValue(composite, out var g))
         {
-            g = new SpanGroupStats(Parts());
+            g = new SpanGroupStats(Parts()) { WholeServices = WholeServices(s, shortened) };
             _groups.Add(new string(composite), g);
         }
 
@@ -213,6 +274,20 @@ internal sealed class SpanGroupFolder : IDisposable
         g.Buckets[HistogramBuckets.IndexOf(d)]++;
         if (d > g.MaxDurationNanos) g.MaxDurationNanos = d;
         g.TotalDurationNanos += d;
+    }
+
+    /// <summary>
+    /// For a new group whose service part is kept shortened, the spelling the part is keyed by, whole —
+    /// what <see cref="NameServices"/> names it from. Null when no service part is shortened.
+    /// </summary>
+    private string?[]? WholeServices(SpanRecord s, int shortened)
+    {
+        if (shortened == 0 || _serviceKeyedAs is null) return null;
+        string?[]? whole = null;
+        for (int i = 0; i < _keys.Length; i++)
+            if ((shortened & (1 << i)) != 0 && _keys[i].Field == SpanGroupField.Service)
+                (whole ??= new string?[_keys.Length])[i] = _serviceKeyedAs[s.ServiceName];
+        return whole;
     }
 
     /// <summary>The <paramref name="limit"/> groups with the most spans, ties by key, each service part named by <see cref="_serviceNamedAs"/>.</summary>
@@ -240,8 +315,12 @@ internal sealed class SpanGroupFolder : IDisposable
     {
         for (int k = 0; k < _keys.Length; k++)
         {
-            if (_keys[k].Field != SpanGroupField.Service || g.Key[k] is not { Kind: SpanKeyKind.Value, Text: { } keyed }) continue;
-            if (_serviceNamedAs!.TryGetValue(keyed, out var name) && !string.Equals(name, keyed, StringComparison.Ordinal)) g.Rename(k, name);
+            if (_keys[k].Field != SpanGroupField.Service || g.Key[k] is not { Kind: SpanKeyKind.Value, Text: { } text } part) continue;
+            string keyed = part.Shortened ? g.WholeServices![k]! : text;
+            if (!_serviceNamedAs!.TryGetValue(keyed, out var name) || string.Equals(name, keyed, StringComparison.Ordinal)) continue;
+            // A shortened name is shortened again from the name it is given: the hash, of the whole in upper
+            // case, is the same for every spelling of the group.
+            g.Rename(k, part.Shortened ? SpanKeyPart.ShortenedText(name, part.Hash!) : name);
         }
     }
 
@@ -365,6 +444,36 @@ internal sealed class SpanGroupFolder : IDisposable
         }
     }
 
+    // ── A long part ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A value part written at <paramref name="at"/> longer than <see cref="SpanKeyPart.MaxPartLength"/>, kept
+    /// as its shortened form (<see cref="SpanKeyPart.ShortenedText"/>) under the kind <c>L</c> — the group of the
+    /// whole value, its prefix and the hash of the whole, never its megabytes. True when it was shortened.
+    /// </summary>
+    private bool ShortenPart(int at, bool fold)
+    {
+        if (_buf[at] != 'V') return false;
+        int n = (_buf[at + 1] << 16) | _buf[at + 2];
+        if (n <= SpanKeyPart.MaxPartLength) return false;
+
+        var whole = _buf.AsSpan(at + 3, n);
+        Span<char> hash = stackalloc char[16];
+        SpanKeyPart.HashOf(whole, fold, hash);
+
+        // The shortened form is shorter than the whole: it is written over it, where the whole was.
+        int cut = SpanKeyPart.CutAt(whole);
+        var tail = _buf.AsSpan(at + 3 + cut);
+        SpanKeyPart.Ellipsis.CopyTo(tail);
+        hash.CopyTo(tail[SpanKeyPart.Ellipsis.Length..]);
+        int m = cut + SpanKeyPart.Ellipsis.Length + hash.Length;
+        _buf[at]     = 'L';
+        _buf[at + 1] = (char)(m >> 16);
+        _buf[at + 2] = (char)(m & 0xFFFF);
+        _len = at + 3 + m;
+        return true;
+    }
+
     // ── The buffer ───────────────────────────────────────────────────────────────
 
     private void WriteMarker(char kind)
@@ -433,14 +542,17 @@ internal sealed class SpanGroupFolder : IDisposable
         for (int i = 0; i < parts.Length; i++)
         {
             char kind = _buf[p++];
-            if (kind != 'V')
+            if (kind is not ('V' or 'L'))
             {
                 parts[i] = new SpanKeyPart(kind == 'C' ? SpanKeyKind.Complex : SpanKeyKind.Absent, null);
                 continue;
             }
             int n = (_buf[p] << 16) | _buf[p + 1];
             p += 2;
-            parts[i] = new SpanKeyPart(SpanKeyKind.Value, new string(_buf, p, n));
+            var text = new string(_buf, p, n);
+            parts[i] = kind == 'V'
+                ? new SpanKeyPart(SpanKeyKind.Value, text)
+                : new SpanKeyPart(SpanKeyKind.Value, text) { Shortened = true, Hash = text[^16..] };
             p += n;
         }
         return parts;
@@ -567,7 +679,64 @@ public enum SpanKeyKind : byte
 }
 
 /// <summary>One part of a group's key: what the span held for one <see cref="SpanGroupKey"/>.</summary>
-public readonly record struct SpanKeyPart(SpanKeyKind Kind, string? Text);
+public readonly record struct SpanKeyPart(SpanKeyKind Kind, string? Text)
+{
+    /// <summary>The longest value a part keeps whole; a longer one is kept <see cref="Shortened"/>.</summary>
+    public const int MaxPartLength = 1_024;
+
+    /// <summary>The characters of a longer value a part keeps, before the hash of the whole (one fewer where the cut would split a surrogate pair).</summary>
+    public const int KeptPrefixLength = 1_000;
+
+    /// <summary>
+    /// The value was longer than <see cref="MaxPartLength"/>: <see cref="Text"/> is its first
+    /// <see cref="KeptPrefixLength"/> characters, <c>"… #"</c> and <see cref="Hash"/>. Spans whose whole values
+    /// are equal are one group; two values that share their prefix are two.
+    /// </summary>
+    public bool Shortened { get; init; }
+
+    /// <summary>
+    /// With <see cref="Shortened"/>: 16 lower-case hex digits of the SHA-256 of the WHOLE value's UTF-8 — of the
+    /// whole in upper case (<see cref="string.ToUpperInvariant()"/>) for a service, as a service is one group
+    /// in any case — the hash an alert's group cuts its own key by. Null otherwise.
+    /// </summary>
+    public string? Hash { get; init; }
+
+    internal const string Ellipsis = "… #";
+
+    /// <summary>Where a long value is cut: <see cref="KeptPrefixLength"/>, or one before it so as not to split a surrogate pair.</summary>
+    internal static int CutAt(ReadOnlySpan<char> whole) =>
+        char.IsHighSurrogate(whole[KeptPrefixLength - 1]) ? KeptPrefixLength - 1 : KeptPrefixLength;
+
+    /// <summary>The shortened text of <paramref name="whole"/> with its <paramref name="hash"/>.</summary>
+    internal static string ShortenedText(string whole, string hash) =>
+        string.Concat(whole.AsSpan(0, CutAt(whole)), Ellipsis, hash);
+
+    /// <summary><see cref="Hash"/> of <paramref name="whole"/> into <paramref name="hex"/> (16 chars) — on pooled buffers, nothing kept.</summary>
+    internal static void HashOf(ReadOnlySpan<char> whole, bool fold, Span<char> hex)
+    {
+        char[]? upper = null;
+        byte[]  utf8  = ArrayPool<byte>.Shared.Rent(System.Text.Encoding.UTF8.GetMaxByteCount(whole.Length));
+        try
+        {
+            ReadOnlySpan<char> text = whole;
+            if (fold)
+            {
+                upper = ArrayPool<char>.Shared.Rent(whole.Length);
+                int u = whole.ToUpperInvariant(upper);
+                text  = upper.AsSpan(0, u);
+            }
+            int n = System.Text.Encoding.UTF8.GetBytes(text, utf8);
+            Span<byte> sha = stackalloc byte[32];
+            SHA256.HashData(utf8.AsSpan(0, n), sha);
+            Convert.TryToHexStringLower(sha[..8], hex, out _);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(utf8);
+            if (upper is not null) ArrayPool<char>.Shared.Return(upper);
+        }
+    }
+}
 
 /// <summary>One group of a span aggregation: its key and the matching spans' figures.</summary>
 public sealed class SpanGroupStats
@@ -583,6 +752,9 @@ public sealed class SpanGroupStats
     public IReadOnlyList<SpanKeyPart> Key => _key;
 
     internal void Rename(int part, string text) => _key[part] = _key[part] with { Text = text };
+
+    /// <summary>For a service part kept shortened, the spelling its group was keyed by, whole — what it is named from.</summary>
+    internal string?[]? WholeServices { get; init; }
 
     /// <summary>The matching spans of the group.</summary>
     public long   Count              { get; internal set; }
@@ -610,11 +782,14 @@ public sealed class SpanGroupStats
 public sealed class SpanAggregation
 {
     internal SpanAggregation(
-        IReadOnlyList<SpanGroupStats> groups, int groupsFound, int spansRead, int spansMatched,
-        long scanFloorNano, bool unreadable)
+        IReadOnlyList<SpanGroupStats> groups, int groupsFound, int spansExamined, int spansMatched,
+        long scanFloorNano, bool unreadable,
+        long stopFloorNano, SpanScanStop stopCause, long? retryAboveNano, SpanScanStop stoppedBy, long? unreadableAboveNano)
     {
-        Groups = groups; GroupsFound = groupsFound; SpansRead = spansRead; SpansMatched = spansMatched;
+        Groups = groups; GroupsFound = groupsFound; SpansExamined = spansExamined; SpansMatched = spansMatched;
         ScanFloorNano = scanFloorNano; Unreadable = unreadable;
+        StopFloorNano = stopFloorNano; StopCause = stopCause; RetryAboveNano = retryAboveNano; StoppedBy = stoppedBy;
+        UnreadableAboveNano = unreadableAboveNano;
     }
 
     /// <summary>The largest groups by count, first — ties by key, ordinal — at most the group limit asked for.</summary>
@@ -623,22 +798,52 @@ public sealed class SpanAggregation
     /// <summary>The distinct groups among the matching spans: <c>GroupsFound - Groups.Count</c> were dropped by the group limit.</summary>
     public int  GroupsFound   { get; }
 
-    /// <summary>The spans the scan handed over, at most the span limit: the N of "by the newest N spans".</summary>
-    public int  SpansRead     { get; }
+    /// <summary>
+    /// The spans of the window the scan examined (<see cref="SpanScanFloor.Examined"/>): those of a service the
+    /// filter could select, whatever it answered — what its budget counts.
+    /// </summary>
+    public int  SpansExamined { get; }
 
-    /// <summary>Of them, the spans the predicate selected — those of the dropped groups included.</summary>
+    /// <summary>
+    /// The spans the predicate selected and the read folded — those of the dropped groups included: every
+    /// selected span of <c>(StopFloorNano, to]</c>. At <see cref="StopCause"/> <see cref="SpanScanStop.Limit"/>,
+    /// the N of "the newest N".
+    /// </summary>
     public int  SpansMatched  { get; }
 
     /// <summary>
-    /// EXCLUSIVE: every matching span that starts in <c>(ScanFloorNano, to]</c> was read.
-    /// <c>long.MinValue</c>: the whole window — exactly when <see cref="Truncated"/> is false. From
-    /// <see cref="SpanScanFloor"/>, as <see cref="TraceQueryPage.ScanFloorNano"/> is.
+    /// EXCLUSIVE: every matching span that starts in <c>(ScanFloorNano, to]</c> was read — the highest of
+    /// <see cref="StopFloorNano"/> and <see cref="RetryAboveNano"/>. <c>long.MinValue</c>: the whole window —
+    /// exactly when <see cref="Truncated"/> is false. From <see cref="SpanScanFloor"/>, as
+    /// <see cref="TraceQueryPage.ScanFloorNano"/> is.
     /// </summary>
     public long ScanFloorNano { get; }
 
-    /// <summary>The scan did not read the whole window: the span limit stopped it.</summary>
+    /// <summary>The read did not speak for the whole window: it stopped (<see cref="StopCause"/>), or a segment did not open (<see cref="RetryAboveNano"/>).</summary>
     public bool Truncated => ScanFloorNano != long.MinValue;
 
     /// <summary>The window overlaps data the store could not read, as <see cref="TraceListPage.Unreadable"/>.</summary>
     public bool Unreadable    { get; }
+
+    /// <summary>
+    /// Where the read's OWN stop left it, exclusive: its limit, its budget or its time (<see cref="StopCause"/>).
+    /// <c>long.MinValue</c>: it read to the window's bottom — but for <see cref="RetryAboveNano"/>.
+    /// </summary>
+    public long StopFloorNano { get; }
+
+    /// <summary>
+    /// What set <see cref="StopFloorNano"/>: <see cref="SpanScanStop.Limit"/> — the groups are of the newest
+    /// <see cref="SpansMatched"/> matching spans; <see cref="SpanScanStop.Budget"/> or <see cref="SpanScanStop.Time"/>
+    /// — of every matching span above the floor; <see cref="SpanScanStop.None"/> — of the whole window.
+    /// </summary>
+    public SpanScanStop StopCause { get; }
+
+    /// <summary>The top of the highest segment that did not open right now: ask again. It outlives any stop.</summary>
+    public long? RetryAboveNano { get; }
+
+    /// <summary>What set <see cref="ScanFloorNano"/>, the highest floor (<see cref="SpanScanFloor.StoppedBy"/>).</summary>
+    public SpanScanStop StoppedBy { get; }
+
+    /// <summary>The top of the highest place in the window the store cannot read at all; it holds no floor (<see cref="SpanScanFloor.UnreadableAboveNano"/>).</summary>
+    public long? UnreadableAboveNano { get; }
 }

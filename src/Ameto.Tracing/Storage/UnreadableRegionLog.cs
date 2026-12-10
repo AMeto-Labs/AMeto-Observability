@@ -181,6 +181,28 @@ internal sealed class UnreadableRegionLog
     }
 
     /// <summary>
+    /// The top of the highest recorded range inside <c>[fromNano, toNano]</c> — its end, or
+    /// <paramref name="toNano"/> when it reaches past the window — or null when none overlaps: where a
+    /// span scan says it met data it cannot read (<see cref="SpanScanFloor.UnreadableAboveNano"/>,
+    /// Д1). No lock, no allocation.
+    /// </summary>
+    public long? HighestOverlap(long fromNano, long toNano)
+    {
+        var merged = _merged;
+        // The last range starting at or below `to` is the highest that can reach into the window: the
+        // ranges after it start above it, and those before it end below its start.
+        int lo = 0, hi = merged.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (merged[mid].Min <= toNano) lo = mid + 1;
+            else                           hi = mid;
+        }
+        if (lo == 0 || merged[lo - 1].Max < fromNano) return null;
+        return Math.Min(merged[lo - 1].Max, toNano);
+    }
+
+    /// <summary>
     /// Drops every range wholly older than <paramref name="cutoffNano"/> — retention's cutoff, as for
     /// <see cref="VanishedRegionLog.Forget"/>: a window that old is outside what may be asked for.
     /// </summary>

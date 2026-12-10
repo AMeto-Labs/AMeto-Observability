@@ -220,7 +220,7 @@ public sealed class TraceRootOnlyScanTests : IDisposable
 
         var counted = await TraceQLExecutor.AggregateAsync(engine, TraceQLParser.Parse("{ nestedSetParent < 0 }"),
                                                            From, To, [], spanLimit: 1_000, groupLimit: 10, CancellationToken.None);
-        _out.WriteLine($"read {counted.SpansRead}, matched {counted.SpansMatched}, truncated {counted.Truncated}");
+        _out.WriteLine($"read {counted.SpansExamined}, matched {counted.SpansMatched}, truncated {counted.Truncated}");
         Assert.False(counted.Truncated);
         Assert.Equal(Traces, Assert.Single(counted.Groups).Count);
 

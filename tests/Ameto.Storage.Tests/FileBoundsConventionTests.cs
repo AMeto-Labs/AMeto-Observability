@@ -167,6 +167,19 @@ public sealed class FileBoundsConventionTests
         ["SpanReader.cs:rented = ArrayPool<char>.Shared.Rent(length)"] =
             "WalkScalars: length is GetMaxCharCount of a service name inside a block ReadBlockAt has already bounded "
           + "by the file and by MaxBlockBytes; one buffer serves the block's spans",
+        // The span scan (Д1). Its reader's file-sized lengths are bounded where the scan can see it
+        // (FileBounds in ReadBlock); these are the claims it cannot check.
+        ["SpanReader.Scan.cs:buffer = ArrayPool<T>.Shared.Rent(Math.Max(length, 1))"] =
+            "Grow, the one helper for the scan's pooled block buffers: every caller bounds length first — the "
+          + "compressed and the raw size by FileBounds and MaxBlockBytes in ReadBlock, the row count by the "
+          + "50 000-span block bound in IndexRows",
+        ["SpanScanRun.cs:var all = new List<SpanRecord>(Kept)"] =
+            "Kept is the count of the spans the run already holds in memory — its heap and its oldest instant's "
+          + "other spans; no file",
+        ["TraceStorageEngine.SpanScan.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, fromNano, toNano)))"] =
+            "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
+        ["TraceStorageEngine.SpanScan.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)))"] =
+            "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
     };
 
     /// <summary>What "a bound is in view" looks like.</summary>

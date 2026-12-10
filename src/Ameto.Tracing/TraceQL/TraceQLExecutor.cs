@@ -10,17 +10,14 @@ namespace Ameto.Tracing.TraceQL;
 /// predicate, or read and dropped by neither. <c>long.MinValue</c> means the settled band is the
 /// whole window, which is exactly when <see cref="Capped"/> is false.
 ///
-/// <para>NOT a minimum over the spans that came back. <c>SearchSpansAsync</c> serves the hot tier
-/// first and yield-breaks on a GLOBAL <c>yielded &gt;= limit</c> while walking segments ordered by
-/// MaxStartNano, so the oldest span it handed over says nothing about how deep it looked: one
-/// wide segment, or one late hot span, puts that minimum arbitrarily far below the last thing
-/// anyone actually read. It comes from <see cref="SpanScanFloor"/>, which the scan fills in as it
+/// <para>NOT a minimum over the spans that came back: the oldest span a scan handed over says nothing
+/// about how deep it looked — a budget, a soft stop or a segment that did not open stops it above
+/// spans it never reached. It comes from <see cref="SpanScanFloor"/>, which the scan fills in as it
 /// stops.</para>
 ///
 /// <para>NOR IS IT THE CURSOR — see <see cref="TraceListPage.ScanFloorNano"/>, which carries the
 /// same contract for the filter list and the argument for why. Its two jobs here are the page
-/// with no usable row (an OR-chain extracts no hints, so the scan returns the newest
-/// <c>limit*10</c> spans whatever the query says and the predicate can reject every one of them)
+/// with no usable row (a scan that spent its budget or its time before it met a selected span)
 /// and telling the caller when its own cursor has jumped below this height, which is the one
 /// thing that turns a short list into a wrong one.</para>
 /// </param>
@@ -40,6 +37,32 @@ public readonly record struct TraceQueryPage(
     /// has no honest ending and "a floor with not capped" invites a caller to page past it.
     /// </summary>
     public bool Capped => ScanFloorNano != long.MinValue;
+
+    /// <summary>
+    /// What set <see cref="ScanFloorNano"/> (Д1): the scan's limit or the page's own cut of its traces
+    /// (<see cref="SpanScanStop.Limit"/>), the scan's budget, its soft stop, or a segment that did not open
+    /// right now (<see cref="SpanScanStop.Fault"/>) — see <see cref="SpanScanFloor.StoppedBy"/>.
+    /// <see cref="SpanScanStop.None"/> when the page is not capped.
+    /// </summary>
+    public SpanScanStop StoppedBy { get; init; }
+
+    /// <summary>
+    /// Where the page's OWN stop left it, exclusive — its scan's limit, budget or soft stop, or its cut of the
+    /// traces (<see cref="SpanScanFloor.StopFloorNano"/>); <c>long.MinValue</c> when none stopped it.
+    /// </summary>
+    public long StopFloorNano { get; init; } = long.MinValue;
+
+    /// <summary>What set <see cref="StopFloorNano"/> — never <see cref="SpanScanStop.Fault"/>.</summary>
+    public SpanScanStop StopCause { get; init; }
+
+    /// <summary>The top of the highest segment that did not open right now: ask again (<see cref="SpanScanFloor.RetryAboveNano"/>).</summary>
+    public long? RetryAboveNano { get; init; }
+
+    /// <summary>The top of the highest place the store cannot read at all (<see cref="SpanScanFloor.UnreadableAboveNano"/>); it holds no floor.</summary>
+    public long? UnreadableAboveNano { get; init; }
+
+    /// <summary>The spans the page's scan examined (<see cref="SpanScanFloor.Examined"/>).</summary>
+    public long SpansExamined { get; init; }
 }
 
 /// <summary>Hints extracted from the AST to accelerate <see cref="ITraceProvider.SearchSpansAsync"/>.</summary>
@@ -189,15 +212,15 @@ public static partial class TraceQLExecutor
 
     /// <summary>
     /// Returns one <see cref="TraceRowDto"/> per trace where at least one span matches
-    /// <paramref name="predicate"/>, plus whether the underlying scan was CAPPED.
+    /// <paramref name="predicate"/>, plus whether the underlying scan was CAPPED, and why.
     ///
     /// <para>A short result does NOT mean the window is exhausted, and a caller paging backwards
-    /// must not read it that way. The span fetch is bounded at ten times the trace limit and the
-    /// predicate is applied AFTERWARDS: an OR-predicate extracts no hints at all, so the scan
-    /// returns the newest spans in the window regardless of the query and most are then thrown
-    /// away; and one span-rich service turns those spans into far fewer traces than spans. Both
-    /// produce a page far short of <paramref name="limit"/> with plenty more matching traces
-    /// deeper in the window.</para>
+    /// must not read it that way: the scan's limit is ten times the trace limit, and one span-rich
+    /// trace turns those spans into far fewer traces than spans; and the scan stops on its budget
+    /// and on its soft stop as well as on its limit. What it does mean since Д1: every span the
+    /// scan counts towards its limit is one the predicate selected (<see cref="ITraceProvider.ScanSpansAsync"/>)
+    /// — an OR-predicate, or one on an attribute, no longer spends the page on spans it then throws
+    /// away.</para>
     /// </summary>
     /// <exception cref="TraceQLException">A regular expression of the query ran past its clock on one
     /// value, or the page's matches past its <see cref="TraceQLMatchBudget"/> — a budget of the page's
@@ -209,39 +232,59 @@ public static partial class TraceQLExecutor
         DateTimeOffset  to,
         int             limit,
         CancellationToken ct) =>
-        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, ct);
+        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, default, ct);
 
     /// <summary>
-    /// The page, post-filtered by <paramref name="evaluator"/> — ONE per page, never shared: it
+    /// The same, bounded beside its limit by <paramref name="limits"/>: the most spans its scan examines
+    /// (<see cref="SpanScan.DefaultBudget"/> when 0 or less) and a soft stop — cancelled, the page answers what
+    /// was read, with a floor (<see cref="SpanScanStop.Time"/>), not an exception.
+    /// </summary>
+    /// <exception cref="TraceQLException">As for the overload without limits.</exception>
+    public static Task<TraceQueryPage> ExecuteAsync(
+        ITraceProvider  provider,
+        SpanPredicate   predicate,
+        DateTimeOffset  from,
+        DateTimeOffset  to,
+        int             limit,
+        SpanScanLimits  limits,
+        CancellationToken ct) =>
+        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, limits, ct);
+
+    /// <summary>
+    /// The page, its spans selected by <paramref name="evaluator"/> — ONE per page, never shared: it
     /// holds the span it is evaluating. Internal so a test can hand in its own and count the walks
     /// the page made.
     /// </summary>
+    internal static Task<TraceQueryPage> ExecuteAsync(
+        ITraceProvider         provider,
+        SpanPredicateEvaluator evaluator,
+        DateTimeOffset         from,
+        DateTimeOffset         to,
+        int                    limit,
+        CancellationToken      ct) =>
+        ExecuteAsync(provider, evaluator, from, to, limit, default, ct);
+
     internal static async Task<TraceQueryPage> ExecuteAsync(
         ITraceProvider         provider,
         SpanPredicateEvaluator evaluator,
         DateTimeOffset         from,
         DateTimeOffset         to,
         int                    limit,
+        SpanScanLimits         limits,
         CancellationToken      ct)
     {
-        var hints = ExtractHints(evaluator.Predicate);
-
-        // Fetch spans using indexed filters; multiply limit for grouping headroom.
+        // Ten selected spans a trace of headroom for the grouping.
         //
         // WHAT THIS RETAINS, MEASURED, because ten times a caller-supplied number is worth
         // writing down. A SpanRecord carrying an ordinary eight-attribute OTel attribute map
         // weighs about 607 bytes — the 375-byte msgpack blob, two strings and the record
-        // (SpanSearchBoundTests measures it on its fixture) — so this list peaks at
-        // spanLimit × ~0.6 KB:
+        // (SpanSearchBoundTests measures it on its fixture) — so the scan's heap peaks at
+        // spanLimit × ~0.6 KB, and at the spans of one more instant when its oldest holds more:
         //   * the SSE route (GET /api/traces/query/stream) pages at QlStreamPageSize = 200, so
         //     2 000 spans ≈ 1.2 MB per connected client, and the stream is one page at a time;
         //   * POST /api/traces/query clamps limit to 1 000, so 10 000 spans ≈ 5.8 MB — PER
         //     CONCURRENT REQUEST, and the trace endpoints take no slot from QueryGuard by
         //     design, so nothing serialises them.
-        //
-        // It was 1,749 B, 3.6 MB and 17 MB until the attribute map stopped being decoded into a
-        // dictionary for every span a scan touched; the filter now reads its keys straight out of
-        // the bytes, all of them in one walk of each span's map (SpanPredicateEvaluator).
         //
         // LEFT AS IT IS, deliberately. The peak is proportional to what the caller asked for and
         // bounded by it — this is not the unbounded-in-the-match-count shape that killed the
@@ -249,50 +292,30 @@ public static partial class TraceQLExecutor
         // asked for on any span-rich service, which is the failure the multiplier exists to
         // prevent. If concurrent TraceQL POSTs ever need bounding, the honest place is admission
         // control over the endpoint, not a quieter answer here.
-        int spanLimit = limit * 10;
-        var spans     = new List<SpanRecord>();
+        int spanLimit = Math.Max(1, limit) * 10;
 
-        // The scan reports where it STOPPED. Nothing here may reconstruct that from the spans it
-        // returned — see TraceQueryPage.ScanFloorNano for the two mechanisms that make any such
-        // reconstruction wrong, and for what a pager does with a floor that is too low.
+        // The scan reports where it STOPPED, and why. Nothing here may reconstruct that from the spans
+        // it returned — see TraceQueryPage.ScanFloorNano for what a pager does with a floor that is
+        // too low.
         var scanFloor = new SpanScanFloor();
-        await foreach (var s in provider.SearchSpansAsync(
-            from, to,
-            serviceName      : hints.ServiceName,
-            status           : hints.Status,
-            minDurationNanos : hints.MinDurationNanos,
-            maxDurationNanos : hints.MaxDurationNanos,
-            httpStatusCode   : hints.HttpStatusCode,
-            limit            : spanLimit,
-            attrHints        : hints.AttrHints,
-            rootOnly         : hints.RootOnly,
-            scanFloor        : scanFloor,
-            ct               : ct))
-            spans.Add(s);
-
-        // `spans.Count >= spanLimit` is deliberately NOT the test any more. It over-reports the
-        // one case that has an honest ending — a window holding exactly spanLimit matching spans
-        // was read OUT, not cut off — and it under-reports the ones that matter, because a tier
-        // can evict a thousand matches and still hand back fewer than spanLimit spans once the
-        // dedupe has had them. The scan says which it was.
-        long scanFloorNano = scanFloor.FloorNano;
-
-        // Post-filter + group by trace
-        var traces = new Dictionary<TraceId, List<SpanRecord>>(capacity: spans.Count / 4);
-        foreach (var s in spans)
+        var scan      = new SpanScan
         {
-            // A CLIENT THAT HAS GONE, asked at every span: the scan is over by now, so nothing else
-            // asks, and ten thousand matches each inside its clock are minutes of a pooled thread.
-            ct.ThrowIfCancellationRequested();
+            // The milliseconds of the window, as every reader of a DateTimeOffset bound has read them.
+            FromNano  = SpanScan.NanosOf(from),
+            ToNano    = SpanScan.NanosOf(to),
+            Predicate = evaluator.Predicate,
+            Limit     = spanLimit,
+            Budget    = limits.Budget > 0 ? limits.Budget : SpanScan.DefaultBudget,
+            Stop      = limits.Stop,
+            Evaluator = evaluator,
+        };
 
-            // ONLY TRUE SELECTS. Evaluate is three-valued (issue #74): null means the span could
-            // not answer — the field the query asks about is not on it — and an unanswered question
-            // is not a match. Writing this as `!Evaluate(s)` would not compile against bool? and
-            // writing it as `Evaluate(s) == false` would silently admit every unknown.
-            //
-            // THE EVALUATOR, NOT THE PREDICATE: the same answer, with every attribute the filter
-            // names read in one walk of the span's map instead of one walk per predicate (#94).
-            if (evaluator.Evaluate(s) != true) continue;
+        // Every span handed over is one the predicate selected — ONLY TRUE SELECTS, three-valued
+        // (issue #74), asked inside the scan on the evaluator given, which reads every attribute the
+        // filter names in one walk of the span's map (#94).
+        var traces = new Dictionary<TraceId, List<SpanRecord>>();
+        await foreach (var s in provider.ScanSpansAsync(scan, scanFloor, ct).ConfigureAwait(false))
+        {
             if (!traces.TryGetValue(s.TraceId, out var list))
             {
                 list = new List<SpanRecord>(4);
@@ -300,6 +323,11 @@ public static partial class TraceQLExecutor
             }
             list.Add(s);
         }
+
+        long         scanFloorNano = scanFloor.FloorNano;
+        long         stopFloorNano = scanFloor.StopFloorNano;
+        SpanScanStop stopCause     = scanFloor.StopCause;
+        SpanScanStop stoppedBy     = scanFloor.StoppedBy;
 
         // Sort newest-first BEFORE truncating, on the cheap key, and only then build rows.
         // The old order — take the first `limit` traces in dictionary-encounter order, then
@@ -337,8 +365,12 @@ public static partial class TraceQLExecutor
             // Unlike the scan's own floors, this one costs the caller nothing: a pager whose
             // cursor is its oldest returned row lands exactly on it, so the groups under the cut
             // come back on the next page.
-            scanFloorNano = Math.Max(scanFloorNano, groups[Math.Max(0, limit - 1)].StartNano);
-            groups.RemoveRange(limit, groups.Count - limit);
+            //
+            // A cut of the page's own making: its LIMIT, like the scan's limit — "the newest N".
+            long cut = groups[Math.Max(0, limit - 1)].StartNano;
+            if (cut > scanFloorNano) { scanFloorNano = cut; stoppedBy = SpanScanStop.Limit; }
+            if (cut > stopFloorNano) { stopFloorNano = cut; stopCause = SpanScanStop.Limit; }
+            groups.RemoveRange(Math.Max(0, limit), groups.Count - Math.Max(0, limit));
         }
 
         // ONE SERVICE SET FOR THE PAGE, cleared by every row — see BuildRow — and let go after a
@@ -352,7 +384,15 @@ public static partial class TraceQLExecutor
             if (services.Count > WideRowServices)
                 services = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-        return new TraceQueryPage(result, scanFloorNano, scanFloor.Unreadable);
+        return new TraceQueryPage(result, scanFloorNano, scanFloor.Unreadable)
+        {
+            StoppedBy           = stoppedBy,
+            StopFloorNano       = stopFloorNano,
+            StopCause           = stopCause,
+            RetryAboveNano      = scanFloor.RetryAboveNano,
+            UnreadableAboveNano = scanFloor.UnreadableAboveNano,
+            SpansExamined       = scanFloor.Examined,
+        };
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────

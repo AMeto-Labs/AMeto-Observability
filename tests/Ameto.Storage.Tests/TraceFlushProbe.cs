@@ -88,6 +88,14 @@ public sealed class TraceFlushProbe : IDisposable
 
     // ── The golden constants ────────────────────────────────────────────────────
     //
+    // THE TWO .trc CONSTANTS WERE RE-RECORDED FOR THE SORTED FLAG (Д1), DELIBERATELY, AND ONLY THOSE TWO.
+    // A flush now SAYS what it has always done — its spans are in start order — with
+    // SpanWriter.SortedByStartFlag in the header's flags byte (offset 26), as the streaming merge always
+    // has; the span scan reads such a segment from its newest block down. One byte moved, 0 → 1, and that
+    // is proved rather than hoped: The_flush_changes_nothing_but_the_sorted_flag writes it back to 0 and
+    // gets the old constants (PreD1V3Trc, PreD1V4Trc) back, byte for byte. No format version moved: the
+    // flag is the merge's, and every reader since reads it. The three sidecars did not move.
+    //
     // THE .stats CONSTANT WAS RE-RECORDED FOR SIDECAR FORMAT 2 (the block section, StatsSidecar),
     // DELIBERATELY, AND ONLY IT: 1 388 → 2 683 B. Format 2 is format 1 with the version word set to 2
     // and the block section and its tail appended — every release before it reads the body and stops,
@@ -122,11 +130,18 @@ public sealed class TraceFlushProbe : IDisposable
     // and read D1BD639A… and FBFA3819…, because the old bloom hashed `value.ToString()` in the
     // CURRENT culture.
 
-    private const string V3Trc      = "00F9CD6748CC1D7216C31B0B52CE705F952BE62F6056C0197B0F8C3472EF4DF5";
+    private const string V3Trc      = "6207B5CBA81C6F36DE9704DA15D3B99A5B94DB47D30EBA27C3C835DDF3A75FCA";
     private const string V3Stats    = "20337E856D3BA871937BEA75106AC09968BA26AADB9F51201CC082AFDFDD4CC9";
     private const string V3SvcGraph = "44BE43D931468E9C74F5177BA89CAA5D252FA87FDF744AA98BA4F848C56C5A9F";
     private const string V3TraceSum = "BB5C2FD272B3D86F3DB50870847F530601D234AE373A33D4AD0FD524FA54C773";
-    private const string V4Trc      = "23902230D445D73F14AEA529049D6E6E37B296E9FE6EDFF362CA1717301FEA1D";
+    private const string V4Trc      = "5C06D7975C4FA4399DEC6F967D27E2EA8AC01FB639E114E990515B56066F998D";
+
+    /// <summary>The <c>.trc</c> constants before a flush said its order (Д1): today's files with the flags byte written back to 0.</summary>
+    private const string PreD1V3Trc = "00F9CD6748CC1D7216C31B0B52CE705F952BE62F6056C0197B0F8C3472EF4DF5";
+    private const string PreD1V4Trc = "23902230D445D73F14AEA529049D6E6E37B296E9FE6EDFF362CA1717301FEA1D";
+
+    /// <summary>Where a <c>.trc</c> header keeps its flags: after the magic (4), the version (2), the count (4) and the range (8 + 8).</summary>
+    private const int FlagsOffset = 26;
 
     /// <summary>The format-1 <c>.stats</c> the writer produced for this corpus before the block section existed.</summary>
     private const string PreBlocksV3Stats = "FAF48AB485397E0F3B65E3ADCE5413D6B8702E8AB8E3A044214D5CD0CB79C423";
@@ -243,9 +258,43 @@ public sealed class TraceFlushProbe : IDisposable
         string trc  = UnderCulture("ru-KZ", () => SpanWriter.Write(dir, corpus, version: version, level: LZ4Level.L09_HC).FilePath);
 
         LegacySpanBloom.Rewrite(trc, corpus, culture: "");
+        UnsayTheOrder(trc);   // the one other byte that moved since: the flush said nothing of its order then
         string sha = Sha(trc);
         _out.WriteLine($"v{version} with the pre-#86 bloom section: {sha}");
         Assert.Equal(pre86, sha);
+    }
+
+    /// <summary>
+    /// Д1 CHANGED ONE BYTE OF THE FLUSH, and this is where that sentence is a fact. Today's file says its
+    /// spans are in start order (<see cref="SpanWriter.SortedByStartFlag"/>) — they always were, and the
+    /// writer now checks every one before it says so; write the flags byte back to 0 and the result is the
+    /// file the writer produced before — its SHA-256 as recorded then. So the blocks, the indices, the
+    /// blooms and the footer are the old bytes, and the flag is all that is new.
+    /// </summary>
+    [Theory]
+    [InlineData(3, PreD1V3Trc)]
+    [InlineData(4, PreD1V4Trc)]
+    public void The_flush_changes_nothing_but_the_sorted_flag(ushort version, string preD1)
+    {
+        string trc = SpanWriter.Write(NewDir($"pre-d1-v{version}"), BuildCorpus(), version: version).FilePath;
+
+        UnsayTheOrder(trc);
+        string sha = Sha(trc);
+        _out.WriteLine($"v{version} with its flags byte at 0: {sha}");
+        Assert.Equal(preD1, sha);
+    }
+
+    /// <summary>
+    /// Writes a <c>.trc</c> header's flags byte back to 0, as every flush before Д1 left it — after checking
+    /// that it says <see cref="SpanWriter.SortedByStartFlag"/> and nothing else.
+    /// </summary>
+    private static void UnsayTheOrder(string trc)
+    {
+        using var fs = new FileStream(trc, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        fs.Position = FlagsOffset;
+        Assert.Equal(SpanWriter.SortedByStartFlag, (byte)fs.ReadByte());
+        fs.Position = FlagsOffset;
+        fs.WriteByte(0);
     }
 
     /// <summary>

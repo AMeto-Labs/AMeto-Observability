@@ -1,5 +1,8 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using Ameto.Alerts;
 using MessagePack;
 using Ameto.Testing;
 using Ameto.Tracing;
@@ -164,7 +167,7 @@ public sealed class SpanAggregationTests
         };
         Assert.Equal(1, (await Aggregate(spans, "{ .k = \"a\" }", [])).SpansMatched);
         Assert.Equal(1, (await Aggregate(spans, "{ !(.k = \"a\") }", [])).SpansMatched);
-        Assert.Equal(3, (await Aggregate(spans, "{ !(.k = \"a\") }", [])).SpansRead);
+        Assert.Equal(3, (await Aggregate(spans, "{ !(.k = \"a\") }", [])).SpansExamined);
     }
 
     [Fact]
@@ -244,7 +247,8 @@ public sealed class SpanAggregationTests
         var agg = await Aggregate(spans, "{}", [], spanLimit: 50_000);
 
         Assert.True(agg.Truncated);
-        Assert.Equal(10_000, agg.SpansRead);
+        Assert.Equal(SpanScanStop.Limit, agg.StopCause);
+        Assert.Equal(10_000, agg.SpansMatched);
     }
 
     [Fact]
@@ -258,9 +262,11 @@ public sealed class SpanAggregationTests
 
         var part = await Aggregate(spans, "{}", [], spanLimit: 3);
         Assert.True(part.Truncated);
-        Assert.Equal(3, part.SpansRead);
+        Assert.Equal(SpanScanStop.Limit, part.StopCause);
+        Assert.Equal(3, part.SpansMatched);
         Assert.Equal(3, part.Groups.Single().Count);
         Assert.Equal(spans[3].StartTimeUnixNano, part.ScanFloorNano);
+        Assert.Equal(spans[3].StartTimeUnixNano, part.StopFloorNano);
     }
 
     [Fact]
@@ -337,6 +343,112 @@ public sealed class SpanAggregationTests
         return readings;
     }
 
+    // ── A long key part (Д1) ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A PART PAST 1 024 CHARACTERS IS KEPT SHORTENED: its first 1 000, an ellipsis and 16 hex digits of the
+    /// SHA-256 of the whole value's UTF-8 — the hash the alerts cut a part by — marked so, with its hash. The
+    /// same value gives the same part from one read to the next.
+    /// </summary>
+    [Fact]
+    public async Task A_key_part_past_its_length_is_kept_shortened_with_the_hash_of_the_whole_value()
+    {
+        string whole = LongValue("SELECT * FROM payments WHERE id = $1; ", 1_500);
+        SpanRecord[] spans = [Span(1, attrs: [("stmt", whole)]), Span(2, attrs: [("stmt", whole)])];
+
+        var agg = await Aggregate(spans, "{}", [".stmt"]);
+
+        var group = Assert.Single(agg.Groups);
+        var part  = Assert.Single(group.Key);
+        Assert.Equal((2L, SpanKeyKind.Value, true, HashOf(whole)), (group.Count, part.Kind, part.Shortened, part.Hash));
+        Assert.Equal(string.Concat(whole.AsSpan(0, 1_000), "… #", HashOf(whole)), part.Text);
+        Assert.Equal(part, Assert.Single(Assert.Single((await Aggregate(spans, "{}", [".stmt"])).Groups).Key));
+
+        string kept = LongValue("SELECT 1; ", 1_024);   // as long as a part is kept whole
+        var short_ = Assert.Single(Assert.Single((await Aggregate([Span(1, attrs: [("stmt", kept)])], "{}", [".stmt"])).Groups).Key);
+        Assert.Equal((kept, false, (string?)null), (short_.Text, short_.Shortened, short_.Hash));
+    }
+
+    /// <summary>Two long values that begin alike are two groups: the hash is of the whole value, not of what is kept.</summary>
+    [Fact]
+    public async Task Two_long_values_that_begin_alike_are_two_groups()
+    {
+        string a = LongValue("SELECT 1; ", 1_200) + "a", b = LongValue("SELECT 1; ", 1_200) + "b";
+
+        var agg = await Aggregate([Span(1, attrs: [("stmt", a)]), Span(2, attrs: [("stmt", b)])], "{}", [".stmt"]);
+
+        Assert.Equal(2, agg.GroupsFound);
+        Assert.Equal(new[] { HashOf(a), HashOf(b) }.Order(), agg.Groups.Select(g => g.Key[0].Hash!).Order());
+    }
+
+    /// <summary>A short value written as a long one is shortened is a group of its own: the two read alike, and are told apart.</summary>
+    [Fact]
+    public async Task A_short_value_that_reads_as_a_shortened_one_is_a_group_of_its_own()
+    {
+        string whole = LongValue("SELECT * FROM payments; ", 1_500);
+        string look  = string.Concat(whole.AsSpan(0, 1_000), "… #", HashOf(whole));   // 1 019 characters: kept whole
+
+        var agg = await Aggregate([Span(1, attrs: [("stmt", whole)]), Span(2, attrs: [("stmt", look)])], "{}", [".stmt"]);
+
+        Assert.Equal(2, agg.GroupsFound);
+        Assert.Equal(new[] { false, true }, agg.Groups.Select(g => g.Key[0].Shortened).Order());
+        Assert.All(agg.Groups, g => Assert.Equal(look, g.Key[0].Text));
+    }
+
+    /// <summary>
+    /// Two spellings of a long service are one group, as every service is: named by the least spelling met, in
+    /// ordinal order, and hashed as the alerts hash a service — its whole name upper-cased — so the hash is the
+    /// same whichever spelling names the group.
+    /// </summary>
+    [Fact]
+    public async Task Two_spellings_of_a_long_service_are_one_group_named_by_the_least_with_one_hash()
+    {
+        string lower = LongValue("checkout-service-", 1_100), upper = lower.ToUpperInvariant();
+
+        var agg = await Aggregate([Span(1, service: lower), Span(2, service: upper)], "{}", ["service"]);
+
+        var group = Assert.Single(agg.Groups);
+        var part  = Assert.Single(group.Key);
+        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(upper)).AsSpan(0, 8));
+        Assert.Equal((2L, true, hash), (group.Count, part.Shortened, part.Hash));
+        Assert.Equal(string.Concat(upper.AsSpan(0, 1_000), "… #", hash), part.Text);   // 'C' is less than 'c'
+    }
+
+    /// <summary>A surrogate pair is not split where a part is cut: the part keeps 999 characters, not half a pair.</summary>
+    [Fact]
+    public async Task A_surrogate_pair_is_not_split_where_a_part_is_cut()
+    {
+        string whole = new string('x', 999) + "\U0001F600" + new string('y', 100);   // the pair at 999 and 1 000
+
+        var agg = await Aggregate([Span(1, attrs: [("stmt", whole)])], "{}", [".stmt"]);
+
+        Assert.Equal(string.Concat(whole.AsSpan(0, 999), "… #", HashOf(whole)), Assert.Single(Assert.Single(agg.Groups).Key).Text);
+    }
+
+    /// <summary>
+    /// THE ALERTS' GROUP OF A KEY THE ENGINE SHORTENED IS THE GROUP OF ITS WHOLE VALUE: one id and one label either
+    /// way, for an attribute as written and for a service folded — so a rule whose key is long keeps its groups
+    /// across the release that shortens it. A surrogate pair across the alerts' own cut is not split either.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_alert_group_of_a_shortened_key_part_is_the_group_of_its_whole_value(bool service)
+    {
+        string text  = LongValue("SELECT * FROM payments WHERE id = $1; ", 1_400);
+        string whole = string.Concat(text.AsSpan(0, 199), "\U0001F600", text.AsSpan(201));
+        var span     = service ? Span(1, service: whole) : Span(1, attrs: [("stmt", whole)]);
+
+        var agg  = await Aggregate([span], "{}", [service ? "service" : ".stmt"]);
+
+        var part = Assert.Single(Assert.Single(agg.Groups).Key);
+        Assert.True(part.Shortened);
+        bool[] folded = [service];
+        var fromWhole = AlertGroup.OfTrace([whole], folded);
+        var fromPart  = AlertGroup.OfTrace([AlertEvaluator.PartOf(part)], folded);
+        Assert.Equal((fromWhole.Id, fromWhole.Label), (fromPart.Id, fromPart.Label));
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────────
 
     private static Task<SpanAggregation> Aggregate(
@@ -344,6 +456,18 @@ public sealed class SpanAggregationTests
         TraceQLExecutor.AggregateAsync(
             new ListProvider(spans), TraceQLParser.Parse(filter), From, To,
             keys.Select(SpanGroupKey.Parse).ToArray(), spanLimit, groupLimit, CancellationToken.None);
+
+    /// <summary><paramref name="seed"/> repeated to <paramref name="length"/> characters.</summary>
+    private static string LongValue(string seed, int length)
+    {
+        var sb = new StringBuilder(length + seed.Length);
+        while (sb.Length < length) sb.Append(seed);
+        return sb.ToString(0, length);
+    }
+
+    /// <summary>16 hex digits of the SHA-256 of a value's UTF-8, worked out here and not by the engine.</summary>
+    private static string HashOf(string whole) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(whole)).AsSpan(0, 8));
 
     /// <summary>A group's key as "V:text", "A" (absent) or "C" (complex), part by part.</summary>
     private static string[] Parts(SpanGroupStats g) => g.Key.Select(p => p.Kind switch
@@ -353,7 +477,10 @@ public sealed class SpanAggregationTests
         _                  => "C",
     }).ToArray();
 
-    /// <summary>The i-th span from the window's end, newest first: i seconds before <see cref="To"/>.</summary>
+    /// <summary>
+    /// The i-th span from the window's end, newest first: i × 10 ms before <see cref="To"/> — ten thousand and one
+    /// of them inside the window's five minutes, which the scan reads to the nanosecond (Д1).
+    /// </summary>
     private static SpanRecord Span(
         int i, string service = "svc", string name = "op", SpanKind kind = SpanKind.Server,
         SpanStatusCode status = SpanStatusCode.Unset, short http = 0, int durationMs = 1,
@@ -361,7 +488,7 @@ public sealed class SpanAggregationTests
         new()
         {
             TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
-            StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+            StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 10L) * 1_000_000L,
             DurationNanos = durationMs * 1_000_000L,
             ServiceName = service, Name = name, Kind = kind, Status = status, HttpStatusCode = http,
             AttributesBytes = attrs is null ? ReadOnlyMemory<byte>.Empty : Blob(attrs),
@@ -370,14 +497,14 @@ public sealed class SpanAggregationTests
     private static SpanRecord SpanWithBlob(int i, byte[] blob) => new()
     {
         TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
-        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 10L) * 1_000_000L,
         DurationNanos = 1_000_000, ServiceName = "svc", Name = "op", AttributesBytes = blob,
     };
 
     private static SpanRecord SpanWithMap(int i, (string Key, object? Value)[] attrs) => new()
     {
         TraceId = new TraceId(0, (ulong)i), SpanId = new SpanId((ulong)i),
-        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 1_000L) * 1_000_000L,
+        StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 10L) * 1_000_000L,
         DurationNanos = 1_000_000, ServiceName = "svc", Name = "op",
         Attributes = attrs.ToDictionary(a => a.Key, a => a.Value),
     };

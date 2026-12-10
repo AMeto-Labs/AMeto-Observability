@@ -786,18 +786,16 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal((5, true, true), (reading.SpansRead, reading.Sampled, reading.UnreadData));
         Assert.Equal("by the newest 5 spans of the window — its last 1 min; part of the window's trace data could not be read",
             reading.ReadNote);
-        Assert.InRange(reading.SampleLongestMs!.Value, 60_005, 60_006);   // to the sixth span's start, 60 s and 5 ms back
+        Assert.InRange(reading.SampleLongestMs!.Value, 60_006, 60_007);   // to the sixth span's start, 60 s and 6 ms back: the first not read
         Assert.Equal(100, ValueOf(rate, reading));
     }
 
     /// <summary>
-    /// What the trace store reports today of a read that passes a segment it cannot open — above the
-    /// point where its limit stops it — and reaches its limit below it: the top of that segment as the
-    /// point it stopped at, the higher of the two. So "its last X" counts from there — 30 s, where the
-    /// spans read go back 60 — and the longest span a duration rule may see is as short. A segment it
-    /// cannot read, for good, is said; one it could not open right now is told no differently from a
-    /// limit: the hole is not said, and the read is not asked again, since it reached its limit. Until
-    /// the engine tells the two apart (asked of it beside its stop floor), a check decides by that sample.
+    /// What the trace store reports of a read that passes a segment it cannot open — above the point
+    /// where its limit stops it — and reaches its limit below it: the two apart (Д1). The limit's stop
+    /// is where "its last X" counts from — 1 min, as far back as the spans read go — and the segment is
+    /// said: one it cannot read for good at once, one it could not open right now once the read, asked
+    /// again for it, meets it again.
     /// </summary>
     [Theory]
     [InlineData(true)]
@@ -814,13 +812,11 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         var reading = await Read(rate, ev);
 
-        Assert.Equal(1, store.Reads);
-        Assert.Equal((5, true, permanent), (reading.SpansRead, reading.Sampled, reading.UnreadData));
-        Assert.Equal(permanent
-                ? "by the newest 5 spans of the window — its last 30 s; part of the window's trace data could not be read"
-                : "by the newest 5 spans of the window — its last 30 s",
+        Assert.Equal(permanent ? 1 : 2, store.Reads);
+        Assert.Equal((5, true, true), (reading.SpansRead, reading.Sampled, reading.UnreadData));
+        Assert.Equal("by the newest 5 spans of the window — its last 1 min; part of the window's trace data could not be read",
             reading.ReadNote);
-        Assert.InRange(reading.SampleLongestMs!.Value, 30_000, 30_001);
+        Assert.InRange(reading.SampleLongestMs!.Value, 60_006, 60_007);   // to the sixth span's start: the first not read
         Assert.Equal(100, ValueOf(rate, reading));   // the segment's two Ok spans are not in it
     }
 
@@ -2735,10 +2731,12 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Directory.CreateDirectory(dir);
         // Segments of one block, two spans apiece: one started half a minute before the window, one half a
         // minute into it. Four more than one read cuts: their eight spans are counted, four of them outside.
+        // The spans in the window each at a millisecond of its own: a span limit hands one instant over
+        // whole (Д1), and so would read all of them.
         var from    = _now - TimeSpan.FromMinutes(10);
         int cut     = StatsSidecar.MaxCutBlocksPerRead, whole = 4;
         for (int k = 0; k < cut + whole; k++)
-            SpanWriter.Write(dir, [RecordAt("edge", from.AddSeconds(-30)), RecordAt("edge", from.AddSeconds(30))]);
+            SpanWriter.Write(dir, [RecordAt("edge", from.AddSeconds(-30)), RecordAt("edge", from.AddSeconds(30).AddMilliseconds(k))]);
         var traces = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
         _moreTraces.Add(traces);
         traces.LoadColdSegments();
@@ -3121,7 +3119,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// <summary>
     /// The span store, but for the reads a test picks: on those, the segment that holds the spans
     /// written <see cref="SegmentAgoMs"/> before the check is not read — the store could not open it
-    /// right now (<see cref="SpanScanFloor.StoppedAbove"/>: ask again), or cannot read it at all
+    /// right now (<see cref="SpanScanFloor.StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Fault"/>: ask again), or cannot read it at all
     /// (<see cref="SpanScanFloor.StoppedAboveUnreadable"/>) — and the scan goes on past it to the
     /// older spans, as the store's own does.
     /// </summary>
@@ -3172,7 +3170,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 yield return s;
             }
             if (fault == true)  scanFloor?.StoppedAboveUnreadable(_top);
-            if (fault == false) scanFloor?.StoppedAbove(_top);
+            if (fault == false) scanFloor?.StoppedAbove(_top, SpanScanStop.Fault);
         }
     }
 
@@ -3235,7 +3233,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 {
                     metFault = true;
                     if (permanent) scanFloor?.StoppedAboveUnreadable(_top);
-                    else           scanFloor?.StoppedAbove(_top);
+                    else           scanFloor?.StoppedAbove(_top, SpanScanStop.Fault);
                 }
                 if (s.StartTimeUnixNano > _bottom && s.StartTimeUnixNano <= _top) continue;
                 if (yielded >= limit)

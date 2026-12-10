@@ -250,19 +250,21 @@ public sealed class TraceQLMatchBudgetTests
     // ── The token, between spans ─────────────────────────────────────────────────
 
     /// <summary>
-    /// A PAGE ASKS ITS TOKEN AT EVERY SPAN IT MATCHES: a client that went away as the scan ended stops the
-    /// page before its first match — nothing else asks once the scan is over.
+    /// A PAGE ASKS ITS TOKEN AT EVERY SPAN IT MATCHES: the filter is matched inside the scan (Д1), span by span,
+    /// and a client that went away part-way through stops the page before its next match — the tenth span is
+    /// handed over after the token was cancelled, and is not matched.
     /// </summary>
     [Fact]
     public async Task A_page_asks_its_token_at_every_span_it_matches()
     {
         using var cts = new CancellationTokenSource();
-        var spans = new Spans(Many(500, i => Span(i))) { AfterLast = cts.Cancel };
+        var spans = new Spans(Many(500, i => Span(i)));
+        spans.OnHand = () => { if (spans.Handed == 10) cts.Cancel(); };
         var walk  = new SpanPredicateEvaluator(TraceQLParser.Parse("""{ name =~ "GET.*" }"""));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             TraceQLExecutor.ExecuteAsync(spans, walk, From, To, 100, cts.Token));
-        Assert.Equal(0, walk.BudgetForTest!.MatchesForTest);
+        Assert.Equal(9, walk.BudgetForTest!.MatchesForTest);
     }
 
     /// <summary>
@@ -386,12 +388,11 @@ public sealed class TraceQLMatchBudgetTests
         }
     }
 
-    /// <summary>A store of the spans given, handed over in their order, counted; a hook at each and after the last.</summary>
+    /// <summary>A store of the spans given, handed over in their order, counted; a hook at each.</summary>
     private sealed class Spans(SpanRecord[] spans) : ITraceProvider
     {
         public int     Handed;
         public Action? OnHand;
-        public Action? AfterLast;
 
         public int Count => spans.Length;
 
@@ -412,7 +413,6 @@ public sealed class TraceQLMatchBudgetTests
                 OnHand?.Invoke();
                 yield return s;
             }
-            AfterLast?.Invoke();
         }
     }
 }

@@ -2624,7 +2624,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             {
                 long ceiling = Math.Min(seg.MaxStartNano, toNano);
                 if (IsPermanentFault(fault)) scanFloor?.StoppedAboveUnreadable(ceiling);
-                else                         scanFloor?.StoppedAbove(ceiling);
+                else                         scanFloor?.StoppedAbove(ceiling, SpanScanStop.Fault);
             }
             else if (evicted && segMatches.Count > 0)
                 scanFloor?.StoppedAbove(segMatches[^1].StartTimeUnixNano);
