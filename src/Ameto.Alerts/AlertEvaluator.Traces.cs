@@ -200,7 +200,9 @@ public sealed partial class AlertEvaluator
     /// (<see cref="SpanFigures.Proven"/>) — which is in the reading then, with no value of any other
     /// measure. Nor has one they hold, every span counted of which may have started outside the
     /// window: the span read's spans of it may all be of the part they could not read
-    /// (<see cref="SpanFigures.HoldsCounted"/>).</item>
+    /// (<see cref="SpanFigures.HoldsCounted"/>). Either is in the window with its value unknown: by
+    /// its worst group, a rule waits for it unless a group with a value is past the threshold
+    /// (<see cref="ValueOf"/>).</item>
     /// <item>Spans counted that may have started outside the window
     /// (<see cref="ServiceSegmentStats.OutsideAtMost"/>): each value is held only where the threshold
     /// lies outside what those spans allow (<see cref="BoundedValue"/>) — a count never below what the

@@ -170,9 +170,13 @@ public sealed partial class AlertEvaluator
         // A count by groups whose window held no group at all held no event: the count is zero.
         if (double.IsNaN(worst) && isCount && reading.Values.Count == 0) worst = 0;
         // A statistics read that could not place every span it counted holds no value for a group
-        // whose threshold lies within what those spans allow: unless a group it holds is past the
-        // threshold, the one it left undecided may be.
-        if (reading.OutsideAtMost > 0 && reading.Values.Any(static v => double.IsNaN(v.Value))
+        // whose threshold lies within what those spans allow; one that could not read part of the
+        // window holds none for a group the span read placed in it, none of whose spans it may have
+        // counted there. Unless a group with a value is past the threshold, the one it left without a
+        // value may be. This is the statistics' own: a span read in part decides by the spans it
+        // read, and a group of none of them is not in its reading.
+        if ((reading.OutsideAtMost > 0 || reading.Road == AlertReadRoad.Stats && reading.UnreadData)
+            && reading.Values.Any(static v => double.IsNaN(v.Value))
             && !(double.IsFinite(worst) && Compare(worst, rule.EffectiveComparator, rule.EffectiveThreshold)))
             return double.NaN;
         if (!reading.Partial) return worst;

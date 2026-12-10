@@ -2238,6 +2238,94 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A rule by its worst service, of a measure, on statistics that could not read part of the window:
+    /// a service the span read placed in the window with no value there — every span counted of it
+    /// perhaps outside the window, or none counted at all — may be the worst, so the rule waits for it
+    /// unless a service with a value is past the threshold, whether or not any span counted may have
+    /// started outside the window. Here billing's p95 above 500 ms fires on statistics read whole; then
+    /// checkout, surely in the window at 2 ms, stands beside billing's 3 spans counted at 2 ms, every one
+    /// perhaps outside it, and then beside none of billing's counted, while the span read, stopped at 5,
+    /// places billing's spans in the window, 2 s each: the rule stays firing. Read whole at 2 ms it
+    /// resolves, and checkout surely past 500 ms fires it again, billing still with no value.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_by_its_worst_group_waits_for_a_service_in_the_window_the_statistics_give_no_value()
+    {
+        Spans(6, service: "billing", durationMs: 2_000, agoMs: 30_000);
+        var stats = new StatsAlone([Timed("billing", 3, 2_000)]);
+        var ev = NewEvaluator(traces: stats, spans: _traces);
+        _more.Add(ev);
+        ev.TraceSpanLimit = 5;
+        var worst = TraceRule("worst", "{}", AlertMeasureKind.P95, 500, groupBy: ["service"], cmp: AlertComparator.GreaterThan);
+        AlertStateSnapshot StateNow() => ev.GetStates().Single(s => s.RuleId == "worst");
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+
+        _sent.Clear();
+        stats.Unreadable = true;
+        (string Case, ServiceSegmentStats[] Rows, long Outside)[] cases =
+        [
+            ("billing's spans counted, perhaps outside", [Timed("checkout", 4, 2), Timed("billing", 3, 2, outside: 3)], 3),
+            ("none of billing's counted",                [Timed("checkout", 4, 2)],                                     0),
+        ];
+        for (int i = 0; i < cases.Length; i++)
+        {
+            var (name, rows, outside) = cases[i];
+            stats.Rows = rows;
+            var reading = await Read(worst, ev);
+            Assert.Equal((name, true, outside), (name, reading.Partial, reading.OutsideAtMost));
+            var values = reading.Values.ToDictionary(static v => v.Group.Label, static v => v.Value);
+            Assert.Equal((name, double.NaN, true), (name, values["billing"], double.IsFinite(values["checkout"])));
+            Assert.Equal((name, double.NaN), (name, ValueOf(worst, reading)));
+            await ev.EvaluateOnceAsync(_now.AddMinutes(i + 1));
+            Assert.Empty(_sent);
+            Assert.Equal((name, AlertState.Firing), (name, StateNow().State));
+        }
+
+        stats.Rows = [Timed("checkout", 4, 2), Timed("billing", 3, 2)];
+        stats.Unreadable = false;
+        await ev.EvaluateOnceAsync(_now.AddMinutes(3));
+        Assert.Equal(AlertState.Ok, Assert.Single(_sent).State);
+
+        _sent.Clear();
+        stats.Rows = [Timed("checkout", 4, 2_000)];
+        stats.Unreadable = true;
+        await ev.EvaluateOnceAsync(_now.AddMinutes(4));
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+    }
+
+    /// <summary>
+    /// By its worst service, on statistics read whole, a service the span read that sent the rule to
+    /// them placed in the window is surely there by those spans alone, though every span they counted
+    /// of it may have started outside: a service that may be missing is no group then, held where it is
+    /// not past the threshold. Here checkout's p95 above 500 ms fires; then the statistics count 10 of
+    /// checkout's spans and 3 of billing's at 2 ms, every one perhaps outside the window, while the span
+    /// read, stopped at 5, places 5 of checkout's in it: the rule resolves.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_by_its_worst_group_takes_a_service_the_span_read_placed_in_the_window_as_surely_there()
+    {
+        Spans(6, service: "checkout", agoMs: 30_000);
+        var stats = new StatsAlone([Timed("checkout", 10, 2_000)]);
+        var ev = NewEvaluator(traces: stats, spans: _traces);
+        _more.Add(ev);
+        ev.TraceSpanLimit = 5;
+        var worst = TraceRule("worst", "{}", AlertMeasureKind.P95, 500, groupBy: ["service"], cmp: AlertComparator.GreaterThan);
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+
+        _sent.Clear();
+        stats.Rows = [Timed("checkout", 10, 2, outside: 10), Timed("billing", 3, 2, outside: 3)];
+        var reading = await Read(worst, ev);
+        Assert.Equal((AlertReadRoad.Stats, false), (reading.Road, reading.Partial));
+        Assert.Equal(new[] { ("billing", true), ("checkout", false) },
+            reading.Values.Select(static v => (v.Group.Label, v.MayBeMissing)).OrderBy(static v => v.Label));
+        Assert.True(double.IsFinite(ValueOf(worst, reading)));
+        await ev.EvaluateOnceAsync(_now.AddMinutes(1));
+        Assert.Equal(AlertState.Ok, Assert.Single(_sent).State);
+    }
+
+    /// <summary>
     /// A history says every reason it is not whole, as a check's note says both of its own: where it
     /// stopped, a point read in part, and the spans a point's statistics could not place in its window —
     /// the most any point could not — though the point read in part came first.
