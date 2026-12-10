@@ -5,6 +5,8 @@ public enum TokenKind
     LBrace, RBrace, LParen, RParen,
     And, Or, Not,
     Eq, Neq, Lt, Lte, Gt, Gte,
+    RegexEq,  // =~  a regular expression; see TraceQLParser for when it is one
+    RegexNeq, // !~  its negation
     Attr,     // .key.sub-key  (leading dot consumed, dots in key kept)
     Ident,    // service / duration / status / name / kind / error / ok / unset / ...
     String,   // "..." or `...`
@@ -49,12 +51,14 @@ public static class TraceQLLexer
                 case '!':
                     if (pos + 1 < input.Length && input[pos + 1] == '=')
                     { tokens.Add(new Token(TokenKind.Neq, "!=")); pos += 2; }
+                    else if (pos + 1 < input.Length && input[pos + 1] == '~')
+                    { tokens.Add(new Token(TokenKind.RegexNeq, "!~")); pos += 2; }
                     else
                     { tokens.Add(new Token(TokenKind.Not, "!")); pos++; }
                     break;
                 case '=':
                     if (pos + 1 < input.Length && input[pos + 1] == '~')
-                    { tokens.Add(new Token(TokenKind.Eq, "=~")); pos += 2; } // treat regex-eq as eq for MVP
+                    { tokens.Add(new Token(TokenKind.RegexEq, "=~")); pos += 2; }
                     else
                     { tokens.Add(new Token(TokenKind.Eq, "=")); pos++; }
                     break;

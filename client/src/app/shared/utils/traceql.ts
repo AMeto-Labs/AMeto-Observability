@@ -4,11 +4,16 @@
  * server's parser does, for the page and for a rule alike.
  */
 
-/** The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics, common OTel span
- *  attributes (dotted), status/kind enum values, and the comparison/boolean operators. */
+/**
+ * The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics and the root test, common
+ * OTel span attributes (dotted), status/kind enum values, and the comparison/boolean operators —
+ * the regular-expression pair among them. The popup completes the word under the caret and shows
+ * the first 40 candidates; an operator is no word, so it is offered only with nothing typed, as
+ * one of the first 40 — keep the list within them.
+ */
 export const TRACEQL_TOKENS: readonly string[] = [
-  // intrinsics
-  'status', 'duration', 'name', 'service', 'kind',
+  // intrinsics; `nestedSetParent < 0` is the root test
+  'status', 'duration', 'name', 'service', 'kind', 'nestedSetParent',
   // common span / resource attributes
   '.http.status_code', '.http.request.method', '.http.route', '.http.target', '.http.url',
   '.http.response.status_code', '.rpc.method', '.rpc.service', '.db.system', '.db.statement',
@@ -17,7 +22,7 @@ export const TRACEQL_TOKENS: readonly string[] = [
   'error', 'ok', 'unset',
   'server', 'client', 'producer', 'consumer', 'internal',
   // operators / duration units
-  '&&', '||', '=', '!=', '>', '>=', '<', '<=', 'ms', 's',
+  '&&', '||', '=', '!=', '=~', '!~', '>', '>=', '<', '<=', 'ms', 's',
 ];
 
 /**

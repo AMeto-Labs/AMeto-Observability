@@ -355,6 +355,61 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     }
 
     /// <summary>
+    /// A PATTERN PAST ITS CLOCK ON THE WINDOW'S SPANS IS A 400 ON `filter`, in words that name the pattern —
+    /// the filter's fault, said as a filter that does not parse is. It was a 500 with an empty body, and the
+    /// editor could not say why. With a history check the window is read first, so the answer is the same.
+    /// </summary>
+    [Fact]
+    public async Task The_preview_of_a_trace_rule_whose_pattern_runs_past_its_clock_is_a_400_on_its_filter()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+        await SeedSpans("pv-slow", 1, name: new string('a', 2_000));
+
+        foreach (var range in new string?[] { null, "1h" })
+        {
+            var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
+            {
+                source = "Trace", filter = "{ service = \"pv-slow\" && name =~ \"" + Slow + "\" }",
+                measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range,
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("filter", body.GetProperty("field").GetString());
+            Assert.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value",
+                              body.GetProperty("error").GetString());
+        }
+    }
+
+    /// <summary>
+    /// A POINT OF THE HISTORY WHOSE SPANS RUN THE PATTERN PAST ITS CLOCK ends the replay there, on a 200
+    /// whose window read whole — not a 500 for the whole answer. An older point keeps the newer points read
+    /// and says where it stopped, in `partialReason` and in the pattern's words; it used to be an `error`
+    /// that threw them away (#205 review, round 2). The newest point cannot meet it here: the preview reads
+    /// that window first and answers 400 (the test above).
+    /// </summary>
+    [Fact]
+    public async Task A_history_point_whose_pattern_runs_past_its_clock_ends_the_replay_in_its_words()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+        await SeedSpans("pv-slow-history", 1, name: new string('a', 2_000), agoSeconds: 1_800);
+
+        var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
+        {
+            source = "Trace", filter = "{ service = \"pv-slow-history\" && name =~ \"" + Slow + "\" }",
+            measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range = "1h",
+        });
+        Assert.Equal(HttpStatusCode.OK, status);
+        var history = body.GetProperty("history");
+        Assert.True(!history.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null, history.ToString());
+        Assert.True(history.GetProperty("partial").GetBoolean());
+        Assert.StartsWith(AlertEvaluator.FilterFailed + $"The regular expression \"{Slow}\" ran longer than 250 ms on one value",
+                          history.GetProperty("partialReason").GetString());
+        // The newer points, kept: a window of 10 min each, the span 30 min back.
+        int points = history.GetProperty("points").GetArrayLength();
+        Assert.InRange(points, 2, 3);
+        Assert.Equal(points * 600L, history.GetProperty("coveredSeconds").GetInt64());
+    }
+
+    /// <summary>
     /// The preview of a rule the statistics can answer, read from statistics that could not place every
     /// span they counted, says how many (`outsideAtMost`) and has a value — and a verdict — only where the
     /// threshold lies outside what those spans allow. It is no partial read: nothing was left unread. Its

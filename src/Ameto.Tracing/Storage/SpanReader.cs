@@ -620,6 +620,7 @@ internal static class SpanReader
         private readonly short?          _httpStatusCode;
         private readonly long?           _minDurationNanos;
         private readonly long?           _maxDurationNanos;
+        private readonly bool            _rootOnly;
 
         /// <summary>The window's lower bound, inclusive.</summary>
         public long FromNano => _fromNano;
@@ -627,10 +628,16 @@ internal static class SpanReader
         /// <summary>The window's upper bound, inclusive.</summary>
         public long ToNano => _toNano;
 
+        /// <summary>
+        /// Only a span with no parent can match (TraceQL's <c>nestedSetParent &lt; 0</c>): the v3 row
+        /// is turned away on its parent id, its third field, before its name and service are read.
+        /// </summary>
+        public bool RootOnly => _rootOnly;
+
         public SpanFilter(
             long fromNano, long toNano, string? serviceName, string? spanName,
             SpanStatusCode? status, short? httpStatusCode,
-            long? minDurationNanos, long? maxDurationNanos)
+            long? minDurationNanos, long? maxDurationNanos, bool rootOnly = false)
         {
             _fromNano         = fromNano;
             _toNano           = toNano;
@@ -640,6 +647,7 @@ internal static class SpanReader
             _httpStatusCode   = httpStatusCode;
             _minDurationNanos = minDurationNanos;
             _maxDurationNanos = maxDurationNanos;
+            _rootOnly         = rootOnly;
         }
 
         /// <remarks>
@@ -660,6 +668,22 @@ internal static class SpanReader
         }
     }
 
+    public static IAsyncEnumerable<SpanRecord> SearchAsync(
+        string           filePath,
+        long             fromNano,
+        long             toNano,
+        string?          serviceName,
+        string?          spanName,
+        SpanStatusCode?  status,
+        short?           httpStatusCode,
+        long?            minDurationNanos,
+        long?            maxDurationNanos,
+        IReadOnlyList<AttrHint>? attrHints,
+        CancellationToken ct) =>
+        SearchAsync(filePath, fromNano, toNano, serviceName, spanName, status, httpStatusCode,
+                    minDurationNanos, maxDurationNanos, attrHints, rootOnly: false, ct);
+
+    /// <param name="rootOnly">Only root spans — no parent id — are handed over; see <see cref="SpanFilter.RootOnly"/>.</param>
     public static async IAsyncEnumerable<SpanRecord> SearchAsync(
         string           filePath,
         long             fromNano,
@@ -671,6 +695,7 @@ internal static class SpanReader
         long?            minDurationNanos,
         long?            maxDurationNanos,
         IReadOnlyList<AttrHint>? attrHints,
+        bool             rootOnly,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         // Use service index to skip blocks that cannot contain the target service.
@@ -722,7 +747,7 @@ internal static class SpanReader
         // past before is still seeked past — and the order is still the file's, which is what
         // the caller's newest-first heap expects.
         var filter = new SpanFilter(fromNano, toNano, serviceName, spanName,
-                                    status, httpStatusCode, minDurationNanos, maxDurationNanos);
+                                    status, httpStatusCode, minDurationNanos, maxDurationNanos, rootOnly);
 
         foreach (var s in StreamMatchingSpans(filePath, allowedBlocks, filter, ct))
             yield return s;
@@ -2267,6 +2292,15 @@ internal static class SpanReader
         long ts = first ? r.ReadInt64() : prevTs + r.ReadInt64();
         prevTs = ts;
 
+        // NOT A ROOT, AND ONLY ROOTS ASKED FOR: turned away here, on the third field, before the
+        // name and the service are read into strings — most spans of a trace are not its root.
+        // The start is read first all the same: the next row's start is a delta from it.
+        if (filter.RootOnly && !parentId.IsEmpty)
+        {
+            for (int i = 4; i < n; i++) r.Skip(); // dur, name, svc, kind, status, hsc, attrs, any appended
+            return null;
+        }
+
         long   dur    = r.ReadInt64();
         string name   = r.ReadString() ?? string.Empty;
         string svc    = r.ReadString() ?? string.Empty;
@@ -2382,6 +2416,7 @@ internal static class SpanReader
             }
         }
 
+        if (filter.RootOnly && !parentId.IsEmpty) return null; // a v2 root's "pid" is eight zero bytes
         if (!filter.Matches(ts, dur, name, svc, status, httpSC)) return null;
 
         return new SpanRecord
