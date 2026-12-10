@@ -148,6 +148,77 @@ public sealed class TraceQLMatchBudgetTests
     }
 
     /// <summary>
+    /// ONE BUDGET FOR A QUERY'S PAGES, HANDED IN FROM OUTSIDE THE ENGINE: the public page in nanoseconds that
+    /// takes a <see cref="TraceQLMatchBudget"/> times its matches against it, inside the scan — of a store that
+    /// only searches, and of both of the engine's tiers — so a caller paging one query (the MCP trace search)
+    /// matches for the budget's limit in all, not for that long a page. Pages of 60 spans, each 600 ms of 10 ms
+    /// matches, under a shared second: the first is read whole, the second ends at the 101st match of the two.
+    /// Null is a budget of the page's own: two more pages are read whole, and the one handed in before is not
+    /// charged.
+    /// </summary>
+    [Theory]
+    [InlineData("search")]    // a store that only searches: the scan over its search
+    [InlineData("hot")]       // the engine's spans not yet flushed
+    [InlineData("segment")]   // the engine's segment
+    public async Task The_pages_of_one_query_handed_one_budget_match_for_its_limit_together(string store)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-matchbudget-" + Guid.NewGuid().ToString("N"));
+        TraceStorageEngine? engine = null;
+        try
+        {
+            var spans = Many(60, i => Span(i));
+            ITraceProvider provider = new Spans(spans);
+            if (store != "search")
+            {
+                engine = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+                foreach (var s in spans)
+                    Assert.True(engine.WriteSpan(new SpanIngestItem
+                    {
+                        TraceId = s.TraceId, SpanId = s.SpanId, StartTimeUnixNano = s.StartTimeUnixNano,
+                        DurationNanos = s.DurationNanos, Name = s.Name, ServiceName = s.ServiceName,
+                        Kind = s.Kind, Status = s.Status,
+                    }));
+                if (store == "segment")
+                {
+                    engine.FlushHotTier();
+                    engine.WaitForFlushForTest();
+                    Assert.Equal(1, engine.ColdSegmentCountForTest);
+                }
+                provider = engine;
+            }
+
+            var  filter = TraceQLParser.Parse("""{ name =~ "GET.*" }""");
+            long from   = SpanScan.NanosOf(From);
+            long to     = SpanScan.NanosOf(To);
+            var  budget = new TraceQLMatchBudget(TimeSpan.FromSeconds(1), new TickingClock(Step));
+
+            var first = await TraceQLExecutor.ExecuteAsync(provider, filter, from, to, 100, default, budget, CancellationToken.None);
+            Assert.Equal(60, first.Rows.Count);
+            Assert.Equal(60, budget.MatchesForTest);
+
+            var ex = await Assert.ThrowsAsync<TraceQLException>(() =>
+                TraceQLExecutor.ExecuteAsync(provider, filter, from, to, 100, default, budget, CancellationToken.None));
+            _out.WriteLine(ex.Message);
+            Assert.Equal(101, budget.MatchesForTest);
+            Assert.StartsWith(
+                "The regular expressions of this query ran longer than 1 s in all, over 101 matches, and the query was stopped",
+                ex.Message);
+
+            for (int page = 1; page <= 2; page++)
+            {
+                var own = await TraceQLExecutor.ExecuteAsync(provider, filter, from, to, 100, default, null, CancellationToken.None);
+                Assert.Equal(60, own.Rows.Count);
+            }
+            Assert.Equal(101, budget.MatchesForTest);
+        }
+        finally
+        {
+            engine?.Dispose();
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>
     /// ONLY A FILTER WITH A PATTERN IS TIMED, wherever under its connectives the pattern stands; a string
     /// with no metacharacter is no pattern, and a filter of none has no budget to set at every span.
     /// </summary>

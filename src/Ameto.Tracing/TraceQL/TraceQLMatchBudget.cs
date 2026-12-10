@@ -22,7 +22,9 @@ namespace Ameto.Tracing.TraceQL;
 /// at a segment it could not open included: the rule makes one budget and hands it to both asks
 /// (<c>TraceQLExecutor.AggregateAsync</c>, the overload that takes one), so the two match for 5 s
 /// together, not for 5 s each. The rule's own budget, 10 s for reading and
-/// matching together, bounds them from outside as well.</para>
+/// matching together, bounds them from outside as well. A caller outside the engine that pages one
+/// query — such as the MCP trace search — can hand every page the same budget the same way
+/// (<c>TraceQLExecutor.ExecuteAsync</c>, the overload in nanoseconds that takes one).</para>
 ///
 /// <para><b>Public for that hand-over alone</b>: a caller outside the engine can make one and hand it
 /// on; how it is charged, and the clock it reads, are the engine's.</para>
