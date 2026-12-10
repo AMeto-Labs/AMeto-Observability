@@ -2,9 +2,9 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Observable, TimeoutError, map } from 'rxjs';
 import {
-  McpActivityPage, McpActivityQuery, McpFieldError, McpLimits, McpOfferedTool, McpOverview, McpPreview,
-  McpProfile, McpProfileInput, McpProfilePatch, McpPublishedTool, McpRule, McpRuleInput, McpSummary, McpToolInput,
-  McpToolList, McpToolTestResult, McpUsage,
+  McpActivityPage, McpActivityQuery, McpFieldError, McpLimits, McpOfferedTool, McpOverview, McpPreview, McpPreviewRequest,
+  McpProfile, McpProfileInput, McpProfilePatch, McpPublishedTool, McpRule, McpRuleInput, McpRulePack, McpSpanPreview,
+  McpSummary, McpToolInput, McpToolList, McpToolTestResult, McpUsage,
 } from '../models/mcp.model';
 import { parseExactJson } from '../../shared/utils/exact-json';
 
@@ -89,14 +89,27 @@ export class McpApiService {
     return this.http.delete<void>(`/api/mcp/rules/${encodeURIComponent(id)}`);
   }
 
+  /** The rule packs, each with the fields whose rule is not there yet. */
+  getRulePacks(): Observable<McpRulePack[]> {
+    return this.http.get<McpRulePack[]>('/api/mcp/rules/packs');
+  }
+
+  /** Adds the pack's missing rules as ordinary rules; answers the rules it added. */
+  addRulePack(id: string): Observable<{ added: McpRule[] }> {
+    return this.http.post<{ added: McpRule[] }>(`/api/mcp/rules/packs/${encodeURIComponent(id)}`, {});
+  }
+
   /**
-   * The most recent event matching `filter`, as stored and as an answer would carry it. Read as
-   * text and parsed here: the stored event is the log's own, and a 64-bit value in it — hidden
-   * from the answer, so shown nowhere else — keeps its digits (see `parseExactJson`).
+   * The most recent event matching `filter` — or, with `signal: 'traces'`, a span — as stored
+   * and as an answer would carry it. Read as text and parsed here: the stored event is the log's
+   * own, and a 64-bit value in it — hidden from the answer, so shown nowhere else — keeps its
+   * digits (see `parseExactJson`); so does a span's start, in nanoseconds.
    */
-  preview(body: { filter?: string; mode?: string; profileId?: string }): Observable<McpPreview> {
+  preview(body: McpPreviewRequest & { signal?: 'logs' }): Observable<McpPreview>;
+  preview(body: McpPreviewRequest & { signal: 'traces' }): Observable<McpSpanPreview>;
+  preview(body: McpPreviewRequest): Observable<McpPreview | McpSpanPreview> {
     return this.http.post('/api/mcp/preview', body, { responseType: 'text' })
-      .pipe(map(text => parseExactJson(text) as McpPreview));
+      .pipe(map(text => parseExactJson(text) as McpPreview | McpSpanPreview));
   }
 
   // ── Tools ───────────────────────────────────────────────────────────────────

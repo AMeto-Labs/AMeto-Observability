@@ -19,12 +19,21 @@ export interface McpDetector {
   on: boolean;
 }
 
+/** The stores a tool reads and a rule applies to. */
+export type McpSignal = 'logs' | 'traces' | 'metrics';
+
 export interface McpBuiltInTool {
   name: string;
   title: string;
   description: string;
-  /** True for the two tools that take a filter the assistant writes. */
+  /** True for the tools that take a filter the assistant writes: withdrawn by a profile's Free-form filters switch. */
   takesFreeFilter: boolean;
+  /** The store the tool reads. */
+  signal: McpSignal;
+  /** True for the tools a new profile is given: the log tools. */
+  defaultOn: boolean;
+  /** False when the server keeps nothing of the tool's signal (tracing switched off): offered to no profile. */
+  available: boolean;
   /** False: switched off for the whole server, so offered to no profile. */
   enabled: boolean;
 }
@@ -34,6 +43,8 @@ export interface McpOverview {
   /** The endpoint's path below the deployment prefix: `/mcp`. */
   path: string;
   enabled: boolean;
+  /** The signals this server keeps: `logs`, and `traces` unless tracing is switched off. */
+  signals: McpSignal[];
   secretCreatedAt: string;
   limits: McpLimits;
   detectors: McpDetector[];
@@ -100,12 +111,28 @@ export interface McpRule {
   /** Empty: every service. */
   services: string[];
   action: McpMaskAction;
+  /** The signals the rule applies to; on `@name`, `traces` is the span name and `logs` the log property of that name. */
+  signals: McpSignal[];
 }
 
+/** What `POST` / `PUT /api/mcp/rules` take. The page always sends the signals: the server takes them as given. */
 export interface McpRuleInput {
   field: string;
   services: string[];
   action: McpMaskAction;
+  signals: McpSignal[];
+}
+
+/** `GET /api/mcp/rules/packs`: a pack of ordinary rules, added by a button. */
+export interface McpRulePack {
+  id: string;
+  name: string;
+  description: string;
+  action: McpMaskAction;
+  signals: McpSignal[];
+  fields: string[];
+  /** The fields whose rule is not there yet: what adding the pack would add. */
+  missing: string[];
 }
 
 export type McpParameterType = 'string' | 'number' | 'boolean' | 'enum';
@@ -145,6 +172,11 @@ export interface McpPublishedTool {
   createdAt: string;
   updatedAt: string;
   inputSchema: McpInputSchema;
+  /**
+   * True for a tool saved under a name a built-in tool has had since: the profiles granted it
+   * are offered it in place of the built-in one. Absent from an older server.
+   */
+  sharesBuiltInName?: boolean;
 }
 
 /** What `POST` / `PUT /api/mcp/tools` take. */
@@ -208,6 +240,15 @@ export interface McpCall {
   /** The cursor to continue after this call: UtcTicks as text. */
   afterTs: string;
   tool: string | null;
+  /**
+   * The store the call read. A record written before there were other signals carries none and
+   * was a log call: the server answers `logs` for it.
+   */
+  signal?: McpSignal | null;
+  /** The published tool's id; null for a built-in tool, for a name no tool had, and on an earlier build's record. */
+  toolId?: string | null;
+  /** True for a built-in tool, false for a published one or a name no tool had; null on an earlier build's record. */
+  builtIn?: boolean | null;
   profile: string | null;
   profileId: string | null;
   status: string | null;
@@ -242,6 +283,8 @@ export interface McpActivityQuery {
   profile?: string;
   tool?: string;
   status?: string;
+  /** Only the calls that read this store; `logs` takes in the records written before there were other signals. */
+  signal?: McpSignal;
   /** ISO-8601; the server's default is the last 24 hours. */
   from?: string;
   count?: number;
@@ -276,6 +319,8 @@ export interface McpSummary {
   masked: number;
   maskedBy: { rules: number; strict: number; detectors: number };
   statuses: Record<string, number>;
+  /** The calls by the signal they read. Absent from an older server. */
+  signals?: Partial<Record<McpSignal, number>>;
   /** Refusals by kind. */
   refusals: Record<string, number>;
   /** Hidden values by the id of the rule that hid them. */
@@ -288,7 +333,15 @@ export interface McpSummary {
 export interface McpUsage {
   days: number;
   partial: boolean;
+  /**
+   * By name alone, as an earlier build counted them: for a name a published tool and a built-in
+   * one share, both together.
+   */
   calls: Record<string, number>;
+  /** By the built-in tool's name. Absent from an older server. */
+  builtIn?: Record<string, number>;
+  /** By the published tool's id. Absent from an older server. */
+  published?: Record<string, number>;
 }
 
 /** One event as stored, in the Logs page's own shape. */
@@ -317,7 +370,14 @@ export interface McpSentProperty {
  * of the stored event past what a double holds is read with its digits kept (`JsonDigits`).
  */
 export interface McpPreview {
+  /** Absent from an older server, which previews events alone. */
+  signal?: 'logs';
   found: boolean;
+  /**
+   * True when the time budget stopped the read before its end: `found: false` is then no answer
+   * that there is no such event. Absent from an older server.
+   */
+  partial?: boolean;
   stored?: McpStoredEvent;
   sent?: {
     template: string;
@@ -330,6 +390,69 @@ export interface McpPreview {
     strict: Record<string, number>;
     detectors: Record<string, number>;
   };
+}
+
+/** A span's name, or one of its attributes, as stored and as an answer would carry it. */
+export interface McpSpanValue {
+  stored: string;
+  /** Null for an attribute an answer leaves out (a remove rule). */
+  sent: string | null;
+  /** What hid what was sent, each once: `rule:<id>`, `rule`, `strict`, `detector:<id>`. Empty: sent as stored. */
+  by: string[];
+}
+
+export interface McpSpanAttribute extends McpSpanValue {
+  key: string;
+  /** The name the attribute is sent under — its token, where the key itself held a value; null when it is left out. */
+  name: string | null;
+}
+
+/**
+ * `POST /api/mcp/preview` with `signal: "traces"`: one span as stored and as a trace answer would
+ * carry it. `startTimeUnixNano` passes what a double holds, so it is read with its digits kept.
+ */
+export interface McpSpanPreview {
+  signal: 'traces';
+  found: boolean;
+  /**
+   * True when the read stopped before its end — the time budget, a millisecond holding more spans
+   * than a page reads, a stored file that would not read: `found: false` is then no answer that
+   * there is no such span.
+   */
+  partial: boolean;
+  traceId?: string;
+  spanId?: string;
+  service?: string;
+  /** Nanoseconds since the epoch: a number, or its digits where a double would change them. */
+  startTimeUnixNano?: unknown;
+  durationNanos?: unknown;
+  kind?: string;
+  status?: string;
+  name?: McpSpanValue;
+  attributes?: McpSpanAttribute[];
+  /** True when the stored attributes could not be read: only the name is shown. */
+  attributesUnreadable?: boolean;
+  masked?: {
+    total: number;
+    rules: Record<string, number>;
+    strict: Record<string, number>;
+    detectors: Record<string, number>;
+  };
+}
+
+/** What `POST /api/mcp/preview` takes. */
+export interface McpPreviewRequest {
+  profileId?: string;
+  mode?: string;
+  /** `logs` (the default) or `traces`. */
+  signal?: 'logs' | 'traces';
+  /** Logs: the filter that picks the event. */
+  filter?: string;
+  /** Traces: TraceQL that picks the span; braces may be left out. */
+  query?: string;
+  /** Traces: a trace id (32 hex digits) in place of a query, and the span of it (16). */
+  trace?: string;
+  span?: string;
 }
 
 /** The body of a `400` from this API: the sentence, and the field it is about. */

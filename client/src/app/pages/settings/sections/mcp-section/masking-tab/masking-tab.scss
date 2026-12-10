@@ -1,11 +1,79 @@
-.side { width: 480px; }
+.side { width: 400px; }
 
-.cols { grid-template-columns: minmax(0, 1fr) 120px 120px 90px 24px; }
+.cols { grid-template-columns: minmax(0, 1fr) 104px 150px 92px 84px 24px; }
 
-.detectors {
+.row { min-height: 26px; }
+
+.signals { gap: 3px; }
+
+.packs-panel { min-width: 0; }
+
+.packs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 20px;
+  gap: var(--gap);
+}
+
+.pack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-main);
+}
+
+.pack-name { font-weight: var(--fw-semibold); }
+
+.chips .m-chip {
+  height: 19px;
+  padding: 0 6px;
+  font-size: var(--fs-meta);
+}
+
+.as { width: 250px; }
+
+/* An event as stored and as sent, side by side. */
+.event {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap);
+}
+
+.facts {
+  column-gap: 14px;
+  row-gap: 4px;
+  font-size: var(--fs-dense);
+}
+
+.span-cols { grid-template-columns: 176px minmax(0, 1.2fr) minmax(0, 1fr) 168px; }
+
+.span-row {
+  align-items: start;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.wrap-any {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.renamed { display: inline-block; margin-top: 2px; }
+
+.parts {
+  grid-template-columns: 150px minmax(0, 1fr);
+  align-items: start;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+/* One detector a line: the side column is too narrow for a name and its check side by side twice. */
+.detectors {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .detector {
@@ -43,6 +111,35 @@
   min-width: 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* A group of checkboxes, laid out as any other field. */
+.bare {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.bare legend {
+  margin-bottom: 4px;
+  padding: 0;
+}
+
+.checks { gap: 16px; }
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-dense);
+}
+
+.check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 /* The input a service is typed into and its button: one item of the row, so they wrap together. */

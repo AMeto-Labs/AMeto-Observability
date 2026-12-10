@@ -6,10 +6,11 @@ import { Subscription } from 'rxjs';
 
 import { SectionComponent } from '../../../../../shared/components/ui';
 import { McpApiService, mcpError } from '../../../../../core/services/mcp-api.service';
-import { McpActivityQuery, McpCall } from '../../../../../core/models/mcp.model';
+import { McpActivityQuery, McpCall, McpSignal } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
 import {
-  REFUSAL_KINDS, clockTime, dayOf, fmtCount, hasToken, maskedLines, prettyJson, statusTone, tokenSegments,
+  SIGNALS, clockTime, dayOf, fmtCount, hasToken, maskedLines, prettyJson, refusedBy, rowsNoun, signalOf, statusTone,
+  tokenSegments,
 } from '../mcp-format';
 import { focusRow, rowKeyTarget } from '../pick-rows';
 
@@ -65,17 +66,23 @@ export class ActivityTabComponent {
 
   readonly ranges = RANGES;
   readonly statuses = STATUSES;
+  readonly signals = SIGNALS;
 
   readonly profileId = signal('');
   readonly tool = signal('');
   readonly status = signal('');
+  /** The store the calls read; empty for all of them. */
+  readonly onlySignal = signal<McpSignal | ''>('');
   readonly hours = signal<number>(24);
 
-  /** Every tool a call can name: the built-in ones, then the saved ones. */
-  readonly toolNames = computed(() => [
+  /**
+   * Every tool a call can name: the built-in ones, then the saved ones — a name once, where a
+   * saved tool holds a built-in tool's name: the record is filtered by the name.
+   */
+  readonly toolNames = computed(() => [...new Set([
     ...(this.store.overview()?.tools ?? []).map(t => t.name),
     ...this.store.tools().map(t => t.name),
-  ]);
+  ])]);
 
   readonly calls = signal<McpCall[]>([]);
   readonly more = signal(false);
@@ -101,9 +108,10 @@ export class ActivityTabComponent {
       call: c,
       time: clockTime(c.at),
       day: dayOf(c.at),
+      /** The store the call read: a record from before there were other signals was a log call. */
+      signal: signalOf(c.signal),
       events: answered ? fmtCount(c.events) : '—',
       masked: answered ? fmtCount(c.masked) : '—',
-      tokens: answered ? fmtCount(c.tokens) : '—',
       ms: fmtCount(c.elapsedMs),
       tone: statusTone(c.status),
       /** `16` for a record that stands for sixteen refusals of its minute; empty for one that stands for itself. */
@@ -118,7 +126,7 @@ export class ActivityTabComponent {
   readonly footer = computed(() => {
     const shown = this.calls().length;
     const summary = this.store.summary();
-    const unfiltered = !this.profileId() && !this.tool() && !this.status() && this.hours() === 24;
+    const unfiltered = !this.profileId() && !this.tool() && !this.status() && !this.onlySignal() && this.hours() === 24;
     const total = unfiltered && summary && !summary.partial && summary.calls >= shown ? ` of ${fmtCount(summary.calls)}` : '';
     return `Showing ${fmtCount(shown)}${total} ${shown === 1 && !total ? 'record' : 'records'}`;
   });
@@ -130,20 +138,29 @@ export class ActivityTabComponent {
     if (!c) return null;
     const budget = this.store.overview()?.limits.responseBudgetTokens;
     const size = `about ${fmtCount(c.tokens)}${budget ? ' of ' + fmtCount(budget) : ''} tokens`;
-    const result = c.status === 'OK' ? `${fmtCount(c.events)} ${c.events === 1 ? 'event' : 'events'}, ${size}`
-      : c.status === 'Trimmed' ? `${fmtCount(c.events)} events, ${size}: cut to the budget, with a cursor to continue`
+    const signal = signalOf(c.signal);
+    // What one row of the answer is: a trace, a span, an event.
+    const rows = `${fmtCount(c.events)} ${rowsNoun(signal, c.tool, c.events)}`;
+    const result = c.status === 'OK' ? `${rows}, ${size}`
+      : c.status === 'Trimmed' ? `${rows}, ${size}: cut to the budget, with a cursor to continue`
       : c.status === 'Timed out' ? `Ran out of its time budget after ${fmtCount(c.elapsedMs)} ms; what it had found was returned as a part`
       : c.status === 'Failed' ? 'Failed on the server; the server log has the details'
-      : `Refused by ${REFUSAL_KINDS[c.refusalKind ?? ''] ?? 'the server'}`;
+      : `Refused by ${refusedBy(c.refusalKind, signal)}`;
     return {
       call: c,
       title: `Call ${clockTime(c.at)}`,
       tone: statusTone(c.status),
+      signal,
       result,
       repeats: repeatsNote(repeatsOf(c)),
       arguments: prettyJson(c.arguments),
       filter: tokenSegments(c.filter),
       filterHasToken: hasToken(c.filter),
+      /** A trace call's filter is TraceQL, and a token in it is tested as it is: never resolved. */
+      filterLabel: signal === 'traces' ? 'TraceQL as written' : 'Filter as written',
+      tokenNote: signal === 'traces'
+        ? 'A token stays a token: the value it stood for is not kept anywhere.'
+        : 'The token was resolved to the stored value on the server. The value itself is not recorded.',
       masked: maskedLines(c.maskedBy, this.store.detectorNames()),
       took: `${fmtCount(c.elapsedMs)} ms · ${dayOf(c.at)} ${clockTime(c.at)}`,
     };
@@ -159,7 +176,7 @@ export class ActivityTabComponent {
     // and it has moved on meanwhile. A filter does not: it cuts the list, not the record. Nor
     // does the first visit: the section has only just read them.
     effect(() => {
-      this.profileId(); this.tool(); this.status(); this.hours();
+      this.profileId(); this.tool(); this.status(); this.onlySignal(); this.hours();
       const active = this.active();
       untracked(() => {
         const returning = active && !this.wasActive && this.opened;
@@ -174,7 +191,7 @@ export class ActivityTabComponent {
 
   /** The filters as one text: two lists read under the same text are the same cut of the record. */
   private filters(): string {
-    return JSON.stringify([this.profileId(), this.tool(), this.status(), this.hours()]);
+    return JSON.stringify([this.profileId(), this.tool(), this.status(), this.onlySignal(), this.hours()]);
   }
 
   private query(): McpActivityQuery {
@@ -182,6 +199,7 @@ export class ActivityTabComponent {
       profile: this.profileId() || undefined,
       tool: this.tool() || undefined,
       status: this.status() || undefined,
+      signal: this.onlySignal() || undefined,
       from: new Date(Date.now() - this.hours() * 3_600_000).toISOString(),
       count: PAGE,
     };
@@ -268,6 +286,9 @@ export class ActivityTabComponent {
     if (this.profileId()) clauses.push(`ProfileId = ${quote(this.profileId())}`);
     if (this.tool()) clauses.push(`Tool = ${quote(this.tool())}`);
     if (this.status()) clauses.push(`Status = ${quote(this.status())}`);
+    // As the record is read here: a record from before there were other signals was a log call.
+    if (this.onlySignal() === 'logs') clauses.push(`(Signal = ${quote('logs')} or not has(Signal))`);
+    else if (this.onlySignal()) clauses.push(`Signal = ${quote(this.onlySignal())}`);
     void this.router.navigate(['/events'], { queryParams: { filter: clauses.join(' and '), preset: this.preset(this.hours()) } });
   }
 

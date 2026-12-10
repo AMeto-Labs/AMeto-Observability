@@ -218,7 +218,7 @@ public sealed class MaskingPolicy
         var mine = rules.Where(r => !string.IsNullOrWhiteSpace(r.Field) && (r.Signals & signal) != 0).ToList();
         // In a span, @name is the span's name, which no attribute's path spells (AttributePath).
         // Anywhere else it is the path of a property stored under that name, as it always was:
-        // a rule on it an earlier build wrote for logs keeps hiding that property.
+        // a rule on it for logs hides that property, whether an earlier build wrote it or this one did.
         bool spans = signal == McpSignals.Traces;
         _rules     = [.. mine.Where(r => !spans || !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
         _nameRules = spans

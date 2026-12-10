@@ -87,10 +87,10 @@ ones are kept.
 | Tab | |
 |-----|---|
 | Connection | The endpoint's address and its switch, a ready snippet per client, the last 24 hours in four figures, and the server-wide [limits](#limits). |
-| Profiles | The [profiles](#profiles): a list, and the card of one — its tools, services, masking mode and limits. A key is shown once, when a profile is created or its key rotated. |
-| Masking | The [field rules](#field-rules) with how often each hid a value in the last day, the [detectors](#detectors), the token secret, and a preview: one real event as it is stored next to the same event as an answer would carry it. |
-| Tools | A switch per built-in tool for the whole server, the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
-| Activity | [The record of calls](#the-record-of-calls), newest first, and one call taken apart: arguments, the filter as written, what was hidden and by what. |
+| Profiles | The [profiles](#profiles): a list, and the card of one — its tools in a group per signal, services, masking mode and limits. A key is shown once, when a profile is created or its key rotated. |
+| Masking | The [field rules](#field-rules) with the signals each applies to and how often each hid a value in the last day, the [rule packs](#rule-packs), what a span or a series never has hidden, the [detectors](#detectors), the token secret, and a preview: one real event — or span — as it is stored next to the same one as an answer would carry it, with what hid each value. |
+| Tools | A switch per built-in tool for the whole server, by signal, the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
+| Activity | [The record of calls](#the-record-of-calls), newest first, by signal if asked, and one call taken apart: arguments, the filter — or the TraceQL — as written, what was hidden and by what. |
 
 Everything the page does goes through the [settings API](#settings-api) below.
 
@@ -105,7 +105,7 @@ A profile is a key and what that key may do.
 | Services | all | The services whose events and spans the profile sees. Events and spans of other services are neither returned nor counted. |
 | Masking | Standard | `standard` or `strict` — see [Hidden values](#hidden-values). One mode for every signal. |
 | Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate` and `traces_search`, the tools that take a filter the assistant writes. |
-| Events per call | 200 | The most events one answer returns. |
+| Rows per call | 200 | The most rows one answer returns: events, or the traces of a trace search. |
 | Time window | 24 h | The widest window one call may ask for. A wider one is narrowed to its most recent part, and the answer says so. |
 | Calls per minute | 30 | Counted per calendar minute; every call counts, one that is refused included. A call past it is refused with the seconds left. |
 
