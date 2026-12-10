@@ -224,11 +224,18 @@ public sealed partial class AlertEvaluator
 
     /// <summary>
     /// A sample that cannot show a rule on span durations past its threshold: the read stopped at its
-    /// span limit, and the threshold is at least <see cref="AlertReading.SampleLongestMs"/> — every
-    /// span read started after the point the read stopped at and had ended by the read, so none can
-    /// have run that long, and its p95, max or mean stays short of the threshold whatever the
-    /// window's earlier spans did. A history point's bound runs to the replay, not to its window's
-    /// end: its window is in the past, and its long spans have had time to end and be read.
+    /// span limit, and the threshold is at least <see cref="AlertReading.SampleLongestMs"/>. Every span
+    /// read started at or after the point the read stopped at — at it only when the read cut that
+    /// instant (the engine's <c>InstantCut</c>) — and had ended by the read, so none ran longer than
+    /// that bound: the sample's p95, max or mean stays at or under it whatever the window's earlier
+    /// spans did, and says nothing of them. A threshold equal to the bound is the one edge: a span of
+    /// a cut instant may have run exactly that long, and reach a "≥" threshold — that value fires, as
+    /// any value past the threshold does (<see cref="UsableOnPartial"/>) — or resolve a "&lt;" one.
+    /// Exact there would turn on the comparator, not on one sign: a "&gt;" threshold equal to the bound
+    /// cannot be reached at all. So at the edge the check decides less than it could — a "≥" rule waits
+    /// to resolve, a "&lt;" rule is decided by no value — and never what the sample does not show. A
+    /// history point's bound runs to the replay, not to its window's end: its window is in the past,
+    /// and its long spans have had time to end and be read.
     /// </summary>
     public static bool SampleCannotReach(AlertRule rule, AlertReading reading) =>
         reading.SampleLongestMs is { } longest && MeasuresSpanTime(rule) && rule.EffectiveThreshold >= longest;

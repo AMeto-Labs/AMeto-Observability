@@ -13,7 +13,7 @@ namespace Ameto.Tracing.Storage;
 /// inline attributes) and the legacy v2 format (string-keyed maps, absolute
 /// timestamps, nested attribute blobs).
 /// </summary>
-internal static class SpanReader
+internal static partial class SpanReader
 {
     private const uint Magic       = 0x52_44_54_43; // "RDTC"
 
@@ -1390,9 +1390,9 @@ internal static class SpanReader
         // ranges, and a window that starts inside the file has nothing to find in the blocks before
         // the one it starts in, nor in any block after one that already ran past its end. That is
         // worth nothing on a four-minute flush and most of the read on a merged segment of an hour
-        // or more, which is what streaming compaction makes. ONLY ON THE FLAG: the streaming merge
-        // checks the order of every span it writes and sets SortedByStartFlag; no other writer
-        // vouches for its files, so every other segment is read whole, exactly as before.
+        // or more, which is what streaming compaction makes. ONLY ON THE FLAG: a writer that
+        // checked the order of every span it wrote sets SortedByStartFlag — the streaming merge, and
+        // since Д1 a flush — and a file without it is read whole, exactly as before.
         bool sorted = version >= 3 && (flags & SpanWriter.SortedByStartFlag) != 0;
         long firstOffset = 27;   // right after the header
         uint blockIdx    = 0;

@@ -42,15 +42,19 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         return (resp.StatusCode, text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone());
     }
 
-    /// <summary><paramref name="count"/> spans of a service, <paramref name="agoSeconds"/> old, in this host's own trace store — or <paramref name="host"/>'s.</summary>
+    /// <summary>
+    /// <paramref name="count"/> spans of a service, <paramref name="agoSeconds"/> old, in this host's own trace store — or
+    /// <paramref name="host"/>'s. Each starts a millisecond before the last, on the clock's millisecond less
+    /// <paramref name="offsetNanos"/>: two seeds at one age share every instant they meet at unless one is moved off it.
+    /// </summary>
     private async Task SeedSpans(
         string service, int count, string name = "GET /x", bool error = false, int durationMs = 5, string? route = null, int agoSeconds = 60,
-        AmetoWebAppFactory? host = null)
+        AmetoWebAppFactory? host = null, long offsetNanos = 0)
     {
         var engine = (host ?? _factory).Services.GetRequiredService<TraceStorageEngine>();
         await engine.ColdLoadCompleted.WaitAsync(Patience);
         byte[] attrs = route is null ? [] : Blob(("http.route", route));
-        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - agoSeconds * 1_000L) * 1_000_000L;
+        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - agoSeconds * 1_000L) * 1_000_000L - offsetNanos;
         for (int i = 0; i < count; i++)
         {
             ulong id = (ulong)Interlocked.Increment(ref _nextId);
@@ -543,8 +547,11 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     {
         // The newest 10-minute window: two routes, 12 000 spans of 600 ms — a read of it stops at its
         // newest 10 000, both routes among them. 20 minutes back: 100 spans of /a, 300 ms, read whole.
+        // /b starts half a millisecond off /a's milliseconds. A read hands its last instant over whole,
+        // and the two seeds read one clock: on the same milliseconds, the newest 10 000 would be 10 001
+        // whenever the clock moved an odd number of milliseconds between them.
         await SeedSpans("pv-capped", 6_000, name: "GET /a", error: true, durationMs: 600, route: "/a");
-        await SeedSpans("pv-capped", 6_000, name: "GET /b", error: true, durationMs: 600, route: "/b");
+        await SeedSpans("pv-capped", 6_000, name: "GET /b", error: true, durationMs: 600, route: "/b", offsetNanos: 500_000);
         await SeedSpans("pv-capped", 100, name: "GET /a", error: true, durationMs: 300, route: "/a", agoSeconds: 1_500);
 
         async Task<JsonElement> Preview(string kind, double threshold)

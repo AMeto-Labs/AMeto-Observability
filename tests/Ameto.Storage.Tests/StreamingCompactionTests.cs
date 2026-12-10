@@ -397,18 +397,44 @@ public sealed class StreamingCompactionTests : IDisposable
         }
     }
 
-    /// <summary>A segment the merge did not write is read whole, as it always was — nothing vouches for its order.</summary>
+    /// <summary>
+    /// A FLUSH SAYS ITS ORDER (Д1). Write sorts its batch by start, and now says so with the flag the merge
+    /// sets: a window inside a flushed segment reads only its blocks, as one inside a merged segment does, and
+    /// finds what a full read finds.
+    /// </summary>
     [Fact]
-    public async Task A_flushed_segment_is_still_read_whole()
+    public async Task A_flushed_segment_in_start_order_reads_only_the_blocks_of_its_window()
     {
-        string dir = Dir("flush-whole");
+        string dir = Dir("flush-sorted");
         WriteSources(dir, segments: 1, traces: 2_000, out var sources);
         var all = SpanReader.ReadAll(sources[0].FilePath);
         long mid = all[all.Count / 2].StartTimeUnixNano;
 
         var decoded = new List<uint>();
-        await Search(sources[0].FilePath, mid, mid + 50 * Ms, decoded);
+        var found = await Search(sources[0].FilePath, mid, mid + 50 * Ms, decoded);
+        Assert.Equal(3, (all.Count + 4095) / 4096);
+        Assert.Single(decoded);
+        Assert.Equal(all.Count(s => s.StartTimeUnixNano >= mid && s.StartTimeUnixNano <= mid + 50 * Ms), found.Count);
+    }
+
+    /// <summary>A segment whose spans are not in start order is not flagged, and is read whole, as every flush
+    /// was before — nothing vouches for its order — and still finds what a full read finds.</summary>
+    [Fact]
+    public async Task A_segment_out_of_start_order_is_still_read_whole()
+    {
+        string dir = Dir("flush-whole");
+        WriteSources(Dir("flush-whole-sources"), segments: 1, traces: 2_000, out var sources);
+        var all = SpanReader.ReadAll(sources[0].FilePath);
+        // The first and the last in place (the header's range); a third of the middle moved after the rest.
+        int third = all.Count / 3;
+        int[] order = [0, .. Enumerable.Range(third + 1, all.Count - third - 2), .. Enumerable.Range(1, third), all.Count - 1];
+        string path = SpanWriter.WriteInGivenOrderForTest(dir, all, order).FilePath;
+        long mid = all[all.Count / 2].StartTimeUnixNano;
+
+        var decoded = new List<uint>();
+        var found = await Search(path, mid, mid + 50 * Ms, decoded);
         Assert.Equal((all.Count + 4095) / 4096, decoded.Count);
+        Assert.Equal(all.Count(s => s.StartTimeUnixNano >= mid && s.StartTimeUnixNano <= mid + 50 * Ms), found.Count);
     }
 
     // ── What the merge holds ────────────────────────────────────────────────
