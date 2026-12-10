@@ -4105,16 +4105,18 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         }
     }
 
-    /// <summary>The warnings and errors of the evaluator and of its store, in order.</summary>
+    /// <summary>The warnings and errors of the evaluator and of its store, in order; their Information lines apart.</summary>
     private sealed class WarningLog : ILogger<AlertEvaluator>, ILogger<AlertPersistence>
     {
         public readonly ConcurrentQueue<string> Lines = new();
+        public readonly ConcurrentQueue<string> Infos = new();
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
         public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
             Exception? exception, Func<TState, Exception?, string> formatter)
         {
             if (logLevel >= Microsoft.Extensions.Logging.LogLevel.Warning) Lines.Enqueue(formatter(state, exception));
+            else if (logLevel == Microsoft.Extensions.Logging.LogLevel.Information) Infos.Enqueue(formatter(state, exception));
         }
     }
 

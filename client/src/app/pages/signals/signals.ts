@@ -22,6 +22,11 @@ interface MaintDraft { name: string; days: boolean[]; startTime: string; duratio
 
 type Tab = 'rules' | 'history' | 'silences';
 
+/** "What could not be done: why." — one period at the end, whether or not the reason brought its own. */
+function refusalLine(what: string, why: string): string {
+  return `${what}: ${why.trim().replace(/\.+$/, '')}.`;
+}
+
 /**
  * Alerts: the rules with their live state — a rule split by groups shows its groups, each with its
  * own acknowledgement and silence — the history of firings and resolves, and the silences and
@@ -140,7 +145,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     this.actionError.set(null);
     op.subscribe({
       next: () => done(),
-      error: (e: unknown) => this.actionError.set(`${failed}: ${serverSentence(e) ?? 'the server did not answer'}.`),
+      error: (e: unknown) => this.actionError.set(refusalLine(failed, serverSentence(e) ?? 'the server did not answer')),
     });
   }
 
@@ -224,9 +229,15 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     const f = this.forgetting();
     return f?.rule === r.id && f.group === g.id;
   }
-  /** Opens the confirm under the group's row, focus on Cancel: the safe answer is the one under the keyboard. */
+  /**
+   * Opens the confirm under the group's row, focus on Cancel: the safe answer is the one under the
+   * keyboard. The list stays open from now on, as if the user had opened it: a read that finds
+   * nothing firing or waiting any more folds it neither under the confirm nor after it, from under
+   * the focus — on the "x" again, or on the rule's count of groups after a forget.
+   */
   askForget(r: AlertRule, g: AlertGroupState, e: Event) {
     this.forgetOpener = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    this.keepGroupsOpen(r.id);
     this.forgetting.set({ rule: r.id, group: g.id });
     afterNextRender(() => this.forgetCancel()?.nativeElement.focus(), { injector: this.injector });
   }
@@ -237,9 +248,10 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     this.forgetOpener = null;
   }
   /**
-   * The group is forgotten: the list is refreshed, and focus goes to the rule's count of groups —
-   * the row it was on goes — or, the rule's last group forgotten and the count gone with it, to the
-   * rule's card. A refusal is said in the list's error line.
+   * The group is forgotten: the list is refreshed — open, though nothing in it may fire or wait any
+   * more (askForget) — and focus goes to the rule's count of groups, the row it was on gone; or, the
+   * rule's last group forgotten and the count gone with it, to the rule's card. A refusal is said in
+   * the list's error line.
    */
   forget(r: AlertRule, g: AlertGroupState) {
     this.forgetting.set(null);
@@ -249,7 +261,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     this.api.forgetAlertGroup(r.id, g.id).subscribe({
       next: () => this.refreshState(() => afterNextRender(() => this.focusAfterForget(r.id), { injector: this.injector })),
       error: (e: unknown) => {
-        this.actionError.set(`"${g.label}" could not be forgotten: ${forgetRefusal(e)}.`);
+        this.actionError.set(refusalLine(`"${g.label}" could not be forgotten`, forgetRefusal(e)));
         this.refreshState();
       },
     });
@@ -351,7 +363,7 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   /**
    * Groups are shown open while some of them fire or wait, folded otherwise — until the user says.
    * What the user said is kept as said, open or folded: a group that starts to fire does not fold
-   * a list the user opened.
+   * a list the user opened. A list a "Forget" confirm was opened in stays open as the user's (askForget).
    */
   groupsOpen(id: string): boolean {
     const chosen = this.folds().get(id);
@@ -359,9 +371,18 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     const s = this.stateOf(id);
     return !!(s?.groupsFiring || s?.groupsPending);
   }
+  /** The user opens or folds the list; folding it closes a "Forget" confirm open in it, focus staying on the button. */
   toggleGroups(id: string) {
     const open = !this.groupsOpen(id);
+    if (!open && this.forgetting()?.rule === id) {
+      this.forgetting.set(null);
+      this.forgetOpener = null;
+    }
     this.folds.update(m => new Map(m).set(id, open));
+  }
+  /** The list stays open, as if the user had opened it. */
+  private keepGroupsOpen(id: string) {
+    if (this.folds().get(id) !== true) this.folds.update(m => new Map(m).set(id, true));
   }
 
   /** How long ago — "firing since 14:02 · 4 min" — for a group's row. */

@@ -24,6 +24,8 @@ const split: AlertRule = {
 
 const payments: AlertGroupState = { id: 'g1', key: ['payments'], label: 'payments', state: 'Firing', value: 5, firingSince: new Date().toISOString() };
 const orders: AlertGroupState = { id: 'g2', key: ['orders'], label: 'orders', state: 'Pending', value: 4 };
+const ordersOk: AlertGroupState = { ...orders, state: 'Ok', value: 1 };
+const quiet: AlertGroupState = { id: 'g3', key: ['search'], label: 'search', state: 'Ok', value: 0 };
 
 function tracking(groups: AlertGroupState[]): AlertStateSnapshot {
   return {
@@ -135,8 +137,11 @@ describe('forgetting a group', () => {
     expect(api.forgetAlertGroup).not.toHaveBeenCalled();
   });
 
-  it('forgets the group on "Forget group", reads the state again, and moves the focus to the count of groups', async () => {
-    const { fixture, el, forgetButton, confirm, answer, api } = setup();
+  it('forgets the group on "Forget group", reads the state again, and keeps the list open with the focus on its count', async () => {
+    // The rule's one firing group forgotten: nothing in the list fires or waits after it.
+    const { fixture, el, forgetButton, confirm, answer, api } = setup({
+      api: { getAlertState: vi.fn().mockReturnValueOnce(of([tracking([payments, ordersOk])])).mockReturnValue(of([tracking([ordersOk])])) },
+    });
     forgetButton('payments')!.click();
     await settle(fixture);
     answer('Forget group').click();
@@ -145,6 +150,9 @@ describe('forgetting a group', () => {
     expect(api.forgetAlertGroup).toHaveBeenCalledWith('split', 'g1');
     expect(api.getAlertState).toHaveBeenCalledTimes(2);
     expect(confirm()).toBeNull();
+    expect(forgetButton('payments')).toBeNull();
+    expect(forgetButton('orders')).not.toBeNull();   // the list open all the same
+    expect(el.querySelector('button[title="Fold the groups"]')!.getAttribute('aria-expanded')).toBe('true');
     expect(document.activeElement).toBe(el.querySelector('#groups-note-split'));
   });
 
@@ -163,8 +171,9 @@ describe('forgetting a group', () => {
   });
 
   it('closes the confirm of a group the rule no longer shows at the next read, and keeps the focus on the rule', async () => {
+    // Gone on its own: nothing in the list fires or waits after it.
     const { fixture, page, el, forgetButton, confirm, api } = setup({
-      api: { getAlertState: vi.fn().mockReturnValueOnce(of([tracking([payments, orders])])).mockReturnValue(of([tracking([orders])])) },
+      api: { getAlertState: vi.fn().mockReturnValueOnce(of([tracking([payments, ordersOk])])).mockReturnValue(of([tracking([ordersOk])])) },
     });
     forgetButton('payments')!.click();
     await settle(fixture);
@@ -178,8 +187,41 @@ describe('forgetting a group', () => {
     expect(api.forgetAlertGroup).not.toHaveBeenCalled();
 
     // The group back at a later read: tracked again, its confirm not open again on its own.
-    (api.getAlertState as ReturnType<typeof vi.fn>).mockReturnValue(of([tracking([payments, orders])]));
+    (api.getAlertState as ReturnType<typeof vi.fn>).mockReturnValue(of([tracking([payments, ordersOk])]));
     (page as unknown as { refreshState(): void }).refreshState();
+    await settle(fixture);
+    expect(forgetButton('payments')).not.toBeNull();
+    expect(confirm()).toBeNull();
+  });
+
+  it('keeps the list open under the confirm when a read finds nothing firing or waiting any more, and after it', async () => {
+    const { fixture, page, el, forgetButton, confirm, text, answer, api } = setup({ groups: [orders, quiet] });   // open: orders waits
+    forgetButton('orders')!.click();
+    await settle(fixture);
+    (api.getAlertState as ReturnType<typeof vi.fn>).mockReturnValue(of([tracking([ordersOk, quiet])]));   // orders back to normal
+    (page as unknown as { refreshState(): void }).refreshState();
+    await settle(fixture);
+
+    expect(el.querySelector('.groups')).not.toBeNull();
+    expect(text(confirm())).toContain('Nothing is sent: a quiet group has nothing open at the receivers.');
+    expect(document.activeElement?.textContent?.trim()).toBe('Cancel');
+
+    answer('Cancel').click();
+    await settle(fixture);
+    expect(el.querySelector('.groups')).not.toBeNull();
+    expect(document.activeElement).toBe(forgetButton('orders'));
+  });
+
+  it('closes the confirm with the list when the user folds it, and does not open it again with the list', async () => {
+    const { fixture, el, forgetButton, confirm } = setup();
+    forgetButton('payments')!.click();
+    await settle(fixture);
+    el.querySelector<HTMLButtonElement>('button[title="Fold the groups"]')!.click();
+    await settle(fixture);
+    expect(el.querySelector('.groups')).toBeNull();
+    expect(confirm()).toBeNull();
+
+    el.querySelector<HTMLButtonElement>('button[title="Show the groups"]')!.click();
     await settle(fixture);
     expect(forgetButton('payments')).not.toBeNull();
     expect(confirm()).toBeNull();
@@ -217,7 +259,7 @@ describe('forgetting a group', () => {
     refused.answer('Forget group').click();
     await settle(refused.fixture);
     expect(refused.text(refused.el.querySelector('.action-error')))
-      .toBe('"payments" could not be forgotten: Naming one group of a rule takes the permission to view the rule\'s source..');
+      .toBe('"payments" could not be forgotten: Naming one group of a rule takes the permission to view the rule\'s source.');
   });
 
   it('shows in the history why an operator\'s act closed something', async () => {

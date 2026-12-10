@@ -595,4 +595,232 @@ public sealed partial class AlertSmartRuleTests
         Assert.Single(_log.Lines, l => l.Contains("Alert rule forget-gone is deleted, and 1 incident(s) of it were firing", StringComparison.Ordinal));
         Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
     }
+
+    /// <summary>
+    /// A check that fails after it took a forgotten group's close — in its own step, before it wrote
+    /// anything, or after its write and before its history and its channels — leaves the close in the
+    /// queue: it sent nothing and recorded nothing, and the next check sends the close and records it,
+    /// once, with its note, through a silence of the rule.
+    /// </summary>
+    [Theory]
+    [InlineData("taken")]
+    [InlineData("written")]
+    public async Task A_check_that_fails_after_taking_a_forgotten_groups_close_leaves_it_to_the_next(string where)
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("forget-failed", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        string id = IdOf(_evaluator, rule, "payments");
+        Mute(rule, "rule");
+        _sent.Clear();
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, "aigerim"));
+
+        Action<string> fail = _ => throw new InvalidOperationException("a check that fails");
+        if (where == "taken") _evaluator._onCheckClosesTakenForTest = fail;
+        else                  _evaluator._onCheckRowsWrittenForTest = fail;
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7));   // payments is not back: the check fails
+        _evaluator._onCheckClosesTakenForTest = null;
+        _evaluator._onCheckRowsWrittenForTest = null;
+
+        Assert.Equal("failed", _evaluator.GetStates().Single(s => s.RuleId == rule.Id).Skipped?.Reason);
+        Assert.Empty(_sent);
+        Assert.DoesNotContain(_evaluator.GetHistory(), h => h.RuleId == rule.Id && h.State == AlertState.Ok);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(8));
+
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, id, ForgotNote), (closed.State, Assert.Single(closed.Groups).Id, closed.Groups[0].Note));
+        Assert.Single(_evaluator.GetHistory(), h => h.RuleId == rule.Id && h.State == AlertState.Ok && h.Note == ForgotNote);
+        Assert.Null(RowOf(rule, id));
+    }
+
+    /// <summary>
+    /// A forgotten group the next check takes again, firing, forgotten again by an operator after that
+    /// check's write and before its sends: the check sends the first close, then the group's new
+    /// trigger, and leaves the second close — the same group's id, its own note — to the check after
+    /// it, which sends it.
+    /// </summary>
+    [Fact]
+    public async Task A_group_forgotten_again_while_its_first_close_is_sent_keeps_its_second()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("forget-twice", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        string id = IdOf(_evaluator, rule, "payments");
+        _sent.Clear();
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, "aigerim"));
+
+        _evaluator._onCheckRowsWrittenForTest = _ =>
+        {
+            _evaluator._onCheckRowsWrittenForTest = null;
+            Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, "aidar"));   // taken again, firing
+        };
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // still in the window
+        Assert.Equal(new (AlertState, string?)[] { (AlertState.Ok, ForgotNote), (AlertState.Firing, null) },
+                     _sent.Select(e => (e.State, Assert.Single(e.Groups).Note)));
+        Assert.Empty(GroupsNow(_evaluator, rule));
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7));   // not back
+
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, id, "group forgotten by aidar"), (closed.State, Assert.Single(closed.Groups).Id, closed.Groups[0].Note));
+        Assert.Null(RowOf(rule, id));
+    }
+
+    /// <summary>
+    /// The close of a forgotten group sent by a check whose write did not go through — the row, still
+    /// marked, not deleted — and the server restarted before a write that did: the row gives the close
+    /// back, and the first check after the restart sends it again. A repeat, not a loss.
+    /// </summary>
+    [Fact]
+    public async Task A_close_sent_by_a_check_whose_write_failed_goes_again_after_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("forget-resent", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        string id = IdOf(_evaluator, rule, "payments");
+        _sent.Clear();
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, "aigerim"));
+
+        RenameTable("alert_group_state", "alert_group_state_away");
+        try { await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7)); }   // sends the close; its write, the row's delete, fails
+        finally { RenameTable("alert_group_state_away", "alert_group_state"); }
+        Assert.Equal(ForgotNote, Assert.Single(Assert.Single(_sent).Groups).Note);
+        Assert.Equal("aigerim", RowOf(rule, id)?.ForgottenBy);
+        _sent.Clear();
+
+        var restarted = Restart();
+        Assert.Empty(GroupsNow(restarted, rule));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(8));
+
+        var again = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, id, ForgotNote), (again.State, Assert.Single(again.Groups).Id, again.Groups[0].Note));
+        Assert.Null(RowOf(rule, id));
+    }
+
+    /// <summary>
+    /// A rule edited between a forget and its next check, still split, its definition another: that
+    /// check closes the groups the rule tracked — "rule changed" — and the forgotten group's close goes
+    /// with them under its own note, through a silence of the rule.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_edited_after_a_forget_sends_the_forgotten_groups_close_with_its_own_note()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "orders", 4);
+        var rule = Save(SplitRule("forget-edit", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // both fire
+        Mute(rule, "rule");
+        _sent.Clear();
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, IdOf(_evaluator, rule, "payments"), "aigerim"));
+
+        Save(SplitRule("forget-edit", 3, b => b.Filter = Elsewhere));   // still split, its definition another
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+
+        var closed = Assert.Single(_sent);
+        Assert.Equal(AlertState.Ok, closed.State);
+        Assert.Equal(new[] { ("orders", "rule changed"), ("payments", ForgotNote) },
+                     closed.Groups.Select(g => (g.Label, g.Note!)).OrderBy(g => g.Label, StringComparer.Ordinal));
+        Assert.Contains(_evaluator.GetHistory(), h => h.RuleId == rule.Id && h.Group == "payments" && h.Note == ForgotNote);
+        Assert.Empty(GroupsNow(_evaluator, rule));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A forgotten group still in the window when the rule has no place left for it — a group it had
+    /// no room for, worse, took the freed one first: the check does not take it again, and its close
+    /// goes through a silence of the rule, as nothing of it goes on.
+    /// </summary>
+    [Fact]
+    public async Task A_forgotten_group_back_with_no_place_left_is_closed_through_a_silence()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0.AddMinutes(1.5), "orders", 8);
+        var rule = Save(SplitRule("forget-full", 3, b => b.MaxGroups = 1));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires: the rule's one place
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // orders, worse: no place for it
+        var s = StateOf(rule);
+        Assert.Equal(("payments", 1), (Assert.Single(s.Groups!).Label, s.GroupsNotTracked));
+        string id = IdOf(_evaluator, rule, "payments");
+        Mute(rule, "rule");
+        _sent.Clear();
+
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, "aigerim"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));   // both in the window: orders, the worse, takes the place
+
+        s = StateOf(rule);
+        var tracked = Assert.Single(s.Groups!);
+        Assert.Equal(("orders", AlertState.Firing, 1), (tracked.Label, tracked.State, s.GroupsNotTracked));
+        var closed = Assert.Single(_sent);   // orders' trigger is muted by the silence; payments' close goes through it
+        Assert.Equal((AlertState.Ok, "payments", ForgotNote), (closed.State, Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+        Assert.Null(RowOf(rule, id));
+    }
+
+    /// <summary>
+    /// The mark's failure is said each time, as an acknowledgement's is — not once a minute, as a
+    /// check's refused write is: a check of the rule that has just said its own failure does not hide
+    /// the forgets' after it.
+    /// </summary>
+    [Fact]
+    public async Task A_forget_whose_mark_is_not_written_says_so_after_a_checks_failure_too()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "orders", 4);
+        var rule = Save(SplitRule("forget-said", 3, b => b.For = TimeSpan.FromMinutes(10)));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // both pending: each check writes them
+        string payments = IdOf(_evaluator, rule, "payments"), orders = IdOf(_evaluator, rule, "orders");
+
+        RenameTable("alert_group_state", "alert_group_state_away");
+        try
+        {
+            await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // its write fails: said, the rule's minute taken
+            Assert.Single(_log.Lines, l => l.StartsWith("Alert rule forget-said: a check's write of its groups' rows did not go through", StringComparison.Ordinal));
+            Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, payments, "aigerim"));
+            Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, orders, null));
+        }
+        finally { RenameTable("alert_group_state_away", "alert_group_state"); }
+
+        Assert.Equal(
+            [
+                $"Alert rule forget-said: the mark of group {payments}, forgotten by aigerim, did not reach its row. The group is "
+              + "forgotten, and the rule's next check deletes the row and sends its close if it fired; a restart before then takes "
+              + "the group back, with nothing sent",
+                $"Alert rule forget-said: the mark of group {orders}, forgotten by an operator whose login is not known, did not "
+              + "reach its row. The group is forgotten, and the rule's next check deletes the row and sends its close if it fired; "
+              + "a restart before then takes the group back, with nothing sent",
+            ],
+            _log.Lines.Where(l => l.StartsWith("Alert rule forget-said: the mark of group ", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Each forget is said in the log, as Information: the rule, the group's id, who forgot it and the
+    /// state it was in — for a firing one, that its close goes with the rule's next check; for a
+    /// pending or quiet one, that nothing is sent, as it had nothing open.
+    /// </summary>
+    [Theory]
+    [InlineData("firing", "aigerim")]
+    [InlineData("pending", "aigerim")]
+    [InlineData("quiet", "aigerim")]
+    [InlineData("firing", null)]
+    public async Task Each_forget_is_said_in_the_log_with_who_made_it(string state, string? by)
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("forget-told", state == "quiet" ? 10 : 3, b =>
+        {
+            if (state == "pending") b.For = TimeSpan.FromMinutes(10);
+        }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        string id = IdOf(_evaluator, rule, "payments");
+
+        Assert.Equal(AlertForgetResult.Forgotten, _evaluator.ForgetGroup(rule.Id, id, by));
+
+        string who = by ?? "an operator whose login is not known";
+        Assert.Equal(state switch
+        {
+            "firing"  => $"Alert rule forget-told: group {id} (Firing) was forgotten by {who}; its close goes with the rule's next check that reads its window",
+            "pending" => $"Alert rule forget-told: group {id} (Pending) was forgotten by {who}; it had nothing open at the receivers, and nothing is sent for it",
+            _         => $"Alert rule forget-told: group {id} (Ok) was forgotten by {who}; it had nothing open at the receivers, and nothing is sent for it",
+        }, Assert.Single(_log.Infos, l => l.StartsWith("Alert rule forget-told:", StringComparison.Ordinal)));
+    }
 }
