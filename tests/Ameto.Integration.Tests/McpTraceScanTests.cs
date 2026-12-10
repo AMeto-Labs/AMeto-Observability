@@ -158,12 +158,15 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
 
             /// <summary>The page's scan cut the instant it stopped at (<see cref="SpanScanFloor.InstantCut"/>).</summary>
             public bool InstantCut { get; set; }
+
+            /// <summary>The nanosecond the page is asked up to, which <see cref="To"/> rounds up to its millisecond.</summary>
+            public long ToNano { get; init; }
         }
 
         private readonly ConcurrentQueue<Asked> _asked = new();
         private readonly ConcurrentDictionary<string, TimeSpan> _waits = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, (int Page, Action<DateTimeOffset> Write)> _before = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, (long Nano, bool Permanent)> _faults = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, (long Nano, bool Permanent, bool First)> _faults = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, int> _lost = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, int> _shrink = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, int> _budgets = new(StringComparer.OrdinalIgnoreCase);
@@ -218,9 +221,11 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         /// engine's scan reports a corrupt segment it keeps meeting: nothing below it waits to be read,
         /// and the scan reads on under it. Else a floor at the file's top, to ask again above
         /// (<see cref="SpanScanStop.Fault"/>), as it reports a file a merge is handing over, or a mount
-        /// that blinked; <see cref="long.MinValue"/> undoes it.
+        /// that blinked; <see cref="long.MinValue"/> undoes it. That floor is set after the page's
+        /// scan, unless <paramref name="first"/>: then before it, as when the walk meets the file before
+        /// it stops at the same height — the cause that reaches a height first is the one it says.
         /// </summary>
-        public void Fault(string service, long nano, bool permanent = true) => _faults[service] = (nano, permanent);
+        public void Fault(string service, long nano, bool permanent = true, bool first = false) => _faults[service] = (nano, permanent, first);
 
         /// <summary>
         /// Each page asked through <paramref name="service"/>'s index hands over a
@@ -289,7 +294,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             var to   = DateTimeOffset.FromUnixTimeMilliseconds(Math.DivRem(scan.ToNano, Ms, out long tr) + (tr > 0 ? 1 : 0));
             int page = serviceName is null ? -1 : AskedFor(serviceName).Count;
             if (serviceName is not null && _before.TryGetValue(serviceName, out var before) && before.Page == page) before.Write(to);
-            var asked = new Asked(serviceName, from, to, scan.Limit);
+            var asked = new Asked(serviceName, from, to, scan.Limit) { ToNano = scan.ToNano };
             _asked.Enqueue(asked);
             if (serviceName is not null && _waits.TryGetValue(serviceName, out var wait)) await Task.Delay(wait, ct);
 
@@ -307,13 +312,16 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
                 WithAttributes = scan.WithAttributes,
                 Evaluator      = scan.Evaluator,
             };
+            var fault = serviceName is not null && _faults.TryGetValue(serviceName, out var set) && set.Nano != long.MinValue
+                ? set : ((long Nano, bool Permanent, bool First)?)null;
+            if (fault is { Permanent: false, First: true } early) floor.StoppedAbove(Math.Min(early.Nano, scan.ToNano), SpanScanStop.Fault);
             await foreach (var span in _inner.ScanSpansAsync(read, floor, ct)) yield return span;
 
-            if (serviceName is not null && _faults.TryGetValue(serviceName, out var fault) && fault.Nano != long.MinValue)
+            if (fault is { } late && !(late is { Permanent: false, First: true }))
             {
-                long at = Math.Min(fault.Nano, scan.ToNano);
-                if (fault.Permanent) floor.MetUnreadable(at);
-                else                 floor.StoppedAbove(at, SpanScanStop.Fault);
+                long at = Math.Min(late.Nano, scan.ToNano);
+                if (late.Permanent) floor.MetUnreadable(at);
+                else                floor.StoppedAbove(at, SpanScanStop.Fault);
             }
             if (serviceName is not null && _lost.TryGetValue(serviceName, out int lost) && (lost < 0 || lost == page))
                 floor.MetUnreadableRegion();
@@ -358,6 +366,26 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
     internal static McpTraceTesting.Span[] Noise(string service, long first, int count, long step = Ms) =>
         [.. Enumerable.Range(0, count).Select(i => One(service, "noise", first + i * step))];
 
+    /// <summary>
+    /// <paramref name="traces"/> traces named "crowd" of <paramref name="each"/> spans, a root and its
+    /// children, all of which start at <paramref name="at"/>; and the traces.
+    /// </summary>
+    internal static (List<McpTraceTesting.Span> Spans, List<TraceId> Traces) Crowd(string service, long at, int traces, int each)
+    {
+        var spans = new List<McpTraceTesting.Span>(traces * each);
+        var ids   = new List<TraceId>(traces);
+        for (int k = 0; k < traces; k++)
+        {
+            var trace = McpTraceTesting.NewTraceId();
+            var root  = McpTraceTesting.NewSpanId();
+            spans.Add(new McpTraceTesting.Span(trace, root, service, "crowd", at));
+            for (int c = 1; c < each; c++)
+                spans.Add(new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "crowd", at) { Parent = root });
+            ids.Add(trace);
+        }
+        return (spans, ids);
+    }
+
     internal static string Iso(long nano) => DateTimeOffset.FromUnixTimeMilliseconds(nano / Ms).ToString("O");
 
     /// <summary>The two minutes around <paramref name="t0"/>, and the arguments given.</summary>
@@ -385,9 +413,9 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             SpanScanStop.Fault =>
                 "a stored file there could not be read just then. Call again, or narrow the window to end at least a millisecond before it.\n",
             SpanScanStop.Budget =>
-                "within a millisecond of that instant lie more than about 100 000 spans of the services the search reads, matching " +
-                "or not — more than a page tests its filter on. Narrow the filter by service, status or duration, which a page " +
-                "tests first, or the window to end at least a millisecond before it.\n",
+                "the page spent its budget before it got under that instant: its filter was asked about some 100 000 spans of " +
+                "the services the search reads, matching or not. Narrow the filter by service, status or duration, which a page " +
+                "tests first and does not count, or the window to end at least a millisecond before it.\n",
             SpanScanStop.Limit =>
                 "within a millisecond of that instant lie more than 1 000 matching traces, or more than 10 000 matching spans — " +
                 "more than the largest page holds. Narrow the window to end at least a millisecond before it.\n",
@@ -586,6 +614,238 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.Equal([500, 500, 2_000], asked.Select(static a => a.Limit));
         Assert.Equal([true, true, false], asked.Select(static a => a.InstantCut));
     }
+
+    /// <summary>
+    /// An instant with more matching spans than two of the largest pages hold — 20 traces of 1 001
+    /// spans each, 20 020 — 0.6 ms past a whole millisecond; a match a millisecond above it, and
+    /// under it: a nanosecond under, half a millisecond under, in the instant's own millisecond, and
+    /// <paramref name="unders"/> a millisecond apart from 10 ms under. Every page asked at the instant
+    /// cuts it, the largest too, which hands over 20 000 of its spans, some of each trace: the search
+    /// sends the traces of it that page met — every one of them, read whole —, says traces of it may
+    /// be missing, and goes on strictly under it, the rest of its millisecond included.
+    /// <paramref name="limit"/> rows a call: 22 end the first call on the match a nanosecond under
+    /// the instant, and the next two go on without asking a page above their cursors, each saying
+    /// the instant an earlier one went under; 8 end the first call and the next inside the instant,
+    /// each going on from the trace of it sent last.
+    /// </summary>
+    [Theory]
+    [InlineData(22, 22, 425)]
+    [InlineData(8, 1, 430)]
+    public async Task AnInstantWithMoreMatchingSpansThanTwoOfTheLargestPages_IsSentAsFarAsAPageHoldsIt_AndTheSearchGoesOnStrictlyUnderIt(
+        int limit, int unders, int minutesAgo)
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
+        long at = t0 + 600_000L;
+        var (spans, traces) = Crowd(service, at, traces: 20, each: 1_001);
+        var crowd = traces.ConvertAll(static t => t.ToString());
+        var over  = One(service, "crowd", at + Ms);
+        var just  = One(service, "crowd", at - 1);
+        var inMs  = One(service, "crowd", at - Ms / 2);
+        McpTraceTesting.Span[] under = [.. Enumerable.Range(0, unders).Select(k => One(service, "crowd", t0 - (10 + k) * Ms))];
+        spans.AddRange([over, just, inMs, .. under]);
+        McpTraceTesting.Write(host, [.. spans]);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, $"an instant past two of the largest pages, {limit} a call", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var answers = await ReadOutAsync(client, Around(t0, ("filter", "{ name = \"crowd\" }"), ("limit", limit)), static answer =>
+        {
+            Assert.DoesNotContain("could not move past", answer);
+            Assert.DoesNotContain("read short", answer);
+        });
+
+        // Each trace once, in order: the one above, the instant's by id, highest first, then those
+        // under it.
+        Assert.Equal(
+            [over.Trace.ToString(), .. crowd.OrderDescending(StringComparer.Ordinal), just.Trace.ToString(), inMs.Trace.ToString(),
+             .. under.Select(static u => u.Trace.ToString())],
+            answers.SelectMany(Refs));
+        Assert.EndsWith("\nend of results\n", answers[^1]);
+        var asked = host.Engine.AskedFor(service);
+        if (limit == 22)
+        {
+            // The first call: the window's top, cut at the instant; the instant at each size up to
+            // the largest, the last one cut too; then under it, a nanosecond under. The next call
+            // asks no page above its cursor, the nanosecond under the instant; nor does the one
+            // after it, its cursor at the 21st trace under, whose answer says the cut too.
+            Assert.Equal(3, answers.Count);
+            Assert.Contains(CutNote(at), answers[0]);
+            Assert.All(answers.Skip(1), a => Assert.Contains(CutBefore, a));
+            Assert.All(answers.Skip(1), a => Assert.DoesNotContain(CutNote(at), a));
+            Assert.Equal([500, 500, 2_000, 8_000, 10_000, 10_000, 500, 500], asked.Select(static a => a.Limit));
+            Assert.Equal([true, true, true, true, true, false, false, false], asked.Select(static a => a.InstantCut));
+            Assert.Equal([at - 1, at - 1, under[20].Start], asked.Skip(5).Select(static a => a.ToNano));
+        }
+        else
+        {
+            // Three calls, each meeting the cut at the largest page, and the last going on under it.
+            Assert.Equal(3, answers.Count);
+            Assert.All(answers, a => Assert.Contains(CutNote(at), a));
+            Assert.Equal(at - 1, asked[^1].ToNano);
+            Assert.All(asked.SkipLast(1), a => Assert.True(a.ToNano >= at, $"a page asked up to {a.ToNano}, under the instant, before the last"));
+        }
+    }
+
+    /// <summary>
+    /// An instant the largest page cuts at the window's start, to the millisecond: three traces of
+    /// 100 matching spans start there, on pages that hand over a hundredth of what the executor asks
+    /// for — the largest, 100 and as many again of the instant. The traces of the instant that page
+    /// met are read whole, the answer says the others may be missing, and the search ends there:
+    /// under the instant lies no part of the window, and no page is asked there. Unless
+    /// <paramref name="readEmpty"/>, a match 5 ms above them, and the traces of the instant go out;
+    /// else every read of them comes back empty: they are named, and the answer, without a row, says
+    /// no other trace matches in the part of the window that was read — not in the window.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 440)]
+    [InlineData(true, 455)]
+    public async Task AnInstantTheLargestPageCutsAtTheWindowsStart_IsSentAsFarAsAPageHoldsIt_AndNoPageIsAskedUnderTheWindow(
+        bool readEmpty, int minutesAgo)
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long at = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
+        var (spans, traces) = Crowd(service, at, traces: 3, each: 100);
+        var crowd = traces.ConvertAll(static t => t.ToString());
+        var above = One(service, "crowd", at + 5 * Ms);
+        if (!readEmpty) spans.Add(above);
+        McpTraceTesting.Write(host, [.. spans]);
+        host.Engine.Shrink(service, 100);
+        if (readEmpty)
+            foreach (var trace in traces) host.Engine.LeaveOut(trace, at);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, $"an instant cut at the window's start, read empty: {readEmpty}", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var (answer, error) = await McpTraceTesting.Call(client, "traces_search",
+            [("from", Iso(at)), ("to", Iso(at + 10 * Ms)), ("filter", "{ name = \"crowd\" }")]);
+        Assert.False(error, answer);
+        Assert.Contains(CutNote(at), answer);
+        Assert.DoesNotContain("could not move past", answer);
+        Assert.DoesNotContain("cursor=", answer);
+        // The window's top, cut at the instant; the instant at each size up to the largest, cut;
+        // nothing under it.
+        var asked = host.Engine.AskedFor(service);
+        Assert.Equal([500, 500, 2_000, 8_000, 10_000], asked.Select(static a => a.Limit));
+        Assert.All(asked, a => Assert.True(a.ToNano >= at, $"a page asked up to {a.ToNano}, under the window"));
+        // The instant's traces that page met: 200 spans of 100 each are two of them at least.
+        var refs = Refs(answer);
+        if (readEmpty)
+        {
+            Assert.Empty(refs);
+            var named = Regex.Match(answer, @"\nnote: (\d) traces this search met are not in these results: ([0-9a-f, ]+)\. ");
+            Assert.True(named.Success, answer);
+            Assert.InRange(named.Groups[1].Value[0] - '0', 2, 3);
+            Assert.Subset(crowd.ToHashSet(), named.Groups[2].Value.Split(", ").ToHashSet());
+            Assert.EndsWith("\nNo other traces match in the part of the window that was read.\n", answer);
+            return;
+        }
+        // The match above, then the instant's traces, highest id first.
+        Assert.Equal(above.Trace.ToString(), refs[0]);
+        Assert.InRange(refs.Count - 1, 2, 3);
+        Assert.Subset(crowd.ToHashSet(), refs.Skip(1).ToHashSet());
+        Assert.Equal(refs.Skip(1).OrderDescending(StringComparer.Ordinal), refs.Skip(1));
+        Assert.EndsWith("\nend of results\n", answer);
+    }
+
+    /// <summary>
+    /// An instant pages cut — three traces of 100 matching spans 0.6 ms past t0, on pages that hand
+    /// over a hundredth of what the executor asks for — at which a stored file the store could not
+    /// read just then holds the page first: the page is held by the file, not by its cut. It is
+    /// asked again once, as it was, not larger, and the search stops there while the file stays shut:
+    /// it does not go on under the instant, which would pass the file's spans under it without a word.
+    /// </summary>
+    [Fact]
+    public async Task AnInstantThePagesCutWhereAStoredFileCouldNotBeReadJustThen_StopsTheSearchThere_NotGoneUnder()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(445));
+        long at = t0 + 600_000L;
+        var (spans, _) = Crowd(service, at, traces: 3, each: 100);
+        var top   = One(service, "crowd", t0 + 5 * Ms);
+        var under = One(service, "crowd", t0 - 10 * Ms);
+        McpTraceTesting.Write(host, [.. spans, top, under]);
+        host.Engine.Shrink(service, 100);
+        host.Engine.Fault(service, at, permanent: false, first: true);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "an instant cut at a file shut just then", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var (answer, error) = await McpTraceTesting.Call(client, "traces_search", Around(t0, ("filter", "{ name = \"crowd\" }")));
+        Assert.False(error, answer);
+        Assert.Equal([top.Trace.ToString()], Refs(answer));
+        Assert.Contains(StallNote(at, SpanScanStop.Fault), answer);
+        Assert.DoesNotContain(CutNote(at), answer);
+        // The window's top, then the page at the instant and that page asked again: each cuts the
+        // instant, and each is held by the file.
+        var asked = host.Engine.AskedFor(service);
+        Assert.Equal([500, 500, 500], asked.Select(static a => a.Limit));
+        Assert.All(asked, static a => Assert.True(a.InstantCut));
+        Assert.All(asked, static a => Assert.Equal(SpanScanStop.Fault, a.StoppedBy));
+    }
+
+    /// <summary>
+    /// An instant above the cursor a call goes on from, in the cursor's own millisecond, that the
+    /// largest page cuts: three traces of 100 matching spans written there after the call before
+    /// passed it, on pages that hand over a hundredth of what the executor asks for. Its traces are
+    /// above the cursor — an earlier answer's —, and no page under the cursor gets past them: the
+    /// search stops at the cursor and says so, and hands on no cursor. It does not go on under the
+    /// instant, as it does under an instant cut at the cursor: the boundary would move up to it, and
+    /// a call that stopped then would hand on a cursor above rows an earlier answer sent.
+    /// </summary>
+    [Fact]
+    public async Task AnInstantTheLargestPageCutsAboveTheCursorACallGoesOnFrom_StopsTheSearchAtTheCursor()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(450));
+        long at = t0 + 600_000L, mark = t0 + 300_000L;
+        var over  = One(service, "crowd", t0 + 5 * Ms);
+        var first = One(service, "crowd", at);
+        var last  = One(service, "crowd", mark);
+        var under = One(service, "crowd", t0 - 10 * Ms);
+        McpTraceTesting.Write(host, over, first, last, under);
+        host.Engine.Shrink(service, 100);
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "an instant cut above the cursor", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(t0, ("filter", "{ name = \"crowd\" }"), ("limit", 3));
+        var (answer, error) = await McpTraceTesting.Call(client, "traces_search", args);
+        Assert.False(error, answer);
+        Assert.Equal([over.Trace.ToString(), first.Trace.ToString(), last.Trace.ToString()], Refs(answer));
+        string cursor = Regex.Match(answer, @"\nmore: call again with the same arguments and cursor=(\S+)\n$").Groups[1].Value;
+        Assert.NotEmpty(cursor);
+
+        McpTraceTesting.Write(host, [.. Crowd(service, at, traces: 3, each: 100).Spans]);
+        int pages = host.Engine.AskedFor(service).Count;
+        var (next, nextError) = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", cursor)]);
+        Assert.False(nextError, next);
+        Assert.Empty(Refs(next));
+        Assert.Contains(StallNote(mark, SpanScanStop.Limit), next);
+        Assert.DoesNotContain(CutNote(at), next);
+        Assert.DoesNotContain("cursor=", next);
+        Assert.EndsWith("\nThe search stopped at that instant: the window below it was not read.\n", next);
+        // The cursor's millisecond at each size up to the largest, each cut at the instant above it.
+        var asked = host.Engine.AskedFor(service).Skip(pages).ToList();
+        Assert.Equal([500, 2_000, 8_000, 10_000], asked.Select(static a => a.Limit));
+        Assert.All(asked, a => Assert.Equal(at, a.Floor));
+        Assert.All(asked, static a => Assert.True(a.InstantCut));
+    }
+
+    /// <summary>The note of a call that went on under an instant the largest page cut at <paramref name="at"/>.</summary>
+    internal static string CutNote(long at) =>
+        $"\nnote: more matching spans start at {McpTraceTesting.Stamp(at)} UTC than the largest page reads — about 20 000 —, so traces with a " +
+        "matching span at that instant may be missing from these results; the search goes on below it. Narrow the filter, by service, status, " +
+        "duration or an attribute, to read them all.\n";
+
+    /// <summary>The note of every later call of a search that went on under an instant it could not show whole.</summary>
+    internal const string CutBefore =
+        "\nnote: an earlier answer of this search went on below an instant at which more matching spans start than the largest page reads; " +
+        "traces with a matching span there may be missing from its results.\n";
 
     /// <summary>
     /// <paramref name="lost"/>: on a store that says every page is unreadable — one that lost a part
@@ -1061,6 +1321,50 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.EndsWith("\nend of results\n", later);
     }
 
+    /// <summary>
+    /// Two stored files the store could not read just then, one under the other. The page held by
+    /// the first is asked again once, and moves: the first file reads by then, and the page meets the
+    /// second. The page held by the second is asked again once too — a call asks a page again once
+    /// after each page that moves, not once a call —, and the second reads by then.
+    /// </summary>
+    [Fact]
+    public async Task AStoredFileThatCouldNotBeReadJustThen_UnderAPageThatMovedPastAnother_IsAskedAgainOnceToo()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(435));
+        long second = t0 - 75 * Ms;
+        // A match above the first file, at t0; one between the two; one under the second.
+        var top   = One(service, "match", t0 + 5 * Ms);
+        var mid   = One(service, "match", t0 - 50 * Ms);
+        var under = One(service, "match", t0 - 100 * Ms);
+        McpTraceTesting.Write(host, top, mid, under);
+        host.Engine.Fault(service, t0, permanent: false);
+        host.Engine.Before(service, page: 2, _ =>
+        {
+            host.Engine.Fault(service, second, permanent: false);
+            host.Engine.Before(service, page: 4, _ => host.Engine.Fault(service, long.MinValue, permanent: false));
+        });
+
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "two files shut just then, one under the other", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var (answer, error) = await McpTraceTesting.Call(client, "traces_search", Around(t0, ("filter", "{ name = \"match\" }")));
+        Assert.False(error, answer);
+        Assert.Equal([top.Trace.ToString(), mid.Trace.ToString(), under.Trace.ToString()], Refs(answer));
+        Assert.DoesNotContain("note:", answer);
+        Assert.EndsWith("\nend of results\n", answer);
+        // The window's top, held by the first file; the page at it, held again; that page asked
+        // again, held by the second; the page at the second, held again; that page asked again,
+        // which reads the window out.
+        var asked = host.Engine.AskedFor(service);
+        Assert.Equal([500, 500, 500, 500, 500], asked.Select(static a => a.Limit));
+        Assert.Equal(
+            [SpanScanStop.Fault, SpanScanStop.Fault, SpanScanStop.Fault, SpanScanStop.Fault, SpanScanStop.None],
+            asked.Select(static a => a.StoppedBy));
+        Assert.Equal([t0, t0, second, second, long.MinValue], asked.Select(static a => a.Floor));
+    }
+
     [Fact]
     public async Task AStoredFileThatCannotBeReadAtAll_HoldsNoFloor_TheSearchReadsOnUnderIt_AndSaysAPartIsMissing()
     {
@@ -1432,26 +1736,29 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(270));
-        // A row a call; pages that hand over 100 matching spans each, and ask their filter about
-        // 150 spans at most; 300 spans that do not match lie under every match. The first call's
-        // page hands over X's 96 children, J's root, X's root, I's root and J's child at 430, and
-        // stops at I's child: it meets I by its root and puts I before J, met by its child at 430;
-        // it sends X, and stops there, its cursor at X.
-        //   The next call's page, asked up to 501, is under X's children, and reads deeper, into the
-        // spans that do not match, where its budget stops it: it meets I by its child and puts I
-        // after J — no row before J now starts under the cursor,
+        // A row a call; pages that hand over 100 matching spans each. The first call's page hands
+        // over X's 96 children, J's root, X's root, I's root and J's child at 430, and stops at I's
+        // child: it meets I by its root and puts I before J, met by its child at 430; it sends X,
+        // and stops there, its cursor at X.
+        //   The next call's page, asked up to 501, is under X's children, and reads deeper, down to
+        // a stored file it cannot read just then, at 300, which holds its floor: it meets I by its
+        // child and puts I after J — no row before J now starts under the cursor,
         // and J's read, one of the two spans the page met, places it at 500.5, above where the page
         // met it. Placed no higher than the rows before it, J stands at X's instant with a higher
         // id: at the cursor, as if the call before had sent it. Whether it did, the search cannot
         // tell — the read that would say left a span out. Sent, it would stand at the cursor, which
         // does not move up: a call that sends one row would send it again, and hand on the same
         // cursor, for ever. It is named instead, as a trace a stored file kept from its read, with
-        // what reads it; the page sends I, and hands on a cursor under it; every later answer says
-        // an earlier one named traces; none says a part was passed over.
+        // what reads it; the page sends I, and hands on a cursor under it. The file reads again for
+        // the call after; every later answer says an earlier one named traces; none says a part was
+        // passed over.
         var (x, j, i) = WriteXJI(service, t0);
-        McpTraceTesting.Write(host, Noise(service, t0 + 300 * Ms, 300, Ms / 10));
         host.Engine.Shrink(service, 5);
-        host.Engine.Budget(service, 150);
+        host.Engine.Before(service, page: 1, _ =>
+        {
+            host.Engine.Fault(service, t0 + 300 * Ms, permanent: false);
+            host.Engine.Before(service, page: 2, _ => host.Engine.Fault(service, long.MinValue, permanent: false));
+        });
 
         var (_, key) = await McpTraceTesting.ProfileAsync(admin, "at the cursor by a short read", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
@@ -2260,7 +2567,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             string.Join('.', parts[..7]),                      // as the release before this one gave it: no print
             string.Join('.', parts[..5]),                      // cut short
             cursor + ".0",                                     // a part too many
-            With(2, "8"),                                      // flags no answer sets
+            With(2, "16"),                                     // flags no answer sets
             With(2, "-1"),
             With(3, new string('g', 32)),                      // not a trace id
             With(3, a.Trace.ToString()[..31]),
