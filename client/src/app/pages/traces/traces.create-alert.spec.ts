@@ -11,7 +11,7 @@ import { AuthService } from '../../core/services/auth.service';
 /**
  * The Traces page's Alert button hands the rule editor the search on screen: in TraceQL mode the
  * query as typed, in Filter mode its fields spelled as TraceQL — with the mode, the span name, which
- * the bar matched as a part of a name and TraceQL compares whole, and the fields TraceQL cannot spell.
+ * the bar matched as a part of a name and TraceQL compares whole, and the fields the query leaves out.
  */
 
 class NoopResizeObserver {
@@ -82,6 +82,49 @@ describe('the Traces page\'s Alert button', () => {
     fixture.detectChanges();
     (el.querySelector('.btn-alert') as HTMLButtonElement).click();
     expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: '{ status = error }', inexact: null, dropped: 'service,name' } }]);
+  });
+
+  // TEMPORARY, as the spelling of a duration is (traceqlFromFilters): the list applies "at most 0" and a
+  // part of a millisecond (D7), which the hand-over does not write yet. The query is wider than the
+  // search by such a bound — it is named, and the editor says so.
+  it('names a duration bound it cannot carry over yet, which the query leaves out', () => {
+    for (const [min, max, q, dropped] of [
+      [null, 0.5, '{ service = "checkout" }', 'max'],
+      [null, 0,   '{ service = "checkout" }', 'max'],
+      [0.5,  null, '{ service = "checkout" }', 'min'],
+      [200,  0.5, '{ service = "checkout" && duration >= 200ms }', 'max'],
+      [0.5,  0,   '{ service = "checkout" }', 'min,max'],
+    ] as const) {
+      const { fixture, c, el, toEditor } = boot(true);
+      c.filterService = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      fixture.detectChanges();
+      (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+      expect({ min, max, sent: toEditor() })
+        .toEqual({ min, max, sent: [{ queryParams: { from: 'traces', mode: 'filter', q, inexact: null, dropped } }] });
+      TestBed.resetTestingModule();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('carries whole milliseconds over, and leaves out a minimum of 0 without a word: it bounds nothing', () => {
+    for (const [min, max, q] of [
+      [0,   null, '{ service = "checkout" }'],
+      [0,   900,  '{ service = "checkout" && duration <= 900ms }'],
+      [250, 1000, '{ service = "checkout" && duration >= 250ms && duration <= 1000ms }'],
+    ] as const) {
+      const { fixture, c, el, toEditor } = boot(true);
+      c.filterService = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      fixture.detectChanges();
+      (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+      expect({ min, max, sent: toEditor() })
+        .toEqual({ min, max, sent: [{ queryParams: { from: 'traces', mode: 'filter', q, inexact: null, dropped: null } }] });
+      TestBed.resetTestingModule();
+      vi.restoreAllMocks();
+    }
   });
 
   it('hands over a TraceQL search as typed', () => {

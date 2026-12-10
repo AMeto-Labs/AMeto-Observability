@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Ameto.Core;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 
@@ -65,6 +66,21 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + durationsNanos.Length + 1000);
         return $"from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}";
     }
+
+    /// <summary>A span under the root <see cref="WriteRootSpan"/> gives <paramref name="trace"/>: a child, its id the trace's plus 10 000.</summary>
+    private void WriteChildSpan(ulong trace, long startNano, long durationNanos)
+        => _traces.WriteSpan(new SpanIngestItem
+        {
+            TraceId           = new TraceId(0, trace),
+            SpanId            = new SpanId(trace + 10_000),
+            ParentSpanId      = new SpanId(trace),
+            StartTimeUnixNano = startNano,
+            DurationNanos     = durationNanos,
+            Name              = "SELECT orders",
+            ServiceName       = "duration-bounds",
+            Kind              = SpanKind.Client,
+            Status            = SpanStatusCode.Ok,
+        });
 
     private static ulong Id(int slot, int k) => (ulong)(slot * 100 + k);
 
@@ -141,6 +157,67 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         await AssertListsAsync($"minDurationMs=%201.5%09&{window}", Ids(4, 1));
     }
 
+    /// <summary>
+    /// A row without its root lasts 0 as the list reads it, so "at most 0 ms" lists it, and a minimum
+    /// above 0 does not. The root has not arrived yet — a span is written when it ends, and a root ends
+    /// last — or it began before <c>from</c>, and the list, reading a window's spans by their start, did
+    /// not read it. Pinned as docs/API.md says it; issue #210 is to let an unknown duration pass no bound.
+    /// </summary>
+    [Fact]
+    public async Task A_row_without_its_root_lasts_0_under_the_bounds()
+    {
+        long baseNano = BaseOf(6);
+        WriteChildSpan(Id(6, 0), baseNano, 2 * Ms);                     // its root not arrived
+        WriteRootSpan(Id(6, 1), baseNano - 5_000 * Ms, 10_000 * Ms);    // its root 4 s before the window,
+        WriteChildSpan(Id(6, 1), baseNano + Ms, 2 * Ms);                 // its child inside it
+        WriteRootSpan(Id(6, 2), baseNano + 2 * Ms, 3 * Ms);             // a whole trace of 3 ms
+
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000);
+        var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000);
+        string window = $"from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}";
+
+        await AssertListsAsync($"maxDurationMs=0&{window}", Ids(6, 0, 1));
+        await AssertListsAsync($"minDurationMs=0.000001&{window}", Ids(6, 2));
+    }
+
+    /// <summary>
+    /// A CLOSED STORE AND A BOUND IT CANNOT APPLY — which is said first. The REST list reads its filter
+    /// before the store, which it asks only after its read (TraceStoreGate): the bound's 400 comes
+    /// first, and a filter it can apply meets the store's 503. The stream asks the store before it
+    /// opens: its 503 comes before any frame, the bound's query-error included. Pinned as they are.
+    /// </summary>
+    [Fact]
+    public async Task A_closed_store_is_said_after_the_list_s_refusal_and_before_the_stream_s()
+    {
+        using var factory = new AmetoWebAppFactory();
+        var client = factory.CreateClient();
+        var engine = factory.Services.GetRequiredService<TraceStorageEngine>();
+        await engine.ColdLoadCompleted.WaitAsync(TimeSpan.FromSeconds(60));
+        await engine.DisposeAsync();   // the store closes; the host is not stopping
+        Assert.Equal(QueryAvailability.Closed, engine.Availability);
+
+        using (var refused = await client.GetAsync("/api/traces?minDurationMs=abc"))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            Assert.Equal("minDurationMs \"abc\" is not a number of milliseconds: write it as 250, 0.5 or 1e-3",
+                         await refused.Content.ReadAsStringAsync());
+        }
+        using (var closed = await client.GetAsync("/api/traces?minDurationMs=1"))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, closed.StatusCode);
+            Assert.Contains("trace store has shut down", await closed.Content.ReadAsStringAsync());
+        }
+        using (var stream = await client.GetAsync("/api/traces/stream?minDurationMs=abc&max=10", HttpCompletionOption.ResponseHeadersRead))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, stream.StatusCode);
+            Assert.NotEqual("text/event-stream", stream.Content.Headers.ContentType?.MediaType);
+            string body = await stream.Content.ReadAsStringAsync();
+            Assert.Contains("trace store has shut down", body);
+            Assert.DoesNotContain("query-error", body);
+            Assert.DoesNotContain("minDurationMs", body);
+        }
+    }
+
     /// <summary>The three status names are read in any case, as before.</summary>
     [Fact]
     public async Task A_status_is_read_in_any_case()
@@ -177,10 +254,11 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
           "No span lasts at least 0.000002 ms and at most 0.0000015 ms: minDurationMs is above maxDurationMs" },
         // 1.3 ns to 1.7 ns: no whole nanosecond lies in it
         { "minDurationMs=0.0000013&maxDurationMs=0.0000017",
-          "No span lasts at least 0.0000013 ms and at most 0.0000017 ms: both fall inside one nanosecond, and a span lasts a whole number of nanoseconds" },
+          "No span lasts at least 0.0000013 ms and at most 0.0000017 ms: minDurationMs and maxDurationMs both fall inside one nanosecond, and a span lasts a whole number of nanoseconds" },
         { "status=Eror", "status \"Eror\" is none of Unset, Ok and Error" },
         // Enum.TryParse read a number as the status it numbers, and "Ok, Error" as one no span has
         { "status=2",    "status \"2\" is none of Unset, Ok and Error" },
+        { "status=Ok,%20Error", "status \"Ok, Error\" is none of Unset, Ok and Error" },
     };
 
     [Theory]

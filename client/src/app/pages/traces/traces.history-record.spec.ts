@@ -92,6 +92,34 @@ describe('traces filter bar — what a search records in the history', () => {
     }
   });
 
+  // The list refuses a minimum above the maximum, and a bound above the longest a span can last —
+  // 9223372036854.775807 ms, long.MaxValue nanoseconds (D7). Recorded, such a search would replay as
+  // an empty list, not as the refusal. A minimum equal to the maximum, or a bound at the longest, is
+  // a search like any other.
+  it('records nothing for a search the list refuses: a minimum above the maximum, a bound above the longest', () => {
+    for (const [min, max] of [[5, 2], [1e20, null], [null, 9_223_372_036_855]] as const) {
+      const c = boot();
+      c.filterService       = 'checkout';
+      c.filterMinDurationMs = min;
+      c.filterMaxDurationMs = max;
+      c.applyFilters();
+      expect({ min, max, recorded }).toEqual({ min, max, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+
+    let c = boot();
+    c.filterMinDurationMs = 5;
+    c.filterMaxDurationMs = 5;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ duration >= 5ms && duration <= 5ms }']);
+    TestBed.resetTestingModule();
+
+    c = boot();
+    c.filterMaxDurationMs = 9_223_372_036_854;
+    c.applyFilters();
+    expect(recorded.map(r => r.query)).toEqual(['{ duration <= 9223372036854ms }']);
+  });
+
   it('leaves out a minimum of 0, and spells a whole number above 0', () => {
     let c = boot();
     c.filterService       = 'checkout';

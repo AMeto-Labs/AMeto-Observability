@@ -181,10 +181,9 @@
                 <span>The Traces page's filter lists traces — by their root span's name, duration and HTTP code, and by a service or
                   an error on any of their spans. This rule counts spans, each of which meets every condition on its own.</span></p>
             }
-            @if (droppedFields().length) {
+            @if (droppedNote(); as note) {
               <p class="field-msg warn dropped" role="note"><lucide-icon name="triangle-alert" [size]="12" />
-                <span>The Traces filter's {{ droppedFields().join(' and ') }} cannot be written as a TraceQL string, so this filter leaves
-                  {{ droppedFields().length > 1 ? 'them' : 'it' }} out: the rule reads more than the page searched for.</span></p>
+                <span>{{ note }}</span></p>
             }
             @if (inexactNote(); as x) {
               <p class="field-msg warn inexact" role="note"><lucide-icon name="triangle-alert" [size]="12" />

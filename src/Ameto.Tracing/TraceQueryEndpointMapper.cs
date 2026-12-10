@@ -1308,7 +1308,7 @@ public static class TraceQueryEndpointMapper
             // the greater, there is nothing to say about their order that the clause does not.
             string why = minAtMost > maxAtMost || minAtLeast > maxAtLeast
                 ? "minDurationMs is above maxDurationMs"
-                : "both fall inside one nanosecond, and a span lasts a whole number of nanoseconds";
+                : "minDurationMs and maxDurationMs both fall inside one nanosecond, and a span lasts a whole number of nanoseconds";
             refusal = $"No span lasts at least {minText} ms and at most {maxText} ms: {why}";
             return false;
         }

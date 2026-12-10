@@ -65,7 +65,10 @@ export interface TraceFilterFields {
   name: string;
   /** 'Ok' or 'Error'; '' for any. */
   status: string;
-  /** As the bar holds them; the search uses a whole number of milliseconds above 0, and ignores any other. */
+  /**
+   * As the bar holds them, in milliseconds, both ends included. The search applies any bound it is
+   * sent — 0 and a part of a millisecond as well — and refuses a negative one (D7).
+   */
   minMs: number | null;
   maxMs: number | null;
   /** A code ('500') or a class ('5xx'); '' for any. */
@@ -81,18 +84,23 @@ export interface TraceQLFromFilters {
    */
   inexactName: string | null;
   /**
-   * The fields the search had that TraceQL cannot spell — a service or a name no quote can hold —
-   * and the query leaves out: it is wider than the search by them.
+   * The fields the search had that the query leaves out, so that it is wider than the search by
+   * them: a service or a name no quote can hold, and a duration bound this spelling does not carry
+   * yet — <code>'min'</code>, <code>'max'</code>; see traceqlFromFilters.
    */
-  dropped: ('service' | 'name')[];
+  dropped: ('service' | 'name' | 'min' | 'max')[];
 }
 
 /**
  * The Filter mode's fields as TraceQL, in the bar's order: the service and the status as they are,
  * the durations inclusive, an HTTP class as the range of codes it stands for, the name as
- * <code>name = "…"</code> — returned in <code>inexactName</code>. A duration goes over as the
- * search uses it, a whole number of milliseconds above 0; the search ignores any other, and so
- * does the query. '' when no field is set.
+ * <code>name = "…"</code> — returned in <code>inexactName</code>. '' when no field is set.
+ *
+ * <p>A duration bound goes over as a whole number of milliseconds above 0, and a minimum of 0 is
+ * left out: it bounds nothing. TEMPORARY, until the alerts' hand-over spells a duration of any
+ * kind: the search applies "at most 0" and a part of a millisecond as well (D7), and refuses a
+ * negative bound, and this spelling writes none of them — each is left out of the query, which is
+ * then wider than the search, and named in <code>dropped</code>, for the editor to say so.</p>
  *
  * <p>Each field in TraceQL's words — not the page's set. The page lists TRACES: by their root
  * span's name, duration and HTTP code, and by a service or an error on any of their spans. The
@@ -114,17 +122,18 @@ export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
     const condition = nameCondition(name);
     if (condition) { parts.push(condition); inexactName = name; } else dropped.push('name');
   }
-  if (searchedMs(f.minMs)) parts.push(`duration >= ${f.minMs}ms`);
-  if (searchedMs(f.maxMs)) parts.push(`duration <= ${f.maxMs}ms`);
+  // A bound as a condition, or left out — and named but for a minimum of 0 (TEMPORARY, see above).
+  const bound = (ms: number | null, end: 'min' | 'max', op: '>=' | '<=') => {
+    if (ms == null || (end === 'min' && ms === 0)) return;
+    if (Number.isInteger(ms) && ms > 0) parts.push(`duration ${op} ${ms}ms`);
+    else dropped.push(end);
+  };
+  bound(f.minMs, 'min', '>=');
+  bound(f.maxMs, 'max', '<=');
   const http = f.http.trim();
   const cls = /^([1-5])xx$/i.exec(http);
   if (cls) parts.push(`.http.status_code >= ${cls[1]}00 && .http.status_code < ${+cls[1] + 1}00`);
   else if (/^\d+$/.test(http)) parts.push(`.http.status_code = ${http}`);
 
   return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', inexactName, dropped };
-}
-
-/** A duration bound the page's search uses: a whole number of milliseconds above 0 — any other it ignores. */
-function searchedMs(ms: number | null): boolean {
-  return ms != null && Number.isInteger(ms) && ms > 0;
 }

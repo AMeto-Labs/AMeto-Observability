@@ -1,6 +1,6 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { Router, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
 import { NEVER, Observable, Subscriber, of } from 'rxjs';
 import { TracesComponent } from './traces';
@@ -28,7 +28,7 @@ describe('the Traces page\'s duration bounds', () => {
   let asked: (SpanQueryParams & { max?: number })[];
   let open: Subscriber<StreamFrame<TraceRowDto>>[];
 
-  async function boot() {
+  async function boot(url?: string) {
     asked = [];
     open  = [];
     const api: Partial<ApiService> = {
@@ -54,6 +54,8 @@ describe('the Traces page\'s duration bounds', () => {
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
       ],
     });
+    // The page reads its fields off the root route's address as it starts.
+    if (url) await TestBed.inject(Router).navigateByUrl(url);
     const fixture = TestBed.createComponent(TracesComponent);
     fixture.detectChanges();
     await fixture.whenStable();
@@ -75,6 +77,23 @@ describe('the Traces page\'s duration bounds', () => {
     c.filterMaxDurationMs = 0.5;
     c.applyFilters();
     expect(asked.at(-1)).toMatchObject({ minDurationMs: 0, maxDurationMs: 0.5 });
+  });
+
+  /**
+   * A Min or Max ms off the page's address is the number it spells, or no bound. A blank one — `%20`,
+   * and `+`, which an address reads as a space — used to read as 0, "at most 0 ms", and text as NaN,
+   * which went to the server and back into the address.
+   */
+  it('reads a bound off its address as the number it spells, or none', async () => {
+    for (const [raw, ms] of [['abc', null], ['%20', null], ['+', null], ['%2B', null], ['Infinity', null],
+                             ['0', 0], ['0.5', 0.5], ['1e-7', 1e-7]] as const) {
+      const fixture = await boot(`/?min=${raw}&max=${raw}`);
+      const c = fixture.componentInstance as any;
+      const sent = asked.at(-1);
+      expect({ raw, fields: [c.filterMinDurationMs, c.filterMaxDurationMs], sent: [sent?.minDurationMs ?? null, sent?.maxDurationMs ?? null] })
+        .toEqual({ raw, fields: [ms, ms], sent: [ms, ms] });
+      TestBed.resetTestingModule();
+    }
   });
 
   it('shows the server\'s refusal of a minimum above the maximum in the banner', async () => {
