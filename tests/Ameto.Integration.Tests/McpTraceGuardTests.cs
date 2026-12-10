@@ -127,4 +127,129 @@ public sealed class McpTraceGuardTests
             Assert.False(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(TraceQLParser.Parse(seen), two, null), two), seen);
         Assert.False(TraceGuard.AsksForAnUnseenService(TraceGuard.Compose(filter, all, null), all));
     }
+
+    // ── Regular expressions and the root test ─────────────────────────────────
+
+    private static readonly McpProfile Every   = new() { Id = "e", Name = "every", KeyHash = "k" };
+    private static readonly McpProfile Limited = new() { Id = "l", Name = "limited", KeyHash = "k", Services = ["checkout"] };
+
+    private static readonly McpMaskRule HideUser =
+        new() { Id = "u", Field = "user.id", Action = MaskAction.Hash, Signals = McpSignals.Traces };
+    private static readonly McpMaskRule HideName =
+        new() { Id = "n", Field = McpMaskRule.SpanName, Action = MaskAction.Hash, Signals = McpSignals.Traces };
+
+    /// <summary>A filter as the AI writes it, judged under <paramref name="rules"/> for <paramref name="profile"/>.</summary>
+    private static TraceGuard.Prepared Judge(string filter, McpProfile profile, params McpMaskRule[] rules)
+    {
+        var vault  = new TokenVault();
+        var policy = new MaskingPolicy(McpMaskingMode.Standard, rules, MaskDetectors.None, new byte[32], vault, McpSignals.Traces);
+        return TraceGuard.Prepare(filter, policy, vault, profile, service: null);
+    }
+
+    [Fact]
+    public void APattern_IsJudgedAsAComparisonOfOrderIs()
+    {
+        foreach (var profile in new[] { Every, Limited })
+        {
+            // Over a hidden value =~ and !~ find it a few questions at a time: refused where an
+            // order is — on an attribute a rule hides, on the name under a rule on @name — wherever
+            // in the tree the pattern stands.
+            foreach (string filter in (string[])
+            [
+                "{ .user.id =~ \"u-1.*\" }",
+                "{ .user.id !~ \"u-1.*\" }",
+                "{ status = error || !(.user.id =~ \"u-[0-9]+\") }",
+                "{ name =~ \"GET .*\" }",
+                "{ kind = server && name !~ \"GET .*\" }",
+            ])
+            {
+                var refused = Judge(filter, profile, HideUser, HideName);
+                Assert.Null(refused.Predicate);
+                Assert.Equal(RefusalKind.Masking, refused.Kind);
+                Assert.Matches(@"^(\.user\.id|name) is hidden: a filter may only test it with = or !=", refused.Error);
+            }
+
+            // A value no rule hides is matched, as it may be ordered: an open attribute, the
+            // service, the name with no rule on @name — and a hidden attribute still takes =.
+            foreach (string filter in (string[])
+            [
+                "{ .http.route =~ \"/pay/.*\" }",
+                "{ .http.route !~ \"/pay/.*\" && .user.id = \"u-1\" }",
+                "{ service =~ \"check.*\" }",
+            ])
+                Assert.True(Judge(filter, profile, HideUser, HideName).Predicate is not null, filter);
+            Assert.NotNull(Judge("{ name =~ \"GET .*\" }", profile, HideUser).Predicate);
+        }
+
+        // A rule that hides the attribute only in a service the profile does not read leaves it
+        // open to that profile; a profile of every service reads that service too.
+        var billingOnly = HideUser with { Services = ["billing"] };
+        Assert.NotNull(Judge("{ .user.id =~ \"u-1.*\" }", Limited, billingOnly).Predicate);
+        Assert.Equal(RefusalKind.Masking, Judge("{ .user.id =~ \"u-1.*\" }", Every, billingOnly).Kind);
+    }
+
+    [Fact]
+    public void ATokenSpelledInAPattern_IsRefused_ForThePatternWouldMatchTheTokensOwnText()
+    {
+        foreach (string pattern in (string[])["h:91c0e2aa5d17.*", "(H:91C0E2AA5D17)?x", ":x|h:91c0e2aa5d17", "x|h:91c0e2aa5d17"])
+        {
+            var refused = Judge($"{{ .http.route =~ \"{pattern}\" }}", Every);
+            Assert.Null(refused.Predicate);
+            Assert.Equal(RefusalKind.Masking, refused.Kind);
+            Assert.StartsWith($"\"{pattern}\" holds a token for a hidden value", refused.Error);
+        }
+
+        // Not a token: eleven digits, at the end or before a dot; a letter past f; no h before the colon.
+        foreach (string pattern in (string[])["x|h:91c0e2aa5d1", "h:91c0e2aa5d1.x", "h:91c0e2aa5d1g.*", "k:91c0e2aa5d17.*", "h:.*"])
+            Assert.True(Judge($"{{ .http.route =~ \"{pattern}\" }}", Every).Predicate is not null, pattern);
+    }
+
+    [Fact]
+    public void TheRootTest_IsForAProfileOfEveryService()
+    {
+        // To a profile limited to services, a span whose parent it does not see is no root either:
+        // the test would tell of that caller, which traces_get and traces_overview keep from it.
+        foreach (string filter in (string[])
+        [
+            "{ nestedSetParent < 0 }",
+            "{ nestedSetParent >= 0 && status = error }",
+            "{ kind = server || !(nestedSetParent < 0) }",
+        ])
+        {
+            Assert.True(Judge(filter, Every).Predicate is not null, filter);
+            var refused = Judge(filter, Limited);
+            Assert.Null(refused.Predicate);
+            Assert.Equal(RefusalKind.Scope, refused.Kind);
+            Assert.StartsWith("nestedSetParent is not available to a profile limited to services", refused.Error);
+        }
+    }
+
+    [Fact]
+    public void NoScopeHoldsAPattern_SoAFilterTheEngineStoppedIsToldInTheEnginesWords()
+    {
+        // The engine's words for a pattern that ran too long name it, and a pattern of the scope
+        // would be the profile's, not the AI's to be shown. The scope is equalities of services.
+        string[] thousand = [.. Enumerable.Range(0, 1000).Select(static i => "svc-" + i)];
+        foreach (var profile in new[] { Every, Limited, Limited with { Services = ["a", "b", "c"] }, Limited with { Services = thousand } })
+            Assert.False(TraceGuard.ScopeHoldsPattern(profile), string.Join(", ", profile.Services.Take(3)));
+
+        // A pattern is found wherever it stands under the connectives.
+        var pattern = new RegexPredicate(RegexTarget.Name, null, "GET .*", negated: false);
+        var known   = new StatusPredicate(TraceQLOp.Eq, SpanStatusCode.Error);
+        Assert.True(TraceGuard.HoldsPattern(pattern));
+        Assert.True(TraceGuard.HoldsPattern(new OrPredicate(pattern, known)));
+        Assert.True(TraceGuard.HoldsPattern(new AndPredicate(known, new OrPredicate(known, new NotPredicate(pattern)))));
+        Assert.False(TraceGuard.HoldsPattern(new AndPredicate(known, new NotPredicate(new OrPredicate(known, TruePredicate.Instance)))));
+
+        // The engine's words when every pattern that ran is the AI's; general ones, naming none,
+        // should the scope ever hold one.
+        const string Words = "The regular expression \"(a.{0,9}){9}\" ran longer than 250 ms on one value of 99 characters, " +
+                             "and the query was stopped. Write it without them";
+        var stopped = new TraceQLException(Words);
+        Assert.Equal("The filter could not be run to its end: " + Words + ".", TraceTools.Stopped(stopped, scopeHoldsPattern: false));
+        string general = TraceTools.Stopped(stopped, scopeHoldsPattern: true);
+        Assert.StartsWith("The filter could not be run to its end: a regular expression ran longer than the server allows", general);
+        Assert.DoesNotContain("(a.{0,9}){9}", general);
+        Assert.DoesNotContain("99 characters", general);
+    }
 }

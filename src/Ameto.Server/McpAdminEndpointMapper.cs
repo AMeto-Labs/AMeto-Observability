@@ -1095,6 +1095,14 @@ internal static class McpAdminEndpointMapper
                 }
         }
         catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
+        catch (TraceQLException e)
+        {
+            // A query that parsed and could not be run to its end — a regular expression past its
+            // clock on one value, or a page's matches past their budget: the query's fault, said at
+            // the query as a parse error is, in the engine's words. The admin wrote the query, and
+            // the profile's scope joined to it holds no pattern (TraceGuard.ScopeHoldsPattern).
+            return Invalid($"TraceQL error: {e.Message}", "query");
+        }
         // A store that shut down while it was read answers empty: "not found" would be untrue.
         if (traces.Availability == QueryAvailability.Closed) return TraceStoreClosed();
 

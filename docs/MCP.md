@@ -254,12 +254,27 @@ the trace's events when the profile is offered that tool.
 
 **Filters** are TraceQL in braces, as on the Traces page, and one span must meet the whole filter:
 `{ status = error }`, `{ .http.route = "/pay" && duration > 500ms }`,
-`{ service = "checkout" && .http.response.status_code >= 500 }`, `{ kind = server && .db.system != nil }`.
+`{ service = "checkout" && .http.response.status_code >= 500 }`, `{ kind = server && .db.system != nil }`,
+`{ name =~ "GET /orders/.*" }`.
 An attribute is written with a leading dot and without a `span.` or `resource.` prefix; strings
-are in double quotes and compared without regard to case; `=~` is read as `=`, and there is no
-regular expression or substring match. A filter is at most 4 000 characters. A filter may compare
-attributes, `name`, `service`, `kind`, `status` and `duration`; a kind of condition the guard does
-not know is refused by name (see [What a filter may ask about a hidden field](#what-a-filter-may-ask-about-a-hidden-field)).
+are in double quotes and compared without regard to case. `=~` and `!~` take a regular expression
+on `name`, `service` or an attribute, anchored at both ends and blind to case, as on the Traces
+page ([API](API.md#traces)); a string with none of `\ . * + ? | ( ) [ ] { } ^ $` is compared as
+`=` and `!=` compare it, and there is no other substring match. `nestedSetParent < 0` asks for
+root spans and `nestedSetParent >= 0` for the others, to a profile that sees every service. A
+filter is at most 4 000 characters. A filter may compare attributes, `name`, `service`, `kind`,
+`status` and `duration`; a kind of condition the guard does not know is refused by name (see
+[What a filter may ask about a hidden field](#what-a-filter-may-ask-about-a-hidden-field)).
+
+**A pattern that runs too long stops the call.** A regular expression that runs longer than
+250 ms on one value, or one page's matches that run longer than 5 s all together, end a search as
+they end a query on the Traces page: the call is refused (`RefusalKind` `input`, recorded as
+`Refused`, never as `Failed`, and not logged as a server error) in the engine's words, which name
+the slowest pattern and say what to change. The patterns that run are the AI's own: the profile's
+services are joined to the filter as equalities — should they ever hold a pattern, the refusal
+would say so in general words rather than name one the profile is not shown. A pattern slow on
+every value yet inside both clocks runs until the call's time budget, and the call ends as any
+other out of time does (`Timed out`): a trace whose read the budget cut is not sent.
 
 **A profile limited to services is shown and counted by its own spans alone.** The scope is
 part of the question, not a cut of the answer: a trace is found by a span of a service the profile
@@ -851,10 +866,18 @@ traces hides it. `.http.status_code` and `.http.response.status_code` are read b
 one column
 the span's status code was copied to from whichever of the two the span carried, so a comparison
 of order with either is refused when a rule hides either. `duration`, `status`, `kind` and
-`service` are built-in parts of a span that no rule hides. The filter is judged as a tree, after
-it is parsed; a kind of condition the guard has not been taught is refused, not passed through.
-The profile's services are then joined to the tree with `&&`, so the engine is asked only about
-the spans the profile sees.
+`service` are built-in parts of a span that no rule hides. A regular expression (`=~`, `!~`) is
+judged as a comparison of order is — over a hidden value it would find it a few questions at a
+time —: refused on an attribute a rule hides in a service the profile reads, and on `name` under
+a rule on `@name`; on a value no rule hides it is allowed, as an order is, and as `like` is in a
+log filter. A token never stands in a pattern: the engine would match the token's own text, never
+the value it stands for. `.http.status_code =~ …` reads the attribute of that name as it was sent,
+not the column, and is judged as that attribute. `nestedSetParent` is refused to a profile limited
+to services: a span whose parent is of a service the profile does not see is no root, and the test
+would tell of that caller, which `traces_get` and `traces_overview` keep from it. The filter is
+judged as a tree, after it is parsed; a kind of condition the guard has not been taught is refused,
+not passed through. The profile's services are then joined to the tree with `&&`, so the engine is
+asked only about the spans the profile sees.
 
 ### Aggregates
 
@@ -1048,5 +1071,5 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `POST /api/mcp/tools`, `PUT /api/mcp/tools/{id}`, `DELETE /api/mcp/tools/{id}` | A [published tool](#published-tools). A definition that cannot work is a `400` with `error` and the `field` it is about. |
 | `POST /api/mcp/tools/test` | `{ tool, profileId, arguments, id? }` → `{ text, isError, status, filter, events, masked, maskedBy, tokens, elapsedMs, definition }`, `maskedBy` in the three groups of the record of calls. Saves nothing. |
 | `GET /api/mcp/tools/usage` | Calls over the last `days` (7 by default), from the record of calls: `builtIn` by the built-in tool's name, `published` by the published tool's id, and `calls` by name alone, as an earlier build counted them — for a name a published tool and a built-in one share, both together. A call to a name no tool had (`ToolId` `none`) is counted in `calls` alone, whatever tool has the name since. A record an earlier build wrote, which has no `ToolId`, counts for the built-in tool of its name if that build had one — a log tool — and else for the published tool that has its name now, one saved under a name a built-in tool took later included, while it keeps that name; when no published tool has the name now — renamed or deleted since —, the record is counted in `calls` alone. `partial` when the read stopped early. |
-| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a millisecond that holds more spans than the largest page reads, or a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. With a `profileId`, only an event of a service the profile reads, as for a span. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, startTimeUnixNano, durationNanos, kind, status, name, attributes, masked }`: the four after `service` as the traces API gives them, which no rule changes; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, a `503` when the trace store has shut down. |
+| `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a millisecond that holds more spans than the largest page reads, or a stored file that would not read) stopped the search or the read before its end, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. With a `profileId`, only an event of a service the profile reads, as for a span. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, startTimeUnixNano, durationNanos, kind, status, name, attributes, masked }`: the four after `service` as the traces API gives them, which no rule changes; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, and one with `field` `query` when the query does not parse (`Invalid TraceQL: …`) or could not be run to its end — a regular expression in it ran longer than 250 ms on one value, or a page's matches longer than 5 s all together (`TraceQL error: …`, in the engine's words, which name the pattern); a `503` when the trace store has shut down. |
 | `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them, and which tool of its name it was to: `toolId`, a published tool's id, and `builtIn`, true for a built-in tool — `toolId` null and `builtIn` false on a call to a name no tool had, both null on a record an earlier build wrote. |

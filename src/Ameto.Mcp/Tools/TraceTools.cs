@@ -66,14 +66,44 @@ internal sealed class TraceTools
     /// <summary>The trace store's state: closed once it has shut down, loading while it reads what it holds on disk.</summary>
     public QueryAvailability Availability => _traces?.Availability ?? QueryAvailability.Closed;
 
-    public Task<ToolResult> RunAsync(string tool, ToolCall call, CancellationToken ct) => tool switch
+    /// <summary>
+    /// Runs <paramref name="tool"/>. A filter the engine could not run to its end — a regular
+    /// expression past its clock on one value, or a query's matches past their budget
+    /// (<see cref="TraceQLMatchBudget"/>), wherever the tool evaluates it — is the filter's own fault,
+    /// refused as a filter that does not parse is: an error for the AI, recorded as refused, and no
+    /// failure of the server's to log (<see cref="Stopped"/>).
+    /// </summary>
+    public async Task<ToolResult> RunAsync(string tool, ToolCall call, CancellationToken ct)
     {
-        BuiltInTools.TracesOverview => OverviewAsync(call, ct),
-        BuiltInTools.TracesSearch   => SearchAsync(call, ct),
-        BuiltInTools.TracesGet      => GetAsync(call, ct),
-        BuiltInTools.TracesFields   => FieldsAsync(call, ct),
-        _                           => Task.FromResult(ToolResult.Refused(RefusalKind.Input, $"There is no tool named '{tool}'.")),
-    };
+        try
+        {
+            return await (tool switch
+            {
+                BuiltInTools.TracesOverview => OverviewAsync(call, ct),
+                BuiltInTools.TracesSearch   => SearchAsync(call, ct),
+                BuiltInTools.TracesGet      => GetAsync(call, ct),
+                BuiltInTools.TracesFields   => FieldsAsync(call, ct),
+                _                           => Task.FromResult(ToolResult.Refused(RefusalKind.Input, $"There is no tool named '{tool}'.")),
+            }).ConfigureAwait(false);
+        }
+        catch (TraceQLException e)
+        {
+            return ToolResult.Refused(RefusalKind.Input, Stopped(e, TraceGuard.ScopeHoldsPattern(call.Profile)), call.Str("filter"));
+        }
+    }
+
+    /// <summary>
+    /// The words of a refusal for a filter the engine stopped. The engine's own, which name the
+    /// slowest pattern and say what to change, when every pattern that ran was the AI's; in general
+    /// words when the profile's scope holds one (<see cref="TraceGuard.ScopeHoldsPattern"/>), since
+    /// the pattern named may then be the scope's, which the profile is not shown.
+    /// </summary>
+    internal static string Stopped(TraceQLException e, bool scopeHoldsPattern) =>
+        "The filter could not be run to its end: " + (scopeHoldsPattern
+            ? "a regular expression ran longer than the server allows, and the search was stopped. Write the filter's patterns " +
+              "without a counted repetition after .* or inside another one, or narrow it with conditions that need no pattern — " +
+              "service, name, duration — so that fewer values are matched."
+            : e.Message.TrimEnd('.') + ".");
 
     /// <summary>
     /// A line about the store's state, when it was not whole as the call began (<paramref name="before"/>)
@@ -1007,7 +1037,13 @@ internal sealed class TraceTools
         {
             long at = span.StartTimeUnixNano;
             if (at < fromNano || at > toNano) continue;
-            // Only a true match, as in the executor: a span that cannot answer is not one.
+            // THE CALL'S TIME, asked at every span, as the executor asks it: the engine gathers a
+            // trace before it hands over the first span and asks nothing after, and a regular
+            // expression inside its clock can still take long on each span of a large trace.
+            ct.ThrowIfCancellationRequested();
+            // Only a true match, as in the executor: a span that cannot answer is not one. A pattern
+            // past its clock throws (RunAsync refuses the call). The engine's budget of a query's
+            // matches is kept only inside its own evaluator: here the call's time bounds the read.
             if (predicate.Evaluate(span) != true) continue;
             count++;
             if (span.Status == SpanStatusCode.Error) error = true;
@@ -1128,6 +1164,9 @@ internal sealed class TraceTools
     /// window was read — out of time, at a millisecond that holds more than the largest page reads,
     /// or at a file it could not read, for good or just then — and "none" is then no answer.
     /// </summary>
+    /// <exception cref="TraceQLException">The predicate could not be run to its end: a regular
+    /// expression past its clock on one value, or a page's matches past their budget — the query's
+    /// fault, for the caller to say as it says a query that does not parse.</exception>
     internal static async Task<(TraceRowDto? Row, bool Partial)> NewestMatchAsync(
         ITraceProvider traces, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {

@@ -23,6 +23,21 @@ namespace Ameto.Mcp.Tools;
 /// with a text exactly, where a double past 2^53 compared as a number would not be; and the
 /// text a token is made of is the engine's text of the number (<c>MaskingPolicy.ReadNumber</c>).</para>
 ///
+/// <para><b>A regular expression is judged as an order is.</b> Over a hidden value <c>=~</c> and
+/// <c>!~</c> find it a few questions at a time, so they are refused where <c>=</c> and <c>!=</c>
+/// alone are taken: on an attribute a rule hides in a service the profile reads, and on the name
+/// under a rule on <c>@name</c>. A value no rule hides is matched as it may be ordered: an answer
+/// shows it as it is, so a pattern tells nothing an answer does not — as <c>regexMatch()</c> in a
+/// log filter (<see cref="FilterGuard"/>). A token never stands in a pattern: the engine would match
+/// the token's own text, never the value it stands for. The service is a built-in part no rule
+/// hides, and the scope joined to the filter keeps a pattern on it to the profile's services.</para>
+///
+/// <para><b>The root test</b> (<c>nestedSetParent</c>) reads whether the span has a parent: to a
+/// profile that sees every service, a part of the tree it is shown. To one limited to services it
+/// is refused: a span whose parent is of a service the profile does not see is no root, and the
+/// test would tell of that caller, which <c>traces_get</c> and <c>traces_overview</c> keep from
+/// it.</para>
+///
 /// <para><b>The scope is part of the predicate</b> (<see cref="Compose"/>): a span of a service the
 /// profile does not see matches nothing, so a trace is found only by its visible spans and its
 /// row is made of them.</para>
@@ -41,6 +56,7 @@ internal static class TraceGuard
 
         public static Prepared Unreadable(string error) => new(null, error, RefusalKind.Input);
         public static Prepared Hidden(string error)     => new(null, error, RefusalKind.Masking);
+        public static Prepared OutOfScope(string error) => new(null, error, RefusalKind.Scope);
     }
 
     /// <summary>
@@ -56,6 +72,7 @@ internal static class TraceGuard
         typeof(DurationPredicate), typeof(StatusPredicate), typeof(KindPredicate),
         typeof(ServicePredicate), typeof(NamePredicate),
         typeof(HttpStatusCodePredicate), typeof(HttpStatusPresencePredicate),
+        typeof(RegexPredicate), typeof(RootSpanPredicate),
     };
 
     /// <summary>
@@ -167,6 +184,37 @@ internal static class TraceGuard
         _                => 1,
     };
 
+    /// <summary>
+    /// Whether a regular expression stands in the profile's scope, the part of the predicate the
+    /// guard joins to the AI's filter (<see cref="Compose"/>) beside the call's service, which is an
+    /// equality. The engine's words for a pattern that ran too long name its pattern, and a
+    /// pattern of the scope is the profile's, not the AI's to be shown: where the scope holds one,
+    /// a refusal is said in general words (<c>TraceTools.Stopped</c>). Today the scope is
+    /// equalities of services, so a pattern that runs is the AI's own.
+    /// </summary>
+    internal static bool ScopeHoldsPattern(McpProfile profile) => HoldsPattern(Scope(profile));
+
+    /// <summary>
+    /// Whether <paramref name="predicate"/> holds a regular expression anywhere under its
+    /// connectives — walked with a stack, so a scope of a thousand services costs no deep recursion.
+    /// </summary>
+    internal static bool HoldsPattern(SpanPredicate predicate)
+    {
+        var pending = new Stack<SpanPredicate>();
+        pending.Push(predicate);
+        while (pending.TryPop(out var node))
+        {
+            switch (node)
+            {
+                case RegexPredicate: return true;
+                case AndPredicate and: pending.Push(and.Right); pending.Push(and.Left); break;
+                case OrPredicate or:   pending.Push(or.Right);  pending.Push(or.Left);  break;
+                case NotPredicate not: pending.Push(not.Inner); break;
+            }
+        }
+        return false;
+    }
+
     // ── Judging a tree ────────────────────────────────────────────────────────
 
     private sealed class Judge(MaskingPolicy policy, TokenVault vault, IReadOnlyList<string> services)
@@ -209,11 +257,39 @@ internal static class TraceGuard
                 case HttpStatusCodePredicate status:
                     return HttpStatus(status);
 
+                case RegexPredicate regex:
+                    return Pattern(regex);
+
+                // Whether a span has a parent: a part of the tree a profile of every service is
+                // shown. To one limited to services, a span whose parent it does not see is no root
+                // either, and the test would tell of that caller.
+                case RootSpanPredicate:
+                    return services.Count == 0 ? node : Refuse(Prepared.OutOfScope(RootTestLimited));
+
                 default:
                     return Refuse(Prepared.Unreadable(
-                        $"{node.GetType().Name} is not available here. A filter may compare attributes (.key) with =, !=, <, <=, >, >= " +
-                        "and nil, and name, service, kind, status and duration."));
+                        $"{node.GetType().Name} is not available here. A filter may compare attributes (.key) with =, !=, <, <=, >, >=, " +
+                        "=~, !~ and nil, and name, service, kind, status and duration."));
             }
+        }
+
+        /// <summary>
+        /// A regular expression, <c>=~</c> or <c>!~</c>, judged as a comparison of order is: over a
+        /// hidden value it is a search for it, so it is refused where a rule hides the attribute in
+        /// a service the profile reads, and on the name under a rule on <c>@name</c>. A token in it is
+        /// refused wherever it stands: the engine would match the token's own text, not the value.
+        /// </summary>
+        private SpanPredicate? Pattern(RegexPredicate regex)
+        {
+            if (SpellsToken(regex.Pattern)) return Refuse(Prepared.Hidden(TokenInPattern(regex.Pattern)));
+            return regex.Target switch
+            {
+                RegexTarget.Attribute when policy.HidesField(MaskingPolicy.AttributePath(regex.Key!), services)
+                    => Refuse(Prepared.Hidden(HiddenAttribute("." + regex.Key))),
+                RegexTarget.Name when policy.HidesField(McpMaskRule.SpanName, services)
+                    => Refuse(Prepared.Hidden(HiddenAttribute("name"))),
+                _ => regex,
+            };
         }
 
         private SpanPredicate? Attribute(AttributePredicate attribute)
@@ -297,6 +373,33 @@ internal static class TraceGuard
         bits = 0;
         return value is not null && MaskToken.TryParse(value, out bits);
     }
+
+    /// <summary>
+    /// Whether a token is spelled anywhere in <paramref name="pattern"/>: an <c>h:</c> — in either
+    /// case, as the pattern is matched — followed by the twelve hex digits of one.
+    /// </summary>
+    private static bool SpellsToken(string pattern)
+    {
+        const int Digits = MaskToken.Length - 2;
+        // `colon` past the first character, its twelve digits inside the pattern.
+        for (int colon = 1; colon + Digits < pattern.Length; colon++)
+        {
+            if (pattern[colon] != ':' || (pattern[colon - 1] | 0x20) != 'h') continue;
+            if (!pattern.AsSpan(colon + 1, Digits).ContainsAnyExcept(HexDigits)) return true;
+        }
+        return false;
+    }
+
+    private static readonly System.Buffers.SearchValues<char> HexDigits =
+        System.Buffers.SearchValues.Create("0123456789abcdefABCDEF");
+
+    private const string RootTestLimited =
+        "nestedSetParent is not available to a profile limited to services: whether a span has a parent can tell of a span of a " +
+        "service this profile does not see.";
+
+    private static string TokenInPattern(string pattern) =>
+        $"\"{pattern}\" holds a token for a hidden value: a regular expression would match the token's own text, never the value " +
+        "it stands for. A token may only stand as the value of = or != (for example .user.id = \"h:91c0e2aa5d17\").";
 
     private static string HiddenAttribute(string attribute) =>
         $"{attribute} is hidden: a filter may only test it with = or != (or = nil, != nil). " +

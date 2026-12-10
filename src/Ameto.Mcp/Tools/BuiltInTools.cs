@@ -208,9 +208,9 @@ public static class BuiltInTools
 
         Workflow: traces_overview for the services, their latency and errors and the calls between them; traces_search to find traces with a TraceQL filter; traces_get for one trace as a tree of spans; traces_fields for the attributes spans carry. A log event's @tr is a trace id traces_get takes.
 
-        Filters use TraceQL in braces, and one span must meet the whole filter: { status = error }, { .http.route = "/pay" && duration > 500ms }, { service = "checkout" && .http.response.status_code >= 500 }, { kind = server && .db.system != nil }. An attribute is written with a leading dot and no span. or resource. prefix; strings are in double quotes and compared ignoring case; there is no regex or substring match.
+        Filters use TraceQL in braces, and one span must meet the whole filter: { status = error }, { .http.route = "/pay" && duration > 500ms }, { service = "checkout" && .http.response.status_code >= 500 }, { kind = server && .db.system != nil }. An attribute is written with a leading dot and no span. or resource. prefix; strings are in double quotes and compared ignoring case. =~ and !~ take a regular expression that must match the whole value, also ignoring case: { name =~ "GET /orders/.*" }; there is no other substring match.
 
-        Hidden values: a hidden attribute or span name shows a token such as h:91c0e2aa5d17; one value has the same token wherever it is hidden the same way, in logs too. To find spans with that value, the token stands, in quotes, as the value of = or != — only with an attribute that hides the value wherever it is read: one traces_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked attribute it was found in. Example: { .user.id = "h:91c0e2aa5d17" }. A hidden attribute takes = and != only. Do not try to work out the value behind a token.
+        Hidden values: a hidden attribute or span name shows a token such as h:91c0e2aa5d17; one value has the same token wherever it is hidden the same way, in logs too. To find spans with that value, the token stands, in quotes, as the value of = or != — only with an attribute that hides the value wherever it is read: one traces_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked attribute it was found in. Example: { .user.id = "h:91c0e2aa5d17" }. A hidden attribute takes = and != only: no order, no pattern. Do not try to work out the value behind a token.
 
         Answers are cut to a budget. When traces_search ends with 'more', call again with the same arguments and the cursor it gives.
         """;
@@ -222,13 +222,16 @@ public static class BuiltInTools
           braces       { ... } around the filter; one span must meet all of it, and its trace is the result
           attributes   .http.route = "/pay"   .http.response.status_code >= 500   .retry.count > 2   (a leading dot; no span. or resource. prefix)
           intrinsics   duration > 500ms   status = error   service = "checkout"   name = "GET /pay"   kind = server
-          compare      =  !=  >  >=  <  <=   (=~ is read as =: there is no regex)
+          compare      =  !=  >  >=  <  <=
+          patterns     name =~ "GET /orders/.*"   .db.statement !~ "select .*"   (a regular expression on the whole value, ignoring case, on a name, a service or an attribute; a quoted string with none of \.*+?|()[]{}^$ is compared as = and != compare)
           logic        &&  ||  !( )
           presence     .tenant = nil (absent)   .tenant != nil (present)
+          roots        nestedSetParent < 0 (a trace's root span)   nestedSetParent >= 0 (any other); only for a profile that sees every service
           values       strings "in double quotes", compared ignoring case; numbers 42, 1.5, -3; durations 150us, 200ms, 1.5s, 2m, 1h
           status       error  ok  unset            kind   server  client  producer  consumer  internal
-          hidden       an attribute marked "= only" takes = and !=; so does "= only, no token", shown as stored in some services, but not with a token
-          tokens       a token (h:…) stands only, in quotes, as the value of = or != with an attribute marked "= only", or the span name when it is hidden
+          hidden       an attribute marked "= only" takes = and !=, no order and no pattern; so does "= only, no token", shown as stored in some services, but not with a token
+          tokens       a token (h:…) stands only, in quotes, as the value of = or != with an attribute marked "= only", or the span name when it is hidden; never in a pattern
+          too slow     a pattern that runs too long stops the search, and the answer names it: write it without a counted repetition after .* or inside another one
         """;
 
     /// <summary>
