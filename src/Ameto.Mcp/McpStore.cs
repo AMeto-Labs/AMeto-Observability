@@ -282,13 +282,16 @@ public sealed class McpStore
     // ── Field rules ───────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Adds a rule, or replaces the one with <paramref name="id"/> as the request describes it. A
-    /// rule made on <see cref="McpMaskRule.SpanName"/> applies to traces whatever it is given; one
-    /// an earlier build wrote keeps what it did in logs (<see cref="SpanNameSignals"/>). Null
+    /// Adds a rule, or replaces the one with <paramref name="id"/> as the request describes it.
+    /// Signals given are taken as given, on <see cref="McpMaskRule.SpanName"/> as on any field. Null
     /// <paramref name="signals"/> is <see cref="McpMaskRule.DefaultSignals"/> for a new rule and for
-    /// one given a new action; a rule replaced with its own action keeps its own signals — the
-    /// default of its kind would make a <c>keep</c> for traces a <c>keep</c> for logs, and show a
-    /// log property of that name in Strict mode.
+    /// one given a new action — all three for one that hides, so a new action never hides less; a
+    /// rule replaced with its own action keeps its own signals — the default of its kind would make
+    /// a <c>keep</c> for traces a <c>keep</c> for logs, and show a log property of that name in
+    /// Strict mode. So a rule an earlier build wrote on @name, read with the signals of its kind,
+    /// goes on doing what it did to the log property of that name while it hides, and while it
+    /// stays a <c>keep</c>. But a <c>keep</c> that moves onto @name or off it takes those of a
+    /// <c>keep</c> on its new field (<see cref="SignalsOf"/>).
     /// </summary>
     public McpMaskRule UpsertRule(string? id, string field, IReadOnlyList<string>? services, MaskAction action, McpSignals? signals = null)
     {
@@ -313,29 +316,15 @@ public sealed class McpStore
     /// <summary>The signals a rule is saved with: see <see cref="UpsertRule"/>.</summary>
     private static McpSignals SignalsOf(string field, MaskAction action, McpSignals? asked, McpMaskRule? before)
     {
-        if (McpMaskRule.IsSpanName(field)) return SpanNameSignals(action, asked, before);
-        // A rule on the span's name had its signals by its field, not by choice: they are not its own to keep.
-        var signals = asked ?? (before is not null && before.Action == action && !McpMaskRule.IsSpanName(before.Field)
+        // A keep that moves onto the span's name or off it takes those of a keep on its new field:
+        // its own may be only those a keep was given where it was, and @name is not one thing in
+        // every signal — the span's name in traces, a property in logs.
+        var signals = asked ?? (before is not null && before.Action == action
+                                && (action != MaskAction.Keep || McpMaskRule.IsSpanName(before.Field) == McpMaskRule.IsSpanName(field))
             ? before.Signals
             : McpMaskRule.DefaultSignals(action, field));
         signals &= McpSignals.All;
         return signals == McpSignals.None ? McpMaskRule.DefaultSignals(action, field) : signals;
-    }
-
-    /// <summary>
-    /// The signals a rule on <see cref="McpMaskRule.SpanName"/> is saved with. Made here, moved here
-    /// from another field, or given signals, it is for traces. One that was on it and applied to
-    /// logs — a rule an earlier build wrote, where @name is the path of a log property stored under
-    /// that name — keeps what it did there when a save names no signals: its own signals while its
-    /// action stays (a keep for that property does not become a keep that shows every span's name
-    /// in Strict mode), and that property hidden while it hides. So a save that leaves the rule
-    /// hiding never shows what it hid.
-    /// </summary>
-    private static McpSignals SpanNameSignals(MaskAction action, McpSignals? asked, McpMaskRule? before)
-    {
-        if (asked is not null || before is null || !McpMaskRule.IsSpanName(before.Field)) return McpSignals.Traces;
-        if (before.Action == action) return before.Signals;
-        return action == MaskAction.Keep ? McpSignals.Traces : McpSignals.Traces | (before.Signals & McpSignals.Logs);
     }
 
     public bool DeleteRule(string id)
@@ -613,9 +602,10 @@ public sealed class McpStore
                     Services = List(services),
                     Action   = action,
                     // A row with no signals of this build's was a rule for logs, and keeps the
-                    // signals of its action — the field is not asked: a rule on @name the
-                    // earlier build wrote hid the log property stored under that name, and still
-                    // does. Only a rule made here on @name is for traces alone (UpsertRule).
+                    // signals of its action — the field is not asked: a keep on @name the
+                    // earlier build wrote kept the log property stored under that name, and still
+                    // does. Only a keep made here on @name that names no signals is for the span's
+                    // name alone (McpMaskRule.DefaultSignals).
                     Signals  = signals != McpSignals.None ? signals : McpMaskRule.DefaultSignals(action),
                 });
             }

@@ -100,14 +100,14 @@ public sealed class McpSignalStoreTests : IDisposable
         var store = Open();
         var traces = store.UpsertRule(null, "span.secret", null, MaskAction.Hash, McpSignals.Traces);
         var both   = store.UpsertRule(null, "both.kept", ["payments"], MaskAction.Keep, McpSignals.Logs | McpSignals.Traces);
-        var name   = store.UpsertRule(null, " @NAME ", null, MaskAction.Hash, McpSignals.Logs);   // a span's name is for traces, whatever it is given
-        Assert.Equal(McpSignals.Traces, name.Signals);
+        var name   = store.UpsertRule(null, " @NAME ", null, MaskAction.Hash, McpSignals.Logs);   // on the span's name as on any field: as given
+        Assert.Equal(McpSignals.Logs, name.Signals);
 
         var reopened = Open().Current.Rules.ToDictionary(static r => r.Id);
         Assert.Equal(McpSignals.Traces,                     reopened[traces.Id].Signals);
         Assert.Equal(McpSignals.Logs | McpSignals.Traces,   reopened[both.Id].Signals);
         Assert.Equal(["payments"],                          reopened[both.Id].Services);
-        Assert.Equal(McpSignals.Traces,                     reopened[name.Id].Signals);
+        Assert.Equal(McpSignals.Logs,                       reopened[name.Id].Signals);
         Assert.Equal(McpSignals.Logs,                       reopened["r-keep"].Signals);
     }
 
@@ -129,29 +129,64 @@ public sealed class McpSignalStoreTests : IDisposable
         Assert.True(store.Current.Policy(McpMaskingMode.Standard, McpSignals.Logs).HidesField("@name", ["payments"]));
         Assert.True(store.Current.Policy(McpMaskingMode.Standard, McpSignals.Traces).HidesField(McpMaskRule.SpanName, ["payments"]));
 
-        // Given another action that hides, it still hides the property.
-        Assert.Equal(McpSignals.Traces | McpSignals.Logs, store.UpsertRule("r-name", "@name", ["payments"], MaskAction.Remove).Signals);
+        // Given another action that hides, it gets the signals of its kind, all three: it still
+        // hides the property.
+        Assert.Equal(McpSignals.All, store.UpsertRule("r-name", "@name", ["payments"], MaskAction.Remove).Signals);
         Assert.Contains(RulesAsTheEarlierBuildReadsThem(), static r => r.Id == "r-name" && r.Action == MaskAction.Remove);
         Assert.True(store.Current.Policy(McpMaskingMode.Standard, McpSignals.Logs).HidesField("@name", ["payments"]));
 
         // Turned into a keep, it is a keep made here on @name: one for the span's name.
         Assert.Equal(McpSignals.Traces, store.UpsertRule("r-name", "@name", ["payments"], MaskAction.Keep).Signals);
+        Assert.DoesNotContain(RulesAsTheEarlierBuildReadsThem(), static r => r.Id == "r-name");
 
         // The keep for the log property, saved again, stays one: it does not become a keep that
         // shows the span's name in Strict mode, nor stop keeping the property.
         Assert.Equal(McpSignals.Logs, store.UpsertRule("r-name-keep", "@name", ["kiosk"], MaskAction.Keep).Signals);
         Assert.True(store.Current.Policy(McpMaskingMode.Strict, McpSignals.Logs).KeepsEverywhere("@name", ["kiosk"]));
         Assert.False(store.Current.Policy(McpMaskingMode.Strict, McpSignals.Traces).KeepsEverywhere(McpMaskRule.SpanName, ["kiosk"]));
+        Assert.Contains(RulesAsTheEarlierBuildReadsThem(), static r => r.Id == "r-name-keep" && r.Action == MaskAction.Keep);
 
-        // Signals named are those of a rule made here; and a rule moved onto @name from another
-        // field takes nothing of what it did there.
-        Assert.Equal(McpSignals.Traces, store.UpsertRule("r-name-keep", "@name", ["kiosk"], MaskAction.Keep, McpSignals.Logs).Signals);
-        Assert.Equal(McpSignals.Traces, store.UpsertRule("r-hash", "@name", null, MaskAction.Hash).Signals);
-        Assert.DoesNotContain(RulesAsTheEarlierBuildReadsThem(), static r => r.Id is "r-name-keep" or "r-hash");
+        // Signals named are taken as named, on @name as on any field.
+        Assert.Equal(McpSignals.Traces, store.UpsertRule("r-name-keep", "@name", ["kiosk"], MaskAction.Keep, McpSignals.Traces).Signals);
+        Assert.DoesNotContain(RulesAsTheEarlierBuildReadsThem(), static r => r.Id == "r-name-keep");
 
         var reopened = Open().Current.Rules.ToDictionary(static r => r.Id);
         Assert.Equal(McpSignals.Traces, reopened["r-name"].Signals);
         Assert.Equal(McpSignals.Traces, reopened["r-name-keep"].Signals);
+    }
+
+    [Fact]
+    public void ARuleThatHides_KeepsItsSignalsOnAndOffName_AndAKeepMovedAcrossItTakesThoseOfAKeepOnItsNewField()
+    {
+        var store = Open();
+
+        // A rule that hides keeps its own signals while its action stays, wherever it moves — onto
+        // @name and off it as anywhere — and gets all three with another action that hides.
+        var hidden = store.UpsertRule(null, "span.secret", null, MaskAction.Hash, McpSignals.Traces);
+        Assert.Equal(McpSignals.Traces, store.UpsertRule(hidden.Id, "@name", null, MaskAction.Hash).Signals);
+        Assert.Equal(McpSignals.Traces, store.UpsertRule(hidden.Id, "span.secret", null, MaskAction.Hash).Signals);
+        var property = store.UpsertRule(null, "@name", null, MaskAction.Remove, McpSignals.Logs);
+        Assert.Equal(McpSignals.Logs, store.UpsertRule(property.Id, "@name", ["kiosk"], MaskAction.Remove).Signals);
+        Assert.Equal(McpSignals.Logs, store.UpsertRule(property.Id, "Customer.Name", null, MaskAction.Remove).Signals);
+        Assert.Equal(McpSignals.All,  store.UpsertRule(property.Id, "@name", null, MaskAction.Hash).Signals);
+
+        // A keep on @name that names none is one for the span's name; saved again there, it keeps
+        // its own signals, as given or not.
+        var name = store.UpsertRule(null, "@name", null, MaskAction.Keep);
+        Assert.Equal(McpSignals.Traces, name.Signals);
+        Assert.Equal(McpSignals.Logs | McpSignals.Traces, store.UpsertRule(name.Id, "@name", null, MaskAction.Keep, McpSignals.Logs | McpSignals.Traces).Signals);
+        Assert.Equal(McpSignals.Logs | McpSignals.Traces, store.UpsertRule(name.Id, "@name", ["kiosk"], MaskAction.Keep).Signals);
+
+        // A keep that moves onto @name or off it takes those of a keep on its new field — traces on
+        // @name, logs anywhere else — whatever it had where it was: they may be only what a keep
+        // was given there, and a keep for logs moved onto @name would show the log property whole
+        // in Strict mode, which nothing says it was written for.
+        Assert.Equal(McpSignals.Logs,   store.UpsertRule(name.Id, "http.route", null, MaskAction.Keep).Signals);
+        Assert.Equal(McpSignals.Traces, store.UpsertRule(name.Id, "@name", null, MaskAction.Keep).Signals);
+        var kept = store.UpsertRule(null, "OrderId", null, MaskAction.Keep);
+        Assert.Equal(McpSignals.Logs,   kept.Signals);
+        Assert.Equal(McpSignals.Traces, store.UpsertRule(kept.Id, "@name", null, MaskAction.Keep).Signals);
+        Assert.Equal(McpSignals.Logs,   store.UpsertRule(kept.Id, "OrderId", null, MaskAction.Keep).Signals);
     }
 
     [Fact]

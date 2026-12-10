@@ -204,9 +204,11 @@ public sealed record McpMaskRule
 {
     /// <summary>
     /// The field that names a span's name. Only a rule whose field is exactly this — no pattern,
-    /// no last segment of another path — touches the name, and such a rule applies to traces only:
-    /// only spans have a name. An attribute whose key begins with <c>@</c> is judged by a path
-    /// with the <c>@</c> doubled, so no attribute is ever judged as <c>@name</c>.
+    /// no last segment of another path — touches the name. In logs it is what it always was there,
+    /// the path of the property stored under that name: a rule on it judges the span's name in the
+    /// traces it applies to, and that property in the logs. An attribute whose key begins with
+    /// <c>@</c> is judged by a path with the <c>@</c> doubled, so no attribute is ever judged as
+    /// <c>@name</c>.
     /// </summary>
     public const string SpanName = "@name";
 
@@ -224,14 +226,16 @@ public sealed record McpMaskRule
     /// <summary>
     /// The signals of a rule that does not name its own: what every rule stored before rules had
     /// signals is read as, and what a request without the field gets. A rule that hides applies to
-    /// every signal — the more it hides, the safer. A <c>keep</c> applies to logs alone: one
-    /// written for a log property must not send a span attribute of the same name as stored in
-    /// Strict mode. Either way the mistake can only go toward hiding more. A rule on
-    /// <see cref="SpanName"/> applies to traces, whatever it does.
+    /// every signal — the more it hides, the safer — on <see cref="SpanName"/> as on any field. A
+    /// <c>keep</c> applies to logs alone: one written for a log property must not send a span
+    /// attribute of the same name as stored in Strict mode. A <c>keep</c> on <see cref="SpanName"/>
+    /// applies to traces alone: one written for the span's name must not send the log property of
+    /// that name as stored in Strict mode either. (A row an earlier build wrote is read without its
+    /// field, by <c>McpStore</c>: a <c>keep</c> on @name there was one for that log property.)
     /// </summary>
     public static McpSignals DefaultSignals(MaskAction action, string? field = null) =>
-        IsSpanName(field) ? McpSignals.Traces
-        : action == MaskAction.Keep ? McpSignals.Logs : McpSignals.All;
+        action != MaskAction.Keep ? McpSignals.All
+        : IsSpanName(field) ? McpSignals.Traces : McpSignals.Logs;
 
     /// <summary>True when <paramref name="field"/> is <see cref="SpanName"/>, whatever its case and the spaces around it.</summary>
     public static bool IsSpanName(string? field) =>

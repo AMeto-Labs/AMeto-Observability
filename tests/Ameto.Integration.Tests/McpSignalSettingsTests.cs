@@ -52,21 +52,25 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
     {
         var admin = host.CreateClient();
 
-        // Named by none: a rule that hides applies to every signal, a keep to logs alone, and a
-        // rule on the span's name to traces, whatever it does.
+        // Named by none: a rule that hides applies to every signal — on the span's name as on any
+        // field — a keep to logs alone, and a keep on the span's name to traces alone.
+        string[] mine = ["settings-svc"];
         Assert.Equal(["logs", "traces", "metrics"], Signals(await PostRuleAsync(admin, new { field = "settings.secret", action = "hash" })));
         Assert.Equal(["logs"],                       Signals(await PostRuleAsync(admin, new { field = "settings.kept", action = "keep" })));
-        Assert.Equal(["traces"],                     Signals(await PostRuleAsync(admin, new { field = "@name", action = "keepLast4", services = new[] { "settings-svc" } })));
+        Assert.Equal(["logs", "traces", "metrics"], Signals(await PostRuleAsync(admin, new { field = "@name", action = "keepLast4", services = mine })));
+        Assert.Equal(["traces"],                     Signals(await PostRuleAsync(admin, new { field = "@name", action = "keep", services = mine })));
 
         var forTraces = await PostRuleAsync(admin, new { field = "settings.traced", action = "keep", signals = new[] { "traces", "metrics" } });
         Assert.Equal(["traces", "metrics"], Signals(forTraces));
 
-        // What is not a signal, no signal at all, and a span's name for logs are refused, each saying why.
+        // What is not a signal and no signal at all are refused, each saying why. A rule on the
+        // span's name applies to the signals it names, as any rule does.
         var unknown = await PostRuleAsync(admin, new { field = "settings.x", action = "hash", signals = new[] { "sounds" } }, HttpStatusCode.BadRequest);
         Assert.Contains("'sounds' is not a signal", unknown.GetProperty("error").GetString());
         await PostRuleAsync(admin, new { field = "settings.x", action = "hash", signals = Array.Empty<string>() }, HttpStatusCode.BadRequest);
-        var nameForLogs = await PostRuleAsync(admin, new { field = "@name", action = "hash", signals = new[] { "logs", "traces" } }, HttpStatusCode.BadRequest);
-        Assert.Contains("applies to traces only", nameForLogs.GetProperty("error").GetString());
+        Assert.Equal(["logs"],           Signals(await PostRuleAsync(admin, new { field = "@name", action = "hash", services = mine, signals = new[] { "logs" } })));
+        Assert.Equal(["logs", "traces"], Signals(await PostRuleAsync(admin, new { field = "@name", action = "keep", services = mine, signals = new[] { "logs", "traces" } })));
+        Assert.Equal(["metrics"],        Signals(await PostRuleAsync(admin, new { field = "@NAME", action = "remove", services = mine, signals = new[] { "metrics" } })));
 
         // A PUT without signals keeps the rule's own while its action stays — a keep for traces
         // saved again must not become a keep for logs — and gives those of the new kind when the
@@ -83,22 +87,20 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         Assert.Equal(["logs", "traces", "metrics"], await PutAsync(new { field = "settings.traced", action = "hash" }));
         Assert.Equal(["logs"],                       await PutAsync(new { field = "settings.traced", action = "keep" }));
 
-        // Moved onto the span's name with the signals it has on its field, it is refused as any
-        // rule on @name that claims logs: only a rule an earlier build wrote on @name is sent back
-        // with such signals, as GET gave them.
-        using (var moved = await admin.PutAsJsonAsync($"/api/mcp/rules/{id}", new { field = "@name", action = "keep", signals = new[] { "logs" } }))
-        {
-            Assert.Equal(HttpStatusCode.BadRequest, moved.StatusCode);
-            Assert.Contains("applies to traces only", (await moved.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
-        }
+        // Moved onto the span's name with signals, it takes them, as any rule does; and while it
+        // stays there, a PUT without them keeps them.
+        Assert.Equal(["logs"], await PutAsync(new { field = "@name", action = "keep", services = mine, signals = new[] { "logs" } }));
+        Assert.Equal(["logs"], await PutAsync(new { field = "@name", action = "keep", services = mine }));
 
         Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep", signals = new[] { "traces" } }));
         Assert.Equal(["traces"],                     await PutAsync(new { field = "settings.traced", action = "keep" }));
 
-        // A rule on the span's name has traces by its field, not by choice: moved to another
-        // field, it gets the signals of its kind.
-        Assert.Equal(["traces"], await PutAsync(new { field = "@name", action = "keep" }));
+        // A keep that moves onto the span's name or off it without them takes those of a keep on
+        // its new field — traces there, logs anywhere else: what it showed where it was says
+        // nothing of what it should show there.
+        Assert.Equal(["traces"], await PutAsync(new { field = "@name", action = "keep", services = mine }));
         Assert.Equal(["logs"],   await PutAsync(new { field = "settings.traced", action = "keep" }));
+        Assert.Equal(["traces"], await PutAsync(new { field = "@name", action = "keep", services = mine }));
         Assert.Equal(["traces"], await PutAsync(new { field = "settings.traced", action = "keep", signals = new[] { "traces" } }));
 
         var listed = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/rules")).EnumerateArray()

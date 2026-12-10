@@ -650,7 +650,9 @@ attribute of a log event: `http.request.header.authorization`, `user.id`. A key 
 `hash` shows its token, `remove` shows `(hidden)`, `keepLast4` its last four characters, `keep`
 the name as stored past the detectors. Without such a rule a name is shown as stored, but for what
 the detectors find in it; Strict mode does not hide it. A rule on `@name` may be limited to
-services like any other.
+services like any other. In logs `@name` is what it always was there: the path of the property
+stored under that name, which CLEF takes as a property like any other. So a rule on `@name` judges
+the span's name in the traces it applies to, and that property in the logs ([Signals](#signals)).
 
 #### Signals
 
@@ -659,22 +661,27 @@ names none gets those of its kind:
 
 | Rule | Signals when it names none |
 |------|----------------------------|
-| `hash`, `remove`, `keepLast4` | all three: the more a rule hides, the safer |
+| `hash`, `remove`, `keepLast4` | all three: the more a rule hides, the safer — on `@name` too, where it hides the span's name and the log property of that name |
 | `keep` | `logs` alone: a `keep` written for a log property must not send a span attribute of the same name as stored, in Strict mode least of all |
-| on `@name` | `traces`, whatever it does and whatever it is given |
+| `keep` on `@name` | `traces` alone: a `keep` written for the span's name must not send the log property of that name as stored in Strict mode either |
+
+A rule on `@name` given signals applies to those, as any rule does: for `traces` it judges the
+span's name, for `logs` the property of that name — a `hash` for `logs` alone hides the property
+and leaves the span's name to the detectors.
 
 So it is with every rule made before rules had signals, by its action alone: on an upgrade a
 hiding rule starts to hide in spans too, and a `keep` stays a `keep` for logs. A rule on `@name`
-among them was a rule for logs as well — for the property stored under that name, which CLEF
-takes as a property like any other — and stays one, so in logs it goes on hiding that property;
-in spans, a hiding one hides the span's name. Only a rule made since on `@name` is for traces
-alone. A `PUT` that leaves `signals` out keeps the rule's own while its action stays, so a `keep`
-for traces saved again stays one and never becomes a `keep` for logs; with a new action it is given
-those of its new kind. An earlier rule on `@name` saved so keeps what it did in logs: its own
-signals while its action stays — a `keep` for the property does not become one that shows the span's
-name in Strict mode — and the property hidden under another action that hides, so a save that
-leaves it hiding never shows what it hid. Given `signals`, or turned into a `keep`, it is for traces
-alone, as a rule made since. Metrics have no tools yet; a rule for them waits for the tools.
+among them was a rule for logs as well — for the property stored under that name — and goes on
+doing what it did there: a hiding one hides that property, and in spans the span's name; a `keep`
+keeps that property, and is no `keep` for the span's name. A `PUT` that leaves `signals` out keeps
+the rule's own while its action stays, so a `keep` for traces saved again stays one and never
+becomes a `keep` for logs, and an earlier `keep` on `@name` stays one for the property; with a new
+action it is given those of its new kind — all three for one that hides, so a save that leaves a
+rule hiding never shows what it hid. A `keep` moved onto `@name` or off it without `signals` is
+given those of a `keep` on its new field — `traces` on `@name`, `logs` anywhere else: what it
+showed where it was says nothing of what it should show there, and a `keep` for logs moved onto
+`@name` would show the log property whole in Strict mode, which nothing says it was written for.
+Metrics have no tools yet; a rule for them waits for the tools.
 
 A new installation starts with three `remove` rules — `*Password*`, `*Secret*`, `Authorization` —
 for every signal, and with the personal-data pack below.
@@ -731,10 +738,10 @@ mode, where every field is hidden unless a `keep` names it or a path above it.
 
 A profile has one mode, for every signal. In a span Strict mode hides every attribute value but
 those a `keep` for traces names — a `keep` for logs alone opens nothing there, which is why a
-`keep` that names no signals is one for logs (see [Signals](#signals)); the
+`keep` on an attribute that names no signals is one for logs (see [Signals](#signals)); the
 `otel-shown-in-strict` pack is what makes Strict mode readable for traces. The span's name, its
 service, kind, status and times are not attribute values: Strict mode leaves them as they are,
-and only a rule on `@name` hides the name.
+and only a rule on `@name` for traces hides the name.
 
 ### Tokens
 
@@ -812,8 +819,8 @@ or any after a restart) is refused with a sentence telling the assistant to run 
 **In a span** a token stands, in quotes, as the value of `=` or `!=` —
 `{ .user.id = "h:91c0e2aa5d17" }` — by the same rule: with an attribute `traces_fields` marks
 `= only`, or with the unmarked attribute a detector found a card number, an IIN or an email
-address in; `name` is judged as an attribute is, by the rules on `@name`. Never with `service`,
-which every answer shows as it is. The server puts the value in the token's
+address in; `name` is judged as an attribute is, by the rules on `@name` for traces. Never with
+`service`, which every answer shows as it is. The server puts the value in the token's
 place in the parsed filter, and the trace engine compares a stored number with a text by the
 number's own text — so a number in a span is hashed in that text: a whole number by its digits,
 a fraction in its shortest exact form (`2.5`; a single-precision `0.1` is `0.10000000149011612`),
@@ -839,8 +846,9 @@ reads a hidden value through its parent — the functions that could (`toJson()`
 `keys()`, `values()`, `fromJson()`) are not among those a filter here is built from.
 
 **A TraceQL filter** is held to the same: a hidden attribute takes `=` and `!=` — and `= nil` /
-`!= nil`, which ask only whether it is there — and so does `name` when a rule on `@name` hides
-it. `.http.status_code` and `.http.response.status_code` are read by the engine from one column
+`!= nil`, which ask only whether it is there — and so does `name` when a rule on `@name` for
+traces hides it. `.http.status_code` and `.http.response.status_code` are read by the engine from
+one column
 the span's status code was copied to from whichever of the two the span carried, so a comparison
 of order with either is refused when a rule hides either. `duration`, `status`, `kind` and
 `service` are built-in parts of a span that no rule hides. The filter is judged as a tree, after
@@ -902,7 +910,7 @@ the spans the profile sees.
   address, so whether a value hidden by a rule has one of those shapes can be told.
 - **Built-in fields are never hidden**: the timestamp, level, service, trace and span ids, event
   references. Of a span: its ids, service, kind, status, start and duration — and its name, but
-  for a rule on `@name`.
+  for a rule on `@name` for traces.
 - **A span's duration and status can be asked about freely**, and so can an attribute no rule
   names: in Standard mode `{ .note > "4" }` orders a value the detectors would hide in the answer,
   as a filter of logs can.
@@ -987,8 +995,9 @@ keeps its list of tools — the log tools — and is offered a trace tool only w
 it on. The rules keep their fields, services and actions, and are read with the signals of their
 action ([Signals](#signals)): a `hash`, `remove` or `keepLast4` hides in spans as well; a `keep`
 stays a `keep` for logs, so a profile in Strict mode is not shown a span attribute by a rule written
-for a log property. A rule on `@name` goes on hiding the log property of that name, and still does
-once saved here with an action that hides and no `signals`, or the ones `GET` gave it. No rule is
+for a log property. A rule on `@name` goes on doing what it did to the log property of that name —
+a hiding one hides it, and now the span's name too; a `keep` keeps it — and still does once saved
+here without `signals` while it hides or stays a `keep`, or with the ones `GET` gave it. No rule is
 added: the personal-data pack is a new installation's. The server's name for clients is `Ameto`
 (it was `Ameto logs`).
 
@@ -1032,7 +1041,7 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `GET /api/mcp/profiles/{id}/tools` | The tools the profile's key is offered, as `tools/list` answers it: `name`, `description`, `builtIn`, `inputSchema`. |
 | `POST /api/mcp/profiles/{id}/rotate-key` | A new key; the old one stops working. |
 | `DELETE /api/mcp/profiles/{id}` | |
-| `GET /api/mcp/rules`, `POST /api/mcp/rules`, `PUT /api/mcp/rules/{id}`, `DELETE /api/mcp/rules/{id}` | Field rules: `field`, `services`, `action` (`hash`, `remove`, `keepLast4` or `keep`, by name), `signals` (`logs`, `traces`, `metrics`). A new rule given without `signals` gets those of its kind ([Signals](#signals)); a `PUT` without them keeps the rule's own while its action stays, and gives those of the new kind when the action changes. A `400` for a name that is not a signal, for an empty list, and for a rule on `@name` that names any signal but `traces` — save for a rule on `@name` an earlier build wrote, sent back with the signals `GET` gave it: that asks for no change, and is saved as a `PUT` without them is. |
+| `GET /api/mcp/rules`, `POST /api/mcp/rules`, `PUT /api/mcp/rules/{id}`, `DELETE /api/mcp/rules/{id}` | Field rules: `field`, `services`, `action` (`hash`, `remove`, `keepLast4` or `keep`, by name), `signals` (`logs`, `traces`, `metrics`), taken as given — on `@name` as on any field. A new rule given without `signals` gets those of its kind ([Signals](#signals)); a `PUT` without them keeps the rule's own while its action stays — but for a `keep` moved onto `@name` or off it, which gets those of a `keep` on its new field — and gives those of the new kind when the action changes. A `400` for a name that is not a signal and for an empty list. |
 | `GET /api/mcp/rules/packs` | The [rule packs](#rule-packs): `id`, `name`, `description`, `action`, `signals`, `fields`, and `missing` — the fields whose rule is not there yet, which adding the pack would add. |
 | `POST /api/mcp/rules/packs/{id}` | Adds the pack's missing rules as ordinary rules → `{ added }`, the rules it added; none when it is all there. `404` for a pack that does not exist. |
 | `GET /api/mcp/tools` | `{ builtIn, published }`: the built-in tools, and the published ones with their definitions and input schemas. A published tool saved under a name a built-in tool has had since is marked `sharesBuiltInName`: the profiles granted it are offered it in place of the built-in one. |

@@ -46,7 +46,7 @@ public sealed class McpEarlierNameRuleTests(McpEarlierNameRuleTests.Host host) :
     }
 
     [Fact]
-    public async Task ARuleOnNameAnEarlierBuildWrote_SentBackWithTheSignalsGetGaveIt_IsSavedAsOneSentWithout()
+    public async Task ARuleOnNameAnEarlierBuildWrote_SentBackAsGetGaveIt_GoesOnDoingWhatItDidInLogs()
     {
         using var admin = await host.CreateReadyClientAsync();
         var store = host.Services.GetRequiredService<McpStore>();
@@ -69,14 +69,20 @@ public sealed class McpEarlierNameRuleTests(McpEarlierNameRuleTests.Host host) :
         Assert.True(HidesTheSpanName());
         Assert.True(TheEarlierBuildReads(MaskAction.Hash));
 
-        // Another action that hides, with the signals GET gave: still no choice of signals. Saved as
-        // a PUT without them is — the span's name and the log property both hidden.
+        // Another action that hides, with the signals GET gave: taken as given, all three — the
+        // span's name and the log property both hidden.
         var removed = await PutAsync(admin, "r-name", new { field = "@name", action = "remove", services = Array.Empty<string>(), signals = Signals(got) });
         Assert.Equal("remove", removed.GetProperty("action").GetString());
-        Assert.Equal(["logs", "traces"], Signals(removed));
+        Assert.Equal(["logs", "traces", "metrics"], Signals(removed));
         Assert.True(HidesTheLogProperty());
         Assert.True(HidesTheSpanName());
         Assert.True(TheEarlierBuildReads(MaskAction.Remove));
+
+        // And without them, as a client that knows no signals saves it: those of its kind, the same.
+        Assert.Equal(["logs", "traces", "metrics"], Signals(await PutAsync(admin, "r-name", new { field = "@name", action = "hash" })));
+        Assert.True(HidesTheLogProperty());
+        Assert.True(TheEarlierBuildReads(MaskAction.Hash));
+        Assert.Equal(removed.GetRawText(), (await PutAsync(admin, "r-name", removed)).GetRawText());
 
         // And sent back as GET now gives it, it stays so.
         var gotRemoved = await RuleAsync(admin, "r-name");
@@ -91,20 +97,27 @@ public sealed class McpEarlierNameRuleTests(McpEarlierNameRuleTests.Host host) :
         Assert.Equal(keep.GetRawText(), (await PutAsync(admin, "r-name-keep", keep)).GetRawText());
         Assert.True(TheEarlierBuildReads(MaskAction.Keep, "r-name-keep"));
 
-        // Signals that are neither the saved ones nor traces are refused, as for any rule on @name…
-        var forLogs = await PutAsync(admin, "r-name", new { field = "@name", action = "remove", signals = new[] { "logs" } }, HttpStatusCode.BadRequest);
-        Assert.Contains("applies to traces only", forLogs.GetProperty("error").GetString());
-        Assert.Equal(gotRemoved.GetRawText(), (await RuleAsync(admin, "r-name")).GetRawText());
+        // Signals named are a choice, on @name as on any field: logs alone hide the log property and
+        // leave the span's name to the detectors…
+        Assert.Equal(["logs"], Signals(await PutAsync(admin, "r-name", new { field = "@name", action = "remove", signals = new[] { "logs" } })));
+        Assert.True(HidesTheLogProperty());
+        Assert.False(HidesTheSpanName());
+        Assert.True(TheEarlierBuildReads(MaskAction.Remove));
 
-        // …and traces are a choice: the rule is then one for the span's name alone, the log property
-        // is no longer hidden by it, and the signals it had are no longer its own to send back.
+        // …and traces alone the other way round: the log property is no longer hidden by it, and the
+        // earlier build, which reads only rules for logs, no longer sees the rule.
         Assert.Equal(["traces"], Signals(await PutAsync(admin, "r-name", new { field = "@name", action = "remove", signals = new[] { "traces" } })));
         Assert.False(HidesTheLogProperty());
         Assert.True(HidesTheSpanName());
         Assert.False(TheEarlierBuildReads(MaskAction.Remove));
-        await PutAsync(admin, "r-name", gotRemoved, HttpStatusCode.BadRequest);
 
         // With nothing else on that log property now, the keep sent back above is seen to keep it.
         Assert.True(store.Current.Policy(McpMaskingMode.Strict, McpSignals.Logs).KeepsEverywhere("@name", ["kiosk"]));
+
+        // Sent back as GET gave it before, it is as it was: all three, the earlier build reads it.
+        Assert.Equal(gotRemoved.GetRawText(), (await PutAsync(admin, "r-name", gotRemoved)).GetRawText());
+        Assert.True(HidesTheLogProperty());
+        Assert.True(HidesTheSpanName());
+        Assert.True(TheEarlierBuildReads(MaskAction.Remove));
     }
 }

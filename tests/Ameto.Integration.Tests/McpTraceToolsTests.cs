@@ -458,13 +458,13 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
     // ── The span's name ───────────────────────────────────────────────────────
 
     [Fact]
-    public async Task ARuleOnAtName_HidesTheSpanName_ForTracesOnly_AndItsTokenFindsTheSpan()
+    public async Task ARuleOnAtName_HidesTheSpanName_AndItsTokenFindsTheSpan()
     {
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
         string service = McpTesting.NewService();
         var rule = await McpTraceTesting.RuleAsync(admin, new { field = "@name", action = "hash", services = new[] { service } });
-        Assert.Equal(["traces"], rule.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
+        Assert.Equal(["logs", "traces", "metrics"], rule.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
 
         var trace = McpTraceTesting.NewTraceId();
         var other = McpTraceTesting.NewTraceId();
@@ -500,6 +500,70 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
             var (fields, _) = await Call(client, "traces_fields");
             Assert.Contains("span names: hidden", fields);
         }
+    }
+
+    [Fact]
+    public async Task ARuleOnAtName_HidesTheSpanNameInTraces_AndThePropertyOfThatNameInLogs_AsItsSignalsSay()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        long start = McpTraceTesting.Ago(TimeSpan.FromMinutes(8));
+
+        // A service of its own for each rule on @name that hides: one naming no signals, one for
+        // logs alone, one for traces alone. Each service has a span and a log event of that name.
+        foreach (var (signals, spanHidden, propertyHidden) in new (string[]? Signals, bool SpanHidden, bool PropertyHidden)[]
+                 {
+                     (null,         true,  true),
+                     (["logs"],     false, true),
+                     (["traces"],   true,  false),
+                 })
+        {
+            string service = McpTesting.NewService();
+            string label   = string.Join('+', signals ?? ["none"]);
+            var rule = await McpTraceTesting.RuleAsync(admin, signals is null
+                ? new { field = "@name", action = "hash", services = new[] { service } }
+                : (object)new { field = "@name", action = "hash", services = new[] { service }, signals });
+            Assert.Equal(signals ?? ["logs", "traces", "metrics"], rule.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()!));
+
+            var trace = McpTraceTesting.NewTraceId();
+            McpTraceTesting.Write(host, new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "GET /ledgers/55107", start));
+            await McpTesting.IngestAsync(admin, new McpTesting.Event(service, "Ledger {LedgerId} read")
+                { Properties = { ["LedgerId"] = "led-55107", ["@name"] = "ledger-owner-55107" } });
+
+            var (_, key) = await McpTraceTesting.ProfileAsync(admin, "the name, " + label, [service]);
+            await using var client = await McpTesting.ConnectAsync(host, key);
+
+            var (spans, spansError) = await Call(client, "traces_search");
+            Assert.False(spansError, spans);
+            Assert.Contains(trace.ToString(), spans);
+            Assert.True(spanHidden != spans.Contains("GET /ledgers/55107"), $"{label}: {spans}");
+
+            var (logs, logsError) = await McpTesting.CallAsync(client, "logs_search", new() { ["service"] = service });
+            Assert.False(logsError, logs);
+            Assert.Contains("led-55107", logs);
+            Assert.True(propertyHidden != logs.Contains("ledger-owner-55107"), $"{label}: {logs}");
+        }
+
+        // A keep naming none is one for the span's name: in Strict mode the name is shown as stored,
+        // past the detectors, while the log property of that name stays hidden, as Strict mode hides
+        // every property no keep for logs names.
+        string kept = McpTesting.NewService();
+        var keep = await McpTraceTesting.RuleAsync(admin, new { field = "@name", action = "keep", services = new[] { kept } });
+        Assert.Equal(["traces"], keep.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()!));
+        var keptTrace = McpTraceTesting.NewTraceId();
+        McpTraceTesting.Write(host, new McpTraceTesting.Span(keptTrace, McpTraceTesting.NewSpanId(), kept, "notify a.serikov@example.com", start));
+        await McpTesting.IngestAsync(admin, new McpTesting.Event(kept, "Ledger {LedgerId} read")
+            { Properties = { ["LedgerId"] = "led-55108", ["@name"] = "ledger-owner-55108" } });
+
+        var (_, strictKey) = await McpTraceTesting.ProfileAsync(admin, "the name kept", [kept], "strict");
+        await using var strict = await McpTesting.ConnectAsync(host, strictKey);
+        var (keptSpans, keptSpansError) = await Call(strict, "traces_search");
+        Assert.False(keptSpansError, keptSpans);
+        Assert.Contains("notify a.serikov@example.com", keptSpans);
+        var (keptLogs, keptLogsError) = await McpTesting.CallAsync(strict, "logs_search", new() { ["service"] = kept });
+        Assert.False(keptLogsError, keptLogs);
+        Assert.Contains("1 event", keptLogs);
+        Assert.DoesNotContain("ledger-owner-55108", keptLogs);
     }
 
     // ── What a filter may ask of a hidden value ───────────────────────────────

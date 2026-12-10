@@ -212,19 +212,19 @@ internal static class McpAdminEndpointMapper
         // ── Field rules ───────────────────────────────────────────────────────
         read.MapGet("/rules", (McpStore store) => Results.Ok(store.Current.Rules.Select(RuleDto)));
 
-        // A new rule without `signals` gets McpMaskRule.DefaultSignals; a PUT without them keeps the
-        // rule's own while its action stays, and gives those of the new kind when it changes — a
-        // keep for traces saved again must not become a keep for logs (McpStore.UpsertRule). A rule
-        // on @name sent back with the signals GET gave it is saved as one sent without them.
+        // A rule given `signals` applies to those, on @name as on any field. A new rule without them
+        // gets McpMaskRule.DefaultSignals; a PUT without them keeps the rule's own while its action
+        // stays, and gives those of the new kind when it changes — a keep for traces saved again
+        // must not become a keep for logs (McpStore.UpsertRule).
         write.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
-            ToRule(body, existing: null, out var action, out var signals) is { } invalid
+            ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
                 : Results.Ok(RuleDto(store.UpsertRule(null, body.Field!, body.Services, action, signals))));
 
         write.MapPut("/rules/{id}", (string id, McpRuleRequest body, McpStore store) =>
         {
-            if (store.Current.Rules.FirstOrDefault(r => r.Id == id) is not { } existing) return Results.NotFound();
-            return ToRule(body, existing, out var action, out var signals) is { } invalid
+            if (!store.Current.Rules.Any(r => r.Id == id)) return Results.NotFound();
+            return ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
                 : Results.Ok(RuleDto(store.UpsertRule(id, body.Field!, body.Services, action, signals)));
         });
@@ -937,10 +937,10 @@ internal static class McpAdminEndpointMapper
     }
 
     /// <summary>
-    /// The rule a request describes, or why it cannot be one. <paramref name="existing"/> is the
-    /// rule a <c>PUT</c> replaces; null for a new one.
+    /// The rule a request describes, or why it cannot be one. The signals it names, as named — on
+    /// @name too: in traces such a rule judges the span's name, in logs the property of that name.
     /// </summary>
-    private static IResult? ToRule(McpRuleRequest body, McpMaskRule? existing, out MaskAction action, out McpSignals? signals)
+    private static IResult? ToRule(McpRuleRequest body, out MaskAction action, out McpSignals? signals)
     {
         action  = MaskAction.Hash;
         signals = null;
@@ -958,18 +958,6 @@ internal static class McpAdminEndpointMapper
                 named |= one;
             }
             if (named == McpSignals.None) return Invalid("A rule applies to at least one of logs, traces and metrics.", "signals");
-            // The span's name is a part of a span only: a rule on it that claimed logs or metrics
-            // would say in Settings what it does not do. Except the rule an earlier build wrote on
-            // @name — the path of a log property there — which GET gives with the signals of its
-            // kind, logs among them: sent back as they came, they ask for no change, and the rule
-            // is saved as one sent without signals, still hiding that log property while it hides
-            // (McpStore.SpanNameSignals). Read as "traces", they would open the property; refused,
-            // a client that sends a rule back as it got it could not save it at all.
-            if (McpMaskRule.IsSpanName(body.Field) && named != McpSignals.Traces)
-            {
-                if (existing is not null && McpMaskRule.IsSpanName(existing.Field) && named == existing.Signals) return null;
-                return Invalid($"A rule on {McpMaskRule.SpanName} hides the span name, and applies to traces only.", "signals");
-            }
             signals = named;
         }
         return null;
