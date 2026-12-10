@@ -81,8 +81,8 @@ public sealed class AlertAuthorizationTests : IClassFixture<AmetoWebAppFactory>
     /// <summary>
     /// The editor's calls read for a rule's author — validate and preview take a whole rule, its
     /// channels included, and preview runs it against the store — so they are an admin's, as writing
-    /// the rule is. Naming one group of a rule, to acknowledge or silence it, is an operational verb
-    /// like the rule's own: not a viewer's.
+    /// the rule is. Naming one group of a rule, to acknowledge, silence or forget it, is an
+    /// operational verb like the rule's own: not a viewer's.
     /// </summary>
     [Fact]
     public async Task OnlyAnAdmin_ValidatesDraftsOrPreviewsARule_AndAViewerNamesNoGroup()
@@ -100,6 +100,7 @@ public sealed class AlertAuthorizationTests : IClassFixture<AmetoWebAppFactory>
 
         var viewer = ClientAs("viewer");
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsync("/api/alerts/any/ack?group=0123456789abcdef", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.DeleteAsync("/api/alerts/any/groups/0123456789abcdef")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/alerts/silences",
             new { ruleId = "any", minutes = 5, group = "0123456789abcdef" })).StatusCode);
     }

@@ -228,6 +228,23 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 kinds[ruleId] = kind = KeyOf(rule);
                 if (rg.Definition is null && rule is not null) rg.SetDefinition(GroupDefinition(rule));
             }
+            // A group an operator forgot (#202) whose close no check sent before the stop: not taken
+            // back as a group. A firing one's close waits for the rule's next check that reads its
+            // window, as it waited before the stop — the group's last state, as its row keeps it, under
+            // the row's id — and the row goes with that check's write.
+            if (row.ForgottenBy is { } forgottenBy)
+            {
+                if (row.State == AlertState.Firing)
+                {
+                    var lastKey = AlertGroup.Held(row.GroupId, row.Key);
+                    rg.ForgottenCloses[row.GroupId] = new AlertGroupNotice
+                    {
+                        Id = row.GroupId, Key = lastKey.Parts, Label = lastKey.Label, Value = row.LastValue, Note = ForgetNote(forgottenBy),
+                    };
+                }
+                rg.Undeleted.Add(row.GroupId);
+                continue;
+            }
             var group = kind.Trace ? AlertGroup.OfTrace(row.Key, kind.Folded) : AlertGroup.Of(row.Key);
             bool edited = row.Definition is { } was && rg.DefinitionHash is { } current && was != current;
             bool held = edited || group.Id != row.GroupId;
@@ -768,7 +785,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
         if (_groups.TryGetValue(ruleId, out var rg))
         {
-            lock (rg.Gate) firing += rg.Groups.Values.Count(static g => g.State.State == AlertState.Firing);
+            // A group an operator forgot whose close was not sent counts too: its incident is open.
+            lock (rg.Gate) firing += rg.Groups.Values.Count(static g => g.State.State == AlertState.Firing) + rg.ForgottenCloses.Count;
             DropGroupsOf(ruleId);
         }
         if (firing > 0)
@@ -1088,21 +1106,21 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// THE ONE PLACE THAT DECIDES WHICH CLOSE GOES THROUGH A SILENCE (#203). A silence of the rule or
     /// of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send, an
     /// escalation, and a close a check decided — the condition no longer met, a group gone. A close an
-    /// operator's act made goes through them, known by its note: the rule changed, disabled or
-    /// deleted. Its state, or its group, is forgotten with it, so nothing after it would close the
-    /// incident a receiver opened under the rule's or the group's id. Only a firing one is closed; one
-    /// that fired under the silence is closed all the same, as nothing kept tells whether its trigger
-    /// went out.
+    /// operator's act made goes through them, known by its note (<see cref="IsActNote"/>): the rule
+    /// changed, disabled or deleted, a group forgotten (#202). Its state, or its group, is forgotten
+    /// with it, so nothing after it would close the incident a receiver opened under the rule's or the
+    /// group's id. Only a firing one is closed; one that fired under the silence is closed all the
+    /// same, as nothing kept tells whether its trigger went out.
     ///
     /// <para>But for a group the same check took again under the same id, pending or firing — a rule
-    /// changed with its keys kept (<see cref="GroupStep.GoOn"/>): the incident a receiver holds under
-    /// that id goes on, so its close keeps to the silence with what the check decided for the group,
-    /// and its own resolve closes it, once it is heard.</para>
+    /// changed with its keys kept, a group forgotten that is back at the rule's next check, which
+    /// sends its close (<see cref="GroupStep.GoOn"/>): the incident a receiver holds under that id
+    /// goes on, so its close keeps to the silence with what the check decided for the group, and its
+    /// own resolve closes it, once it is heard.</para>
     ///
     /// <para><see cref="Dispatch"/> and <see cref="DispatchGroups"/> ask it of every notice, the rule's
     /// and each group's, and nothing else decides: a close that is to go through a silence is said
-    /// here — a group forgotten (#202) by its note, and a close a check decided (#204), should it go
-    /// through, by what tells it apart.</para>
+    /// here — a close a check decided (#204), should it go through, by what tells it apart.</para>
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
     /// <param name="note">Why it was closed, when not by a check of the rule.</param>
@@ -1110,7 +1128,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// took the group again, pending or firing. Never for a rule's own state, whose incident is under
     /// the rule's id: a rule split now opens its groups under theirs.</param>
     internal static bool PassesSilence(AlertState state, string? note, bool goesOn) =>
-        state == AlertState.Ok && !goesOn && note is RuleChanged or RuleDisabled or RuleDeleted;
+        state == AlertState.Ok && !goesOn && IsActNote(note);
 
     private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
     {
@@ -1385,14 +1403,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// </summary>
     internal Action<AlertFiredEvent>? _onDispatchForTest;
 
+    /// <param name="note">Why a resolve the rule's own check did not decide happened (<see cref="HistoryNote"/>).</param>
     private void Record(AlertRule rule, AlertState state, double value, DateTimeOffset now,
-        string? groupId = null, string? groupLabel = null)
+        string? groupId = null, string? groupLabel = null, string? note = null)
     {
         var entry = new AlertHistoryEntry
         {
             RuleId = rule.Id, RuleName = rule.Name, Severity = rule.Severity,
             State = state, Value = value, Threshold = rule.EffectiveThreshold, At = now,
-            GroupId = groupId, Group = groupLabel,
+            GroupId = groupId, Group = groupLabel, Note = note,
         };
         lock (_histLock)
         {

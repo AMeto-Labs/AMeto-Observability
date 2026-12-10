@@ -33,8 +33,8 @@ public sealed class AlertPersistence
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO alert_history (rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label)
-                VALUES (@id, @name, @sev, @state, @val, @thr, @at, @gid, @glabel)
+                INSERT INTO alert_history (rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label, note)
+                VALUES (@id, @name, @sev, @state, @val, @thr, @at, @gid, @glabel, @note)
                 """;
             cmd.Parameters.AddWithValue("@id",   e.RuleId);
             cmd.Parameters.AddWithValue("@name", e.RuleName);
@@ -45,6 +45,7 @@ public sealed class AlertPersistence
             cmd.Parameters.AddWithValue("@at",   e.At.UtcTicks);
             cmd.Parameters.AddWithValue("@gid",    (object?)e.GroupId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@glabel", (object?)e.Group ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@note",   (object?)e.Note ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to persist alert history"); }
@@ -57,7 +58,7 @@ public sealed class AlertPersistence
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label FROM alert_history ORDER BY at_ticks DESC LIMIT @n";
+            cmd.CommandText = "SELECT rule_id, rule_name, severity, state, value, threshold, at_ticks, group_id, group_label, note FROM alert_history ORDER BY at_ticks DESC LIMIT @n";
             cmd.Parameters.AddWithValue("@n", limit);
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -69,6 +70,7 @@ public sealed class AlertPersistence
                     At = new DateTimeOffset(r.GetInt64(6), TimeSpan.Zero),
                     GroupId = r.IsDBNull(7) ? null : r.GetString(7),
                     Group   = r.IsDBNull(8) ? null : r.GetString(8),
+                    Note    = r.IsDBNull(9) ? null : r.GetString(9),
                 });
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load alert history"); }
@@ -329,8 +331,10 @@ public sealed class AlertPersistence
     /// it changed (and every Pending one, for its <c>For</c> credit across a restart) at once, not a
     /// connection per group. A row's key is written with the row, and not again: a group's row holds
     /// the key it was first written with — a log or a metric group's whole, which its id is the hash
-    /// of (<see cref="AlertGroup.Of"/>) — whatever key a later write of the group gives. False when
-    /// the write failed (the error is logged).
+    /// of (<see cref="AlertGroup.Of"/>) — whatever key a later write of the group gives. Every other
+    /// column is the row's as given, its mark as forgotten (<see cref="AlertGroupStateRow.ForgottenBy"/>)
+    /// too: the write of a group a rule tracks clears the mark. False when the write failed (the
+    /// error is logged).
     /// </summary>
     public bool SaveGroupStates(string ruleId, IReadOnlyList<AlertGroupStateRow> rows) =>
         ApplyGroupStates(ruleId, [], rows);
@@ -403,13 +407,14 @@ public sealed class AlertPersistence
             cmd.CommandText = """
                 INSERT INTO alert_group_state (rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks,
                                                evaluated_ticks, firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated,
-                                               definition_hash)
-                VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc, @def)
+                                               definition_hash, forgotten_by)
+                VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc, @def, @fby)
                 ON CONFLICT(rule_id, group_id) DO UPDATE SET state=excluded.state,
                     last_value=excluded.last_value, pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
                     evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
                     seen_ticks=excluded.seen_ticks, acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by,
-                    escalated=excluded.escalated, definition_hash=excluded.definition_hash
+                    escalated=excluded.escalated, definition_hash=excluded.definition_hash,
+                    forgotten_by=excluded.forgotten_by
                 """;
             var pRid = cmd.Parameters.Add("@rid", SqliteType.Text);
             var pGid = cmd.Parameters.Add("@gid", SqliteType.Text);
@@ -425,12 +430,14 @@ public sealed class AlertPersistence
             var pBy  = cmd.Parameters.Add("@ackedBy", SqliteType.Text);
             var pEsc = cmd.Parameters.Add("@esc", SqliteType.Integer);
             var pDef = cmd.Parameters.Add("@def", SqliteType.Text);
+            var pFby = cmd.Parameters.Add("@fby", SqliteType.Text);
             foreach (var r in rows)
             {
                 pAck.Value = Ticks(r.AckedAt);
                 pBy.Value  = (object?)r.AckedBy ?? DBNull.Value;
                 pEsc.Value = r.Escalated ? 1 : 0;
                 pDef.Value = (object?)r.Definition ?? DBNull.Value;
+                pFby.Value = (object?)r.ForgottenBy ?? DBNull.Value;
                 pRid.Value = ruleId;
                 pGid.Value = r.GroupId;
                 pKey.Value = System.Text.Json.JsonSerializer.Serialize(r.Key);
@@ -504,7 +511,7 @@ public sealed class AlertPersistence
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
-                       firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated, definition_hash
+                       firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated, definition_hash, forgotten_by
                 FROM alert_group_state
                 """;
             using var r = cmd.ExecuteReader();
@@ -517,7 +524,7 @@ public sealed class AlertPersistence
                         r.GetString(1), key, (AlertState)r.GetInt32(3), r.GetDouble(4),
                         At(r, 5), At(r, 6), At(r, 7), At(r, 8), At(r, 9),
                         At(r, 10), r.IsDBNull(11) ? null : r.GetString(11), !r.IsDBNull(12) && r.GetInt32(12) != 0,
-                        r.IsDBNull(13) ? null : r.GetString(13))));
+                        r.IsDBNull(13) ? null : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14))));
                 }
                 catch (Exception ex)
                 {
@@ -610,6 +617,16 @@ public sealed class AlertPersistence
         AddColumn(conn, "alert_state", "acked_ticks INTEGER");
         AddColumn(conn, "alert_state", "acked_by TEXT");
         AddColumn(conn, "alert_state", "escalated INTEGER NOT NULL DEFAULT 0");
+        // Why a resolve that the rule's own check did not decide happened — "group forgotten by X",
+        // "rule changed", "rule disabled", "rule deleted" (#202). Null on every entry written before
+        // it, and on every other entry.
+        AddColumn(conn, "alert_history", "note TEXT");
+        // A group an operator forgot (#202), by the login that did — "" when none was known: the row
+        // is kept, with the group's last state, until the rule's next check that reads its window
+        // sends the group's close and deletes it. Null on every other row. An earlier build reads
+        // such a row as a group it tracks, and its write of the group leaves the mark as it is
+        // (AlertEvaluator.LoadFromDb).
+        AddColumn(conn, "alert_group_state", "forgotten_by TEXT");
 
         PruneHistory();
     }
@@ -662,6 +679,9 @@ public sealed record AlertStateRow(
 /// <param name="Escalated">Whether the incident has been escalated — kept for the same reason.</param>
 /// <param name="Definition">The hash of the rule's definition the group was tracked under
 /// (<c>AlertEvaluator.GroupDefinition</c>); null on a row an earlier build wrote.</param>
+/// <param name="ForgottenBy">Set when an operator forgot the group (#202) — the login, or "" when none was
+/// known: the row holds the group's last state until the rule's next check that reads its window
+/// closes it and deletes the row. Null for a group the rule tracks.</param>
 public sealed record AlertGroupStateRow(
     string                 GroupId,
     IReadOnlyList<string?> Key,
@@ -675,4 +695,5 @@ public sealed record AlertGroupStateRow(
     DateTimeOffset?        AckedAt    = null,
     string?                AckedBy    = null,
     bool                   Escalated  = false,
-    string?                Definition = null);
+    string?                Definition = null,
+    string?                ForgottenBy = null);

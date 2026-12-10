@@ -397,6 +397,53 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal(JsonValueKind.Null, acked["ack-two"]);
     }
 
+    /// <summary>
+    /// Forgetting one group (#202): 204 for a group the rule tracks; 404 for one it does not and for
+    /// no such rule. Naming the group takes the right to see it, as acknowledging it does: a caller
+    /// who may not see the keys gets the same refusal for an id the rule tracks and for one it does
+    /// not, and forgets nothing. The close the rule's next check sends — the group back in its window,
+    /// taken again — is in the history with the note of who forgot it, which a reader who may not see
+    /// the group reads too, the group hidden.
+    /// </summary>
+    [Fact]
+    public async Task Forgetting_a_group_takes_the_right_to_see_it_and_its_close_names_who_forgot_it()
+    {
+        await SeedErrors(("forget-api", 3));
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = "forget api", source = "Log", filter = "@service = 'forget-api'",
+            groupBy = new[] { "@service" }, perGroup = true, threshold = 1.0, windowSeconds = 3600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+        var evaluator = _factory.Services.GetRequiredService<AlertEvaluator>();
+        await evaluator.EvaluateOnceAsync();
+
+        var states = await As().GetFromJsonAsync<JsonElement>("/api/alerts/state");
+        string group = states.EnumerateArray().Single(s => s.GetProperty("ruleId").GetString() == id)
+            .GetProperty("groups")[0].GetProperty("id").GetString()!;
+        const string untracked = "0123456789abcdef";
+
+        var blind = As("manager", perm: 2);   // may view metrics, not logs
+        foreach (var g in new[] { group, untracked })
+            Assert.Equal(HttpStatusCode.Forbidden, (await blind.DeleteAsync($"/api/alerts/{id}/groups/{g}")).StatusCode);
+
+        var seeing = As("manager", perm: 1);
+        Assert.Equal(HttpStatusCode.NotFound,  (await seeing.DeleteAsync($"/api/alerts/{id}/groups/{untracked}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,  (await seeing.DeleteAsync($"/api/alerts/no-such-rule/groups/{group}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await seeing.DeleteAsync($"/api/alerts/{id}/groups/{group}")).StatusCode);
+
+        await evaluator.EvaluateOnceAsync();   // the close goes with the next check (this one, or a timed one before it)
+        foreach (var (reader, label) in new[] { (seeing, "forget-api"), (blind, "(a group)") })
+        {
+            var closes = (await reader.GetFromJsonAsync<JsonElement>("/api/alerts/history")).EnumerateArray()
+                .Where(h => h.GetProperty("ruleId").GetString() == id && h.GetProperty("state").GetString() == "Ok").ToList();
+            var closed = Assert.Single(closes);   // one close: the blind caller's refusals forgot nothing
+            Assert.Equal((label, "group forgotten by integration-test-manager"),
+                         (closed.GetProperty("group").GetString(), closed.GetProperty("note").GetString()));
+        }
+    }
+
     // ── What the API keeps (who may call it: AlertAuthorizationTests) ─────────
 
     [Fact]
