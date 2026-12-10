@@ -242,8 +242,9 @@ public sealed class AlertForSkippedTicksTests : IAsyncLifetime
 
     /// <summary>
     /// The migration: an <c>alert_state</c> table created before <c>evaluated_ticks</c> existed gains the
-    /// column in place when the persistence opens, its rows read back with no evaluation time, and a
-    /// write then carries one. Opening it again changes nothing.
+    /// column in place when the persistence opens — and the incident's columns after it — its rows read
+    /// back with no evaluation time and no incident, and a write then carries one. Opening it again
+    /// changes nothing.
     /// </summary>
     [Fact]
     public void An_alert_state_table_from_before_the_column_is_migrated_in_place()
@@ -264,6 +265,9 @@ public sealed class AlertForSkippedTicksTests : IAsyncLifetime
         var persist = new AlertPersistence(_dir, NullLogger<AlertPersistence>.Instance);
         var old = Assert.Single(persist.LoadStates());
         Assert.Equal(("old", AlertState.Pending, (DateTimeOffset?)null), (old.RuleId, old.State, old.Evaluated));
+        // The incident's columns (#180) are there too, and say nothing of it.
+        Assert.Equal(((DateTimeOffset?)null, (DateTimeOffset?)null, (string?)null, false),
+            (old.FiringSince, old.AckedAt, old.AckedBy, old.Escalated));
 
         persist.SaveState("old", AlertState.Pending, 7, old.Pending, null, evaluatedAt: At(3));
         var again = Assert.Single(new AlertPersistence(_dir, NullLogger<AlertPersistence>.Instance).LoadStates());

@@ -304,6 +304,12 @@ public sealed partial class AlertEvaluator
     /// <summary>The note a group's resolve carries when it ended because the rule did, not its value.</summary>
     private const string RuleChanged = "rule changed";
 
+    /// <summary>The note of the resolve a rule disabled sends for its firing state, or for each firing group of it (#180).</summary>
+    private const string RuleDisabled = "rule disabled";
+
+    /// <summary>The note of the resolve a rule deleted sends for its firing state, or for each firing group of it (#180).</summary>
+    private const string RuleDeleted = "rule deleted";
+
     /// <summary>
     /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
     /// that came before this process began looking — the first check that looked. A restart adds no
@@ -947,8 +953,8 @@ public sealed partial class AlertEvaluator
     };
 
     /// <summary>
-    /// Forgets a rule's groups — in memory and on disk — without a word: a rule disabled or
-    /// deleted, which close nothing at the receivers for a rule as a whole either. Nothing to do
+    /// Forgets a rule's groups — in memory and on disk — without a word: the groups of a rule this
+    /// run never read, whose channels are not known (<see cref="DropUnknownRule"/>). Nothing to do
     /// for a rule that has none.
     /// </summary>
     private void DropGroupsOf(string ruleId)
@@ -958,11 +964,13 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
-    /// A rule no longer split by groups: its groups go, and a firing one is resolved — "rule
-    /// changed" — in the history and at the receivers, so the incident opened under its id is
-    /// closed where it was opened. Nothing to do for a rule that has none.
+    /// A rule's groups go — in memory and on disk — and a firing one is resolved, with
+    /// <paramref name="note"/>, in the history and at the receivers, so the incident opened under its
+    /// id is closed where it was opened: the rule no longer split by groups ("rule changed"),
+    /// disabled ("rule disabled") or deleted ("rule deleted", as the cycles last read it — #180).
+    /// Nothing to do for a rule that has none.
     /// </summary>
-    private void CloseGroupsOf(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox)
+    private void CloseGroupsOf(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox, string note)
     {
         if (!_groups.TryRemove(rule.Id, out var rg)) return;
         var closed = new List<AlertGroupNotice>();
@@ -970,7 +978,7 @@ public sealed partial class AlertEvaluator
         {
             lock (rg.Gate)
                 foreach (var gs in rg.Groups.Values)
-                    if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+                    if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, note));
             DropRows(rule.Id, rg);
         }
         foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
@@ -983,10 +991,12 @@ public sealed partial class AlertEvaluator
     /// end of every cycle while the rule tracks no groups (<see cref="RetryDrops"/>), or by the first
     /// write of the groups it tracks anew (<see cref="RuleGroups.DropPending"/>). A restart before
     /// then takes the rows back as the rule's groups (<see cref="LoadFromDb"/>): a rule still disabled
-    /// or deleted drops them again, with no word; one no longer split closes the firing ones again
-    /// ("rule changed"); one enabled again keeps them as its groups — a firing one as notified, its
-    /// receiver's incident left open by the disable — unless its definition is another now, which its
-    /// first check closes. Under <see cref="RuleGroups.SaveGate"/>.
+    /// closes the firing ones again ("rule disabled"); one deleted before the restart is not known to
+    /// it, and drops them with no word (<see cref="DropUnknownRule"/>); one no longer split closes the
+    /// firing ones again ("rule changed"); one enabled again keeps them as its groups — a firing one
+    /// as notified, though the disable resolved it at its receivers: a re-send opens it there again,
+    /// and its resolve closes it once more — unless its definition is another now, which its first
+    /// check closes. Under <see cref="RuleGroups.SaveGate"/>.
     /// </summary>
     private void DropRows(string ruleId, RuleGroups rg)
     {
@@ -1039,26 +1049,57 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
-    /// A rule now split by groups: the state it had as a whole goes — in memory and on disk, so
-    /// undoing the split does not bring it back — and a firing one is resolved, "rule changed".
-    /// A delete that does not go through is done again by the rule's next check, with nothing more
-    /// sent: the state stays in memory, closed — afresh, Ok — so the rule split still deletes its row
-    /// and resolves nothing, and one no longer split by then writes that state over the row
-    /// (<see cref="MutableState.Unsaved"/>). A restart before then finds the row, and closes it again.
+    /// A rule's own state goes — in memory and on disk — and a firing one is resolved, with
+    /// <paramref name="note"/>, in the history and at the receivers: the rule now split by groups
+    /// ("rule changed", so undoing the split does not bring the state back), disabled
+    /// ("rule disabled") or deleted ("rule deleted", as the cycles last read it — #180). Under the
+    /// state, as every write of it is: an acknowledgement that found it before writes nothing after
+    /// (<see cref="MutableState.Dropped"/>), and one written before is deleted with it. Nothing to do
+    /// for a rule that has none.
     /// </summary>
-    private void CloseRuleState(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox)
+    private void CloseRuleState(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox, string note)
     {
         if (!_states.TryGetValue(rule.Id, out var st)) return;
-        if (st.State == AlertState.Firing)
+        _onCheckStateAtGateForTest?.Invoke(rule.Id);
+        lock (st)
         {
-            Record(rule, AlertState.Ok, st.LastValue, now);
-            Dispatch(outbox, rule, AlertState.Ok, st.LastValue, now, note: RuleChanged);
+            if (st.State == AlertState.Firing)
+            {
+                Record(rule, AlertState.Ok, st.LastValue, now);
+                Dispatch(outbox, rule, AlertState.Ok, st.LastValue, now, note: note);
+            }
+            DeleteRuleState(rule.Id, st, note switch
+            {
+                RuleChanged  => SplitStateNotDeleted,
+                RuleDisabled => DisabledStateNotDeleted,
+                _            => DeletedStateNotDeleted,
+            });
         }
-        if (_persist.DeleteState(rule.Id, out var error)) { _states.TryRemove(rule.Id, out _); return; }
-        _states[rule.Id] = new MutableState { Unsaved = true };
-        WarnUnwritten(rule.Id,
-            "the delete of the state it had as a whole, now that it is split, did not go through; its next check deletes it", error);
     }
+
+    /// <summary>
+    /// Deletes a rule's own state, closed, in memory and on disk: nothing writes it after
+    /// (<see cref="MutableState.Dropped"/>). A delete that does not go through is done again with
+    /// nothing more sent: the state stays in memory, closed — afresh, Ok — so the next close of it
+    /// deletes its row and resolves nothing, and a check of the rule before then — no longer split,
+    /// enabled again — writes that state over the row (<see cref="MutableState.Unsaved"/>). A restart
+    /// before then finds the row, and closes it again. Under the state.
+    /// </summary>
+    private void DeleteRuleState(string ruleId, MutableState st, string notDeleted)
+    {
+        st.Dropped = true;
+        if (_persist.DeleteState(ruleId, out var error)) { _states.TryRemove(KeyValuePair.Create(ruleId, st)); return; }
+        _states[ruleId] = new MutableState { Unsaved = true };
+        WarnUnwritten(ruleId, notDeleted, error);
+    }
+
+    private const string SplitStateNotDeleted =
+        "the delete of the state it had as a whole, now that it is split, did not go through; its next check deletes it";
+    private const string DisabledStateNotDeleted =
+        "the delete of its state, now that it is disabled, did not go through; every cycle does it again while it is disabled, "
+      + "and its first check writes its state over the row if it is enabled again before then";
+    private const string DeletedStateNotDeleted =
+        "the delete of its state, now that it is deleted, did not go through; every cycle does it again";
 
     /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>
     private static AlertStateSnapshot GroupSummary(AlertRule rule, RuleGroups? rg, string? error, AlertSkip? skipped)

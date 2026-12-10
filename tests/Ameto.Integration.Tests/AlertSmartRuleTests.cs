@@ -1613,6 +1613,401 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.DoesNotContain(_log.Lines, l => l.Contains("no longer stand for a group", StringComparison.Ordinal));
     }
 
+    // ── A rule disabled or deleted (#180) ────────────────────────────────────────
+
+    /// <summary>
+    /// A rule not split, disabled while it fires: the next cycle resolves it — "rule disabled" — in
+    /// the history and at its channels, and forgets its state, its row with it. The cycles after it
+    /// find nothing to close, a restart neither, and the rule enabled again starts afresh: its first
+    /// check that sees the breach announces it.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_disabled_while_it_fires_is_resolved_rule_disabled_once_and_forgotten()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("off", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        Assert.NotNull(StoredState(rule));
+        _sent.Clear();
+
+        Save(WholeRule("off", 3, b => b.Enabled = false));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "rule disabled", 5d, 0), (closed.State, closed.Note, closed.Value, closed.Groups.Count));
+        var history = _evaluator.GetHistory();
+        Assert.Equal((rule.Id, AlertState.Ok), (history[0].RuleId, history[0].State));
+        Assert.Null(StoredState(rule));
+        Assert.Equal(AlertState.Ok, StateOf(rule).State);
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+
+        Save(WholeRule("off", 3));   // enabled again
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.Equal(AlertState.Firing, Assert.Single(_sent).State);
+    }
+
+    /// <summary>
+    /// A rule split by groups, disabled while two of its groups fire: one notification resolves both
+    /// — "rule disabled" each — the history says so per group, and their rows go.
+    /// </summary>
+    [Fact]
+    public async Task A_split_rule_disabled_resolves_each_firing_group_rule_disabled()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "orders", 4);
+        Write(_t0, "auth", 1);
+        var rule = Save(SplitRule("off-split", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments and orders fire
+        _sent.Clear();
+
+        Save(SplitRule("off-split", 3, b => b.Enabled = false));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal(AlertState.Ok, closed.State);
+        Assert.Equal(new[] { ("orders", "rule disabled"), ("payments", "rule disabled") },
+            closed.Groups.Select(g => (g.Label, g.Note!)).Order());
+        Assert.Equal(new[] { "orders", "payments" },
+            _evaluator.GetHistory().Where(h => h.State == AlertState.Ok).Select(h => h.Group!).Order());
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A rule not split, deleted while it fires — saved after the evaluator started, so only the
+    /// cycles read it: the next cycle resolves it — "rule deleted" — through the rule as the last
+    /// check read it, which the store no longer holds, and its row goes. Nothing is sent after.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_deleted_while_it_fires_is_resolved_rule_deleted_as_the_last_check_read_it()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("gone-whole", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        _sent.Clear();
+
+        Assert.True(_store.Delete(rule.Id));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "rule deleted", rule.Id), (closed.State, closed.Note, closed.Rule.Id));
+        Assert.Equal((rule.Id, AlertState.Ok), (_evaluator.GetHistory()[0].RuleId, _evaluator.GetHistory()[0].State));
+        Assert.Null(StoredState(rule));
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>A rule split by groups, deleted while a group fires: the group is resolved, "rule deleted", and its row goes.</summary>
+    [Fact]
+    public async Task A_split_rule_deleted_resolves_each_firing_group_rule_deleted()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("gone-split", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires
+        _sent.Clear();
+
+        Assert.True(_store.Delete(rule.Id));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "payments", "rule deleted"), (closed.State, Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A rule deleted after a restart, before the first cycle: it is closed with the rule as the
+    /// store held it at the start — no cycle has read it yet.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_deleted_before_the_first_cycle_after_a_restart_is_closed_as_the_store_held_it_then()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("gone-early", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        var restarted = Restart();
+        Assert.True(_store.Delete(rule.Id));
+        _sent.Clear();
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "rule deleted"), (closed.State, closed.Note));
+        Assert.Null(StoredState(rule));
+    }
+
+    /// <summary>
+    /// A rule deleted after the last check before a stop: the restart does not know it — its channels
+    /// are gone with it — so its firing state is dropped with nothing sent, its row with it, and the
+    /// log names the rule and says its receivers' incident stays open.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_deleted_before_a_stop_no_check_saw_is_dropped_with_nothing_sent_and_said()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("gone-unseen", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        Assert.True(_store.Delete(rule.Id));   // and the server stops before the next cycle
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Empty(_sent);
+        Assert.Null(StoredState(rule));
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Alert rule gone-unseen is deleted, and 1 incident(s) of it were firing when the server started", StringComparison.Ordinal));
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));   // said once
+        Assert.Single(_log.Lines, l => l.StartsWith("Alert rule gone-unseen is deleted", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A rule disabled while the store refuses the delete of its state: it is resolved once, the log
+    /// says the delete did not go through, and the next cycle deletes the row with nothing sent again.
+    /// </summary>
+    [Fact]
+    public async Task A_disabled_rule_whose_state_could_not_be_deleted_deletes_it_at_the_next_cycle_with_nothing_sent_again()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("off-kept", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        _sent.Clear();
+
+        Save(WholeRule("off-kept", 3, b => b.Enabled = false));
+        RenameTable("alert_state", "alert_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // resolved; the delete of its row fails
+        RenameTable("alert_state_away", "alert_state");
+        Assert.Equal((AlertState.Ok, "rule disabled"), (Assert.Single(_sent).State, _sent.Single().Note));
+        Assert.NotNull(StoredState(rule));
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Alert rule off-kept: the delete of its state, now that it is disabled, did not go through; every cycle does it again "
+          + "while it is disabled, and its first check writes its state over the row if it is enabled again before then. "
+          + "0 more of its writes", StringComparison.Ordinal));
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Null(StoredState(rule));
+    }
+
+    // ── A rule's own incident across a restart (#180) ────────────────────────────
+
+    /// <summary>
+    /// A rule not split keeps its acknowledgement across a restart: the row has it as soon as it is
+    /// made, the restarted rule shows it, and the check after the restart neither re-sends the rule
+    /// nor escalates it, though both are due.
+    /// </summary>
+    [Fact]
+    public async Task A_rules_acknowledgement_survives_a_restart_and_keeps_it_from_being_resent_or_escalated()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("acked", 3, b => { b.Repeat = TimeSpan.FromMinutes(1); b.Escalate = TimeSpan.FromMinutes(2); }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops"));
+        Assert.Equal("ops", StoredState(rule)!.AckedBy);
+        _sent.Clear();
+
+        var restarted = Restart();
+        var state = restarted.GetStates().Single(s => s.RuleId == rule.Id);
+        Assert.Equal((AlertState.Firing, "ops"), (state.State, state.AckedBy));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));   // a re-send and the escalation due: neither, acknowledged
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// An acknowledgement withdrawn is withdrawn on disk too: after a restart the rule is not
+    /// acknowledged, and its re-send goes.
+    /// </summary>
+    [Fact]
+    public async Task A_rules_withdrawn_acknowledgement_stays_withdrawn_after_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("unacked", 3, b => b.Repeat = TimeSpan.FromMinutes(1)));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops"));
+        Assert.True(_evaluator.Unacknowledge(rule.Id));
+        Assert.Null(StoredState(rule)!.AckedBy);
+        _sent.Clear();
+
+        var restarted = Restart();
+        Assert.Null(restarted.GetStates().Single(s => s.RuleId == rule.Id).AckedBy);
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.False(Assert.Single(_sent).IsEscalation);   // the re-send
+    }
+
+    /// <summary>
+    /// A rule's escalation is counted from when it began firing, across a restart — not from the
+    /// restart — and an escalated rule is not escalated again after one.
+    /// </summary>
+    [Fact]
+    public async Task A_rules_escalation_is_counted_from_when_it_began_firing_and_not_repeated_after_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("escalated", 3, b => b.Escalate = TimeSpan.FromMinutes(2)));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: firing since minute 1
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));   // two minutes firing, one since the restart
+        Assert.True(Assert.Single(_sent).IsEscalation);
+        _sent.Clear();
+
+        var again = Restart();
+        await again.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// A row whose incident began to fire before its condition began to hold holds another
+    /// incident's acknowledgement — an earlier release, rolled back to, wrote the state of the next
+    /// incident over the row and left the columns it does not know as they were — so it is taken as
+    /// that release's row: not acknowledged, and its re-send goes.
+    /// </summary>
+    [Fact]
+    public async Task A_rows_acknowledgement_of_an_earlier_incident_is_not_taken_as_the_one_of_the_incident_it_holds()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("rolled-back", 3, b => b.Repeat = TimeSpan.FromMinutes(1)));
+        Assert.True(_persist.SaveState(new AlertStateRow(rule.Id, AlertState.Firing, 5,
+            Pending: _t0.AddMinutes(3), Fired: _t0.AddMinutes(3), Evaluated: _t0.AddMinutes(3),
+            FiringSince: _t0, AckedAt: _t0.AddMinutes(1), AckedBy: "ops", Escalated: true), out _));
+
+        var restarted = Restart();
+        Assert.Null(restarted.GetStates().Single(s => s.RuleId == rule.Id).AckedBy);
+        _sent.Clear();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
+        Assert.False(Assert.Single(_sent).IsEscalation);   // the re-send, not held back
+    }
+
+    // ── One writer of a rule's own state (#180) ──────────────────────────────────
+
+    /// <summary>
+    /// An acknowledgement made while a check writes the rule's state waits for that write and goes
+    /// after it: the check's row, taken before the acknowledgement, does not overwrite it, and a
+    /// restart finds the rule acknowledged.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_of_a_rule_made_while_a_check_writes_its_state_is_written_after_it()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("ack-in-check-whole", 3, b => b.For = TimeSpan.FromMinutes(1)));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // Pending
+        Assert.Equal(AlertState.Pending, StateOf(rule).State);
+
+        Task<bool>? ack = null;
+        Thread? acking = null;
+        _evaluator._onAckStateFoundForTest = _ => Volatile.Write(ref acking, Thread.CurrentThread);
+        _evaluator._onStateRowTakenForTest = _ =>
+        {
+            _evaluator._onStateRowTakenForTest = null;
+            ack = Task.Run(() => _evaluator.Acknowledge(rule.Id, "ops"));
+            UntilParkedOrDone(ack, () => Volatile.Read(ref acking));   // one not held back writes its row now, before the check's
+        };
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // Firing: its row taken, and it is acknowledged
+        _evaluator._onAckStateFoundForTest = null;
+        Assert.True(await ack!.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        var restarted = Restart();
+        var state = restarted.GetStates().Single(s => s.RuleId == rule.Id);
+        Assert.Equal((AlertState.Firing, "ops"), (state.State, state.AckedBy));
+    }
+
+    /// <summary>
+    /// A cycle that comes while an acknowledgement writes — the rule disabled — waits for it: it
+    /// resolves the rule, "rule disabled", and deletes its row after the acknowledgement wrote it. No
+    /// row brings the rule back after a restart, and nothing resolves it a second time.
+    /// </summary>
+    [Fact]
+    public async Task A_close_that_comes_while_an_acknowledgement_writes_deletes_the_row_after_it()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("ack-then-off", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        _sent.Clear();
+
+        Save(WholeRule("ack-then-off", 3, b => b.Enabled = false));
+        Task? check = null;
+        Thread? checking = null;
+        _evaluator._onCheckStateAtGateForTest = _ => Volatile.Write(ref checking, Thread.CurrentThread);
+        _evaluator._onStateRowTakenForTest = _ =>
+        {
+            _evaluator._onStateRowTakenForTest = null;
+            check = Task.Run(() => _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2)));
+            UntilParkedOrDone(check, () => Volatile.Read(ref checking));   // one not held back deletes the row now, before the acknowledgement writes it
+        };
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops"));
+        await check!.WaitAsync(TimeSpan.FromSeconds(10));
+        _evaluator._onCheckStateAtGateForTest = null;
+
+        Assert.Equal((AlertState.Ok, "rule disabled"), (Assert.Single(_sent).State, _sent.Single().Note));
+        Assert.Null(StoredState(rule));
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// An acknowledgement that found the rule's state before a cycle closed it — the rule disabled —
+    /// and comes to write after the close writes nothing: it answers that there was nothing to
+    /// acknowledge, and no row of the disabled rule comes back.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_that_comes_after_the_rules_state_was_closed_writes_nothing()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("ack-after-off", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+
+        Save(WholeRule("ack-after-off", 3, b => b.Enabled = false));
+        _evaluator._onAckStateFoundForTest = _ =>
+        {
+            _evaluator._onAckStateFoundForTest = null;
+            // The cycle runs on another thread and this one waits for it: it closes the state and
+            // deletes its row before the acknowledgement takes the state.
+            Assert.True(Task.Run(() => _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2))).Wait(TimeSpan.FromSeconds(10)));
+        };
+        Assert.False(_evaluator.Acknowledge(rule.Id, "ops"));
+        Assert.Null(StoredState(rule));
+    }
+
+    /// <summary>
+    /// An acknowledgement of a rule whose write did not go through is in effect all the same — it
+    /// answers as one that was written — and the log says that a restart before the rule's next
+    /// check loses it. That check writes the state, unchanged, and a restart after it finds the rule
+    /// acknowledged.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_of_a_rule_whose_write_failed_is_written_by_the_next_check()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("ack-unwritten-whole", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+
+        RenameTable("alert_state", "alert_state_away");
+        Assert.True(_evaluator.Acknowledge(rule.Id, "ops"));   // its write cannot go through
+        RenameTable("alert_state_away", "alert_state");
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            $"Alert rule {rule.Id}: the acknowledgement could not be written. It is in effect; the rule's next check writes it, "
+          + "and a restart before then loses it", StringComparison.Ordinal));
+        Assert.Equal("ops", StateOf(rule).AckedBy);
+        Assert.Null(StoredState(rule)!.AckedBy);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // no change of state: written all the same
+        Assert.Equal("ops", StoredState(rule)!.AckedBy);
+
+        var restarted = Restart();
+        Assert.Equal("ops", restarted.GetStates().Single(s => s.RuleId == rule.Id).AckedBy);
+    }
+
+    /// <summary>A rule not split: the split rule's fields with no group-by and one incident.</summary>
+    private static AlertRule WholeRule(string id, double threshold, Action<AlertRuleBuilder>? tweak = null) =>
+        SplitRule(id, threshold, b => { b.GroupBy = null; b.PerGroup = false; tweak?.Invoke(b); });
+
+    /// <summary>A rule's own row in <c>alert_state</c>; null when it has none.</summary>
+    private AlertStateRow? StoredState(AlertRule rule) => _persist.LoadStates().SingleOrDefault(s => s.RuleId == rule.Id);
+
     // ── Search slots ─────────────────────────────────────────────────────────────
 
     /// <summary>
