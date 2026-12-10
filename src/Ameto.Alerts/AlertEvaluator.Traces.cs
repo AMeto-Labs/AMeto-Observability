@@ -15,7 +15,11 @@ namespace Ameto.Alerts;
 /// </summary>
 public sealed partial class AlertEvaluator
 {
-    /// <summary>The most spans one read of a trace rule takes, newest first: the N of "by the newest N spans".</summary>
+    /// <summary>
+    /// The span limit of one read of a trace rule, newest first. A read that stops inside an instant
+    /// takes up to as many again of it, and past those cuts it (<see cref="SpanScanFloor.InstantCut"/>):
+    /// up to twice this many spans. The N of "by the newest N spans" is the count it took.
+    /// </summary>
     public const int MaxTraceSpans = 10_000;
 
     /// <summary>
@@ -66,18 +70,25 @@ public sealed partial class AlertEvaluator
     /// </summary>
     private static bool LegacyNeedsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
 
-    /// <summary>The most spans one read takes: <see cref="TraceSpanLimit"/>, as the engine bounds it.</summary>
+    /// <summary>
+    /// The span limit a read asks for: <see cref="TraceSpanLimit"/>, as the engine bounds it. A read cut
+    /// inside an instant takes up to twice it (<see cref="TraceQLExecutor.MostAggregatedSpans"/>).
+    /// </summary>
     private int SpanLimit => Math.Clamp(TraceSpanLimit, 1, TraceQLExecutor.MaxAggregateSpans);
 
-    /// <summary>The scan stopped at the span limit: it handed over as many spans as one read takes.</summary>
-    private bool StoppedAtLimit(SpanAggregation read) => read.Truncated && read.SpansRead >= SpanLimit;
+    /// <summary>
+    /// The scan stopped of itself above the window's start — at its span limit, or at the spans it may
+    /// examine or its time (<see cref="SpanAggregation.StopCause"/>): what it read is the window's newest
+    /// matching spans, every one above the point it stopped at — or at it, when it cut that instant.
+    /// </summary>
+    private static bool StoppedAtLimit(SpanAggregation read) => read.StopCause != SpanScanStop.None;
 
     /// <summary>
-    /// The scan stopped short of the window, but not at its limit and not at data the store cannot
-    /// read: at a segment it could not open right now — a compaction handing it over, a file another
-    /// process held — which the store answers as "ask me again", going on to older segments.
+    /// The scan met a segment it could not open right now — a compaction handing it over, a file another
+    /// process held — which the store answers as "ask me again" (<see cref="SpanAggregation.RetryAboveNano"/>),
+    /// going on to older segments.
     /// </summary>
-    private bool AskAgain(SpanAggregation read) => read.Truncated && !read.Unreadable && read.SpansRead < SpanLimit;
+    private static bool AskAgain(SpanAggregation read) => read.RetryAboveNano is not null;
 
     /// <summary>
     /// A span read that gives a rule the statistics can answer back to them — read because they
@@ -193,8 +204,23 @@ public sealed partial class AlertEvaluator
     private static AlertGroup GroupOf(SpanGroupStats g, bool[] folded)
     {
         var parts = new string?[g.Key.Count];
-        for (int i = 0; i < parts.Length; i++) parts[i] = g.Key[i].Kind == SpanKeyKind.Value ? g.Key[i].Text : null;
+        for (int i = 0; i < parts.Length; i++) parts[i] = PartOf(g.Key[i]);
         return AlertGroup.OfTrace(parts, folded);
+    }
+
+    /// <summary>
+    /// A key value as <see cref="AlertGroup.OfTrace"/> takes it. One the engine kept shortened — longer than
+    /// <see cref="SpanKeyPart.MaxPartLength"/> — is cut here as a group cuts the whole value: its first
+    /// <see cref="AlertGroup.KeptPrefixLength"/> characters and the engine's hash of the whole, which is the
+    /// group's own (<see cref="SpanKeyPart.Hash"/>) — so the group the whole value names.
+    /// </summary>
+    internal static string? PartOf(SpanKeyPart part)
+    {
+        if (part.Kind != SpanKeyKind.Value) return null;
+        if (!part.Shortened) return part.Text;
+        string text = part.Text!;
+        int cut = char.IsHighSurrogate(text[AlertGroup.KeptPrefixLength - 1]) ? AlertGroup.KeptPrefixLength - 1 : AlertGroup.KeptPrefixLength;
+        return string.Concat(text.AsSpan(0, cut), "… #", part.Hash);
     }
 
     /// <summary>
@@ -536,11 +562,13 @@ public sealed partial class AlertEvaluator
             return null;
         }
 
-        // The group limit is the span limit, so no group is dropped: the engine keeps the largest,
-        // and a rule that fires below its threshold has its smallest for its worst. The worst are
-        // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
+        // The group limit is the most spans the read can fold — its span limit, and as many again of
+        // the instant it stops at — so no group is dropped: the engine keeps the largest, and a rule
+        // that fires below its threshold has its smallest for its worst. The worst are picked here
+        // (SortWorstFirst), as a log rule picks them from its aggregation's groups.
         Task<SpanAggregation> Aggregate(CancellationToken token) => TraceQLExecutor.AggregateAsync(
-            traces, predicate, from, to, keys, spanLimit: SpanLimit, groupLimit: SpanLimit, matches: matches, ct: token);
+            traces, predicate, from, to, keys, spanLimit: SpanLimit,
+            groupLimit: TraceQLExecutor.MostAggregatedSpans(SpanLimit), matches: matches, ct: token);
     }
 
     /// <summary>
@@ -564,16 +592,16 @@ public sealed partial class AlertEvaluator
         DateTimeOffset to, DateTimeOffset readAt, bool preview)
     {
         bool atLimit = StoppedAtLimit(agg);
-        bool unread  = agg.Unreadable || agg.Truncated && !atLimit;
+        bool unread  = agg.Unreadable || agg.RetryAboveNano is not null;
         TimeSpan? covers = null, longest = null;
         if (atLimit)
         {
-            var floor = DateTimeOffset.UnixEpoch.AddTicks(agg.ScanFloorNano / TimeSpan.NanosecondsPerTick);
+            var floor = DateTimeOffset.UnixEpoch.AddTicks(agg.StopFloorNano / TimeSpan.NanosecondsPerTick);
             covers  = to - floor     > TimeSpan.Zero ? to - floor     : TimeSpan.Zero;
             longest = readAt - floor > TimeSpan.Zero ? readAt - floor : TimeSpan.Zero;
         }
         string? newest = atLimit
-            ? $"only the newest {agg.SpansRead.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window were read"
+            ? $"only the newest {agg.SpansMatched.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} spans of the window were read"
             : null;
         string? why = Both(newest, unread ? AlertReading.DataUnreadReason : null);
         if (why is not null && !preview)
@@ -588,10 +616,10 @@ public sealed partial class AlertEvaluator
             Sampled         = why is not null,
             PartialReason   = why,
             UnreadData      = unread,
-            SpansRead       = atLimit ? agg.SpansRead : null,
+            SpansRead       = atLimit ? agg.SpansMatched : null,
             SampleCovers    = covers,
             SampleLongestMs = longest?.TotalMilliseconds,
-            Scanned         = agg.SpansRead,
+            Scanned         = agg.SpansExamined,
             GroupsFound     = groupsFound,
             Road            = AlertReadRoad.Spans,
         };

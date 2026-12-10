@@ -162,8 +162,9 @@ internal static class SpanWriter
 
     /// <summary>
     /// Header flag (byte 26), bit 0: every span in the file is in start order ACROSS blocks, checked
-    /// span by span by the writer that set it. Only the streaming merge sets it (<see cref="WriteMerged"/>
-    /// refuses to publish a file it could not keep in order); a flush writes 0, byte for byte as before.
+    /// span by span by the writer that set it. The streaming merge sets it (<see cref="WriteMerged"/>
+    /// refuses to publish a file it could not keep in order), and since Д1 so does a flush or a materialising
+    /// merge (<see cref="Write"/>, which sorts its batch) when its order checks out.
     /// A reader that sees it may skip the blocks before a time window and stop after it
     /// (<c>SpanReader.StreamMatchingSpans</c>). Every reader that predates it reads the byte and
     /// ignores it, so the flag changes no file for them.
@@ -304,6 +305,31 @@ internal static class SpanWriter
         }
     }
 
+    /// <summary>Whether every span of <paramref name="spans"/> starts at or after the one before it.</summary>
+    private static bool InStartOrder(in OrderedSpans spans)
+    {
+        long prev = long.MinValue;
+        for (int i = 0; i < spans.Count; i++)
+        {
+            long start = spans[i].StartTimeUnixNano;
+            if (start < prev) return false;
+            prev = start;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Test hook: <see cref="Write"/> in the order given, NOT sorted — the file a writer that skipped its sort
+    /// would leave, for the test that such a file is not flagged as in start order. The first and the last span
+    /// of <paramref name="order"/> are the header's range, as for <see cref="Write"/>.
+    /// </summary>
+    internal static SpanSegmentInfo WriteInGivenOrderForTest(string dataDir, IList<SpanRecord> spans, int[] order,
+                                                             ushort version = DefaultVersion)
+    {
+        var batch = new OrderedSpans(spans, order, spans.Count);
+        return WriteOrdered(dataDir, in batch, recoverable: true, onNamed: null, onTraceIndex: null, version, scratch: null, FlushLevel);
+    }
+
     /// <summary>
     /// The body of <see cref="Write"/>, once the flush order is known. Split out so the rented
     /// permutation has exactly one <c>finally</c> guarding it, however this method leaves.
@@ -316,6 +342,12 @@ internal static class SpanWriter
         int  count   = spans.Count;
         long minNano = spans[0].StartTimeUnixNano;
         long maxNano = spans[count - 1].StartTimeUnixNano;
+
+        // SAID, NOT ONLY DONE (Д1). Write sorts the batch by start, so every flush is in start order across
+        // its blocks — and said nothing of it, so every reader read it whole. The flag is what lets a span scan
+        // read a segment from its newest block down and stop where nothing older can make its cut. Checked span
+        // by span all the same, as the merge checks it: a file out of order is not flagged, and is read whole.
+        byte flags = version >= 3 && InStartOrder(in spans) ? SortedByStartFlag : (byte)0;
 
         // Nonce keeps the name unique across a v2→v3 rewrite of the same span
         // batch (same min/max/count → same name) — otherwise two flushes would
@@ -386,7 +418,7 @@ internal static class SpanWriter
                 bw.Write((uint)count);
                 bw.Write(minNano);
                 bw.Write(maxNano);
-                bw.Write((byte)0); // flags
+                bw.Write(flags);
 
                 // ── Span blocks ────────────────────────────────────────────────
                 // One block buffer for the whole file, reset (not reallocated) per block.

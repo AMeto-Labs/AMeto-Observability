@@ -233,6 +233,27 @@ internal sealed class VanishedRegionLog
     }
 
     /// <summary>
+    /// The top of the highest remembered range inside <c>[fromNano, toNano]</c> — its end, or
+    /// <paramref name="toNano"/> when it reaches past the window — or null when none overlaps: the
+    /// height a span scan names for data that is on no disk any more (Д1).
+    /// </summary>
+    public long? HighestOverlap(long fromNano, long toNano)
+    {
+        lock (_gate)
+        {
+            // Sorted by Min and disjoint: the last range starting at or below `to` is the only one
+            // that can be the highest in the window — every earlier one ends before it starts.
+            for (int i = _regions.Count - 1; i >= 0; i--)
+            {
+                var r = _regions[i];
+                if (r.Min > toNano) continue;
+                return r.Max >= fromNano ? Math.Min(r.Max, toNano) : null;
+            }
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Drops every range that lies ENTIRELY below <paramref name="cutoffNano"/>, and leaves every
     /// other range exactly as it is. Called with retention's own cutoff: the segments in that band
     /// were deleted deliberately, so a query reaching there is asking about data the operator chose

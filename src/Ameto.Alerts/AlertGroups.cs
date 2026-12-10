@@ -292,7 +292,8 @@ public sealed class AlertReading
     /// <summary>
     /// A partial read that is a SAMPLE of the window rather than a scan cut short: a span read that
     /// stopped at its span limit — the window's newest spans, every one after the point it stopped
-    /// at — or a trace read, of its spans or of the statistics, that did not read part of the
+    /// at, and some at it when it cut that instant — or a trace read, of its spans or of the
+    /// statistics, that did not read part of the
     /// window's data (<see cref="UnreadData"/>). Its error rate, percentiles, max and mean are
     /// those of the spans it read and decide, firing and resolving, with <see cref="ReadNote"/>
     /// saying how they were read; its count is still a floor. A log read cut short is never one:
@@ -366,12 +367,14 @@ public sealed class AlertReading
     public TimeSpan? SampleCovers { get; init; }
 
     /// <summary>
-    /// A span read that stopped at its limit: no span it read can have run this long, in ms. Each one
-    /// started after the point the read stopped at and had ended by the read — a span is stored once
-    /// it ends — so the bound is the time from that point to the read: to the window's end for a
-    /// check, to the moment of the replay for a history point, whose window is in the past and whose
-    /// long spans have long since ended. A rule on span durations whose threshold is at least this
-    /// cannot see it passed in such a sample (see <c>AlertEvaluator.SampleCannotReach</c>).
+    /// A span read that stopped at its limit: no span it read can have run longer than this, in ms.
+    /// Each one started at or after the point the read stopped at — at it only when the read cut that
+    /// instant — and had ended by the read — a span is stored once it ends — so the bound is the time
+    /// from that point to the read: to the window's end for a check, to the moment of the replay for a
+    /// history point, whose window is in the past and whose long spans have long since ended. A rule
+    /// on span durations whose threshold is at least this cannot see it passed in such a sample — save
+    /// a "≥" threshold equal to it, which a span of a cut instant exactly this long reaches (see
+    /// <c>AlertEvaluator.SampleCannotReach</c>).
     /// </summary>
     public double? SampleLongestMs { get; init; }
 

@@ -399,22 +399,60 @@ internal sealed class SpanStringPools
 /// </summary>
 public sealed class SpanRecord
 {
-    private readonly ReadOnlyMemory<byte> _attributesBytes;
+    private ReadOnlyMemory<byte> _attributesBytes;
     private IReadOnlyDictionary<string, object?>? _attributes;
     private volatile bool _decoded;
 
-    public TraceId        TraceId             { get; init; }
-    public SpanId         SpanId              { get; init; }
-    public SpanId         ParentSpanId        { get; init; }
-    public long           StartTimeUnixNano   { get; init; }
-    public long           DurationNanos       { get; init; }
-    public string         Name                { get; init; } = string.Empty;
-    public string         ServiceName         { get; init; } = string.Empty;
-    public SpanKind       Kind                { get; init; }
-    public SpanStatusCode Status              { get; init; }
+    // Written by the initialisers and by Redraft alone: see Redraft for why a record has a draft form.
+    private TraceId        _traceId;
+    private SpanId         _spanId;
+    private SpanId         _parentSpanId;
+    private long           _start;
+    private long           _duration;
+    private string         _name    = string.Empty;
+    private string         _service = string.Empty;
+    private SpanKind       _kind;
+    private SpanStatusCode _status;
+    private short          _httpStatusCode;
+
+    public TraceId        TraceId             { get => _traceId;      init => _traceId      = value; }
+    public SpanId         SpanId              { get => _spanId;       init => _spanId       = value; }
+    public SpanId         ParentSpanId        { get => _parentSpanId; init => _parentSpanId = value; }
+    public long           StartTimeUnixNano   { get => _start;        init => _start        = value; }
+    public long           DurationNanos       { get => _duration;     init => _duration     = value; }
+    public string         Name                { get => _name;         init => _name         = value; }
+    public string         ServiceName         { get => _service;      init => _service      = value; }
+    public SpanKind       Kind                { get => _kind;         init => _kind         = value; }
+    public SpanStatusCode Status              { get => _status;       init => _status       = value; }
 
     /// <summary>Promoted HTTP response status code (0 = not extracted from attributes).</summary>
-    public short HttpStatusCode { get; init; }
+    public short HttpStatusCode { get => _httpStatusCode; init => _httpStatusCode = value; }
+
+    /// <summary>
+    /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every
+    /// row of a segment the scan reads, its attributes a slice of the block they sit in — so a row the
+    /// filter turns away costs no record, no copy of its map and no strings. A row the scan keeps is
+    /// copied into a record of its own (<c>SpanReader.ScanSegment</c>); the draft itself never leaves
+    /// the reader, because its next row overwrites it and its map is a pooled buffer's.
+    /// </summary>
+    internal void Redraft(TraceId traceId, SpanId spanId, SpanId parentSpanId, long start, long duration,
+                          string name, string service, SpanKind kind, SpanStatusCode status, short httpStatusCode,
+                          ReadOnlyMemory<byte> attributesBytes)
+    {
+        _traceId         = traceId;
+        _spanId          = spanId;
+        _parentSpanId    = parentSpanId;
+        _start           = start;
+        _duration        = duration;
+        _name            = name;
+        _service         = service;
+        _kind            = kind;
+        _status          = status;
+        _httpStatusCode  = httpStatusCode;
+        _attributesBytes = attributesBytes;
+        _attributes      = null;
+        _decoded         = false;   // the last row's decoded map is not this row's
+    }
 
     /// <summary>
     /// THE ATTRIBUTES AS THEY ARRIVED — one msgpack map, the bytes the OTLP mapper produced or the

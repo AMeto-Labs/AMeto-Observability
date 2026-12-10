@@ -463,6 +463,11 @@ public sealed class AlertHistoryEntry
     /// <summary>The group the transition belongs to — its id and label — for a rule split by groups; null otherwise.</summary>
     public string?                 GroupId   { get; init; }
     public string?                 Group     { get; init; }
+    /// <summary>
+    /// Why a resolve that the rule's own check did not decide happened — an operator's act: the group
+    /// forgotten ("group forgotten by X"), the rule changed, disabled or deleted (#202). Null otherwise.
+    /// </summary>
+    public string?                 Note      { get; init; }
 }
 
 /// <summary>Temporarily mutes a rule's notifications — or one group's — until <see cref="Until"/>.</summary>

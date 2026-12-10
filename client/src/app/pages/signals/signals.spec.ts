@@ -99,7 +99,8 @@ describe('the alert rules list', () => {
     });
     button('Acknowledge payments')!.click();
     fixture.detectChanges();
-    expect(el.querySelector('.action-error')?.textContent).toContain('permission to view');
+    expect(el.querySelector('.action-error')?.textContent?.trim())
+      .toBe('The acknowledgement was refused: Naming one group of a rule takes the permission to view the rule\'s source.');
   });
 
   it('gives each role its own buttons: a viewer opens a rule and nothing more', () => {
