@@ -822,8 +822,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.filterName       = q.get('name')   ?? '';
     this.filterStatus     = q.get('status') ?? '';
     this.filterHttpStatus = q.get('http')   ?? '';
-    const min = q.get('min'); this.filterMinDurationMs = min ? +min : null;
-    const max = q.get('max'); this.filterMaxDurationMs = max ? +max : null;
+    this.filterMinDurationMs = boundFromUrl(q.get('min'));
+    this.filterMaxDurationMs = boundFromUrl(q.get('max'));
 
     const ql = q.get('ql');
     if (ql) { this.traceqlInput = ql; this.traceqlMode.set(true); }
@@ -1647,8 +1647,14 @@ export class TracesComponent implements OnInit, OnDestroy {
     // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
-    // A service no quote can hold is left out of the query, which is then wider than the search:
-    // not recorded either.
+    // Nor is a search the list refuses (D7): a minimum above the maximum, a bound above the longest a
+    // span can last — recorded, each would replay as an empty list, not as the refusal. Any other
+    // bound it refuses is one the query does not spell (below).
+    const min = this.filterMinDurationMs, max = this.filterMaxDurationMs;
+    if (min != null && max != null && min > max) return '';
+    if ((min ?? 0) > LONGEST_SPAN_MS || (max ?? 0) > LONGEST_SPAN_MS) return '';
+    // A field the query leaves out — a service no quote can hold, a duration bound it does not
+    // spell yet (traceqlFromFilters' dropped) — makes it wider than the search: not recorded either.
     const tql = traceqlFromFilters(this.filterFields());
     return tql.dropped.length ? '' : tql.query;
   }
@@ -1665,8 +1671,10 @@ export class TracesComponent implements OnInit, OnDestroy {
    * A rule from the search on screen (design canvas, «Алерты», entry points): in TraceQL mode the
    * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
    * — the editor says that the page lists traces and the rule counts spans — the span name, which
-   * the bar matches as a part of a name and TraceQL whole, to mark, and the fields TraceQL cannot
-   * spell, which the query leaves out. The server's parser reads the query there, as it reads it here.
+   * the bar matches as a part of a name and TraceQL whole, to mark, and the fields the query leaves
+   * out — a service or a name no quote can hold, a duration bound it does not carry yet (TEMPORARY,
+   * see traceqlFromFilters) — for the editor to say so. The server's parser reads the query there, as
+   * it reads it here.
    */
   createAlert(): void {
     if (this.traceqlMode()) {
@@ -2117,6 +2125,22 @@ export class TracesComponent implements OnInit, OnDestroy {
 
 function isZeroId(id: string): boolean {
   return !id || /^0+$/.test(id);
+}
+
+/** The longest a span can last, in milliseconds — `long.MaxValue` nanoseconds: a bound above it the list refuses (D7). */
+const LONGEST_SPAN_MS = 9_223_372_036_854.775807;
+
+/**
+ * A Min or Max ms off the page's address: the number it spells, or null — no bound — for a blank
+ * value (`?max=%20`, and `?max=+`, which an address reads as a space) and for text that spells no
+ * finite number (`?max=abc`). `+text` made the first 0, "at most 0 ms", and the second NaN, which
+ * went to the server and back into the address.
+ */
+function boundFromUrl(text: string | null): number | null {
+  const t = text?.trim();
+  if (!t) return null;
+  const ms = +t;
+  return Number.isFinite(ms) ? ms : null;
 }
 
 /** datetime-local ("yyyy-MM-ddTHH:mm") → ISO-8601, or '' when empty/invalid. */

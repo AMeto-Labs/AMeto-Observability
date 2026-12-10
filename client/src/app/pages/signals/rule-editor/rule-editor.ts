@@ -166,7 +166,10 @@ export class RuleEditorComponent implements MayLeave {
   readonly inexactName = signal<string | null>(null);
   /** From the Traces page's Filter mode: the page listed traces, the rule counts spans — said under the filter. */
   readonly fromFilterMode = signal(false);
-  /** The Filter mode's fields TraceQL cannot spell, which the rule's filter leaves out. */
+  /**
+   * The Filter mode's fields the rule's filter leaves out: a service or a name TraceQL cannot
+   * spell, a duration bound the hand-over does not carry yet ('min', 'max').
+   */
   readonly droppedFields = signal<string[]>([]);
   /** A Logs table with several value columns: the ones the rule could watch. */
   readonly columns    = signal<AlertDraft['measures']>([]);
@@ -258,6 +261,25 @@ export class RuleEditorComponent implements MayLeave {
     if (!name) return null;
     const condition = nameCondition(name);
     return condition && this.draft().filter.includes(condition) ? { name, condition } : null;
+  });
+
+  /**
+   * What of the Traces filter this filter leaves out, and why, as one sentence: a service or a name
+   * no TraceQL quote can hold; a duration bound the hand-over does not carry yet — a part of a
+   * millisecond, "at most 0" — whose words are TEMPORARY, as that patch is (traceqlFromFilters):
+   * the alerts' hand-over carries any bound. Null when nothing was left out.
+   */
+  readonly droppedNote = computed(() => {
+    const fields = this.droppedFields();
+    const quoted = fields.filter(f => f === 'service' || f === 'name');
+    const bounds = fields.filter(f => f === 'min' || f === 'max').map(f => f === 'min' ? 'minimum' : 'maximum');
+    const why: string[] = [];
+    if (quoted.length) why.push(`${quoted.join(' and ')} cannot be written as a TraceQL string`);
+    if (bounds.length) why.push(`${bounds.join(' and ')} duration${bounds.length > 1 ? 's are' : ' is'} not carried over to `
+      + 'a rule yet (only a whole number of milliseconds above 0 is)');
+    if (!why.length) return null;
+    return `The Traces filter's ${why.join(', and its ')}, so this filter leaves ${fields.length > 1 ? 'them' : 'it'} out: `
+      + 'the rule reads more than the page searched for.';
   });
 
   /**
@@ -544,7 +566,8 @@ export class RuleEditorComponent implements MayLeave {
     this.fromPage.set('Traces');
     this.fromFilterMode.set(qp.get('mode') === 'filter');
     this.inexactName.set(qp.get('inexact')?.trim() || null);
-    this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim()).filter(f => f === 'service' || f === 'name'));
+    this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim())
+      .filter(f => f === 'service' || f === 'name' || f === 'min' || f === 'max'));
     const filter = (qp.get('q') ?? '').trim();
     this.patch({
       source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,

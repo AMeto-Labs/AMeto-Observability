@@ -135,6 +135,23 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(two.el.querySelector('.inexact')).toBeNull();
   });
 
+  // TEMPORARY words, as the hand-over's patch is (traceqlFromFilters): a duration bound is not "a TraceQL
+  // string" — it is a bound the hand-over does not carry yet.
+  it('says a duration bound of the Traces filter was not carried over, in words true of a duration', async () => {
+    const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: '{ service = "checkout" }', dropped: 'max' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(text(el.querySelector('.dropped'))).toBe("The Traces filter's maximum duration is not carried over to a rule yet (only a whole "
+      + 'number of milliseconds above 0 is), so this filter leaves it out: the rule reads more than the page searched for.');
+
+    TestBed.resetTestingModule();
+    const all = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'service,min,max' });
+    all.fixture.detectChanges();
+    expect(text(all.el.querySelector('.dropped'))).toBe("The Traces filter's service cannot be written as a TraceQL string, and its minimum "
+      + 'and maximum durations are not carried over to a rule yet (only a whole number of milliseconds above 0 is), so this filter '
+      + 'leaves them out: the rule reads more than the page searched for.');
+  });
+
   it('starts from every span when the Traces page had no search', async () => {
     const { fixture, ed, el } = setup({}, { from: 'traces' });
     await wait(400);   // past the check: no word on an empty filter while it is being checked

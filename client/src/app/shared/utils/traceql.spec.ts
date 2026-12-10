@@ -18,8 +18,9 @@ const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null
 
 /**
  * The Traces page's Filter mode, handed to an alert rule as TraceQL: each field in TraceQL's words,
- * as the page's search uses it. Not the page's set: the page lists traces — by their root span, and
- * a service or an error on any span — and the query matches spans; the editor says so.
+ * or named as left out when this spelling cannot write it. Not the page's set: the page lists traces
+ * — by their root span, and a service or an error on any span — and the query matches spans; the
+ * editor says so.
  */
 describe('a Traces filter as TraceQL', () => {
   it('is empty for no field: every span', () => {
@@ -40,11 +41,19 @@ describe('a Traces filter as TraceQL', () => {
     expect(traceqlFromFilters({ ...none, http: 'teapot' }).query).toBe('');
   });
 
-  it('writes a duration as the page\'s search uses it — whole milliseconds above 0 — and leaves out one it ignores', () => {
-    expect(traceqlFromFilters({ ...none, minMs: 1, maxMs: 2500 }).query).toBe('{ duration >= 1ms && duration <= 2500ms }');
-    // A Max of 0 is no limit there, not "none longer than 0 ms"; a fraction or a negative is no limit either.
-    for (const ms of [0, -5, 0.5, 12.5])
-      expect(traceqlFromFilters({ ...none, minMs: ms, maxMs: ms }).query).toBe('');
+  it('writes a duration in whole milliseconds above 0, and names a bound it cannot write yet: the query is wider by it', () => {
+    expect(traceqlFromFilters({ ...none, minMs: 1, maxMs: 2500 }))
+      .toEqual({ query: '{ duration >= 1ms && duration <= 2500ms }', inexactName: null, dropped: [] });
+    // A minimum of 0 bounds nothing: left out, and the query is exact.
+    expect(traceqlFromFilters({ ...none, minMs: 0 })).toEqual({ query: '', inexactName: null, dropped: [] });
+    // The search applies "at most 0 ms" and a part of a millisecond (D7) and refuses a negative bound;
+    // this spelling writes none of them until the alerts' hand-over does: each is left out, and named.
+    expect(traceqlFromFilters({ ...none, maxMs: 0 })).toEqual({ query: '', inexactName: null, dropped: ['max'] });
+    for (const ms of [-5, 0.5, 12.5])
+      expect(traceqlFromFilters({ ...none, minMs: ms, maxMs: ms })).toEqual({ query: '', inexactName: null, dropped: ['min', 'max'] });
+    // Beside a field no quote can hold, in the bar's order, and beside a bound it writes.
+    expect(traceqlFromFilters({ ...none, service: 'a"b\'c`d', minMs: 200, maxMs: 0.5 }))
+      .toEqual({ query: '{ duration >= 200ms }', inexactName: null, dropped: ['service', 'max'] });
   });
 
   it('marks the name: the bar matched a part of it in any case, TraceQL compares it whole', () => {

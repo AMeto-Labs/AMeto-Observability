@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MessagePack;
@@ -114,8 +115,13 @@ public static class TraceQueryEndpointMapper
         {
             var summaryProvider = ctx.RequestServices.GetRequiredService<ITraceSummaryProvider>();
             var (from, to)      = ParseFromTo(ctx);
-            var filter          = ParseTraceFilter(ctx);
             int limit           = ParseInt(ctx.Request.Query["limit"], 200, 1, 1000);
+            if (!TryReadTraceFilter(ctx, out var filter, out string? refusal))
+            {
+                ctx.Response.StatusCode = 400;
+                await ctx.Response.WriteAsync(refusal);
+                return;
+            }
 
             var page = await FetchTracePageAsync(
                 summaryProvider, filter, from, to, limit, ctx.RequestAborted);
@@ -299,7 +305,7 @@ public static class TraceQueryEndpointMapper
         {
             var summaryProvider = ctx.RequestServices.GetRequiredService<ITraceSummaryProvider>();
             var (from, to)      = ParseFromTo(ctx);
-            var filter          = ParseTraceFilter(ctx);
+            bool filterRead     = TryReadTraceFilter(ctx, out var filter, out string? refusal);
             int max             = ParseInt(ctx.Request.Query["max"], 2000, 1, 5000);
             if (TraceStoreGate.RefuseIfClosed(ctx, summaryProvider) is { } closed) { await closed; return; }
 
@@ -307,6 +313,15 @@ public static class TraceQueryEndpointMapper
             using var sse = new SseJsonWriter(ctx.Response.Body, TraceDetailJson.WriterOptions(ctx));   // done / query-error in the host encoding (#94)
             try
             {
+                // A filter the server cannot apply as written is a query-error FRAME on a 200, as
+                // the TraceQL stream's parse error is: EventSource never exposes the body of a
+                // non-200, and the page shows this frame's text in its banner.
+                if (!filterRead)
+                {
+                    await SafeErrorAsync(sse, refusal!, ctx);
+                    return;
+                }
+
                 var end = await StreamTracePagesAsync(ctx, sse, max, FilterStreamPageSize, from, to,
                     (pageTo, size, ct) => FetchTracePageAsync(summaryProvider, filter, from, pageTo, size, ct));
 
@@ -1272,20 +1287,94 @@ public static class TraceQueryEndpointMapper
         long?           MaxDurationNanos,
         string          HttpStatus);
 
-    private static TraceFilter ParseTraceFilter(HttpContext ctx)
+    /// <summary>
+    /// The list filters of <c>GET /api/traces</c> and its stream, read off the query string — or
+    /// the sentence that refuses them (D7). A status or a duration bound the server could not
+    /// apply as written used to be dropped without a word, so the search ran wider than the one
+    /// asked: "at most 0.5 ms" listed every trace, and so did <c>status=Eror</c>. A bound is now
+    /// applied exactly, 0 included (<see cref="DurationBound"/>), and a status is one of the three
+    /// names; anything else is refused, naming the parameter. An empty parameter is an absent one.
+    /// </summary>
+    private static bool TryReadTraceFilter(
+        HttpContext ctx, out TraceFilter filter, [NotNullWhen(false)] out string? refusal)
     {
-        SpanStatusCode? status = null;
-        if (ctx.Request.Query.TryGetValue("status", out var sv)
-            && Enum.TryParse<SpanStatusCode>(sv, ignoreCase: true, out var sParsed))
-            status = sParsed;
+        filter = default;
+        var query = ctx.Request.Query;
 
-        return new TraceFilter(
-            Service          : NullIfEmpty(ctx.Request.Query["service"]),
-            SpanName         : NullIfEmpty(ctx.Request.Query["name"]),
+        SpanStatusCode? status = null;
+        string statusText = query["status"].ToString().Trim();
+        if (statusText.Length > 0)
+        {
+            // The names alone: Enum.TryParse also took "2", "Ok, Error" and "7" — the last two a
+            // status no span has, so the list came back empty — and dropped a typo.
+            if      (statusText.Equals("Unset", StringComparison.OrdinalIgnoreCase)) status = SpanStatusCode.Unset;
+            else if (statusText.Equals("Ok",    StringComparison.OrdinalIgnoreCase)) status = SpanStatusCode.Ok;
+            else if (statusText.Equals("Error", StringComparison.OrdinalIgnoreCase)) status = SpanStatusCode.Error;
+            else
+            {
+                refusal = $"status \"{statusText}\" is none of Unset, Ok and Error";
+                return false;
+            }
+        }
+
+        if (!TryReadDurationBound(query, "minDurationMs", out string? minText, out long minAtLeast, out long minAtMost, out refusal)
+         || !TryReadDurationBound(query, "maxDurationMs", out string? maxText, out long maxAtLeast, out long maxAtMost, out refusal))
+            return false;
+
+        // A span lasts a whole number of nanoseconds: none lasts at least the minimum's next one
+        // up and at most the maximum's one below when the first is the greater.
+        if (minText is not null && maxText is not null && minAtLeast > maxAtMost)
+        {
+            // Either rounding of the minimum above the same of the maximum: the minimum is the
+            // greater number. Neither: both lie inside one nanosecond, (k, k + 1) — whichever is
+            // the greater, there is nothing to say about their order that the clause does not.
+            string why = minAtMost > maxAtMost || minAtLeast > maxAtLeast
+                ? "minDurationMs is above maxDurationMs"
+                : "minDurationMs and maxDurationMs both fall inside one nanosecond, and a span lasts a whole number of nanoseconds";
+            refusal = $"No span lasts at least {minText} ms and at most {maxText} ms: {why}";
+            return false;
+        }
+
+        filter = new TraceFilter(
+            Service          : NullIfEmpty(query["service"]),
+            SpanName         : NullIfEmpty(query["name"]),
             Status           : status,
-            MinDurationNanos : ParseLong(ctx.Request.Query["minDurationMs"]) is long minMs ? minMs * 1_000_000L : null,
-            MaxDurationNanos : ParseLong(ctx.Request.Query["maxDurationMs"]) is long maxMs ? maxMs * 1_000_000L : null,
-            HttpStatus       : ctx.Request.Query["httpStatus"].ToString());
+            MinDurationNanos : minText is null ? null : minAtLeast,
+            MaxDurationNanos : maxText is null ? null : maxAtMost,
+            HttpStatus       : query["httpStatus"].ToString());
+        refusal = null;
+        return true;
+    }
+
+    /// <summary>
+    /// One duration bound off the query string: absent (<paramref name="text"/> <c>null</c>), read
+    /// — rounded both ways, see <see cref="DurationBound.Read"/> — or refused.
+    /// </summary>
+    private static bool TryReadDurationBound(
+        IQueryCollection query, string parameter,
+        out string? text, out long atLeastNanos, out long atMostNanos,
+        [NotNullWhen(false)] out string? refusal)
+    {
+        refusal = null;
+        atLeastNanos = atMostNanos = 0;
+        text = query[parameter].ToString();
+        if (string.IsNullOrWhiteSpace(text)) { text = null; return true; }
+        text = text.Trim();
+
+        switch (DurationBound.Read(text, out atLeastNanos, out atMostNanos))
+        {
+            case DurationBound.Reading.Read:
+                return true;
+            case DurationBound.Reading.Negative:
+                refusal = $"{parameter} \"{text}\" is negative, and a span's duration cannot be";
+                return false;
+            case DurationBound.Reading.TooLarge:
+                refusal = $"{parameter} \"{text}\" is above {DurationBound.MaxMilliseconds} ms, the longest a span's duration can be";
+                return false;
+            default:
+                refusal = $"{parameter} \"{text}\" is not a number of milliseconds: write it as 250, 0.5 or 1e-3";
+                return false;
+        }
     }
 
     /// <summary>
@@ -1393,9 +1482,6 @@ public static class TraceQueryEndpointMapper
     /// <summary><c>true</c> or <c>1</c>, in any case, is true; anything else — an absent parameter included — is false.</summary>
     private static bool ParseBool(string? s) =>
         string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1";
-
-    private static long? ParseLong(string? s) =>
-        long.TryParse(s, out var v) && v > 0 ? v : null;
 
     // ── Misc helpers ──────────────────────────────────────────────────────────
 
