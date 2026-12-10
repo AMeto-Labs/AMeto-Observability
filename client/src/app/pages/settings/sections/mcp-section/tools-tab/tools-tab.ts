@@ -8,12 +8,18 @@ import { ModalComponent, SectionComponent } from '../../../../../shared/componen
 import { McpApiService, mcpError } from '../../../../../core/services/mcp-api.service';
 import { McpOfferedTool, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { fmtCount, signatureOf } from '../mcp-format';
+import { LATER_NOTE, SIGNALS, fmtCount, signatureOf, toolEntries } from '../mcp-format';
+
+/** "Payments team", "Payments team and Incident bot", "A, B and C". */
+function namesOf(names: readonly string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0] ?? '';
+}
 
 /**
- * Tools: the five built in, with a switch each for the whole server; the published ones, which
- * are saved queries an assistant calls by name; and, on the right, the list one profile's key
- * is actually offered — asked of the server, not worked out here.
+ * Tools: the built-in ones by signal, with a switch each for the whole server — those of a later
+ * update drawn in their places, greyed; the published ones, which are saved queries an assistant
+ * calls by name; and, on the right, the list one profile's key is actually offered — asked of
+ * the server, not worked out here.
  */
 @Component({
   selector: 'app-mcp-tools-tab',
@@ -31,9 +37,31 @@ export class ToolsTabComponent {
 
   // ── Built-in ────────────────────────────────────────────────────────────────
 
-  readonly builtIn = computed(() => {
-    const usage = this.store.usage();
-    return (this.store.overview()?.tools ?? []).map(t => ({ tool: t, calls: fmtCount(usage[t.name] ?? 0) }));
+  readonly laterNote = LATER_NOTE;
+
+  /**
+   * The built-in tools by signal. A tool of a signal the server keeps nothing of — traces while
+   * tracing is switched off — is greyed out: offered to no profile, whatever its switch says.
+   */
+  readonly builtInGroups = computed(() => {
+    const calls = this.store.builtInCalls() ?? {};
+    const kept = this.store.overview()?.signals;
+    const entries = toolEntries(this.store.overview()?.tools ?? []);
+    return SIGNALS.map(s => {
+      const own = entries.filter(e => e.signal === s.id);
+      const count = `${own.length} ${own.length === 1 ? 'tool' : 'tools'}`;
+      return {
+        id: s.id,
+        label: s.label,
+        hint: s.id === 'traces' ? `${count} · greyed out while tracing is switched off on this server` : count,
+        rows: own.map(e => ({
+          entry: e,
+          tool: e.tool,
+          notKept: !!e.tool && (e.tool.available === false || (!!kept && !kept.includes(e.signal))),
+          calls: e.tool ? fmtCount(calls[e.name] ?? 0) : 'later',
+        })),
+      };
+    }).filter(g => g.rows.length > 0);
   });
 
   /** The tool whose switch is on its way to the server; every switch of the table waits for it. */
@@ -55,14 +83,43 @@ export class ToolsTabComponent {
 
   // ── Published ───────────────────────────────────────────────────────────────
 
+  /**
+   * The published tools. Calls are counted by the tool, not by its name: one saved under a name
+   * a built-in tool took later is counted apart from the built-in one.
+   */
   readonly published = computed(() => {
-    const usage = this.store.usage();
-    return this.store.tools().map(t => ({
-      tool: t,
-      signature: signatureOf(t.inputSchema, true, ' · ') || '—',
-      profiles: t.profiles.length ? String(t.profiles.length) : '—',
-      calls: t.published ? fmtCount(usage[t.name] ?? 0) : '—',
-    }));
+    const calls = this.store.publishedCalls() ?? {};
+    const profiles = this.store.profiles();
+    return this.store.tools().map(t => {
+      const names = t.profiles.map(id => profiles.find(p => p.id === id)?.name).filter((n): n is string => !!n);
+      return {
+        tool: t,
+        signature: signatureOf(t.inputSchema, true, ' · ') || '—',
+        profiles: names.length === 0 ? '—' : names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`,
+        profilesTitle: names.join(', ') || null,
+        calls: t.published ? fmtCount(calls[t.id] ?? 0) : '—',
+      };
+    });
+  });
+
+  /**
+   * What becomes of each published tool saved under a name a built-in tool took later: the
+   * profiles it is granted to are offered it in the built-in one's place.
+   */
+  readonly sharedNotes = computed(() => {
+    const profiles = this.store.profiles();
+    return this.store.tools().filter(t => t.sharesBuiltInName).map(t => {
+      const names = t.published
+        ? t.profiles.map(id => profiles.find(p => p.id === id)?.name).filter((n): n is string => !!n)
+        : [];
+      const offered = names.length
+        ? `${namesOf(names)}, granted it, ${names.length === 1 ? 'is' : 'are'} offered this log query under that name and not the built-in ${t.name}; every other profile gets the built-in one.`
+        : `No profile is offered it: every profile gets the built-in ${t.name}.`;
+      return {
+        id: t.id,
+        text: `This ${t.name} was saved before the built-in tool took the name. ${offered} Its calls are counted apart. It is saved again under its name; no tool takes a built-in name anew.`,
+      };
+    });
   });
 
   readonly deleting = signal<McpPublishedTool | null>(null);
@@ -97,12 +154,6 @@ export class ToolsTabComponent {
     return profiles.find(p => p.id === this.picked()) ?? profiles[0] ?? null;
   });
 
-  readonly listNote = computed(() => {
-    const p = this.listProfile();
-    if (!p) return '';
-    return `${p.toolsMode === 'publishedOnly' ? 'Published only' : 'Built-in and published'} · ${p.maskingMode === 'strict' ? 'Strict' : 'Standard'} masking`;
-  });
-
   /** Asked again whenever the profile, the tools or the server's switches change. Null: the list could not be read. */
   readonly offered = toSignal(
     toObservable(computed(() => ({
@@ -115,13 +166,36 @@ export class ToolsTabComponent {
     { initialValue: [] as McpOfferedTool[] | null },
   );
 
-  readonly offeredRows = computed(() =>
-    (this.offered() ?? []).map(t => ({ tool: t, signature: signatureOf(t.inputSchema, !t.builtIn) || 'no arguments' })));
+  /**
+   * The list by signal, then the published tools. A built-in tool is called by its title; a
+   * published one by its description, and marked where it holds a built-in tool's name.
+   */
+  readonly offeredGroups = computed(() => {
+    const builtIn = this.store.overview()?.tools ?? [];
+    const rows = (this.offered() ?? []).map(t => {
+      const def = builtIn.find(b => b.name === t.name);
+      return {
+        tool: t,
+        group: t.builtIn ? def?.signal ?? 'logs' : 'published',
+        title: t.builtIn ? def?.title ?? t.description : t.description,
+        inPlace: !t.builtIn && !!def,
+        signature: signatureOf(t.inputSchema, !t.builtIn) || 'no arguments',
+      };
+    });
+    return [...SIGNALS, { id: 'published', label: 'Published' }]
+      .map(g => ({ id: g.id, label: g.label, rows: rows.filter(r => r.group === g.id) }))
+      .filter(g => g.rows.length > 0);
+  });
 
   readonly offeredNote = computed(() => {
-    const n = this.offered()?.length ?? 0;
     const p = this.listProfile();
-    return `${n} ${n === 1 ? 'tool' : 'tools'}.` + (p?.toolsMode === 'publishedOnly' ? ' Built-in tools are not offered to this profile.' : '');
+    if (!p) return '';
+    if (p.toolsMode === 'publishedOnly') return 'Built-in tools are not offered to this profile.';
+    const builtIn = this.store.overview()?.tools ?? [];
+    return this.offeredGroups().flatMap(g => g.rows).filter(r => r.inPlace).map(r => {
+      const signal = SIGNALS.find(s => s.id === builtIn.find(b => b.name === r.tool.name)?.signal)?.label ?? 'its signal';
+      return `${p.name} is granted the published ${r.tool.name}, so that is the ${r.tool.name} its list holds; the built-in one is left out of ${signal}. A profile not granted it is offered the built-in one.`;
+    }).join(' ');
   });
 
   pickProfile(id: string): void {

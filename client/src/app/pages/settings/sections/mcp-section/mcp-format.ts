@@ -1,4 +1,4 @@
-import { McpInputSchema, McpMaskedBy } from '../../../../core/models/mcp.model';
+import { McpBuiltInTool, McpInputSchema, McpMaskedBy, McpSignal } from '../../../../core/models/mcp.model';
 import { JsonDigits, parseExactJson, writeExactJson } from '../../../../shared/utils/exact-json';
 
 /**
@@ -117,7 +117,96 @@ export function lastCall(iso: string | null, now: number = Date.now()): string {
   return dayOf(iso);
 }
 
+// ── Signals ───────────────────────────────────────────────────────────────────
+
+/** The signals, in the order the section lists them. */
+export const SIGNALS: readonly { id: McpSignal; label: string }[] = [
+  { id: 'logs',    label: 'Logs' },
+  { id: 'traces',  label: 'Traces' },
+  { id: 'metrics', label: 'Metrics' },
+];
+
+/** What a store of each signal is called in a sentence: "the trace store". */
+const STORE_OF: Readonly<Record<McpSignal, string>> = { logs: 'the log store', traces: 'the trace store', metrics: 'the metric store' };
+
+/** The signal a recorded call read: a record written before there were other signals was a log call. */
+export function signalOf(signal: string | null | undefined): McpSignal {
+  return signal === 'traces' || signal === 'metrics' ? signal : 'logs';
+}
+
+/**
+ * What one row of a call's answer is, by what it read: a trace search answers traces, a trace
+ * read its spans, a log tool — a published one under any name included — events.
+ */
+export function rowsNoun(signal: McpSignal, tool: string | null | undefined, n: number | null | undefined): string {
+  const one = n === 1;
+  if (signal === 'traces') {
+    if (tool === 'traces_search') return one ? 'trace' : 'traces';
+    if (tool === 'traces_get' || tool === 'traces_fields') return one ? 'span' : 'spans';
+    return one ? 'row' : 'rows';
+  }
+  if (signal === 'metrics') return 'series';
+  return one ? 'event' : 'events';
+}
+
 // ── Tools ─────────────────────────────────────────────────────────────────────
+
+/**
+ * A built-in tool as the section lists it: one the server offers, or one that comes with a later
+ * update — drawn in its place, greyed, and never switched on. Once the server lists a tool of
+ * that name, the server's own takes its place.
+ */
+export interface ToolEntry {
+  name: string;
+  /** The short title `tools/list` gives it. */
+  title: string;
+  description: string;
+  signal: McpSignal;
+  takesFreeFilter: boolean;
+  /** The server's tool; null for one that comes later. */
+  tool: McpBuiltInTool | null;
+}
+
+/** The tools of a later update, each after the tool it is listed behind (null: at the end of its signal). */
+const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool'> & { after: string | null })[] = [
+  {
+    name: 'traces_aggregate', title: 'Count and p95 over spans', signal: 'traces', takesFreeFilter: true, after: 'traces_get',
+    description: 'A table over spans: count and p95 by service and operation',
+  },
+  {
+    name: 'metrics_catalog', title: 'Metrics and their labels', signal: 'metrics', takesFreeFilter: false, after: null,
+    description: 'Metrics with kind, unit and labels; the values of one label',
+  },
+  {
+    name: 'metrics_query', title: 'Metric series', signal: 'metrics', takesFreeFilter: true, after: null,
+    description: 'One metric over a window: rate, quantile, grouped; exemplars',
+  },
+];
+
+/** The built-in tools by signal, in the server's order, with those of a later update in their places. */
+export function toolEntries(tools: readonly McpBuiltInTool[]): ToolEntry[] {
+  const out: ToolEntry[] = tools.map(t => ({
+    name: t.name, title: t.title, description: t.description, signal: t.signal ?? 'logs', takesFreeFilter: t.takesFreeFilter, tool: t,
+  }));
+  for (const later of LATER_TOOLS) {
+    if (out.some(e => e.name === later.name)) continue;
+    const { after, ...entry } = later;
+    const at = after === null ? -1 : out.findIndex(e => e.name === after);
+    const lastOfSignal = out.map(e => e.signal).lastIndexOf(entry.signal);
+    const index = at >= 0 ? at + 1 : lastOfSignal >= 0 ? lastOfSignal + 1 : out.length;
+    out.splice(index, 0, { ...entry, tool: null });
+  }
+  // Grouped by signal, each group in the order above.
+  return SIGNALS.flatMap(s => out.filter(e => e.signal === s.id));
+}
+
+/** `logs_search, logs_aggregate, traces_search`: the tools a profile's Free-form filters switch withdraws. */
+export function freeFilterTools(tools: readonly McpBuiltInTool[]): string[] {
+  return toolEntries(tools).filter(e => e.takesFreeFilter).map(e => e.name);
+}
+
+/** What the greyed-out tools of a later update say when asked. */
+export const LATER_NOTE = 'Comes with a later update: the server does not offer it yet.';
 
 /** The three arguments every published tool takes besides its own. */
 const COMMON_ARGUMENTS: ReadonlySet<string> = new Set(['from', 'to', 'cursor']);
@@ -146,14 +235,19 @@ export function statusTone(status: string | null | undefined): 'ok' | 'warn' | '
   }
 }
 
-/** A refusal's kind in the words of a sentence: "refused by …". */
-export const REFUSAL_KINDS: Readonly<Record<string, string>> = {
+/** A refusal's kind in the words of a sentence: "refused by …". `unavailable` is the store of the call's signal. */
+const REFUSAL_KINDS: Readonly<Record<string, string>> = {
   input: 'the arguments',
   limit: 'a limit',
   masking: 'the masking rules',
   scope: 'the profile’s scope',
-  unavailable: 'the log store',
 };
+
+/** What refused a call, for "Refused by …": the store a call could not read is the one of its signal. */
+export function refusedBy(kind: string | null | undefined, signal: string | null | undefined): string {
+  if (kind === 'unavailable') return STORE_OF[signalOf(signal)];
+  return REFUSAL_KINDS[kind ?? ''] ?? 'the server';
+}
 
 /**
  * JSON as sent, laid out for reading; text that is not JSON is shown as it is. A whole number
@@ -289,6 +383,31 @@ export function hiddenSpan(stored: string, sent: string): { head: string; stored
   };
 }
 
+/**
+ * A stored value and what an answer sends in its place, as runs for each side: the part that
+ * differs is raw on the stored side and the answer's on the sent one. Never half a token: one
+ * that would begin in the part both share at the start, or end in the part they share at the
+ * end — `https://…` sent as `h:3f1a09c27b55` shares its `h` — is marked whole.
+ */
+export function valueRuns(stored: string, sent: string): { stored: Segment[]; sent: Segment[] } {
+  const span = hiddenSpan(stored, sent);
+  if (!span) return { stored: [{ text: stored, kind: '' }], sent: [{ text: sent, kind: '' }] };
+  let head = span.head.length;
+  let tail = span.tail.length;
+  for (const m of sent.matchAll(TOKEN)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (start < head && end > head) head = start;
+    if (start < sent.length - tail && end > sent.length - tail) tail = sent.length - end;
+  }
+  const runs = (text: string, kind: Segment['kind']): Segment[] => [
+    { text: text.slice(0, head), kind: '' as const },
+    { text: text.slice(head, text.length - tail), kind },
+    { text: text.slice(text.length - tail), kind: '' as const },
+  ].filter(part => part.text.length > 0);
+  return { stored: runs(stored, 'raw'), sent: runs(sent, 'token') };
+}
+
 // ── What was hidden ───────────────────────────────────────────────────────────
 
 /** One line of a masking breakdown: what was hidden, what hid it, how many times. */
@@ -332,6 +451,99 @@ export function sumOf(counts: Record<string, number> | null | undefined): number
   let sum = 0;
   for (const n of Object.values(counts ?? {})) sum += n;
   return sum;
+}
+
+// ── One span ──────────────────────────────────────────────────────────────────
+
+/** Nanoseconds as the server gave them — a number, or its digits where a double would change them. */
+function nanosOf(value: unknown): bigint | null {
+  try {
+    if (value instanceof JsonDigits) return BigInt(value.text);
+    if (typeof value === 'number' && Number.isFinite(value)) return BigInt(Math.trunc(value));
+    if (typeof value === 'string' && /^\d+$/.test(value)) return BigInt(value);
+  } catch {
+    // Not a whole number: shown as nothing.
+  }
+  return null;
+}
+
+/** A span's start, in nanoseconds since the epoch, as an instant to the millisecond: `2026-12-02T09:12:44.103Z`. */
+export function startOfSpan(nanos: unknown): string {
+  const n = nanosOf(nanos);
+  if (n === null) return '—';
+  const at = new Date(Number(n / 1_000_000n));
+  return Number.isNaN(at.getTime()) ? '—' : at.toISOString();
+}
+
+/** A span's duration, in nanoseconds, in milliseconds: `836 ms`, `4.2 ms`, `0.31 ms`. */
+export function durationOfSpan(nanos: unknown): string {
+  const n = nanosOf(nanos);
+  if (n === null) return '—';
+  const ms = Number(n) / 1e6;
+  if (ms >= 10) return `${fmtCount(Math.round(ms))} ms`;
+  if (ms >= 1) return `${Number(ms.toFixed(1))} ms`;
+  return `${Number(ms.toPrecision(2))} ms`;
+}
+
+/** What an action is called in a sentence: `hash`, `keep last 4`. */
+const ACTION_WORDS: Readonly<Record<string, string>> = { hash: 'hash', remove: 'remove', keepLast4: 'keep last 4', keep: 'keep' };
+
+/** A name inside a sentence: `Card number` → `card number`, while `IIN / BIN` and the `JWT` of a name stay as they are. */
+function inSentence(name: string): string {
+  return /^\p{Lu}\p{Ll}/u.test(name) ? name.charAt(0).toLowerCase() + name.slice(1) : name;
+}
+
+/**
+ * What hid a value an answer carries, in words: `rule url.full · hash`, `detector · card number`.
+ * Nothing hid it: the detectors looked and found nothing.
+ */
+export function hiddenByText(
+  by: readonly string[] | null | undefined,
+  rules: readonly { id: string; field: string; action: string }[],
+  detectors: readonly { id: string; name: string }[],
+): string {
+  if (!by?.length) return 'detectors · nothing found';
+  return by.map(entry => {
+    if (entry.startsWith('rule:')) {
+      const rule = rules.find(r => r.id === entry.slice(5));
+      return rule ? `rule ${rule.field} · ${ACTION_WORDS[rule.action] ?? rule.action}` : 'a field rule';
+    }
+    if (entry === 'rule') return 'a field rule';
+    if (entry === 'strict') return 'Strict mode';
+    if (entry.startsWith('detector:')) {
+      const id = entry.slice(9);
+      return `detector · ${inSentence(detectors.find(d => d.id === id)?.name ?? id)}`;
+    }
+    return entry;
+  }).join(', ');
+}
+
+/**
+ * What an answer hid of one span, in a sentence: `7 values replaced: 5 by field rules, the span
+ * name among them, 2 by detectors; 1 attribute removed.` An attribute a rule leaves out counts
+ * as the rule's in the figures: it is told apart here, as removed rather than replaced.
+ */
+export function spanMaskedSentence(
+  masked: { total: number; rules: Record<string, number>; strict: Record<string, number>; detectors: Record<string, number> } | null | undefined,
+  removed: number,
+  nameBy: readonly string[] | null | undefined,
+): string {
+  if (!masked || masked.total === 0) return 'Nothing in this span is hidden.';
+  const replaced = Math.max(0, masked.total - removed);
+  const gone = removed > 0 ? `${fmtCount(removed)} ${removed === 1 ? 'attribute' : 'attributes'} removed` : '';
+  if (replaced === 0) return `${gone.charAt(0).toUpperCase()}${gone.slice(1)}.`;
+  const name = nameBy ?? [];
+  // The span name goes with the group that hid it: a rule, else Strict mode, else a detector.
+  const nameIn = name.some(b => b.startsWith('rule')) ? 'rules' : name.includes('strict') ? 'strict'
+    : name.some(b => b.startsWith('detector:')) ? 'detectors' : null;
+  const groups: { id: string; n: number; words: string }[] = [
+    { id: 'rules', n: Math.max(0, sumOf(masked.rules) - removed), words: 'by field rules' },
+    { id: 'strict', n: sumOf(masked.strict), words: 'by Strict mode' },
+    { id: 'detectors', n: sumOf(masked.detectors), words: 'by detectors' },
+  ];
+  const parts = groups.filter(g => g.n > 0)
+    .map(g => `${fmtCount(g.n)} ${g.words}` + (g.id === nameIn ? ', the span name among them' : ''));
+  return `${fmtCount(replaced)} ${replaced === 1 ? 'value' : 'values'} replaced: ${parts.join(', ')}` + (gone ? `; ${gone}.` : '.');
 }
 
 // ── Connecting a client ───────────────────────────────────────────────────────

@@ -4,13 +4,13 @@ import { LucideAngularModule } from 'lucide-angular';
 
 import { ModalComponent, SectionComponent } from '../../../../../shared/components/ui';
 import { mcpError } from '../../../../../core/services/mcp-api.service';
-import { McpProfile, McpProfileInput, McpPublishedTool } from '../../../../../core/models/mcp.model';
+import { McpBuiltInTool, McpProfile, McpProfileInput, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { asCount, dayOf, isCount, lastCall, parseWindow } from '../mcp-format';
+import { LATER_NOTE, SIGNALS, asCount, dayOf, freeFilterTools, isCount, lastCall, parseWindow, toolEntries } from '../mcp-format';
 import { focusRow, rowKeyTarget } from '../pick-rows';
 import { ProfileForm, blankForm, changesOf, rebaseForm, sameForm, sameMembers, toForm } from './profile-form';
 
-/** One switch of the card's tool grid. */
+/** One switch of the card's tool groups. */
 interface ToolSwitch {
   key: string;
   name: string;
@@ -19,6 +19,57 @@ interface ToolSwitch {
   /** Why the switch cannot be used as things stand; null when it can. */
   blocked: string | null;
   draft: boolean;
+  /** A built-in tool of a later update: drawn in its place, never switched on. */
+  later: boolean;
+  /** A published tool saved under a name a built-in tool took later, which it is offered in place of. */
+  sharesName: boolean;
+}
+
+/** One group of the card's switches: the tools of a signal, or the published ones. */
+interface ToolGroup {
+  id: string;
+  label: string;
+  hint: string;
+  /** True when every tool of the group comes with a later update. */
+  later: boolean;
+  switches: ToolSwitch[];
+  /** `4 of 5`: the switches that are on, of all the group's. */
+  count: string;
+  /** The group's switch: on while any of its switches is. */
+  on: boolean;
+  /** False when none of its switches can be used. */
+  usable: boolean;
+  /** The published group lays its longer names out in two columns. */
+  wide: boolean;
+}
+
+/** What each group's line says it covers. */
+const GROUP_HINTS: Readonly<Record<string, string>> = {
+  logs: 'events of the services below',
+  traces: 'spans of the services below',
+  metrics: 'series whose service.name is below',
+  published: 'saved log queries granted to this profile',
+};
+
+/** Why a tool of a signal the server keeps nothing of is not offered. */
+const NOT_KEPT: Readonly<Record<string, string>> = {
+  traces: 'Not offered: tracing is switched off on this server.',
+  metrics: 'Not offered: this server keeps no metrics.',
+  logs: 'Not offered: this server keeps no logs.',
+};
+
+/**
+ * The published tool a profile is offered in place of a built-in one: published, granted, and
+ * saved under the built-in tool's name before the built-in tool took it.
+ */
+function replacing(tool: McpBuiltInTool, granted: readonly McpPublishedTool[]): McpPublishedTool | undefined {
+  return granted.find(t => t.sharesBuiltInName && t.published && t.name === tool.name);
+}
+
+/** True when a profile is offered the built-in tool, as the server decides it (`OffersBuiltIn`). */
+function offers(p: Pick<McpProfile, 'toolsMode' | 'tools' | 'freeFilters'>, t: McpBuiltInTool, granted: readonly McpPublishedTool[]): boolean {
+  return p.toolsMode !== 'publishedOnly' && t.enabled && t.available !== false && p.tools.includes(t.name)
+      && (p.freeFilters || !t.takesFreeFilter) && !replacing(t, granted);
 }
 
 const NEW = 'new';
@@ -52,6 +103,7 @@ export class ProfilesTabComponent {
 
   readonly errorId = ERROR_ID;
   readonly asCount = asCount;
+  readonly laterNote = LATER_NOTE;
 
   /** The profile in the card: an id, `new`, or null while there is none to show. */
   readonly selectedId = signal<string | null>(null);
@@ -95,24 +147,34 @@ export class ProfilesTabComponent {
 
   // ── The list ────────────────────────────────────────────────────────────────
 
+  /**
+   * The list. A profile's tools are what its key is offered: the built-in ones by signal — those
+   * switched off for the server, withdrawn with free-form filters, or given up to a published
+   * tool of the same name not counted —, and the published ones granted to it.
+   */
   readonly rows = computed(() => {
-    const overview = this.store.overview();
+    const builtIn = this.store.overview()?.tools ?? [];
     const published = this.store.publishedTools();
     return this.store.profiles().map(p => {
-      const granted = published.filter(t => t.profiles.includes(p.id)).length;
-      const builtIn = p.toolsMode === 'publishedOnly' ? 0 : (overview?.tools ?? [])
-        .filter(t => t.enabled && p.tools.includes(t.name) && (p.freeFilters || !t.takesFreeFilter)).length;
+      const granted = published.filter(t => t.profiles.includes(p.id));
+      const bySignal = SIGNALS
+        .map(s => ({ label: s.label, n: builtIn.filter(t => t.signal === s.id && offers(p, t, granted)).length }))
+        .filter(s => s.n > 0);
+      const publishedOnly = p.toolsMode === 'publishedOnly';
       return {
         profile: p,
         note: [p.description, p.services.length ? p.services.join(', ') : 'all services'].filter(Boolean).join(' · '),
-        tools: p.toolsMode === 'publishedOnly'
-          ? `Published only · ${granted}`
-          : `${builtIn} built-in` + (granted ? ` + ${granted} published` : ''),
+        tools: publishedOnly ? 'Published only'
+          : bySignal.length ? bySignal.map(s => `${s.label} ${s.n}`).join(' · ') : 'No built-in tools',
+        published: publishedOnly || granted.length ? `${granted.length} published` : '',
         masking: p.maskingMode === 'strict' ? 'Strict' : 'Standard',
         last: lastCall(p.lastCallAt),
       };
     });
   });
+
+  /** Published tools saved under a name a built-in tool took later: the list says what becomes of each. */
+  readonly sharedNames = computed(() => [...new Set(this.store.tools().filter(t => t.sharesBuiltInName).map(t => t.name))]);
 
   /** The row the Tab key stops at: the picked one — or the first, while a new profile is in the card. */
   readonly tabStop = computed(() => this.selected()?.id ?? this.store.profiles()[0]?.id ?? null);
@@ -124,29 +186,59 @@ export class ProfilesTabComponent {
     return p ? `created by ${p.createdBy || 'unknown'} · ${dayOf(p.createdAt)}` : '';
   });
 
-  readonly toolSwitches = computed<ToolSwitch[]>(() => {
+  /**
+   * The card's switches in groups: the built-in tools by signal — those of a later update in
+   * their places, greyed — then the published tools. A switch shows on only where the tool would
+   * be offered; one that cannot be used says why.
+   */
+  readonly toolGroups = computed<ToolGroup[]>(() => {
     const f = this.form();
     const publishedOnly = f.toolsMode === 'publishedOnly';
-    const builtIn: ToolSwitch[] = (this.store.overview()?.tools ?? []).map(t => ({
-      key: 'b:' + t.name,
-      name: t.name,
-      builtIn: true,
-      on: f.builtIn.includes(t.name),
-      blocked: publishedOnly ? 'Not offered: the profile takes published tools only.'
-        : !t.enabled ? 'Switched off for the whole server on the Tools tab.'
-        : t.takesFreeFilter && !f.freeFilters ? 'Withdrawn: free-form filters are off for this profile.'
-        : null,
-      draft: false,
+    const kept = this.store.overview()?.signals;
+    const grantedNow = this.store.tools().filter(t => f.published.includes(t.id));
+    const blockedFor = (t: McpBuiltInTool): string | null =>
+      publishedOnly ? 'Not offered: the profile takes published tools only.'
+      : t.available === false || (kept && !kept.includes(t.signal)) ? NOT_KEPT[t.signal] ?? 'Not offered on this server.'
+      : !t.enabled ? 'Switched off for the whole server on the Tools tab.'
+      : replacing(t, grantedNow) ? `Not offered: the published ${t.name} granted to this profile takes its place.`
+      : t.takesFreeFilter && !f.freeFilters ? 'Withdrawn: free-form filters are off for this profile.'
+      : null;
+
+    const entries = toolEntries(this.store.overview()?.tools ?? []);
+    const groups: ToolGroup[] = SIGNALS.map(s => {
+      const own = entries.filter(e => e.signal === s.id);
+      return this.group(s.id, s.label, own.map(e => {
+        const blocked = e.tool ? blockedFor(e.tool) : LATER_NOTE;
+        return {
+          key: 'b:' + e.name, name: e.name, builtIn: true, on: !blocked && f.builtIn.includes(e.name), blocked,
+          draft: false, later: e.tool === null, sharesName: false,
+        };
+      }), own.length > 0 && own.every(e => e.tool === null));
+    }).filter(g => g.switches.length > 0);
+
+    const saved = this.store.tools().map<ToolSwitch>(t => ({
+      key: 'p:' + t.id, name: t.name, builtIn: false, on: f.published.includes(t.id), blocked: null,
+      draft: !t.published, later: false, sharesName: !!t.sharesBuiltInName,
     }));
-    const saved: ToolSwitch[] = this.store.tools().map(t => ({
-      key: 'p:' + t.id,
-      name: t.name,
-      builtIn: false,
-      on: f.published.includes(t.id),
-      blocked: null,
-      draft: !t.published,
-    }));
-    return [...builtIn, ...saved];
+    if (saved.length) groups.push(this.group('published', 'Published', saved, false));
+    return groups;
+  });
+
+  private group(id: string, label: string, switches: ToolSwitch[], later: boolean): ToolGroup {
+    const on = switches.filter(s => s.on).length;
+    return {
+      id, label, hint: GROUP_HINTS[id] ?? '', later, switches,
+      count: `${on} of ${switches.length}`,
+      on: on > 0,
+      usable: switches.some(s => !s.blocked),
+      wide: id === 'published',
+    };
+  }
+
+  /** The tools a profile's Free-form filters switch withdraws, named in its hint. */
+  readonly freeFilterNote = computed(() => {
+    const names = freeFilterTools(this.store.overview()?.tools ?? []);
+    return `Off withdraws the tools that take a question the AI writes${names.length ? ': ' + names.join(', ') : ''}.`;
   });
 
   /** Services that can still be added: known ones the profile does not list yet. */
@@ -166,8 +258,9 @@ export class ProfilesTabComponent {
     effect(() => this.store.setDirty('profile', this.dirty()));
   }
 
+  /** A blank card: the tools a new profile is given — the log tools; trace tools are switched on in it. */
   private blank(): ProfileForm {
-    return blankForm((this.store.overview()?.tools ?? []).map(t => t.name));
+    return blankForm((this.store.overview()?.tools ?? []).filter(t => t.defaultOn).map(t => t.name));
   }
 
   /** A form without the grants of tools that are gone: the server refuses an id that is no tool's. */
@@ -264,6 +357,19 @@ export class ProfilesTabComponent {
     this.patch(t.builtIn ? { builtIn: flip(f.builtIn) } : { published: flip(f.published) });
   }
 
+  /**
+   * A group's switch: off while any of its tools is on switches them all off; otherwise it
+   * switches on every tool of the group that can be. A tool that cannot be used is left as it is.
+   */
+  toggleGroup(g: ToolGroup): void {
+    const usable = g.switches.filter(s => !s.blocked);
+    if (!usable.length) return;
+    const ids = usable.map(s => s.key.slice(2));
+    const set = (list: string[]) => (g.on ? list.filter(x => !ids.includes(x)) : [...list, ...ids.filter(x => !list.includes(x))]);
+    const f = this.form();
+    this.patch(g.id === 'published' ? { published: set(f.published) } : { builtIn: set(f.builtIn) });
+  }
+
   addService(): void {
     const name = this.serviceDraft().trim();
     if (name && !this.form().services.some(s => s.toLowerCase() === name.toLowerCase())) {
@@ -280,7 +386,7 @@ export class ProfilesTabComponent {
     const f = this.form();
     const window = this.windowMinutes();
     if (!f.name.trim()) return this.fail('Name is required.', 'name');
-    if (!isCount(f.maxEvents)) return this.fail('Events per call is a whole number above zero.', 'maxEvents');
+    if (!isCount(f.maxEvents)) return this.fail('Rows per call is a whole number above zero.', 'maxEvents');
     if (window === null) return this.fail('Write the time window with a unit: 30m, 24h, 7d.', 'maxWindowMinutes');
     if (!isCount(f.callsPerMinute)) return this.fail('Calls per minute is a whole number above zero.', 'callsPerMinute');
 

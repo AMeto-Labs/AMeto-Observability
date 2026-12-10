@@ -19,7 +19,11 @@ export interface ProfileForm {
   callsPerMinute: number | null;
 }
 
-/** A blank profile: every built-in tool on, no grants, every service, the defaults for the rest. */
+/**
+ * A blank profile: `builtIn` on — the tools a new profile is given, which the server marks
+ * `defaultOn`: the log tools, never a signal an administrator has not opened —, no grants, every
+ * service, the defaults for the rest.
+ */
 export function blankForm(builtIn: string[]): ProfileForm {
   return {
     name: '', description: '', toolsMode: 'builtInAndPublished', builtIn, published: [], services: [],

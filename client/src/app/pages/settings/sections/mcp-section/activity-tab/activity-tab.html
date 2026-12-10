@@ -1,7 +1,11 @@
 <div class="m-cols">
   <div class="m-main">
-    <app-section title="Activity">
-      <div class="m-row between wrap">
+    <app-section title="Record of calls">
+      <button section-actions type="button" class="btn m-fixed" (click)="openListInLogs()">
+        <lucide-icon name="external-link" [size]="13" />
+        Open in Logs
+      </button>
+      <div class="m-row wrap">
         <span class="m-row tight wrap">
           <select class="m-select" aria-label="Profile" [ngModel]="profileId()" (ngModelChange)="profileId.set($event)">
             <option value="">All profiles</option>
@@ -15,6 +19,12 @@
             <option value="">Any status</option>
             @for (s of statuses; track s) { <option [value]="s">{{ s }}</option> }
           </select>
+          <div class="m-seg" role="group" aria-label="Signal">
+            <button type="button" [attr.aria-pressed]="onlySignal() === ''" (click)="onlySignal.set('')">All</button>
+            @for (s of signals; track s.id) {
+              <button type="button" [attr.aria-pressed]="onlySignal() === s.id" (click)="onlySignal.set(s.id)">{{ s.label }}</button>
+            }
+          </div>
           <select class="m-select" aria-label="Time range" [ngModel]="hours()" (ngModelChange)="hours.set(+$event)">
             @for (r of ranges; track r.hours) { <option [value]="r.hours">{{ r.label }}</option> }
           </select>
@@ -22,10 +32,6 @@
             <lucide-icon [name]="loading() ? 'loader-circle' : 'refresh-cw'" [size]="13" />
           </button>
         </span>
-        <button type="button" class="btn m-fixed" (click)="openListInLogs()">
-          <lucide-icon name="external-link" [size]="13" />
-          Open in Logs
-        </button>
       </div>
 
       @if (error(); as message) {
@@ -36,12 +42,12 @@
         <div class="m-hr cols" role="row">
           <span role="columnheader">Time</span>
           <span role="columnheader">Profile</span>
+          <span role="columnheader">Signal</span>
           <span role="columnheader">Tool</span>
-          <span class="m-num" role="columnheader">Events</span>
-          <span class="m-num" role="columnheader">Masked</span>
-          <span class="m-num" role="columnheader">Tokens</span>
-          <span class="m-num" role="columnheader">ms</span>
           <span role="columnheader">Status</span>
+          <span class="m-num" role="columnheader">Rows</span>
+          <span class="m-num" role="columnheader">Hidden</span>
+          <span class="m-num" role="columnheader">ms</span>
         </div>
         <!-- One stop for the Tab key; the arrows walk the rows, and the row walked to is picked. -->
         @for (r of rows(); track r.call.id; let i = $index) {
@@ -56,17 +62,17 @@
           >
             <span class="m-mut" role="cell" [attr.title]="r.day + ' ' + r.time">{{ r.time }}</span>
             <span class="m-el" role="cell">{{ r.call.profile }}</span>
+            <span role="cell"><span class="m-sig on">{{ r.signal }}</span></span>
             <span class="m-cd m-el" role="cell">{{ r.call.tool }}</span>
-            <span class="m-mut m-num" role="cell">{{ r.events }}</span>
-            <span class="m-mut m-num" role="cell">{{ r.masked }}</span>
-            <span class="m-mut m-num" role="cell">{{ r.tokens }}</span>
-            <span class="m-mut m-num" role="cell">{{ r.ms }}</span>
             <span class="m-row tight" role="cell">
               <span class="m-pill" [class]="r.tone">{{ r.call.status }}</span>
               @if (r.repeats) {
                 <span class="m-hint" [attr.title]="'Refused ' + r.repeats + ' times this minute so far'">×{{ r.repeats }}</span>
               }
             </span>
+            <span class="m-mut m-num" role="cell">{{ r.events }}</span>
+            <span class="m-mut m-num" role="cell">{{ r.masked }}</span>
+            <span class="m-mut m-num" role="cell">{{ r.ms }}</span>
           </div>
         } @empty {
           <!-- A read that failed has said so above; "no calls" under it would be a second, wrong answer. -->
@@ -101,7 +107,7 @@
         <div class="facts">
           <span class="m-dim">Profile</span><span>{{ d.call.profile }}</span>
           <span class="m-dim">Client</span><span>{{ d.call.client || 'not given' }}</span>
-          <span class="m-dim">Tool</span><span class="m-cd">{{ d.call.tool }}</span>
+          <span class="m-dim">Tool</span><span class="m-row tight"><span class="m-cd">{{ d.call.tool }}</span><span class="m-sig on">{{ d.signal }}</span></span>
           <span class="m-dim">Result</span><span>{{ d.result }}</span>
         </div>
 
@@ -123,17 +129,17 @@
 
         @if (d.filter.length) {
           <div class="m-fld">
-            <span class="m-lbl">Filter as written</span>
+            <span class="m-lbl">{{ d.filterLabel }}</span>
             <pre class="m-code">@for (s of d.filter; track $index) {<span [class.m-tok]="s.kind === 'token'">{{ s.text }}</span>}</pre>
             @if (d.filterHasToken) {
-              <span class="m-hint">The token was resolved to the stored value on the server. The value itself is not recorded.</span>
+              <span class="m-hint">{{ d.tokenNote }}</span>
             }
           </div>
         }
 
         @if (d.masked.length) {
           <div class="m-fld">
-            <span class="m-lbl">Masked values · {{ d.call.masked }}</span>
+            <span class="m-lbl">Hidden in the answer · {{ d.call.masked }}</span>
             <div class="m-table">
               @for (m of d.masked; track m.by + m.what) {
                 <div class="m-tr flush masked">
