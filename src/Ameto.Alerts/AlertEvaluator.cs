@@ -149,21 +149,32 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // state. An incident begins to fire no sooner than its condition began to hold (Pending, kept
         // while it fires), and the next one's condition begins after the last one ended: a row whose
         // incident began to fire before its condition held is another incident's, and is taken as a
-        // row of that build is — begun at the first check, not acknowledged, not escalated.
+        // row of that build is — not acknowledged, not escalated.
+        //
+        // Such an incident, and one a build before this one began, whose row says nothing of when it
+        // began, is taken as begun at this start — and written so (Unsaved): by the rule's first check
+        // that decides it, or by an acknowledgement before then, which writes the state whole. So the
+        // next restart counts its escalation from this one, not from itself, and keeps an
+        // acknowledgement made before that check, which a row with no beginning would not give back.
+        // On the clock of the checks and the acknowledgements, not the rate limits' (_time). Every
+        // release since the unified engine keeps a firing row's Pending, which the guard reads.
+        var startedAt = DateTimeOffset.UtcNow;
         foreach (var row in _persist.LoadStates())
         {
             bool itsIncident = row.State == AlertState.Firing
                 && row.FiringSince is { } since && row.Pending is { } held && since >= held;
+            bool carried = row.State == AlertState.Firing && !itsIncident;
             _states[row.RuleId] = new MutableState
             {
                 State = row.State, LastValue = row.LastValue, PendingSince = row.Pending,
                 LastFiredAt = row.Fired, Notified = row.State == AlertState.Firing,
                 // When it was last evaluated, so a Pending rule's For credit survives the restart (#94).
                 EvaluatedAt = row.Evaluated ?? default, PersistedEvaluatedAt = row.Evaluated,
-                FiringSince = itsIncident ? row.FiringSince : null,
+                FiringSince = itsIncident ? row.FiringSince : carried ? startedAt : null,
                 AckedAt     = itsIncident ? row.AckedAt : null,
                 AckedBy     = itsIncident ? row.AckedBy : null,
                 Escalated   = itsIncident && row.Escalated,
+                Unsaved     = carried,
             };
         }
 
@@ -690,11 +701,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// with the rule as the cycles last read it (<see cref="_rulesSeen"/>), so the incident a receiver
     /// opened under it is closed where it was opened; its state and its groups go, in memory and on
     /// disk. Once a cycle, after its last rule: a rule deleted while the cycle checked it is closed by
-    /// that cycle. A delete of its rows that does not go through is done again at every cycle, with
-    /// nothing sent again. A rule this run never read — the store did not hold it at the start: it was
+    /// that cycle, and one deleted after this scan by the next — the rule as last read is kept while
+    /// anything of it is. A delete of its rows that does not go through is done again at every cycle,
+    /// with nothing sent again. The resolve goes through a silence or a maintenance window
+    /// (<see cref="PassesSilence"/>). A rule this run never read — the store did not hold it at the start: it was
     /// deleted after the last check before the stop, or under an earlier release, which left its
     /// state on disk — is not known any more, its channels with it: what it had is dropped with
-    /// nothing sent (<see cref="DropUnknownRule"/>).
+    /// nothing sent (<see cref="DropUnknownRule"/>); unless the store could not read it, which is not
+    /// deleted (<see cref="KeepUnread"/>).
     /// </summary>
     private void CloseDeletedRules(DateTimeOffset now)
     {
@@ -715,20 +729,33 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 }
                 finally { SendDecided(rule, outbox); }
             }
+        _onDeletedRulesClosedForTest?.Invoke();
 
-        // A deleted rule is kept while its state, closed, waits for the delete of its row: that
-        // delete is done again with it at the next cycle.
+        // A deleted rule is kept while anything of it is left: its state, closed, waiting for the
+        // delete of its row, which the next cycle does again with it — and a state or groups the scan
+        // above did not see, the rule deleted after it, which the next cycle closes through it.
         foreach (var id in _rulesSeen.Keys)
-            if (_store.GetById(id) is null && !_states.ContainsKey(id)) _rulesSeen.TryRemove(id, out _);
+            if (_store.GetById(id) is null && !_states.ContainsKey(id) && !_groups.ContainsKey(id))
+                _rulesSeen.TryRemove(id, out _);
     }
+
+    /// <summary>
+    /// Test seam: the end of a cycle has closed the deleted rules it found, and not yet let go of the
+    /// rules it read that are deleted — on the evaluating thread. Null in production.
+    /// </summary>
+    internal Action? _onDeletedRulesClosedForTest;
 
     /// <summary>
     /// The state and the groups of a rule this run never read (<see cref="CloseDeletedRules"/>): gone,
     /// in memory and on disk, with nothing sent — its channels are not known. The log says so when one
-    /// of them was firing: an incident a receiver opened under it stays open until it is closed there.
+    /// of them was firing: an incident a receiver opened under it stays open until it is closed there,
+    /// unless its close went out before the stop — a rule closed, deleted, whose rows a delete that did
+    /// not go through left behind, which nothing on disk tells apart. A rule the store could not read
+    /// is not taken as deleted (<see cref="KeepUnread"/>).
     /// </summary>
     private void DropUnknownRule(string ruleId)
     {
+        if (_store.MayHoldUnread(ruleId)) { KeepUnread(ruleId); return; }
         int firing = 0;
         if (_states.TryGetValue(ruleId, out var st))
             lock (st)
@@ -743,10 +770,29 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         }
         if (firing > 0)
             _logger.LogWarning(
-                "Alert rule {Rule} is deleted, and {Firing} incident(s) of it were firing when the server started — it was deleted "
-              + "after the last check before a stop, or under an earlier release, which left its state behind: its channels are "
-              + "not known any more, so nothing is sent to close them; an incident a receiver opened under it stays open until "
-              + "it is closed there", ruleId, firing);
+                "Alert rule {Rule} is deleted, and {Firing} incident(s) of it were firing in the state the server started with — "
+              + "it was deleted after the last check before a stop, or under an earlier release, which left its state behind, or "
+              + "it was closed before the stop and the delete of its rows did not go through: its channels are not known any "
+              + "more, so nothing is sent from here; an incident a receiver opened under it is closed only if that close went "
+              + "out before the stop — see the receiver", ruleId, firing);
+    }
+
+    /// <summary>
+    /// The state and the groups of a rule the store could not read (<see cref="AlertRuleStore.MayHoldUnread"/>
+    /// — a rule a later build wrote, a damaged row, or a read of the rules that failed): not deleted.
+    /// This run lets go of them in memory, as it does not check the rule, and keeps their rows as they
+    /// are, for a build that reads the rule; nothing is sent. Said once, when there was something.
+    /// </summary>
+    private void KeepUnread(string ruleId)
+    {
+        bool had = _states.TryRemove(ruleId, out _);
+        had |= _groups.TryRemove(ruleId, out _);
+        if (had)
+            _logger.LogWarning(
+                "Alert rule {Rule} has a state on disk, and is not among the rules this server could read — its row did not "
+              + "parse (a rule a later build wrote, or a damaged row), or the read of the rules failed: it is not taken as "
+              + "deleted. Its state and its groups are kept on disk as they are, nothing is sent, and this run does not check "
+              + "it", ruleId);
     }
 
     /// <summary>
@@ -1035,10 +1081,29 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         return true;
     }
 
+    /// <summary>
+    /// THE ONE PLACE THAT DECIDES WHICH CLOSE GOES THROUGH A SILENCE (#203). A silence of the rule or
+    /// of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send, an
+    /// escalation, and a close a check decided — the condition no longer met, a group gone. A close an
+    /// operator's act made goes through them, known by its note: the rule changed, disabled or
+    /// deleted. Its state, or its group, is forgotten with it, so nothing after it could close the
+    /// incident a receiver opened under the rule's or the group's id. Only a firing one is closed; one
+    /// that fired under the silence is closed all the same, as nothing kept tells whether its trigger
+    /// went out.
+    ///
+    /// <para><see cref="Dispatch"/> and <see cref="DispatchGroups"/> ask it of every notice, the rule's
+    /// and each group's, and nothing else decides: a close that is to go through a silence is said
+    /// here — a group forgotten (#202) by its note, and a close a check decided (#204), should it go
+    /// through, by what tells it apart.</para>
+    /// </summary>
+    /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
+    /// <param name="note">Why it was closed, when not by a check of the rule.</param>
+    internal static bool PassesSilence(AlertState state, string? note) =>
+        state == AlertState.Ok && note is RuleChanged or RuleDisabled or RuleDeleted;
+
     private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
     {
-        if (IsSilenced(rule.Id)) return;
-        if (IsInMaintenance(rule, now)) return;
+        if (!PassesSilence(state, note) && (IsSilenced(rule.Id) || IsInMaintenance(rule, now))) return;
         var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
         _onDispatchForTest?.Invoke(fired);
         outbox.Add(fired);
@@ -1275,17 +1340,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// ONE notification for the groups of a rule that did the same thing at this check — fired,
     /// resolved, were re-sent or escalated together — rather than one per group: a rule over a
     /// hundred services must not send a hundred messages in one breath. A group silenced on its
-    /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them.
+    /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them —
+    /// but for a close an operator's act made, which goes through them (<see cref="PassesSilence"/>).
     /// </summary>
     private void DispatchGroups(
         List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
         int firing, int overLimit, bool escalation = false, string? readNote = null)
     {
         if (groups.Count == 0) return;
-        if (IsSilenced(rule.Id)) return;
-        if (IsInMaintenance(rule, now)) return;
-
-        var audible = groups.Where(g => !IsSilenced(rule.Id, g.Id)).ToList();
+        // A silence of the rule or of the group (IsSilenced, with the group's id, reads both), or a
+        // maintenance window, mutes a group's notice; the close of an operator's act goes through.
+        bool inMaintenance = IsInMaintenance(rule, now);
+        var audible = groups.Where(g => PassesSilence(state, g.Note) || !inMaintenance && !IsSilenced(rule.Id, g.Id)).ToList();
         if (audible.Count == 0) return;
         audible.Sort((a, b) => rule.FiresAbove ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value));
 

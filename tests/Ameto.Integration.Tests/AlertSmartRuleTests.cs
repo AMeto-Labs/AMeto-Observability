@@ -1755,7 +1755,7 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Null(StoredState(rule));
         Assert.Single(_log.Lines, l => l.StartsWith(
-            "Alert rule gone-unseen is deleted, and 1 incident(s) of it were firing when the server started", StringComparison.Ordinal));
+            "Alert rule gone-unseen is deleted, and 1 incident(s) of it were firing in the state the server started with", StringComparison.Ordinal));
 
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));   // said once
         Assert.Single(_log.Lines, l => l.StartsWith("Alert rule gone-unseen is deleted", StringComparison.Ordinal));
@@ -1789,6 +1789,334 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Null(StoredState(rule));
     }
+
+    /// <summary>
+    /// A rule disabled while it fires, and the server stopped before a cycle saw it — as at the
+    /// upgrade from a release that kept a disabled rule's state on disk: the restart takes the state
+    /// back, and its first cycle resolves it, "rule disabled", and deletes its row.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_disabled_before_a_stop_no_check_saw_is_resolved_rule_disabled_after_the_restart()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("off-unseen", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        Save(WholeRule("off-unseen", 3, b => b.Enabled = false));   // and the server stops before the next cycle
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "rule disabled", 5d), (closed.State, closed.Note, closed.Value));
+        Assert.Null(StoredState(rule));
+    }
+
+    /// <summary>The same for a rule split by groups: its firing group is resolved after the restart, "rule disabled", and its rows go.</summary>
+    [Fact]
+    public async Task A_split_rule_disabled_before_a_stop_no_check_saw_resolves_its_firing_group_after_the_restart()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0, "auth", 1);
+        var rule = Save(SplitRule("off-split-unseen", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires, auth is tracked: their rows written
+        Save(SplitRule("off-split-unseen", 3, b => b.Enabled = false));
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "payments", "rule disabled"), (closed.State, Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+    }
+
+    /// <summary>
+    /// A rule deleted while the store refuses the delete of its state: it is resolved once, "rule
+    /// deleted", the log says the delete did not go through, and the next cycle deletes the row —
+    /// through the rule as last read, kept while its state is — with nothing sent again.
+    /// </summary>
+    [Fact]
+    public async Task A_deleted_rule_whose_state_could_not_be_deleted_deletes_it_at_the_next_cycle_with_nothing_sent_again()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("gone-kept", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        _sent.Clear();
+
+        Assert.True(_store.Delete(rule.Id));
+        RenameTable("alert_state", "alert_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // resolved; the delete of its row fails
+        RenameTable("alert_state_away", "alert_state");
+        Assert.Equal((AlertState.Ok, "rule deleted"), (Assert.Single(_sent).State, _sent.Single().Note));
+        Assert.Equal(AlertState.Firing, StoredState(rule)!.State);
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Alert rule gone-kept: the delete of its state, now that it is deleted, did not go through; every cycle does it again, "
+          + "with nothing sent again, and a restart before then, which does not know the rule, drops the row with nothing sent. "
+          + "0 more of its writes", StringComparison.Ordinal));
+        _sent.Clear();
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Null(StoredState(rule));
+        Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Alert rule gone-kept is deleted", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A rule enabled again before the delete of its state went through: the state left in memory —
+    /// closed, Ok — is written over the row by its first check, though that check changes nothing,
+    /// so no restart takes back the incident the disable resolved.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_enabled_again_before_its_states_delete_went_through_writes_its_state_over_the_row()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("off-on", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+
+        Save(WholeRule("off-on", 3, b => b.Enabled = false));
+        RenameTable("alert_state", "alert_state_away");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // resolved, "rule disabled"; the delete of its row fails
+        RenameTable("alert_state_away", "alert_state");
+        Assert.Equal(AlertState.Firing, StoredState(rule)!.State);
+        _sent.Clear();
+
+        Save(WholeRule("off-on", 3));   // enabled again, the errors over
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7));   // Ok, as the state left in memory: written all the same
+        Assert.Empty(_sent);
+        Assert.Equal(AlertState.Ok, StoredState(rule)!.State);
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(8));
+        Assert.Empty(_sent);   // no firing row taken back, so nothing resolved again
+    }
+
+    /// <summary>
+    /// A split rule deleted while the end of a cycle closes the deleted rules — after it looked for
+    /// them, before it let go of the rules it read that are gone: that cycle does not see it, and the
+    /// next one closes it, "rule deleted", through the rule as the checks last read it — not as a rule
+    /// this run never read, with nothing sent.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_deleted_while_a_cycle_closes_the_deleted_ones_is_closed_by_the_next_cycle()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("gone-late", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires
+        _sent.Clear();
+
+        _evaluator._onDeletedRulesClosedForTest = () =>
+        {
+            _evaluator._onDeletedRulesClosedForTest = null;
+            Assert.True(_store.Delete(rule.Id));
+        };
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // checked; deleted after the cycle looked for deleted rules
+        Assert.Empty(_sent);
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(3));
+        var closed = Assert.Single(_sent);
+        Assert.Equal((AlertState.Ok, "payments", "rule deleted"), (closed.State, Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+        Assert.DoesNotContain(_persist.LoadGroupStates(), r => r.RuleId == rule.Id);
+        Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Alert rule gone-late is deleted", StringComparison.Ordinal));
+    }
+
+    // ── A rule the store could not read (#203) ───────────────────────────────────
+
+    /// <summary>
+    /// A rule whose row this build cannot read — one a later build wrote, or a damaged row, or one
+    /// that reads as no rule — is not taken as deleted: its firing state stays on disk as it is,
+    /// nothing is sent, and the log names the rule once. A build that reads the rule again takes its
+    /// incident back.
+    /// </summary>
+    [Theory]
+    [InlineData("damaged")]
+    [InlineData("null")]
+    public async Task A_rule_whose_row_does_not_parse_is_not_taken_as_deleted_its_state_is_kept_and_nothing_sent(string unreadable)
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("unread", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        var row = StoredState(rule);
+        var data = DamageRuleRow(rule.Id, unreadable);
+        _sent.Clear();
+
+        var restarted = Restart();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Equal(row, StoredState(rule));
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Alert rule unread has a state on disk, and is not among the rules this server could read", StringComparison.Ordinal));
+        Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Alert rule unread is deleted", StringComparison.Ordinal));
+
+        WriteRuleRow(rule.Id, data);   // a build that reads it again
+        var again = Restart();
+        Assert.Equal(AlertState.Firing, again.GetStates().Single(s => s.RuleId == rule.Id).State);
+    }
+
+    /// <summary>
+    /// When the read of the rules fails at the start — here at a row with no id, ahead of every other
+    /// — no rule it did not reach is taken as deleted: the firing group of a split rule keeps its row,
+    /// nothing is sent, and the log names the rule once.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_the_failed_read_of_the_rules_did_not_reach_is_not_taken_as_deleted()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("unreached", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires: its row written
+        var rows = GroupRowsOf(rule);
+        Assert.Single(rows);
+        BreakTheReadOfRules();
+        _sent.Clear();
+
+        var restarted = Restart();
+        Assert.Empty(_store.GetAll());
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Empty(_sent);
+        Assert.Equal(rows, GroupRowsOf(rule));
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Alert rule unreached has a state on disk, and is not among the rules this server could read", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A rule whose row did not parse, deleted by its id after the start, is deleted: what it had goes
+    /// at the next cycle with nothing sent — its channels are not known — as what a deleted rule this
+    /// run never read had goes, and the log names it.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_row_did_not_parse_deleted_by_its_id_is_dropped_as_a_deleted_one()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("unread-gone", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: its row written
+        DamageRuleRow(rule.Id);
+        var restarted = Restart();
+        Assert.True(_store.Delete(rule.Id));
+        _sent.Clear();
+
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Empty(_sent);
+        Assert.Null(StoredState(rule));
+        Assert.Single(_log.Lines, l => l.StartsWith("Alert rule unread-gone is deleted, and 1 incident(s)", StringComparison.Ordinal));
+    }
+
+    // ── What an operator's act closes, under a silence (#203) ────────────────────
+
+    /// <summary>
+    /// The resolve that closes what an operator's act ended — the rule disabled, deleted, or split
+    /// now, which closes the state it had as a whole — goes out under a silence of the rule and under
+    /// a maintenance window: the state is forgotten with it, and nothing after it would close the
+    /// incident a receiver opened. The resolve a check decides — the errors over — keeps to them.
+    /// Either is in the history.
+    /// </summary>
+    [Theory]
+    [InlineData("disable", "rule")]
+    [InlineData("disable", "maintenance")]
+    [InlineData("delete", "rule")]
+    [InlineData("delete", "maintenance")]
+    [InlineData("split", "rule")]
+    [InlineData("split", "maintenance")]
+    [InlineData("check", "rule")]
+    [InlineData("check", "maintenance")]
+    public async Task A_rules_close_by_an_operators_act_goes_out_under_a_silence_and_its_checks_resolve_does_not(string act, string mute)
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("muted-whole", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: announced
+        _sent.Clear();
+        Mute(rule, mute);
+
+        switch (act)
+        {
+            case "disable": Save(WholeRule("muted-whole", 3, b => b.Enabled = false)); break;
+            case "delete":  Assert.True(_store.Delete(rule.Id)); break;
+            case "split":   Save(SplitRule("muted-whole", 3)); break;   // the state it had as a whole is closed; payments fires, muted
+        }
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(act == "check" ? 7 : 2));   // "check": the errors are over
+
+        Assert.Contains(_evaluator.GetHistory(), h => h.RuleId == rule.Id && h.Group is null && h.State == AlertState.Ok);
+        if (act == "check") { Assert.Empty(_sent); return; }
+        var closed = Assert.Single(_sent);
+        string note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", _ => "rule changed" };
+        Assert.Equal((AlertState.Ok, note, 0), (closed.State, closed.Note, closed.Groups.Count));
+    }
+
+    /// <summary>
+    /// The same for a rule split by groups, under a silence of the rule, a silence of the firing group
+    /// alone, and a maintenance window: its firing group is resolved by the act — the rule disabled,
+    /// deleted, no longer split, or given a new filter, which closes the groups tracked under the old
+    /// one, whether a check saw the edit before a restart or the first check after it, which finds the
+    /// group's row tracked under the old one (stale) — and the resolve a check decides keeps to all three.
+    /// </summary>
+    [Theory]
+    [InlineData("disable", "rule")]
+    [InlineData("disable", "group")]
+    [InlineData("disable", "maintenance")]
+    [InlineData("delete", "rule")]
+    [InlineData("delete", "group")]
+    [InlineData("delete", "maintenance")]
+    [InlineData("unsplit", "rule")]
+    [InlineData("unsplit", "group")]
+    [InlineData("unsplit", "maintenance")]
+    [InlineData("edit", "rule")]
+    [InlineData("edit", "group")]
+    [InlineData("edit", "maintenance")]
+    [InlineData("edit-unseen", "rule")]
+    [InlineData("edit-unseen", "group")]
+    [InlineData("edit-unseen", "maintenance")]
+    [InlineData("check", "rule")]
+    [InlineData("check", "group")]
+    [InlineData("check", "maintenance")]
+    public async Task A_groups_close_by_an_operators_act_goes_out_under_a_silence_and_its_checks_resolve_does_not(string act, string mute)
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("muted-split", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires: announced
+        _sent.Clear();
+        Mute(rule, mute, GroupsOf(StateOf(rule))["payments"].Id);   // kept on disk, as the silences and the windows are
+
+        var ev = _evaluator;
+        switch (act)
+        {
+            case "disable": Save(SplitRule("muted-split", 3, b => b.Enabled = false)); break;
+            case "delete":  Assert.True(_store.Delete(rule.Id)); break;
+            case "unsplit": Save(WholeRule("muted-split", 3)); break;                 // its groups are closed; it fires as a whole
+            case "edit":    Save(SplitRule("muted-split", 3, b => b.Filter = null)); break;   // the groups tracked under the old filter are closed
+            case "edit-unseen":                                                       // a stop before any check saw the edit
+                Save(SplitRule("muted-split", 3, b => b.Filter = null));
+                ev = Restart();
+                Assert.Single(_log.Lines, l => l.Contains("muted-split: 1 group(s), 1 of them firing", StringComparison.Ordinal)
+                                            && l.Contains("1 tracked under its definition before an edit no check saw", StringComparison.Ordinal));
+                break;
+        }
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(act == "check" ? 7 : 2));   // "check": the errors are over
+
+        Assert.Contains(ev.GetHistory(), h => h.RuleId == rule.Id && h.Group == "payments" && h.State == AlertState.Ok);
+        if (act == "check") { Assert.Empty(_sent); return; }
+        var closed = Assert.Single(_sent, e => e.State == AlertState.Ok);
+        string note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", _ => "rule changed" };
+        Assert.Equal(("payments", note), (Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
+    }
+
+    /// <summary>
+    /// The one place that decides what goes through a silence (#203), as #202 and #204 are to take it
+    /// up: a close an operator's act made — the rule changed, disabled or deleted — and nothing else:
+    /// not a close a check decided, with no note or one of its own (a group gone), and not a trigger,
+    /// a re-send or an escalation, whatever note it carried.
+    /// </summary>
+    [Theory]
+    [InlineData(AlertState.Ok, "rule changed", true)]
+    [InlineData(AlertState.Ok, "rule disabled", true)]
+    [InlineData(AlertState.Ok, "rule deleted", true)]
+    [InlineData(AlertState.Ok, null, false)]
+    [InlineData(AlertState.Ok, "no data since 10:00 UTC", false)]
+    [InlineData(AlertState.Firing, "rule changed", false)]
+    [InlineData(AlertState.Firing, "rule disabled", false)]
+    [InlineData(AlertState.Firing, "rule deleted", false)]
+    [InlineData(AlertState.Firing, null, false)]
+    [InlineData(AlertState.Pending, "rule changed", false)]
+    public void Only_a_close_an_operators_act_made_goes_through_a_silence(AlertState state, string? note, bool passes) =>
+        Assert.Equal(passes, AlertEvaluator.PassesSilence(state, note));
 
     // ── A rule's own incident across a restart (#180) ────────────────────────────
 
@@ -1877,6 +2205,81 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         _sent.Clear();
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(4));
         Assert.False(Assert.Single(_sent).IsEscalation);   // the re-send, not held back
+    }
+
+    /// <summary>
+    /// A firing row that says nothing of when its incident began — a release before #180 wrote it — is
+    /// taken as begun at the restart that reads it, and the rule's first check writes that, though its
+    /// state does not change: the next restart takes the incident back with that beginning — the one
+    /// its escalation is counted from — and does not begin it again.
+    /// </summary>
+    [Fact]
+    public async Task An_incident_an_earlier_release_began_is_taken_as_begun_at_the_restart_and_the_first_check_writes_that()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("carried", 3, b => b.Escalate = TimeSpan.FromHours(2)));
+        Assert.True(_persist.SaveState(new AlertStateRow(rule.Id, AlertState.Firing, 5,
+            Pending: _t0, Fired: _t0, Evaluated: _t0, FiringSince: null, AckedAt: null, AckedBy: null, Escalated: false), out _));
+
+        var before = DateTimeOffset.UtcNow;
+        var first = Restart();
+        var after = DateTimeOffset.UtcNow;
+        await first.EvaluateOnceAsync(_t0.AddMinutes(1));   // no change of state, nothing due: written all the same
+        Assert.Empty(_sent);
+        var begun = StoredState(rule)!.FiringSince;
+        Assert.NotNull(begun);
+        Assert.InRange(begun.Value, before, after);
+
+        var second = Restart();
+        await second.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal(begun, StoredState(rule)!.FiringSince);   // its incident, as written: not begun again
+    }
+
+    /// <summary>
+    /// A rule resolved before a restart is taken back as it is — no incident, so no beginning — and
+    /// the escalation of its next incident is counted from when that one began, not from the restart.
+    /// (A cooldown of a minute: the store reads a cooldown of 0 back as its default, 15 minutes.)
+    /// </summary>
+    [Fact]
+    public async Task A_rule_resolved_before_a_restart_counts_its_next_incidents_escalation_from_when_it_began()
+    {
+        Write(_t0, "payments", 5);
+        Write(_t0.AddMinutes(8), "payments", 5);
+        var rule = Save(WholeRule("again-later", 3, b => { b.Escalate = TimeSpan.FromMinutes(1); b.Cooldown = TimeSpan.FromMinutes(1); }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(7));   // the errors over: resolved, its row Ok
+        Assert.Equal(AlertState.Ok, StoredState(rule)!.State);
+
+        var restarted = Restart();
+        _sent.Clear();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(9));    // fires again: begun now
+        Assert.False(Assert.Single(_sent).IsEscalation);
+        _sent.Clear();
+        await restarted.EvaluateOnceAsync(_t0.AddMinutes(10));   // a minute since it began: escalated
+        Assert.True(Assert.Single(_sent).IsEscalation);
+    }
+
+    /// <summary>
+    /// An acknowledgement of such an incident, made after the restart and before the rule's first
+    /// check, is written with the incident's beginning — an acknowledgement writes the state whole —
+    /// and so survives the next restart: the re-send due after it is held back.
+    /// </summary>
+    [Fact]
+    public async Task An_acknowledgement_of_an_incident_an_earlier_release_began_made_before_the_first_check_survives_a_restart()
+    {
+        Write(_t0, "payments", 5);
+        var rule = Save(WholeRule("carried-acked", 3, b => b.Repeat = TimeSpan.FromMinutes(1)));
+        Assert.True(_persist.SaveState(new AlertStateRow(rule.Id, AlertState.Firing, 5,
+            Pending: _t0, Fired: _t0, Evaluated: _t0, FiringSince: null, AckedAt: null, AckedBy: null, Escalated: false), out _));
+
+        var first = Restart();
+        Assert.True(first.Acknowledge(rule.Id, "ops"));   // before any check
+        Assert.NotNull(StoredState(rule)!.FiringSince);
+
+        var second = Restart();
+        Assert.Equal("ops", second.GetStates().Single(s => s.RuleId == rule.Id).AckedBy);
+        await second.EvaluateOnceAsync(_t0.AddMinutes(2));   // a re-send due: held back, acknowledged
+        Assert.Empty(_sent);
     }
 
     // ── One writer of a rule's own state (#180) ──────────────────────────────────
@@ -2576,6 +2979,76 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"ALTER TABLE {from} RENAME TO {to}";
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// Writes over a rule's row what this build cannot read — as a rule a later build wrote, or a
+    /// damaged row, reads to it — and gives back what the row held.
+    /// </summary>
+    private string DamageRuleRow(string ruleId, string unreadable = "damaged")
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var read = conn.CreateCommand();
+        read.CommandText = "SELECT data FROM alert_rules WHERE id = $id";
+        read.Parameters.AddWithValue("$id", ruleId);
+        var data = Assert.IsType<string>(read.ExecuteScalar());
+        WriteRuleRow(ruleId, unreadable);
+        return data;
+    }
+
+    /// <summary>Writes <paramref name="data"/> as a rule's row, as it is stored.</summary>
+    private void WriteRuleRow(string ruleId, string data)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE alert_rules SET data = $data WHERE id = $id";
+        cmd.Parameters.AddWithValue("$data", data);
+        cmd.Parameters.AddWithValue("$id", ruleId);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>
+    /// Puts ahead of every rule's row one the read of the rules cannot get past — its id NULL, which
+    /// SQLite lets a TEXT primary key hold: the store's read at its start fails there, and reads none.
+    /// </summary>
+    private void BreakTheReadOfRules()
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO alert_rules (rowid, id, data, updated_at) VALUES (0, NULL, '{}', '')";
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>A rule's group rows as they are on disk, by group: what a test compares before and after.</summary>
+    private List<(string GroupId, AlertState State, double LastValue, DateTimeOffset? LastFiredAt, DateTimeOffset? FiringSince, string? Definition)>
+        GroupRowsOf(AlertRule rule) =>
+        [.. _persist.LoadGroupStates().Where(r => r.RuleId == rule.Id)
+            .Select(r => (r.Row.GroupId, r.Row.State, r.Row.LastValue, r.Row.LastFiredAt, r.Row.FiringSince, r.Row.Definition))
+            .OrderBy(r => r.GroupId, StringComparer.Ordinal)];
+
+    /// <summary>Mutes a rule as an operator does: a silence of it, of one group of it, or a maintenance window over every rule, all day.</summary>
+    private void Mute(AlertRule rule, string how, string? groupId = null)
+    {
+        switch (how)
+        {
+            case "rule":
+                _evaluator.AddSilence(new AlertSilence { Id = "s-rule", RuleId = rule.Id, Until = DateTimeOffset.UtcNow.AddHours(1) });
+                break;
+            case "group":
+                _evaluator.AddSilence(new AlertSilence
+                {
+                    Id = "s-group", RuleId = rule.Id, GroupId = groupId, Group = "payments", Until = DateTimeOffset.UtcNow.AddHours(1),
+                });
+                break;
+            case "maintenance":
+                _evaluator.UpsertMaintenance(new MaintenanceWindow { Id = "m-all-day", Name = "all day", StartMinuteUtc = 0, DurationMinutes = 1440 });
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(how), how, null);
+        }
     }
 
     /// <summary>

@@ -992,7 +992,7 @@ public sealed partial class AlertEvaluator
     /// write of the groups it tracks anew (<see cref="RuleGroups.DropPending"/>). A restart before
     /// then takes the rows back as the rule's groups (<see cref="LoadFromDb"/>): a rule still disabled
     /// closes the firing ones again ("rule disabled"); one deleted before the restart is not known to
-    /// it, and drops them with no word (<see cref="DropUnknownRule"/>); one no longer split closes the
+    /// it, and drops them with nothing sent (<see cref="DropUnknownRule"/>); one no longer split closes the
     /// firing ones again ("rule changed"); one enabled again keeps them as its groups — a firing one
     /// as notified, though the disable resolved it at its receivers: a re-send opens it there again,
     /// and its resolve closes it once more — unless its definition is another now, which its first
@@ -1083,7 +1083,8 @@ public sealed partial class AlertEvaluator
     /// nothing more sent: the state stays in memory, closed — afresh, Ok — so the next close of it
     /// deletes its row and resolves nothing, and a check of the rule before then — no longer split,
     /// enabled again — writes that state over the row (<see cref="MutableState.Unsaved"/>). A restart
-    /// before then finds the row, and closes it again. Under the state.
+    /// before then finds the row: a rule still split or disabled closes it again; one deleted is not
+    /// known to it, and drops it with nothing sent (<see cref="DropUnknownRule"/>). Under the state.
     /// </summary>
     private void DeleteRuleState(string ruleId, MutableState st, string notDeleted)
     {
@@ -1099,7 +1100,8 @@ public sealed partial class AlertEvaluator
         "the delete of its state, now that it is disabled, did not go through; every cycle does it again while it is disabled, "
       + "and its first check writes its state over the row if it is enabled again before then";
     private const string DeletedStateNotDeleted =
-        "the delete of its state, now that it is deleted, did not go through; every cycle does it again";
+        "the delete of its state, now that it is deleted, did not go through; every cycle does it again, with nothing sent "
+      + "again, and a restart before then, which does not know the rule, drops the row with nothing sent";
 
     /// <summary>The state endpoint's row for a rule split by groups: the worst group stands for the rule.</summary>
     private static AlertStateSnapshot GroupSummary(AlertRule rule, RuleGroups? rg, string? error, AlertSkip? skipped)
