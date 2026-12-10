@@ -11,11 +11,14 @@ namespace Ameto.Tracing.TraceQL;
 ///   and_expr   ::= unary    ( '&&' unary    )*
 ///   unary      ::= '!' unary | primary
 ///   primary    ::= '(' expr ')' | attr_pred | intrinsic_pred
-///   attr_pred  ::= ATTR op scalar        -- .key op value
-///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/http.status_code
-///   op         ::= '=' | '!=' | '<' | '<=' | '>' | '>='
+///   attr_pred  ::= ATTR op scalar        -- .key op value; .http.status_code, .http.response.status_code: the span's own field
+///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/nestedSetParent; any other word, an attribute
+///   op         ::= '=' | '!=' | '<' | '<=' | '>' | '>=' | '=~' | '!~'
 ///   scalar     ::= STRING | NUMBER | DURATION | IDENT
 /// </code>
+/// <para><c>=~</c> and <c>!~</c> take a regular expression (<see cref="RegexPredicate"/>) when the
+/// value is a quoted string with a metacharacter in it, and mean <c>=</c> and <c>!=</c> otherwise —
+/// see <c>IsPattern</c>. <c>nestedSetParent</c> is the root test (<see cref="RootSpanPredicate"/>).</para>
 /// </summary>
 public static class TraceQLParser
 {
@@ -177,36 +180,66 @@ public static class TraceQLParser
             if (t.Kind == TokenKind.Attr)
             {
                 Consume();
-                string key = t.Text;
-                var op     = ParseOp();
-                var val    = ParseScalar();
-                return BuildAttrPredicate(key, op, val);
+                string key        = t.Text;
+                var (op, negated) = ParseOp();
+                var val           = ParseScalar();
+                return negated is { } neg && IsPattern(val)
+                    ? new RegexPredicate(RegexTarget.Attribute, key, val.StringVal!, neg)
+                    : BuildAttrPredicate(key, op, val);
             }
 
             if (t.Kind == TokenKind.Ident)
             {
                 Consume();
-                var op  = ParseOp();
-                var val = ParseScalar();
-                return BuildIntrinsicPredicate(t.Text, op, val);
+                var (op, negated) = ParseOp();
+                var val           = ParseScalar();
+                return BuildIntrinsicPredicate(t.Text, op, negated, val);
             }
 
             throw new TraceQLException($"Unexpected token {t.Kind}('{t.Text}')");
         }
 
-        private TraceQLOp ParseOp()
+        /// <summary>
+        /// The comparison, and whether it was written as a regular expression: <c>Regex</c> is null
+        /// for the six operators, false for <c>=~</c> and true for <c>!~</c>. <c>=~</c> and <c>!~</c>
+        /// come with the operator they mean when the value is no pattern — <c>=</c> and <c>!=</c>;
+        /// see <see cref="IsPattern"/>.
+        /// </summary>
+        private (TraceQLOp Op, bool? Regex) ParseOp()
         {
             return Consume().Kind switch
             {
-                TokenKind.Eq  => TraceQLOp.Eq,
-                TokenKind.Neq => TraceQLOp.Neq,
-                TokenKind.Lt  => TraceQLOp.Lt,
-                TokenKind.Lte => TraceQLOp.Lte,
-                TokenKind.Gt  => TraceQLOp.Gt,
-                TokenKind.Gte => TraceQLOp.Gte,
+                TokenKind.Eq       => (TraceQLOp.Eq,  null),
+                TokenKind.Neq      => (TraceQLOp.Neq, null),
+                TokenKind.Lt       => (TraceQLOp.Lt,  null),
+                TokenKind.Lte      => (TraceQLOp.Lte, null),
+                TokenKind.Gt       => (TraceQLOp.Gt,  null),
+                TokenKind.Gte      => (TraceQLOp.Gte, null),
+                TokenKind.RegexEq  => (TraceQLOp.Eq,  false),
+                TokenKind.RegexNeq => (TraceQLOp.Neq, true),
                 var k => throw new TraceQLException($"Expected comparison operator, got {k}"),
             };
         }
+
+        /// <summary>
+        /// Whether a value compared by <c>=~</c> or <c>!~</c> is a regular expression: a QUOTED string
+        /// with at least one character a regular expression gives a meaning to.
+        ///
+        /// <para>ANY OTHER VALUE IS COMPARED AS <c>=</c> AND <c>!=</c> COMPARE IT — a string without
+        /// one, a bare word (<c>status =~ error</c>), a number, a duration, <c>nil</c>. That is what
+        /// <c>=~</c> meant before it was a regular expression, and for such a value it is the same
+        /// question: a pattern with no metacharacter, anchored, matches only itself. Built as
+        /// equality, it keeps everything <c>=</c> has — the case folding (a regular expression folds a
+        /// few letters differently: see <see cref="RegexPredicate"/>), the service hint, the alerts'
+        /// road by statistics for <c>service =~ "checkout"</c> — so a query written with <c>=~</c>
+        /// before this release answers as it did unless its string holds one of these characters.</para>
+        /// </summary>
+        private static bool IsPattern(in TraceQLValue v) =>
+            !v.IsNumber && !v.IsIdent && v.StringVal is { } s && s.AsSpan().ContainsAny(RegexMetacharacters);
+
+        /// <summary>The characters a regular expression reads as more than themselves — whitespace and <c>#</c> only under <c>(?x)</c>, which needs a <c>(</c>.</summary>
+        private static readonly System.Buffers.SearchValues<char> RegexMetacharacters =
+            System.Buffers.SearchValues.Create(@"\.*+?|()[]{}^$");
 
         private TraceQLValue ParseScalar()
         {
@@ -266,9 +299,25 @@ public static class TraceQLParser
                 : new AttributePresencePredicate(key, present);
         }
 
-        private static SpanPredicate BuildIntrinsicPredicate(string name, TraceQLOp op, TraceQLValue val)
+        private static SpanPredicate BuildIntrinsicPredicate(string name, TraceQLOp op, bool? negated, TraceQLValue val)
         {
             string lower = name.ToLowerInvariant();
+
+            if (lower == "nestedsetparent") return BuildRootPredicate(op, negated, val);
+
+            if (negated is { } neg && IsPattern(val))
+            {
+                return lower switch
+                {
+                    "service" or "service.name" => new RegexPredicate(RegexTarget.Service, null, val.StringVal!, neg),
+                    "name" or "span.name"       => new RegexPredicate(RegexTarget.Name,    null, val.StringVal!, neg),
+                    "duration" or "status" or "kind" or "span.kind" => throw new TraceQLException(
+                        $"'{lower}' is not text, so a regular expression cannot compare it: =~ and !~ take a "
+                      + "name, a service or an attribute"),
+                    // An unknown intrinsic is an attribute, as it is for = below.
+                    _ => new RegexPredicate(RegexTarget.Attribute, name, val.StringVal!, neg),
+                };
+            }
 
             // NIL AGAINST AN INTRINSIC IS REFUSED, because every intrinsic is on every span and so
             // the question has no content. Refused rather than ignored: falling through would build
@@ -316,6 +365,34 @@ public static class TraceQLParser
                     // has to mean the same thing here as `.foo = nil` does above.
                     return TryBuildPresence(name, op, val) ?? new AttributePredicate(name, op, val);
             }
+        }
+
+        /// <summary>
+        /// <c>nestedSetParent</c>, read as Grafana's Traces Drilldown writes it: the root test. Only
+        /// the comparisons that say one thing are taken — <c>&lt; 0</c>, <c>= -1</c>, <c>&lt;= -1</c>
+        /// for a root span; <c>&gt;= 0</c>, <c>&gt; -1</c>, <c>!= -1</c> for any other.
+        ///
+        /// <para>EVERY OTHER FORM IS REFUSED — <c>&gt; 3</c>, <c>= nil</c>, a string, a duration, a
+        /// regular expression: this store keeps no nested-set numbering to answer them with. The bare
+        /// word used to be an attribute's name, so <c>{ nestedSetParent &lt; 0 }</c> asked for an
+        /// attribute no span carries and answered nothing, without a word. <c>.nestedSetParent</c>,
+        /// with its dot, is still an attribute.</para>
+        /// </summary>
+        private static RootSpanPredicate BuildRootPredicate(TraceQLOp op, bool? negated, TraceQLValue val)
+        {
+            if (negated is null && val.IsNumber && !val.IsDuration)
+            {
+                bool? root = (op, val.Number) switch
+                {
+                    (TraceQLOp.Lt,  0) or (TraceQLOp.Eq, -1) or (TraceQLOp.Lte, -1) => true,
+                    (TraceQLOp.Gte, 0) or (TraceQLOp.Gt, -1) or (TraceQLOp.Neq, -1) => false,
+                    _ => null,
+                };
+                if (root is { } r) return new RootSpanPredicate(r);
+            }
+            throw new TraceQLException(
+                "nestedSetParent is read only as the root test: 'nestedSetParent < 0' is a root span, "
+              + "'nestedSetParent >= 0' any other");
         }
 
         private static SpanStatusCode ParseStatus(string s) => s.ToLowerInvariant() switch

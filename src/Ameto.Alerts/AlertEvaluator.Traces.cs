@@ -139,18 +139,34 @@ public sealed partial class AlertEvaluator
         if (built.Query is not { } q) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
         SpanAggregation? agg;
-        if (q.ByStats)
+        try
         {
-            var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
-            // A host with no span store — a test's — has the statistics alone.
-            if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
-            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
-            if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview, agg);
+            if (q.ByStats)
+            {
+                var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
+                // A host with no span store — a test's — has the statistics alone.
+                if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
+                agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
+                if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview, agg);
+            }
+            else
+            {
+                agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: false).ConfigureAwait(false);
+                if (agg is null) return AlertReading.Expired();
+            }
         }
-        else
+        catch (TraceQLException ex) when (preview)
         {
-            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: false).ConfigureAwait(false);
-            if (agg is null) return AlertReading.Expired();
+            // THE FILTER'S OWN FAULT, MET WHILE IT RAN: a regular expression past its clock on one
+            // value, or the read's matches past their budget (TraceQLMatchBudget) — a second ask's
+            // included (AggregateSpansAsync). A preview and a history check say it as a reading's error,
+            // its words naming the pattern, rather than failing whole with a 500: the preview as a 400
+            // on `filter`; the history as `history.error` in its 200 when its newest point meets it, and
+            // as where it stopped, after the newer points it read, when an older one does
+            // (BacktestAsync). A scheduled check lets it through to its catch-all, `skipped: failed`
+            // and a line in the log: a reading's error there is a filter that does not parse and
+            // cannot fire until it is edited, and this one may answer over the next window's spans.
+            return AlertReading.Failed(ex.Message);
         }
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —
@@ -482,6 +498,12 @@ public sealed partial class AlertEvaluator
     /// is read once more, under the same budget: the store's answer to such a segment is "ask me
     /// again", and the next read usually opens it. When the second read runs out of the budget, or
     /// fails, the first one stands; a failure is said in the log.</para>
+    ///
+    /// <para><b>Not the filter's own fault</b> (<see cref="TraceQLException"/>): a pattern past its
+    /// clock on a value the first read did not reach goes up as it would from the first read — a
+    /// preview's 400, a check's <c>skipped: failed</c> — and is no failure of the store's. The two
+    /// reads are one query, so their matches are timed against one <see cref="TraceQLMatchBudget"/>:
+    /// 5 s for both together, as docs/API.md says of a read.</para>
     /// </summary>
     private async Task<SpanAggregation?> AggregateSpansAsync(
         AlertRule rule, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to,
@@ -489,6 +511,7 @@ public sealed partial class AlertEvaluator
     {
         var traces = _traces ?? throw new InvalidOperationException("No trace store to read spans from.");
         using var budget = StartRuleBudget(ct);
+        var matches = new TraceQLMatchBudget();
         SpanAggregation? read = null;
         try
         {
@@ -496,7 +519,7 @@ public sealed partial class AlertEvaluator
             if (AskAgain(read))
             {
                 try { read = await Aggregate(budget.Token).ConfigureAwait(false); }
-                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException or TraceQLException))
                 {
                     if (!preview)
                         _logger.LogWarning(ex,
@@ -517,7 +540,7 @@ public sealed partial class AlertEvaluator
         // and a rule that fires below its threshold has its smallest for its worst. The worst are
         // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
         Task<SpanAggregation> Aggregate(CancellationToken token) => TraceQLExecutor.AggregateAsync(
-            traces, predicate, from, to, keys, spanLimit: SpanLimit, groupLimit: SpanLimit, ct: token);
+            traces, predicate, from, to, keys, spanLimit: SpanLimit, groupLimit: SpanLimit, matches: matches, ct: token);
     }
 
     /// <summary>

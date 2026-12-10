@@ -151,20 +151,23 @@ export class ReferenceComponent {
   readonly traceIntrinsics: Row[] = [
     { name: 'duration', desc: 'Span duration. Compare with a duration literal.', ex: `{ duration > 200ms }` },
     { name: 'status', desc: 'error / ok / unset (= and != only).', ex: `{ status = error }` },
-    { name: 'service · service.name', desc: 'Span service name (= / !=).', ex: `{ service = 'api' }` },
-    { name: 'name · span.name', desc: 'Span operation name (= / !=).', ex: `{ name = 'GET /users' }` },
+    { name: 'service · service.name', desc: 'Span service name (= != =~ !~).', ex: `{ service = 'api' }` },
+    { name: 'name · span.name', desc: 'Span operation name (= != =~ !~).', ex: `{ name = 'GET /users' }` },
     { name: 'kind · span.kind', desc: 'server / client / producer / consumer / internal.', ex: `{ kind = server }` },
-    { name: 'http.status_code', desc: 'Promoted HTTP status (fast path; all operators).', ex: `{ http.status_code >= 500 }` },
+    { name: '.http.status_code', desc: 'Promoted HTTP status, from http.status_code or http.response.status_code (fast path; = != < <= > >=) — with its dot: without one it is only the attribute of that name. =~ and !~ read the attribute under that key as it was sent.', ex: `{ .http.status_code >= 500 }` },
+    { name: 'nestedSetParent', desc: 'The root test: < 0 is a root span, one with no parent; >= 0 any other. Any other comparison is an error. A trace has one root, so a count of roots is a count of traces.', ex: `{ nestedSetParent < 0 }` },
     { name: '.any.attribute', desc: 'Any span attribute — leading dot required.', ex: `{ .db.system = 'mssql' }` },
   ];
 
   readonly traceExamples = [
     `{ .db.system = 'mssql' && duration > 200ms }`,
     `{ service = 'checkout' && status = error }`,
-    `{ .http.request.method = 'POST' && http.status_code >= 500 }`,
+    `{ .http.request.method = 'POST' && .http.status_code >= 500 }`,
     `{ name = 'GET /orders' || duration > 1s }`,
     `{ .tenant = nil && duration > 1s }`,
     `{ .http.status_code != nil && .http.status_code >= 500 }`,
+    `{ nestedSetParent < 0 && name =~ 'GET /api/.*' }`,
+    `{ .db.system = 'postgresql' && .db.statement !~ 'select .*' }`,
   ];
 
   // ── Metrics (mirror of Ameto.Metrics) ──────────────────────────────────────

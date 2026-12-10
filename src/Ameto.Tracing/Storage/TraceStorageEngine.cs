@@ -2349,6 +2349,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         short?            httpStatusCode   = null,
         int               limit            = 200,
         IReadOnlyList<AttrHint>? attrHints = null,
+        bool              rootOnly         = false,
         SpanScanFloor?    scanFloor        = null,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -2358,11 +2359,18 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             await foreach (var s in SearchSpansCoreAsync(from, to, serviceName, spanName, status,
                                                          minDurationNanos, maxDurationNanos,
                                                          httpStatusCode, limit, attrHints,
-                                                         scanFloor, ct).ConfigureAwait(false))
+                                                         rootOnly, scanFloor, ct).ConfigureAwait(false))
                 yield return s;
         }
         finally { ExitEngine(); }
     }
+
+    /// <summary>
+    /// How many spans a span search hands over between two looks at its caller's token, over the hot
+    /// tier and over a segment's matches. A TraceQL caller asks at every span it matches; this is for
+    /// the spans it only collects, and for a caller that does not ask.
+    /// </summary>
+    internal const int CancelStride = 256;
 
     private async IAsyncEnumerable<SpanRecord> SearchSpansCoreAsync(
         DateTimeOffset?   from,
@@ -2375,6 +2383,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         short?            httpStatusCode,
         int               limit,
         IReadOnlyList<AttrHint>? attrHints,
+        bool              rootOnly,
         SpanScanFloor?    scanFloor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
@@ -2457,7 +2466,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // read could still make the cut (#94). See SelectHotMatches.
         var candidates = SelectHotMatches(
             new SpanMatch(fromNano, toNano, serviceName, spanName, status, httpStatusCode,
-                          minDurationNanos, maxDurationNanos),
+                          minDurationNanos, maxDurationNanos, rootOnly),
             limit, out bool hotEvicted);
 
         // Every candidate is about to be recorded below: one allocation for all of them, not a
@@ -2507,6 +2516,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 yield break;
             }
             yielded++;
+            // The caller's token, every CancelStride spans handed over: the tier is in memory and
+            // asks nothing else, and a caller that matches each span slowly may take minutes over it.
+            if (yielded % CancelStride == 0) ct.ThrowIfCancellationRequested();
             yield return r;
         }
 
@@ -2552,7 +2564,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             await using var e = SpanReader.SearchAsync(
                 seg.FilePath, fromNano, toNano,
                 serviceName, spanName, status, httpStatusCode,
-                minDurationNanos, maxDurationNanos, attrHints, ct).GetAsyncEnumerator(ct);
+                minDurationNanos, maxDurationNanos, attrHints, rootOnly, ct).GetAsyncEnumerator(ct);
             while (true)
             {
                 SpanRecord r;
@@ -2627,6 +2639,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                     yield break;
                 }
                 yielded++;
+                // As over the hot tier: the segment's token check above is made before it is read,
+                // not while its matches are handed over.
+                if (yielded % CancelStride == 0) ct.ThrowIfCancellationRequested();
                 yield return r;
             }
 

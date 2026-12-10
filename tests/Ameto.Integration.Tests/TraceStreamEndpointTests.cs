@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -654,5 +655,123 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
         // millisecond-resolution bound will not let move, and it stops rather than spin.
         Assert.Equal(200, capture.Rows.Count);
         Assert.Equal(capture.Rows.Count, TraceIdsOf(capture).Distinct().Count());
+    }
+
+    /// <summary>
+    /// A QUERY THAT PARSED AND COULD NOT BE RUN TO THE END — a regular expression whose match ran
+    /// past its clock (Д4.1, <c>RegexPredicate.MatchTimeout</c>) — ends the stream with the query's
+    /// own words: a query-error frame naming the pattern, on a 200, as a parse error does, and not
+    /// the stable sentence that stands for a failure of the store.
+    /// </summary>
+    [Fact]
+    public async Task QlStream_RegexPastItsClock_EndsWithTheQuerysOwnWords()
+    {
+        const string Service = "stream-regex-clock";
+        const string Slow    = @"(\w{0,99}){10}x";
+        long baseNano = BaseOf(14);
+        WriteLongNamedRootSpan(14_000_001, baseNano, Service);
+
+        var capture = await TestHelpers.CaptureSseAsync(_client,
+            $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" && name =~ \"{Slow}\" }}")}&max=10" +
+            $"&{Window(baseNano, baseNano + Ms)}",
+            timeout: TimeSpan.FromSeconds(20));
+
+        Assert.Equal(HttpStatusCode.OK, capture.Status);
+        Assert.Equal("query-error", capture.Terminal);
+        Assert.Equal(1, capture.TerminalCount);
+        Assert.StartsWith("TraceQL error: ", capture.Error);
+        Assert.Contains($"\"{Slow}\"", capture.Error);
+    }
+
+    /// <summary>
+    /// A root span named by two thousand a's: the automaton of a counted repetition inside another
+    /// takes longer than its clock to build over a value that walks it through that many states.
+    /// </summary>
+    private void WriteLongNamedRootSpan(ulong id, long startNano, string service)
+        => _traces.WriteSpan(new SpanIngestItem
+        {
+            TraceId           = new TraceId(0, id),
+            SpanId            = new SpanId(id),
+            StartTimeUnixNano = startNano,
+            DurationNanos     = 2 * Ms,
+            Name              = new string('a', 2_000),
+            ServiceName       = service,
+            Kind              = SpanKind.Server,
+            Status            = SpanStatusCode.Ok,
+        });
+
+    /// <summary>The REST query says the same, as a 400 — the query's fault, as a parse error is.</summary>
+    [Fact]
+    public async Task QlRest_RegexPastItsClock_Is400WithTheQuerysOwnWords()
+    {
+        const string Service = "rest-regex-clock";
+        const string Slow    = @"(\w{0,99}){10}x";
+        long baseNano = BaseOf(15);
+        WriteLongNamedRootSpan(15_000_001, baseNano, Service);
+
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000).ToString("O");
+        var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000).ToString("O");
+        using var post = await _client.PostAsJsonAsync("/api/traces/query",
+            new { query = $"{{ service = \"{Service}\" && name =~ \"{Slow}\" }}", from, to, limit = 10 });
+
+        Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
+        string body = await post.Content.ReadAsStringAsync();
+        Assert.StartsWith("TraceQL error: ", body);
+        Assert.Contains($"\"{Slow}\"", body);
+    }
+
+    /// <summary>
+    /// A STREAM'S PAGES ARE ONE QUERY, SO THEIR MATCHES ARE TIMED TOGETHER (TraceQLMatchBudget): three
+    /// hundred spans, ten milliseconds a match on the test's clock, under 3.5 s. The first page matches
+    /// all three hundred — 3 s, inside — and sends its 200 traces; the second crosses the line, and the
+    /// stream ends with the budget's words. A budget for each page would let both through, and a stream
+    /// of 25 pages match for 25 times the limit.
+    /// </summary>
+    [Fact]
+    public async Task QlStream_PagesShareOneMatchBudget()
+    {
+        const string Service = "stream-match-budget";
+        long baseNano = BaseOf(16);
+        for (ulong k = 0; k < 300; k++)
+            WriteRootSpan(16_000_000 + k, baseNano + (long)k * Ms, Service);
+
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(3_500), TimeSpan.FromMilliseconds(10));
+        var capture = await TestHelpers.CaptureSseAsync(_client,
+            $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" && name =~ \"GET.*\" }}")}&max=1000" +
+            $"&{Window(baseNano, baseNano + 300 * Ms)}");
+
+        Assert.Equal(HttpStatusCode.OK, capture.Status);
+        Assert.Equal("query-error", capture.Terminal);
+        Assert.StartsWith(
+            "TraceQL error: The regular expressions of this query ran longer than 3500 ms in all, over 351 matches",
+            capture.Error);
+        Assert.Equal(200, capture.Rows.Count);   // the first page's
+    }
+
+    /// <summary>
+    /// The REST query says the budget's words as a 400, as it says a match past its clock: the 11th match
+    /// of ten milliseconds is past 100 ms, and the words name the slowest.
+    /// </summary>
+    [Fact]
+    public async Task QlRest_MatchesPastTheBudget_Is400WithItsWords()
+    {
+        const string Service = "rest-match-budget";
+        long baseNano = BaseOf(17);
+        for (ulong k = 0; k < 50; k++)
+            WriteRootSpan(17_000_000 + k, baseNano + (long)k * Ms, Service);
+
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000).ToString("O");
+        var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000).ToString("O");
+        using var post = await _client.PostAsJsonAsync("/api/traces/query",
+            new { query = $"{{ service = \"{Service}\" && name =~ \"GET.*\" }}", from, to, limit = 10 });
+
+        Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
+        Assert.Equal(
+            "TraceQL error: The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the "
+          + "query was stopped; the slowest match, 10 ms, was \"GET.*\" on a value of 11 characters. A long counted "
+          + "repetition after .* — .*a.{0,800}b.* — makes a pattern slow on long values: write it without one, or narrow "
+          + "the query with conditions that need no pattern — service, name, duration — so that fewer values are matched",
+            await post.Content.ReadAsStringAsync());
     }
 }

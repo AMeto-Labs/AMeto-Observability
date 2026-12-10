@@ -498,6 +498,11 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// "everything down to the oldest of them" — see <see cref="SpanScanFloor"/>. An
     /// implementation that leaves it untouched is asserting it read the window out.
     /// </param>
+    /// <param name="rootOnly">
+    /// Only root spans — no parent id — are handed over, and only they count to
+    /// <paramref name="limit"/>: a hint, as the others are, that storage may use to step over every
+    /// other span before reading its name and service (TraceQL's <c>nestedSetParent &lt; 0</c>).
+    /// </param>
     IAsyncEnumerable<SpanRecord> SearchSpansAsync(
         DateTimeOffset?  from             = null,
         DateTimeOffset?  to               = null,
@@ -509,6 +514,7 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
         short?           httpStatusCode   = null,
         int              limit            = 200,
         IReadOnlyList<AttrHint>? attrHints = null,
+        bool             rootOnly         = false,
         SpanScanFloor?   scanFloor        = null,
         CancellationToken ct              = default);
 }
