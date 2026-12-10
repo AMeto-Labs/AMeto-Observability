@@ -368,6 +368,18 @@ public static class AlertEndpointMapper
             return ev.Unacknowledge(id, string.IsNullOrEmpty(group) ? null : group) ? Results.NoContent() : Results.NotFound();
         });
 
+        // ── Forget one group of a rule split by groups (#202) ──────────────────
+        // A group gone for good — a retired service under `count < 1` — stops being tracked: its place
+        // is free, its acknowledgement goes with it, and a firing one is resolved, "group forgotten by
+        // <user>", by the rule's next check. Naming a group takes the right to see it
+        // (MayNameGroupsAsync); 404 when the rule does not track it — forgotten already, or gone.
+        ops.MapDelete("/{id}/groups/{group}", async (string id, string group, HttpContext ctx, AlertEvaluator ev, AlertRuleStore store, IAuthorizationService auth) =>
+        {
+            if (!await MayNameGroupsAsync(auth, ctx.User, store.GetById(id))) return GroupsNotYours();
+            return ev.ForgetGroup(id, group, ctx.User.Identity?.Name) == AlertForgetResult.Forgotten
+                ? Results.NoContent() : Results.NotFound();
+        });
+
         // ── CRUD ────────────────────────────────────────────────────────────────
         // Secrets are redacted in every response; on upsert a redacted (unchanged) secret
         // is merged back from the stored rule so it is never lost or exposed to the client.
@@ -785,11 +797,12 @@ public static class AlertEndpointMapper
     // which is a hash of the key that a guessed key could be checked against.
     private const string HiddenGroup = "(a group)";
 
+    // The note stays: it names no group — "group forgotten by X" names a user, as an acknowledgement does.
     private static AlertHistoryEntry WithoutGroup(AlertHistoryEntry h) => new()
     {
         RuleId = h.RuleId, RuleName = h.RuleName, Severity = h.Severity, State = h.State,
         Value = h.Value, Threshold = h.Threshold, At = h.At,
-        GroupId = "", Group = HiddenGroup,
+        GroupId = "", Group = HiddenGroup, Note = h.Note,
     };
 
     private static AlertSilence WithoutGroup(AlertSilence s) => new()

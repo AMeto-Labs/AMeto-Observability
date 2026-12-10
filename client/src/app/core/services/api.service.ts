@@ -362,6 +362,13 @@ export class ApiService {
   unackAlert(id: string, group?: string): Observable<void> {
     return this.http.delete<void>(`/api/alerts/${id}/ack${group ? `?group=${encodeURIComponent(group)}` : ''}`);
   }
+  /**
+   * Forgets one group of a rule split by groups: it is tracked no more, and a firing one is resolved
+   * by the rule's next check — "group forgotten by <user>". 404 when the rule does not track it.
+   */
+  forgetAlertGroup(id: string, group: string): Observable<void> {
+    return this.http.delete<void>(`/api/alerts/${id}/groups/${encodeURIComponent(group)}`);
+  }
 
   // ── Search history (per-user) ───────────────────────────────────────────────
   getSearchHistory(scope: SearchScope): Observable<SearchHistoryDto> {

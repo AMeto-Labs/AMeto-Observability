@@ -24,7 +24,7 @@ namespace Ameto.Integration.Tests;
 /// checks at chosen moments through <see cref="AlertEvaluator.EvaluateOnceAsync(DateTimeOffset, CancellationToken)"/>;
 /// no timed loop runs.
 /// </summary>
-public sealed class AlertSmartRuleTests : IAsyncLifetime
+public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "Ameto-alertsmart-" + Guid.NewGuid().ToString("N"));
     private readonly ConcurrentQueue<AlertFiredEvent> _sent = new();
@@ -2228,15 +2228,20 @@ public sealed class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The one place that decides what goes through a silence (#203), as #202 and #204 are to take it
-    /// up: a close an operator's act made — the rule changed, disabled or deleted — whose incident does
-    /// not go on under the same id, and nothing else: not a close a check decided, with no note or one
-    /// of its own (a group gone), and not a trigger, a re-send or an escalation, whatever note it carried.
+    /// The one place that decides what goes through a silence (#203), as #204 is to take it up: a
+    /// close an operator's act made — the rule changed, disabled or deleted, a group forgotten (#202),
+    /// with the login that forgot it or none — whose incident does not go on under the same id, and
+    /// nothing else: not a close a check decided, with no note or one of its own (a group gone), and
+    /// not a trigger, a re-send or an escalation, whatever note it carried.
     /// </summary>
     [Theory]
     [InlineData(AlertState.Ok, "rule changed", false, true)]
     [InlineData(AlertState.Ok, "rule disabled", false, true)]
     [InlineData(AlertState.Ok, "rule deleted", false, true)]
+    [InlineData(AlertState.Ok, "group forgotten by aigerim", false, true)]
+    [InlineData(AlertState.Ok, "group forgotten", false, true)]
+    [InlineData(AlertState.Ok, "group forgotten by aigerim", true, false)]
+    [InlineData(AlertState.Firing, "group forgotten by aigerim", false, false)]
     [InlineData(AlertState.Ok, "rule changed", true, false)]
     [InlineData(AlertState.Ok, null, false, false)]
     [InlineData(AlertState.Ok, "no data since 10:00 UTC", false, false)]

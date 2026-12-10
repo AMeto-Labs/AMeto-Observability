@@ -52,6 +52,11 @@ export class AuthService {
   isManager   = computed(() => this._role() === 'admin' || this._role() === 'manager');
   /** Effective view-scope bitmask for the signed-in user (admin → all). */
   permissions = computed(() => (this._role() === 'admin' ? ALL_VIEW_PERMISSIONS : this._perms()));
+  /**
+   * The signed-in login as the access token names it — the name the server writes for who acted:
+   * an acknowledgement's "by", a forgotten group's note. Null when the token does not say it.
+   */
+  readonly userName = computed(() => loginOf(this._token()));
 
   /**
    * True when the access token is usable right now. A method, not a computed: the answer changes
@@ -197,5 +202,23 @@ export class AuthService {
     if (!this.hasSession()) return;
     if (this._expiresAt() - Date.now() < REFRESH_AHEAD_MS)
       this.refresh().subscribe({ error: err => { if (isUnauthorized(err)) this.logout(); } });
+  }
+}
+
+/**
+ * The login an access token names: `unique_name`, where the server's token handler writes the
+ * user's name claim (or the claim's own URI, or `name`). A token's payload is base64url — and a
+ * login may be any script, so its bytes are read as UTF-8. Null when it cannot be read.
+ */
+export function loginOf(token: string | null): string | null {
+  const part = token?.split('.')[1];
+  if (!part) return null;
+  try {
+    const bytes = Uint8Array.from(atob(part.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    const name = payload['unique_name'] ?? payload['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name'] ?? payload['name'];
+    return typeof name === 'string' && name ? name : null;
+  } catch {
+    return null;
   }
 }

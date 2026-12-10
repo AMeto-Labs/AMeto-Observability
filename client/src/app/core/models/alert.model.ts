@@ -169,6 +169,11 @@ export interface AlertHistoryEntry {
   /** The group — "" with "(a group)" when the caller may not see which. */
   groupId?:  string | null;
   group?:    string | null;
+  /**
+   * Why a resolve the rule's own check did not decide happened — an operator's act:
+   * "group forgotten by aigerim", "rule changed", "rule disabled", "rule deleted". Null otherwise.
+   */
+  note?:     string | null;
 }
 
 export interface AlertSilence {

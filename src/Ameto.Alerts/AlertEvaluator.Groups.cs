@@ -311,6 +311,30 @@ public sealed partial class AlertEvaluator
     private const string RuleDeleted = "rule deleted";
 
     /// <summary>
+    /// The note of the resolve of a firing group an operator forgot (#202), with no login known; with
+    /// one, <see cref="GroupForgottenBy"/> and the login.
+    /// </summary>
+    private const string GroupForgotten = "group forgotten";
+
+    private const string GroupForgottenBy = GroupForgotten + " by ";
+
+    /// <summary>The note of a forgotten group's resolve: "group forgotten by aigerim", or "group forgotten" with no login.</summary>
+    private static string ForgetNote(string? by) => string.IsNullOrEmpty(by) ? GroupForgotten : GroupForgottenBy + by;
+
+    /// <summary>
+    /// Whether a note is that of a close an operator's act made — a group forgotten, the rule
+    /// changed, disabled or deleted — not one a check decided ("no data since …"): the resolves that
+    /// go through a silence (<see cref="PassesSilence"/>) and keep their note in the history
+    /// (<see cref="HistoryNote"/>).
+    /// </summary>
+    private static bool IsActNote(string? note) =>
+        note is RuleChanged or RuleDisabled or RuleDeleted or GroupForgotten
+        || note is not null && note.StartsWith(GroupForgottenBy, StringComparison.Ordinal);
+
+    /// <summary>The note a resolve keeps in the history: an operator's act's (<see cref="IsActNote"/>); none for a close a check decided.</summary>
+    private static string? HistoryNote(string? note) => IsActNote(note) ? note : null;
+
+    /// <summary>
     /// Since when a group has been missing, as far as the checks know: its last sighting, or — when
     /// that came before this process began looking — the first check that looked. A restart adds no
     /// time to a group's absence, as it adds none to a Pending rule's <c>For</c> (#94): the windows
@@ -384,8 +408,9 @@ public sealed partial class AlertEvaluator
         /// <summary>
         /// One writer of the rule's rows at a time, held from the rows it takes to the end of their
         /// write: a check (<see cref="TransitionGroups"/>), an acknowledgement or its withdrawal
-        /// (<see cref="ChangeGroups"/>), the drop of them all (<see cref="DropGroupsOf"/>,
-        /// <see cref="CloseGroupsOf"/>). So the writes reach the disk in the order their rows were
+        /// (<see cref="ChangeGroups"/>), an operator's forget of one group (<see cref="ForgetGroup"/>),
+        /// the drop of them all (<see cref="DropGroupsOf"/>, <see cref="CloseGroupsOf"/>). So the
+        /// writes reach the disk in the order their rows were
         /// taken: an acknowledgement taken while a check writes is not overwritten by the check's
         /// older row, and one taken before a check that forgets its group does not bring the group's
         /// row back after the check deleted it. Taken before <see cref="Gate"/>, never after it.
@@ -409,7 +434,8 @@ public sealed partial class AlertEvaluator
         public DateTimeOffset EvaluatedAt;
         /// <summary>
         /// Rows a check deleted in a write that did not go through — groups it forgot, rows it
-        /// replaced: the next check deletes them with its own write. No more than
+        /// replaced — and the rows of the groups an operator forgot, marked (<see cref="ForgetGroup"/>):
+        /// the next check deletes them with its own write. No more than
         /// <see cref="UndeletedLimit"/> of them: past it the rows are swept instead (<see cref="Sweep"/>),
         /// and only the ones of groups the rule still tracks are kept here. Under <see cref="SaveGate"/>.
         /// </summary>
@@ -438,6 +464,14 @@ public sealed partial class AlertEvaluator
         /// of them is written any more. Under <see cref="SaveGate"/>.
         /// </summary>
         public bool           Dropped;
+        /// <summary>
+        /// The closes of the firing groups an operator forgot (#202, <see cref="ForgetGroup"/>) that no
+        /// check has sent yet, by group id: the group's last state as it was forgotten, or as its marked
+        /// row gave it back after a restart (<see cref="LoadFromDb"/>). The rule's next check that
+        /// reads its window sends them (<see cref="EvaluateGroups"/>), or the close of all its groups
+        /// (<see cref="CloseGroupsOf"/>). Under <see cref="Gate"/>, written under <see cref="SaveGate"/> too.
+        /// </summary>
+        public readonly Dictionary<string, AlertGroupNotice> ForgottenCloses = new(StringComparer.Ordinal);
 
         public void SetDefinition(string definition)
         {
@@ -494,10 +528,11 @@ public sealed partial class AlertEvaluator
         public readonly List<GroupState>         Written    = [];
         public readonly List<string>             Forgotten  = [];
         /// <summary>
-        /// Groups the check closed, "rule changed", and took again under the same id, pending or
-        /// firing — a rule changed with its keys kept: the incident a receiver holds under that id goes
-        /// on, so the close keeps to a silence, as what the check decided for the group does
-        /// (<see cref="PassesSilence"/>). Null when there are none.
+        /// Groups the check closed — "rule changed", or an operator's "group forgotten" — and took
+        /// again under the same id, pending or firing — a rule changed with its keys kept, a group
+        /// forgotten that is back: the incident a receiver holds under that id goes on, so the close
+        /// keeps to a silence, as what the check decided for the group does (<see cref="PassesSilence"/>).
+        /// Null when there are none.
         /// </summary>
         public HashSet<string>? GoOn;
         /// <summary>Groups taken in again whose row a restart could not read (<see cref="RuleGroups.Unreadable"/>): the row is replaced whole.</summary>
@@ -544,7 +579,7 @@ public sealed partial class AlertEvaluator
         }
 
         // Outside the locks: the history and the channels.
-        foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
+        foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
         DispatchGroups(outbox, rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote, goOn: step.GoOn);
@@ -655,6 +690,14 @@ public sealed partial class AlertEvaluator
         AlertRule rule, RuleGroups rg, AlertReading reading, DateTimeOffset now, DateTimeOffset previousTick, TimeSpan interval)
     {
         var step = new GroupStep();
+
+        // The groups an operator forgot since the rule's last check (#202): their closes go with this
+        // one, the first to read the window since, and their rows — marked, with the group's last
+        // state — with its write (RuleGroups.Undeleted). A close is decided here, not when the group
+        // was forgotten, so that it is decided by a check that knows whether the group is back: one
+        // this check takes again under the same id, pending or firing, goes on at the receivers (GoOn).
+        foreach (var n in rg.ForgottenCloses.Values) step.Resolved.Add(n);
+        rg.ForgottenCloses.Clear();
 
         string definition = GroupDefinition(rule);
         if (rg.Definition is null) rg.SetDefinition(definition);
@@ -802,8 +845,9 @@ public sealed partial class AlertEvaluator
             if (gs.State.State == AlertState.Firing) step.Firing++;
 
         // A group closed by this check that it took again under the same id, pending or firing: its
-        // incident goes on at the receivers (GoOn). A close of a group the check resolved or forgot
-        // leaves it quiet, or gone.
+        // incident goes on at the receivers (GoOn) — a rule changed with its keys kept, a group an
+        // operator forgot that is back. A close of a group the check resolved or forgot leaves it
+        // quiet, or gone.
         foreach (var n in step.Resolved)
             if (rg.Groups.TryGetValue(n.Id, out var again) && again.State.State is AlertState.Pending or AlertState.Firing)
                 (step.GoOn ??= new HashSet<string>(StringComparer.Ordinal)).Add(n.Id);
@@ -938,6 +982,70 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
+    /// AN OPERATOR FORGETS ONE GROUP OF A RULE SPLIT BY GROUPS (#202) — a group gone for good, a
+    /// retired service under <c>count &lt; 1</c>, which fires until it is silenced and holds one of the
+    /// rule's places. The group leaves the rule at once: its place is free for the next check, its
+    /// acknowledgement goes with it, the rule's state no longer shows it, and a later read that holds
+    /// it again tracks it as a new group. Its silences stay.
+    ///
+    /// <para>Its row is not deleted here: it is written with the group's last state and marked
+    /// forgotten (<see cref="AlertGroupStateRow.ForgottenBy"/>), so a restart does not take the group
+    /// back. Nor is a firing group's close sent here — "group forgotten by &lt;by&gt;": the rule's next
+    /// check that reads its window sends it and records it, and its write deletes the row
+    /// (<see cref="EvaluateGroups"/>), or the close of all the rule's groups does — the rule disabled,
+    /// deleted or no longer split before then (<see cref="CloseGroupsOf"/>). So the close is decided by
+    /// a check that knows whether the group is back: one it takes again under the same id, pending or
+    /// firing, goes on at the receivers, and its close keeps to a silence with what the check decided
+    /// for the group; any other goes through a silence and a maintenance window, as nothing after it
+    /// would close what the group opened (<see cref="PassesSilence"/>). A pending or Ok group has
+    /// nothing open at the receivers, and nothing is sent for it.</para>
+    ///
+    /// <para>Under the rule's <see cref="RuleGroups.SaveGate"/>, as every writer of its rows is: a
+    /// check that took its rows before writes them first, and one after finds the group gone. A mark
+    /// that is not written leaves the group forgotten and its row to the rule's next check, which
+    /// deletes it; a restart before then takes the group back, with nothing sent — said in the log.</para>
+    /// </summary>
+    /// <param name="by">Who forgot it: the note says it, as an acknowledgement says who made it.</param>
+    public AlertForgetResult ForgetGroup(string ruleId, string groupId, string? by)
+    {
+        if (_store.GetById(ruleId) is null || !_groups.TryGetValue(ruleId, out var rg)) return AlertForgetResult.NotTracked;
+        _onForgetGroupFoundForTest?.Invoke(ruleId);
+        lock (rg.SaveGate)
+        {
+            if (rg.Dropped) return AlertForgetResult.NotTracked;
+            AlertGroupStateRow row;
+            lock (rg.Gate)
+            {
+                if (!rg.Groups.Remove(groupId, out var gs)) return AlertForgetResult.NotTracked;
+                if (gs.State.State == AlertState.Firing)
+                    rg.ForgottenCloses[groupId] = Notice(gs, gs.State.LastValue, ForgetNote(by));
+                row = Row(gs) with { ForgottenBy = by ?? "" };
+            }
+            rg.Undeleted.Add(groupId);   // the next check's write deletes the row
+            _onForgetRowTakenForTest?.Invoke(ruleId);
+            if (!_persist.SaveGroupStates(ruleId, [row], out var error))
+                WarnUnwritten(ruleId, ForgetNotMarked, error);
+        }
+        return AlertForgetResult.Forgotten;
+    }
+
+    private const string ForgetNotMarked =
+        "the mark of a group an operator forgot did not reach its row; the group is forgotten, and the rule's next check "
+      + "deletes the row and sends its close if it fired — a restart before then takes the group back, with nothing sent";
+
+    /// <summary>
+    /// Test seam: a forget of a group has found the rule's groups and not taken the rule's
+    /// <see cref="RuleGroups.SaveGate"/> yet — on the caller's thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onForgetGroupFoundForTest;
+
+    /// <summary>
+    /// Test seam: a forget of a group has taken the group and not written its mark yet — under the
+    /// rule's <see cref="RuleGroups.SaveGate"/>, on the caller's thread. Null in production.
+    /// </summary>
+    internal Action<string>? _onForgetRowTakenForTest;
+
+    /// <summary>
     /// Test seam: an acknowledgement, or its withdrawal, has found the rule's groups and not taken the
     /// rule's <see cref="RuleGroups.SaveGate"/> yet — on the caller's thread. Null in production.
     /// </summary>
@@ -982,7 +1090,9 @@ public sealed partial class AlertEvaluator
     /// <paramref name="note"/>, in the history and at the receivers, so the incident opened under its
     /// id is closed where it was opened: the rule no longer split by groups ("rule changed"),
     /// disabled ("rule disabled") or deleted ("rule deleted", as the cycles last read it — #180).
-    /// Nothing to do for a rule that has none.
+    /// The closes of the groups an operator forgot that no check has sent yet go with them, each
+    /// with its own note (#202): no check is left to take such a group again. Nothing to do for a
+    /// rule that has none.
     /// </summary>
     private void CloseGroupsOf(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox, string note)
     {
@@ -991,11 +1101,15 @@ public sealed partial class AlertEvaluator
         lock (rg.SaveGate)
         {
             lock (rg.Gate)
+            {
                 foreach (var gs in rg.Groups.Values)
                     if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, note));
+                closed.AddRange(rg.ForgottenCloses.Values);
+                rg.ForgottenCloses.Clear();
+            }
             DropRows(rule.Id, rg);
         }
-        foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label);
+        foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
         DispatchGroups(outbox, rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
     }
 
@@ -1079,7 +1193,7 @@ public sealed partial class AlertEvaluator
         {
             if (st.State == AlertState.Firing)
             {
-                Record(rule, AlertState.Ok, st.LastValue, now);
+                Record(rule, AlertState.Ok, st.LastValue, now, note: HistoryNote(note));
                 Dispatch(outbox, rule, AlertState.Ok, st.LastValue, now, note: note);
             }
             DeleteRuleState(rule.Id, st, note switch
@@ -1482,4 +1596,13 @@ public sealed class AlertBacktestGroup
 {
     public required string Id    { get; init; }
     public required string Label { get; init; }
+}
+
+/// <summary>What <see cref="AlertEvaluator.ForgetGroup"/> did.</summary>
+public enum AlertForgetResult
+{
+    /// <summary>The group is forgotten; a firing one's close goes with the rule's next check.</summary>
+    Forgotten,
+    /// <summary>The rule does not track that group: no such rule, not split by groups, forgotten already, or gone on its own.</summary>
+    NotTracked,
 }

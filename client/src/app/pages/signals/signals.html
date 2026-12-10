@@ -43,7 +43,7 @@
           @let split = isSplit(r);
           @let st = stateOf(r.id);
           @let cond = condition(r);
-          <div class="rule-card" [class.disabled]="!r.enabled" [class.has-error]="st?.error">
+          <div class="rule-card" [id]="ruleCardId(r.id)" tabindex="-1" [class.disabled]="!r.enabled" [class.has-error]="st?.error">
             <div class="rule-row">
               <span class="rule-state" [class]="stateCls(r.id)" [title]="stateLabel(r.id)"></span>
 
@@ -120,7 +120,7 @@
 
             @if (split && st?.groups?.length && groupsOpen(r.id)) {
               <div class="groups" role="table" [attr.aria-label]="'Groups of ' + r.name">
-                <div class="groups-note">
+                <div class="groups-note" [id]="groupsNoteId(r.id)" tabindex="-1">
                   {{ st!.groupsTotal }} {{ st!.groupsTotal === 1 ? 'group' : 'groups' }} tracked of {{ r.maxGroups ?? 20 }}
                   @if (st!.groupsOverLimit) { · <span class="over">+{{ st!.groupsOverLimit }} past the threshold not tracked</span> }
                   @if (quietNotTracked(st!); as quiet) { · {{ quiet }} more seen, not tracked }
@@ -144,9 +144,37 @@
                       }
                       @if (canOperate()) {
                         <button class="ic sm" (click)="silence(r, g)" [title]="'Silence ' + g.label"><lucide-icon name="bell-off" [size]="12" /></button>
+                        <button type="button" class="ic sm forget" [class.on]="isForgetting(r, g)" (click)="askForget(r, g, $event)"
+                                [attr.aria-label]="'Forget ' + g.label" [title]="'Forget ' + g.label" [attr.aria-expanded]="isForgetting(r, g)">
+                          <lucide-icon name="x" [size]="12" />
+                        </button>
                       }
                     </span>
                   </div>
+                  @if (isForgetting(r, g)) {
+                    <!-- The confirm under the row it was asked on (#202): Cancel holds the focus, Esc closes it. -->
+                    <div class="fc-row" role="row"><div class="fc-cell" role="cell">
+                      <div class="forget-confirm" role="alertdialog" [attr.aria-labelledby]="'fg-q-' + g.id"
+                           [attr.aria-describedby]="'fg-d-' + g.id" (keydown.escape)="cancelForget()">
+                        <div class="fc-q"><lucide-icon name="triangle-alert" [size]="14" />
+                          <span [id]="'fg-q-' + g.id">Forget the group <code>{{ g.label }}</code>?</span></div>
+                        <div class="fc-d" [id]="'fg-d-' + g.id">
+                          @if (g.state === 'Firing') {
+                            @let where = channelsPhrase(r.channels);
+                            <span>Its incident is resolved at the rule's next check — in the history@if (where) { and at {{ where }}}, with the note <code>{{ forgetNote() }}</code>.@if (hasPagerDuty(r.channels)) { PagerDuty closes the incident it opened for this group.}</span>
+                          } @else {
+                            <span>Nothing is sent: a {{ g.state === 'Pending' ? 'pending' : 'quiet' }} group has nothing open at the receivers.</span>
+                          }
+                          <span>The rule stops tracking it: {{ trackedAfterForget(r, st!) }}. Its saved state is deleted too, so a restart does not bring it back.</span>
+                          <span>If <code>{{ g.label }}</code> shows up in a later read, it is tracked again as a new group and fires again if its condition holds.</span>
+                        </div>
+                        <div class="fc-acts">
+                          <button type="button" class="btn" #forgetCancel (click)="cancelForget()">Cancel</button>
+                          <button type="button" class="btn danger solid" (click)="forget(r, g)"><lucide-icon name="x" [size]="12" /> Forget group</button>
+                        </div>
+                      </div>
+                    </div></div>
+                  }
                 }
               </div>
             }
@@ -173,6 +201,8 @@
             @if (h.group) { <span class="hist-group">{{ h.group }}</span> }
             <span class="hist-val">value {{ h.value }} · threshold {{ h.threshold }}</span>
             <span class="hist-time">{{ fmtTime(h.at) }}</span>
+            <!-- Why a resolve the rule's own check did not decide happened: "group forgotten by …", "rule changed"… -->
+            @if (h.note) { <span class="hist-note">{{ h.note }}</span> }
           </div>
         }
       </div>
