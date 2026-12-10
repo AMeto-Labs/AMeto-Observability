@@ -219,7 +219,8 @@ public static class TraceQueryEndpointMapper
             catch (TraceQLException ex)
             {
                 // A query that parsed and could not be run to the end: a regular expression past its
-                // clock (RegexPredicate.MatchTimeout). The query's fault, said as the parse errors are.
+                // clock (RegexPredicate.MatchTimeout), or its matches past the query's budget
+                // (TraceQLMatchBudget). The query's fault, said as the parse errors are.
                 ctx.Response.StatusCode = 400;
                 await ctx.Response.WriteAsync($"TraceQL error: {ex.Message}");
                 return;
@@ -260,10 +261,15 @@ public static class TraceQueryEndpointMapper
                     return;
                 }
 
+                // ONE BUDGET FOR THE STREAM: its pages are one query, so their matches are timed
+                // together. A budget per page would let a stream of max / QlStreamPageSize pages
+                // match for that many times TraceQLMatchBudget.Limit.
+                var budget = new TraceQLMatchBudget();
                 var end = await StreamTracePagesAsync(ctx, sse, max, QlStreamPageSize, from, to,
                     async (pageTo, size, ct) =>
                     {
-                        var p = await TraceQLExecutor.ExecuteAsync(provider, predicate, from, pageTo, size, ct);
+                        var p = await TraceQLExecutor.ExecuteAsync(
+                            provider, new SpanPredicateEvaluator(predicate, budget), from, pageTo, size, ct);
                         return new TracePage(p.Rows, p.ScanFloorNano, p.Unreadable);
                     });
 
@@ -272,8 +278,9 @@ public static class TraceQueryEndpointMapper
             catch (OperationCanceledException) { /* client disconnected */ }
             catch (TraceQLException ex)
             {
-                // The query's own fault, met while it ran — a regular expression past its clock: its
-                // words name the pattern and nothing of the store, so they go to the page as they are.
+                // The query's own fault, met while it ran — a regular expression past its clock, or the
+                // stream's matches past its budget: its words name a pattern and nothing of the store, so
+                // they go to the page as they are.
                 await SafeErrorAsync(sse, $"TraceQL error: {ex.Message}", ctx);
             }
             catch (Exception ex)

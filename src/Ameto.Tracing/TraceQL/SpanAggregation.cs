@@ -53,9 +53,13 @@ public static partial class TraceQLExecutor
     /// <param name="groupBy">Up to <see cref="MaxAggregateKeys"/> keys; none for one group of every matching span.</param>
     /// <param name="spanLimit">The most spans read, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>
     /// <param name="groupLimit">The most groups returned (at least 1); <see cref="SpanAggregation.GroupsFound"/> says how many there were.</param>
-    /// <param name="ct">The caller's time budget. Cancelled, the read throws <see cref="OperationCanceledException"/>
-    /// and answers nothing — not a floor, as a log count cut short is: a cancelled scan leaves no
-    /// <see cref="SpanScanFloor"/>, so nothing says how far down the window it had read.</param>
+    /// <param name="ct">The caller's time budget, asked between spans as well as by the scan. Cancelled, the
+    /// read throws <see cref="OperationCanceledException"/> and answers nothing — not a floor, as a log
+    /// count cut short is: a cancelled scan leaves no <see cref="SpanScanFloor"/>, so nothing says how far
+    /// down the window it had read.</param>
+    /// <exception cref="TraceQLException">A regular expression of the filter ran past its clock on one
+    /// value, or the read's matches past its <see cref="TraceQLMatchBudget"/>: the filter's own fault,
+    /// in words that name the pattern.</exception>
     public static async Task<SpanAggregation> AggregateAsync(
         ITraceProvider              provider,
         SpanPredicate               predicate,
@@ -93,6 +97,10 @@ public static partial class TraceQLExecutor
                 scanFloor        : scanFloor,
                 ct               : ct).ConfigureAwait(false))
             {
+                // The caller's budget, asked at every span: a read whose spans are slow to match stops
+                // at the next one, not after the last — an alert rule's budget bounds its matching as
+                // well as its reading.
+                ct.ThrowIfCancellationRequested();
                 read++;
                 // ONLY TRUE SELECTS, as on every TraceQL road: unknown is no match (#74).
                 if (evaluator.Evaluate(s) != true) continue;

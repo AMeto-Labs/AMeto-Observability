@@ -500,6 +500,123 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Contains("some", StringComparison.Ordinal) && l.Contains("the second read failed", StringComparison.Ordinal));
     }
 
+    // ── A filter slow to match (Д4.1, round 2) ──────────────────────────────────
+
+    /// <summary>
+    /// A PATTERN PAST ITS CLOCK IS THE FILTER'S FAULT, MET WHILE IT RAN: a preview reads it as a failed
+    /// reading, in words that name the pattern — the endpoint's 400 on `filter` — and does not throw it,
+    /// which was a 500 with an empty body. A scheduled check passes the rule by, `skipped: failed`, and
+    /// does not take it for a filter that does not parse: no error in the rule's state.
+    /// </summary>
+    [Fact]
+    public async Task A_pattern_past_its_clock_fails_a_preview_in_its_words_and_passes_a_check_by()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+        Spans(1, name: new string('a', 2_000));
+        var rule = TraceRule("slow", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+
+        var reading = await Read(rule);
+        Assert.NotNull(reading.Error);
+        Assert.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value", reading.Error);
+
+        await _evaluator.EvaluateOnceAsync(_now);
+        var state = State("slow");
+        Assert.Equal("failed", state.Skipped?.Reason);
+        Assert.Null(state.Error);
+        Assert.Empty(_sent);
+    }
+
+    /// <summary>
+    /// A read whose matches pass their budget all together (TraceQLMatchBudget) is the same fault: the
+    /// preview's reading says the budget's words, and a scheduled check passes the rule by. Ten
+    /// milliseconds a match on the test's clock, under 100 ms: the 11th of fifty spans crosses.
+    /// </summary>
+    [Fact]
+    public async Task A_read_whose_matches_pass_their_budget_fails_a_preview_in_its_words_and_passes_a_check_by()
+    {
+        Spans(50);
+        var rule = TraceRule("budget", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1);
+
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
+        var reading = await Read(rule);
+        Assert.StartsWith(
+            "The regular expressions of this query ran longer than 100 ms in all, over 11 values, and the query was stopped; "
+          + "the slowest match, 10 ms, was \"GET.*\" on a value of 8 characters.",
+            reading.Error);
+
+        await _evaluator.EvaluateOnceAsync(_now);
+        Assert.Equal("failed", State("budget").Skipped?.Reason);
+        Assert.Null(State("budget").Error);
+    }
+
+    /// <summary>
+    /// A QUERY'S MATCHES HAVE 5 S, A RULE 10: a check whose time goes on matching ends in the match budget's
+    /// words — `failed`, the filter's fault, the pattern named — before the rule's own clock would pass it by
+    /// for its budget, which names nothing. The 5 s is the number docs/API.md and the handbook say.
+    /// </summary>
+    [Fact]
+    public void A_query_s_matches_run_out_before_a_rule_s_budget_does()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(5), Ameto.Tracing.TraceQL.TraceQLMatchBudget.Limit);
+        Assert.True(Ameto.Tracing.TraceQL.TraceQLMatchBudget.Limit < _evaluator.RuleEvaluationBudget);
+    }
+
+    /// <summary>
+    /// THE RULE'S BUDGET BOUNDS ITS MATCHING, NOT ONLY ITS READING: the span read asks the budget at every
+    /// span it matches. Cut short before the rule starts, the read takes one span from a store that does not
+    /// ask — not every span of the window, each matched and only then thrown away — and the rule is passed by
+    /// for its budget, a preview's reading out of time.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_s_budget_ends_its_read_at_the_next_span_it_would_match()
+    {
+        var store = new CountingSpans(_traces);
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        ev.RuleEvaluationBudget = TimeSpan.Zero;   // already expired before the rule starts
+        Spans(300);
+        var rule = TraceRule("cut", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1);
+
+        var reading = await Read(rule, ev);
+        Assert.True(reading.OutOfTime);
+        Assert.Equal(1, store.Handed);
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(2, store.Handed);
+        Assert.Equal("budget", ev.GetStates().Single(s => s.RuleId == "cut").Skipped?.Reason);
+    }
+
+    /// <summary>
+    /// THE SCENARIO, ON THE WALL CLOCK: a rule whose pattern stays inside its 250 ms on each value — a few
+    /// milliseconds on 4 KB of a's — over six hundred spans, seconds of matching. Under a rule budget of
+    /// 300 ms the check is over in well under a second and passes the rule by for its budget; it used to
+    /// match on until the read was done, holding every rule after it in the sequential loop.
+    /// <para>The pattern's first match builds its matcher's states, 100 to 280 ms on a busy machine — near
+    /// the clock of one match, which this test is not about: a preview of one span warms the parsed filter
+    /// the check reads with (<c>TraceQueryOf</c> keeps it by the rule's shape), and tries again if that
+    /// match was cut, going on from the states it built.</para>
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_pattern_is_slow_on_its_values_does_not_hold_the_loop_past_its_budget()
+    {
+        var ev = NewEvaluator();
+        _more.Add(ev);
+        var statement = new string('a', 4_096);
+        var rule = TraceRule("slowish", """{ .db.statement =~ ".*a.{0,800}b.*" }""", AlertMeasureKind.Count, 1);
+        Spans(1, attrs: [("db.statement", statement)]);
+        for (int tries = 1; (await Read(rule, ev)).Error is not null && tries < 5; tries++) { }
+
+        Spans(600, attrs: [("db.statement", statement)]);
+        ev.RuleEvaluationBudget = TimeSpan.FromMilliseconds(300);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await ev.EvaluateOnceAsync(_now);
+        sw.Stop();
+
+        var state = ev.GetStates().Single(s => s.RuleId == "slowish");
+        Assert.Equal("budget", state.Skipped?.Reason);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"the check took {sw.Elapsed}");
+    }
+
     /// <summary>A read that stopped at its span limit is not asked again: the next read would stop there too.</summary>
     [Fact]
     public async Task A_span_read_that_stopped_at_its_limit_is_not_asked_again()
@@ -2957,6 +3074,33 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
             }
             if (fault == true)  scanFloor?.StoppedAboveUnreadable(_top);
             if (fault == false) scanFloor?.StoppedAbove(_top);
+        }
+    }
+
+    /// <summary>
+    /// The trace store, counting the spans it hands over, and asking no token while it does — so a read
+    /// that stops is stopped by its own asking.
+    /// </summary>
+    private sealed class CountingSpans(ITraceProvider store) : ITraceProvider
+    {
+        public int Handed;
+
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) => store.GetTraceAsync(traceId, ct);
+
+        public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
+            SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null,
+            short? httpStatusCode = null, int limit = 200, IReadOnlyList<AttrHint>? attrHints = null,
+            bool rootOnly = false, SpanScanFloor? scanFloor = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (var s in store.SearchSpansAsync(from, to, serviceName, spanName, status, minDurationNanos,
+                               maxDurationNanos, httpStatusCode, limit, attrHints, rootOnly, scanFloor,
+                               CancellationToken.None).ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref Handed);
+                yield return s;
+            }
         }
     }
 

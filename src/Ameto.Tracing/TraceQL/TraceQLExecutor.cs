@@ -199,6 +199,9 @@ public static partial class TraceQLExecutor
     /// produce a page far short of <paramref name="limit"/> with plenty more matching traces
     /// deeper in the window.</para>
     /// </summary>
+    /// <exception cref="TraceQLException">A regular expression of the query ran past its clock on one
+    /// value, or the page's matches past its <see cref="TraceQLMatchBudget"/> — a budget of the page's
+    /// own; a caller running one query over several pages hands each page's evaluator the same one.</exception>
     public static Task<TraceQueryPage> ExecuteAsync(
         ITraceProvider  provider,
         SpanPredicate   predicate,
@@ -278,6 +281,10 @@ public static partial class TraceQLExecutor
         var traces = new Dictionary<TraceId, List<SpanRecord>>(capacity: spans.Count / 4);
         foreach (var s in spans)
         {
+            // A CLIENT THAT HAS GONE, asked at every span: the scan is over by now, so nothing else
+            // asks, and ten thousand matches each inside its clock are minutes of a pooled thread.
+            ct.ThrowIfCancellationRequested();
+
             // ONLY TRUE SELECTS. Evaluate is three-valued (issue #74): null means the span could
             // not answer — the field the query asks about is not on it — and an unanswered question
             // is not a match. Writing this as `!Evaluate(s)` would not compile against bool? and

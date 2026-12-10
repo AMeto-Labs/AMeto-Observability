@@ -84,15 +84,31 @@ internal sealed class SpanPredicateEvaluator
     /// <summary>Per key: the span it was last asked alone for.</summary>
     private readonly long[] _askedFor = [];
 
+    /// <summary>
+    /// What this evaluator's matches are timed against: its query's <see cref="TraceQLMatchBudget"/> —
+    /// its own, or one its query's pages share. Null when the filter holds no regular expression, and
+    /// nothing is timed.
+    /// </summary>
+    private readonly TraceQLMatchBudget? _budget;
+
     private ReadOnlyMemory<byte> _blob;   // the map of the span being evaluated
     private long _span;                   // that span's ordinal: 1 for the first, never reused
     private long _walks;
 
-    public SpanPredicateEvaluator(SpanPredicate predicate) : this(predicate, share: true) { }
+    /// <summary>An evaluator for one query's page, with a <see cref="TraceQLMatchBudget"/> of its own.</summary>
+    public SpanPredicateEvaluator(SpanPredicate predicate) : this(predicate, share: true, budget: null) { }
 
-    private SpanPredicateEvaluator(SpanPredicate predicate, bool share)
+    /// <summary>
+    /// An evaluator whose matches are timed against <paramref name="budget"/>: the one budget of a query
+    /// that runs page after page, each page with an evaluator of its own — the TraceQL stream's.
+    /// </summary>
+    internal SpanPredicateEvaluator(SpanPredicate predicate, TraceQLMatchBudget budget)
+        : this(predicate, share: true, budget ?? throw new ArgumentNullException(nameof(budget))) { }
+
+    private SpanPredicateEvaluator(SpanPredicate predicate, bool share, TraceQLMatchBudget? budget)
     {
         _predicate = predicate;
+        _budget    = HoldsPattern(predicate) ? budget ?? new TraceQLMatchBudget() : null;
         if (!share) return;
 
         List<byte[]>?            keys  = null;
@@ -115,7 +131,7 @@ internal sealed class SpanPredicateEvaluator
     /// through both, interleaved in one process, so its before and after are one machine's.
     /// </summary>
     internal static SpanPredicateEvaluator PerPredicateForTest(SpanPredicate predicate) =>
-        new(predicate, share: false);
+        new(predicate, share: false, budget: null);
 
     /// <summary>The predicate this evaluates — what the executor extracts its scan hints from.</summary>
     public SpanPredicate Predicate => _predicate;
@@ -123,11 +139,27 @@ internal sealed class SpanPredicateEvaluator
     /// <summary>Test hook: walks of a span's map so far — one per batch reached per span, and one per key asked alone after a walk that failed.</summary>
     internal long WalksForTest => _walks;
 
+    /// <summary>Test hook: the budget this evaluator's matches are timed against; null for a filter with no regular expression.</summary>
+    internal TraceQLMatchBudget? BudgetForTest => _budget;
+
     /// <summary>
     /// <see cref="SpanPredicate.Evaluate"/>'s three-valued answer for <paramref name="span"/>: true
     /// selects it, false rejects it, null is a span that cannot answer.
     /// </summary>
+    /// <exception cref="TraceQLException">A regular expression ran past its clock on one of the span's
+    /// values, or the query's matches ran past its <see cref="TraceQLMatchBudget"/>.</exception>
     public bool? Evaluate(SpanRecord span)
+    {
+        if (_budget is null) return EvaluateOne(span);
+
+        // THE QUERY'S BUDGET, FOR THIS SPAN: every match made while answering it is timed against it.
+        // One span's evaluation is synchronous, so the thread-static is this span's for its length.
+        var outer = TraceQLMatchBudget.Enter(_budget);
+        try     { return EvaluateOne(span); }
+        finally { TraceQLMatchBudget.Leave(outer); }
+    }
+
+    private bool? EvaluateOne(SpanRecord span)
     {
         if (_root is null) return _predicate.Evaluate(span);
 
@@ -273,6 +305,28 @@ internal sealed class SpanPredicateEvaluator
             }
         }
         return operands;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="predicate"/> holds a regular expression anywhere under its connectives —
+    /// walked with an explicit stack, as <see cref="Gather"/> walks a chain, so a chain of any length
+    /// costs one frame.
+    /// </summary>
+    private static bool HoldsPattern(SpanPredicate predicate)
+    {
+        var pending = new Stack<SpanPredicate>();
+        pending.Push(predicate);
+        while (pending.TryPop(out var node))
+        {
+            switch (node)
+            {
+                case RegexPredicate: return true;
+                case AndPredicate a: pending.Push(a.Right); pending.Push(a.Left); break;
+                case OrPredicate  o: pending.Push(o.Right); pending.Push(o.Left); break;
+                case NotPredicate n: pending.Push(n.Inner); break;
+            }
+        }
+        return false;
     }
 
     private static int SlotOf(byte[] keyUtf8, ref List<byte[]>? keys, ref Dictionary<byte[], int>? slots)

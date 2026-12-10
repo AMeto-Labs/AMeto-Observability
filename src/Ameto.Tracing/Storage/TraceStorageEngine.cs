@@ -2365,6 +2365,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         finally { ExitEngine(); }
     }
 
+    /// <summary>
+    /// How many spans a span search hands over between two looks at its caller's token, over the hot
+    /// tier and over a segment's matches. A TraceQL caller asks at every span it matches; this is for
+    /// the spans it only collects, and for a caller that does not ask.
+    /// </summary>
+    internal const int CancelStride = 256;
+
     private async IAsyncEnumerable<SpanRecord> SearchSpansCoreAsync(
         DateTimeOffset?   from,
         DateTimeOffset?   to,
@@ -2509,6 +2516,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 yield break;
             }
             yielded++;
+            // The caller's token, every CancelStride spans handed over: the tier is in memory and
+            // asks nothing else, and a caller that matches each span slowly may take minutes over it.
+            if (yielded % CancelStride == 0) ct.ThrowIfCancellationRequested();
             yield return r;
         }
 
@@ -2629,6 +2639,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                     yield break;
                 }
                 yielded++;
+                // As over the hot tier: the segment's token check above is made before it is read,
+                // not while its matches are handed over.
+                if (yielded % CancelStride == 0) ct.ThrowIfCancellationRequested();
                 yield return r;
             }
 

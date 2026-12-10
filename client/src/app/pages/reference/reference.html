@@ -168,9 +168,12 @@
         pattern turns case back on); <code>!~</code> is its negation. A string with none of
         <code>\ . * + ? | ( ) [ ] &#123; &#125; ^ $</code> is not a pattern: it compares as <code>=</code>
         and <code>!=</code> do. <code>.</code> stops at a line break; <code>(?s)</code> lets it pass.
+        Backslashes are kept as written: <code>"a\.b"</code> is a literal dot, which Tempo writes
+        <code>"a\\.b"</code>; here <code>\\</code> is two backslashes, in a pattern one literal backslash.
         Matching takes linear time: lookarounds, backreferences, atomic groups, conditionals and
         <code>\G</code> are an error, and so is a pattern longer than 1 024 characters. A match that runs
-        longer than 250 ms on one value ends the query with an error naming the pattern.</li>
+        longer than 250 ms on one value, or a query's matches longer than 5 s all together, ends the query
+        with an error naming the pattern.</li>
         <li>Presence: <code>.attr != nil</code> has the attribute · <code>.attr = nil</code> does not.
         The only way to ask about a missing one — comparisons never match it. Intrinsics are on
         every span, so <code>nil</code> does not apply to them.</li>

@@ -607,6 +607,11 @@ public enum RegexTarget { Name, Service, Attribute }
 /// Ordinary patterns are thousands of times inside it: a scan of 100 KB costs a fraction of a
 /// millisecond.</para>
 ///
+/// <para><b>AND ONE ON THE QUERY</b>: a pattern inside its clock can still be slow — 57 ms a value is
+/// ten minutes over the ten thousand spans a page reads — so each match is also timed against its
+/// query's <see cref="TraceQLMatchBudget"/>, <see cref="TraceQLMatchBudget.Limit"/> for all of them
+/// together, when an evaluator runs it (every query does).</para>
+///
 /// <para><b>THREE-VALUED, as every comparison</b> (#74): an attribute the span does not carry, or
 /// carries with a value nothing can compare (an array, a map, nil), answers unknown to <c>=~</c>
 /// AND to <c>!~</c>, so <c>{ .tenant !~ "a.*" }</c> does not select a span without a tenant. A
@@ -653,7 +658,8 @@ public sealed class RegexPredicate : SpanPredicate
     private readonly byte[]? _keyUtf8;
 
     /// <exception cref="TraceQLException">The pattern is not one this TraceQL runs — and nothing else:
-    /// the alerts parse a saved filter on every check and catch only this.</exception>
+    /// the alerts parse a saved filter when a check first meets its rule's shape, keep it for the checks
+    /// after (<c>AlertEvaluator.TraceQueryOf</c>), and catch only this.</exception>
     public RegexPredicate(RegexTarget target, string? key, string pattern, bool negated)
     {
         ArgumentNullException.ThrowIfNull(pattern);
@@ -709,11 +715,20 @@ public sealed class RegexPredicate : SpanPredicate
         }
     }
 
-    /// <summary>The answer for one text: matched, flipped for <c>!~</c> — or the query ended, past <see cref="MatchTimeout"/>.</summary>
+    /// <summary>
+    /// The answer for one text: matched, flipped for <c>!~</c> — or the query ended, past
+    /// <see cref="MatchTimeout"/>, or past its <see cref="TraceQLMatchBudget"/> once this match's time
+    /// is added to it.
+    /// </summary>
     private bool Answer(ReadOnlySpan<char> text)
     {
-        try { return _regex.IsMatch(text) != Negated; }
+        var  budget  = TraceQLMatchBudget.Current;
+        long started = budget?.Started() ?? 0;
+        bool answer;
+        try { answer = _regex.IsMatch(text) != Negated; }
         catch (RegexMatchTimeoutException) { throw TooSlow(text.Length); }
+        budget?.Charge(started, this, text.Length);
+        return answer;
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

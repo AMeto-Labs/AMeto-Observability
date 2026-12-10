@@ -154,7 +154,7 @@ export class ReferenceComponent {
     { name: 'service · service.name', desc: 'Span service name (= != =~ !~).', ex: `{ service = 'api' }` },
     { name: 'name · span.name', desc: 'Span operation name (= != =~ !~).', ex: `{ name = 'GET /users' }` },
     { name: 'kind · span.kind', desc: 'server / client / producer / consumer / internal.', ex: `{ kind = server }` },
-    { name: 'http.status_code', desc: 'Promoted HTTP status, from http.status_code or http.response.status_code (fast path; = != < <= > >=). =~ and !~ read the attribute under that key as it was sent.', ex: `{ http.status_code >= 500 }` },
+    { name: '.http.status_code', desc: 'Promoted HTTP status, from http.status_code or http.response.status_code (fast path; = != < <= > >=) — with its dot: without one it is only the attribute of that name. =~ and !~ read the attribute under that key as it was sent.', ex: `{ .http.status_code >= 500 }` },
     { name: 'nestedSetParent', desc: 'The root test: < 0 is a root span, one with no parent; >= 0 any other. Any other comparison is an error. A trace has one root, so a count of roots is a count of traces.', ex: `{ nestedSetParent < 0 }` },
     { name: '.any.attribute', desc: 'Any span attribute — leading dot required.', ex: `{ .db.system = 'mssql' }` },
   ];
@@ -162,7 +162,7 @@ export class ReferenceComponent {
   readonly traceExamples = [
     `{ .db.system = 'mssql' && duration > 200ms }`,
     `{ service = 'checkout' && status = error }`,
-    `{ .http.request.method = 'POST' && http.status_code >= 500 }`,
+    `{ .http.request.method = 'POST' && .http.status_code >= 500 }`,
     `{ name = 'GET /orders' || duration > 1s }`,
     `{ .tenant = nil && duration > 1s }`,
     `{ .http.status_code != nil && .http.status_code >= 500 }`,

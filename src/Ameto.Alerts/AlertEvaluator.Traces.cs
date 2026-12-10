@@ -139,18 +139,32 @@ public sealed partial class AlertEvaluator
         if (built.Query is not { } q) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
         SpanAggregation? agg;
-        if (q.ByStats)
+        try
         {
-            var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
-            // A host with no span store — a test's — has the statistics alone.
-            if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
-            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
-            if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview, agg);
+            if (q.ByStats)
+            {
+                var stats = await _traceStats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
+                // A host with no span store — a test's — has the statistics alone.
+                if (_traces is null || Vouches(stats, q.StatsService)) return StatsReading(rule, q, stats, preview);
+                agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: true).ConfigureAwait(false);
+                if (TurnsToStats(agg)) return StatsReading(rule, q, stats, preview, agg);
+            }
+            else
+            {
+                agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: false).ConfigureAwait(false);
+                if (agg is null) return AlertReading.Expired();
+            }
         }
-        else
+        catch (TraceQLException ex) when (preview)
         {
-            agg = await AggregateSpansAsync(rule, q.Predicate, from, to, q.Keys, ct, preview, statsAfter: false).ConfigureAwait(false);
-            if (agg is null) return AlertReading.Expired();
+            // THE FILTER'S OWN FAULT, MET WHILE IT RAN: a regular expression past its clock on one
+            // value, or the read's matches past their budget (TraceQLMatchBudget). A preview, and each
+            // point of a history check, says it by the filter — a 400 on `filter`, its words naming the
+            // pattern — rather than failing whole with a 500. A scheduled check lets it through to its
+            // catch-all, `skipped: failed` and a line in the log: a reading's error there is a filter
+            // that does not parse and cannot fire until it is edited, and this one may answer over the
+            // next window's spans.
+            return AlertReading.Failed(ex.Message);
         }
 
         // Absent and complex both read as "no value" — as an array or a map does in a log group —

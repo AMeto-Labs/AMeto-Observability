@@ -3,6 +3,7 @@ import { TestBed } from '@angular/core/testing';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { describe, it, expect, afterEach } from 'vitest';
 
+import { TRACEQL_TOKENS } from '../../shared/utils/traceql';
 import { ReferenceComponent } from './reference';
 
 /**
@@ -47,5 +48,32 @@ describe('the handbook on TraceQL', () => {
     expect(rows.find(r => r[0] === 'nestedSetParent')?.[2]).toBe('{ nestedSetParent < 0 }');
     expect(rows.find(r => r[0] === 'name · span.name')?.[1]).toContain('=~ !~');
     expect(rows.find(r => r[0] === 'service · service.name')?.[1]).toContain('=~ !~');
+  });
+
+  // `http.status_code` without its dot is no intrinsic the parser knows: it reads the attribute of that
+  // name, which a .NET 8+ service, sending `http.response.status_code`, never has. The promoted status
+  // is `.http.status_code`, in the row, in every example and in the hints.
+  it('writes the promoted HTTP status with its dot, in its row, its examples and the hints', () => {
+    const section = tracesSection();
+    const rows = [...section.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td')].map(words));
+    const status = rows.find(r => r[0] === '.http.status_code');
+    expect(status?.[2]).toBe('{ .http.status_code >= 500 }');
+    expect(status?.[1]).toContain('with its dot: without one it is only the attribute of that name');
+    const code = [...section.querySelectorAll('code')].map(words);
+    expect(code.filter(c => c.includes('http.status_code')).length).toBeGreaterThan(2);
+    expect(code.filter(c => /(^|[^.\w])http\.status_code/.test(c))).toEqual([]);
+    expect(TRACEQL_TOKENS).toContain('.http.status_code');
+    expect(TRACEQL_TOKENS).not.toContain('http.status_code');
+  });
+
+  // The lexer keeps a string's backslashes as written, where Tempo unquotes them as Go does; and a
+  // query's matches are bounded all together, as each one is.
+  it('says backslashes are kept as written, unlike Tempo, and that a query\'s matches have 5 s in all', () => {
+    const patterns = words([...tracesSection().querySelectorAll('li')]
+      .find(li => words(li).startsWith('Regular expressions:'))!);
+    expect(patterns).toContain('Backslashes are kept as written: "a\\.b" is a literal dot, which Tempo writes "a\\\\.b"; '
+      + 'here \\\\ is two backslashes, in a pattern one literal backslash.');
+    expect(patterns).toContain("A match that runs longer than 250 ms on one value, or a query's matches longer than 5 s "
+      + 'all together, ends the query with an error naming the pattern.');
   });
 });

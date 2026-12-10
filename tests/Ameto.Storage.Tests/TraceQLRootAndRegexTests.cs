@@ -79,6 +79,7 @@ public sealed class TraceQLRootAndRegexTests
             ServiceName       = span.ServiceName,
             Kind              = span.Kind,
             Status            = span.Status,
+            HttpStatusCode    = span.HttpStatusCode,
             AttributesBytes   = buf.WrittenSpan.ToArray(),
         };
     }
@@ -322,6 +323,63 @@ public sealed class TraceQLRootAndRegexTests
         Assert.Equal(false, Eval("""{ name =~ "a\.b" }""", Span(name: "axb")));
         Assert.Equal(true,  Eval("""{ name =~ "a\.b" }""", Span(name: "a.b")));
         Assert.Equal(true,  Eval("""{ service =~ "check.*" }""", Span(service: "CHECKOUT")));
+    }
+
+    /// <summary>
+    /// A STRING KEEPS ITS BACKSLASHES AS WRITTEN — a pattern's, and any other's — where Tempo reads a
+    /// string as Go does (<c>strconv.Unquote</c>). Tempo's <c>"a\\.b"</c> is the pattern of a literal
+    /// dot; here it is a, a backslash, any one character and b, and a literal dot is <c>"a\.b"</c>. A
+    /// quote's backslash stays too: <c>= "a\"b"</c> finds <c>a\"b</c>, never <c>a"b</c>, which a quote
+    /// of the other kind holds. What docs/API.md and the handbook say.
+    /// </summary>
+    [Fact]
+    public void A_string_keeps_its_backslashes_as_written_where_Tempo_unquotes_them()
+    {
+        Assert.Equal(@"a\\.b", Assert.IsType<RegexPredicate>(TraceQLParser.Parse(@"{ name =~ ""a\\.b"" }")).Pattern);
+        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\xb")));
+        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\.b")));
+        Assert.Equal(false, Eval(@"{ name =~ ""a\\.b"" }", Span(name: "a.b")));    // Tempo's: true
+        Assert.Equal(true,  Eval(@"{ name =~ ""a\.b"" }",  Span(name: "a.b")));
+        Assert.Equal(false, Eval(@"{ name =~ ""a\.b"" }",  Span(name: @"a\.b")));
+
+        Assert.Equal(false, Eval(@"{ name = ""a\""b"" }", Span(name: "a\"b")));     // Tempo's: true
+        Assert.Equal(true,  Eval(@"{ name = ""a\""b"" }", Span(name: "a\\\"b")));
+        Assert.Equal(true,  Eval("""{ name = 'a"b' }""",  Span(name: "a\"b")));
+    }
+
+    /// <summary>
+    /// WITH ITS DOT, AND ONLY WITH IT, <c>http.status_code</c> is the promoted status, which the OTLP
+    /// mapper takes from <c>http.response.status_code</c> or <c>http.status_code</c>, whichever the span
+    /// was sent with. Without the dot it is an intrinsic this TraceQL does not know, read as the attribute
+    /// of that name (<c>TraceQLParser.BuildIntrinsicPredicate</c>): a span of a service that sends
+    /// <c>http.response.status_code</c> alone — every .NET 8+ one — does not answer it. So the handbook
+    /// writes the dot.
+    /// </summary>
+    [Fact]
+    public void Without_its_dot_http_status_code_is_the_attribute_of_that_name_alone()
+    {
+        var current = Sent("http.response.status_code");
+        Assert.Equal(true, Eval("{ .http.status_code >= 500 }", current));
+        Assert.Null(Eval("{ http.status_code >= 500 }", current));
+
+        var legacy = Sent("http.status_code");
+        Assert.Equal(true, Eval("{ .http.status_code >= 500 }", legacy));
+        Assert.Equal(true, Eval("{ http.status_code >= 500 }", legacy));
+
+        // A span as the mapper builds it: the status promoted, the attribute it came from kept.
+        static SpanRecord Sent(string key) => new()
+        {
+            TraceId           = new TraceId(1, 2),
+            SpanId            = new SpanId(3),
+            StartTimeUnixNano = 1_000,
+            DurationNanos     = 5_000_000,
+            Name              = "GET /api/orders",
+            ServiceName       = "checkout",
+            Kind              = SpanKind.Server,
+            Status            = SpanStatusCode.Error,
+            HttpStatusCode    = 503,
+            Attributes        = new Dictionary<string, object?> { [key] = 503L },
+        };
     }
 
     /// <summary>
