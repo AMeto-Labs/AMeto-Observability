@@ -250,7 +250,17 @@ public enum AlertReadRoad
 }
 
 /// <summary>One group's value in a reading. NaN: the window held nothing to compute it from.</summary>
-public readonly record struct AlertGroupValue(AlertGroup Group, double Value);
+public readonly record struct AlertGroupValue(AlertGroup Group, double Value)
+{
+    /// <summary>
+    /// The window may hold none of the group's spans: a statistics read counted them, every one of
+    /// which may have started outside it, and no span read placed one of them in it
+    /// (<see cref="AlertReading.OutsideAtMost"/>). The group is in the reading, with a value or with
+    /// none, but a check does not see it there: its last sighting stays, and no time is added to its
+    /// absence either.
+    /// </summary>
+    public bool MayBeMissing { get; init; }
+}
 
 /// <summary>
 /// What a rule read from one window: a value per group — one, under <see cref="AlertGroup.None"/>,
