@@ -604,8 +604,8 @@ public sealed class WriteAheadLogTests
     /// <para>The log has room for both entries (#193), so the append measured maps nothing. Opened at 1 MB,
     /// the first append grew it to about 4 MB and the measured one to about 8 MB — a new mapping, its view
     /// and their handles, 216–344 B on the heap here and once 2 088 B in a full run, which failed the
-    /// threshold: what it measured was the growth, not the append. Without growth the append measured
-    /// 0 B in 25 runs of 25.</para>
+    /// threshold — probably the growth rather than the append: that reading was not seen again. Without
+    /// growth the append measured 0 B in 25 runs of 25.</para>
     /// </summary>
     [Fact]
     public void A_large_exception_is_copied_into_its_entry_once_with_no_scratch()

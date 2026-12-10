@@ -104,17 +104,23 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
     /// "still unreadable", so the store went Degraded — every trace alert rule skipped until a
     /// restart — over a handover that lost nothing. The last failure decides now: one retry, then
     /// skipped as vanished; the store is Available and nothing is short.
+    /// <para>Gone by the file system's word too (#194 round 2): a file no open finds while the file system
+    /// still shows it is no handover's source but a link whose target is gone, and is deferred
+    /// (DeferredColdSegmentRetryTests). The seam takes the file away as the merge's publish does.</para>
     /// </summary>
     [Fact]
     public void A_segment_busy_and_then_gone_is_a_handover_not_a_degraded_store()
     {
-        string trc   = WriteOneSegment();
-        var logger   = new CapturingLogger();
-        using var e  = new TraceStorageEngine(_dir, logger);
-        int attempts = 0;
+        string trc    = WriteOneSegment();
+        string stats  = Path.ChangeExtension(trc, ".stats");
+        Assert.True(File.Exists(stats));
+        var logger    = new CapturingLogger();
+        using var e   = new TraceStorageEngine(_dir, logger);
+        int attempts  = 0;
         e._readColdSegmentInfoForTest = path =>
         {
             if (++attempts == 1) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            File.Delete(path);                                           // gone by the retry: the merge's publish unlinked it
             throw new FileNotFoundException("gone", path);
         };
 
@@ -123,8 +129,38 @@ public sealed class TraceColdScanFailureLogTests : IDisposable
         Assert.Equal(2, attempts);                                       // one retry: gone is not retried again
         Assert.Equal(QueryAvailability.Available, e.Availability);
         Assert.False(e.ColdTierIncompleteForTest);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
         Assert.DoesNotContain(logger.Entries, static x => x.Level == LogLevel.Error);
-        Assert.True(File.Exists(trc));                                   // the seam's "gone": nothing deleted it
+        Assert.True(File.Exists(stats));                                 // nothing of it deleted by the engine
+    }
+
+    /// <summary>
+    /// GONE AT THE FIRST OPEN IS A HANDOVER TOO (#194 round 2): the listing named the file, the merge's
+    /// publish unlinked it before the scan's open, and the file system no longer shows it. Skipped at Debug,
+    /// with no retry and nothing said above it, as before #194 — only a file the file system still shows is
+    /// taken for something else.
+    /// </summary>
+    [Fact]
+    public void A_segment_gone_at_the_first_open_is_a_handover_retried_by_nobody()
+    {
+        string trc    = WriteOneSegment();
+        var logger    = new CapturingLogger();
+        using var e   = new TraceStorageEngine(_dir, logger);
+        int attempts  = 0;
+        e._readColdSegmentInfoForTest = path =>
+        {
+            attempts++;
+            File.Delete(path);
+            throw new FileNotFoundException("gone", path);
+        };
+
+        e.LoadColdSegments();
+
+        Assert.Equal(1, attempts);                                       // no retry
+        Assert.Equal(QueryAvailability.Available, e.Availability);
+        Assert.Equal(0, e.DeferredColdSegmentCountForTest);
+        Assert.DoesNotContain(logger.Entries, static x => x.Level >= LogLevel.Warning);
+        Assert.False(File.Exists(trc));
     }
 
     /// <summary>

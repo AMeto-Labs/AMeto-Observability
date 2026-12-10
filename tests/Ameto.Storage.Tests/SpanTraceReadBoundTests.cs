@@ -356,14 +356,26 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
     /// 84 % memory load, three runs, 2026-12-10): one block 2.64–2.65 MB against a share of 2.59 MB — the
     /// whole file 31.62 MB × 4 096 / 50 000 — 1.02 times; on the box #89 was reported from (the shape
     /// assertion's comment), 2.38–2.56 MB against 2.59 MB, 0.92–0.99 times. Both hold the same decoded
-    /// records, so little but a list's own overhead parts them, and half to twice leaves the honest pair
-    /// room of half on either side. A heap that shrinks under a probe by a little less than it holds puts
-    /// its yardstick far outside: the bounds fail as a verdict on the reader only with one block read at an
-    /// eighth of itself or less (an honest walk sits up to 0.06 blocks above its floor: 0.12 of a block
-    /// against half of what was read) or the whole file at a third (an honest peak is 8.5 % of it, against
-    /// a quarter) — a ratio of 0.12 or of 3, each well past the band.
+    /// records, so little but a list's own overhead parts them.
+    /// <para><b>THE LOWER EDGE, AND A YARDSTICK TOO SMALL.</b> A heap that shrinks under a probe by a little
+    /// less than it holds puts its yardstick far outside: the bounds fail as a verdict on the reader only
+    /// with one block read at an eighth of itself or less (an honest walk sits up to 0.06 blocks above its
+    /// floor: 0.12 of a block against half of what was read) or the whole file at a third (an honest peak
+    /// is 8.5 % of it, against a quarter) — a ratio of 0.12 or of 3. Half leaves the honest pairs room of
+    /// almost half below them.</para>
+    /// <para><b>THE UPPER EDGE, AND A YARDSTICK TOO BIG (#194 round 2).</b> One block read too big lets the
+    /// defect through: the shape assertion allows half a block above the floor, and #89's defect sits
+    /// 0.80–0.86 blocks above it, so one block read 1.6–1.72 times its size passes it. Read too big alone,
+    /// that is a ratio 1.6 times the honest one at the least — 1.47 at #89's 0.92. Read too big by the same
+    /// bytes as the whole file — the pool's buffers, 1.6–3.1 MB, counted in both readings — it is less,
+    /// for the bytes add to the whole file too: <c>2d·h / (1 + (2d − 1)·h·BlockSize/Spans)</c> for the
+    /// defect <c>d</c> blocks above its floor and the honest ratio <c>h</c>, 1.41 at the least (d 0.80,
+    /// h 0.92: 0.6 of a block more in each; 1.6 MB more on #89's box reads 1.46, and lets a defect of up to
+    /// 0.83 through). Twice let all of that through, and 1.5 the lower part of it. So the edge sits below
+    /// 1.41: 1.3, which still leaves the honest pairs (0.92–1.02) more than a quarter of room above them.
+    /// A whole file read at a third, at 3, is past it as it was.</para>
     /// </summary>
-    internal const double YardstickBandLow = 0.5, YardstickBandHigh = 2.0;
+    internal const double YardstickBandLow = 0.5, YardstickBandHigh = 1.3;
 
     /// <summary>
     /// One block's yardstick over its share of the whole file's — <c>block ÷ (whole × BlockSize ÷ Spans)</c>,
@@ -424,7 +436,7 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
         var log = new List<string>();
 
         // A pair in proportion is taken at once: one reading each, nothing said — the band's edges in it.
-        foreach (long block in new[] { 2_700_000, Share / 2, Share * 2 })
+        foreach (long block in new[] { 2_700_000, Share / 2, Share * 13 / 10 })
         {
             Assert.Equal((Whole, block), Run(Whole, block));
             Assert.Empty(log);
@@ -435,7 +447,8 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
         foreach (var (whole, block, said) in new (long, long, string)[]
         {
             (Whole,       Share / 2 - 1,   "outside"),         // one block just under half its share
-            (Whole,       Share * 2 + 1,   "outside"),         // just over twice
+            (Whole,       Share * 13 / 10 + 1, "outside"),     // just over 1.3 times
+            (34_600_000,  4_150_000,       "outside"),         // #89's box, 1.6 MB of the pool in both: 1.46, the defect through
             (10_000_000,  2_700_000,       "outside"),         // the whole file shrank by two thirds
             (Whole,       1_000_000,       "outside"),         // one block by more than half
             (0,           2_700_000,       "no size"),
