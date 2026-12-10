@@ -161,12 +161,12 @@
                         <div class="fc-d" [id]="'fg-d-' + g.id">
                           @if (g.state === 'Firing') {
                             @let where = channelsPhrase(r.channels);
-                            <span>Its incident is resolved at the rule's next check — in the history@if (where) { and at {{ where }}}, with the note <code>{{ forgetNote() }}</code>.@if (hasPagerDuty(r.channels)) { PagerDuty closes the incident it opened for this group.}</span>
+                            <p>Its incident is resolved at the rule's next check — in the history@if (where) { and at {{ where }}}, with the note <code>{{ forgetNote() }}</code>.@if (hasPagerDuty(r.channels)) { PagerDuty closes the incident it opened for this group.}</p>
                           } @else {
-                            <span>Nothing is sent: a {{ g.state === 'Pending' ? 'pending' : 'quiet' }} group has nothing open at the receivers.</span>
+                            <p>Nothing is sent: a {{ g.state === 'Pending' ? 'pending' : 'quiet' }} group has nothing open at the receivers.</p>
                           }
-                          <span>The rule stops tracking it: {{ trackedAfterForget(r, st!) }}. Its saved state is deleted too, so a restart does not bring it back.</span>
-                          <span>If <code>{{ g.label }}</code> shows up in a later read, it is tracked again as a new group and fires again if its condition holds.</span>
+                          <p>The rule stops tracking it: {{ trackedAfterForget(r, st!) }}. Its saved state is deleted too, so a restart does not bring it back.</p>
+                          <p>If <code>{{ g.label }}</code> shows up in a later read, it is tracked again as a new group and fires again if its condition holds.</p>
                         </div>
                         <div class="fc-acts">
                           <button type="button" class="btn" #forgetCancel (click)="cancelForget()">Cancel</button>
