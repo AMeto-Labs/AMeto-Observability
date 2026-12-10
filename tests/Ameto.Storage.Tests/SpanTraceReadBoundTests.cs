@@ -372,8 +372,9 @@ public sealed class SpanTraceReadBoundTests : IClassFixture<TraceLookupSegmentFi
     /// defect <c>d</c> blocks above its floor and the honest ratio <c>h</c>, 1.41 at the least (d 0.80,
     /// h 0.92: 0.6 of a block more in each; 1.6 MB more on #89's box reads 1.46, and lets a defect of up to
     /// 0.83 through). Twice let all of that through, and 1.5 the lower part of it. So the edge sits below
-    /// 1.41: 1.3, which still leaves the honest pairs (0.92–1.02) more than a quarter of room above them.
-    /// A whole file read at a third, at 3, is past it as it was.</para>
+    /// 1.41: 1.3. The honest pairs keep room under it, about a sixth at the highest yet seen: 38 more runs
+    /// here (78 % memory load, 2026-12-10) read 0.998–1.003 and once 1.111, one block 0.26 MB heavier —
+    /// a pooled buffer counted in it, probably. A whole file read at a third, at 3, is past it as it was.</para>
     /// </summary>
     internal const double YardstickBandLow = 0.5, YardstickBandHigh = 1.3;
 
