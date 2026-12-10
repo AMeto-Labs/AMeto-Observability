@@ -42,9 +42,10 @@ export class ToolsTabComponent {
   /**
    * The built-in tools by signal. A tool of a signal the server keeps nothing of — traces while
    * tracing is switched off — is greyed out: offered to no profile, whatever its switch says.
+   * Calls are a dash until the count of them has been read: not yet known is no zero.
    */
   readonly builtInGroups = computed(() => {
-    const calls = this.store.builtInCalls() ?? {};
+    const calls = this.store.builtInCalls();
     const kept = this.store.overview()?.signals;
     const entries = toolEntries(this.store.overview()?.tools ?? []);
     return SIGNALS.map(s => {
@@ -58,7 +59,7 @@ export class ToolsTabComponent {
           entry: e,
           tool: e.tool,
           notKept: !!e.tool && (e.tool.available === false || (!!kept && !kept.includes(e.signal))),
-          calls: e.tool ? fmtCount(calls[e.name] ?? 0) : 'later',
+          calls: !e.tool ? 'later' : calls ? fmtCount(calls[e.name] ?? 0) : '—',
         })),
       };
     }).filter(g => g.rows.length > 0);
@@ -85,10 +86,10 @@ export class ToolsTabComponent {
 
   /**
    * The published tools. Calls are counted by the tool, not by its name: one saved under a name
-   * a built-in tool took later is counted apart from the built-in one.
+   * a built-in tool took later is counted apart from the built-in one. A dash until read.
    */
   readonly published = computed(() => {
-    const calls = this.store.publishedCalls() ?? {};
+    const calls = this.store.publishedCalls();
     const profiles = this.store.profiles();
     return this.store.tools().map(t => {
       const names = t.profiles.map(id => profiles.find(p => p.id === id)?.name).filter((n): n is string => !!n);
@@ -97,14 +98,17 @@ export class ToolsTabComponent {
         signature: signatureOf(t.inputSchema, true, ' · ') || '—',
         profiles: names.length === 0 ? '—' : names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`,
         profilesTitle: names.join(', ') || null,
-        calls: t.published ? fmtCount(calls[t.id] ?? 0) : '—',
+        calls: t.published && calls ? fmtCount(calls[t.id] ?? 0) : '—',
       };
     });
   });
 
   /**
    * What becomes of each published tool saved under a name a built-in tool took later: the
-   * profiles it is granted to are offered it in the built-in one's place.
+   * profiles it is granted to are offered it in the built-in one's place. Any other profile — and
+   * every one while it is a draft — is offered the built-in tool only where that is switched on:
+   * not to a profile of published tools only, not with free-form filters off for a tool that
+   * takes them, not while it is switched off for the server.
    */
   readonly sharedNotes = computed(() => {
     const profiles = this.store.profiles();
@@ -112,9 +116,12 @@ export class ToolsTabComponent {
       const names = t.published
         ? t.profiles.map(id => profiles.find(p => p.id === id)?.name).filter((n): n is string => !!n)
         : [];
+      const builtIn = `the built-in ${t.name} where it has that switched on`;
       const offered = names.length
-        ? `${namesOf(names)}, granted it, ${names.length === 1 ? 'is' : 'are'} offered this log query under that name and not the built-in ${t.name}; every other profile gets the built-in one.`
-        : `No profile is offered it: every profile gets the built-in ${t.name}.`;
+        ? `${namesOf(names)}, granted it, ${names.length === 1 ? 'is' : 'are'} offered this log query under that name and not the built-in ${t.name}; any other profile is offered the built-in one where it has that switched on.`
+        : t.published
+          ? `No profile is granted it: a profile is offered ${builtIn}.`
+          : `As a draft it is offered to no profile: a profile is offered ${builtIn}.`;
       return {
         id: t.id,
         text: `This ${t.name} was saved before the built-in tool took the name. ${offered} Its calls are counted apart. It is saved again under its name; no tool takes a built-in name anew.`,
@@ -194,7 +201,7 @@ export class ToolsTabComponent {
     const builtIn = this.store.overview()?.tools ?? [];
     return this.offeredGroups().flatMap(g => g.rows).filter(r => r.inPlace).map(r => {
       const signal = SIGNALS.find(s => s.id === builtIn.find(b => b.name === r.tool.name)?.signal)?.label ?? 'its signal';
-      return `${p.name} is granted the published ${r.tool.name}, so that is the ${r.tool.name} its list holds; the built-in one is left out of ${signal}. A profile not granted it is offered the built-in one.`;
+      return `${p.name} is granted the published ${r.tool.name}, so that is the ${r.tool.name} its list holds; the built-in one is left out of ${signal}. A profile not granted it is offered the built-in one where it has that switched on.`;
     }).join(' ');
   });
 

@@ -102,6 +102,12 @@ const initialState: McpSectionState = {
 /** The two lists that name each other. */
 type Lists = Pick<McpSectionState, 'profiles' | 'tools'>;
 
+/** One who waits for the rule packs to be read: told how the read that lands ends. */
+interface PacksWaiter {
+  resolve: () => void;
+  reject: (e: unknown) => void;
+}
+
 /** `list` with `id` in it or out of it, as `member` says; the list itself when it already is so. */
 const withMember = (list: string[], id: string, member: boolean): string[] =>
   list.includes(id) === member ? list : member ? [...list, id] : list.filter(x => x !== id);
@@ -206,15 +212,40 @@ export const McpSectionStore = signalStore(
     const lists = (): Lists => ({ profiles: store.profiles(), tools: store.tools() });
 
     /**
-     * Reads the rule packs again once they have been read: a rule saved or deleted changes what
-     * adding a pack would add. Best effort — a read that fails leaves what was there.
+     * Reads the rule packs. Every read — the one "Add rule pack" asks for and the one a change of
+     * the rules asks for — goes through this one slot, and a read asked for while another is on
+     * its way takes its place: an older answer, of the rules before a pack was added, never lands
+     * on a newer one. Whoever asked waits for the read that lands and ends as it ends: answered,
+     * or refused. A read given up for a later one leaves its callers to the later one — a panel
+     * that waits for the packs is told of the later read's refusal, never left on a read given up.
      */
     let packsRead: Subscription | null = null;
+    let packsWaiting: PacksWaiter[] = [];
     destroyRef.onDestroy(() => packsRead?.unsubscribe());
-    const readPacksAgain = (): void => {
-      if (store.packs() === null) return;
+    const endPacksRead = (end: (w: PacksWaiter) => void): void => {
+      const waiting = packsWaiting;
+      packsWaiting = [];
+      waiting.forEach(end);
+    };
+    const readPacks = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      packsWaiting.push({ resolve, reject });
       packsRead?.unsubscribe();
-      packsRead = api.getRulePacks().subscribe({ next: packs => patchState(store, { packs }), error: () => undefined });
+      packsRead = api.getRulePacks().subscribe({
+        next: packs => patchState(store, { packs }),
+        error: (e: unknown) => endPacksRead(w => w.reject(e)),
+        complete: () => endPacksRead(w => w.resolve()),
+      });
+    });
+
+    /**
+     * Reads the rule packs again once they have been read, or while a read is on its way: a rule
+     * saved, deleted or added by a pack changes what adding a pack would add. Best effort for
+     * itself — a read that fails leaves what was there — while one who waits for the read it
+     * takes the place of is told that it failed.
+     */
+    const readPacksAgain = (): void => {
+      if (store.packs() === null && (packsRead === null || packsRead.closed)) return;
+      readPacks().catch(() => undefined);
     };
 
     /**
@@ -419,10 +450,12 @@ export const McpSectionStore = signalStore(
         readPacksAgain();
       },
 
-      /** Reads the rule packs; a read that fails rejects and leaves the packs that were there. */
-      async loadPacks(): Promise<void> {
-        packsRead?.unsubscribe();
-        patchState(store, { packs: await firstValueFrom(api.getRulePacks()) });
+      /**
+       * Reads the rule packs; a read that fails rejects and leaves the packs that were there. One
+       * that a later read takes the place of ends as the later one does.
+       */
+      loadPacks(): Promise<void> {
+        return readPacks();
       },
 
       /**

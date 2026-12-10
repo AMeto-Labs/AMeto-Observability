@@ -56,7 +56,7 @@
 
       <div class="m-callout">
         <lucide-icon name="info" [size]="12" />
-        <span>A new rule's signals follow its action: hash, remove and keep last 4 apply to every signal, keep to logs only — keep on &#64;name to traces only. Rules from before the update got the same. On &#64;name, traces is the span name and logs the log property of that name.</span>
+        <span>A new rule's signals follow its action: hash, remove and keep last 4 apply to every signal, keep to logs only — keep on &#64;name to traces only. Rules from before the update got the same, except a keep on &#64;name: written for the log property of that name, it applies to logs. On &#64;name, traces is the span name and logs the log property of that name.</span>
       </div>
     </app-section>
 
@@ -186,7 +186,7 @@
                 <span role="columnheader">Sent to the AI</span>
                 <span role="columnheader">Hidden by</span>
               </div>
-              @for (r of spanRows(); track r.key) {
+              @for (r of spanRows(); track r.id) {
                 <div class="m-tr span-cols span-row" role="row">
                   <span class="m-cd wrap-any" role="cell">
                     @if (r.renamedTo) {
@@ -209,7 +209,7 @@
               <span class="m-sub">{{ spanSentence() }}</span>
             }
           } @else if (p.partial) {
-            <div class="m-state warn" role="status">The read stopped before it found a span — at the time budget, or at a stored file that could not be read — so there may be one. Narrow the query, or try again.</div>
+            <div class="m-state warn" role="status">The read stopped before it found a span — at the time budget, at a millisecond that holds more spans than one read takes, or at a stored file that could not be read — so there may be one. Narrow the query, or try again.</div>
           } @else {
             <div class="m-state" role="status">No span of the last 24 hours matches this query.</div>
           }

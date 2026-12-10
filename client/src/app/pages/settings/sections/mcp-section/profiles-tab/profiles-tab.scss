@@ -47,6 +47,16 @@
 
 .blocked .m-cd { color: var(--text-muted); }
 
+/* Why a switch is blocked, for a screen reader: the title over it shows only to a pointer. */
+.why {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .shared {
   display: inline-flex;
   flex-shrink: 0;

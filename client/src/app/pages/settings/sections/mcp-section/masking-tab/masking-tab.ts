@@ -24,9 +24,8 @@ interface RuleDraft {
   action: McpMaskAction;
   signals: McpSignal[];
   /**
-   * True once the signals have been set by hand. Until then they follow the action, as the
-   * server's own would: a rule that hides applies to every signal, a keep to logs — a keep on
-   * @name to traces.
+   * True once the signals have been set by hand. Until then they are what the server gives a
+   * rule saved without them ({@link signalsOf}): of the saved rule, its field and its action.
    */
   signalsSet: boolean;
 }
@@ -39,10 +38,25 @@ export function isSpanName(field: string): boolean {
   return field.trim().toLowerCase() === SPAN_NAME;
 }
 
-/** The signals a rule gets when none are given: those the server would give it. */
+/** The signals a new rule gets when none are given: those the server would give it. */
 export function defaultSignals(field: string, action: McpMaskAction): McpSignal[] {
   if (action !== 'keep') return SIGNALS.map(s => s.id);
   return isSpanName(field) ? ['traces'] : ['logs'];
+}
+
+/**
+ * The signals the server saves a rule with when the request names none (`McpStore.SignalsOf`):
+ * a saved rule that keeps its action — and a keep, its side of @name — keeps its own; any
+ * other rule gets those of a new one of its action and field. A keep for traces and metrics
+ * turned into a hash and back is that keep again, not a keep for logs.
+ */
+export function signalsOf(
+  saved: Pick<McpRule, 'field' | 'action' | 'signals'> | null | undefined, field: string, action: McpMaskAction,
+): McpSignal[] {
+  if (saved && saved.action === action && (action !== 'keep' || isSpanName(saved.field) === isSpanName(field))) {
+    return [...(saved.signals ?? defaultSignals(saved.field, saved.action))];
+  }
+  return defaultSignals(field, action);
 }
 
 /** The signal the preview shows. Metrics come with a later update. */
@@ -53,10 +67,19 @@ interface Taken<T> {
   answer: T | null;
   error: McpFieldError | null;
   loading: boolean;
+  /**
+   * The profile the answer was taken as — its id, and its name when it was asked for —; null for
+   * a mode alone. Kept with the answer: "Preview as" may be on another choice by now, with the
+   * next answer on its way, or back on the mode a deleted profile had.
+   */
+  as: { id: string; name: string } | null;
 }
 
 /** One row of the span table: an attribute — or the name — as stored, as sent, and what hid it. */
 interface SpanRow {
+  /** What the row is told apart by: the name's row is no attribute's, not even one called `name`. */
+  id: string;
+  /** The first cell: `@name` for the span's name, as a rule names it; an attribute's key. */
   key: string;
   /** The name an answer carries for an attribute whose key itself held a value: its token. */
   renamedTo: string | null;
@@ -66,7 +89,7 @@ interface SpanRow {
   by: string;
 }
 
-const NOT_TAKEN: Taken<never> = { answer: null, error: null, loading: false };
+const NOT_TAKEN: Taken<never> = { answer: null, error: null, loading: false, as: null };
 
 /** What the server answers for a span preview when tracing is switched off. */
 const TRACING_OFF = 'Tracing is switched off on this server, so there are no spans to preview.';
@@ -265,7 +288,7 @@ export class MaskingTabComponent {
   editRule(rule: McpRule): void {
     this.openDraft({
       id: rule.id, field: rule.field, services: [...rule.services], action: rule.action,
-      signals: [...(rule.signals ?? defaultSignals(rule.field, rule.action))], signalsSet: false,
+      signals: signalsOf(rule, rule.field, rule.action), signalsSet: false,
     });
   }
 
@@ -283,16 +306,18 @@ export class MaskingTabComponent {
 
   /**
    * Changes the dialog's rule; a refusal about a field that now holds another value goes with it.
-   * Signals not set by hand follow the action — and a keep moved onto @name or off it — as the
-   * server's would.
+   * Signals not set by hand are worked out anew from the rule as it is saved, the field and the
+   * action ({@link signalsOf}) — never from what the dialog held a moment ago: an action changed
+   * and changed back gives the saved rule its own signals again.
    */
   patchDraft(change: Partial<RuleDraft>): void {
     this.draft.update(d => {
       if (!d) return d;
       const next = { ...d, ...change };
-      const moved = next.action !== d.action
-        || (next.action === 'keep' && isSpanName(next.field) !== isSpanName(d.field));
-      if (!next.signalsSet && !('signals' in change) && moved) next.signals = defaultSignals(next.field, next.action);
+      if (!next.signalsSet && !('signals' in change)) {
+        const saved = next.id === null ? null : this.store.rules().find(r => r.id === next.id);
+        next.signals = signalsOf(saved, next.field, next.action);
+      }
       return next;
     });
     const about = this.draftErrorField();
@@ -595,8 +620,9 @@ export class MaskingTabComponent {
     // Named as it is asked for: by the time the server says there is no such profile, it may
     // have left the list here as well.
     const profileName = this.store.profiles().find(p => p.id === profileId)?.name;
+    const as = profileId ? { id: profileId, name: profileName ?? 'the profile' } : null;
     this.requests[which] = answer.subscribe({
-      next: value => state.set({ answer: value, error: null, loading: false }),
+      next: value => state.set({ answer: value, error: null, loading: false, as }),
       error: e => {
         const gone = !!profileId && e instanceof HttpErrorResponse && e.status === 404;
         const problem: McpFieldError = gone ? { error: goneProfile(profileName) } : mcpError(e, 'The preview could not be taken.');
@@ -642,25 +668,29 @@ export class MaskingTabComponent {
     if (!p?.name) return [];
     const rules = this.store.rules();
     const detectors = this.store.overview()?.detectors ?? [];
-    const row = (key: string, value: McpSpanValue, renamedTo: string | null): SpanRow => {
+    const row = (id: string, key: string, value: McpSpanValue, renamedTo: string | null): SpanRow => {
       const by = hiddenByText(value.by, rules, detectors);
       if (value.sent === null) {
-        return { key, renamedTo, stored: [{ text: value.stored, kind: 'raw' }], sent: [{ text: '(removed)', kind: '' }], removed: true, by };
+        return { id, key, renamedTo, stored: [{ text: value.stored, kind: 'raw' }], sent: [{ text: '(removed)', kind: '' }], removed: true, by };
       }
       const runs = valueRuns(value.stored, value.sent);
-      return { key, renamedTo, stored: runs.stored, sent: runs.sent, removed: false, by };
+      return { id, key, renamedTo, stored: runs.stored, sent: runs.sent, removed: false, by };
     };
     return [
-      row('name', p.name, null),
-      ...(p.attributes ?? []).map(a => row(a.key, a, a.name !== null && a.name !== a.key ? a.name : null)),
+      row('name', SPAN_NAME, p.name, null),
+      ...(p.attributes ?? []).map(a => row('attribute:' + a.key, a.key, a, a.name !== null && a.name !== a.key ? a.name : null)),
     ];
   });
 
-  /** Which span this is, and what the answer hid of it. */
+  /**
+   * Which span this is, and what the answer hid of it. The services are those of the profile the
+   * answer was taken as — by the name the list gives it now, or the one it had when asked.
+   */
   readonly spanSentence = computed(() => {
     const p = this.span();
     if (!p) return '';
-    const profile = this.store.profiles().find(x => x.id === this.previewProfile())?.name;
+    const as = this.spans().as;
+    const profile = as ? this.store.profiles().find(x => x.id === as.id)?.name ?? as.name : null;
     const removed = (p.attributes ?? []).filter(a => a.sent === null).length;
     return 'The span the query matched in the newest trace of the last 24 hours it finds — the trace\'s root if the root matched, '
       + `else its earliest span that did — ${profile ? `among the services ${profile} sees` : 'among all services'}, read page by page. `

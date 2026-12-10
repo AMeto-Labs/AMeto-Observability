@@ -347,7 +347,12 @@ describe('AI / MCP — one span', () => {
     expect(hiddenByText(['rule:gone'], rules, detectors)).toBe('a field rule');
     expect(hiddenByText(['rule'], rules, detectors)).toBe('a field rule');
     expect(hiddenByText(['strict'], rules, detectors)).toBe('Strict mode');
-    expect(hiddenByText([], rules, detectors)).toBe('detectors · nothing found');
+    // Hidden whole, unread: named as the record of calls names it, not by the server's id.
+    expect(hiddenByText(['detector:tooDeep'], rules, detectors)).toBe('detector · nested too deep');
+    expect(hiddenByText(['detector:unscannable'], rules, detectors)).toBe('detector · unscannable text');
+    // Sent as stored: a keep let it through, or the detectors found nothing, or none looked —
+    // the answer does not say which, and neither do the words.
+    expect(hiddenByText([], rules, detectors)).toBe('nothing: sent as stored');
   });
 
   it('says in a sentence what was hidden of a span, the name and the removed attributes told apart', () => {

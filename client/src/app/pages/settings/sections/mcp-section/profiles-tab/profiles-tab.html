@@ -49,10 +49,14 @@
         <lucide-icon name="info" [size]="12" />
         <span>A new profile starts with the five log tools; trace and metric tools are switched on in it. A profile created before them keeps the tools it had — the log tools.</span>
       </div>
-      @for (name of sharedNames(); track name) {
+      @for (s of sharedNames(); track s.id) {
         <div class="m-callout">
           <lucide-icon name="info" [size]="12" />
-          <span>{{ name }} under Published is a log query saved before the built-in tool took that name. A profile it is switched on in is offered it under that name, in place of the built-in {{ name }}; every other profile gets the built-in one.</span>
+          @if (s.published) {
+            <span>{{ s.name }} under Published is a log query saved before the built-in tool took that name. A profile it is switched on in is offered it under that name, in place of the built-in {{ s.name }}; any other profile is offered the built-in one where it has that switched on.</span>
+          } @else {
+            <span>{{ s.name }} under Published is a draft of a log query saved before the built-in tool took that name. A draft is offered to no profile: a profile it is switched on in is still offered the built-in {{ s.name }} where it has that switched on.</span>
+          }
         </div>
       }
     </app-section>
@@ -122,9 +126,11 @@
                 @for (t of g.switches; track t.key) {
                   <span class="m-row tight" [class.blocked]="t.blocked" [class.later]="t.later && !g.later" [attr.title]="t.blocked">
                     <button type="button" class="m-sw" role="switch"
-                            [attr.aria-checked]="t.on" [attr.aria-label]="t.name"
+                            [attr.aria-checked]="t.on" [attr.aria-label]="t.label"
+                            [attr.aria-describedby]="t.blocked ? t.whyId : null"
                             [disabled]="!!t.blocked" (click)="toggleTool(t)"></button>
                     <span class="m-cd m-el">{{ t.name }}</span>
+                    @if (t.blocked) { <span class="why" [id]="t.whyId">{{ t.blocked }}</span> }
                     @if (t.later && !g.later) { <span class="m-sig">later</span> }
                     @if (t.draft) { <span class="m-hint m-fixed">draft</span> }
                     @if (t.sharesName) {

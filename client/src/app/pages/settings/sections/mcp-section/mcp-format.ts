@@ -494,15 +494,17 @@ function inSentence(name: string): string {
 }
 
 /**
- * What hid a value an answer carries, in words: `rule url.full · hash`, `detector · card number`.
- * Nothing hid it: the detectors looked and found nothing.
+ * What hid a value an answer carries, in words: `rule url.full · hash`, `detector · card number`,
+ * `detector · nested too deep`. A value nothing hid went as stored — let through by a keep, which
+ * the detectors leave alone, or looked through by detectors that found nothing, or by none at
+ * all; the answer does not say which, so neither do these words.
  */
 export function hiddenByText(
   by: readonly string[] | null | undefined,
   rules: readonly { id: string; field: string; action: string }[],
   detectors: readonly { id: string; name: string }[],
 ): string {
-  if (!by?.length) return 'detectors · nothing found';
+  if (!by?.length) return 'nothing: sent as stored';
   return by.map(entry => {
     if (entry.startsWith('rule:')) {
       const rule = rules.find(r => r.id === entry.slice(5));
@@ -511,8 +513,10 @@ export function hiddenByText(
     if (entry === 'rule') return 'a field rule';
     if (entry === 'strict') return 'Strict mode';
     if (entry.startsWith('detector:')) {
+      // A value nested too deep to walk, or a text a detector took too long over, is hidden whole
+      // and counted as the detectors': named as the record of calls names it (maskedLines).
       const id = entry.slice(9);
-      return `detector · ${inSentence(detectors.find(d => d.id === id)?.name ?? id)}`;
+      return `detector · ${inSentence(detectors.find(d => d.id === id)?.name ?? HIDDEN_WHOLE[id] ?? id)}`;
     }
     return entry;
   }).join(', ');

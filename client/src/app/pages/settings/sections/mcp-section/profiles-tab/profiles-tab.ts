@@ -14,10 +14,22 @@ import { ProfileForm, blankForm, changesOf, rebaseForm, sameForm, sameMembers, t
 interface ToolSwitch {
   key: string;
   name: string;
+  /**
+   * What the switch is called to a screen reader: the tool's name — and, for a published tool
+   * that holds a built-in tool's name, that it is the published one: two switches, not one name twice.
+   */
+  label: string;
   builtIn: boolean;
   on: boolean;
   /** Why the switch cannot be used as things stand; null when it can. */
   blocked: string | null;
+  /** The id of the hidden text that says why it is blocked: a title reaches no screen reader. */
+  whyId: string;
+  /**
+   * True when the group's switch turns this one on: a tool of it that can be used — but neither a
+   * draft nor a published tool that would take a built-in one's place, which are switched on one by one.
+   */
+  bulk: boolean;
   draft: boolean;
   /** A built-in tool of a later update: drawn in its place, never switched on. */
   later: boolean;
@@ -37,7 +49,7 @@ interface ToolGroup {
   count: string;
   /** The group's switch: on while any of its switches is. */
   on: boolean;
-  /** False when none of its switches can be used. */
+  /** False when the group's switch has nothing to switch: none of its tools on, none it turns on. */
   usable: boolean;
   /** The published group lays its longer names out in two columns. */
   wide: boolean;
@@ -73,6 +85,9 @@ function offers(p: Pick<McpProfile, 'toolsMode' | 'tools' | 'freeFilters'>, t: M
 }
 
 const NEW = 'new';
+
+/** The id of a switch's hidden reason: `b:logs_search` → `mcp-tool-why-b-logs_search`. */
+const whyIdOf = (key: string): string => 'mcp-tool-why-' + key.replace(':', '-');
 
 /** The id of the card's error line, for the field it is about to point at. */
 const ERROR_ID = 'mcp-profile-error';
@@ -173,8 +188,12 @@ export class ProfilesTabComponent {
     });
   });
 
-  /** Published tools saved under a name a built-in tool took later: the list says what becomes of each. */
-  readonly sharedNames = computed(() => [...new Set(this.store.tools().filter(t => t.sharesBuiltInName).map(t => t.name))]);
+  /**
+   * Published tools saved under a name a built-in tool took later: the list says what becomes of
+   * each. Only a published one stands in for the built-in tool; a draft is offered to nobody.
+   */
+  readonly sharedNames = computed(() => this.store.tools().filter(t => t.sharesBuiltInName)
+    .map(t => ({ id: t.id, name: t.name, published: t.published })));
 
   /** The row the Tab key stops at: the picked one — or the first, while a new profile is in the card. */
   readonly tabStop = computed(() => this.selected()?.id ?? this.store.profiles()[0]?.id ?? null);
@@ -205,20 +224,23 @@ export class ProfilesTabComponent {
       : null;
 
     const entries = toolEntries(this.store.overview()?.tools ?? []);
+    const builtInNames = new Set(entries.map(e => e.name));
     const groups: ToolGroup[] = SIGNALS.map(s => {
       const own = entries.filter(e => e.signal === s.id);
       return this.group(s.id, s.label, own.map(e => {
+        const key = 'b:' + e.name;
         const blocked = e.tool ? blockedFor(e.tool) : LATER_NOTE;
         return {
-          key: 'b:' + e.name, name: e.name, builtIn: true, on: !blocked && f.builtIn.includes(e.name), blocked,
-          draft: false, later: e.tool === null, sharesName: false,
+          key, name: e.name, label: e.name, builtIn: true, on: !blocked && f.builtIn.includes(e.name), blocked,
+          whyId: whyIdOf(key), bulk: !blocked, draft: false, later: e.tool === null, sharesName: false,
         };
       }), own.length > 0 && own.every(e => e.tool === null));
     }).filter(g => g.switches.length > 0);
 
     const saved = this.store.tools().map<ToolSwitch>(t => ({
-      key: 'p:' + t.id, name: t.name, builtIn: false, on: f.published.includes(t.id), blocked: null,
-      draft: !t.published, later: false, sharesName: !!t.sharesBuiltInName,
+      key: 'p:' + t.id, name: t.name, label: builtInNames.has(t.name) ? `${t.name}, published` : t.name,
+      builtIn: false, on: f.published.includes(t.id), blocked: null, whyId: whyIdOf('p:' + t.id),
+      bulk: t.published && !t.sharesBuiltInName, draft: !t.published, later: false, sharesName: !!t.sharesBuiltInName,
     }));
     if (saved.length) groups.push(this.group('published', 'Published', saved, false));
     return groups;
@@ -230,7 +252,7 @@ export class ProfilesTabComponent {
       id, label, hint: GROUP_HINTS[id] ?? '', later, switches,
       count: `${on} of ${switches.length}`,
       on: on > 0,
-      usable: switches.some(s => !s.blocked),
+      usable: on > 0 || switches.some(s => s.bulk),
       wide: id === 'published',
     };
   }
@@ -359,12 +381,14 @@ export class ProfilesTabComponent {
 
   /**
    * A group's switch: off while any of its tools is on switches them all off; otherwise it
-   * switches on every tool of the group that can be. A tool that cannot be used is left as it is.
+   * switches on every tool of the group that can be — of the published ones, those that are
+   * published and take no built-in tool's place: a draft, or a log query under a built-in name
+   * that would stand in for the built-in tool, is switched on by itself. A tool that cannot be
+   * used is left as it is.
    */
   toggleGroup(g: ToolGroup): void {
-    const usable = g.switches.filter(s => !s.blocked);
-    if (!usable.length) return;
-    const ids = usable.map(s => s.key.slice(2));
+    const ids = g.switches.filter(s => (g.on ? s.on : s.bulk)).map(s => s.key.slice(2));
+    if (!ids.length) return;
     const set = (list: string[]) => (g.on ? list.filter(x => !ids.includes(x)) : [...list, ...ids.filter(x => !list.includes(x))]);
     const f = this.form();
     this.patch(g.id === 'published' ? { published: set(f.published) } : { builtIn: set(f.builtIn) });
