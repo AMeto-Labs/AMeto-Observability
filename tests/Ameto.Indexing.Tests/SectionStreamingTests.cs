@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 
 namespace Ameto.Indexing.Tests;
@@ -138,13 +139,12 @@ public sealed class SectionStreamingTests
         using var builder = Build(60_000, 50_000);
         builder.WriteSections(Stream.Null, out _, out _, out _);   // warm the pool
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        builder.WriteSections(Stream.Null, out _, out _, out _);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to the bound (AllocationWindows).
+        var streaming = AllocationWindows.Measure(below: 4096, window => builder.WriteSections(Stream.Null, out _, out _, out _));
 
         // The blob path allocates the three sections (several MB here); the streamed path
         // allocates the writer object and nothing proportional to the index.
-        Assert.True(bytes < 4096, $"{bytes} B allocated streaming three sections");
+        Assert.True(streaming.Fewest < 4096, $"streaming three sections allocated in every window: {streaming}");
     }
 
     [Fact]

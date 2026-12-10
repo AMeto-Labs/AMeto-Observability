@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Ameto.Otel;
+using Ameto.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -92,13 +93,13 @@ public sealed class OtlpTraceProtoProbe
         var logger = new LevelLogger(enabled: false);
         for (int i = 0; i < 100; i++) OtlpEndpointMapper.LogTracesDecoded(logger, 200);
 
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
         const int iters = 10_000;
-        long b0 = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iters; i++) OtlpEndpointMapper.LogTracesDecoded(logger, 200);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - b0;
+        var logging = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < iters; i++) OtlpEndpointMapper.LogTracesDecoded(logger, 200); });
+        long bytes = logging.Fewest;
 
-        _out.WriteLine($"debug off  : {bytes / (double)iters:F1} B per request ({bytes} B over {iters})");
-        Assert.Equal(0, bytes);
+        _out.WriteLine($"debug off  : {bytes / (double)iters:F1} B per request ({bytes} B over {iters}; the windows: {logging})");
+        Assert.True(bytes == 0, $"the line allocated at debug off in every window: {logging}");
         Assert.Equal(0, logger.Written);
 
         // And it still writes the line when Debug IS on — an allocation-free logger that logs

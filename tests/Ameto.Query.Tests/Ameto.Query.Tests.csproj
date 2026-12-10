@@ -27,6 +27,8 @@
     <!-- Removes a test's data directory, and fails the test when something still holds a file in it;
          QuerySegmentFixtures.DeleteDataDirectory is this. -->
     <Compile Include="..\Shared\TestDataDirectory.cs" Link="Shared\TestDataDirectory.cs" />
+    <!-- What a call allocates, read in up to five windows: a collection can move the count by kilobytes. -->
+    <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
   </ItemGroup>
 
   <ItemGroup>

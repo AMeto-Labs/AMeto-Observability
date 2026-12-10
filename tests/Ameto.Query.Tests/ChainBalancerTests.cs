@@ -1,6 +1,7 @@
 using System.Text;
 using Ameto.Core;
 using Ameto.Query.Filtering;
+using Ameto.Testing;
 
 namespace Ameto.Query.Tests;
 
@@ -195,12 +196,11 @@ public sealed class ChainBalancerTests
 
         for (int i = 0; i < 100; i++) ChainBalancer.Balance(root);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++) ChainBalancer.Balance(root);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var balancing = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) ChainBalancer.Balance(root); });
 
         Assert.Same(root, ChainBalancer.Balance(root));
-        Assert.True(bytes == 0, $"expected zero allocation over 1000 passes, saw {bytes} B");
+        Assert.True(balancing.Fewest == 0, $"expected zero allocation over 1000 passes, saw {balancing}");
     }
 
     [Fact]

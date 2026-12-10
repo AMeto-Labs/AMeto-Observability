@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing.Storage;
 
 namespace Ameto.Storage.Tests;
@@ -22,16 +23,18 @@ public sealed class HistogramBucketsAllocTests
         int acc = HistogramBuckets.IndexOf(1);
         double pct = HistogramBuckets.Percentile(buckets, 0.5);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++)
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var looking = AllocationWindows.Measure(below: 1, _ =>
         {
-            acc += HistogramBuckets.IndexOf(i * 7_000_000L);
-            pct += HistogramBuckets.Percentile(buckets, 0.95);
-        }
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            for (int i = 0; i < 1_000; i++)
+            {
+                acc += HistogramBuckets.IndexOf(i * 7_000_000L);
+                pct += HistogramBuckets.Percentile(buckets, 0.95);
+            }
+        });
 
         Assert.True(acc > 0 && pct > 0);
-        Assert.Equal(0, allocated);
+        Assert.True(looking.Fewest == 0, $"lookups and percentiles allocated in every window: {looking}");
     }
 
     [Fact]

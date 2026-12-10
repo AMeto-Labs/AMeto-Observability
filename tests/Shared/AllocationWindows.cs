@@ -36,6 +36,9 @@ namespace Ameto.Testing;
 ///   <item>At most once per run of windows. Of those 193, 175 were an iteration's first window, 18
 ///   its second and none its third. No iteration out of 3 023 had two windows that moved.</item>
 ///   <item>Of three windows, the fewest read 0 in all 8 258 iterations.</item>
+///   <item>A window whose call made a small allocation of its own could move twice, by up to
+///   14 240 B: a suspension before the allocation and another after it (#196, 4 ms windows beside
+///   a collection every 20–100 ms).</item>
 /// </list>
 /// <para>Nothing else ran on the thread. One run kept an in-process listener on the runtime's
 /// events. It saw no JIT, type load, lock contention, exception or ArrayPool event of the thread
@@ -43,7 +46,16 @@ namespace Ameto.Testing;
 /// <para>NOT MEASURED, A READING not checked against the runtime's source: the move is the unused
 /// rest of the thread's allocation context, an 8 KB quantum. A collection would count that rest as
 /// allocated when it takes the context back. That would also explain why a later window does not
-/// move again: until the thread allocates, it has nothing left to give back.</para>
+/// move again: until the thread allocates, it has nothing left to give back. #196 measured what
+/// the reading predicts. The windows held an int[200 000], on the large object heap, and nothing
+/// small:</para>
+/// <list type="bullet">
+///   <item>after a GC.Collect(0) just before each, none of 3 000 moved, though 2 122 had a
+///   suspension in them;</item>
+///   <item>without it, 379 of 3 000 moved;</item>
+///   <item>with a 64 B allocation in each window after the collection, 854 of 3 000 moved.</item>
+/// </list>
+/// <para>A window that can be read only once, FlushSortSplitProbe's cold one, relies on this.</para>
 ///
 /// <para>WHAT IT BROKE. Three readings against a threshold of 1 024 B, none of them the call's:</para>
 /// <list type="bullet">

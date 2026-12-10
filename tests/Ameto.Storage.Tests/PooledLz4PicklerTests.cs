@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing.Storage;
 using K4os.Compression.LZ4;
 using System.Buffers;
@@ -80,14 +81,13 @@ public sealed class PooledLz4PicklerTests
             var buffer = pickler.BufferForTest;
             Assert.NotNull(buffer);
 
-            long a0     = GC.GetAllocatedBytesForCurrentThread();
+            // Read in up to five windows, the fewest held to the bound (AllocationWindows).
             long frames = 0;
-            for (int i = 0; i < 50; i++) frames += pickler.Pickle(raw, SpanWriter.FlushLevel).Length;
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
+            var blocks = AllocationWindows.Measure(below: 1024, _ => { for (int i = 0; i < 50; i++) frames += pickler.Pickle(raw, SpanWriter.FlushLevel).Length; });
 
             Assert.Same(buffer, pickler.BufferForTest);
             Assert.True(frames > 0);
-            Assert.True(allocated < 1024, $"fifty blocks allocated {allocated:N0} B");
+            Assert.True(blocks.Fewest < 1024, $"fifty blocks allocated in every window: {blocks}");
         }
         finally { pickler.Return(); }
     }
