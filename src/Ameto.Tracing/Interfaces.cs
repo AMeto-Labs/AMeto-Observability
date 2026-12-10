@@ -642,6 +642,20 @@ public sealed class SpanScan
     public required int Limit { get; init; }
 
     /// <summary>
+    /// The most spans of the instant a scan stops at that it keeps beside its <paramref name="limit"/> before
+    /// it cuts that instant (<see cref="SpanScanFloor.InstantCut"/>): the limit again. The one place the
+    /// relation is said; <see cref="MostHandedOver"/> and the scan itself read it here.
+    /// </summary>
+    public static int TiesBeyond(int limit) => limit;
+
+    /// <summary>
+    /// The most spans a scan of <paramref name="limit"/> hands over: its limit, and the spans of the instant
+    /// it stops at kept beside it (<see cref="TiesBeyond"/>). A caller that keeps something for every span
+    /// handed over — a group per span — sizes for this, not for the limit.
+    /// </summary>
+    public static int MostHandedOver(int limit) => (int)Math.Min(int.MaxValue, (long)limit + TiesBeyond(limit));
+
+    /// <summary>
     /// The most spans the scan asks its filter about (<see cref="SpanScanFloor.Examined"/>) before it stops —
     /// at least 1. A span the filter's hints turn away — another service, another status or HTTP status code,
     /// a duration out of its bounds, a child where only roots match — is not asked about and not counted, so

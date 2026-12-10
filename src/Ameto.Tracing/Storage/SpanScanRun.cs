@@ -105,8 +105,8 @@ internal sealed class SpanScanRun
     /// <summary>The spans kept.</summary>
     public int Kept => _top.Count + _ties.Count;
 
-    /// <summary>The most spans kept beside the limit, all of the oldest instant: the limit again.</summary>
-    public int MaxTies => Limit;
+    /// <summary>The most spans kept beside the limit, all of the oldest instant: the limit again (<see cref="SpanScan.TiesBeyond"/>).</summary>
+    public int MaxTies => SpanScan.TiesBeyond(Limit);
 
     /// <summary>
     /// The oldest instant kept, CUT: more of its selected spans were met than fit beside the limit

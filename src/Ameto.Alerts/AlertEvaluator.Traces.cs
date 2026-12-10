@@ -15,7 +15,11 @@ namespace Ameto.Alerts;
 /// </summary>
 public sealed partial class AlertEvaluator
 {
-    /// <summary>The most spans one read of a trace rule takes, newest first: the N of "by the newest N spans".</summary>
+    /// <summary>
+    /// The span limit of one read of a trace rule, newest first. A read that stops inside an instant
+    /// takes up to as many again of it, and past those cuts it (<see cref="SpanScanFloor.InstantCut"/>):
+    /// up to twice this many spans. The N of "by the newest N spans" is the count it took.
+    /// </summary>
     public const int MaxTraceSpans = 10_000;
 
     /// <summary>
@@ -66,13 +70,16 @@ public sealed partial class AlertEvaluator
     /// </summary>
     private static bool LegacyNeedsSpans(AlertRule rule) => rule.TraceMetric == TraceMetricKind.AvgDurationMs;
 
-    /// <summary>The most spans one read takes: <see cref="TraceSpanLimit"/>, as the engine bounds it.</summary>
+    /// <summary>
+    /// The span limit a read asks for: <see cref="TraceSpanLimit"/>, as the engine bounds it. A read cut
+    /// inside an instant takes up to twice it (<see cref="TraceQLExecutor.MostAggregatedSpans"/>).
+    /// </summary>
     private int SpanLimit => Math.Clamp(TraceSpanLimit, 1, TraceQLExecutor.MaxAggregateSpans);
 
     /// <summary>
     /// The scan stopped of itself above the window's start — at its span limit, or at the spans it may
     /// examine or its time (<see cref="SpanAggregation.StopCause"/>): what it read is the window's newest
-    /// matching spans, every one above the point it stopped at.
+    /// matching spans, every one above the point it stopped at — or at it, when it cut that instant.
     /// </summary>
     private static bool StoppedAtLimit(SpanAggregation read) => read.StopCause != SpanScanStop.None;
 
@@ -555,11 +562,13 @@ public sealed partial class AlertEvaluator
             return null;
         }
 
-        // The group limit is the span limit, so no group is dropped: the engine keeps the largest,
-        // and a rule that fires below its threshold has its smallest for its worst. The worst are
-        // picked here (SortWorstFirst), as a log rule picks them from its aggregation's groups.
+        // The group limit is the most spans the read can fold — its span limit, and as many again of
+        // the instant it stops at — so no group is dropped: the engine keeps the largest, and a rule
+        // that fires below its threshold has its smallest for its worst. The worst are picked here
+        // (SortWorstFirst), as a log rule picks them from its aggregation's groups.
         Task<SpanAggregation> Aggregate(CancellationToken token) => TraceQLExecutor.AggregateAsync(
-            traces, predicate, from, to, keys, spanLimit: SpanLimit, groupLimit: SpanLimit, matches: matches, ct: token);
+            traces, predicate, from, to, keys, spanLimit: SpanLimit,
+            groupLimit: TraceQLExecutor.MostAggregatedSpans(SpanLimit), matches: matches, ct: token);
     }
 
     /// <summary>

@@ -894,7 +894,8 @@ public static class TraceQueryEndpointMapper
             //     then applies status/service/duration, so ?status=Error does the same;
             //   * TraceQL asks its scan for limit*10 SELECTED spans and truncates to limit TRACES —
             //     a span-rich trace turns those spans into far fewer traces, and the scan stops on
-            //     its budget and its time as well as on its limit.
+            //     its budget as well as on its limit. It has no soft stop: the stream's deadline
+            //     cancels the scan's token, and the scan throws rather than answer part of a page.
             // Ending there sent `done` — a positive assertion that the list is complete — after
             // 20 of the 2000 error traces the user asked for, which is the exact complaint this
             // feature exists to answer. The honest signal is Capped: the fetch itself says
@@ -906,9 +907,9 @@ public static class TraceQueryEndpointMapper
             // over a month whose only 5xx traces are the OLDEST: the provider merges unfiltered,
             // truncates to the newest 1000 and reports Capped, and the post-filter here then
             // matches NOTHING among them. TraceQL comes back empty too: a filter its hints do not
-            // express — an attribute, an OR — over a busy window can spend the scan's budget, or
-            // its time, before it meets one span the query selects, and the scan says where it
-            // stopped. Ending on `page.Rows.Count == 0` sent
+            // express — an attribute, an OR — over a busy window can spend the scan's budget
+            // before it meets one span the query selects, and the scan says where it stopped.
+            // Ending on `page.Rows.Count == 0` sent
             // `done` with zero rows over a window full of matches, and the page rendered
             // "No traces found" for an incident three weeks back.
             //
@@ -1193,7 +1194,7 @@ public static class TraceQueryEndpointMapper
               + "further than the window's own edge. Narrow the time window (or the filter) to see the rest.",
 
             StreamEnd.TimestampCollision =>
-                "Results are truncated: more traces share the oldest timestamp than one page can carry, "
+                "Results are truncated: more spans or traces share the oldest timestamp than one page can carry, "
               + "and the search cannot page past a millisecond it cannot move off. "
               + "Narrow the time window (or the filter) to see the rest.",
 

@@ -15,6 +15,14 @@ public static partial class TraceQLExecutor
     /// </summary>
     public const int MaxAggregateSpans = 10_000;
 
+    /// <summary>
+    /// The most spans one <see cref="AggregateAsync"/> of <paramref name="spanLimit"/> folds: the span limit
+    /// as the call takes it (1 to <see cref="MaxAggregateSpans"/>), and the spans of the instant its read
+    /// stops at kept beside it (<see cref="SpanScan.MostHandedOver"/>) — up to twice the limit. There are no
+    /// more groups than spans folded, so a group limit of this many drops none.
+    /// </summary>
+    public static int MostAggregatedSpans(int spanLimit) => SpanScan.MostHandedOver(Math.Clamp(spanLimit, 1, MaxAggregateSpans));
+
     /// <summary>The most keys one <see cref="AggregateAsync"/> groups by.</summary>
     public const int MaxAggregateKeys = 4;
 
@@ -57,7 +65,9 @@ public static partial class TraceQLExecutor
     /// no more of them than spans read — and the <paramref name="groupLimit"/> with the most spans are
     /// returned, so a group first met late is not lost to the early ones. A caller that needs the
     /// smallest — the worst groups of a rule that fires below its threshold — passes a group limit no
-    /// smaller than the span limit, which drops none, and picks them itself.</para>
+    /// smaller than the most spans the read can fold, <see cref="MostAggregatedSpans"/> — twice the span
+    /// limit, for a read that stops inside an instant keeps up to as many again of it — which drops none,
+    /// and picks them itself.</para>
     /// </summary>
     /// <param name="groupBy">Up to <see cref="MaxAggregateKeys"/> keys; none for one group of every matching span.</param>
     /// <param name="spanLimit">The most spans selected, from the newest: 1 to <see cref="MaxAggregateSpans"/> (taken into that range).</param>

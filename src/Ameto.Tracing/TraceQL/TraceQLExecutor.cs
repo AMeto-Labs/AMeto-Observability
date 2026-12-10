@@ -70,7 +70,9 @@ public readonly record struct TraceQueryPage(
     /// <summary>
     /// The instant at <see cref="StopFloorNano"/> was cut by the scan (<see cref="SpanScanFloor.InstantCut"/>): more of
     /// its spans were selected than the scan keeps, and the rows of it here are some of its traces, not all. A
-    /// caller paging on asks strictly below it, and says the rest of the instant is not shown.
+    /// caller paging on by nanoseconds asks strictly below it and says the rest of the instant is not shown. One
+    /// paging by milliseconds cannot ask below it without skipping the rest of that millisecond, so it ends
+    /// there: the Traces stream ends with its timestamp-collision words.
     /// </summary>
     public bool InstantCut { get; init; }
 }

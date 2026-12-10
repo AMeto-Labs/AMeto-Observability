@@ -403,6 +403,76 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal("by the newest 10 spans of the window — its last 1 min", reading.ReadNote);
     }
 
+    /// <summary>
+    /// A read cut inside an instant folds up to twice its span limit — the limit, and as many again of
+    /// that instant — so it may meet up to twice as many groups. The group limit the evaluator asks for
+    /// is the most spans the read can fold (TraceQLExecutor.MostAggregatedSpans), and no group it met is
+    /// dropped: a rule split by a key nearly every span has its own finds every group past its threshold.
+    /// </summary>
+    [Fact]
+    public async Task A_read_cut_inside_an_instant_drops_none_of_the_groups_it_met()
+    {
+        var ev = Narrow();   // a span limit of 5: the read keeps 10 of one instant and cuts it
+        long at = (_now.ToUnixTimeMilliseconds() - 60_000) * 1_000_000L;
+        for (int i = 0; i < 30; i++)
+        {
+            ulong id = ++_nextId;
+            Assert.True(_traces.WriteSpan(new SpanIngestItem
+            {
+                TraceId = new TraceId(0, id), SpanId = new SpanId(id), StartTimeUnixNano = at, DurationNanos = 5_000_000L,
+                Name = "GET /pay", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Error,
+                AttributesBytes = Blob([("order", "o-" + i)]),
+            }));
+        }
+        var rule = TraceRule("each", "{ status = error }", AlertMeasureKind.Count, 1, groupBy: [".order"], perGroup: true);
+
+        var reading = await Read(rule, ev);
+
+        // Ten spans read, ten groups of one: each is found, and each past "at least 1".
+        Assert.Equal((true, true, (int?)10), (reading.Partial, reading.Sampled, reading.SpansRead));
+        Assert.Equal((10, 10), (reading.Values.Count, reading.GroupsFound));
+        Assert.All(reading.Values, g => Assert.Equal(1, AlertEvaluator.GroupCheckValue(rule, reading, g.Value)));
+    }
+
+    /// <summary>
+    /// The one group past its threshold, met at the newest instant, is found when the read cuts an older
+    /// one: under a span limit of 5 the read folds ten spans of ten keys, one span each, and a group limit
+    /// of 5 would keep the first five keys — ties by key, ordinal — and drop the last: this one.
+    /// </summary>
+    [Fact]
+    public async Task A_read_cut_inside_an_instant_finds_the_one_group_past_its_threshold()
+    {
+        var ev = Narrow();   // a span limit of 5
+        long at = (_now.ToUnixTimeMilliseconds() - 60_000) * 1_000_000L;
+        // The newest span, of the key that sorts last and the only one that ran long; below it, 30 at
+        // one instant, of which the read keeps nine and cuts the rest.
+        WriteError(at + 1_000_000L, 900_000_000L, "z-slow");
+        for (int i = 0; i < 30; i++) WriteError(at, 5_000_000L, "o-" + (10 + i));
+        var rule = TraceRule("slow", "{ status = error }", AlertMeasureKind.Max, 100, groupBy: [".order"], perGroup: true,
+            cmp: AlertComparator.GreaterThan);
+
+        var reading = await Read(rule, ev);
+
+        Assert.Equal((true, true, (int?)10), (reading.Partial, reading.Sampled, reading.SpansRead));
+        Assert.Equal((10, 10), (reading.Values.Count, reading.GroupsFound));
+        // groupsPast as the preview counts it: the groups whose value, as a check acts on it, is past.
+        string[] past = [.. reading.Values
+            .Where(g => AlertEvaluator.GroupCheckValue(rule, reading, g.Value) is var v && double.IsFinite(v) && v > 100)
+            .Select(g => g.Group.Label)];
+        Assert.Equal(["z-slow"], past);
+
+        void WriteError(long startNanos, long durationNanos, string order)
+        {
+            ulong id = ++_nextId;
+            Assert.True(_traces.WriteSpan(new SpanIngestItem
+            {
+                TraceId = new TraceId(0, id), SpanId = new SpanId(id), StartTimeUnixNano = startNanos, DurationNanos = durationNanos,
+                Name = "GET /pay", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Error,
+                AttributesBytes = Blob([("order", order)]),
+            }));
+        }
+    }
+
     [Fact]
     public async Task A_store_with_a_segment_it_cannot_read_decides_by_the_spans_it_can_and_says_so()
     {
