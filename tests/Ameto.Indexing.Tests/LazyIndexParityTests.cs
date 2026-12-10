@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Ameto.Core;
 using Ameto.Indexing;
+using Ameto.Testing;
 
 namespace Ameto.Indexing.Tests;
 
@@ -368,39 +369,59 @@ public sealed class LazyIndexParityTests
         // compiles the path. A first call takes milliseconds, long enough for the rest of the
         // process to be felt in the window — when counting a LONG list was first done inside
         // it, one run in twelve had 6-8 KB charged to this thread that the count never asked
-        // for (at whichever step it happened to be on, with no collection in between).
+        // for (at whichever step it happened to be on, with no collection in between). Moves like it
+        // were measured under a collection's suspension, some with no collection counted and only
+        // the GC's pause grown (AllocationWindows), so the counts below are read in up to five windows.
         using (var warm = SegmentIndexReader.Load(section, [], []))
             Assert.Equal(Listed, warm.CountAtMost("Provider", "Visa"));
 
-        using var lazy = SegmentIndexReader.Load(section, [], []);
-        Assert.Null(lazy.CountAtMost("NoSuchProperty", "x"));        // the catalog is read here, once
-        long kept = lazy.ApproxManagedBytes;
+        // The FIRST count of a value is what is measured, and a reader counts it first only once:
+        // asked again, it answers from the memo. So each window counts on a reader of its own,
+        // loaded and its catalog read before the first window.
+        var readers = new SegmentIndexReader[AllocationWindows.Most];
+        try
+        {
+            var kept   = new long[readers.Length];
+            var firsts = new int?[readers.Length];
+            for (int r = 0; r < readers.Length; r++)
+            {
+                readers[r] = SegmentIndexReader.Load(section, [], []);
+                Assert.Null(readers[r].CountAtMost("NoSuchProperty", "x"));   // the catalog is read here, once
+                kept[r] = readers[r].ApproxManagedBytes;
+            }
 
-        long a0 = GC.GetAllocatedBytesForCurrentThread();
-        int? counted = lazy.CountAtMost("Provider", "Visa");
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
+            var first = AllocationWindows.Measure(below: 2048,
+                window => firsts[window] = readers[window].CountAtMost("Provider", "Visa"));
 
-        Assert.Equal(Listed, counted);
-        // Decoded, the list is 4 bytes a row: 53 KB. The count is a memo entry — and, the first
-        // time, the tables it and the absent encodings of the value are remembered in.
-        Assert.True(allocated < 2048, $"counting a {Listed}-row bucket allocated {allocated} B");
-        Assert.True(lazy.ApproxManagedBytes - kept < 2048,
-            $"counting a {Listed}-row bucket left {lazy.ApproxManagedBytes - kept} B in the memo");
+            // Decoded, the list is 4 bytes a row: 53 KB. The count is a memo entry — and, the first
+            // time, the tables it and the absent encodings of the value are remembered in.
+            Assert.True(first.Fewest < 2048, $"counting a {Listed}-row bucket allocated in every window: {first}");
+            for (int r = 0; r < first.Count; r++)
+            {
+                Assert.Equal(Listed, firsts[r]);
+                Assert.True(readers[r].ApproxManagedBytes - kept[r] < 2048,
+                    $"counting a {Listed}-row bucket left {readers[r].ApproxManagedBytes - kept[r]} B in the memo");
+            }
 
-        // Asked again it is the memo's, and the memo's answer is free.
-        a0 = GC.GetAllocatedBytesForCurrentThread();
-        counted = lazy.CountAtMost("Provider", "Visa");
-        allocated = GC.GetAllocatedBytesForCurrentThread() - a0;
-        Assert.Equal(Listed, counted);
-        Assert.Equal(0, allocated);
+            // Asked again it is the memo's, and the memo's answer is free.
+            var lazy = readers[0];
+            int? counted = null;
+            var memo = AllocationWindows.Measure(below: 1, _ => counted = lazy.CountAtMost("Provider", "Visa"));
+            Assert.Equal(Listed, counted);
+            Assert.True(memo.Fewest == 0, $"the memo's answer allocated in every window: {memo}");
 
-        // The list is still there for a caller who does want it, and from then on the count is
-        // the list's own length: the number kept in its place is dropped.
-        long counting = lazy.ApproxManagedBytes;
-        Assert.Equal(Listed, lazy.LookupIntersect([("Provider", "Visa")])!.Length);
-        Assert.True(lazy.ApproxManagedBytes - counting >= 4L * Listed - 512,
-            $"the decoded list added {lazy.ApproxManagedBytes - counting} B to the memo");
-        Assert.Equal(Listed, lazy.CountAtMost("Provider", "Visa"));
+            // The list is still there for a caller who does want it, and from then on the count is
+            // the list's own length: the number kept in its place is dropped.
+            long counting = lazy.ApproxManagedBytes;
+            Assert.Equal(Listed, lazy.LookupIntersect([("Provider", "Visa")])!.Length);
+            Assert.True(lazy.ApproxManagedBytes - counting >= 4L * Listed - 512,
+                $"the decoded list added {lazy.ApproxManagedBytes - counting} B to the memo");
+            Assert.Equal(Listed, lazy.CountAtMost("Provider", "Visa"));
+        }
+        finally
+        {
+            foreach (var reader in readers) reader?.Dispose();
+        }
     }
 
     /// <summary>

@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Ameto.Core;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 using Xunit;
 using Xunit.Abstractions;
@@ -213,11 +214,13 @@ public sealed class LiveTailFrameProbe
         Type? stateMachine = Method(owner, method).GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
         if (stateMachine is null || stateMachine.IsValueType) return 0;
 
-        // The first call fills the runtime's allocator cache for the type; the second is the object alone.
+        // The first call fills the runtime's allocator cache for the type; after it, the object alone.
+        // Weighed in up to five windows, at the fewest (AllocationWindows): a collection inside a
+        // window adds kilobytes, which here would be subtracted from the writer's own as async boxes.
+        // An object never weighs nothing, so its windows end only after the fifth.
         RuntimeHelpers.GetUninitializedObject(stateMachine);
-        long b0 = GC.GetAllocatedBytesForCurrentThread();
-        RuntimeHelpers.GetUninitializedObject(stateMachine);
-        return GC.GetAllocatedBytesForCurrentThread() - b0;
+        Type machine = stateMachine;
+        return AllocationWindows.Measure(below: 1, _ => RuntimeHelpers.GetUninitializedObject(machine)).Fewest;
     }
 
     private static async ValueTask DtoPollAsync(SseJsonWriter sse, IAsyncEnumerable<LogEvent> poll)

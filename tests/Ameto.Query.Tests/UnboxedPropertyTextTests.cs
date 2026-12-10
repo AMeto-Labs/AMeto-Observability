@@ -3,6 +3,7 @@ using MessagePack;
 using Ameto.Core;
 using Ameto.Core.Serialization;
 using Ameto.Query.Filtering;
+using Ameto.Testing;
 
 namespace Ameto.Query.Tests;
 
@@ -297,12 +298,11 @@ public sealed class UnboxedPropertyTextTests
 
         for (int i = 0; i < 100; i++) filter.Matches(ev);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++) filter.Matches(ev);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var evaluating = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) filter.Matches(ev); });
 
         Assert.False(ev.PropertiesMaterialised);
-        Assert.True(bytes == 0, $"expected zero allocation over 1000 evaluations, saw {bytes} B");
+        Assert.True(evaluating.Fewest == 0, $"expected zero allocation over 1000 evaluations, saw {evaluating}");
     }
 
     [Fact]
@@ -362,11 +362,10 @@ public sealed class UnboxedPropertyTextTests
 
         for (int i = 0; i < 100; i++) filter.Matches(ev);   // warm up, and prove the map stays raw
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++) filter.Matches(ev);
-        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var evaluating = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) filter.Matches(ev); });
 
         Assert.False(ev.PropertiesMaterialised);
-        Assert.True(bytes == 0, $"expected zero allocation over 1000 evaluations, saw {bytes} B");
+        Assert.True(evaluating.Fewest == 0, $"expected zero allocation over 1000 evaluations, saw {evaluating}");
     }
 }

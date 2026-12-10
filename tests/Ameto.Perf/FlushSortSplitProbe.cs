@@ -44,6 +44,23 @@ public sealed class FlushSortSplitProbe
         // of the process, so it stops being counted while still being RETAINED, per core, for as
         // long as the pool holds it. An arrival-ordered tier takes the identity path and must
         // therefore rent nothing: its cost is the caller's int[] order and not a byte more.
+        //
+        // ONE WINDOW, WITH A COLLECTION JUST BEFORE IT. This window cannot be read again. After it
+        // the pool is warm, so a sort key rented on the identity path would show in no later window,
+        // and the fewest of several (AllocationWindows) would hide it. A collection's suspension
+        // inside a window moves this thread's count by what is left of its allocation quantum: up to
+        // 8 KB, twice the room the bound leaves. Right after a collection nothing is left. The
+        // identity path makes no small allocation that would take another quantum: its one
+        // allocation is the order, on the large object heap. Measured on windows of this shape (an
+        // int[200 000] and 4 ms, nothing small) beside ten allocating threads and a collection every
+        // 20-100 ms:
+        //   - with GC.Collect(0) just before them, none of 3 000 moved, though 2 122 had a
+        //     suspension in them;
+        //   - without it, 379 moved, by 6 192-8 112 B;
+        //   - with a 64 B allocation in each window, 854 of 3 000 moved even after the collection.
+        // So the identity path must stay free of small allocations, or this window can move again.
+        // A gen0 collection, because the array pool is trimmed after a gen2 one.
+        GC.Collect(0);
         long coldBefore = GC.GetAllocatedBytesForCurrentThread();
         int[] coldOrder = SegmentWriter.ComputeSortOrder(arrived);
         long coldAlloc  = GC.GetAllocatedBytesForCurrentThread() - coldBefore;

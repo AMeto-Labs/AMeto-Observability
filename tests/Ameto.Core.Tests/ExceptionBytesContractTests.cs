@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Ameto.Core;
+using Ameto.Testing;
 using MessagePack;
 using Xunit;
 using static Ameto.Testing.ExceptionShapes;
@@ -77,9 +78,9 @@ public sealed class ExceptionBytesContractTests
     {
         byte[] bytes = Payloads["canonical"];
         for (int i = 0; i < 100; i++) ExceptionInfo.Validate(bytes);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1_000; i++) ExceptionInfo.Validate(bytes);
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        // Read in up to five windows, the fewest held to nothing (AllocationWindows).
+        var validating = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) ExceptionInfo.Validate(bytes); });
+        Assert.True(validating.Fewest == 0, $"1 000 validations allocated on the heap in every window: {validating}");
     }
 
     // ── ReadField: what a filter reads per row ─────────────────────────────

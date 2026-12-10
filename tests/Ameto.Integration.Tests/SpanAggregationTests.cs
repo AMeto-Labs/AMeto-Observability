@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using MessagePack;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.TraceQL;
@@ -309,22 +310,31 @@ public sealed class SpanAggregationTests
         var keys = new[] { SpanGroupKey.Parse("service"), SpanGroupKey.Parse(".route") };
         var predicate = TraceQLParser.Parse("{ .route != \"/none\" }");
 
-        AllocatedBy(few, predicate, keys);   // warm: the code paths jitted, the pools filled
-        long a = AllocatedBy(few,  predicate, keys);
-        long b = AllocatedBy(many, predicate, keys);
+        AllocatedBy(few, predicate, keys, below: 1);   // warm: the code paths jitted, the pools filled
 
-        Assert.True(b - a < 4_096, $"1 000 spans allocated {a:N0} bytes, 10 000 spans {b:N0}: {b - a:N0} more for 9 000 more spans");
+        // Both sides read in up to five windows (AllocationWindows), each at its fewest. The 1 000
+        // spans are the baseline: their windows end only at one that reads nothing. The 10 000 end
+        // at the first under the bound.
+        var a = AllocatedBy(few,  predicate, keys, below: 1);
+        var b = AllocatedBy(many, predicate, keys, below: a.Fewest + 4_096);
+
+        Assert.True(b.Fewest - a.Fewest < 4_096,
+            $"1 000 spans allocated {a.Fewest:N0} bytes, 10 000 spans {b.Fewest:N0}: {b.Fewest - a.Fewest:N0} more for 9 000 more spans " +
+            $"(the windows: {a}; {b})");
     }
 
-    private static long AllocatedBy(SpanRecord[] spans, SpanPredicate predicate, SpanGroupKey[] keys)
+    private static AllocationReadings AllocatedBy(SpanRecord[] spans, SpanPredicate predicate, SpanGroupKey[] keys, long below)
     {
         var provider = new ListProvider(spans);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        var task = TraceQLExecutor.AggregateAsync(provider, predicate, From, To, keys, TraceQLExecutor.MaxAggregateSpans, 100, CancellationToken.None);
-        long after = GC.GetAllocatedBytesForCurrentThread();
-        Assert.True(task.IsCompletedSuccessfully);   // the provider yields synchronously: the whole read ran on this thread
-        Assert.Equal(spans.Length, task.GetAwaiter().GetResult().SpansMatched);
-        return after - before;
+        var tasks = new Task<SpanAggregation>[AllocationWindows.Most];
+        var readings = AllocationWindows.Measure(below, window =>
+            tasks[window] = TraceQLExecutor.AggregateAsync(provider, predicate, From, To, keys, TraceQLExecutor.MaxAggregateSpans, 100, CancellationToken.None));
+        for (int window = 0; window < readings.Count; window++)
+        {
+            Assert.True(tasks[window].IsCompletedSuccessfully);   // the provider yields synchronously: the whole read ran on this thread
+            Assert.Equal(spans.Length, tasks[window].GetAwaiter().GetResult().SpansMatched);
+        }
+        return readings;
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────────
