@@ -526,10 +526,8 @@ next part of the store it would read, and a stored file, or a block of recent sp
 holds the spans of every service written with it, so that instant can be the start of a span of
 any of them. A file that could not be read just then holds a page at its newest span, whatever its
 service. Such an instant is never a value of the span, and the rows an answer shows never show
-one. A filter that asks for a
-service the profile does not see
-(`{ service = "other" }`) selects nothing, and is answered so at once, as for a service that does
-not exist.
+one. A filter that asks for a service the profile does not see (`{ service = "other" }`) selects
+nothing, and is answered so at once, as for a service that does not exist.
 
 With tracing switched off on the server (`Ameto:Tracing:Enabled: false`) no trace tool is offered
 to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`.

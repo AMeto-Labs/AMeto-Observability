@@ -129,12 +129,14 @@ internal static class TraceGuard
     /// <summary>
     /// The predicate that runs: the service the call named, the profile's scope — its services, or,
     /// for a profile that sees every service, everything but the AI's own audit trail — and the
-    /// judged filter, one chain of <c>&amp;&amp;</c> in that order. The engine takes its search hint
-    /// from the first <c>service =</c> of the chain, so the hint is the call's own service or the
-    /// scope's (a profile of one service is read through that service's index by construction), and
-    /// never one the filter names: <c>{ service = "B" }</c> first would have the engine scan B for a
-    /// profile that does not see it, and B's spans would decide how long the search took and where
-    /// its cursor stopped.
+    /// judged filter, one chain of <c>&amp;&amp;</c> in that order. The engine's scan reads the
+    /// services the whole chain can select, in any order (Д1, <c>SpanServiceScope</c>): the call's
+    /// service, else the profile's, fewer when the filter names one, and never a service the profile
+    /// does not see. The order is for a provider without a scan of its own, which asks its search by
+    /// the first <c>service =</c> of the chain (<c>SpanScanOverSearch</c>): the call's own service or
+    /// the scope's, never one the filter names — <c>{ service = "B" }</c> first would have it read
+    /// B's spans for a profile that does not see B, and B's spans would decide how long the search
+    /// took and where its cursor stopped.
     /// </summary>
     public static SpanPredicate Compose(SpanPredicate filter, McpProfile profile, string? service)
     {
@@ -146,9 +148,11 @@ internal static class TraceGuard
     /// <summary>
     /// True when the <c>&amp;&amp;</c> chain of <paramref name="predicate"/> asks for
     /// <c>service = X</c> with X a service the profile does not see. The scope is a link of the same
-    /// chain, so no span meets both, and the engine is not asked at all: for a profile of several
-    /// services the scope is an <c>||</c>, which gives no hint, and the engine would take X as its
-    /// hint and scan X's spans. Service names compare without regard to case, here as in the engine.
+    /// chain, so no span meets both, and the engine is not asked at all: its scan would read nothing
+    /// (Д1: no service can be selected), and the answer says so without it. A provider without a scan
+    /// of its own would read X's spans for a profile of several services, whose scope is an
+    /// <c>||</c> that names none to read by. Service names compare without regard to case, here as in
+    /// the engine.
     /// </summary>
     public static bool AsksForAnUnseenService(SpanPredicate predicate, McpProfile profile) => predicate switch
     {
