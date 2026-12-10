@@ -936,7 +936,7 @@ asked only about the spans the profile sees.
   for a rule on `@name` for traces.
 - **A span's duration and status can be asked about freely**, and so can an attribute no rule
   names: in Standard mode `{ .note > "4" }` orders a value the detectors would hide in the answer,
-  as a filter of logs can.
+  and `{ .note =~ "4.*" }` matches it, as a filter of logs can.
 - **A hidden HTTP status can be guessed at**, as any hidden value can: `= 500`, `= 502` — an
   equality is one yes or no.
 
