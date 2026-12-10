@@ -303,11 +303,18 @@ public sealed class TraceStreamEncodingTests : IClassFixture<AmetoWebAppFactory>
         int thread = Environment.CurrentManagedThreadId;
 
         for (int i = 0; i < Warmup; i++) await sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None);
-        long wire   = sink.Written;
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Rows; i++) await sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None);
-        long oldFrames = GC.GetAllocatedBytesForCurrentThread() - before;
-        long oldWire   = (sink.Written - wire) / Rows;
+        // The base is the fewest of five windows (AllocationWindows): a bound of 0 lets no window
+        // end the reading early. A move of this thread's count in the base would loosen the gate
+        // below by as much, so the gate rests on the fewest. The writes complete inline (Inline),
+        // so all of a window is this thread's.
+        long wire = sink.Written;
+        var old = AllocationWindows.Measure(below: 0, _ =>
+        {
+            for (int i = 0; i < Rows; i++)
+                Inline(sse.WriteEventAsync(row, TraceStreamJson.Default.TraceRowDto, CancellationToken.None));
+        });
+        long oldFrames = old.Fewest;
+        long oldWire   = (sink.Written - wire) / (Rows * old.Count);
 
         for (int i = 0; i < Warmup; i++) await rowJson.WriteAsync(sse, row, CancellationToken.None);
         // Read in up to five windows, the fewest held to the bound (AllocationWindows). The frames
@@ -324,7 +331,7 @@ public sealed class TraceStreamEncodingTests : IClassFixture<AmetoWebAppFactory>
         long newWire   = (sink.Written - wire) / (Rows * frames.Count);
 
         Assert.True(thread == Environment.CurrentManagedThreadId, "a write hopped threads — the counter no longer covers it");
-        _out.WriteLine($"{Rows:N0} row frames: default encoder (before) {oldFrames:N0} B allocated, {oldWire:N0} B per frame; "
+        _out.WriteLine($"{Rows:N0} row frames: default encoder (before) {old} allocated, {oldWire:N0} B per frame; "
                      + $"host encoder {frames} allocated, {newWire:N0} B per frame");
         Assert.True(newFrames - oldFrames < Rows * 24,
             $"{Rows:N0} row frames in the host encoding allocated {frames} against {oldFrames:N0} B for the "

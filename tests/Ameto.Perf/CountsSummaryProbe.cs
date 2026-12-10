@@ -226,11 +226,21 @@ public sealed class CountsSummaryProbe
         return hot;
     }
 
-    /// <summary>Best of <paramref name="runs"/>, allocations on THIS thread: the writer runs on the caller's.</summary>
+    /// <summary>
+    /// The fastest of <paramref name="runs"/> and the fewest bytes of them, allocations on THIS
+    /// thread: the writer runs on the caller's.
+    ///
+    /// <para>THE FEWEST BYTES, NOT THE FASTEST RUN'S, as <c>AllocationWindows</c> reads them
+    /// (#200). Under high memory load a gen2 collection makes the shared array pool drop the
+    /// arrays it keeps for this thread, and the run after it rents them anew: 200 776 B more on
+    /// the side with the summary, where the bound leaves ~239 KB above the summary's own
+    /// 22 728 B. That run can be the fastest, and was in two of six, and its bytes were then the
+    /// reading. The run after it rents from the pool again.</para>
+    /// </summary>
     private static (double Ms, long Bytes) MeasureOnThread(int runs, Action run)
     {
-        double best = double.MaxValue;
-        long bytes  = 0;
+        double best  = double.MaxValue;
+        long   bytes = long.MaxValue;
         for (int r = 0; r < runs; r++)
         {
             long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -238,7 +248,8 @@ public sealed class CountsSummaryProbe
             run();
             sw.Stop();
             long b1 = GC.GetAllocatedBytesForCurrentThread();
-            if (sw.Elapsed.TotalMilliseconds < best) { best = sw.Elapsed.TotalMilliseconds; bytes = b1 - b0; }
+            best  = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+            bytes = Math.Min(bytes, b1 - b0);
         }
         return (best, bytes);
     }

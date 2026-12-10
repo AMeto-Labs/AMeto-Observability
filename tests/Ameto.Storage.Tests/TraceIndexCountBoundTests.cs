@@ -289,7 +289,7 @@ public sealed class TraceIndexCountBoundTests : IDisposable
         // THE BUDGET IS MEASURED, NOT WRITTEN DOWN, and that is the whole point of these three
         // lines. A fixed megabyte constant here was calibrated on an optimised build and went red
         // in Debug — which is what `dotnet test` builds by default, so CI and every reviewer saw
-        // it fail: the same walk costs about 16 extra bytes per offset under <Optimize>false</
+        // it fail: the walk then cost about 16 extra bytes per offset under <Optimize>false</
         // Optimize>, from the span slice in the offset loop. That is a property of the compiler,
         // not of the bound under test, so the assertion cannot be phrased in absolute bytes.
         //
@@ -303,7 +303,10 @@ public sealed class TraceIndexCountBoundTests : IDisposable
         // against the bytes left in the block cannot over-reserve: sixteen million declared
         // offsets means sixty-four megabytes of offsets really are in the file, so the list fills
         // either way. Capping the capacity only replaces one right-sized array with a doubling
-        // chain — measured on this fixture, 32 MB of intermediate arrays turned 48 MB into 69 MB.
+        // chain — measured on this fixture when it was tried, 32 MB of intermediate arrays turned
+        // 48 MB into 69 MB. These figures, and the 16 bytes above, are of the walk of that day:
+        // this lookup allocates ~33 MB now in Debug (32 985 760-33 044 192 B, #198), the raw
+        // block, a uint per offset and about 1 MB.
         // The residual the clamp was reaching for (a legal 64 MB index costing ~400 MB, eight ways
         // in GetTraceAsync's fan-out) is the size of MaxBlockBytes, not of this line.
         long honest    = raw.Length + 4L * Offsets;

@@ -13,12 +13,15 @@ using Xunit.Abstractions;
 
 namespace Ameto.Perf;
 
-// xUnit1031 (blocking task operations) is off for this probe deliberately. Every figure below
-// comes from GC.GetAllocatedBytesForCurrentThread, which is per-THREAD: the work being weighed has
-// to run on the test's own thread, so an async test method — whose continuations may resume on
-// another thread-pool thread — would report whatever else that thread had allocated. These waits
-// are on CPU-bound work with no synchronization context, so the deadlock the rule guards does not
-// exist here; what it would cost is the measurement.
+// xUnit1031 (blocking task operations) is off for this probe deliberately: it waits for each call
+// where it makes it. These waits are on CPU-bound work with no synchronization context, so the
+// deadlock the rule guards does not exist here.
+//
+// Every figure below is PROCESS-WIDE, GC.GetTotalAllocatedBytes(precise: true), read by Measure
+// after a full collection, and not per thread: the header scan runs in a Parallel.For across
+// segments, on pool threads, where a per-thread counter sees none of it. A process-wide counter
+// also counts any other thread's allocations, and no other test runs beside this probe: the Perf
+// assembly turns test parallelization off.
 #pragma warning disable xUnit1031
 
 /// <summary>

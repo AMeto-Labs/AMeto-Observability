@@ -47,7 +47,9 @@ namespace Ameto.Testing;
 ///   threads allocating flat out and a gen0 collection every 5–50 ms, 2 128 had a collection in
 ///   them, one as many as 1 464. None grew by more than 8 216 B but those that allocated more
 ///   (arrays rented anew, powers of two in size, or a larger thread snapshot) or had a gen2
-///   collection in them, which trims the shared array pool.</item>
+///   collection in them, which trims the pools (#200): IndexBuildPool keeps at each one only as
+///   many arrays as were out at once since the one before, and under high memory load the shared
+///   array pool drops the arrays it keeps for each thread.</item>
 /// </list>
 /// <para>Nothing else ran on the thread. One run kept an in-process listener on the runtime's
 /// events. It saw no JIT, type load, lock contention, exception or ArrayPool event of the thread
