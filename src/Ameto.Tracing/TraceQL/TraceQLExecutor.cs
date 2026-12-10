@@ -52,6 +52,13 @@ public sealed class SearchHints
     public short?           HttpStatusCode   { get; set; }
     /// <summary>Necessary attribute conditions (AND-chain only) — drive per-block bloom skip.</summary>
     public List<AttrHint>?  AttrHints        { get; set; }
+
+    /// <summary>
+    /// Only root spans can match (<c>nestedSetParent &lt; 0</c> in the AND-chain): the scan steps over
+    /// every other span by its parent id, before its name and service are read, and its limit is
+    /// spent on roots alone.
+    /// </summary>
+    public bool             RootOnly         { get; set; }
 }
 
 /// <summary>
@@ -147,6 +154,21 @@ public static partial class TraceQLExecutor
             case AttributePresencePredicate presence when presence.Present:
                 (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(presence.Key, null));
                 break;
+
+            // A ROOT TEST IN THE AND-CHAIN: no span with a parent can match, so the scan need not
+            // hand one over. The other half — `nestedSetParent >= 0` — is no hint: almost every span
+            // has a parent, and the scan has nothing cheaper to skip by.
+            case RootSpanPredicate { Root: true }:
+                h.RootOnly = true;
+                break;
+
+            // A regular expression on an attribute answers unknown — never true — where the key is
+            // absent, under =~ and !~ alike, so it requires the key as every attribute comparison
+            // does. Only the key: what a pattern matches cannot be looked up in a bloom of values.
+            // On the name or the service it gives nothing — a pattern is no service to look up.
+            case RegexPredicate { Target: RegexTarget.Attribute } regex:
+                (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(regex.Key!, null));
+                break;
         }
     }
 
@@ -240,6 +262,7 @@ public static partial class TraceQLExecutor
             httpStatusCode   : hints.HttpStatusCode,
             limit            : spanLimit,
             attrHints        : hints.AttrHints,
+            rootOnly         : hints.RootOnly,
             scanFloor        : scanFloor,
             ct               : ct))
             spans.Add(s);

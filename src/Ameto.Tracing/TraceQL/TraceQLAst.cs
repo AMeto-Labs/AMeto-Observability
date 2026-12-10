@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Ameto.Tracing.TraceQL;
 
 public enum TraceQLOp { Eq, Neq, Lt, Lte, Gt, Gte }
@@ -545,4 +547,263 @@ public sealed class HttpStatusPresencePredicate(bool present) : SpanPredicate
     public readonly bool Present = present;
 
     public override bool? Evaluate(SpanRecord s) => (s.HttpStatusCode != 0) == Present;
+}
+
+/// <summary>
+/// The root test: <c>{ nestedSetParent &lt; 0 }</c> for a root span, <c>{ nestedSetParent &gt;= 0 }</c>
+/// for any other — the spelling Grafana's Traces Drilldown and Tempo's own benchmarks use for "root
+/// spans" (Tempo's root is the span whose nested-set parent is -1). This store keeps no nested-set
+/// numbering, so the parser takes only the comparisons that say one of these two things.
+///
+/// <para>A ROOT IS A SPAN WITH NO PARENT: <see cref="SpanRecord.ParentSpanId"/> empty — written as nil
+/// by a v3 segment and as eight zero bytes by a v2 one, both read back empty, as the trace list reads
+/// them. A trace has one root, so a count of the spans this selects is a count of traces, placed by
+/// their roots' start; a trace whose root never arrived is not among them.</para>
+///
+/// <para>NEVER UNKNOWN: every span either has a parent or has not. It reads only the span's own
+/// parent id, so a guard may allow it where it allows the other intrinsics.</para>
+/// </summary>
+public sealed class RootSpanPredicate(bool root) : SpanPredicate
+{
+    /// <summary>True for a root span (<c>nestedSetParent &lt; 0</c>), false for any other (<c>&gt;= 0</c>).</summary>
+    public readonly bool Root = root;
+
+    public override bool? Evaluate(SpanRecord s) => s.ParentSpanId.IsEmpty == Root;
+}
+
+/// <summary>What a <see cref="RegexPredicate"/> compares: the span's name, its service, or an attribute.</summary>
+public enum RegexTarget { Name, Service, Attribute }
+
+/// <summary>
+/// <c>=~</c> and <c>!~</c> with a regular expression: <c>{ name =~ ".*checkout.*" }</c>.
+///
+/// <para><b>ANCHORED AT BOTH ENDS</b>, as Tempo's are: <c>=~ "ab"</c> finds "ab" and not "xaby", and
+/// "contains" is written <c>".*ab.*"</c>. Anchored by <c>\A</c> and <c>\z</c>, not <c>^</c> and
+/// <c>$</c>: <c>$</c> also matches before a last line break, so <c>^ab$</c> finds "ab\n".</para>
+///
+/// <para><b>CASE IS IGNORED</b>, as every string comparison of this TraceQL ignores it (Tempo's
+/// regular expressions do not, and the TraceQL reference says so) — by the rules of .NET's regular
+/// expressions, which for a few letters differ from <c>=</c>'s: the Kelvin and Angstrom signs match
+/// k and å and ẞ matches ß, where <c>=</c> keeps them apart, while final sigma and the micro sign do
+/// not match σ and μ, which <c>=</c> folds together. A pattern with no metacharacter never gets
+/// here: the parser compares it as <c>=</c> does, so it answers exactly as <c>=~</c> answered
+/// before it was a regular expression.</para>
+///
+/// <para><b>LINEAR TIME</b>: built with <see cref="RegexOptions.NonBacktracking"/>, so no pattern and
+/// no value make a match backtrack — <c>(a+)+b</c> on a hundred thousand a's answers at once. The
+/// price is what that engine does not have — lookarounds, backreferences, atomic groups,
+/// conditionals, <c>\G</c> — refused, as RE2, Tempo's engine, refuses them.</para>
+///
+/// <para><b>AND A CLOCK ON EVERY MATCH</b>, because linear is not cheap. The engine builds its
+/// automaton as it reads, and a counted repetition inside another one makes the first steps of that
+/// costly: measured, <c>(\w{0,99}){10}x</c> took 6 to 13 seconds on its first value, whatever the
+/// value's length, and <c>(.{0,30}){30}x</c> 3 to 5 — from a pattern of a dozen characters, on every
+/// query, since each query builds its own. Past the automaton's state cap a match walks every
+/// state at every character: <c>.*a.{0,800}b.*</c> took 57 ms on a 10 KB value and 0.7 s on a
+/// 100 KB one, per span. So a match that runs past <see cref="MatchTimeout"/> ends the query with a
+/// <see cref="TraceQLException"/> that names the pattern — not an unknown: a span answered unknown
+/// after its clock ran out would leave the next span to run it out again, and the query would
+/// still take all night. The clock stops the first-value build too (measured: 200 ms, not 13 s).
+/// Ordinary patterns are thousands of times inside it: a scan of 100 KB costs a fraction of a
+/// millisecond.</para>
+///
+/// <para><b>THREE-VALUED, as every comparison</b> (#74): an attribute the span does not carry, or
+/// carries with a value nothing can compare (an array, a map, nil), answers unknown to <c>=~</c>
+/// AND to <c>!~</c>, so <c>{ .tenant !~ "a.*" }</c> does not select a span without a tenant. A
+/// number or a boolean is matched by the text <c>=</c> compares a quoted string with: the number's
+/// invariant text (#86), "True" or "False".</para>
+///
+/// <para><b>NOTHING ALLOCATED PER SPAN</b>: the name and the service are matched as they are, an
+/// attribute's UTF-8 decoded into the stack (a pooled buffer past 256 bytes) and a number formatted
+/// there, as <see cref="AttributePredicate"/> does; the expression's state is built once per query.</para>
+///
+/// <para><b>NOT FOR THE MCP GUARD BY DEFAULT</b>: over a hidden or tokenised value a regular
+/// expression is an oracle — the value is found a few questions at a time. The node carries its
+/// target and key in the open, so that a rule for it can be written.</para>
+/// </summary>
+public sealed class RegexPredicate : SpanPredicate
+{
+    /// <summary>
+    /// The longest pattern taken, in characters. Far past any filter a person writes, and short enough
+    /// that its nesting — at most half of it — stays shallow for the parser and the automaton.
+    /// </summary>
+    public const int MaxPatternChars = 1024;
+
+    /// <summary>
+    /// How long one match may run — one name, one service, one attribute's value — before the query
+    /// is ended with a <see cref="TraceQLException"/>. A wall clock: a GC pause inside a match counts.
+    /// </summary>
+    public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
+
+    private const RegexOptions Options =
+        RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+
+    public readonly RegexTarget Target;
+
+    /// <summary>The attribute's key for <see cref="RegexTarget.Attribute"/>; null for the name and the service.</summary>
+    public readonly string? Key;
+
+    /// <summary>The pattern as written between the quotes, its backslashes its own.</summary>
+    public readonly string Pattern;
+
+    /// <summary>True for <c>!~</c>.</summary>
+    public readonly bool Negated;
+
+    private readonly Regex   _regex;
+    private readonly byte[]? _keyUtf8;
+
+    /// <exception cref="TraceQLException">The pattern is not one this TraceQL runs — and nothing else:
+    /// the alerts parse a saved filter on every check and catch only this.</exception>
+    public RegexPredicate(RegexTarget target, string? key, string pattern, bool negated)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        if (target == RegexTarget.Attribute) ArgumentNullException.ThrowIfNull(key);
+
+        Target   = target;
+        Key      = target == RegexTarget.Attribute ? key : null;
+        Pattern  = pattern;
+        Negated  = negated;
+        _regex   = Compile(pattern);
+        _keyUtf8 = Key is null ? null : System.Text.Encoding.UTF8.GetBytes(Key);
+    }
+
+    /// <summary>The attribute's key as UTF-8, once per query; see <see cref="AttributePredicate.KeyUtf8"/>.</summary>
+    internal byte[]? KeyUtf8 => _keyUtf8;
+
+    /// <summary>Test hook: the expression the pattern became.</summary>
+    internal Regex RegexForTest => _regex;
+
+    /// <summary>
+    /// The anchored, case-blind, linear-time expression of <paramref name="pattern"/>, or a
+    /// <see cref="TraceQLException"/> saying why there is none.
+    /// </summary>
+    private static Regex Compile(string pattern)
+    {
+        if (pattern.Length > MaxPatternChars)
+            throw new TraceQLException(
+                $"The regular expression is {pattern.Length} characters long; the limit is {MaxPatternChars}");
+
+        // THE PATTERN ALONE FIRST. Wrapped unread, a ')' it does not open — "a)|(b" — closes the
+        // anchoring group, and "\A(?:a)|(b)\z" is a valid expression that asks another question:
+        // each end unanchored. Read alone, the pattern is refused. The interpreter's parse: no
+        // automaton is built for it.
+        try { _ = new Regex(pattern, RegexOptions.CultureInvariant); }
+        catch (ArgumentException ex)   // RegexParseException, which names the offset
+        {
+            throw new TraceQLException($"\"{pattern}\" is not a regular expression: {ex.Message}");
+        }
+
+        try { return new Regex(@"\A(?:" + pattern + @")\z", Options, MatchTimeout); }
+        catch (NotSupportedException ex)
+        {
+            throw new TraceQLException(
+                $"\"{pattern}\" needs what a linear-time regular expression does not have — a lookaround, a "
+              + $"backreference, an atomic group, a conditional, \\G — or repeats more than one can hold: {ex.Message}");
+        }
+        catch (ArgumentException ex)
+        {
+            // Read alone it parsed, so its parentheses close: what is left is a '#' comment under
+            // (?x), which runs to the end of the pattern and takes the anchoring group's close along.
+            throw new TraceQLException(
+                $"\"{pattern}\" does not end where it is written — a '#' comment under (?x) runs to its end: {ex.Message}");
+        }
+    }
+
+    /// <summary>The answer for one text: matched, flipped for <c>!~</c> — or the query ended, past <see cref="MatchTimeout"/>.</summary>
+    private bool Answer(ReadOnlySpan<char> text)
+    {
+        try { return _regex.IsMatch(text) != Negated; }
+        catch (RegexMatchTimeoutException) { throw TooSlow(text.Length); }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private TraceQLException TooSlow(int chars) => new(
+        $"The regular expression \"{Pattern}\" ran longer than {MatchTimeout.TotalMilliseconds:0} ms on one value of "
+      + $"{chars} characters, and the query was stopped. A counted repetition inside another one — (.{{0,30}}){{30}} — "
+      + "or a long one after .* makes a pattern slow; write it without them");
+
+    public override bool? Evaluate(SpanRecord s)
+    {
+        switch (Target)
+        {
+            case RegexTarget.Name:    return Answer(s.Name);
+            case RegexTarget.Service: return Answer(s.ServiceName);
+        }
+
+        var blob = s.AttributesBytes;
+        if (!blob.IsEmpty)
+            return SpanAttributeBlob.TryFind(blob, _keyUtf8!, out var v) ? Match(in v) : null;
+
+        if (s.Attributes is null) return null;
+        s.Attributes.TryGetValue(Key!, out var raw);
+        return Match(raw);
+    }
+
+    /// <summary>
+    /// An attribute's value, as the blob walk found it: unknown for the kinds
+    /// <see cref="AttributePredicate.CompareAttr(in SpanAttrValue, TraceQLOp, in TraceQLValue)"/> calls
+    /// unknown, otherwise the match of the text a quoted string is compared with.
+    /// </summary>
+    internal bool? Match(in SpanAttrValue v)
+    {
+        if (v.Kind is SpanAttrKind.Missing or SpanAttrKind.Null or SpanAttrKind.Other) return null;
+
+        // UTF-8 never decodes to more chars than it has bytes, so the byte length is the bound.
+        Span<char> stack = stackalloc char[256];
+
+        if (v.Kind == SpanAttrKind.Utf8String)
+        {
+            var utf8 = v.Utf8.Span;
+            char[]? rented = utf8.Length > stack.Length
+                ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length)
+                : null;
+            try
+            {
+                Span<char> buf = rented is null ? stack : rented.AsSpan();
+                int n = System.Text.Encoding.UTF8.GetChars(utf8, buf);
+                return Answer(buf[..n]);
+            }
+            finally
+            {
+                if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        if (v.Kind == SpanAttrKind.Boolean)
+            return Answer(v.Boolean ? bool.TrueString : bool.FalseString);
+
+        // The INVARIANT text (#86), the one = compares a quoted string with and the block bloom hashes.
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        bool ok = v.Kind == SpanAttrKind.Integer
+            ? v.Integer.TryFormat(stack, out int len, default, inv)
+            : v.Float.TryFormat(stack, out len, default, inv);
+        if (!ok)
+            return Answer(v.Kind == SpanAttrKind.Integer ? v.Integer.ToString(inv) : v.Float.ToString(inv));
+        return Answer(stack[..len]);
+    }
+
+    /// <summary>
+    /// The dictionary path, asked as a flush will store the value — the same mapping
+    /// <see cref="AttributePredicate.CompareAttr(object?, TraceQLOp, in TraceQLValue)"/> makes, so a hot
+    /// span and the same span read back from a segment get one answer.
+    /// </summary>
+    internal bool? Match(object? raw)
+    {
+        if (raw is null) return null;
+
+        SpanAttrValue v = default;
+        switch (raw)
+        {
+            case string text: return Answer(text);
+            case bool b:      v.Kind = SpanAttrKind.Boolean; v.Boolean = b;  break;
+            case long l:      v.Kind = SpanAttrKind.Integer; v.Integer = l;  break;
+            case int n:       v.Kind = SpanAttrKind.Integer; v.Integer = n;  break;
+            case short sh:    v.Kind = SpanAttrKind.Integer; v.Integer = sh; break;
+            case byte by:     v.Kind = SpanAttrKind.Integer; v.Integer = by; break;
+            case double d:    v.Kind = SpanAttrKind.Float;   v.Float   = d;  break;
+            case float f:     v.Kind = SpanAttrKind.Float;   v.Float   = f;  break;
+            default:          return Answer(SpanAttributeBlob.InvariantText(raw));
+        }
+        return Match(in v);
+    }
 }

@@ -214,7 +214,16 @@ public static class TraceQueryEndpointMapper
             int limit = Math.Clamp(req.Limit, 1, 1000);
 
             var provider = ctx.RequestServices.GetRequiredService<ITraceProvider>();
-            var page     = await TraceQLExecutor.ExecuteAsync(provider, predicate, from, to, limit, ctx.RequestAborted);
+            TraceQueryPage page;
+            try { page = await TraceQLExecutor.ExecuteAsync(provider, predicate, from, to, limit, ctx.RequestAborted); }
+            catch (TraceQLException ex)
+            {
+                // A query that parsed and could not be run to the end: a regular expression past its
+                // clock (RegexPredicate.MatchTimeout). The query's fault, said as the parse errors are.
+                ctx.Response.StatusCode = 400;
+                await ctx.Response.WriteAsync($"TraceQL error: {ex.Message}");
+                return;
+            }
             if (TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
             await ctx.Response.WriteAsJsonAsync(page.Rows);
         });
@@ -261,6 +270,12 @@ public static class TraceQueryEndpointMapper
                 await FinishStreamAsync(sse, end, ctx);
             }
             catch (OperationCanceledException) { /* client disconnected */ }
+            catch (TraceQLException ex)
+            {
+                // The query's own fault, met while it ran — a regular expression past its clock: its
+                // words name the pattern and nothing of the store, so they go to the page as they are.
+                await SafeErrorAsync(sse, $"TraceQL error: {ex.Message}", ctx);
+            }
             catch (Exception ex)
             {
                 loggerFactory.CreateLogger(TraceStreamLogCategory)

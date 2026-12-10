@@ -1,0 +1,578 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Ameto.Testing;
+using Ameto.Tracing;
+using Ameto.Tracing.TraceQL;
+using Xunit.Abstractions;
+
+namespace Ameto.Storage.Tests;
+
+/// <summary>
+/// THE ROOT TEST AND THE REGULAR EXPRESSIONS (Д4.1): <c>{ nestedSetParent &lt; 0 }</c> for a root span,
+/// Grafana Tempo's spelling, and <c>=~</c> / <c>!~</c> as anchored, case-blind regular expressions —
+/// what "the root's name contains" is written with.
+///
+/// <para>EVERY ANSWER IS ASKED THREE WAYS (<see cref="Eval"/>): of the predicate, of the evaluator that
+/// reads every attribute a filter names in one walk of the span's map (#94), and of the span's map
+/// twin — its dictionary written out as msgpack, the shape storage hands a page — so a node the walk
+/// compiles on its own (<see cref="RegexPredicate"/> on an attribute) cannot answer differently there
+/// without a fact below going red.</para>
+///
+/// <para>The storage half — the hint that only roots be read, on the hot tier and in v2, v3 and v4
+/// segments — is <see cref="TraceRootOnlyScanTests"/>.</para>
+/// </summary>
+public sealed class TraceQLRootAndRegexTests
+{
+    private readonly ITestOutputHelper _out;
+    public TraceQLRootAndRegexTests(ITestOutputHelper output) => _out = output;
+
+    private static SpanRecord Span(bool root = true, string name = "GET /api/orders", string service = "checkout",
+                                   Dictionary<string, object?>? attrs = null) => new()
+    {
+        TraceId           = new TraceId(1, 2),
+        SpanId            = new SpanId(3),
+        ParentSpanId      = root ? default : new SpanId(7),
+        StartTimeUnixNano = 1_000,
+        DurationNanos     = 5_000_000,
+        Name              = name,
+        ServiceName       = service,
+        Kind              = SpanKind.Server,
+        Status            = SpanStatusCode.Ok,
+        Attributes        = attrs,
+    };
+
+    /// <summary><paramref name="span"/> with its dictionary written out as one msgpack map.</summary>
+    private static SpanRecord Blobbed(SpanRecord span)
+    {
+        var attrs = span.Attributes ?? throw new ArgumentException("the span carries no dictionary", nameof(span));
+        var buf   = new System.Buffers.ArrayBufferWriter<byte>(64);
+        var w     = new MessagePack.MessagePackWriter(buf);
+        w.WriteMapHeader(attrs.Count);
+        foreach (var (key, value) in attrs)
+        {
+            w.Write(key);
+            switch (value)
+            {
+                case null:     w.WriteNil(); break;
+                case string s: w.Write(s);   break;
+                case long l:   w.Write(l);   break;
+                case double d: w.Write(d);   break;
+                case bool b:   w.Write(b);   break;
+                case string[] items:
+                    w.WriteArrayHeader(items.Length);
+                    foreach (var item in items) w.Write(item);
+                    break;
+                default: throw new ArgumentException($"no msgpack shape for a {value.GetType()} attribute", nameof(span));
+            }
+        }
+        w.Flush();
+
+        return new SpanRecord
+        {
+            TraceId           = span.TraceId,
+            SpanId            = span.SpanId,
+            ParentSpanId      = span.ParentSpanId,
+            StartTimeUnixNano = span.StartTimeUnixNano,
+            DurationNanos     = span.DurationNanos,
+            Name              = span.Name,
+            ServiceName       = span.ServiceName,
+            Kind              = span.Kind,
+            Status            = span.Status,
+            AttributesBytes   = buf.WrittenSpan.ToArray(),
+        };
+    }
+
+    /// <summary>
+    /// The predicate's answer, asserted equal to the shared walk's — and, for a span with a
+    /// dictionary, to both of theirs on its map twin.
+    /// </summary>
+    private static bool? Eval(string query, SpanRecord span)
+    {
+        var   pred  = TraceQLParser.Parse(query);
+        bool? alone = pred.Evaluate(span);
+        Assert.Equal(alone, new SpanPredicateEvaluator(pred).Evaluate(span));
+
+        if (span.Attributes is not null)
+        {
+            var twin = Blobbed(span);
+            Assert.Equal(alone, pred.Evaluate(twin));
+            Assert.Equal(alone, new SpanPredicateEvaluator(pred).Evaluate(twin));
+        }
+        return alone;
+    }
+
+    // ── nestedSetParent ──────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("{ nestedSetParent < 0 }",   true)]
+    [InlineData("{ nestedSetParent = -1 }",  true)]
+    [InlineData("{ nestedSetParent <= -1 }", true)]
+    [InlineData("{ nestedSetParent >= 0 }",  false)]
+    [InlineData("{ nestedSetParent > -1 }",  false)]
+    [InlineData("{ nestedSetParent != -1 }", false)]
+    [InlineData("{ NestedSetParent < 0 }",   true)]    // an intrinsic's name is read without case, as every one is
+    public void The_six_forms_of_the_root_test_parse(string query, bool root)
+    {
+        var node = Assert.IsType<RootSpanPredicate>(TraceQLParser.Parse(query));
+        Assert.Equal(root, node.Root);
+
+        Assert.Equal(root,  Eval(query, Span(root: true)));
+        Assert.Equal(!root, Eval(query, Span(root: false)));
+    }
+
+    /// <summary>
+    /// A ROOT IS A SPAN WITH NO PARENT, whatever else it carries: the test reads the parent id and
+    /// nothing else, so it is never unknown — not on a span with no map, nor one whose attributes
+    /// are not there.
+    /// </summary>
+    [Fact]
+    public void The_root_test_composes_and_is_never_unknown()
+    {
+        var root  = Span(root: true,  name: "GET /api/orders");
+        var child = Span(root: false, name: "SELECT orders");
+
+        Assert.Equal(false, Eval("{ !(nestedSetParent < 0) }", root));
+        Assert.Equal(true,  Eval("{ !(nestedSetParent < 0) }", child));
+        Assert.Equal(true,  Eval("""{ nestedSetParent < 0 || name = "SELECT orders" }""", child));
+        Assert.Equal(false, Eval("""{ nestedSetParent < 0 && name = "SELECT orders" }""", child));
+
+        // false || unknown is unknown, true || unknown is true: the root test is one of the two.
+        Assert.Equal(true, Eval("""{ nestedSetParent < 0 || .absent = "x" }""", root));
+        Assert.Null(Eval("""{ nestedSetParent >= 0 || .absent = "x" }""", root));
+        Assert.Equal(true, Eval("""{ nestedSetParent < 0 || .absent = "x" }""", Span(attrs: new() { ["other"] = "y" })));
+    }
+
+    /// <summary>
+    /// THIS STORE KEEPS NO NESTED-SET NUMBERING, so nothing but the root test is taken: a form that
+    /// asks for a number it does not have is refused rather than answered as a root test it does not
+    /// spell. The bare word used to be an attribute's name, and <c>{ nestedSetParent &lt; 0 }</c>
+    /// matched nothing, without a word.
+    /// </summary>
+    [Theory]
+    [InlineData("{ nestedSetParent > 3 }")]
+    [InlineData("{ nestedSetParent < -1 }")]
+    [InlineData("{ nestedSetParent <= 0 }")]
+    [InlineData("{ nestedSetParent = 0 }")]
+    [InlineData("{ nestedSetParent > 0 }")]
+    [InlineData("{ nestedSetParent >= -1 }")]
+    [InlineData("{ nestedSetParent < 1 }")]
+    [InlineData("{ nestedSetParent < 0.5 }")]
+    [InlineData("{ nestedSetParent = nil }")]
+    [InlineData("{ nestedSetParent != nil }")]
+    [InlineData("""{ nestedSetParent = "-1" }""")]
+    [InlineData("{ nestedSetParent < 0ms }")]
+    [InlineData("""{ nestedSetParent =~ "-1" }""")]
+    [InlineData("""{ nestedSetParent =~ "-.*" }""")]
+    [InlineData("""{ nestedSetParent !~ "-1" }""")]
+    [InlineData("{ nestedSetParent =~ -1 }")]
+    [InlineData("{ nestedSetParent !~ -1 }")]
+    public void Every_other_form_of_nestedSetParent_is_refused(string query)
+    {
+        var ex = Assert.Throws<TraceQLException>(() => TraceQLParser.Parse(query));
+        Assert.Contains("nestedSetParent < 0", ex.Message);
+    }
+
+    [Fact]
+    public void With_its_dot_nestedSetParent_is_still_an_attribute()
+    {
+        var attr = Assert.IsType<AttributePredicate>(TraceQLParser.Parse("{ .nestedSetParent < 0 }"));
+        Assert.Equal("nestedSetParent", attr.Key);
+    }
+
+    /// <summary>
+    /// ONLY A ROOT TEST THE WHOLE FILTER REQUIRES asks storage for roots alone: one under an <c>||</c>
+    /// or a <c>!</c> does not, and neither does the other half, <c>&gt;= 0</c> — almost every span has
+    /// a parent, and the scan has nothing cheaper to step over it by.
+    /// </summary>
+    [Theory]
+    [InlineData("{ nestedSetParent < 0 }",                                   true)]
+    [InlineData("""{ nestedSetParent = -1 && service = "checkout" }""",      true)]
+    [InlineData("{ duration > 1s && (nestedSetParent < 0 && status = error) }", true)]
+    [InlineData("{ nestedSetParent >= 0 }",                                  false)]
+    [InlineData("""{ nestedSetParent < 0 || name = "x" }""",                 false)]
+    [InlineData("{ !(nestedSetParent >= 0) }",                               false)]
+    public void Only_a_root_test_in_the_and_chain_asks_for_roots_only(string query, bool rootOnly) =>
+        Assert.Equal(rootOnly, TraceQLExecutor.ExtractHints(TraceQLParser.Parse(query)).RootOnly);
+
+    // ── =~ and !~ ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void The_lexer_reads_both_operators()
+    {
+        var kinds = TraceQLLexer.Tokenize("=~ !~ != ! =").Select(t => t.Kind).ToArray();
+        Assert.Equal(new[] { TokenKind.RegexEq, TokenKind.RegexNeq, TokenKind.Neq, TokenKind.Not, TokenKind.Eq, TokenKind.Eof }, kinds);
+    }
+
+    /// <summary>
+    /// A VALUE THAT IS NO PATTERN IS COMPARED AS <c>=</c> COMPARES IT: a quoted string without a
+    /// metacharacter, a bare word, a number, <c>nil</c>. The node is <c>=</c>'s own, so everything
+    /// <c>=</c> has comes with it — its case folding, the service hint, the alerts' road by
+    /// statistics — and a query written with <c>=~</c> before this release answers as it did.
+    /// </summary>
+    [Fact]
+    public void A_value_with_no_metacharacter_is_compared_as_equality()
+    {
+        var name = Assert.IsType<NamePredicate>(TraceQLParser.Parse("""{ name =~ "GET /api/orders" }"""));
+        Assert.Equal((TraceQLOp.Eq, "GET /api/orders"), (name.Op, name.Value));
+
+        var service = Assert.IsType<ServicePredicate>(TraceQLParser.Parse("""{ service.name !~ "checkout" }"""));
+        Assert.Equal((TraceQLOp.Neq, "checkout"), (service.Op, service.Value));
+
+        var tenant = Assert.IsType<AttributePredicate>(TraceQLParser.Parse("""{ .tenant =~ "acme-co" }"""));   // '-' is no metacharacter
+        Assert.Equal((TraceQLOp.Eq, "acme-co"), (tenant.Op, tenant.Value.StringVal));
+
+        var retry = Assert.IsType<AttributePredicate>(TraceQLParser.Parse("{ .retry !~ 3 }"));
+        Assert.Equal((TraceQLOp.Neq, true, 3.0), (retry.Op, retry.Value.IsNumber, retry.Value.Number));
+
+        Assert.IsType<StatusPredicate>(TraceQLParser.Parse("{ status =~ error }"));
+
+        // A bare word is no pattern, a dot in it included: the word itself, as `=` compares it.
+        var peer = Span(attrs: new() { ["peer"] = "dbXlocal" });
+        Assert.Equal(false, Eval("{ .peer =~ db.local }", peer));
+        Assert.Equal(true,  Eval("{ .peer =~ \"db.local\" }", peer));
+        Assert.False(Assert.IsType<AttributePresencePredicate>(TraceQLParser.Parse("{ .tenant =~ nil }")).Present);
+        Assert.True(Assert.IsType<AttributePresencePredicate>(TraceQLParser.Parse("{ .tenant !~ nil }")).Present);
+
+        Assert.Equal("checkout", TraceQLExecutor.ExtractHints(TraceQLParser.Parse("""{ service =~ "checkout" }""")).ServiceName);
+    }
+
+    /// <summary>
+    /// THE CASE FOLDING OF <c>=</c> STAYS WITH A STRING THAT IS NO PATTERN, and the regular
+    /// expression's comes with one that is — and the two differ, which is why the line is where it
+    /// is: the Kelvin sign (U+212A) is a k to a regular expression and not to <c>=</c>.
+    /// </summary>
+    [Fact]
+    public void A_string_that_is_no_pattern_keeps_the_folding_of_equality()
+    {
+        var k = Span(name: "k");
+        Assert.Equal(false, Eval("{ name =~ \"K\" }",   k));
+        Assert.Equal(true,  Eval("{ name =~ \"(K)\" }", k));
+    }
+
+    [Theory]
+    [InlineData("""{ name =~ ".*orders.*" }""",           RegexTarget.Name,      null,               false)]
+    [InlineData("""{ span.name !~ ".*orders.*" }""",      RegexTarget.Name,      null,               true)]
+    [InlineData("""{ service =~ "check.*" }""",           RegexTarget.Service,   null,               false)]
+    [InlineData("""{ service.name !~ "check.*" }""",      RegexTarget.Service,   null,               true)]
+    [InlineData("""{ .http.route =~ "/api/.*" }""",       RegexTarget.Attribute, "http.route",       false)]
+    [InlineData("""{ db.system =~ "ms.*" }""",            RegexTarget.Attribute, "db.system",        false)]
+    [InlineData("""{ .http.status_code =~ "5.." }""",     RegexTarget.Attribute, "http.status_code", false)]
+    public void A_pattern_builds_a_node_that_names_what_it_compares(string query, RegexTarget target, string? key, bool negated)
+    {
+        var node = Assert.IsType<RegexPredicate>(TraceQLParser.Parse(query));
+        Assert.Equal((target, key, negated), (node.Target, node.Key, node.Negated));
+    }
+
+    [Theory]
+    [InlineData("""{ status =~ "err.*" }""")]
+    [InlineData("""{ kind =~ "serv.*" }""")]
+    [InlineData("""{ span.kind !~ "serv.*" }""")]
+    [InlineData("""{ duration =~ "1.*" }""")]
+    public void A_pattern_against_a_field_that_is_not_text_is_refused(string query) =>
+        Assert.Contains("not text", Assert.Throws<TraceQLException>(() => TraceQLParser.Parse(query)).Message);
+
+    /// <summary>
+    /// EVERY METACHARACTER MAKES A PATTERN ON ITS OWN — each of the fourteen, alone in its string:
+    /// what the string asks is then a pattern's question, or a pattern's error, and no longer whether
+    /// the value is that text.
+    /// </summary>
+    [Theory]
+    [InlineData(@"a\d")]
+    [InlineData("a.c")]
+    [InlineData("ab*")]
+    [InlineData("ab+")]
+    [InlineData("ab?")]
+    [InlineData("a|b")]
+    [InlineData("a(")]
+    [InlineData("a)")]
+    [InlineData("[a")]
+    [InlineData("a]")]
+    [InlineData("a{")]
+    [InlineData("a}")]
+    [InlineData("^a")]
+    [InlineData("a$")]
+    public void Each_metacharacter_alone_makes_a_pattern(string pattern)
+    {
+        string query = "{ .k =~ \"" + pattern + "\" }";
+        try { Assert.IsType<RegexPredicate>(TraceQLParser.Parse(query)); }
+        catch (TraceQLException ex) { Assert.Contains("is not a regular expression", ex.Message); }
+    }
+
+    /// <summary>
+    /// ANCHORED AT BOTH ENDS, AS TEMPO'S ARE, and by <c>\A</c> and <c>\z</c>: <c>$</c> also matches
+    /// before a last line break. Blind to case, as every string comparison here is; <c>(?-i)</c>
+    /// turns case back on. <c>.</c> stops at a line break, as RE2's does; <c>(?s)</c> lets it pass.
+    /// The backslashes are the pattern's own.
+    /// </summary>
+    [Fact]
+    public void A_pattern_is_anchored_at_both_ends_and_blind_to_case()
+    {
+        Assert.Equal(false, Eval("""{ name =~ "a.b" }""",     Span(name: "xa-by")));
+        Assert.Equal(true,  Eval("""{ name =~ ".*a.b.*" }""", Span(name: "xa-by")));
+        Assert.Equal(true,  Eval("""{ name =~ "a.b" }""",     Span(name: "A-B")));
+        Assert.Equal(false, Eval("""{ name =~ "a.b" }""",     Span(name: "a-b\n")));
+        Assert.Equal(false, Eval("""{ name =~ "(?-i)A.B" }""", Span(name: "a-b")));
+
+        var statement = Span(attrs: new() { ["db.statement"] = "SELECT *\nFROM orders" });
+        Assert.Equal(false, Eval("""{ .db.statement =~ "SELECT.*" }""",     statement));
+        Assert.Equal(true,  Eval("""{ .db.statement =~ "(?s)SELECT.*" }""", statement));
+
+        Assert.Equal(true,  Eval("""{ name =~ "\d+" }""",  Span(name: "123")));
+        Assert.Equal(false, Eval("""{ name =~ "a\.b" }""", Span(name: "axb")));
+        Assert.Equal(true,  Eval("""{ name =~ "a\.b" }""", Span(name: "a.b")));
+        Assert.Equal(true,  Eval("""{ service =~ "check.*" }""", Span(service: "CHECKOUT")));
+    }
+
+    /// <summary>
+    /// A NUMBER OR A BOOLEAN IS MATCHED BY THE TEXT <c>=</c> COMPARES A QUOTED STRING WITH: the
+    /// invariant text (#86) — asked under a culture whose decimal separator is a comma, so a
+    /// formatting that reads the culture would put <c>0,375</c> where the pattern looks for a dot.
+    /// </summary>
+    [Fact]
+    public void A_number_or_a_boolean_is_matched_by_its_invariant_text()
+    {
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("ru-KZ");
+        try
+        {
+            var span = Span(attrs: new() { ["http.status_code"] = 503L, ["ratio"] = 0.375, ["cached"] = true });
+            Assert.Equal(true,  Eval("""{ .http.status_code =~ "5.." }""", span));
+            Assert.Equal(false, Eval("""{ .http.status_code =~ "4.." }""", span));
+            Assert.Equal(true,  Eval("""{ .ratio =~ "0\.37.*" }""",          span));
+            Assert.Equal(true,  Eval("""{ .cached =~ "t.ue" }""",            span));
+            Assert.Equal(true,  Eval("""{ .cached !~ "f.*" }""",             span));
+        }
+        finally { CultureInfo.CurrentCulture = culture; }
+    }
+
+    /// <summary>
+    /// A SPAN THAT CANNOT ANSWER MUST NOT ANSWER "NO" (#74): an attribute the span does not carry, or
+    /// carries as nil, is unknown to <c>=~</c> AND to <c>!~</c>, so <c>!~</c> does not select a span
+    /// without the attribute — and <c>!(=~)</c>, its other spelling, does not either.
+    /// </summary>
+    [Fact]
+    public void An_attribute_that_is_not_there_matches_neither_operator()
+    {
+        var none = Span(attrs: new() { ["other"] = "x" });
+        Assert.Null(Eval("""{ .tenant =~ "a.*" }""",    none));
+        Assert.Null(Eval("""{ .tenant !~ "a.*" }""",    none));
+        Assert.Null(Eval("""{ !(.tenant =~ "a.*") }""", none));
+        Assert.Null(Eval("""{ .tenant !~ "a.*" }""",    Span(attrs: new() { ["tenant"] = null })));
+        Assert.Null(Eval("""{ .tenant !~ "a.*" }""",    Span()));
+
+        var acme = Span(attrs: new() { ["tenant"] = "acme" });
+        Assert.Equal(true,  Eval("""{ .tenant =~ "a.*" }""", acme));
+        Assert.Equal(false, Eval("""{ .tenant !~ "a.*" }""", acme));
+        Assert.Equal(true,  Eval("""{ .tenant !~ "b.*" }""", acme));
+    }
+
+    /// <summary>
+    /// THE SHARED WALK READS A PATTERN'S ATTRIBUTE ITSELF — a node of its own, over the walk's slot —
+    /// and does not hand it back to the AST: were it handed back, every comparison of the two in
+    /// this class would compare the AST with itself.
+    /// </summary>
+    [Fact]
+    public void The_shared_walk_reads_the_attribute_a_pattern_names()
+    {
+        var span = Blobbed(Span(attrs: new() { ["tenant"] = "acme", ["region"] = "eu-west" }));
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("""{ .tenant =~ "a.*" && .region !~ "us.*" }"""));
+
+        Assert.Equal(true, walk.Evaluate(span));
+        Assert.True(walk.WalksForTest > 0, "the walk never read the span's map: the pattern was answered by the AST");
+    }
+
+    /// <summary>An array or a map is no text to match, as it is no value to compare: unknown to both.</summary>
+    [Fact]
+    public void A_list_is_unknown_to_both_operators()
+    {
+        var span = Blobbed(Span(attrs: new() { ["tags"] = new[] { "a", "b" } }));
+        foreach (var query in new[] { """{ .tags =~ ".*" }""", """{ .tags !~ "x.*" }""" })
+        {
+            var pred = TraceQLParser.Parse(query);
+            Assert.Null(pred.Evaluate(span));
+            Assert.Null(new SpanPredicateEvaluator(pred).Evaluate(span));
+        }
+    }
+
+    /// <summary>A value past the 256 characters the stack holds is read through a pooled buffer, and answers the same.</summary>
+    [Fact]
+    public void A_long_value_answers_as_a_short_one()
+    {
+        string tail = new('x', 5_000);
+        var span = Span(attrs: new() { ["db.statement"] = "SELECT " + tail + " FROM orders" });
+        Assert.Equal(true,  Eval("""{ .db.statement =~ "select x+ from .*" }""", span));
+        Assert.Equal(false, Eval("""{ .db.statement =~ "select x+ into .*" }""", span));
+    }
+
+    // ── What is refused ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A PATTERN THAT DOES NOT PARSE IS A QUERY ERROR — and one that parses only wrapped is one too:
+    /// <c>a)|(b</c>, read inside the anchoring group, would close it and ask a valid, unanchored
+    /// question of its own.
+    /// </summary>
+    [Theory]
+    [InlineData("a(")]
+    [InlineData("a)")]
+    [InlineData("[a")]
+    [InlineData(@"a\")]
+    [InlineData("*a")]
+    [InlineData("a{2,1}")]
+    [InlineData(@"\p{Nope}")]
+    [InlineData("a**")]
+    [InlineData("a)|(b")]
+    [InlineData("(?x)a #c")]
+    public void A_pattern_that_does_not_parse_is_a_query_error(string pattern)
+    {
+        var ex = Assert.Throws<TraceQLException>(() => new RegexPredicate(RegexTarget.Name, null, pattern, false));
+        _out.WriteLine($"{pattern}: {ex.Message}");
+        Assert.Contains($"\"{pattern}\"", ex.Message);
+    }
+
+    /// <summary>
+    /// A PATTERN THAT NEEDS BACKTRACKING IS A QUERY ERROR, as it is to RE2, Tempo's engine — and so is
+    /// one that repeats more than a linear-time automaton can hold.
+    /// </summary>
+    [Theory]
+    [InlineData("(?=a)a")]
+    [InlineData("(?!a)b")]
+    [InlineData("(?<=a)b")]
+    [InlineData("(?<!a)b")]
+    [InlineData(@"(a)\1")]
+    [InlineData(@"(?<n>a)\k<n>")]
+    [InlineData("(?>a)")]
+    [InlineData("(?(a)b|c)")]
+    [InlineData(@"\Ga")]
+    [InlineData("a{100000}")]
+    public void A_pattern_that_needs_backtracking_is_a_query_error(string pattern)
+    {
+        var ex = Assert.Throws<TraceQLException>(() => new RegexPredicate(RegexTarget.Name, null, pattern, false));
+        _out.WriteLine($"{pattern}: {ex.Message}");
+        Assert.Contains($"\"{pattern}\"", ex.Message);
+    }
+
+    /// <summary>The refusal reaches the query as a parse error does, naming the pattern.</summary>
+    [Fact]
+    public void A_refused_pattern_is_a_parse_error_of_the_query()
+    {
+        var ex = Assert.Throws<TraceQLException>(() => TraceQLParser.Parse("""{ .tenant =~ "(?=a)a" }"""));
+        Assert.Contains("\"(?=a)a\"", ex.Message);
+    }
+
+    [Fact]
+    public void A_pattern_past_1024_characters_is_refused()
+    {
+        _ = new RegexPredicate(RegexTarget.Name, null, "a" + new string('.', RegexPredicate.MaxPatternChars - 1), false);
+
+        var ex = Assert.Throws<TraceQLException>(() =>
+            new RegexPredicate(RegexTarget.Name, null, new string('.', RegexPredicate.MaxPatternChars + 1), false));
+        Assert.Contains("1025", ex.Message);
+        Assert.Contains("1024", ex.Message);
+    }
+
+    // ── Time and memory ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// LINEAR, NOT BACKTRACKING: <c>(a+)+b</c> on a hundred thousand a's — 2^100 000 steps for a
+    /// backtracking engine — answers. Asserted on the engine the expression was built for too: the
+    /// match clock would stop a backtracking one, and that is a different failure from this.
+    /// </summary>
+    [Fact]
+    public void A_pattern_that_would_backtrack_answers_in_linear_time()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, "(a+)+b", false);
+        Assert.True(node.RegexForTest.Options.HasFlag(RegexOptions.NonBacktracking));
+        Assert.Equal(false, node.Evaluate(Span(name: new string('a', 100_000))));
+    }
+
+    /// <summary>
+    /// LINEAR IS NOT CHEAP, so every match has a clock: the automaton of a counted repetition inside
+    /// another costs seconds to build on its first value — measured 6 to 13 s for this pattern, for
+    /// one value of any length — and the query is ended at <see cref="RegexPredicate.MatchTimeout"/>
+    /// with words that name the pattern. Asked of the node, of the shared walk on an attribute, and
+    /// of a page.
+    /// </summary>
+    [Fact]
+    public async Task A_match_past_its_clock_ends_the_query_with_words()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+
+        var sw = Stopwatch.StartNew();
+        var ex = Assert.Throws<TraceQLException>(() =>
+            new RegexPredicate(RegexTarget.Name, null, Slow, false).Evaluate(Span(name: new string('a', 1_000))));
+        _out.WriteLine($"stopped after {sw.ElapsedMilliseconds} ms: {ex.Message}");
+        Assert.Contains($"\"{Slow}\"", ex.Message);
+        Assert.Contains("250 ms", ex.Message);
+        Assert.Contains("1000 characters", ex.Message);
+
+        // The build grows with the states a value walks the automaton through — a value of 300
+        // characters built this one in under the clock — so these are as long as the first.
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement =~ \"" + Slow + "\" }"));
+        sw.Restart();
+        Assert.Throws<TraceQLException>(() =>
+            walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = new string('a', 2_000) }))));
+        _out.WriteLine($"the shared walk stopped after {sw.ElapsedMilliseconds} ms");
+
+        var page = TraceQLExecutor.ExecuteAsync(new OneSpan(Span(name: new string('a', 2_000))),
+            TraceQLParser.Parse("{ name =~ \"" + Slow + "\" }"),
+            DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch.AddSeconds(1), 10, CancellationToken.None);
+        await Assert.ThrowsAsync<TraceQLException>(() => page);
+    }
+
+    /// <summary>
+    /// NOTHING ALLOCATED PER MATCH once the automata are warm: a name, a short text attribute, a
+    /// number formatted on the stack, a value past the stack's 256 characters (a pooled buffer), and
+    /// the shared walk over all three — five thousand answers, read in the fewest of five windows
+    /// (<see cref="AllocationWindows"/>).
+    /// </summary>
+    [Fact]
+    public void A_match_allocates_nothing_once_warm()
+    {
+        var span = Blobbed(Span(attrs: new()
+        {
+            ["tenant"]           = "acme",
+            ["http.status_code"] = 503L,
+            ["db.statement"]     = "SELECT " + new string('x', 600) + " FROM orders",
+        }));
+        var name   = TraceQLParser.Parse("""{ name =~ ".*orders.*" }""");
+        var tenant = TraceQLParser.Parse("""{ .tenant =~ "ac.*" }""");
+        var code   = TraceQLParser.Parse("""{ .http.status_code =~ "5.." }""");
+        var stmt   = TraceQLParser.Parse("""{ .db.statement !~ ".*INTO.*" }""");
+        var walk   = new SpanPredicateEvaluator(TraceQLParser.Parse(
+            """{ .tenant =~ "ac.*" && .http.status_code =~ "5.." && .db.statement !~ ".*INTO.*" }"""));
+
+        void Answer1000()
+        {
+            for (int i = 0; i < 1_000; i++)
+            {
+                if (name.Evaluate(span) != true || tenant.Evaluate(span) != true || code.Evaluate(span) != true
+                 || stmt.Evaluate(span) != true || walk.Evaluate(span) != true)
+                    throw new InvalidOperationException("a match answered other than true");
+            }
+        }
+
+        Answer1000();   // the automata build their states on the first values
+        var read = AllocationWindows.Measure(below: 1_024, _ => Answer1000());
+        _out.WriteLine($"5 000 answers: {read}");
+        Assert.True(read.Fewest < 1_024, $"5 000 answers allocated {read}");
+    }
+
+    /// <summary>A store of one span, for the page that meets the clock.</summary>
+    private sealed class OneSpan(SpanRecord span) : ITraceProvider
+    {
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
+            SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null,
+            short? httpStatusCode = null, int limit = 200, IReadOnlyList<AttrHint>? attrHints = null,
+            bool rootOnly = false, SpanScanFloor? scanFloor = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.CompletedTask;
+            yield return span;
+        }
+    }
+}

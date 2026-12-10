@@ -241,6 +241,9 @@ internal sealed class SpanPredicateEvaluator
             case AttributePresencePredicate presence:
                 return new Presence(SlotOf(presence.KeyUtf8, ref keys, ref slots), presence.Present);
 
+            case RegexPredicate { Target: RegexTarget.Attribute } regex:
+                return new RegexMatch(SlotOf(regex.KeyUtf8!, ref keys, ref slots), regex);
+
             default:
                 // An intrinsic — duration, status, name, kind, service, the promoted HTTP status —
                 // or a predicate this type does not know, which then reads what it reads its own way.
@@ -381,5 +384,18 @@ internal sealed class SpanPredicateEvaluator
         private readonly bool _present = present;
 
         public override bool? Evaluate(SpanRecord span, SpanPredicateEvaluator walk) => walk.Found(_slot) == _present;
+    }
+
+    /// <summary>
+    /// A <see cref="RegexPredicate"/> on an attribute, over its slot: a key the walk did not find is
+    /// unknown to <c>=~</c> and to <c>!~</c> alike, as it is to the predicate's own walk.
+    /// </summary>
+    private sealed class RegexMatch(int slot, RegexPredicate regex) : Node
+    {
+        private readonly int            _slot  = slot;
+        private readonly RegexPredicate _regex = regex;
+
+        public override bool? Evaluate(SpanRecord span, SpanPredicateEvaluator walk) =>
+            walk.Found(_slot) ? _regex.Match(in walk._values[_slot]) : null;
     }
 }

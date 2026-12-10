@@ -2942,7 +2942,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
             DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
             SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null,
-            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
+            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
         {
             int read = Interlocked.Increment(ref Reads);
@@ -2950,7 +2950,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
             if (Throws?.Invoke(read) == true) throw new IOException($"read {read} failed");
             bool? fault = _plan.TryDequeue(out var next) ? next : Otherwise;
             await foreach (var s in _store.SearchSpansAsync(from, to, serviceName, spanName, status, minDurationNanos,
-                               maxDurationNanos, httpStatusCode, limit, attrHints, scanFloor, ct).ConfigureAwait(false))
+                               maxDurationNanos, httpStatusCode, limit, attrHints, rootOnly, scanFloor, ct).ConfigureAwait(false))
             {
                 if (fault is not null && s.StartTimeUnixNano > _bottom && s.StartTimeUnixNano <= _top) continue;
                 yield return s;
@@ -2979,14 +2979,14 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         public async IAsyncEnumerable<SpanRecord> SearchSpansAsync(
             DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null,
             SpanStatusCode? status = null, long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null,
-            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, SpanScanFloor? scanFloor = null,
+            int limit = 200, IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
         {
             Interlocked.Increment(ref Reads);
             int yielded = 0;
             bool metFault = false;
             await foreach (var s in store.SearchSpansAsync(from, to, serviceName, spanName, status, minDurationNanos,
-                               maxDurationNanos, httpStatusCode, int.MaxValue, attrHints, new SpanScanFloor(), ct).ConfigureAwait(false))
+                               maxDurationNanos, httpStatusCode, int.MaxValue, attrHints, rootOnly, new SpanScanFloor(), ct).ConfigureAwait(false))
             {
                 if (s.StartTimeUnixNano <= _top && !metFault)
                 {

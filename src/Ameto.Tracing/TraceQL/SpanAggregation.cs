@@ -89,6 +89,7 @@ public static partial class TraceQLExecutor
                 httpStatusCode   : hints.HttpStatusCode,
                 limit            : spanLimit,
                 attrHints        : hints.AttrHints,
+                rootOnly         : hints.RootOnly,
                 scanFloor        : scanFloor,
                 ct               : ct).ConfigureAwait(false))
             {

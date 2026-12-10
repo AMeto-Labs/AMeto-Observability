@@ -2349,6 +2349,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         short?            httpStatusCode   = null,
         int               limit            = 200,
         IReadOnlyList<AttrHint>? attrHints = null,
+        bool              rootOnly         = false,
         SpanScanFloor?    scanFloor        = null,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -2358,7 +2359,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             await foreach (var s in SearchSpansCoreAsync(from, to, serviceName, spanName, status,
                                                          minDurationNanos, maxDurationNanos,
                                                          httpStatusCode, limit, attrHints,
-                                                         scanFloor, ct).ConfigureAwait(false))
+                                                         rootOnly, scanFloor, ct).ConfigureAwait(false))
                 yield return s;
         }
         finally { ExitEngine(); }
@@ -2375,6 +2376,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         short?            httpStatusCode,
         int               limit,
         IReadOnlyList<AttrHint>? attrHints,
+        bool              rootOnly,
         SpanScanFloor?    scanFloor,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
@@ -2457,7 +2459,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // read could still make the cut (#94). See SelectHotMatches.
         var candidates = SelectHotMatches(
             new SpanMatch(fromNano, toNano, serviceName, spanName, status, httpStatusCode,
-                          minDurationNanos, maxDurationNanos),
+                          minDurationNanos, maxDurationNanos, rootOnly),
             limit, out bool hotEvicted);
 
         // Every candidate is about to be recorded below: one allocation for all of them, not a
@@ -2552,7 +2554,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             await using var e = SpanReader.SearchAsync(
                 seg.FilePath, fromNano, toNano,
                 serviceName, spanName, status, httpStatusCode,
-                minDurationNanos, maxDurationNanos, attrHints, ct).GetAsyncEnumerator(ct);
+                minDurationNanos, maxDurationNanos, attrHints, rootOnly, ct).GetAsyncEnumerator(ct);
             while (true)
             {
                 SpanRecord r;
