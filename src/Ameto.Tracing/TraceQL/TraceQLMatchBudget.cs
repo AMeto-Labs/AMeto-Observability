@@ -18,8 +18,14 @@ namespace Ameto.Tracing.TraceQL;
 /// parsed query: the alerts keep a rule's parsed query from one check to the next
 /// (<c>AlertEvaluator.TraceQueryOf</c>), and a budget kept there would carry one check's spending into
 /// the next. A TraceQL stream's pages are one query: the endpoint makes one budget, and each page's
-/// evaluator charges it. An alert rule's span read is one query; the rule's own budget, 10 s for
-/// reading and matching together, bounds it from outside as well.</para>
+/// evaluator charges it. An alert rule's span read is one query, the second ask of a read that stopped
+/// at a segment it could not open included: the rule makes one budget and hands it to both asks
+/// (<c>TraceQLExecutor.AggregateAsync</c>, the overload that takes one), so the two match for 5 s
+/// together, not for 5 s each. The rule's own budget, 10 s for reading and
+/// matching together, bounds them from outside as well.</para>
+///
+/// <para><b>Public for that hand-over alone</b>: a caller outside the engine can make one and hand it
+/// on; how it is charged, and the clock it reads, are the engine's.</para>
 ///
 /// <para><b>How a match finds it.</b> The evaluator makes it <see cref="Current"/> for one span's
 /// evaluation — synchronous, so a thread-static is that span's and no other's — and
@@ -29,7 +35,7 @@ namespace Ameto.Tracing.TraceQL;
 /// <para><b>Not for two threads at once</b>: one query's matches run one after another, page after
 /// page, as its evaluators do.</para>
 /// </summary>
-internal sealed class TraceQLMatchBudget
+public sealed class TraceQLMatchBudget
 {
     /// <summary>How long all of one query's matches may take together.</summary>
     public static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
@@ -114,8 +120,8 @@ internal sealed class TraceQLMatchBudget
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private TraceQLException Spent() => new(
-        $"The regular expressions of this query ran longer than {Said(_limit)} in all, over {_matches} values, and "
-      + $"the query was stopped; the slowest match, {Said(_clock.GetElapsedTime(0, _slowestStamps))}, was "
+        $"The regular expressions of this query ran longer than {Said(_limit)} in all, over {_matches} matches, and "
+      + $"the query was stopped; the slowest match, {SaidOfMatch(_clock.GetElapsedTime(0, _slowestStamps))}, was "
       + $"\"{_slowest!.Pattern}\" on a value of {_slowestChars} characters. A long counted repetition after .* — "
       + ".*a.{0,800}b.* — makes a pattern slow on long values: write it without one, or narrow the query with "
       + "conditions that need no pattern — service, name, duration — so that fewer values are matched");
@@ -125,4 +131,10 @@ internal sealed class TraceQLMatchBudget
         t.Ticks >= TimeSpan.TicksPerSecond && t.Ticks % TimeSpan.TicksPerSecond == 0
             ? $"{t.Ticks / TimeSpan.TicksPerSecond} s"
             : $"{t.Ticks / TimeSpan.TicksPerMillisecond} ms";
+
+    /// <summary>
+    /// A match's time as <see cref="Said"/> says it — but one under a millisecond as "under 1 ms", not
+    /// "0 ms": 5 s spent by eight thousand matches of 0.6 ms each have a slowest match well under one.
+    /// </summary>
+    private static string SaidOfMatch(TimeSpan t) => t.Ticks < TimeSpan.TicksPerMillisecond ? "under 1 ms" : Said(t);
 }

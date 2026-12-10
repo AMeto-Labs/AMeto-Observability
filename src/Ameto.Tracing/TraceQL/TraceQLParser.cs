@@ -11,8 +11,8 @@ namespace Ameto.Tracing.TraceQL;
 ///   and_expr   ::= unary    ( '&&' unary    )*
 ///   unary      ::= '!' unary | primary
 ///   primary    ::= '(' expr ')' | attr_pred | intrinsic_pred
-///   attr_pred  ::= ATTR op scalar        -- .key op value
-///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/http.status_code/nestedSetParent
+///   attr_pred  ::= ATTR op scalar        -- .key op value; .http.status_code, .http.response.status_code: the span's own field
+///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/nestedSetParent; any other word, an attribute
 ///   op         ::= '=' | '!=' | '<' | '<=' | '>' | '>=' | '=~' | '!~'
 ///   scalar     ::= STRING | NUMBER | DURATION | IDENT
 /// </code>

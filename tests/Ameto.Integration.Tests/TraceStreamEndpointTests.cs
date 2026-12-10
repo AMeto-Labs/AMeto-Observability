@@ -743,7 +743,7 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal(HttpStatusCode.OK, capture.Status);
         Assert.Equal("query-error", capture.Terminal);
         Assert.StartsWith(
-            "TraceQL error: The regular expressions of this query ran longer than 3500 ms in all, over 351 values",
+            "TraceQL error: The regular expressions of this query ran longer than 3500 ms in all, over 351 matches",
             capture.Error);
         Assert.Equal(200, capture.Rows.Count);   // the first page's
     }
@@ -768,7 +768,7 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
 
         Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
         Assert.Equal(
-            "TraceQL error: The regular expressions of this query ran longer than 100 ms in all, over 11 values, and the "
+            "TraceQL error: The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the "
           + "query was stopped; the slowest match, 10 ms, was \"GET.*\" on a value of 11 characters. A long counted "
           + "repetition after .* — .*a.{0,800}b.* — makes a pattern slow on long values: write it without one, or narrow "
           + "the query with conditions that need no pattern — service, name, duration — so that fewer values are matched",

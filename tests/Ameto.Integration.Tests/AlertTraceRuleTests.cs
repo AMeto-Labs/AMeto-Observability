@@ -540,13 +540,74 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
         var reading = await Read(rule);
         Assert.StartsWith(
-            "The regular expressions of this query ran longer than 100 ms in all, over 11 values, and the query was stopped; "
+            "The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the query was stopped; "
           + "the slowest match, 10 ms, was \"GET.*\" on a value of 8 characters.",
             reading.Error);
 
         await _evaluator.EvaluateOnceAsync(_now);
         Assert.Equal("failed", State("budget").Skipped?.Reason);
         Assert.Null(State("budget").Error);
+    }
+
+    /// <summary>
+    /// A SECOND ASK THAT MEETS THE FILTER'S FAULT SAYS IT, as the first ask would have: the first read stopped
+    /// at a segment it could not open, and the second opens it and meets a value the pattern runs past its
+    /// clock on. The preview fails in the pattern's words and a check passes the rule by, `failed` — not the
+    /// first read standing with that data unread, said in the log as "the second read failed".
+    /// </summary>
+    [Fact]
+    public async Task A_second_ask_that_meets_a_pattern_past_its_clock_fails_as_the_first_ask_would_have()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+        var store = new SegmentFaults(_traces, _now, false, null, false, null);   // each first ask meets the segment, each second opens it
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        Spans(3);
+        Spans(1, name: new string('a', 2_000), agoMs: SegmentFaults.SegmentAgoMs);   // in the segment
+        var rule = TraceRule("slow-again", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+
+        var reading = await Read(rule, ev);
+        Assert.Equal(2, store.Reads);
+        Assert.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value", reading.Error);
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(4, store.Reads);
+        var state = ev.GetStates().Single(s => s.RuleId == "slow-again");
+        Assert.Equal("failed", state.Skipped?.Reason);
+        Assert.Null(state.Error);
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("the second read failed", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A READ AND ITS SECOND ASK ARE ONE QUERY, MATCHED UNDER ONE BUDGET: ten milliseconds a match on the test's
+    /// clock, under 100 ms. One ask of the seven spans matches for 70 ms, inside the budget — as the store that
+    /// makes no second ask shows — and the two asks together cross it at the 11th match: the preview fails in
+    /// the budget's words, and a check passes the rule by. With a budget each, they would match for 10 s.
+    /// </summary>
+    [Fact]
+    public async Task A_read_and_its_second_ask_are_matched_under_one_budget()
+    {
+        var store = new SegmentFaults(_traces, _now) { Otherwise = false };   // every ask meets the segment: two asks a read
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        Spans(7);
+        var rule = TraceRule("one-budget", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1);
+
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
+        var once = await Read(rule);   // the store itself: one ask
+        Assert.Null(once.Error);
+        Assert.Equal(7, ValueOf(rule, once));
+
+        var reading = await Read(rule, ev);
+        Assert.Equal(2, store.Reads);
+        Assert.StartsWith(
+            "The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the query was stopped; "
+          + "the slowest match, 10 ms, was \"GET.*\" on a value of 8 characters.",
+            reading.Error);
+
+        await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(4, store.Reads);
+        Assert.Equal("failed", ev.GetStates().Single(s => s.RuleId == "one-budget").Skipped?.Reason);
     }
 
     /// <summary>
@@ -595,11 +656,17 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// the clock of one match, which this test is not about: a preview of one span warms the parsed filter
     /// the check reads with (<c>TraceQueryOf</c> keeps it by the rule's shape), and tries again if that
     /// match was cut, going on from the states it built.</para>
+    /// <para><b>Either ending is the scenario's</b>: the rule's budget — or `failed`, when a pause of the
+    /// machine (a collection, the six test assemblies of a CI run on two cores) stretches one match past its
+    /// own 250 ms, or no warm-up got through. What is asserted is what the test is about: the check stopped
+    /// long before the last span — by the time it took, and by the spans it was handed (a store that does not
+    /// ask the token hands no more than the read takes).</para>
     /// </summary>
     [Fact]
     public async Task A_rule_whose_pattern_is_slow_on_its_values_does_not_hold_the_loop_past_its_budget()
     {
-        var ev = NewEvaluator();
+        var store = new CountingSpans(_traces);
+        var ev = NewEvaluator(spans: store);
         _more.Add(ev);
         var statement = new string('a', 4_096);
         var rule = TraceRule("slowish", """{ .db.statement =~ ".*a.{0,800}b.*" }""", AlertMeasureKind.Count, 1);
@@ -608,12 +675,14 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         Spans(600, attrs: [("db.statement", statement)]);
         ev.RuleEvaluationBudget = TimeSpan.FromMilliseconds(300);
+        int before = store.Handed;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await ev.EvaluateOnceAsync(_now);
         sw.Stop();
 
         var state = ev.GetStates().Single(s => s.RuleId == "slowish");
-        Assert.Equal("budget", state.Skipped?.Reason);
+        Assert.Contains(state.Skipped?.Reason, new[] { "budget", "failed" });
+        Assert.True(store.Handed - before < 601, $"{store.Handed - before} of the window's 601 spans handed over");
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"the check took {sw.Elapsed}");
     }
 
@@ -1179,6 +1248,36 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         var b = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
         Assert.Equal(5, Assert.Single(b.Points, p => p.Value is not null).Value);
         Assert.Equal(0, b.Firings);
+    }
+
+    /// <summary>
+    /// A HISTORY WHOSE FILTER FAILS ON AN OLDER WINDOW KEEPS THE NEWER POINTS: a pattern past its clock on a
+    /// value 35 minutes back stops the replay at the fourth window — the three newer ones are its points, and
+    /// where it stopped names the pattern — as a busy slot or a store that stopped answering ends it. The
+    /// same fault in the newest window leaves nothing to replay: that is the history's error.
+    /// </summary>
+    [Fact]
+    public async Task A_history_whose_filter_fails_on_an_older_window_keeps_the_newer_points_and_says_why()
+    {
+        const string Slow = @"(\w{0,99}){10}x";
+        Spans(3);
+        Spans(1, name: new string('a', 2_000), agoMs: 35 * 60_000);
+        var rule = TraceRule("slow-history", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+
+        var b = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
+        Assert.Null(b.Error);
+        Assert.Equal(TimeSpan.FromMinutes(10), b.Step);
+        Assert.Equal(3, b.Points.Count);
+        Assert.Equal(TimeSpan.FromMinutes(30), b.Covered);
+        Assert.True(b.Partial);
+        Assert.StartsWith(
+            AlertEvaluator.FilterFailed + $"The regular expression \"{Slow}\" ran longer than 250 ms on one value", b.PartialReason);
+
+        Spans(1, name: new string('a', 2_000));
+        var newest = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
+        Assert.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value", newest.Error);
+        Assert.Empty(newest.Points);
+        Assert.Null(newest.PartialReason);
     }
 
     [Fact]

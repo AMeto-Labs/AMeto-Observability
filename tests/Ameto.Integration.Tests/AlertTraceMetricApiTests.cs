@@ -380,8 +380,11 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     }
 
     /// <summary>
-    /// A POINT OF THE HISTORY WHOSE SPANS RUN THE PATTERN PAST ITS CLOCK ends the replay with those words in
-    /// `history.error`, on a 200 whose window read whole — not a 500 for the whole answer.
+    /// A POINT OF THE HISTORY WHOSE SPANS RUN THE PATTERN PAST ITS CLOCK ends the replay there, on a 200
+    /// whose window read whole — not a 500 for the whole answer. An older point keeps the newer points read
+    /// and says where it stopped, in `partialReason` and in the pattern's words; it used to be an `error`
+    /// that threw them away (#205 review, round 2). The newest point cannot meet it here: the preview reads
+    /// that window first and answers 400 (the test above).
     /// </summary>
     [Fact]
     public async Task A_history_point_whose_pattern_runs_past_its_clock_ends_the_replay_in_its_words()
@@ -395,8 +398,15 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range = "1h",
         });
         Assert.Equal(HttpStatusCode.OK, status);
-        Assert.StartsWith($"The regular expression \"{Slow}\" ran longer than 250 ms on one value",
-                          body.GetProperty("history").GetProperty("error").GetString());
+        var history = body.GetProperty("history");
+        Assert.True(!history.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null, history.ToString());
+        Assert.True(history.GetProperty("partial").GetBoolean());
+        Assert.StartsWith(AlertEvaluator.FilterFailed + $"The regular expression \"{Slow}\" ran longer than 250 ms on one value",
+                          history.GetProperty("partialReason").GetString());
+        // The newer points, kept: a window of 10 min each, the span 30 min back.
+        int points = history.GetProperty("points").GetArrayLength();
+        Assert.InRange(points, 2, 3);
+        Assert.Equal(points * 600L, history.GetProperty("coveredSeconds").GetInt64());
     }
 
     /// <summary>

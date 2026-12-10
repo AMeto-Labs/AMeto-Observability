@@ -60,6 +60,25 @@ public static partial class TraceQLExecutor
     /// <exception cref="TraceQLException">A regular expression of the filter ran past its clock on one
     /// value, or the read's matches past its <see cref="TraceQLMatchBudget"/>: the filter's own fault,
     /// in words that name the pattern.</exception>
+    public static Task<SpanAggregation> AggregateAsync(
+        ITraceProvider              provider,
+        SpanPredicate               predicate,
+        DateTimeOffset              from,
+        DateTimeOffset              to,
+        IReadOnlyList<SpanGroupKey> groupBy,
+        int                         spanLimit,
+        int                         groupLimit,
+        CancellationToken           ct) =>
+        AggregateAsync(provider, predicate, from, to, groupBy, spanLimit, groupLimit, matches: null, ct);
+
+    /// <summary>
+    /// The aggregation above, its matches timed against <paramref name="matches"/>: the one budget of a
+    /// query read in more than one ask — an alert rule's read asked again after a segment it could not
+    /// open — so that the asks match for its <see cref="TraceQLMatchBudget.Limit"/> together, not for that
+    /// long each. Null: a budget of this read's own, as above.
+    /// </summary>
+    /// <exception cref="TraceQLException">As above; the matches past <paramref name="matches"/> — this
+    /// read's together with those of the reads that charged it before.</exception>
     public static async Task<SpanAggregation> AggregateAsync(
         ITraceProvider              provider,
         SpanPredicate               predicate,
@@ -68,6 +87,7 @@ public static partial class TraceQLExecutor
         IReadOnlyList<SpanGroupKey> groupBy,
         int                         spanLimit,
         int                         groupLimit,
+        TraceQLMatchBudget?         matches,
         CancellationToken           ct)
     {
         ArgumentNullException.ThrowIfNull(provider);
@@ -78,7 +98,7 @@ public static partial class TraceQLExecutor
         spanLimit = Math.Clamp(spanLimit, 1, MaxAggregateSpans);
 
         var hints     = ExtractHints(predicate);
-        var evaluator = new SpanPredicateEvaluator(predicate);
+        var evaluator = matches is null ? new SpanPredicateEvaluator(predicate) : new SpanPredicateEvaluator(predicate, matches);
         var folder    = new SpanGroupFolder(groupBy);
         var scanFloor = new SpanScanFloor();
         int read = 0, matched = 0;

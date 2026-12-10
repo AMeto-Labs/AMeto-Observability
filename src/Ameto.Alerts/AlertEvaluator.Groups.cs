@@ -1246,7 +1246,16 @@ public sealed partial class AlertEvaluator
             try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now).ConfigureAwait(false); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
 
-            if (r.Error is not null) return new AlertBacktest { Range = range, Step = step, Error = r.Error };
+            if (r.Error is not null)
+            {
+                // A filter that does not parse fails the newest point: nothing to replay. One that fails
+                // on the data — a pattern past its clock on a value of an older window, its matches past
+                // their 5 s there — keeps the newer points it read, as a busy slot or a store that
+                // stopped answering does, and says where it stopped and why, in the error's own words.
+                if (readings.Count == 0) return new AlertBacktest { Range = range, Step = step, Error = r.Error };
+                stopped = FilterFailed + r.Error;
+                break;
+            }
             if (r.Busy)
             {
                 if (readings.Count == 0) return new AlertBacktest { Range = range, Step = step, Busy = true };
@@ -1272,6 +1281,9 @@ public sealed partial class AlertEvaluator
     }
 
     private const string BudgetRanOut = "the search budget ran out";
+
+    /// <summary>Where a history stopped at a window its filter failed on, before the error's own words — whole, as the history's reason is shown.</summary>
+    internal const string FilterFailed = "the filter failed on an older window: ";
 
     private static AlertBacktest Replay(
         AlertRule rule, TimeSpan range, TimeSpan step, List<(DateTimeOffset At, AlertReading Reading)> readings, string? stopped)
