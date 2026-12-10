@@ -2300,8 +2300,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// throws <see cref="InvalidDataException"/> on a segment holding a block over 64 MB — a file
     /// this engine could have written — so that one really is about the file, and really is
     /// permanent until someone rewrites it.</para>
+    ///
+    /// <para>WHAT COMES NEXT IS THE CALLER'S TO SAY (#194 round 3). A request leaves the segment in its
+    /// snapshot, and the next request reads it again; the startup scan (<paramref name="byTheScan"/>) holds it
+    /// in no snapshot — it tries the file again at once and defers what those tries leave unread
+    /// (<see cref="ScanColdSegments"/>). The scan said a request's words, and since #194 round 2 it says them
+    /// at every start of a link whose target is gone.</para>
     /// </summary>
-    private ColdReadFault ClassifyReadFailure(Exception ex, string what, string filePath)
+    private ColdReadFault ClassifyReadFailure(Exception ex, string what, string filePath, bool byTheScan = false)
     {
         bool content = FileBounds.DescribesContent(ex);
 
@@ -2311,9 +2317,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             return ColdReadFault.Corrupt;
         }
 
-        _logger.LogWarning(ex,
-            "{What}: segment {File} could not be read right now — treated as transient, the segment " +
-            "stays in the snapshot and the next request retries it", what, filePath);
+        if (byTheScan)
+            _logger.LogWarning(ex,
+                "{What}: segment {File} could not be read right now — treated as transient: the startup scan " +
+                "tries it again at once, and a file those tries leave unread — not found gone, damaged or in a " +
+                "newer format — is deferred and tried again in the background", what, filePath);
+        else
+            _logger.LogWarning(ex,
+                "{What}: segment {File} could not be read right now — treated as transient, the segment " +
+                "stays in the snapshot and the next request retries it", what, filePath);
         return ColdReadFault.Transient;
     }
 
@@ -3208,7 +3220,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 loaded.Add(info);
                 NoteSuspectHeaderRange(info);
             }
-            catch (FileNotFoundException) when (FileLook.Of(file) != FilePresence.There)
+            catch (FileNotFoundException) when (FileLook.Of(file) == FilePresence.Gone)
             {
                 // GONE IS NOT BUSY. Between EnumerateFiles above and ReadSegmentInfo here, a
                 // compaction can publish its merged output and unlink the sources — the ordinary
@@ -3233,6 +3245,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // whole — while the retry settles the same link with a Warning, its window unreadable, and
                 // says the next start tries it again. It falls to the catch below, as a missing directory
                 // does: retried, then deferred, and the retry's two looks settle it (MeetDeferredLook).
+                //
+                // NOR ONE THE FILE SYSTEM WILL NOT DESCRIBE (#194 round 3). Only a look that finds the path gone
+                // proves a handover: a merge's sources are gone by then (a delete-pending one refuses the open
+                // with access denied, not "not found"). A look refused — a share that did not answer, an access
+                // check — is no verdict, as the retry takes it; skipped here, its window was read as whole while
+                // the file may be there. It falls to the catch below as well, and the retry's looks decide.
                 _logger.LogDebug("Cold segment {File} vanished while loading — retired by the engine", file);
                 continue;
             }
@@ -3242,7 +3260,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 MeetNewerColdSegment(file, ex);
                 continue;
             }
-            catch (Exception ex) when (ClassifyReadFailure(ex, "Cold segment load", file) is not ColdReadFault.Corrupt)
+            catch (Exception ex) when (ClassifyReadFailure(ex, "Cold segment load", file, byTheScan: true) is not ColdReadFault.Corrupt)
             {
                 // Retried first, because most of what lands here clears by itself: an antivirus
                 // scanning a freshly written file, a backup agent's handle, the compactor's own
@@ -3258,9 +3276,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // is damage, and takes the damage path. Raising the flags below for either made the
                 // store Degraded, and every trace alert rule silent, until a restart, over a file
                 // that is not there or not readable by any restart.
-                if (last is FileNotFoundException && FileLook.Of(file) != FilePresence.There)
+                if (last is FileNotFoundException && FileLook.Of(file) == FilePresence.Gone)
                 {
-                    // Not one the file system still shows: a link whose target is gone is deferred (above).
+                    // Gone by the file system's word: a link whose target is gone, and a path no look could
+                    // describe, are deferred (above).
                     _logger.LogDebug(last, "Cold segment {File} vanished while it was being retried — retired by the engine", file);
                     continue;
                 }
@@ -3857,18 +3876,28 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 MeetDeferredLook(d, DeferredLook.NoFile, ex);
                 inARow = 0; answered = true;
             }
-            catch (DirectoryNotFoundException ex) when (!DataVolumeLooksAbsent())
+            catch (DirectoryNotFoundException ex) when (FileLook.Of(file) == FilePresence.There && !DataVolumeLooksAbsent())
             {
-                // NO FILE, BY A PATH THAT LEADS THROUGH A DIRECTORY THAT IS NOT THERE (#194 round 2). The data
-                // directory is there, so the directory missing is not this file's own: a link whose target's
-                // directory, or drive, is gone. Windows answers the open of such a link with a path not found
-                // (ERROR_PATH_NOT_FOUND) — for a target in a directory that is gone and for one on a drive letter
-                // with no drive alike, measured — where Linux says the file is not found (ENOENT, the link's own
-                // directory being there). Failed here, the same link that Linux settled kept the store Degraded
-                // on Windows for the life of the process, every trace alert rule silent and nothing said above
-                // Debug. A look like any that found no file: two of them, the file system asked again, and the
-                // link's own rule (LinkLeadsNowhere) decide. A file that is no link meets this only in a race, and
-                // the look after the two settles no file the file system still shows.
+                // NO FILE, BY A PATH THAT LEADS THROUGH A DIRECTORY THAT IS NOT THERE (#194 round 2), from a path
+                // the file system shows: a link whose target's directory, or drive, is gone. Windows answers the
+                // open of such a link with a path not found (ERROR_PATH_NOT_FOUND) — for a target in a directory
+                // that is gone and for one on a drive letter with no drive alike, measured — where Linux says the
+                // file is not found (ENOENT, the link's own directory being there). Failed here, the same link that
+                // Linux settled kept the store Degraded on Windows for the life of the process, every trace alert
+                // rule silent and nothing said above Debug. A look like any that found no file: two of them, the
+                // file system asked again, and the link's own rule (LinkLeadsNowhere) decide.
+                //
+                // ONLY A PATH THE FILE SYSTEM SHOWS ITSELF (#194 round 3). A data directory that is a link — a
+                // junction, a directory link, a mounted folder — whose volume dropped answers the same open with
+                // the same path not found, for every file behind it, and DataVolumeLooksAbsent cannot see that
+                // volume go on Windows: the file system reports on the link, so Directory.Exists says the directory
+                // is there, and the listing behind it throws, which NoSegmentFilesLeft answers "not empty" —
+                // measured. Taken for a look, two of them found the path gone through the link that leads nowhere
+                // and settled every deferred file behind it as gone: the store Available, and nobody read them when
+                // the volume came back. The file system shows the link of the rule above (There); a path through a
+                // directory link that leads nowhere it does not (Gone), nor one it will not describe (Unknown) —
+                // a failure, as any other: tried again on the failure's backoff, the store Degraded until a pass
+                // reads it.
                 MeetDeferredLook(d, DeferredLook.NoFile, ex);
                 inARow = 0; answered = true;
             }
@@ -4064,8 +4093,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // A LINK TO NOTHING (#193): the file system shows a link, and an open follows it to a target the
             // file system says is not there. Its data is not behind the link and does not come back by itself,
             // so it is settled as gone after the two looks, as before #190 round 2: the store leaves Degraded,
-            // its window stays reported unreadable until a restart or retention passes it, and its catalog
-            // entry is kept — DropCatalogEntryOfGoneFile sees the link — for the next start to try it again.
+            // and its catalog entry is kept — DropCatalogEntryOfGoneFile sees the link — for the next start to
+            // try it again. Its window stays reported unreadable until retention passes it, or until a restart
+            // finds the link's target back or the link removed: a start that finds the link still leading
+            // nowhere defers it and settles it again, the store Degraded meanwhile (#194 round 3).
             // Taken for "shown, not found" (below), it held the store Degraded for the life of the process, and
             // a file whose name claims no window never expires: every trace alert rule silent until a restart
             // (_coldScanShort, #183 review 2). A link that does not resolve — a loop, a target the file system
@@ -4159,21 +4190,28 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     {
         if (linkToNothing)
         {
+            // WHAT A RESTART ENDS (#194 round 3): the report of its window, only if the link's target is back by
+            // then or the link removed. A start that finds the link still leading nowhere defers it again, as
+            // this one did, and two looks settle it again — the store Degraded meanwhile, its window unreadable.
             if (d.Ranged)
                 _logger.LogWarning(ex,
                     "Cold segment {File}, unreadable since startup, is a link whose target is gone: two retries at "
                   + "least ten seconds apart found nothing behind it, and the file system says its target is not "
-                  + "there. The window recorded for it at startup, [{MinNano}, {MaxNano}], stays reported as "
-                  + "unreadable until the service restarts or retention passes that window. The trace store is not "
-                  + "held Degraded for it; the link is left where it is, and the next start tries it again",
+                  + "there. The trace store is not held Degraded for it, and the link is left where it is. The window "
+                  + "recorded for it at startup, [{MinNano}, {MaxNano}], stays reported as unreadable until retention "
+                  + "passes that window, or until a restart finds the link's target back or the link removed; a start "
+                  + "that finds the link still leading nowhere defers it again, and the trace store is Degraded until "
+                  + "two looks settle it the same way",
                     d.Path, d.ClaimMinNano, d.ClaimMaxNano);
             else
                 _logger.LogWarning(ex,
                     "Cold segment {File}, unreadable since startup, is a link whose target is gone: two retries at "
                   + "least ten seconds apart found nothing behind it, and the file system says its target is not "
-                  + "there. Neither its name nor its header said which window it held, so every trace query reports "
-                  + "an unreadable region until the service restarts. The trace store is not held Degraded for it; "
-                  + "the link is left where it is, and the next start tries it again", d.Path);
+                  + "there. The trace store is not held Degraded for it, and the link is left where it is. Neither its "
+                  + "name nor its header said which window it held, so every trace query reports an unreadable region "
+                  + "until a restart finds the link's target back or the link removed; a start that finds the link "
+                  + "still leading nowhere defers it again, and the trace store is Degraded until two looks settle it "
+                  + "the same way", d.Path);
             DropCatalogEntryOfGoneFile(d.Path);
             return;
         }
