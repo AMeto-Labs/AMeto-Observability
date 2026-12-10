@@ -1,6 +1,6 @@
-.side { width: 440px; }
+.side { width: 512px; }
 
-.cols { grid-template-columns: minmax(0, 1fr) 84px 156px 76px 76px; }
+.cols { grid-template-columns: minmax(0, 1fr) 74px 176px 70px 66px; }
 
 .tall { min-height: 46px; }
 
@@ -8,14 +8,60 @@
    profile's name and sits in a row with the line that says who created it. */
 .card { min-width: 0; }
 
-.tool-grid {
+/* Name and description side by side. */
+.names {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px 12px;
-  padding-top: 2px;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: var(--gap);
 }
 
+/* The tools of one signal — or the published ones — with the switch for all of them. */
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-main);
+}
+
+.group-name {
+  flex-shrink: 0;
+  font-size: var(--fs-dense);
+  font-weight: var(--fw-semibold);
+}
+
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px 8px;
+}
+
+.tool-grid.wide { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+.tool-grid > .m-row { gap: 5px; }
+
+/* A tool of a later update among the signal's own takes the room its mark needs. */
+.tool-grid > .later { grid-column: span 2; }
+
 .blocked .m-cd { color: var(--text-muted); }
+
+/* Why a switch is blocked, for a screen reader: the title over it shows only to a pointer. */
+.why {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.shared {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--info);
+}
 
 /* The input a service is typed into and its button: one item of the row, so they wrap together. */
 .adder {

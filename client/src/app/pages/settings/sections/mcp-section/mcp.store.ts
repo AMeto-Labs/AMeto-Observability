@@ -5,8 +5,8 @@ import { Observable, Subscription, TimeoutError, catchError, firstValueFrom, for
 import { ApiService } from '../../../../core/services/api.service';
 import { McpApiService, McpSettingsPatch, mcpError } from '../../../../core/services/mcp-api.service';
 import {
-  McpOverview, McpProfile, McpProfileInput, McpProfilePatch, McpPublishedTool, McpRule, McpRuleInput, McpSummary,
-  McpToolInput,
+  McpOverview, McpProfile, McpProfileInput, McpProfilePatch, McpPublishedTool, McpRule, McpRuleInput, McpRulePack, McpSummary,
+  McpToolInput, McpUsage,
 } from '../../../../core/models/mcp.model';
 
 /** The section's tabs, in the order they are shown. */
@@ -60,8 +60,10 @@ interface McpSectionState {
    * it: the change is in the lists, anything else that moved on the server meanwhile is not.
    */
   stale: boolean;
-  /** Calls of the last seven days, by tool name. */
-  usage: Record<string, number>;
+  /** Calls of the last seven days, by tool; null until they have been read. */
+  usage: McpUsage | null;
+  /** The rule packs, each with what adding it would add; null until they have been read. */
+  packs: McpRulePack[] | null;
   /** The last 24 hours added up; null until it has been read. */
   summary: McpSummary | null;
   /** Service names seen lately, for the fields that take one. */
@@ -88,7 +90,8 @@ const initialState: McpSectionState = {
   rules: [],
   tools: [],
   stale: false,
-  usage: {},
+  usage: null,
+  packs: null,
   summary: null,
   services: [],
   dirty: { limits: false, profile: false, tool: false },
@@ -98,6 +101,12 @@ const initialState: McpSectionState = {
 
 /** The two lists that name each other. */
 type Lists = Pick<McpSectionState, 'profiles' | 'tools'>;
+
+/** One who waits for the rule packs to be read: told how the read that lands ends. */
+interface PacksWaiter {
+  resolve: () => void;
+  reject: (e: unknown) => void;
+}
 
 /** `list` with `id` in it or out of it, as `member` says; the list itself when it already is so. */
 const withMember = (list: string[], id: string, member: boolean): string[] =>
@@ -165,6 +174,20 @@ export const McpSectionStore = signalStore(
       Object.values(store.dirty()).some(Boolean) || store.keysOnTheirWay() > 0 || store.keys().length > 0),
     /** Saved tools that are published: the ones a granted profile is actually offered. */
     publishedTools: computed(() => store.tools().filter(t => t.published)),
+    /** Calls of the last seven days by built-in tool; null until read. An earlier server counted by name alone. */
+    builtInCalls: computed<Record<string, number> | null>(() => {
+      const usage = store.usage();
+      return usage ? usage.builtIn ?? usage.calls ?? {} : null;
+    }),
+    /**
+     * Calls of the last seven days by published tool id; null until read. A published tool that
+     * shares a built-in tool's name is counted apart from it. An earlier server counted by name.
+     */
+    publishedCalls: computed<Record<string, number> | null>(() => {
+      const usage = store.usage();
+      if (!usage) return null;
+      return usage.published ?? Object.fromEntries(store.tools().map(t => [t.id, usage.calls?.[t.name] ?? 0]));
+    }),
   })),
   withMethods((store, api = inject(McpApiService), logs = inject(ApiService), destroyRef = inject(DestroyRef)) => {
     let figures: Subscription | null = null;
@@ -183,10 +206,47 @@ export const McpSectionStore = signalStore(
       figures?.unsubscribe();
       figures = new Subscription();
       figures.add(api.getSummary().subscribe({ next: summary => patchState(store, { summary }), error: () => undefined }));
-      figures.add(api.getUsage().subscribe({ next: usage => patchState(store, { usage: usage.calls ?? {} }), error: () => undefined }));
+      figures.add(api.getUsage().subscribe({ next: usage => patchState(store, { usage }), error: () => undefined }));
     };
 
     const lists = (): Lists => ({ profiles: store.profiles(), tools: store.tools() });
+
+    /**
+     * Reads the rule packs. Every read — the one "Add rule pack" asks for and the one a change of
+     * the rules asks for — goes through this one slot, and a read asked for while another is on
+     * its way takes its place: an older answer, of the rules before a pack was added, never lands
+     * on a newer one. Whoever asked waits for the read that lands and ends as it ends: answered,
+     * or refused. A read given up for a later one leaves its callers to the later one — a panel
+     * that waits for the packs is told of the later read's refusal, never left on a read given up.
+     */
+    let packsRead: Subscription | null = null;
+    let packsWaiting: PacksWaiter[] = [];
+    destroyRef.onDestroy(() => packsRead?.unsubscribe());
+    const endPacksRead = (end: (w: PacksWaiter) => void): void => {
+      const waiting = packsWaiting;
+      packsWaiting = [];
+      waiting.forEach(end);
+    };
+    const readPacks = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      packsWaiting.push({ resolve, reject });
+      packsRead?.unsubscribe();
+      packsRead = api.getRulePacks().subscribe({
+        next: packs => patchState(store, { packs }),
+        error: (e: unknown) => endPacksRead(w => w.reject(e)),
+        complete: () => endPacksRead(w => w.resolve()),
+      });
+    });
+
+    /**
+     * Reads the rule packs again once they have been read, or while a read is on its way: a rule
+     * saved, deleted or added by a pack changes what adding a pack would add. Best effort for
+     * itself — a read that fails leaves what was there — while one who waits for the read it
+     * takes the place of is told that it failed.
+     */
+    const readPacksAgain = (): void => {
+      if (store.packs() === null && (packsRead === null || packsRead.closed)) return;
+      readPacks().catch(() => undefined);
+    };
 
     /**
      * Reads the profiles and the tools again, in the background. The change that asked for it
@@ -381,11 +441,32 @@ export const McpSectionStore = signalStore(
         patchState(store, {
           rules: id ? store.rules().map(r => (r.id === id ? saved : r)) : [...store.rules(), saved],
         });
+        readPacksAgain();
       },
 
       async deleteRule(id: string): Promise<void> {
         await firstValueFrom(api.deleteRule(id));
         patchState(store, { rules: store.rules().filter(r => r.id !== id) });
+        readPacksAgain();
+      },
+
+      /**
+       * Reads the rule packs; a read that fails rejects and leaves the packs that were there. One
+       * that a later read takes the place of ends as the later one does.
+       */
+      loadPacks(): Promise<void> {
+        return readPacks();
+      },
+
+      /**
+       * Adds the pack's missing rules. They join the list as the server kept them, ordinary rules
+       * from then on; the packs are read again, since what each would add has changed.
+       */
+      async addPack(id: string): Promise<McpRule[]> {
+        const { added } = await firstValueFrom(api.addRulePack(id));
+        if (added.length) patchState(store, { rules: [...store.rules(), ...added.filter(r => !store.rules().some(x => x.id === r.id))] });
+        readPacksAgain();
+        return added;
       },
 
       // ── Tools ─────────────────────────────────────────────────────────────

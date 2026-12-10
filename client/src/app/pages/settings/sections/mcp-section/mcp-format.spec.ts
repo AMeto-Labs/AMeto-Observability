@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
+import { McpBuiltInTool } from '../../../../core/models/mcp.model';
 import { parseExactJson } from '../../../../shared/utils/exact-json';
 import {
-  KEY_VARIABLE, asCount, cellText, clientSnippets, fmtCount, fmtWindow, hasToken, hiddenSpan, isCount, lastCall, maskedLines,
-  maskedSentence, parseWindow, placeholderNames, placeholderSegments, prettyJson, sameWindow, signatureOf, statusTone,
-  tokenSegments,
+  KEY_VARIABLE, asCount, cellText, clientSnippets, durationOfSpan, fmtCount, fmtWindow, freeFilterTools, hasToken, hiddenByText,
+  hiddenSpan, isCount, lastCall, maskedLines, maskedSentence, parseWindow, placeholderNames, placeholderSegments, prettyJson,
+  refusedBy, rowsNoun, sameWindow, signalOf, signatureOf, spanMaskedSentence, startOfSpan, statusTone, tokenSegments, toolEntries,
+  valueRuns,
 } from './mcp-format';
 
 describe('AI / MCP — numbers and windows', () => {
@@ -235,6 +237,133 @@ describe('AI / MCP — a stored value next to what an answer carries', () => {
     });
     expect(hiddenSpan('5555555555554444', '****4444')).toEqual({ head: '', stored: '555555555555', sent: '****', tail: '4444' });
     expect(hiddenSpan('insufficient_funds', 'insufficient_funds')).toBeNull();
+  });
+
+  it('marks the part that differs on both sides, and never half a token', () => {
+    expect(valueRuns('card 4111111111111111 refused', 'card h:91c0e2aa5d17 refused')).toEqual({
+      stored: [{ text: 'card ', kind: '' }, { text: '4111111111111111', kind: 'raw' }, { text: ' refused', kind: '' }],
+      sent: [{ text: 'card ', kind: '' }, { text: 'h:91c0e2aa5d17', kind: 'token' }, { text: ' refused', kind: '' }],
+    });
+    // The stored value begins with the token's own first letter: the token is marked whole.
+    expect(valueRuns('https://pay.example.com/cb', 'h:3f1a09c27b55').sent).toEqual([{ text: 'h:3f1a09c27b55', kind: 'token' }]);
+    // … and ends with its last one.
+    expect(valueRuns('order-5', 'h:0123456789a5').sent).toEqual([{ text: 'h:0123456789a5', kind: 'token' }]);
+    // A kept tail is no token: what both share stays unmarked.
+    expect(valueRuns('5555555555554444', '****4444').sent).toEqual([{ text: '****', kind: 'token' }, { text: '4444', kind: '' }]);
+    // Nothing hidden, nothing marked.
+    expect(valueRuns('GET /pay', 'GET /pay')).toEqual({ stored: [{ text: 'GET /pay', kind: '' }], sent: [{ text: 'GET /pay', kind: '' }] });
+  });
+});
+
+describe('AI / MCP — signals', () => {
+  /** The server's built-in tools, in its order: five for logs, four for traces. */
+  const tool = (name: string, signal: 'logs' | 'traces', takesFreeFilter = false): McpBuiltInTool => ({
+    name, title: name, description: '', takesFreeFilter, signal, defaultOn: signal === 'logs', available: true, enabled: true,
+  });
+  const SERVER = [
+    tool('logs_overview', 'logs'), tool('logs_search', 'logs', true), tool('logs_aggregate', 'logs', true),
+    tool('logs_context', 'logs'), tool('logs_fields', 'logs'),
+    tool('traces_overview', 'traces'), tool('traces_search', 'traces', true), tool('traces_get', 'traces'), tool('traces_fields', 'traces'),
+  ];
+
+  it('reads a record from before there were other signals as a log call', () => {
+    expect(signalOf(null)).toBe('logs');
+    expect(signalOf(undefined)).toBe('logs');
+    expect(signalOf('logs')).toBe('logs');
+    expect(signalOf('traces')).toBe('traces');
+    expect(signalOf('metrics')).toBe('metrics');
+  });
+
+  it('names a row of an answer by what the call read', () => {
+    expect(rowsNoun('logs', 'logs_search', 1)).toBe('event');
+    expect(rowsNoun('logs', 'payment_declines', 3)).toBe('events');
+    expect(rowsNoun('traces', 'traces_search', 1)).toBe('trace');
+    expect(rowsNoun('traces', 'traces_search', 0)).toBe('traces');
+    expect(rowsNoun('traces', 'traces_get', 12)).toBe('spans');
+    expect(rowsNoun('traces', 'traces_fields', 1)).toBe('span');
+    expect(rowsNoun('traces', 'traces_overview', 4)).toBe('rows');
+    expect(rowsNoun('metrics', 'metrics_query', 1)).toBe('series');
+  });
+
+  it('says which store a call could not read, and what else refused it', () => {
+    expect(refusedBy('unavailable', 'traces')).toBe('the trace store');
+    expect(refusedBy('unavailable', null)).toBe('the log store');
+    expect(refusedBy('masking', 'traces')).toBe('the masking rules');
+    expect(refusedBy('scope', 'logs')).toBe('the profile’s scope');
+    expect(refusedBy(null, 'logs')).toBe('the server');
+    expect(refusedBy('somethingNew', 'logs')).toBe('the server');
+  });
+
+  it('lists the tools by signal, those of a later update in their places', () => {
+    const entries = toolEntries(SERVER);
+    expect(entries.map(e => e.name)).toEqual([
+      'logs_overview', 'logs_search', 'logs_aggregate', 'logs_context', 'logs_fields',
+      'traces_overview', 'traces_search', 'traces_get', 'traces_aggregate', 'traces_fields',
+      'metrics_catalog', 'metrics_query',
+    ]);
+    // A later tool is drawn, not offered: it has no server tool behind it.
+    expect(entries.filter(e => e.tool === null).map(e => e.name)).toEqual(['traces_aggregate', 'metrics_catalog', 'metrics_query']);
+    // Once the server lists a tool of that name, its own takes the place.
+    const own = { ...tool('traces_aggregate', 'traces', true), title: 'The server\'s own' };
+    const later = toolEntries([...SERVER, own]);
+    expect(later.filter(e => e.name === 'traces_aggregate')).toEqual([expect.objectContaining({ title: 'The server\'s own', tool: own })]);
+    // Grouped by signal whatever order the server lists them in.
+    expect(toolEntries([SERVER[5], SERVER[0]]).map(e => e.name).slice(0, 2)).toEqual(['logs_overview', 'traces_overview']);
+  });
+
+  it('names the tools a profile\'s Free-form filters switch withdraws, a later update\'s included', () => {
+    expect(freeFilterTools(SERVER)).toEqual(['logs_search', 'logs_aggregate', 'traces_search', 'traces_aggregate', 'metrics_query']);
+  });
+});
+
+describe('AI / MCP — one span', () => {
+  it('writes a span\'s start to the millisecond, from its nanoseconds as the server sent them', () => {
+    expect(startOfSpan(1_764_666_764_103_000_000)).toBe('2025-12-02T09:12:44.103Z');
+    // Past 2^53 the digits come as they were written, and are read as such.
+    expect(startOfSpan(parseExactJson('1764666764103999999'))).toBe('2025-12-02T09:12:44.103Z');
+    expect(startOfSpan(null)).toBe('—');
+    expect(startOfSpan('soon')).toBe('—');
+  });
+
+  it('writes a span\'s duration in milliseconds, with as many digits as tell it', () => {
+    expect(durationOfSpan(836_000_000)).toBe('836 ms');
+    expect(durationOfSpan(12_345_678_901)).toBe(`${fmtCount(12_346)} ms`);
+    expect(durationOfSpan(4_240_000)).toBe('4.2 ms');
+    expect(durationOfSpan(310_000)).toBe('0.31 ms');
+    expect(durationOfSpan(undefined)).toBe('—');
+  });
+
+  it('says what hid a value: a rule by its field and action, a detector by its name — or that nothing did', () => {
+    const rules = [{ id: 'r1', field: 'url.full', action: 'hash' }, { id: 'r2', field: 'card', action: 'keepLast4' }];
+    const detectors = [
+      { id: 'cardNumber', name: 'Card number' }, { id: 'iin', name: 'IIN / BIN' }, { id: 'secret', name: 'Bearer and JWT tokens' },
+    ];
+    expect(hiddenByText(['rule:r1'], rules, detectors)).toBe('rule url.full · hash');
+    expect(hiddenByText(['rule:r2', 'detector:cardNumber'], rules, detectors)).toBe('rule card · keep last 4, detector · card number');
+    // A name is set in a sentence, an acronym kept as the server spells it.
+    expect(hiddenByText(['detector:iin'], rules, detectors)).toBe('detector · IIN / BIN');
+    expect(hiddenByText(['detector:secret'], rules, detectors)).toBe('detector · bearer and JWT tokens');
+    // A rule deleted since, or one the server names without its id.
+    expect(hiddenByText(['rule:gone'], rules, detectors)).toBe('a field rule');
+    expect(hiddenByText(['rule'], rules, detectors)).toBe('a field rule');
+    expect(hiddenByText(['strict'], rules, detectors)).toBe('Strict mode');
+    // Hidden whole, unread: named as the record of calls names it, not by the server's id.
+    expect(hiddenByText(['detector:tooDeep'], rules, detectors)).toBe('detector · nested too deep');
+    expect(hiddenByText(['detector:unscannable'], rules, detectors)).toBe('detector · unscannable text');
+    // Sent as stored: a keep let it through, or the detectors found nothing, or none looked —
+    // the answer does not say which, and neither do the words.
+    expect(hiddenByText([], rules, detectors)).toBe('nothing: sent as stored');
+  });
+
+  it('says in a sentence what was hidden of a span, the name and the removed attributes told apart', () => {
+    const masked = { total: 8, rules: { 'url.full': 1, '@name': 1, 'enduser.id': 3, 'card': 1 }, strict: {}, detectors: { email: 2 } };
+    expect(spanMaskedSentence(masked, 1, ['rule:r9'])).toBe(
+      '7 values replaced: 5 by field rules, the span name among them, 2 by detectors; 1 attribute removed.');
+    expect(spanMaskedSentence({ total: 2, rules: { a: 2 }, strict: {}, detectors: {} }, 2, null)).toBe('2 attributes removed.');
+    expect(spanMaskedSentence({ total: 1, rules: {}, strict: { 'http.route': 1 }, detectors: {} }, 0, ['strict'])).toBe(
+      '1 value replaced: 1 by Strict mode, the span name among them.');
+    expect(spanMaskedSentence({ total: 0, rules: {}, strict: {}, detectors: {} }, 0, null)).toBe('Nothing in this span is hidden.');
+    expect(spanMaskedSentence(null, 0, null)).toBe('Nothing in this span is hidden.');
   });
 });
 
