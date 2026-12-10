@@ -70,9 +70,11 @@ public readonly record struct TraceQueryPage(
     /// <summary>
     /// The instant at <see cref="StopFloorNano"/> was cut by the scan (<see cref="SpanScanFloor.InstantCut"/>): more of
     /// its spans were selected than the scan keeps, and the rows of it here are some of its traces, not all. A
-    /// caller paging on by nanoseconds asks strictly below it and says the rest of the instant is not shown. One
-    /// paging by milliseconds cannot ask below it without skipping the rest of that millisecond, so it ends
-    /// there: the Traces stream ends with its timestamp-collision words.
+    /// caller paging on by nanoseconds asks strictly below it — the next page's top is <see cref="StopFloorNano"/>
+    /// − 1, in <see cref="TraceQLExecutor.ExecuteAsync(ITraceProvider, SpanPredicate, long, long, int, CancellationToken)"/>
+    /// — and says the rest of the instant is not shown. One paging by milliseconds cannot ask below it without
+    /// skipping the rest of that millisecond, so it ends there: the Traces stream ends with its timestamp-collision
+    /// words.
     /// </summary>
     public bool InstantCut { get; init; }
 }
@@ -244,7 +246,7 @@ public static partial class TraceQLExecutor
         DateTimeOffset  to,
         int             limit,
         CancellationToken ct) =>
-        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, default, ct);
+        ExecuteAsync(provider, predicate, SpanScan.NanosOf(from), SpanScan.NanosOf(to), limit, default, ct);
 
     /// <summary>
     /// The same, bounded beside its limit by <paramref name="limits"/>: the most spans its scan asks the filter
@@ -260,7 +262,43 @@ public static partial class TraceQLExecutor
         int             limit,
         SpanScanLimits  limits,
         CancellationToken ct) =>
-        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), from, to, limit, limits, ct);
+        ExecuteAsync(provider, predicate, SpanScan.NanosOf(from), SpanScan.NanosOf(to), limit, limits, ct);
+
+    /// <summary>
+    /// The same page, its window in NANOSECONDS: <paramref name="fromNano"/> and <paramref name="toNano"/> are a
+    /// span's start since the Unix epoch, both INCLUSIVE, as the scan reads them (<see cref="SpanScan.FromNano"/>,
+    /// <see cref="SpanScan.ToNano"/>). The overloads in milliseconds are this one over the first nanosecond of each
+    /// of their bounds (<see cref="SpanScan.NanosOf"/>); the page, and what it says, are the same.
+    ///
+    /// <para>PAST A CUT INSTANT. A page that says <see cref="TraceQueryPage.InstantCut"/> stopped at the instant
+    /// <c>I</c> = <see cref="TraceQueryPage.StopFloorNano"/>, and some of that instant's traces are not on it. The next
+    /// page asks <c>toNano = I − 1</c>: STRICTLY BELOW <c>I</c>. It shows none of <c>I</c> again, and skips nothing
+    /// below it — the rest of <c>I</c>'s millisecond included. A window in milliseconds cannot ask that: its top is
+    /// the first nanosecond of a millisecond, so it either takes <c>I</c> in again and meets the same cut, or ends
+    /// below <c>I</c> and skips every span that started between its top and <c>I</c>. The traces of <c>I</c> left off
+    /// the first page are on neither page: the caller says so.</para>
+    /// </summary>
+    /// <exception cref="TraceQLException">As for the overload in milliseconds.</exception>
+    public static Task<TraceQueryPage> ExecuteAsync(
+        ITraceProvider  provider,
+        SpanPredicate   predicate,
+        long            fromNano,
+        long            toNano,
+        int             limit,
+        CancellationToken ct) =>
+        ExecuteAsync(provider, predicate, fromNano, toNano, limit, default, ct);
+
+    /// <summary>The same in nanoseconds, bounded beside its limit by <paramref name="limits"/> as the overload in milliseconds is.</summary>
+    /// <exception cref="TraceQLException">As for the overload in milliseconds.</exception>
+    public static Task<TraceQueryPage> ExecuteAsync(
+        ITraceProvider  provider,
+        SpanPredicate   predicate,
+        long            fromNano,
+        long            toNano,
+        int             limit,
+        SpanScanLimits  limits,
+        CancellationToken ct) =>
+        ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), fromNano, toNano, limit, limits, ct);
 
     /// <summary>
     /// The page, its spans selected by <paramref name="evaluator"/> — ONE per page, never shared: it
@@ -274,13 +312,14 @@ public static partial class TraceQLExecutor
         DateTimeOffset         to,
         int                    limit,
         CancellationToken      ct) =>
-        ExecuteAsync(provider, evaluator, from, to, limit, default, ct);
+        ExecuteAsync(provider, evaluator, SpanScan.NanosOf(from), SpanScan.NanosOf(to), limit, default, ct);
 
+    // THE ONE PATH every overload takes: the window in nanoseconds, both ends in.
     internal static async Task<TraceQueryPage> ExecuteAsync(
         ITraceProvider         provider,
         SpanPredicateEvaluator evaluator,
-        DateTimeOffset         from,
-        DateTimeOffset         to,
+        long                   fromNano,
+        long                   toNano,
         int                    limit,
         SpanScanLimits         limits,
         CancellationToken      ct)
@@ -316,9 +355,8 @@ public static partial class TraceQLExecutor
         var scanFloor = new SpanScanFloor();
         var scan      = new SpanScan
         {
-            // The milliseconds of the window, as every reader of a DateTimeOffset bound has read them.
-            FromNano  = SpanScan.NanosOf(from),
-            ToNano    = SpanScan.NanosOf(to),
+            FromNano  = fromNano,
+            ToNano    = toNano,
             Predicate = evaluator.Predicate,
             Limit     = spanLimit,
             Budget    = limits.Budget > 0 ? limits.Budget : SpanScan.DefaultBudget,

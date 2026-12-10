@@ -194,6 +194,65 @@ public sealed class SpanScanTests : IDisposable
         Assert.Equal([1UL], (await Scan(e, "{}", ms + 100, ms + 100, limit: 10)).Spans.Select(s => s.SpanId.RawValue));
     }
 
+    /// <summary>
+    /// A PAGE OF TRACES GOES ON STRICTLY BELOW A CUT INSTANT, in nanoseconds. The instant lies 0.6 ms into its
+    /// millisecond, and two spans started in that millisecond before it. The first page cuts the instant and
+    /// says so; the next, asked up to the instant − 1, holds none of the instant and none of the first page's
+    /// traces, and it holds the two. No window in milliseconds reaches them: one up to the instant's
+    /// millisecond ends at its first nanosecond, below them, and one up to the next takes the instant in and
+    /// meets the same cut. The overload in milliseconds answers as it did: it is the one in nanoseconds over
+    /// the first nanosecond of each of its bounds.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_page_of_traces_goes_on_strictly_below_a_cut_instant_in_nanoseconds(bool flush)
+    {
+        var e = Engine($"ns-page-{flush}");
+        long ms      = BaseNano + 1_000 * Ms;   // the millisecond the instant lies in
+        long instant = ms + 600_000;
+        ulong id = 0;
+        for (int i = 0; i < 10; i++)  Write(e, ++id, BaseNano + i * Ms);   // older: 1 to 10
+        Write(e, ++id, ms + 100_000);                                       // 11, in the instant's millisecond
+        Write(e, ++id, instant - 1);                                        // 12, the nanosecond below the instant
+        for (int i = 0; i < 100; i++) Write(e, ++id, instant);             // 13 to 112, at one nanosecond
+        for (int i = 1; i <= 2; i++)  Write(e, ++id, instant + i);         // newer: 113, 114
+        if (flush) Flush(e);
+        long to = BaseNano + 2_000 * Ms;
+
+        // Three traces a page: a scan of 30 spans, which keeps the two newer ones and 58 of the instant, and cuts it.
+        var first = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, BaseNano, to, 3, CancellationToken.None);
+        Assert.Equal((SpanScanStop.Limit, instant, true), (first.StopCause, first.StopFloorNano, first.InstantCut));
+        Assert.Equal([instant + 2, instant + 1, instant], first.Rows.Select(r => r.StartTimeUnixNano));
+
+        var next = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, BaseNano, first.StopFloorNano - 1, 3,
+                                                      CancellationToken.None);
+        Assert.Equal([instant - 1, ms + 100_000, BaseNano + 9 * Ms], next.Rows.Select(r => r.StartTimeUnixNano));
+        Assert.Empty(next.Rows.Select(r => r.TraceId).Intersect(first.Rows.Select(r => r.TraceId)));
+        Assert.False(next.InstantCut);
+
+        // The bottom is read to the nanosecond as well: from the one above span 11, only span 12.
+        var above = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, ms + 100_001, instant - 1, 3,
+                                                       CancellationToken.None);
+        Assert.Equal([instant - 1], above.Rows.Select(r => r.StartTimeUnixNano));
+
+        // In milliseconds: the same first page, and no window that reaches the two.
+        var from   = DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms);
+        var inMs   = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, from, from.AddMilliseconds(2_000), 3,
+                                                        CancellationToken.None);
+        Assert.Equal(Said(first), Said(inMs));
+        var upToMs = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, from, from.AddMilliseconds(1_000), 3,
+                                                        CancellationToken.None);
+        Assert.Equal([BaseNano + 9 * Ms, BaseNano + 8 * Ms, BaseNano + 7 * Ms], upToMs.Rows.Select(r => r.StartTimeUnixNano));
+        var upToNext = await TraceQLExecutor.ExecuteAsync(e, TruePredicate.Instance, from, from.AddMilliseconds(1_001), 3,
+                                                          CancellationToken.None);
+        Assert.Equal(Said(first), Said(upToNext));
+
+        static string Said(TraceQueryPage p) =>
+            $"{string.Join(",", p.Rows.Select(r => r.TraceId))} {p.ScanFloorNano} {p.StoppedBy} {p.StopFloorNano} " +
+            $"{p.StopCause} {p.InstantCut} {p.SpansExamined}";
+    }
+
     // ── The budget ──────────────────────────────────────────────────────────────
 
     /// <summary>
