@@ -375,7 +375,7 @@ internal sealed class TraceTools
         // A filter on a service the profile does not see selects nothing: said without a read, so
         // that the store's spans of that service decide neither the answer nor how long it took.
         var found = prepared.SelectsNothing
-            ? new Found([], [], null, resume.Skipped, resume.Unreadable, [], [], Stalled: null, CutRead: null, CutAt: null)
+            ? new Found([], [], null, resume.Skipped, resume.Unreadable, [], [], Stalled: null, CutRead: null, Cuts: [])
             : await PageAsync(predicate, from, to, resume, limit, call, ct).ConfigureAwait(false);
 
         // Rows into the answer in the order the pages gave them, until the budget is spent. Each is
@@ -416,9 +416,13 @@ internal sealed class TraceTools
         // sent before it (PageAsync), and the boundary holds should one not be. A row the budget
         // cut is not sent, and the cursor stands above it. With it, the window this call read, and
         // whether an answer of the search so far named traces it does not hold (Found.Named), and
-        // whether one went on below an instant it could not show whole (Found.CutAt).
+        // whether one named an instant it could not show whole (Found.Cuts). An answer names the
+        // instants its rows reach: the boundary stood at each as the page cut it, and only goes
+        // down — rows sent before a cut stand at or above it, rows sent after at or under it —, so
+        // one the size budget cut above an instant names it not, and the next call meets it again.
         bool missing = resume.Missing || found.Named.Count > 0 || found.NamedAbove.Count > 0;
-        bool wentUnder = resume.Cut || found.CutAt is not null;
+        var  cuts = trimmed ? found.Cuts.FindAll(at => at >= found.Marks[shown - 1].Nano) : found.Cuts;
+        bool wentUnder = resume.Cut || cuts.Count > 0;
         string? next = (trimmed ? found.Marks[shown - 1] : found.Next) is { } mark
             ? TraceCursor.Format(mark, found.Skipped, found.Unreadable, missing, wentUnder, frame, print)
             : null;
@@ -437,16 +441,25 @@ internal sealed class TraceTools
             sb.Append("note: a part of the window is stored in files that could not be read; traces in it are missing from these results.\n");
         if (found.Skipped)
             sb.Append("note: a part of the window was passed over by the scan; some traces in it may be missing from these results. Narrow the window to read it.\n");
-        // An instant the largest page cuts (PageAsync): the traces of it the page met went out, and
-        // the search went on strictly below it. A window cannot pass it — no window holds less than a
-        // millisecond —, a narrower filter can: fewer of its spans match.
-        if (found.CutAt is { } cutAt)
-            sb.Append("note: more matching spans start at ").Append(FormatNano(cutAt))
+        // The instants the largest page cut (PageAsync), every one this answer reached: the traces
+        // of each the page met went out, and the search went on strictly below it. A window cannot
+        // pass one — no window holds less than a millisecond —, a narrower filter can: fewer of its
+        // spans match.
+        if (cuts.Count == 1)
+            sb.Append("note: more matching spans start at ").Append(FormatNano(cuts[0]))
               .Append(" UTC than the largest page reads — about 20 000 —, so traces with a matching span at that instant may be missing from these " +
                       "results; the search goes on below it. Narrow the filter, by service, status, duration or an attribute, to read them all.\n");
-        else if (resume.Cut)
-            sb.Append("note: an earlier answer of this search went on below an instant at which more matching spans start than the largest page reads; " +
-                      "traces with a matching span there may be missing from its results.\n");
+        else if (cuts.Count > 1)
+        {
+            sb.Append("note: more matching spans start than the largest page reads — about 20 000 — at each of ").Append(cuts.Count).Append(" instants: ");
+            AppendInstants(sb, cuts);
+            sb.Append(". Traces with a matching span at them may be missing from these results; the search goes on below each. " +
+                      "Narrow the filter, by service, status, duration or an attribute, to read them all.\n");
+        }
+        // Said again by every later answer, whatever it meets itself: the cursor carries it.
+        if (resume.Cut)
+            sb.Append("note: an earlier answer of this search named one or more instants at which more matching spans start than the largest " +
+                      "page reads; traces with a matching span at them may be missing from the results of this search.\n");
         if (found.Stalled is { } stall)
             // Why the last page could not move past, as its scan says (Asking): a crowd of matches —
             // more traces of one instant than the executor keeps, or more matching spans than the
@@ -454,21 +467,25 @@ internal sealed class TraceTools
             // where those spans lie the page does not say: a part of the store the walk opens is read
             // whole, and may reach far under its top —, or a stored file the store could not read
             // just then, which holds its floor while the fault lasts. A window that ends a
-            // millisecond before the instant passes each of them: no page of it is asked above its
-            // end. A later call passes the file once it reads. A file it cannot read at all holds no
-            // floor (Д1): the search reads on under it, and the note above says that part apart.
+            // millisecond before the instant passes a crowd and a spent budget: no page of it is
+            // asked above its end. Not the file: a page meets it in every window that reaches into
+            // its time, and stops at the file's top or at its own, the lower (Д1) — the first page
+            // of a narrower window stops at that window's end. A later call passes the file once it
+            // reads. A file the store cannot read at all holds no floor (Д1): the search reads on
+            // under it, and the note above says that part apart.
             sb.Append("note: the search could not move past ").Append(FormatNano(stall.At)).Append(" UTC: ")
               .Append(stall.Cause switch
               {
                   SpanScanStop.Fault =>
-                      "a stored file there could not be read just then. Call again, or narrow the window to end at least a millisecond before it.\n",
+                      "a stored file there could not be read just then. Call again.\n",
                   SpanScanStop.Budget =>
                       "the page spent its budget before it got under that instant: its filter was asked about some 100 000 spans of " +
                       "the services the search reads, matching or not. Narrow the filter by service, status or duration, which a page " +
                       "tests first and does not count, or the window to end at least a millisecond before it.\n",
                   _ =>
                       "within a millisecond of that instant lie more than 1 000 matching traces, or more than 10 000 matching spans — " +
-                      "more than the largest page holds. Narrow the window to end at least a millisecond before it.\n",
+                      "more than the largest page holds. Narrow the window to end at least a millisecond before it, or narrow the filter, " +
+                      "so that fewer traces match there.\n",
               });
         // Met by a page, read by id, and not sent: the read returned none of the trace's matches in
         // the window, or it was short and placed the trace at or above the boundary (PageAsync).
@@ -544,7 +561,7 @@ internal sealed class TraceTools
             // Not "none in this window" over a window a note above says was not read whole, nor
             // "none" when a note above names traces that match.
             sb.Append(found.Named.Count + found.NamedAbove.Count > 0 ? "No other traces match " : "No traces match ")
-              .Append(found.Stalled is not null || found.Skipped || found.Unreadable || found.CutAt is not null || storePartial
+              .Append(found.Stalled is not null || found.Skipped || found.Unreadable || cuts.Count > 0 || storePartial
                   ? "in the part of the window that was read.\n"
                   : "in this window.\n");
         else if (found.Stalled is not null)
@@ -571,12 +588,13 @@ internal sealed class TraceTools
     /// in the order met: <see cref="Named"/>, placed under the cursor the call began from, are in no
     /// answer, and <see cref="NamedAbove"/>, placed at or above it, may be in an earlier one; where
     /// the search could not move past, if it stopped so; the trace whose read the time budget
-    /// cut, when the call ran out of time before it moved; and the instant the largest page cut,
-    /// which the call sent what it met of and went on below (<see cref="CutAt"/>).
+    /// cut, when the call ran out of time before it moved; and the instants the largest page cut,
+    /// each of which the call sent what it met of and went on below, highest first
+    /// (<see cref="Cuts"/>).
     /// </summary>
     private sealed record Found(
         List<Hit> Rows, List<TraceCursor.Mark> Marks, TraceCursor.Mark? Next, bool Skipped, bool Unreadable,
-        List<string> Named, List<string> NamedAbove, Stall? Stalled, string? CutRead, long? CutAt);
+        List<string> Named, List<string> NamedAbove, Stall? Stalled, string? CutRead, List<long> Cuts);
 
     /// <summary>The most trace ids a note names; past them, how many more.</summary>
     private const int NamedIds = 5;
@@ -592,6 +610,14 @@ internal sealed class TraceTools
     {
         for (int i = 0; i < Math.Min(ids.Count, NamedIds); i++) sb.Append(i == 0 ? "" : ", ").Append(ids[i]);
         if (ids.Count > NamedIds) sb.Append(", and ").Append(ids.Count - NamedIds).Append(" more");
+    }
+
+    /// <summary>Instants, highest first, as many as a note names ids; past them, how many more, all lower.</summary>
+    private static void AppendInstants(StringBuilder sb, List<long> instants)
+    {
+        for (int i = 0; i < Math.Min(instants.Count, NamedIds); i++) sb.Append(i == 0 ? "" : ", ").Append(FormatNano(instants[i]));
+        sb.Append(" UTC");
+        if (instants.Count > NamedIds) sb.Append(", and ").Append(instants.Count - NamedIds).Append(" more under them");
     }
 
     /// <summary>
@@ -742,7 +768,7 @@ internal sealed class TraceTools
         bool skipped = resume.Skipped, unreadable = resume.Unreadable;
         Stall? stalled = null;
         string? cutRead = null;                            // the trace whose read the time budget cut
-        long?   cutAt   = null;                            // the instant the largest page cut, gone on below
+        var     cuts    = new List<long>();                // the instants the largest page cut, gone on below each, highest first
         var  asking = new Asking(Math.Clamp(limit + 10, 50, 200));
         // The highest nanosecond a page is asked up to. A page is asked up to the millisecond above
         // the boundary, and past an instant the largest page cuts that millisecond would take the
@@ -814,7 +840,7 @@ internal sealed class TraceTools
                     stalled = new Stall(above.Nano, page.StoppedBy);
                     return Stopped();
                 }
-                cutAt = floor;
+                cuts.Add(floor);                           // each one: a call can meet several
                 below = floor - 1;
                 floor = below;                             // settled as far as a page settles it
             }
@@ -907,9 +933,9 @@ internal sealed class TraceTools
             boundary = new TraceCursor.Mark(floor, null);
         }
 
-        Found Done() => new(rows, marks, null, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null, cutAt);
+        Found Done() => new(rows, marks, null, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null, cuts);
 
-        Found WithCursor() => new(rows, marks, boundary, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null, cutAt);
+        Found WithCursor() => new(rows, marks, boundary, skipped, unreadable, Unsent(named), Unsent(namedAbove), stalled, null, cuts);
 
         // A stop hands on the boundary when the call sent rows — called again without it, the
         // search would send them again before it met the stop —, and nothing when it sent none:
@@ -1826,10 +1852,10 @@ internal sealed class TraceTools
 /// resolved against (<see cref="Frame"/>): a call that goes on reads the same; and the print of
 /// the filter and the service it searches with (<see cref="Print"/>): a call that goes on with
 /// others is refused. Its parts, after <c>t1.</c> and split by dots: the nanosecond, the flags
-/// (1 passed over, 2 unreadable, 4 named, 8 an instant cut — the search went on below an instant
-/// the largest page could not hold, and asks no page above the cursor's own nanosecond since), the last trace
-/// id or nothing, the instant and the two ends of the window in Unix milliseconds — each one a
-/// span's time can hold —, and the print.
+/// (1 passed over, 2 unreadable, 4 named, 8 an instant cut — an answer named an instant the
+/// largest page could not hold, the search goes on below it, and asks no page above the cursor's
+/// own nanosecond since), the last trace id or nothing, the instant and the two ends of the window
+/// in Unix milliseconds — each one a span's time can hold —, and the print.
 ///
 /// <para>A page's floor is where its scan stopped — at its limit, the first match it did not hand
 /// over; at its budget, the top of the next part of the store it would have read; or the top of a
@@ -1872,10 +1898,10 @@ internal static class TraceCursor
 
     /// <summary>
     /// Where a call goes on from, and what the calls before it said that every later answer says
-    /// again: a part passed over, a part unreadable, traces named that no answer may hold, an
-    /// instant the search went on below without showing it whole — after which no page is asked
-    /// above the cursor's own instant; the window it reads, and the print of the filter and the
-    /// service it searched with.
+    /// again: a part passed over, a part unreadable, traces named that no answer may hold, one or
+    /// more instants an answer named, which the search could not show whole and goes on below —
+    /// after which no page is asked above the cursor's own instant; the window it reads, and the
+    /// print of the filter and the service it searched with.
     /// </summary>
     internal readonly record struct Position(
         long? Nano, string? Last, bool Skipped, bool Unreadable, bool Missing, bool Cut, Frame? Frame, string? Print);

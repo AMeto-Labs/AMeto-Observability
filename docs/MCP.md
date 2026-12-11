@@ -372,18 +372,21 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   it that the largest page met, each read whole, says that traces with a matching span there may be
   missing, and goes on under it, the rest of its millisecond included: no later page of the search
   is asked above that instant — a call that goes on from a cursor at it sends the traces of it the
-  largest page meets that an earlier answer did not —, and every later answer of the search says
-  again that traces of such an instant may be missing. A narrower filter reads that instant whole:
-  no window holds less than a millisecond. A
+  largest page meets that an earlier answer did not —. An answer names every such instant its rows
+  reach, and every later answer of the search says again that traces of such an instant may be
+  missing. A narrower filter reads that instant whole: no window holds less than a millisecond. A
   stored file the store cannot read at all — gone from its disk, not loaded at start, or settled as
   damaged — holds no page: the pages read on under it, and say that a part of the window could not
-  be read. A stop's answer says where and why, and what passes it — a window that ends at least a
-  millisecond before that instant passes each, since no page of it is asked above its end; a
-  filter narrowed by service, status or duration may pass a spent budget too; a later call passes
-  a file that reads again —, ends without `end of results`, and an answer without a row says that
-  no trace matches in the part of the window that was read, not in the window. An answer that sent
-  rows before the stop hands on its cursor, and the call after it says the stop again without
-  sending them twice. What a stop costs: a call asks a page again as it was at most once after each
+  be read. A stop's answer says where and why, and what passes it. A window that ends at least a
+  millisecond before that instant passes a crowd and a spent budget, since no page of it is asked
+  above its end; a filter narrowed by service, status or duration may pass a spent budget too, and
+  one that fewer traces match there a crowd. No window passes a stored file that did not read just
+  then: a page meets it in every window that reaches into its time, and stops at the file's newest
+  span or at its own top, the lower — the first page of a narrower window stops at that window's
+  end —; a later call passes it once it reads. A stop's answer ends without `end of results`, and
+  an answer without a row says that no trace matches in the part of the window that was read, not
+  in the window. An answer that sent rows before the stop hands on its cursor, and the call after it
+  says the stop again without sending them twice. What a stop costs: a call asks a page again as it was at most once after each
   page that moves, and grows its page at most three times — a stop at a crowded millisecond costs
   it up to four pages that settle nothing, the largest of them 1 000 traces and 10 000 matching
   spans, and as many again of the instant —, and the call's time budget bounds them all. The page's
