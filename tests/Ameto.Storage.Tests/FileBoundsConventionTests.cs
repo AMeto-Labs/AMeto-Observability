@@ -180,15 +180,15 @@ public sealed class FileBoundsConventionTests
             "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
         ["TraceStorageEngine.SpanScan.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)))"] =
             "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
-        // The start comparing an uncatalogued segment with a catalogued one before it adopts it (a merge's
+        // The start comparing an uncatalogued segment with the catalogued ones before it adopts it (a merge's
         // leftover goes aside). The bound is this process's memory, not the file: the scan cannot see it.
         ["TraceStorageEngine.SetAside.cs:own = new SpanIdentity[seg.SpanCount]"] =
-            "HolderOf: the header's span count, refused a few lines above unless it is at most SetAsideMaxSpansFor of "
+            "HoldersOf: the header's span count, refused a few lines above unless it is at most SetAsideMaxSpansFor of "
           + "the merge budget — one compaction pass's memory at 33 bytes a span (MergeSourceLeftoverTests, \"too large\", "
-          + "fails without that refusal); a file with more spans than its header says ends the comparison as a doubt "
-          + "(count == own.Length) and is adopted",
+          + "fails without that refusal); a walk of the file that reads more spans than its header counts, or fewer, "
+          + "ends the comparison as a doubt (SpanCountUnlikeHeader) and the file is adopted",
         ["TraceStorageEngine.SetAside.cs:seen  = new bool[count]"] =
-            "HolderOf: count is how many distinct identities the read put into the array above — at most its length",
+            "HoldersOf: count is how many distinct identities the read put into the array above — at most its length",
     };
 
     /// <summary>What "a bound is in view" looks like.</summary>

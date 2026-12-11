@@ -2481,10 +2481,13 @@ internal static partial class SpanReader
     ///
     /// <para>Delete shared, Windows lets the file go as Linux does, and the handles already open read on:
     /// the name goes at once (or, without POSIX delete semantics, when the last handle closes — an open
-    /// of it meanwhile is refused, access denied, which every read here takes as "ask again"). No reader
-    /// opens a segment by its path a second time while it holds it: the service index, the blooms and the
-    /// rows are opened one after another, each closed first, so a delete between two of them is met as a
-    /// file gone — as it always could be, on every system.</para>
+    /// of it meanwhile is refused, access denied, which every read here takes as a passing failure, "ask
+    /// again", not as damage). A delete between two opens of one file is met as a file gone, as it always
+    /// could be, on every system. The scan cursor opens the service index, the blooms and the rows one
+    /// after another, each closed first. One reader opens a segment a second time while it still holds
+    /// it: <see cref="ReadTraceOffsets"/> on a v4 segment, the trace lookup's slow path when the trace-id
+    /// index cannot answer — and the lookup takes a failure there as a segment that went away, and reads
+    /// the one that replaced it.</para>
     /// </summary>
     private static FileStream OpenRead(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
