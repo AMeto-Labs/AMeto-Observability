@@ -3350,6 +3350,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         if (_failColdScanAfterListingForTest is { } late) throw late;
 
+        loaded = SetAsideRedundantSegments(loaded);   // a merge's source that outlived its delete is not adopted
         loaded = ReconcileCatalog(loaded);
         _beforeColdPublishForTest?.Invoke();
 
@@ -4964,6 +4965,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// entry with no file is DROPPED, and with it any claim that the index covers it, because an
     /// index vouching for a file that is not there is the silent under-report this engine keeps
     /// closing.</para>
+    ///
+    /// <para>One file with no entry does not reach this method: one a compaction that did not finish
+    /// left — a source that outlived its delete, or a merged segment never catalogued — every span of
+    /// which the catalogued segments hold. The start has moved it aside by then
+    /// (<see cref="SetAsideRedundantSegments"/>) — adopted, it was those spans a second time.</para>
     ///
     /// <para>"No file" means the file system said so (<see cref="FileLook.Of"/> answered Gone, not
     /// Unknown), not merely "absent from this scan". The
@@ -7221,6 +7227,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         foreach (var s in toDelete)
             DeleteSegmentFiles(s.FilePath);
 
+        // The copies a start set aside go by the same cutoff: nothing keeps a span past the time it may be kept.
+        int setAsideRemoved = PruneRedundantSegments(cutoffNano);
+
         // THE OTHER BOUND ON THE FAULT RECORD, and the one that keeps it from being a leak that
         // also never shuts up. A remembered vanished range is a statement that part of a window
         // cannot be served; once retention has passed that range, no part of that window can be
@@ -7244,17 +7253,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 "(and forgot {Forgotten} vanished or unreadable segment range(s) below the cutoff)",
                 toDelete.Count, ttl.TotalDays, forgotten);
 
-        return Task.FromResult(toDelete.Count);
+        return Task.FromResult(toDelete.Count + setAsideRemoved);
     }
 
     /// <summary>Deletes a cold segment's <c>.trc</c> plus every companion sidecar. Best-effort.</summary>
     private static void DeleteSegmentFiles(string trcPath)
     {
         TryDelete(trcPath);
-        TryDelete(Path.ChangeExtension(trcPath, ".stats"));
-        TryDelete(Path.ChangeExtension(trcPath, ".svcgraph"));
-        TryDelete(Path.ChangeExtension(trcPath, ".tracesum"));
-        TryDelete(Path.ChangeExtension(trcPath, ".tix"));
+        foreach (string ext in SegmentSidecarExtensions)
+            TryDelete(Path.ChangeExtension(trcPath, ext));
 
         static void TryDelete(string path)
         {

@@ -1110,6 +1110,16 @@ internal static partial class SpanReader
     internal static InvalidDataException OutOfMemoryReading(uint blockIdx, uint compSize, OutOfMemoryException ex) =>
         new($"Out of memory while processing block {blockIdx} (size: {compSize} bytes)", ex);
 
+    /// <summary>
+    /// Every span of a segment that started in <c>[fromNano, toNano]</c>, in the file's order, one block
+    /// decoded at a time — for a caller that looks at each span once and keeps none of them, such as the
+    /// start comparing an uncatalogued segment with a catalogued one
+    /// (<c>TraceStorageEngine.SetAsideRedundantSegments</c>).
+    /// </summary>
+    internal static IEnumerable<SpanRecord> ReadSpansBetween(string filePath, long fromNano, long toNano, CancellationToken ct) =>
+        StreamMatchingSpans(filePath, allowedBlocks: null,
+                            new SpanFilter(fromNano, toNano, null, null, null, null, null, null), ct);
+
     internal static List<SpanRecord> ReadAll(string filePath)
     {
         const long MaxTotalBytes = 500_000_000; // 500MB limit for safety
@@ -2457,8 +2467,30 @@ internal static partial class SpanReader
         return arr;
     }
 
+    /// <summary>
+    /// A segment's <c>.trc</c>, opened for reading — DELETE SHARED, as the statistics read opens it
+    /// (<see cref="StatsSidecar.AddWindow"/>). Every reader of a <c>.trc</c> here comes through this.
+    ///
+    /// <para>A MERGE OR RETENTION DELETING A SEGMENT WHILE A READ HOLDS IT went through on Linux, which
+    /// unlinks an open file, and was REFUSED on Windows, where a handle that does not share delete keeps
+    /// its file. That delete is best effort and says nothing (<c>TraceStorageEngine.DeleteSegmentFiles</c>):
+    /// the <c>.trc</c> stayed, its sidecars went, and the next start took it in again — a merge's source
+    /// beside the merged segment that holds the same spans, counted twice by every read that adds segments
+    /// up, until retention reached its window. Any read could do it — a search, a trace by id, a span
+    /// scan, which keeps several segments open for a whole pass — if it held the file at that instant.</para>
+    ///
+    /// <para>Delete shared, Windows lets the file go as Linux does, and the handles already open read on:
+    /// the name goes at once (or, without POSIX delete semantics, when the last handle closes — an open
+    /// of it meanwhile is refused, access denied, which every read here takes as a passing failure, "ask
+    /// again", not as damage). A delete between two opens of one file is met as a file gone, as it always
+    /// could be, on every system. The scan cursor opens the service index, the blooms and the rows one
+    /// after another, each closed first. One reader opens a segment a second time while it still holds
+    /// it: <see cref="ReadTraceOffsets"/> on a v4 segment, the trace lookup's slow path when the trace-id
+    /// index cannot answer — and the lookup takes a failure there as a segment that went away, and reads
+    /// the one that replaced it.</para>
+    /// </summary>
     private static FileStream OpenRead(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
 }
 
 /// <summary>
