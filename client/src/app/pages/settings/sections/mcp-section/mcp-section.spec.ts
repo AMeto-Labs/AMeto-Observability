@@ -7,13 +7,17 @@ import { Router, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { McpCall, McpOverview, McpPreview, McpProfile, McpPublishedTool, McpRule, McpSummary } from '../../../../core/models/mcp.model';
+import {
+  McpBuiltInTool, McpCall, McpOverview, McpPreview, McpProfile, McpPublishedTool, McpRule, McpRulePack, McpSpanPreview, McpSummary,
+} from '../../../../core/models/mcp.model';
 import { SettingsDirtyService } from '../../settings-dirty.service';
 import { DONE_PAUSE_MS, DOUBLE_CLICK_MS, McpSectionComponent } from './mcp-section';
+import { fmtCount } from './mcp-format';
 
 const OVERVIEW: McpOverview = {
   path: '/mcp',
   enabled: true,
+  signals: ['logs', 'traces'],
   secretCreatedAt: '2026-11-10T08:00:00Z',
   limits: { responseBudgetTokens: 8000, maxWindowMinutes: 10080, maxEvents: 500, callsPerMinute: 60, maxConcurrent: 2 },
   detectors: [
@@ -22,9 +26,20 @@ const OVERVIEW: McpOverview = {
     { id: 'iban', name: 'IBAN', on: false },
   ],
   tools: [
-    { name: 'logs_overview', title: 'Log overview', description: 'The shape of a window.', takesFreeFilter: false, enabled: true },
-    { name: 'logs_search', title: 'Log search', description: 'Events by filter.', takesFreeFilter: true, enabled: true },
+    { name: 'logs_overview', title: 'Log overview', description: 'The shape of a window.', takesFreeFilter: false, signal: 'logs', defaultOn: true, available: true, enabled: true },
+    { name: 'logs_search', title: 'Log search', description: 'Events by filter.', takesFreeFilter: true, signal: 'logs', defaultOn: true, available: true, enabled: true },
   ],
+};
+
+/** Two of the trace tools, offered beside the log ones by a server that keeps spans. */
+const TRACE_TOOLS: McpBuiltInTool[] = [
+  { name: 'traces_overview', title: 'Trace overview', description: 'Spans of a window.', takesFreeFilter: false, signal: 'traces', defaultOn: false, available: true, enabled: true },
+  { name: 'traces_search', title: 'Search traces', description: 'Traces by TraceQL.', takesFreeFilter: true, signal: 'traces', defaultOn: false, available: true, enabled: true },
+];
+const WITH_TRACES: McpOverview = { ...OVERVIEW, tools: [...OVERVIEW.tools, ...TRACE_TOOLS] };
+/** A server with tracing switched off: it keeps no spans, so its trace tools are not available. */
+const NO_TRACES: McpOverview = {
+  ...OVERVIEW, signals: ['logs'], tools: [...OVERVIEW.tools, ...TRACE_TOOLS.map(t => ({ ...t, available: false }))],
 };
 
 const PROFILES: McpProfile[] = [{
@@ -39,7 +54,7 @@ const SUPPORT: McpProfile = {
   ...PROFILES[0], id: 'p2', name: 'Support', description: '', keyPreview: '11aa22bb…', services: [], publishedTools: [],
 };
 
-const RULES: McpRule[] = [{ id: 'r1', field: 'CardNumber', services: [], action: 'hash' }];
+const RULES: McpRule[] = [{ id: 'r1', field: 'CardNumber', services: [], action: 'hash', signals: ['logs', 'traces', 'metrics'] }];
 
 const TOOLS: McpPublishedTool[] = [{
   id: 't1', name: 'payment_declines', description: 'Declined payments of one merchant.',
@@ -88,6 +103,30 @@ const PREVIEW_STRICT: McpPreview = {
   masked: { total: 3, rules: { CardNumber: 1 }, strict: { PaymentId: 1 }, detectors: { cardNumber: 1 } },
 };
 
+/**
+ * A span as Standard mode answers it: the card number in its URL a token, found by a detector;
+ * the user's id left out by a rule; the name sent as stored.
+ */
+const SPAN: McpSpanPreview = {
+  signal: 'traces', found: true, partial: false, traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7',
+  service: 'payments-api', startTimeUnixNano: 1_764_666_764_103_000_000, durationNanos: 836_000_000, kind: 'server', status: 'error',
+  name: { stored: 'POST /pay', sent: 'POST /pay', by: [] },
+  attributes: [
+    {
+      key: 'url.full', name: 'url.full', stored: 'https://pay.example.com/cb?card=4111111111111111',
+      sent: 'https://pay.example.com/cb?card=h:91c0e2aa5d17', by: ['detector:cardNumber'],
+    },
+    { key: 'enduser.id', name: null, stored: 'u-1042', sent: null, by: ['rule'] },
+  ],
+  masked: { total: 2, rules: { 'enduser.id': 1 }, strict: {}, detectors: { cardNumber: 1 } },
+};
+
+/** A pack of three rules, one of which is here already. */
+const PACK: McpRulePack = {
+  id: 'pii', name: 'Personal data', description: 'Contacts and card numbers.', action: 'hash', signals: ['logs', 'traces', 'metrics'],
+  fields: ['email', 'phone', 'CardNumber'], missing: ['email', 'phone'],
+};
+
 const call = (id: string, status: string, more: Partial<McpCall> = {}): McpCall => ({
   id, at: '2026-11-16T09:14:31.000Z', afterTs: '639000000000000000', tool: 'logs_search', profile: 'Payments team',
   profileId: 'p1', status, events: 3, masked: 1, tokens: 60, elapsedMs: 12, arguments: '{}', refusal: null, refusalKind: null,
@@ -107,7 +146,10 @@ interface World {
   overview?: McpOverview;
   profiles?: McpProfile[];
   tools?: McpPublishedTool[];
+  rules?: McpRule[];
   summary?: McpSummary;
+  /** The count of calls; null leaves its read unanswered, for the case to answer. */
+  usage?: typeof USAGE | null;
 }
 
 /**
@@ -182,11 +224,11 @@ describe('Settings → AI / MCP', () => {
     await settle(f);
     http.expectOne('/api/mcp').flush(overview);
     http.expectOne('/api/mcp/profiles').flush(world.profiles ?? PROFILES);
-    http.expectOne('/api/mcp/rules').flush(RULES);
+    http.expectOne('/api/mcp/rules').flush(world.rules ?? RULES);
     http.expectOne('/api/mcp/tools').flush({ builtIn: overview.tools, published: world.tools ?? TOOLS });
     await settle(f);
     http.expectOne(isSummary).flush(world.summary ?? SUMMARY);
-    http.expectOne(isUsage).flush(USAGE);
+    if (world.usage !== null) http.expectOne(isUsage).flush(world.usage ?? USAGE);
     http.expectOne(r => r.url.startsWith('/api/events/services')).flush(['payments-api', 'acquiring-gw']);
     await settle(f);
   }
@@ -434,7 +476,9 @@ describe('Settings → AI / MCP', () => {
     const row = el(f, '[role=row].pick');
     expect(row.textContent).toContain('Payments team');
     expect(row.textContent).toContain('7a3f09c1…');
-    expect(row.textContent).toContain('2 built-in + 1 published');
+    // The built-in tools by signal, the published ones under them.
+    expect(row.textContent).toContain('Logs 2');
+    expect(row.textContent).toContain('1 published');
     expect(row.textContent).toContain('never');
     expect(dirty.dirtyTabsList()).toEqual([]);
 
@@ -467,12 +511,152 @@ describe('Settings → AI / MCP', () => {
 
     // The list shows the change from its own answer, before anything is read again.
     expect(el(f, '[role=row].pick').textContent).toContain('Payments developers');
-    expect(el(f, '[role=row].pick').textContent).toContain('2 built-in');
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2');
     expect(el(f, '[role=row].pick').textContent).not.toContain('published');
     expect(dirty.dirtyTabsList()).toEqual([]);
     // Profiles and tools name each other, so both are read again after a change to either.
     await lists(f, [saved], [{ ...TOOLS[0], profiles: [] }]);
     expect(dirty.dirtyTabsList()).toEqual([]);
+  });
+
+  it('a profile\'s tools are switched by signal, a group\'s switch turning on every tool of it that can be', async () => {
+    const f = await open('profiles', { overview: WITH_TRACES });
+    const count = (label: string): string => el(f, `app-mcp-profiles-tab [role=group][aria-label="${label} tools"] .m-pill`).textContent!;
+    const tool = (name: string): HTMLButtonElement => el(f, `app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="${name}"]`);
+
+    expect(count('Logs')).toBe('2 of 2');
+    // traces_aggregate comes with a later update: drawn in its place, never switched on.
+    expect(count('Traces')).toBe('0 of 3');
+    expect(tool('traces_aggregate').disabled).toBe(true);
+    expect(tool('traces_aggregate').closest('[title]')!.getAttribute('title'))
+      .toBe('Comes with a later update: the server does not offer it yet.');
+    // Every metric tool comes later, so the group's own switch has nothing to switch.
+    expect(el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Metrics tools"]').disabled).toBe(true);
+
+    el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Traces tools"]').click();
+    await settle(f);
+    expect(['traces_overview', 'traces_search', 'traces_aggregate'].map(n => tool(n).getAttribute('aria-checked')))
+      .toEqual(['true', 'true', 'false']);
+    expect(count('Traces')).toBe('2 of 3');
+    expect(dirty.dirtyTabsList()).toEqual(['ai-mcp']);
+
+    button(f, 'Save').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/profiles/p1' });
+    // One list of names, as before: the server tells the signals apart by the names.
+    expect(put.request.body).toEqual({ tools: ['logs_overview', 'logs_search', 'traces_overview', 'traces_search'] });
+    const saved = { ...PROFILES[0], tools: ['logs_overview', 'logs_search', 'traces_overview', 'traces_search'] };
+    put.flush(saved);
+    await settle(f);
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2 · Traces 2');
+
+    // Off while any of its tools is on, the group's switch turns them all off.
+    el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Traces tools"]').click();
+    await settle(f);
+    expect(count('Traces')).toBe('0 of 3');
+    button(f, 'Cancel').click();
+    await settle(f);
+    await lists(f, [saved], TOOLS);
+  });
+
+  it('a trace tool is not offered while the server keeps no spans, and the switch says so', async () => {
+    const f = await open('profiles', { overview: NO_TRACES });
+    const tool = el<HTMLButtonElement>(f, 'app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="traces_search"]');
+    expect(tool.disabled).toBe(true);
+    expect(tool.getAttribute('aria-checked')).toBe('false');
+    expect(tool.closest('[title]')!.getAttribute('title')).toBe('Not offered: tracing is switched off on this server.');
+    expect(el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Traces tools"]').disabled).toBe(true);
+  });
+
+  it('a new profile starts with the tools the server gives a new profile: the log tools', async () => {
+    const f = await open('profiles', { overview: WITH_TRACES });
+    button(f, 'New profile').click();
+    await settle(f);
+    expect(all(f, 'app-mcp-profiles-tab .tool-grid button.m-sw[aria-checked=true]').map(b => b.getAttribute('aria-label')))
+      .toEqual(['logs_overview', 'logs_search']);
+    // The free-form switch names what it withdraws, a later update's tools included.
+    expect(text(f)).toContain(
+      'Off withdraws the tools that take a question the AI writes: logs_search, traces_search, traces_aggregate, metrics_query.');
+  });
+
+  it('a published tool granted under a built-in tool\'s name takes the built-in one\'s place in the profile', async () => {
+    const shared: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', sharesBuiltInName: true };
+    const f = await open('profiles', { profiles: [{ ...PROFILES[0], publishedTools: ['t3'] }], tools: [shared] });
+
+    // The list counts what the key is offered: its logs_search is the published one.
+    const row = el(f, '[role=row].pick');
+    expect(row.textContent).toContain('Logs 1');
+    expect(row.textContent).toContain('1 published');
+    const builtIn = el<HTMLButtonElement>(f, 'app-mcp-profiles-tab [role=group][aria-label="Logs tools"] button.m-sw[aria-label="logs_search"]');
+    expect(builtIn.disabled).toBe(true);
+    expect(builtIn.getAttribute('aria-checked')).toBe('false');
+    expect(builtIn.closest('[title]')!.getAttribute('title'))
+      .toBe('Not offered: the published logs_search granted to this profile takes its place.');
+    // The title shows to a pointer only: a screen reader is told why by the text the switch points at.
+    expect(el(f, `#${builtIn.getAttribute('aria-describedby')}`).textContent)
+      .toBe('Not offered: the published logs_search granted to this profile takes its place.');
+    // Two switches, two names: the published one says it is the published one.
+    const published = all<HTMLButtonElement>(f, 'app-mcp-profiles-tab [role=group][aria-label="Published tools"] .tool-grid button.m-sw');
+    expect(published.map(b => b.getAttribute('aria-label'))).toEqual(['logs_search, published']);
+    expect(published[0].hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  it('the Published group\'s switch turns on the published tools that take no built-in one\'s place, and turns every one off', async () => {
+    const shared: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', profiles: [], sharesBuiltInName: true };
+    const draft: McpPublishedTool = { ...REFUNDS, id: 't4', name: 'chargebacks', published: false };
+    const tools = [{ ...TOOLS[0], profiles: [] }, REFUNDS, shared, draft];
+    const f = await open('profiles', { profiles: [{ ...PROFILES[0], publishedTools: [] }], tools });
+    const group = (): HTMLButtonElement => el(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Published tools"]');
+    const on = (): string[] => all<HTMLButtonElement>(f, 'app-mcp-profiles-tab [role=group][aria-label="Published tools"] .tool-grid button.m-sw[aria-checked=true]')
+      .map(b => b.getAttribute('aria-label')!);
+    const builtIn = (): HTMLButtonElement =>
+      el(f, 'app-mcp-profiles-tab [role=group][aria-label="Logs tools"] button.m-sw[aria-label="logs_search"]');
+
+    // On: the published tools — not the draft, and not the log query that would stand in for
+    // the built-in logs_search of this key.
+    group().click();
+    await settle(f);
+    expect(on()).toEqual(['payment_declines', 'refunds']);
+    expect(builtIn().disabled).toBe(false);
+    expect(builtIn().getAttribute('aria-checked')).toBe('true');
+
+    // Switched on by itself, the one under a built-in name does stand in for it.
+    el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="logs_search, published"]').click();
+    await settle(f);
+    expect(builtIn().disabled).toBe(true);
+
+    // Off: every published tool that is on, that one included.
+    group().click();
+    await settle(f);
+    expect(on()).toEqual([]);
+    expect(builtIn().getAttribute('aria-checked')).toBe('true');
+
+    group().click();
+    await settle(f);
+    button(f, 'Save').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/profiles/p1' });
+    expect(put.request.body).toEqual({ publishedTools: ['t1', 't2'] });
+    const saved = { ...PROFILES[0], publishedTools: ['t1', 't2'] };
+    put.flush(saved);
+    await lists(f, [saved], tools.map(t => (saved.publishedTools.includes(t.id) ? { ...t, profiles: ['p1'] } : t)));
+  });
+
+  it('the Published group\'s switch is not to be used while all it holds is switched on one by one, and turns those off', async () => {
+    const shared: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', profiles: [], sharesBuiltInName: true };
+    const draft: McpPublishedTool = { ...REFUNDS, id: 't4', name: 'chargebacks', published: false };
+    const f = await open('profiles', { profiles: [{ ...PROFILES[0], publishedTools: [] }], tools: [shared, draft] });
+    const group = (): HTMLButtonElement => el(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Published tools"]');
+    // A draft and a log query under a built-in name: nothing the group's switch would turn on.
+    expect(group().disabled).toBe(true);
+
+    el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="chargebacks"]').click();
+    await settle(f);
+    expect(group().disabled).toBe(false);
+    group().click();
+    await settle(f);
+    expect(all(f, 'app-mcp-profiles-tab [role=group][aria-label="Published tools"] .tool-grid button.m-sw[aria-checked=true]')).toEqual([]);
+    expect(group().disabled).toBe(true);
   });
 
   it('a card filled before somebody else narrowed the profile cannot widen it again by saving a new name', async () => {
@@ -1879,18 +2063,444 @@ describe('Settings → AI / MCP', () => {
     button(f, 'Add rule').click();
     await settle(f);
 
-    const action = el<HTMLSelectElement>(f, '.modal select.m-select');
-    const says = (): string => action.closest('label')!.querySelector('.m-hint')!.textContent!.trim();
+    const action = el(f, '.modal [role=group][aria-labelledby=mcp-rule-action]');
+    const says = (): string => action.closest('.m-fld')!.querySelector(':scope > .m-hint')!.textContent!.trim();
     expect(says()).toBe(
       'Replace the value with its token. The AI can still match and search by it. Where two rules match one field, the more protective wins.');
 
     // The server lets what is under a kept path through Strict mode and leaves the detectors on
     // it: a keep on `card` does not send `payment.card.number` as stored. The editor says so.
-    choose(action, 'keep');
+    button(f, 'Keep', '.modal [aria-labelledby=mcp-rule-action]').click();
     await settle(f);
     expect(says()).toBe(
       'Send the value as stored; in Strict mode this is the allow-list. Properties under it are let through as well, ' +
       'and the detectors still check them. Where two rules match one field, the more protective wins.');
+  });
+
+  it('a new rule\'s signals follow its action until they are set by hand, and are sent with it', async () => {
+    const f = await openMasking();
+    button(f, 'Add rule').click();
+    await settle(f);
+    const checks = (): HTMLInputElement[] => all<HTMLInputElement>(f, '.modal fieldset input[type=checkbox]');
+    const ticked = (): string[] => checks().filter(c => c.checked).map(c => c.closest('label')!.textContent!.trim());
+    const action = (label: string): void => button(f, label, '.modal [aria-labelledby=mcp-rule-action]').click();
+
+    // A hash hides a value wherever it is: every signal.
+    expect(ticked()).toEqual(['Logs', 'Traces', 'Metrics']);
+    action('Keep');
+    await settle(f);
+    expect(ticked()).toEqual(['Logs']);
+    // A keep on @name keeps the span name.
+    type(el<HTMLInputElement>(f, '.modal input[placeholder="CardNumber"]'), '@name');
+    await settle(f);
+    expect(ticked()).toEqual(['Traces']);
+    expect(text(f)).toContain('In traces, the span name; in logs, the property with this name.');
+
+    // Set by hand, they stay as set whatever the action becomes.
+    checks()[0].click();
+    await settle(f);
+    expect(ticked()).toEqual(['Logs', 'Traces']);
+    action('Hash');
+    await settle(f);
+    expect(ticked()).toEqual(['Logs', 'Traces']);
+
+    button(f, 'Save', '.modal').click();
+    await settle(f);
+    const post = http.expectOne({ method: 'POST', url: '/api/mcp/rules' });
+    expect(post.request.body).toEqual({ field: '@name', services: [], action: 'hash', signals: ['logs', 'traces'] });
+    post.flush({ id: 'r2', field: '@name', services: [], action: 'hash', signals: ['logs', 'traces'] });
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    expect(all(f, '.modal')).toEqual([]);
+    const row = all(f, '[aria-label="Field rules"] [role=row]').find(r => r.textContent!.includes('@name'))!;
+    expect(row.querySelector('.signals')!.getAttribute('aria-label')).toBe('logs, traces');
+    expect([...row.querySelectorAll('.m-sig.on')].map(s => s.textContent)).toEqual(['logs', 'traces']);
+  });
+
+  /** The signal boxes ticked in the rule dialog, by their labels. */
+  const tickedSignals = (f: ComponentFixture<unknown>): string[] => all<HTMLInputElement>(f, '.modal fieldset input[type=checkbox]')
+    .filter(c => c.checked).map(c => c.closest('label')!.textContent!.trim());
+
+  it('an edited rule keeps its own signals while it keeps its action, as the server saves it, and sends them', async () => {
+    // A keep of the pack "shown in Strict mode": for spans and series, not for the log property.
+    const ROUTE: McpRule = { id: 'r2', field: 'http.route', services: [], action: 'keep', signals: ['traces', 'metrics'] };
+    const f = await open('masking', { rules: [...RULES, ROUTE] });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    el<HTMLButtonElement>(f, 'button[aria-label="Edit the rule for http.route"]').click();
+    await settle(f);
+    const action = (label: string): void => button(f, label, '.modal [aria-labelledby=mcp-rule-action]').click();
+    expect(tickedSignals(f)).toEqual(['Traces', 'Metrics']);
+
+    // Given an action that hides, the rule hides in every signal…
+    action('Hash');
+    await settle(f);
+    expect(tickedSignals(f)).toEqual(['Logs', 'Traces', 'Metrics']);
+    // …and given its own back, it is the keep it was: not a keep for logs, which would have Strict
+    // mode hash http.route in spans and series, and the pack offer the rule again.
+    action('Keep');
+    await settle(f);
+    expect(tickedSignals(f)).toEqual(['Traces', 'Metrics']);
+    // Another field on the same side of @name: still its own.
+    type(el<HTMLInputElement>(f, '.modal input[placeholder="CardNumber"]'), 'http.target');
+    await settle(f);
+    expect(tickedSignals(f)).toEqual(['Traces', 'Metrics']);
+
+    button(f, 'Save', '.modal').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/rules/r2' });
+    expect(put.request.body).toEqual({ field: 'http.target', services: [], action: 'keep', signals: ['traces', 'metrics'] });
+    put.flush({ ...ROUTE, field: 'http.target' });
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    expect(all(f, '.modal')).toEqual([]);
+  });
+
+  it('a keep on @name retyped off it and back is its own again, signals and all', async () => {
+    const NAME: McpRule = { id: 'r2', field: '@name', services: [], action: 'keep', signals: ['logs', 'traces'] };
+    const f = await open('masking', { rules: [...RULES, NAME] });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    el<HTMLButtonElement>(f, 'button[aria-label="Edit the rule for @name"]').click();
+    await settle(f);
+    const field = el<HTMLInputElement>(f, '.modal input[placeholder="CardNumber"]');
+    expect(tickedSignals(f)).toEqual(['Logs', 'Traces']);
+
+    // The last letter erased: a keep off @name, as a new one would be — for logs.
+    type(field, '@nam');
+    await settle(f);
+    expect(tickedSignals(f)).toEqual(['Logs']);
+    // Typed again: the saved rule's own, not a new keep on @name's traces alone.
+    type(field, '@name');
+    await settle(f);
+    expect(tickedSignals(f)).toEqual(['Logs', 'Traces']);
+
+    button(f, 'Save', '.modal').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/rules/r2' });
+    expect(put.request.body).toEqual({ field: '@name', services: [], action: 'keep', signals: ['logs', 'traces'] });
+    put.flush(NAME);
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    // The rules written before the update: a keep on @name among them was one for the log property.
+    expect(text(f)).toContain('Rules from before the update got the same, except a keep on @name: '
+      + 'written for the log property of that name, it applies to logs.');
+  });
+
+  it('a rule for metrics alone has no count of the day: no tool reads metrics yet', async () => {
+    const LABEL: McpRule = { id: 'r2', field: 'customer.id', services: [], action: 'remove', signals: ['metrics'] };
+    const f = await open('masking', { rules: [...RULES, LABEL], summary: { ...SUMMARY, rules: { r1: 18204, r2: 5 } } });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    const seen = (field: string): string => all(f, '[aria-label="Field rules"] [role=row]')
+      .find(r => r.firstElementChild?.textContent === field)!.querySelectorAll('[role=cell]')[4].textContent!;
+    expect(seen('CardNumber')).toBe(fmtCount(18204));
+    // Whatever the server counts for it: the count is of answers, and no answer holds a metric.
+    expect(seen('customer.id')).toBe('—');
+  });
+
+  it('a rule for no signal at all is refused at its signals', async () => {
+    const f = await openMasking();
+    el<HTMLButtonElement>(f, 'button[aria-label="Edit the rule for CardNumber"]').click();
+    await settle(f);
+    for (const box of all<HTMLInputElement>(f, '.modal fieldset input[type=checkbox]')) {
+      box.click();
+      await settle(f);
+    }
+    button(f, 'Save', '.modal').click();
+    await settle(f);
+    // Nothing is sent: the case would fail on an unexpected request.
+    expect(el(f, '#mcp-rule-error').textContent).toBe('A rule applies to at least one of logs, traces and metrics.');
+    expect(el(f, '.modal fieldset').getAttribute('aria-describedby')).toBe('mcp-rule-error');
+  });
+
+  it('adds a rule pack\'s missing rules, ordinary rules from then on', async () => {
+    const f = await openMasking();
+    button(f, 'Add rule pack').click();
+    await settle(f);
+    http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' }).flush([PACK]);
+    await settle(f);
+    expect(text(f)).toContain('Hash · 3 rules · logs, traces, metrics · 1 already here');
+
+    button(f, 'Add 2 rules', '#mcp-rule-packs').click();
+    await settle(f);
+    const add = http.expectOne({ method: 'POST', url: '/api/mcp/rules/packs/pii' });
+    const signals: McpRule['signals'] = ['logs', 'traces', 'metrics'];
+    add.flush({ added: [
+      { id: 'r2', field: 'email', services: [], action: 'hash', signals },
+      { id: 'r3', field: 'phone', services: [], action: 'hash', signals },
+    ] });
+    await settle(f);
+    // What each pack would add has changed, so the packs are read again; and the preview with them.
+    http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' }).flush([{ ...PACK, missing: [] }]);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+
+    expect(button(f, 'All added', '#mcp-rule-packs').disabled).toBe(true);
+    expect(all(f, 'button[aria-label^="Edit the rule for"]').map(b => b.getAttribute('aria-label')))
+      .toEqual(['Edit the rule for CardNumber', 'Edit the rule for email', 'Edit the rule for phone']);
+  });
+
+  it('a slow read of the packs does not land on top of the one a pack added since asked for', async () => {
+    const f = await openMasking();
+    const packs = (): void => button(f, 'Add rule pack').click();
+    packs();
+    await settle(f);
+    http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' }).flush([PACK]);
+    await settle(f);
+
+    // Shut and shown again: read afresh — slowly. The packs read before are on screen meanwhile.
+    packs();
+    await settle(f);
+    packs();
+    await settle(f);
+    const slow = http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' });
+    button(f, 'Add 2 rules', '#mcp-rule-packs').click();
+    await settle(f);
+    http.expectOne({ method: 'POST', url: '/api/mcp/rules/packs/pii' }).flush({ added: [
+      { id: 'r2', field: 'email', services: [], action: 'hash', signals: ['logs', 'traces', 'metrics'] },
+      { id: 'r3', field: 'phone', services: [], action: 'hash', signals: ['logs', 'traces', 'metrics'] },
+    ] });
+    await settle(f);
+    // The read after the pack takes the slow one's place.
+    http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' }).flush([{ ...PACK, missing: [] }]);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    expect(slow.cancelled).toBe(true);
+    // Were it still out, its answer — of the rules before the pack — would offer the two again.
+    if (!slow.cancelled) slow.flush([PACK]);
+    await settle(f);
+
+    expect(button(f, 'All added', '#mcp-rule-packs').disabled).toBe(true);
+    expect(all(f, '#mcp-rule-packs [role=alert]')).toEqual([]);
+  });
+
+  it('a first read of the packs that a change of the rules takes over ends as the read that took it over: refused, it says so', async () => {
+    const f = await openMasking();
+    button(f, 'Add rule pack').click();
+    await settle(f);
+    const first = http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' });
+    expect(text(f)).toContain('Reading the packs…');
+
+    // A rule deleted while the packs are on their way: what a pack would add has changed.
+    el<HTMLButtonElement>(f, 'button[aria-label="Edit the rule for CardNumber"]').click();
+    await settle(f);
+    button(f, 'Delete rule', '.modal').click();
+    await settle(f);
+    button(f, 'Delete rule', '.modal').click();
+    await settle(f);
+    http.expectOne({ method: 'DELETE', url: '/api/mcp/rules/r1' }).flush(null, NO_CONTENT);
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+
+    // Read again in the first read's place — its answer would be of the rules before.
+    expect(first.cancelled).toBe(true);
+    expect(text(f)).toContain('Reading the packs…');
+    // Refused, the read that took its place says so where the panel waits for the packs.
+    http.expectOne({ method: 'GET', url: '/api/mcp/rules/packs' }).flush(null, { status: 500, statusText: 'Server Error' });
+    await settle(f);
+    expect(text(f)).not.toContain('Reading the packs…');
+    expect(el(f, '#mcp-rule-packs [role=alert]').textContent).toContain('The rule packs could not be read.');
+  });
+
+  it('shows a span as stored and as sent, with what hid each value', async () => {
+    const f = await open('masking', { overview: WITH_TRACES });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    const req = http.expectOne('/api/mcp/preview');
+    expect(req.request.body).toEqual({ signal: 'traces', mode: 'standard' });
+    req.flush(SPAN);
+    await settle(f);
+
+    const rows = all(f, '[aria-label="One span as stored and as sent"] .span-row')
+      .map(r => [...r.querySelectorAll('[role=cell]')].map(c => c.textContent!.trim()));
+    expect(rows).toEqual([
+      ['@name', 'POST /pay', 'POST /pay', 'nothing: sent as stored'],
+      ['url.full', 'https://pay.example.com/cb?card=4111111111111111', 'https://pay.example.com/cb?card=h:91c0e2aa5d17', 'detector · card number'],
+      ['enduser.id', 'u-1042', '(removed)', 'a field rule'],
+    ]);
+    // What tells the span apart while its name may be hidden, its start to the millisecond.
+    expect(el(f, 'app-mcp-masking-tab .facts').textContent).toContain('2025-12-02T09:12:44.103Z');
+    expect(el(f, 'app-mcp-masking-tab .facts').textContent).toContain('836 ms');
+    expect(text(f)).toContain('among all services, read page by page. 1 value replaced: 1 by detectors; 1 attribute removed.');
+
+    // Back to logs: the event taken before is still there, not asked for again.
+    button(f, 'Logs', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    expect(all(f, '.kv')).toHaveLength(2);
+  });
+
+  it('the span name\'s row is no attribute\'s, and what nothing hid is said to go as stored, not to be looked at', async () => {
+    // Strict mode, and a keep on http.route: sent as stored, and no detector looked at it.
+    const KEEP: McpRule = { id: 'r2', field: 'http.route', services: [], action: 'keep', signals: ['traces'] };
+    const NAMED: McpSpanPreview = {
+      ...SPAN,
+      attributes: [
+        { key: 'name', name: 'name', stored: 'checkout', sent: 'h:5a5a5a5a5a5a', by: ['strict'] },
+        { key: 'http.route', name: 'http.route', stored: '/pay/{id}', sent: '/pay/{id}', by: [] },
+        { key: 'payload', name: 'payload', stored: '{"a":[[[]]]}', sent: 'h:0f0f0f0f0f0f', by: ['detector:tooDeep'] },
+      ],
+      masked: { total: 2, rules: {}, strict: { name: 1 }, detectors: { tooDeep: 1 } },
+    };
+    const f = await open('masking', { overview: WITH_TRACES, rules: [...RULES, KEEP] });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    button(f, 'Strict', '[aria-label="Masking mode"]').click();
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW_STRICT);
+    await settle(f);
+    button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    const first = http.expectOne('/api/mcp/preview');
+    expect(first.request.body).toEqual({ signal: 'traces', mode: 'strict' });
+    first.flush(NAMED);
+    await settle(f);
+
+    // Taken again, the table is laid over the rows it has — where two rows sharing a key are
+    // warned of (NG0955), and one of them may be drawn with the other's value.
+    const warn = vi.spyOn(console, 'warn');
+    press(el<HTMLInputElement>(f, 'input[aria-label="TraceQL that picks the span"]'), 'Enter');
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush({ ...NAMED });
+    await settle(f);
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('NG0955'))).toEqual([]);
+
+    const rows = all(f, '[aria-label="One span as stored and as sent"] .span-row')
+      .map(r => [...r.querySelectorAll('[role=cell]')].map(c => c.textContent!.trim()));
+    expect(rows).toEqual([
+      // Named as a rule names it, apart from the attribute called name.
+      ['@name', 'POST /pay', 'POST /pay', 'nothing: sent as stored'],
+      ['name', 'checkout', 'h:5a5a5a5a5a5a', 'Strict mode'],
+      ['http.route', '/pay/{id}', '/pay/{id}', 'nothing: sent as stored'],
+      ['payload', '{"a":[[[]]]}', 'h:0f0f0f0f0f0f', 'detector · nested too deep'],
+    ]);
+  });
+
+  it('the sentence under a span names the services of the profile its answer was taken as', async () => {
+    const f = await open('masking', { overview: WITH_TRACES });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    const previewAs = (): HTMLSelectElement => el(f, 'select[aria-label="Preview as"]');
+    const asProfile = 'among the services Payments team sees, read page by page.';
+    choose(previewAs(), 'p1');
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    const taken = http.expectOne('/api/mcp/preview');
+    expect(taken.request.body).toEqual({ signal: 'traces', profileId: 'p1' });
+    taken.flush(SPAN);
+    await settle(f);
+    expect(text(f)).toContain(asProfile);
+
+    // The mode chosen, its answer still on its way: the span shown is the profile's.
+    choose(previewAs(), 'mode:standard');
+    await settle(f);
+    const asMode = http.expectOne('/api/mcp/preview');
+    expect(asMode.request.body).toEqual({ signal: 'traces', mode: 'standard' });
+    expect(text(f)).toContain(asProfile);
+    asMode.flush(SPAN);
+    await settle(f);
+    expect(text(f)).toContain('among all services, read page by page.');
+
+    // Taken as the profile again, which is then deleted: "Preview as" goes back to the mode
+    // without asking again, and the span shown is still the one the profile's answer held.
+    choose(previewAs(), 'p1');
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(SPAN);
+    await settle(f);
+    await show(f, 'Profiles');
+    button(f, 'Delete profile', 'app-mcp-profiles-tab .card').click();
+    await settle(f);
+    button(f, 'Delete profile', '.modal').click();
+    await settle(f);
+    http.expectOne({ method: 'DELETE', url: '/api/mcp/profiles/p1' }).flush(null, NO_CONTENT);
+    await lists(f, [], TOOLS.map(t => ({ ...t, profiles: [] })));
+    await show(f, 'Masking');
+    expect(previewAs().value).toBe('mode:standard');
+    expect(text(f)).toContain(asProfile);
+  });
+
+  it('a TraceQL the server cannot read is refused at the query', async () => {
+    const f = await open('masking', { overview: WITH_TRACES });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(SPAN);
+    await settle(f);
+
+    const query = el<HTMLInputElement>(f, 'input[aria-label="TraceQL that picks the span"]');
+    type(query, 'status = error &&');
+    await settle(f);
+    press(query, 'Enter');
+    await settle(f);
+    const req = http.expectOne('/api/mcp/preview');
+    expect(req.request.body).toEqual({ signal: 'traces', query: 'status = error &&', mode: 'standard' });
+    req.flush({ error: 'Invalid TraceQL: Unexpected end.', field: 'query' }, { status: 400, statusText: 'Bad Request' });
+    await settle(f);
+
+    expect(el(f, '#mcp-preview-error').textContent).toBe('Invalid TraceQL: Unexpected end.');
+    expect(query.getAttribute('aria-invalid')).toBe('true');
+    expect(query.getAttribute('aria-describedby')).toBe('mcp-preview-error');
+  });
+
+  it('a server that keeps no spans offers no span preview, and says why without asking', async () => {
+    const f = await open('masking', { overview: NO_TRACES });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    const traces = button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]');
+    expect(traces.getAttribute('aria-disabled')).toBe('true');
+    traces.click();
+    await settle(f);
+    // Nothing is asked: the case would fail on an unexpected request.
+    expect(el(f, 'app-mcp-masking-tab .m-state').textContent)
+      .toBe('Tracing is switched off on this server, so there are no spans to preview.');
+  });
+
+  it('a span read says what it could not do: stop before the end, read the attributes, reach the store', async () => {
+    const f = await open('masking', { overview: WITH_TRACES });
+    http.expectOne('/api/mcp/preview').flush(PREVIEW);
+    await settle(f);
+    button(f, 'Traces', 'app-mcp-masking-tab [aria-label=Signal]').click();
+    await settle(f);
+    // Stopped before the end: no answer that there is none.
+    http.expectOne('/api/mcp/preview').flush({ signal: 'traces', found: false, partial: true });
+    await settle(f);
+    expect(el(f, 'app-mcp-masking-tab .m-state.warn').textContent!.trim()).toBe(
+      'The read stopped before it found a span — at the time budget, at a millisecond that holds more spans than one read takes, ' +
+      'or at a stored file that could not be read — so there may be one. Narrow the query, or try again.');
+
+    // Found, its attributes not read from their file: the name alone, and no word on what was hidden.
+    const query = el<HTMLInputElement>(f, 'input[aria-label="TraceQL that picks the span"]');
+    press(query, 'Enter');
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush({
+      ...SPAN, attributes: [], attributesUnreadable: true, masked: { total: 0, rules: {}, strict: {}, detectors: {} },
+    });
+    await settle(f);
+    expect(all(f, '[aria-label="One span as stored and as sent"] [role=columnheader]')[0].textContent!.trim()).toBe('Part');
+    expect(all(f, '[aria-label="One span as stored and as sent"] .span-row')).toHaveLength(1);
+    expect(el(f, 'app-mcp-masking-tab .m-state.warn').textContent!.trim())
+      .toBe('The attributes of this span could not be read from its stored file: only its name is shown.');
+    expect(text(f)).not.toContain('Nothing in this span is hidden.');
+
+    // The trace store shut down: the server's own words, as a fault.
+    press(query, 'Enter');
+    await settle(f);
+    http.expectOne('/api/mcp/preview').flush(
+      { error: 'The trace store has shut down and cannot answer. Traces are available again once the server has restarted.' }, BUSY);
+    await settle(f);
+    const error = el(f, '#mcp-preview-error');
+    expect(error.textContent).toBe('The trace store has shut down and cannot answer. Traces are available again once the server has restarted.');
+    expect(error.classList).toContain('err');
   });
 
   // ── Tools ───────────────────────────────────────────────────────────────────
@@ -1917,6 +2527,101 @@ describe('Settings → AI / MCP', () => {
     // The published tool is listed with its own arguments, without the window every tool takes.
     expect(text(f)).toContain('payment_declines');
     expect(text(f)).toContain('1 204');
+  });
+
+  it('calls are a dash until they have been counted: not yet known is no zero', async () => {
+    const f = await open('tools', { usage: null });
+    await offered(f);
+    const builtIn = (name: string): string =>
+      el(f, `button.m-sw[aria-label="${name} for every profile"]`).closest('[role=row]')!.lastElementChild!.textContent!.trim();
+    const published = (): string => all(f, '[aria-label="Published tools"] [role=row]')
+      .find(r => r.textContent!.includes('payment_declines'))!.querySelectorAll('[role=cell]')[4].textContent!.trim();
+    expect([builtIn('logs_overview'), builtIn('logs_search'), published()]).toEqual(['—', '—', '—']);
+
+    http.expectOne(isUsage).flush(USAGE);
+    await settle(f);
+    expect([builtIn('logs_overview'), builtIn('logs_search'), published()]).toEqual(['0', fmtCount(2961), fmtCount(1204)]);
+  });
+
+  it('lists the built-in tools by signal, a later update\'s greyed with a switch that cannot be used', async () => {
+    const f = await open('tools', { overview: WITH_TRACES });
+    await offered(f);
+
+    expect(all(f, 'app-mcp-tools-tab .m-table').map(t => t.getAttribute('aria-label')))
+      .toEqual(['Logs tools', 'Traces tools', 'Metrics tools', 'Published tools']);
+    const later = el<HTMLButtonElement>(f, 'button.m-sw[aria-label="traces_aggregate for every profile"]');
+    expect(later.disabled).toBe(true);
+    const row = later.closest('[role=row]')!;
+    expect(row.getAttribute('title')).toBe('Comes with a later update: the server does not offer it yet.');
+    // A tool nobody can call yet has no calls to count.
+    expect(row.lastElementChild!.textContent).toBe('later');
+    // A tool that takes a filter the AI writes says so: a profile's Free-form filters switch withdraws it.
+    expect(el(f, 'button.m-sw[aria-label="traces_search for every profile"]').closest('[role=row]')!.querySelector('.m-sig')!.textContent)
+      .toBe('filter');
+  });
+
+  it('a tool of a signal the server keeps nothing of is greyed, whatever its switch says', async () => {
+    const f = await open('tools', { overview: NO_TRACES });
+    await offered(f);
+    const tool = (name: string): HTMLButtonElement => el(f, `button.m-sw[aria-label="${name} for every profile"]`);
+    const named = (name: string): HTMLElement => tool(name).closest('[role=row]')!.querySelector<HTMLElement>('.m-cd')!;
+
+    expect(named('logs_search').classList).not.toContain('m-dim');
+    // Switched on for the server, and offered to nobody: tracing is off.
+    expect(tool('traces_search').getAttribute('aria-checked')).toBe('true');
+    expect(named('traces_search').classList).toContain('m-dim');
+    expect(el(f, '[aria-label="Traces tools"]').textContent).toContain('greyed out while tracing is switched off on this server');
+  });
+
+  it('a published tool saved under a name a built-in tool took later says which profiles get which', async () => {
+    const shared: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', sharesBuiltInName: true };
+    const f = await open('tools', { tools: [shared] });
+    await offered(f);
+
+    const row = all(f, '[aria-label="Published tools"] [role=row]').find(r => r.textContent!.includes('logs_search'))!;
+    expect(row.textContent).toContain('shares a built-in name');
+    expect(text(f)).toContain(
+      'This logs_search was saved before the built-in tool took the name. Payments team, granted it, is offered this log query ' +
+      'under that name and not the built-in logs_search; any other profile is offered the built-in one where it has that switched on. ' +
+      'Its calls are counted apart.');
+  });
+
+  it('a draft under a built-in tool\'s name is said to be offered to nobody, on Tools and on Profiles', async () => {
+    const draft: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', sharesBuiltInName: true, published: false };
+    const f = await open('tools', { tools: [draft] });
+    await offered(f);
+    expect(text(f)).toContain(
+      'This logs_search was saved before the built-in tool took the name. As a draft it is offered to no profile: ' +
+      'a profile is offered the built-in logs_search where it has that switched on.');
+
+    await show(f, 'Profiles');
+    expect(text(f)).toContain(
+      'logs_search under Published is a draft of a log query saved before the built-in tool took that name. A draft is offered ' +
+      'to no profile: a profile it is switched on in is still offered the built-in logs_search where it has that switched on.');
+  });
+
+  it('lists what a profile is offered by signal, a published tool in a built-in one\'s place marked so', async () => {
+    const shared: McpPublishedTool = { ...TOOLS[0], id: 't3', name: 'logs_search', sharesBuiltInName: true };
+    const f = await open('tools', { overview: WITH_TRACES, tools: [shared] });
+    http.expectOne('/api/mcp/profiles/p1/tools').flush({
+      tools: [
+        { name: 'logs_overview', description: 'The shape of a window.', builtIn: true, inputSchema: { properties: { from: {}, to: {} }, required: [] } },
+        { name: 'traces_search', description: 'Traces by TraceQL.', builtIn: true, inputSchema: { properties: { filter: {} }, required: ['filter'] } },
+        { name: 'logs_search', description: shared.description, builtIn: false, inputSchema: shared.inputSchema },
+      ],
+    });
+    await settle(f);
+
+    const groups = all(f, '.offered-group');
+    expect(groups.map(g => g.getAttribute('aria-label'))).toEqual(['Logs', 'Traces', 'Published']);
+    // A built-in tool goes by its title, as the profile card names it.
+    expect(groups[0].querySelector('.offered')!.textContent).toContain('Log overview');
+    const inPlace = groups[2].querySelector('.offered')!;
+    expect(inPlace.querySelector('.offered-name')!.textContent).toBe('logs_search');
+    expect(inPlace.querySelector('.m-sig')!.textContent).toBe('in place of built-in');
+    expect(text(f)).toContain(
+      'Payments team is granted the published logs_search, so that is the logs_search its list holds; ' +
+      'the built-in one is left out of Logs. A profile not granted it is offered the built-in one where it has that switched on.');
   });
 
   it('every built-in tool\'s switch waits while one is on its way', async () => {
@@ -2250,6 +2955,48 @@ describe('Settings → AI / MCP', () => {
       .toEqual(['What the AI was told', 'Arguments', 'Filter as written']);
     // Records, not calls: past a profile's limit one record can stand for many refused calls.
     expect(text(f)).toContain('Showing 1 of 1 284 records');
+  });
+
+  it('reads the calls of one signal, and takes a trace call apart in its own words', async () => {
+    const f = await open('activity');
+    http.expectOne(isActivity).flush({ more: false, calls: [] });
+    await settle(f);
+
+    button(f, 'Traces', 'app-mcp-activity-tab [aria-label=Signal]').click();
+    await settle(f);
+    const get = http.expectOne(isActivity);
+    expect(get.request.params.get('signal')).toBe('traces');
+    get.flush({
+      more: false,
+      calls: [call('7', 'OK', {
+        tool: 'traces_search', signal: 'traces', events: 3, filter: '{ span.enduser.id = "h:3aa0715ce9d4" }',
+        arguments: '{"query":"{ span.enduser.id = \\"h:3aa0715ce9d4\\" }"}',
+      })],
+    });
+    await settle(f);
+
+    expect(el(f, 'app-mcp-activity-tab [role=row].pick .m-sig').textContent).toBe('traces');
+    // A trace search answers traces, not events.
+    expect(text(f)).toContain(`3 traces, about 60 of ${fmtCount(8000)} tokens`);
+    expect(all(f, 'app-mcp-activity-tab .m-side .m-lbl').map(l => l.textContent)).toContain('TraceQL as written');
+    // A token in TraceQL is matched as it is: there is no stored value it was resolved to.
+    expect(text(f)).toContain('A token stays a token: the value it stood for is not kept anywhere.');
+
+    // Logs is shown the same list: the record of a trace call says which signal it read.
+    const go = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    button(f, 'Open in Logs', 'app-mcp-activity-tab app-section').click();
+    expect(go).toHaveBeenCalledWith(['/events'], expect.objectContaining({
+      queryParams: expect.objectContaining({ filter: `@service = 'ameto-mcp' and Signal = 'traces'` }),
+    }));
+
+    // A record from before there were other signals was a log call: Logs reads it so.
+    button(f, 'Logs', 'app-mcp-activity-tab [aria-label=Signal]').click();
+    await settle(f);
+    expect(http.expectOne(isActivity).request.params.get('signal')).toBe('logs');
+    button(f, 'Open in Logs', 'app-mcp-activity-tab app-section').click();
+    expect(go).toHaveBeenLastCalledWith(['/events'], expect.objectContaining({
+      queryParams: expect.objectContaining({ filter: `@service = 'ameto-mcp' and (Signal = 'logs' or not has(Signal))` }),
+    }));
   });
 
   it('shows a call\'s 64-bit argument with the digits the filter under it has', async () => {

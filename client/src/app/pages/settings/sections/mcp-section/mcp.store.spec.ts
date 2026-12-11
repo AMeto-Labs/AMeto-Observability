@@ -13,6 +13,7 @@ import { McpSectionStore, SETTINGS_CHANGE_TIMEOUT_MS } from './mcp.store';
 const OVERVIEW: McpOverview = {
   path: '/mcp',
   enabled: true,
+  signals: ['logs', 'traces'],
   secretCreatedAt: '2026-11-10T08:00:00Z',
   limits: { responseBudgetTokens: 8000, maxWindowMinutes: 10080, maxEvents: 500, callsPerMinute: 60, maxConcurrent: 2 },
   detectors: [
@@ -21,8 +22,8 @@ const OVERVIEW: McpOverview = {
     { id: 'iban', name: 'IBAN', on: false },
   ],
   tools: [
-    { name: 'logs_overview', title: 'Log overview', description: 'The shape of a window.', takesFreeFilter: false, enabled: true },
-    { name: 'logs_search', title: 'Log search', description: 'Events by filter.', takesFreeFilter: true, enabled: true },
+    { name: 'logs_overview', title: 'Log overview', description: 'The shape of a window.', takesFreeFilter: false, signal: 'logs', defaultOn: true, available: true, enabled: true },
+    { name: 'logs_search', title: 'Log search', description: 'Events by filter.', takesFreeFilter: true, signal: 'logs', defaultOn: true, available: true, enabled: true },
   ],
 };
 
@@ -403,6 +404,8 @@ describe('Settings → AI / MCP — the store', () => {
 
     // The summary that could not be read is still the last one that could.
     expect(store.summary()).toEqual(SUMMARY);
-    expect(store.usage()).toEqual({ logs_search: 3000 });
+    expect(store.usage()?.calls).toEqual({ logs_search: 3000 });
+    // An earlier server counts by name alone: the built-in tool's calls are those of its name.
+    expect(store.builtInCalls()).toEqual({ logs_search: 3000 });
   });
 });

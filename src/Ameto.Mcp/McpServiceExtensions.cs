@@ -83,6 +83,9 @@ public static class McpServiceExtensions
             sp.GetRequiredService<ISecretProtector>(),
             sp.GetRequiredService<ILogger<McpStore>>()));
         services.AddSingleton<LogTools>();
+        // Reads the trace engine's providers when tracing is on; with it off, they are not
+        // registered, and the trace tools are offered to nobody.
+        services.AddSingleton<TraceTools>();
         services.AddSingleton<McpAudit>();
         services.AddSingleton<McpCallLimiter>();
         services.AddSingleton<McpSessions>();
@@ -106,9 +109,10 @@ public static class McpServiceExtensions
                     options.ServerInfo = new Implementation
                     {
                         Name    = "ameto",
-                        Title   = "Ameto logs",
+                        Title   = "Ameto",
                         Version = ServerVersion(),
                     };
+                    // The default; each session gets its profile's own (ConfigureSessionOptions below).
                     options.ServerInstructions = BuiltInTools.Instructions;
                     // The list is built per request and does change at run time; say so, so a
                     // client that holds a session listens for the notification.
@@ -123,6 +127,19 @@ public static class McpServiceExtensions
                     transport.SessionMode         = HttpServerSessionMode.StatefulForInitializeClients;
                     transport.IdleTimeout         = TimeSpan.FromMinutes(30);
                     transport.MaxIdleSessionCount = 200;
+
+                    // The instructions speak of the signals the profile is offered tools of, and
+                    // of no other: a profile with log tools alone is told nothing about traces.
+                    // Once per session for a client that opens with `initialize`, once per
+                    // request for one on the 2026-07-28 revision.
+                    transport.ConfigureSessionOptions = static (context, options, _) =>
+                    {
+                        var store    = context.RequestServices.GetRequiredService<McpStore>();
+                        var snapshot = store.Current;
+                        if (context.User.FindFirstValue(ClaimTypes.NameIdentifier) is { } id && snapshot.FindProfile(id) is { } profile)
+                            options.ServerInstructions = context.RequestServices.GetRequiredService<McpToolHost>().InstructionsFor(profile, snapshot);
+                        return Task.CompletedTask;
+                    };
 
                     // A session is held from its `initialize` to its end by the server it runs
                     // with, which is what its client is told of a changed tool list through. This

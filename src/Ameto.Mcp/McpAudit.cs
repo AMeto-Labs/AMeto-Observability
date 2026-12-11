@@ -48,7 +48,8 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
         public const string Tool = "Tool", Profile = "Profile", ProfileId = "ProfileId", Status = "Status",
                             Events = "Events", Masked = "Masked", MaskedBy = "MaskedBy", Tokens = "Tokens",
                             ElapsedMs = "ElapsedMs", Arguments = "Arguments", Refusal = "Refusal", Client = "Client",
-                            Filter = "Filter", RefusalKind = "RefusalKind", Repeats = "Repeats";
+                            Filter = "Filter", RefusalKind = "RefusalKind", Repeats = "Repeats",
+                            Signal = "Signal", ToolId = "ToolId";
 
         /// <summary>
         /// The groups inside <see cref="MaskedBy"/>: what hid the values. The first three count
@@ -56,6 +57,20 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
         /// </summary>
         public const string Rules = "rules", Strict = "strict", Detectors = "detectors", RuleIds = "ruleIds";
     }
+
+    /// <summary>
+    /// The <see cref="Fields.ToolId"/> of a call to a built-in tool. A published tool's is its id, so
+    /// that the calls of two tools that share a name — a published tool saved under a name a
+    /// later build gave a built-in one — are told apart. A record without one was written by an
+    /// earlier build, and is read by its name.
+    /// </summary>
+    public const string BuiltInTool = "built-in";
+
+    /// <summary>
+    /// The <see cref="Fields.ToolId"/> of a call to a name no tool had: not read by its name, so
+    /// that a tool published under that name later is not counted the calls made before it was.
+    /// </summary>
+    public const string NoTool = "none";
 
     /// <summary>A refusal's kind as the record spells it.</summary>
     public static string NameOf(RefusalKind kind) => kind switch
@@ -89,17 +104,21 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
     /// limit, which one of that minute it is (see <see cref="Keeps"/>); zero otherwise. Such a
     /// refusal is stamped with <paramref name="at"/>, the instant its minute was counted by, so
     /// that the records of one minute's refusals are the records of one minute — which is what
-    /// the summary adds them up by.
+    /// the summary adds them up by. <paramref name="toolId"/> is which tool of that name the call
+    /// was to: <see cref="BuiltInTool"/>, a published tool's id, or <see cref="NoTool"/>.
     /// </summary>
     public void Record(
         McpProfile profile, string tool, string argumentsJson, ToolResult result, TimeSpan elapsed, string? client,
-        int repeats = 0, DateTimeOffset? at = null)
+        int repeats = 0, DateTimeOffset? at = null, McpSignals signal = McpSignals.Logs, string? toolId = null)
     {
         try
         {
-            var properties = new Dictionary<string, object?>(12)
+            var properties = new Dictionary<string, object?>(14)
             {
                 [Fields.Tool]      = tool,
+                // Which signal the call read: what the activity list filters by. A record written
+                // before there was more than one signal has none, and was a log call.
+                [Fields.Signal]    = McpSignalNames.Of(signal),
                 [Fields.Profile]   = profile.Name,
                 [Fields.ProfileId] = profile.Id,
                 [Fields.Status]    = result.Status,
@@ -118,6 +137,7 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
             // From the first one on: a record that says "1" is the start of a series or the whole
             // of it, and a record that says nothing is a call that was not such a refusal.
             if (repeats > 0) properties[Fields.Repeats] = repeats;
+            if (toolId is not null) properties[Fields.ToolId] = toolId;
             if (!string.IsNullOrEmpty(client))
                 properties[Fields.Client] = client.Length <= MaxClientChars ? client : string.Concat(client.AsSpan(0, MaxClientChars), "…");
             // The filter the call asked with; for a published tool, its template with this call's

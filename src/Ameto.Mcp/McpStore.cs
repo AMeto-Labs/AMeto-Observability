@@ -22,8 +22,14 @@ public sealed class McpSnapshot
     public required McpSettings                  Settings { get; init; }
     public required IReadOnlyList<McpProfile>    Profiles { get; init; }
     public required IReadOnlyList<McpMaskRule>   Rules    { get; init; }
+
+    /// <summary>The policies for logs, made of the rules for logs.</summary>
     public required MaskingPolicy                Standard { get; init; }
     public required MaskingPolicy                Strict   { get; init; }
+
+    /// <summary>The policies for spans, made of the rules for traces.</summary>
+    public required MaskingPolicy                TracesStandard { get; init; }
+    public required MaskingPolicy                TracesStrict   { get; init; }
 
     /// <summary>The published tools, drafts included, in name order.</summary>
     public IReadOnlyList<McpPublishedTool> Tools { get; init; } = [];
@@ -31,8 +37,18 @@ public sealed class McpSnapshot
     internal FrozenDictionary<string, McpProfile> ByKeyHash { get; init; } = FrozenDictionary<string, McpProfile>.Empty;
     internal FrozenDictionary<string, McpProfile> ById      { get; init; } = FrozenDictionary<string, McpProfile>.Empty;
 
-    public MaskingPolicy PolicyFor(McpProfile profile) =>
-        profile.MaskingMode == McpMaskingMode.Strict ? Strict : Standard;
+    /// <summary>The policy a profile's log answers are written under.</summary>
+    public MaskingPolicy PolicyFor(McpProfile profile) => Policy(profile.MaskingMode, McpSignals.Logs);
+
+    /// <summary>The policy a profile's answers about <paramref name="signal"/> are written under: its mode, that signal's rules.</summary>
+    public MaskingPolicy PolicyFor(McpProfile profile, McpSignals signal) => Policy(profile.MaskingMode, signal);
+
+    public MaskingPolicy Policy(McpMaskingMode mode, McpSignals signal) => signal switch
+    {
+        McpSignals.Logs   => mode == McpMaskingMode.Strict ? Strict : Standard,
+        McpSignals.Traces => mode == McpMaskingMode.Strict ? TracesStrict : TracesStandard,
+        _                 => throw new ArgumentOutOfRangeException(nameof(signal), signal, "No tools read this signal yet."),
+    };
 
     public McpProfile? FindProfile(string id) => ById.GetValueOrDefault(id);
 
@@ -119,10 +135,11 @@ public sealed class McpStore
             Id        = Guid.NewGuid().ToString("N"),
             Name      = "",
             KeyHash   = HashKey(key),
-            // A profile created without a list is given the built-in tools: the common case,
-            // and the one the UI starts from. An explicit list, the empty one included, is
-            // taken as it is.
-            Tools     = [.. Tools.BuiltInTools.All.Select(static t => t.Name)],
+            // A profile created without a list is given the tools a new profile is given — the
+            // log tools (ToolDefinition.DefaultOn) — the same list the UI's form for a new
+            // profile starts from. Another signal is opened by an admin naming its tools. An
+            // explicit list, the empty one included, is taken as it is.
+            Tools     = [.. Tools.BuiltInTools.All.Where(static t => t.DefaultOn).Select(static t => t.Name)],
             CreatedBy = createdBy,
             CreatedAt = DateTimeOffset.UtcNow,
         }, input);
@@ -264,32 +281,93 @@ public sealed class McpStore
 
     // ── Field rules ───────────────────────────────────────────────────────────
 
-    /// <summary>Adds a rule, or replaces the one with <paramref name="id"/>.</summary>
-    public McpMaskRule UpsertRule(string? id, string field, IReadOnlyList<string>? services, MaskAction action)
+    /// <summary>
+    /// Adds a rule, or replaces the one with <paramref name="id"/> as the request describes it.
+    /// Signals given are taken as given, on <see cref="McpMaskRule.SpanName"/> as on any field. Null
+    /// <paramref name="signals"/> is <see cref="McpMaskRule.DefaultSignals"/> for a new rule and for
+    /// one given a new action — all three for one that hides, so a new action never hides less; a
+    /// rule replaced with its own action keeps its own signals — the default of its kind would make
+    /// a <c>keep</c> for traces a <c>keep</c> for logs, and show a log property of that name in
+    /// Strict mode. So a rule an earlier build wrote on @name, read with the signals of its kind,
+    /// goes on doing what it did to the log property of that name while it hides, and while it
+    /// stays a <c>keep</c>. But a <c>keep</c> that moves onto @name or off it takes those of a
+    /// <c>keep</c> on its new field (<see cref="SignalsOf"/>).
+    /// </summary>
+    public McpMaskRule UpsertRule(string? id, string field, IReadOnlyList<string>? services, MaskAction action, McpSignals? signals = null)
     {
-        var rule = new McpMaskRule
-        {
-            Id       = string.IsNullOrEmpty(id) ? Guid.NewGuid().ToString("N") : id,
-            Field    = field.Trim(),
-            Services = Distinct(services),
-            Action   = Enum.IsDefined(action) ? action : MaskAction.Hash,
-        };
+        action = Enum.IsDefined(action) ? action : MaskAction.Hash;
         lock (_gate)
         {
-            WriteRule(rule);
+            var before = string.IsNullOrEmpty(id) ? null : _snapshot.Rules.FirstOrDefault(r => r.Id == id);
+            var rule = new McpMaskRule
+            {
+                Id       = string.IsNullOrEmpty(id) ? Guid.NewGuid().ToString("N") : id,
+                Field    = field.Trim(),
+                Services = Distinct(services),
+                Action   = action,
+                Signals  = SignalsOf(field, action, signals, before),
+            };
+            Atomically(() => WriteRule(rule));
             _snapshot = Load();
+            return rule;
         }
-        return rule;
+    }
+
+    /// <summary>The signals a rule is saved with: see <see cref="UpsertRule"/>.</summary>
+    private static McpSignals SignalsOf(string field, MaskAction action, McpSignals? asked, McpMaskRule? before)
+    {
+        // A keep that moves onto the span's name or off it takes those of a keep on its new field:
+        // its own may be only those a keep was given where it was, and @name is not one thing in
+        // every signal — the span's name in traces, a property in logs.
+        var signals = asked ?? (before is not null && before.Action == action
+                                && (action != MaskAction.Keep || McpMaskRule.IsSpanName(before.Field) == McpMaskRule.IsSpanName(field))
+            ? before.Signals
+            : McpMaskRule.DefaultSignals(action, field));
+        signals &= McpSignals.All;
+        return signals == McpSignals.None ? McpMaskRule.DefaultSignals(action, field) : signals;
     }
 
     public bool DeleteRule(string id)
     {
         lock (_gate)
         {
-            bool removed = Execute("DELETE FROM mcp_mask_rules WHERE id = @id", ("@id", id)) > 0;
+            bool removed = false;
+            Atomically(() => removed = DeleteRuleRows(id) > 0);
             if (removed) _snapshot = Load();
             return removed;
         }
+    }
+
+    /// <summary>
+    /// Adds the rules of a pack that are not there yet (<see cref="McpRulePacks.Holds"/>), as one
+    /// change. Answers with the rules it added; null when there is no such pack.
+    /// </summary>
+    public IReadOnlyList<McpMaskRule>? AddRulePack(string packId)
+    {
+        if (McpRulePacks.Find(packId) is not { } pack) return null;
+        var added = new List<McpMaskRule>(pack.Fields.Count);
+        lock (_gate)
+        {
+            var rules = _snapshot.Rules;
+            Atomically(() =>
+            {
+                foreach (string field in pack.Fields)
+                {
+                    if (McpRulePacks.Holds(rules, pack, field)) continue;
+                    var rule = new McpMaskRule
+                    {
+                        Id      = Guid.NewGuid().ToString("N"),
+                        Field   = field,
+                        Action  = pack.Action,
+                        Signals = pack.Signals,
+                    };
+                    WriteRule(rule);
+                    added.Add(rule);
+                }
+            });
+            if (added.Count > 0) _snapshot = Load();
+        }
+        return added;
     }
 
     // ── Published tools ───────────────────────────────────────────────────────
@@ -399,15 +477,30 @@ public sealed class McpStore
     }
 
     /// <summary>
-    /// A new installation starts with the three rules nobody argues about. Seeded once, by a
-    /// marker rather than by the table being empty: an admin who deletes them has said so.
+    /// A new installation starts with the three rules nobody argues about, and with the pack of
+    /// rules for the attributes OpenTelemetry fills with personal data and secrets. Seeded once,
+    /// by a marker rather than by the table being empty: an admin who deletes them has said so.
+    /// The marker is also what tells a new installation from an upgrade — one that already has it
+    /// was set up by an earlier build, and an upgrade adds no rule by itself.
     /// </summary>
     private void SeedDefaultRulesOnce()
     {
         if (ReadSetting("rules_seeded") is not null) return;
-        foreach (string field in (ReadOnlySpan<string>)["*Password*", "*Secret*", "Authorization"])
-            WriteRule(new McpMaskRule { Id = Guid.NewGuid().ToString("N"), Field = field, Action = MaskAction.Remove });
-        WriteSetting("rules_seeded", "1");
+        Atomically(() =>
+        {
+            foreach (string field in (ReadOnlySpan<string>)["*Password*", "*Secret*", "Authorization"])
+                WriteRule(new McpMaskRule
+                {
+                    Id      = Guid.NewGuid().ToString("N"),
+                    Field   = field,
+                    Action  = MaskAction.Remove,
+                    Signals = McpMaskRule.DefaultSignals(MaskAction.Remove),
+                });
+            var pack = McpRulePacks.PersonalDataPack;
+            foreach (string field in pack.Fields)
+                WriteRule(new McpMaskRule { Id = Guid.NewGuid().ToString("N"), Field = field, Action = pack.Action, Signals = pack.Signals });
+            WriteSetting("rules_seeded", "1");
+        });
     }
 
     // ── Loading ───────────────────────────────────────────────────────────────
@@ -473,19 +566,49 @@ public sealed class McpStore
             }
         }
 
+        // The rules of both tables, in the order they were made. A rule stored before rules had
+        // signals has none in its row, and is read with the signals a rule that names none is
+        // given (McpMaskRule.DefaultSignals) — on every load rather than once by a marker, so a
+        // rule an earlier build wrote after a rollback is read the same way when the upgrade
+        // comes round again.
         var rules = new List<McpMaskRule>();
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT id, field, services, action FROM mcp_mask_rules ORDER BY created_at, field";
+            cmd.CommandText = """
+                SELECT id, field, services, action, signals, signals_for FROM (
+                    SELECT id, field, services, action, signals, signals_for, created_at FROM mcp_mask_rules
+                    UNION ALL
+                    SELECT id, field, services, action, signals, signals_for, created_at FROM mcp_signal_rules)
+                ORDER BY created_at, field
+                """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
+            {
+                string field    = r.GetString(1);
+                string services = r.GetString(2);
+                var    action   = (MaskAction)r.GetInt32(3);
+                // The signals hold for the rule they were set on. A row an earlier build has
+                // changed since — its field, services or action, under an update that knows
+                // nothing of signals — is read as a rule that names none: a keep it turned a
+                // hiding rule into is then a rule for logs, not for every signal it hid in.
+                var signals = !r.IsDBNull(4) && !r.IsDBNull(5)
+                              && string.Equals(r.GetString(5), SignalsFor(action, field, services), StringComparison.Ordinal)
+                    ? (McpSignals)r.GetInt32(4) & McpSignals.All
+                    : McpSignals.None;
                 rules.Add(new McpMaskRule
                 {
                     Id       = r.GetString(0),
-                    Field    = r.GetString(1),
-                    Services = List(r.GetString(2)),
-                    Action   = (MaskAction)r.GetInt32(3),
+                    Field    = field,
+                    Services = List(services),
+                    Action   = action,
+                    // A row with no signals of this build's was a rule for logs, and keeps the
+                    // signals of its action — the field is not asked: a keep on @name the
+                    // earlier build wrote kept the log property stored under that name, and still
+                    // does. Only a keep made here on @name that names no signals is for the span's
+                    // name alone (McpMaskRule.DefaultSignals).
+                    Signals  = signals != McpSignals.None ? signals : McpMaskRule.DefaultSignals(action),
                 });
+            }
         }
 
         var tools = new List<McpPublishedTool>();
@@ -526,14 +649,16 @@ public sealed class McpStore
 
         return new McpSnapshot
         {
-            Settings  = settings,
-            Tools     = tools,
-            Profiles  = profiles,
-            Rules     = rules,
-            Standard  = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault),
-            Strict    = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault),
-            ByKeyHash = profiles.ToFrozenDictionary(static p => p.KeyHash, StringComparer.Ordinal),
-            ById      = profiles.ToFrozenDictionary(static p => p.Id, StringComparer.Ordinal),
+            Settings       = settings,
+            Tools          = tools,
+            Profiles       = profiles,
+            Rules          = rules,
+            Standard       = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault),
+            Strict         = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault),
+            TracesStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
+            TracesStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
+            ByKeyHash      = profiles.ToFrozenDictionary(static p => p.KeyHash, StringComparer.Ordinal),
+            ById           = profiles.ToFrozenDictionary(static p => p.Id, StringComparer.Ordinal),
         };
     }
 
@@ -607,9 +732,47 @@ public sealed class McpStore
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            -- The rules that do not apply to logs. Kept apart from mcp_mask_rules so that a build
+            -- from before rules had signals — which reads every row of that table as a rule for
+            -- logs — never sees them: after a rollback a rule for traces alone, a keep among them,
+            -- does not start to apply to logs.
+            CREATE TABLE IF NOT EXISTS mcp_signal_rules (
+                id          TEXT    PRIMARY KEY,
+                field       TEXT    NOT NULL,
+                services    TEXT    NOT NULL DEFAULT '[]',
+                action      INTEGER NOT NULL DEFAULT 0,
+                signals     INTEGER,
+                signals_for TEXT,
+                created_at  TEXT    NOT NULL
+            );
             """;
         cmd.ExecuteNonQuery();
+
+        // The columns rules got with signals, added to a table an earlier build made. Nullable:
+        // a row without them is a rule that names no signals (see Load).
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var info = conn.CreateCommand())
+        {
+            info.CommandText = "PRAGMA table_info(mcp_mask_rules)";
+            using var r = info.ExecuteReader();
+            while (r.Read()) columns.Add(r.GetString(1));
+        }
+        foreach (var (column, type) in (ReadOnlySpan<(string, string)>)[("signals", "INTEGER"), ("signals_for", "TEXT")])
+        {
+            if (columns.Contains(column)) continue;
+            using var alter = conn.CreateCommand();
+            alter.CommandText = $"ALTER TABLE mcp_mask_rules ADD COLUMN {column} {type}";
+            alter.ExecuteNonQuery();
+        }
     }
+
+    /// <summary>
+    /// What a rule's signals were set for: its action, field and services as the row holds them.
+    /// Stored beside the signals and compared on every load (see <see cref="Load"/>).
+    /// </summary>
+    private static string SignalsFor(MaskAction action, string field, string servicesJson) =>
+        string.Concat(((int)action).ToString(CultureInfo.InvariantCulture), "\n", field, "\n", servicesJson);
 
     private void WriteProfile(McpProfile p) => Execute("""
         INSERT INTO mcp_profiles (id, name, description, key_hash, tools_mode, tools, services, masking_mode, free_filters,
@@ -629,13 +792,34 @@ public sealed class McpStore
         ("@calls", p.CallsPerMinute), ("@by", p.CreatedBy),
         ("@at", p.CreatedAt.ToString("O", CultureInfo.InvariantCulture)), ("@last", p.LastCallUnixMs));
 
-    private void WriteRule(McpMaskRule rule) => Execute("""
-        INSERT INTO mcp_mask_rules (id, field, services, action, created_at)
-        VALUES (@id, @field, @services, @action, @at)
-        ON CONFLICT(id) DO UPDATE SET field = excluded.field, services = excluded.services, action = excluded.action
-        """,
-        ("@id", rule.Id), ("@field", rule.Field), ("@services", ListJson(rule.Services)),
-        ("@action", (int)rule.Action), ("@at", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+    /// <summary>
+    /// Writes a rule into the table its signals put it in — <c>mcp_mask_rules</c> when it applies
+    /// to logs, <c>mcp_signal_rules</c> otherwise — and out of the other one, keeping the time it
+    /// was first made. Called inside <see cref="Atomically"/>: a rule is never in both tables, nor
+    /// in neither.
+    /// </summary>
+    private void WriteRule(McpMaskRule rule)
+    {
+        string? createdAt = Scalar("""
+            SELECT created_at FROM mcp_mask_rules WHERE id = @id
+            UNION ALL SELECT created_at FROM mcp_signal_rules WHERE id = @id
+            """, ("@id", rule.Id));
+        DeleteRuleRows(rule.Id);
+
+        string services = ListJson(rule.Services);
+        string table = (rule.Signals & McpSignals.Logs) != 0 ? "mcp_mask_rules" : "mcp_signal_rules";
+        Execute($"""
+            INSERT INTO {table} (id, field, services, action, signals, signals_for, created_at)
+            VALUES (@id, @field, @services, @action, @signals, @for, @at)
+            """,
+            ("@id", rule.Id), ("@field", rule.Field), ("@services", services), ("@action", (int)rule.Action),
+            ("@signals", (int)rule.Signals), ("@for", SignalsFor(rule.Action, rule.Field, services)),
+            ("@at", createdAt ?? DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+    }
+
+    private int DeleteRuleRows(string id) =>
+        Execute("DELETE FROM mcp_mask_rules WHERE id = @id", ("@id", id))
+        + Execute("DELETE FROM mcp_signal_rules WHERE id = @id", ("@id", id));
 
     private void WriteTool(McpPublishedTool tool) => Execute("""
         INSERT INTO mcp_tools (id, name, published, payload, created_by, created_at, updated_at)
@@ -694,6 +878,25 @@ public sealed class McpStore
         {
             _batch = null;
         }
+    }
+
+    /// <summary>The first column of the first row as text, or null; inside a batch, on the batch's connection.</summary>
+    private string? Scalar(string sql, params ReadOnlySpan<(string Name, object Value)> parameters)
+    {
+        if (_batch is { } batch)
+        {
+            using var inBatch = batch.Connection.CreateCommand();
+            inBatch.Transaction = batch.Transaction;
+            inBatch.CommandText = sql;
+            foreach (var (name, value) in parameters) inBatch.Parameters.AddWithValue(name, value);
+            return inBatch.ExecuteScalar() as string;
+        }
+
+        using var conn = Open();
+        using var cmd  = conn.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, value) in parameters) cmd.Parameters.AddWithValue(name, value);
+        return cmd.ExecuteScalar() as string;
     }
 
     private int Execute(string sql, params ReadOnlySpan<(string Name, object Value)> parameters)

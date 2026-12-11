@@ -182,6 +182,13 @@ public sealed class MaskingPolicy
     private readonly Rule[]        _rules;
 
     /// <summary>
+    /// The rules on a span's name (<see cref="McpMaskRule.SpanName"/>), apart from every other:
+    /// they decide the name and nothing else, and nothing else decides the name. Empty but for
+    /// the traces policy.
+    /// </summary>
+    private readonly Rule[]        _nameRules;
+
+    /// <summary>
     /// The services the rules tell apart: each one some rule is limited to, and null for every
     /// service no rule names. An event of any service is judged as one of these is, so asking
     /// about each of them is asking about every service there is or will be.
@@ -195,26 +202,55 @@ public sealed class MaskingPolicy
 
     public McpMaskingMode Mode { get; }
 
-    public MaskingPolicy(McpMaskingMode mode, IReadOnlyList<McpMaskRule> rules, MaskDetectors detectors, byte[] secret, TokenVault vault)
+    /// <summary>The signal whose values this policy hides: it holds the rules that apply to that signal and no others.</summary>
+    public McpSignals Signal { get; }
+
+    public MaskingPolicy(
+        McpMaskingMode mode, IReadOnlyList<McpMaskRule> rules, MaskDetectors detectors, byte[] secret, TokenVault vault,
+        McpSignals signal = McpSignals.Logs)
     {
         Mode       = mode;
+        Signal     = signal;
         _detectors = detectors;
         _secret    = secret;
         _vault     = vault;
-        _rules     = [.. rules.Where(static r => !string.IsNullOrWhiteSpace(r.Field)).Select(static r => new Rule(
-            r.Id,
-            r.Field.Trim(),
-            LeafToo:  !r.Field.Contains('.'),
-            Services: [.. r.Services],
-            Decision: r.Action switch
-            {
-                MaskAction.Remove    => Decision.Remove,
-                MaskAction.KeepLast4 => Decision.KeepLast4,
-                MaskAction.Keep      => Decision.Keep,
-                _                    => Decision.Hash,
-            }))];
-        _serviceKinds = [null, .. _rules.SelectMany(static r => r.Services).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+        var mine = rules.Where(r => !string.IsNullOrWhiteSpace(r.Field) && (r.Signals & signal) != 0).ToList();
+        // In a span, @name is the span's name, which no attribute's path spells (AttributePath).
+        // Anywhere else it is the path of a property stored under that name, as it always was:
+        // a rule on it for logs hides that property, whether an earlier build wrote it or this one did.
+        bool spans = signal == McpSignals.Traces;
+        _rules     = [.. mine.Where(r => !spans || !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
+        _nameRules = spans
+            ? [.. mine.Where(static r => McpMaskRule.IsSpanName(r.Field)).Select(ToRule)]
+            : [];
+        _serviceKinds = [null, .. _rules.Concat(_nameRules).SelectMany(static r => r.Services).Distinct(StringComparer.OrdinalIgnoreCase)];
     }
+
+    private static Rule ToRule(McpMaskRule r) => new(
+        r.Id,
+        r.Field.Trim(),
+        LeafToo:  !r.Field.Contains('.'),
+        Services: [.. r.Services],
+        Decision: r.Action switch
+        {
+            MaskAction.Remove    => Decision.Remove,
+            MaskAction.KeepLast4 => Decision.KeepLast4,
+            MaskAction.Keep      => Decision.Keep,
+            _                    => Decision.Hash,
+        });
+
+    /// <summary>
+    /// The path the rules judge a span attribute by: its key, with a leading <c>@</c> doubled — so
+    /// that no attribute is ever judged as the span's name (<see cref="McpMaskRule.SpanName"/>),
+    /// which is the one path of a span that begins with a single <c>@</c>. The one spelling for the
+    /// answer and for the guard of a query.
+    /// </summary>
+    public static string AttributePath(string key) => key.StartsWith('@') ? string.Concat("@", key) : key;
+
+    /// <summary>True for the path of a span's name, in the traces policy.</summary>
+    private bool IsNamePath(ReadOnlySpan<char> path) =>
+        Signal == McpSignals.Traces && path.SequenceEqual(McpMaskRule.SpanName);
 
     // ── Decisions ─────────────────────────────────────────────────────────────
 
@@ -263,6 +299,21 @@ public sealed class MaskingPolicy
     {
         Decision best = Decision.None;
         ruleId = null;
+
+        // A span's name is decided by the rules on it alone: no pattern written for attributes,
+        // and no last segment of one, reaches it — and it has no path above it.
+        if (IsNamePath(path))
+        {
+            foreach (var rule in _nameRules)
+            {
+                if (rule.Decision <= best) continue;
+                if (rule.Services.Length > 0 && !InScope(rule.Services, service)) continue;
+                best   = rule.Decision;
+                ruleId = rule.Id;
+            }
+            return best;
+        }
+
         for (ReadOnlySpan<char> at = path; ; )
         {
             bool above  = at.Length < path.Length;
@@ -360,8 +411,9 @@ public sealed class MaskingPolicy
                 Decision d = Decide(reading, service, out string? rule);
                 // What no rule names, Strict hashes: as much a part of what an answer does to
                 // the value as a rule is (Loose, LooseNumber). What a keep above has let through
-                // it does not: that stays Open, a field like any in Standard mode.
-                if (d == Decision.None && strict) { d = Decision.Hash; rule = null; }
+                // it does not: that stays Open, a field like any in Standard mode. Nor does it
+                // hash a span's name, which goes past the detectors in both modes (MaskName).
+                if (d == Decision.None && strict && !IsNamePath(reading)) { d = Decision.Hash; rule = null; }
 
                 if (d > Decision.Keep && (d > worst || (d == worst && ruleId is null && rule is not null))) { worst = d; ruleId = rule; }
                 if (d != Decision.Keep) allKept = false;
@@ -762,8 +814,12 @@ public sealed class MaskingPolicy
 
     // ── Events ────────────────────────────────────────────────────────────────
 
-    /// <summary>Everything the walk of one event carries with it.</summary>
-    private readonly record struct Ctx(ReadOnlyMemory<byte> Raw, string? Service, MaskStats Stats);
+    /// <summary>
+    /// Everything the walk of one event — or one span attribute — carries with it.
+    /// <paramref name="EngineNumbers"/>: numbers are written as the trace engine writes them for a
+    /// comparison (<see cref="ReadNumber"/>).
+    /// </summary>
+    private readonly record struct Ctx(ReadOnlyMemory<byte> Raw, string? Service, MaskStats Stats, bool EngineNumbers = false);
 
     /// <summary>
     /// <paramref name="ev"/> as the AI gets it. <paramref name="onlyFields"/> narrows the
@@ -815,6 +871,59 @@ public sealed class MaskingPolicy
         var stored = new List<string>();
         Properties(ev, stats, onlyFields, props, stored);
         return (props, stored);
+    }
+
+    /// <summary>
+    /// A span's attributes as the AI gets them, each judged by its key's path
+    /// (<see cref="AttributePath"/>) in the span's service — the same walk as an event's
+    /// properties, with numbers written as the trace engine writes them for a comparison, so that a
+    /// token of one is the token a query with that text finds. <paramref name="attributes"/> is the
+    /// map as the engine reads it (<c>SpanAttributeReading.TryReadEffective</c>): one value per key,
+    /// the last copy's. <paramref name="onlyKeys"/> narrows the list to the named keys; the rules
+    /// apply to whatever is left. Beside each attribute, the key it is stored under.
+    /// </summary>
+    public List<(string Name, string Value, string Key)> MaskAttributes(
+        IReadOnlyList<Ameto.Tracing.SpanAttributeEntry> attributes, string? service, MaskStats stats,
+        IReadOnlySet<string>? onlyKeys = null)
+    {
+        var cells = new List<(string, string, string)>(attributes.Count);
+        foreach (var (key, value) in attributes)
+        {
+            if (onlyKeys is not null && !onlyKeys.Contains(key)) continue;
+            var reader = new MessagePackReader(value);
+            var ctx    = new Ctx(value, service, stats, EngineNumbers: true);
+            if (Cell(ref reader, AttributePath(key), in ctx) is not { } cell) continue;
+            cells.Add((Name(key, stats), cell, key));
+        }
+        return cells;
+    }
+
+    /// <summary>
+    /// A span's name as the AI gets it. Only a rule on <see cref="McpMaskRule.SpanName"/> touches
+    /// it: a <c>remove</c> leaves "(hidden)", a hash its token, a <c>keepLast4</c> its last four
+    /// characters, a <c>keep</c> the name as stored. Without one the detectors look through it in
+    /// both modes — as through a message template: it is the text that says what the span is, and
+    /// Strict mode does not hash it.
+    /// </summary>
+    public string MaskName(string name, string? service, MaskStats stats)
+    {
+        Decision decision = Decide(McpMaskRule.SpanName, service, out string? rule);
+        switch (decision)
+        {
+            case Decision.Remove:
+                stats.Add(MaskReason.Rule, McpMaskRule.SpanName, rule);
+                return "(hidden)";
+            case Decision.Hash:
+                stats.Add(MaskReason.Rule, McpMaskRule.SpanName, rule);
+                return TokenOfText(name, isNumber: false);
+            case Decision.KeepLast4:
+                stats.Add(MaskReason.Rule, McpMaskRule.SpanName, rule);
+                return LastFour(name);
+            case Decision.Keep:
+                return name;
+            default:
+                return MaskText(name, stats);
+        }
     }
 
     private void Properties(
@@ -986,7 +1095,7 @@ public sealed class MaskingPolicy
     private string LooseNumber(ref MessagePackReader r, string path, Decision decision, in Ctx c, out bool hidden)
     {
         hidden = false;
-        string text = ReadNumber(ref r, out long? integer);
+        string text = ReadNumber(ref r, out long? integer, c.EngineNumbers);
         if (decision == Decision.Keep) return text;
 
         if (decision != Decision.Open && Mode == McpMaskingMode.Strict)
@@ -1024,7 +1133,7 @@ public sealed class MaskingPolicy
             case MessagePackType.Integer:
             case MessagePackType.Float:
                 c.Stats.Add(reason, what, ruleId);
-                return TokenOfText(ReadNumber(ref r, out _), isNumber: true);
+                return TokenOfText(ReadNumber(ref r, out _, c.EngineNumbers), isNumber: true);
 
             case MessagePackType.Boolean:
                 c.Stats.Add(reason, what, ruleId);
@@ -1083,7 +1192,7 @@ public sealed class MaskingPolicy
             case MessagePackType.Integer:
             case MessagePackType.Float:
                 c.Stats.Add(MaskReason.Rule, path, ruleId);
-                return LastFour(ReadNumber(ref r, out _));
+                return LastFour(ReadNumber(ref r, out _, c.EngineNumbers));
             case MessagePackType.Boolean:
                 c.Stats.Add(MaskReason.Rule, path, ruleId);
                 return LastFour(r.ReadBoolean() ? "true" : "false");
@@ -1130,7 +1239,18 @@ public sealed class MaskingPolicy
         return false;
     }
 
-    private static string ReadNumber(ref MessagePackReader r, out long? integer)
+    /// <summary>
+    /// A number as text, and as a whole number when it is one — which is what the detectors judge.
+    ///
+    /// <para><paramref name="engineText"/>: the text the trace engine compares a string query with
+    /// (<c>AttributePredicate</c>: a long or a double formatted in the invariant culture), so that
+    /// the token of a span's number is the token of the literal that finds it — a guard puts the
+    /// token's text into the query as a string, and TraceQL compares a number's text with a text
+    /// exactly, where a double past 2^53 compared as a number would not be. A double whole number
+    /// is then written as the engine writes it (<c>1E+15</c>, <c>-0</c>), and its whole-number
+    /// reading still goes to the detectors.</para>
+    /// </summary>
+    private static string ReadNumber(ref MessagePackReader r, out long? integer, bool engineText = false)
     {
         integer = null;
         if (r.NextMessagePackType == MessagePackType.Float)
@@ -1142,9 +1262,9 @@ public sealed class MaskingPolicy
             if (d == Math.Floor(d) && Math.Abs(d) <= ExactIntegers)
             {
                 integer = (long)d;
-                return integer.Value.ToString(CultureInfo.InvariantCulture);
+                return engineText ? d.ToString(CultureInfo.InvariantCulture) : integer.Value.ToString(CultureInfo.InvariantCulture);
             }
-            return d.ToString("R", CultureInfo.InvariantCulture);
+            return d.ToString(engineText ? null : "R", CultureInfo.InvariantCulture);
         }
 
         if (r.NextCode == MessagePackCode.UInt64)

@@ -391,6 +391,72 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
 
   .m-par { color: var(--info); }
 
+  /* A signal's name as a small mark — `traces` beside a call or a rule — and the `later` and
+     `filter` marks of a tool. Lit (`on`) where it says what a thing applies to. */
+  .m-sig {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    height: 16px;
+    padding: 0 5px;
+    border: 1px solid var(--border-soft);
+    border-radius: 3px;
+    color: var(--text-muted);
+    font-size: var(--fs-meta);
+    font-weight: var(--fw-semibold);
+    letter-spacing: .02em;
+    white-space: nowrap;
+  }
+
+  .m-sig.on {
+    border-color: color-mix(in srgb, var(--info) 45%, transparent);
+    background: color-mix(in srgb, var(--info) 12%, transparent);
+    color: var(--info);
+  }
+
+  /* A note that explains what the screen cannot show by itself. */
+  .m-callout {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--info) 40%, transparent);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--info) 8%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--fs-xs);
+  }
+
+  .m-callout lucide-icon {
+    flex-shrink: 0;
+    margin-top: 1px;
+    color: var(--info);
+  }
+
+  /* What a read came to when it shows nothing: none found (plain), stopped short (warn), refused (err). */
+  .m-state {
+    padding: 9px 11px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-main);
+    color: var(--text-secondary);
+    font-size: var(--fs-dense);
+  }
+
+  .m-state.warn {
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+  }
+
+  .m-state.err {
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--error) 50%, transparent);
+    background: var(--error-soft);
+    color: var(--text-primary);
+  }
+
   /* ── Code and read-only values ── */
   .m-code {
     min-width: 0;
@@ -541,6 +607,13 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
     background: var(--accent-soft);
     color: var(--accent);
     font-weight: var(--fw-medium);
+  }
+
+  /* A choice that is not offered here: it says why when asked, and changes nothing. */
+  .m-seg button.off {
+    cursor: not-allowed;
+    color: var(--text-muted);
+    opacity: .6;
   }
 
   /* ── Tables: grid rows, so a cell can hold two lines and a row can be picked ── */
