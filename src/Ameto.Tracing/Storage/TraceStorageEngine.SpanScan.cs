@@ -71,6 +71,12 @@ public sealed partial class TraceStorageEngine
     /// <summary>Test seam: a span scan is about to read a cold segment — opened, not yet read.</summary>
     internal Action<SpanSegmentInfo>? _beforeScanSegmentOpenForTest;
 
+    /// <summary>
+    /// Test seam: a span scan is opening a cold segment — what it throws, the open threw: a file refused the way
+    /// one is refused for real, such as a delete-pending file without POSIX delete semantics (access denied).
+    /// </summary>
+    internal Action<SpanSegmentInfo>? _scanSegmentOpeningForTest;
+
     /// <summary>Test seam: the index of every cold block a span scan of THIS engine decodes — a sorted segment's
     /// newest first. Per engine, not per process: the tests that count blocks run beside others.</summary>
     internal Action<uint>? _scanBlockDecodedForTest;
@@ -180,6 +186,17 @@ public sealed partial class TraceStorageEngine
                     MeetScanFault(segment, before, ex, floor);
                     continue;
                 }
+                catch
+                {
+                    // THE READ'S OWN END — cancelled, or its filter's fault (a pattern past its clock, the query's
+                    // matches past their budget) — goes up as it came. The cursor was taken out of line for this
+                    // step, so the finally below, which empties the line, never sees it: let go here, or its file
+                    // stays open until a collection finalizes the stream — a handle held for nothing, and the disk
+                    // of a segment that retention or a merge deletes held with it until then. (Before the readers
+                    // shared delete, a Windows delete under it failed, and the next start adopted the .trc again.)
+                    cursor.Dispose();
+                    throw;
+                }
 
                 if (end == SpanReader.ScanStepEnd.ReadOut) { cursor.Dispose(); continue; }
                 // More to read, or the soft stop met inside a segment read whole: back in line at the top of
@@ -221,6 +238,7 @@ public sealed partial class TraceStorageEngine
         SpanReader.ScanCursor? cursor;
         try
         {
+            _scanSegmentOpeningForTest?.Invoke(seg);
             cursor = SpanReader.OpenScanCursor(seg.FilePath, run, ceiling, trustOrder: !seg.HeaderRangeSuspect);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
