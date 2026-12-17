@@ -99,7 +99,8 @@ A property is compared in the terms of the value it holds, whatever the literal 
 | text | as text, case-insensitively; a number literal is read as its digits | `Code = 2.5` matches `'2.5'` |
 | `true` / `false` | with `true` / `false`, or the text `'true'` / `'false'` in any case | `Enabled = 'TRUE'` matches; `Enabled = 0`, `= 1` or `= 'no'` match no bool, so `!=` holds |
 
-A number that does not compare — text that is not numeric, `NaN` — satisfies neither `=` nor `!=`.
+A number that does not compare — text that is not numeric, `NaN` — satisfies neither `=` nor `!=`. A stored NaN is
+found by the text that names it, `Ratio = 'NaN'`, and `Ratio != 'NaN'` leaves every other number.
 Two properties compared with each other (`A = B`) compare by the numbers they hold, so `A = B` and
 `B = A` agree whatever their types: an integer equals a floating-point value only where that value
 is exactly the integer.
