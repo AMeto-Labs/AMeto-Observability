@@ -94,7 +94,6 @@ public sealed class TraceQLStringTests
     [Theory]
     [InlineData(@"{ .a = ""ab")]
     [InlineData(@"{ .a = ""ab\")]
-    [InlineData(@"{ .a = ""ab")]
     [InlineData(@"{ .a = 'ab")]
     [InlineData(@"{ .a = `ab")]
     public void A_string_the_query_ends_in_is_not_closed(string query) =>
@@ -153,7 +152,9 @@ public sealed class TraceQLStringTests
     [InlineData("{ .a = `x\ry` }",                     @"{ .a = ""x\ry"" }")]
     [InlineData("{ .a = \"b\"\r\n  && .c = 1 }",       "{ .a = \"b\"\r\n  && .c = 1 }")]         // a line break between strings is none in one
     [InlineData(@"{ .a = ""\d }",                      @"{ .a = ""\d }")]                        // refused then, so left
-    [InlineData(@"{ status = ""\d"" }",                @"{ status = ""\d"" }")]
+    [InlineData(@"{ .a = ""\d"" && .b = 'x",           @"{ .a = ""\d"" && .b = 'x")]
+    [InlineData(@"{ kind = abc && name = ""C:\new"" }", @"{ kind = abc && name = `C:\new` }")] // taken then and refused now, for what is no string
+    [InlineData(@"{ status > error && .a =~ ""\d"" }",  @"{ status > error && .a =~ `\d` }")]
     public void Text_written_before_asks_the_same(string before, string now) => Assert.Equal(now, TraceQLString.FromBeforeEscapes(before));
 
     [Fact]
@@ -164,8 +165,9 @@ public sealed class TraceQLStringTests
     }
 
     /// <summary>
-    /// Any strings at all: the rewritten text is read now as the old one was then. And where every value is
-    /// held by backticks, the release before reads the rewritten text so too, and it does not change again.
+    /// Any strings at all: the rewritten text's are read now as the old one's were then, and nothing between
+    /// them changes. And where every value is held by backticks, the release before reads the rewritten text
+    /// so too, and it does not change again.
     /// </summary>
     [Fact]
     public void Any_text_written_before_is_read_as_it_was()
@@ -186,30 +188,50 @@ public sealed class TraceQLStringTests
             }
             string text = before.Append(" }").ToString();
 
-            List<string> then;
-            try { then = Values(TraceQLParser.ParseBeforeEscapes(text)); }
-            catch (TraceQLException) { Assert.Same(text, TraceQLString.FromBeforeEscapes(text)); continue; }
+            if (Parts(text, ReadThen) is not { } then) { Assert.Same(text, TraceQLString.FromBeforeEscapes(text)); continue; }
 
             string now = TraceQLString.FromBeforeEscapes(text);
             string told = $"round {round}: {text} became {now}";
-            Assert.True(then.SequenceEqual(Values(TraceQLParser.Parse(now))), told);
+            Assert.True(then.SequenceEqual(Parts(now, ReadNow)!), told);
             if (ReferenceEquals(now, text)) kept++;
             else rewritten++;
-            if (then.TrueForAll(v => !v.AsSpan().ContainsAny('`', '\r')))
+            if (then.TrueForAll(p => !p.IsString || !p.Text.AsSpan().ContainsAny('`', '\r')))
             {
-                Assert.True(then.SequenceEqual(Values(TraceQLParser.ParseBeforeEscapes(now))), told);
+                Assert.True(then.SequenceEqual(Parts(now, ReadThen)!), told);
                 Assert.Same(now, TraceQLString.FromBeforeEscapes(now));
             }
         }
         Assert.True(rewritten > 2_000 && kept > 2_000, $"{rewritten} rewritten, {kept} kept");
     }
 
-    private static List<string> Values(SpanPredicate p) => p switch
+    private delegate string? StringReader(string text, ref int pos);
+
+    /// <summary>A query's strings, as <paramref name="read"/> reads them, and what is between them; null when one is not closed.</summary>
+    private static List<(bool IsString, string Text)>? Parts(string text, StringReader read)
     {
-        AndPredicate and    => [.. Values(and.Left), .. Values(and.Right)],
-        AttributePredicate a => [a.Value.StringVal!],
-        _                   => throw new InvalidOperationException(p.GetType().Name),
-    };
+        var parts = new List<(bool, string)>();
+        for (int pos = 0; pos < text.Length;)
+        {
+            int open = text.AsSpan(pos).IndexOfAny('"', '\'', '`');
+            parts.Add((false, open < 0 ? text[pos..] : text.Substring(pos, open)));
+            if (open < 0) break;
+            pos += open;
+            if (read(text, ref pos) is not { } value) return null;
+            parts.Add((true, value));
+        }
+        return parts;
+    }
+
+    private static string? ReadNow(string text, ref int pos) => TraceQLString.Read(text, ref pos);
+
+    /// <summary>A string as the release before read it: to the next quote like its first that no backslash stands before, as written.</summary>
+    private static string? ReadThen(string text, ref int pos)
+    {
+        var whole = System.Text.RegularExpressions.Regex.Match(text[pos..], @"\A([""'`])((?:\\.|(?!\1)[^\\])*)\1", System.Text.RegularExpressions.RegexOptions.Singleline);
+        if (!whole.Success) return null;
+        pos += whole.Length;
+        return whole.Groups[2].Value;
+    }
 
     /// <summary>The literal of a text. The client writes the same ones: <c>tqlString</c>, traceql.spec.ts.</summary>
     [Theory]

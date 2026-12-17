@@ -228,7 +228,7 @@ public static class BuiltInTools
           presence     .tenant = nil (absent)   .tenant != nil (present)
           roots        nestedSetParent < 0 (a trace's root span)   nestedSetParent >= 0 (any other); only for a profile that sees every service
           values       strings "in double quotes", where a backslash begins an escape (\" \\ \n), or `in backticks`, where it stands for itself, as for a pattern: `/orders/\d+`; compared ignoring case; numbers 42, 1.5, -3; durations 150us, 200ms, 1.5s, 2m, 1h
-          status       error  ok  unset            kind   server  client  producer  consumer  internal
+          status       error  ok  unset            kind   server  client  producer  consumer  internal  unspecified
           hidden       an attribute marked "= only" takes = and !=, no order and no pattern; so does "= only, no token", shown as stored in some services, but not with a token
           tokens       a token (h:…) stands only, in quotes, as the value of = or != with an attribute marked "= only", or the span name when it is hidden; never in a pattern
           too slow     a pattern that runs too long stops the search, and the answer names it: write it without a counted repetition after .* or inside another one

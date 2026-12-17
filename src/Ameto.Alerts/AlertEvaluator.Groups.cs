@@ -58,7 +58,7 @@ public sealed partial class AlertEvaluator
     /// </summary>
     private static string GroupDefinition(AlertRule rule) => GroupDefinition(rule, rule.Filter);
 
-    /// <summary>The same, of the rule with <paramref name="filter"/>: a restart asks for the text the rule's row has (<see cref="AlertRule.FilterBeforeEscapes"/>).</summary>
+    /// <summary>The same, of the rule with <paramref name="filter"/>: a restart asks for the text the rule's filter had (<see cref="AlertRule.FilterBeforeEscapes"/>).</summary>
     private static string GroupDefinition(AlertRule rule, string? filter)
     {
         var m = rule.EffectiveMeasure;

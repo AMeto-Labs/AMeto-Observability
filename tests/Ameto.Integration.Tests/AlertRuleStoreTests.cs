@@ -65,13 +65,23 @@ public sealed class AlertRuleStoreTests : IDisposable
             Assert.Equal(rows, Data());
         }
 
-        // Saved, the row has the text that is read, and that text is not read as the one before.
+        // Saved, the row has the text that is read, and that text is not read as the one before, which is
+        // kept beside it: a page opened before sends it yet. A new rule has none.
         var saved = NewStore();
         saved.Upsert(saved.GetById("digits")!);
         saved.Upsert(TraceRule("tab", @"{ .a = ""x\ty"" }"));
-        saved = NewStore();
-        Assert.Equal((@"{ name =~ `/\d+` }", null), Filters(saved, "digits"));
-        Assert.Equal((@"{ .a = ""x\ty"" }", null),    Filters(saved, "tab"));
+        for (int start = 0; start < 2; start++)
+        {
+            saved = NewStore();
+            Assert.Equal((@"{ name =~ `/\d+` }", @"{ name =~ ""/\d+"" }"), Filters(saved, "digits"));
+            Assert.Equal((@"{ .a = ""x\ty"" }", null),    Filters(saved, "tab"));
+        }
+
+        // Once the rule has another filter it is kept still, and a save that gives it none drops it.
+        saved.Upsert(TraceRule("digits", "{ status = error }", before: @"{ name =~ ""/\d+"" }"));
+        Assert.Equal(("{ status = error }", @"{ name =~ ""/\d+"" }"), Filters(NewStore(), "digits"));
+        saved.Upsert(TraceRule("digits", "{ status = error }"));
+        Assert.Equal(("{ status = error }", null), Filters(NewStore(), "digits"));
     }
 
     [Fact]
@@ -79,18 +89,21 @@ public sealed class AlertRuleStoreTests : IDisposable
     {
         var store = NewStore();
         store.Upsert(TraceRule("kept",   @"{ .a = ""x\ty"" }"));
-        store.Upsert(TraceRule("edited", @"{ .a = ""x\ty"" }"));
+        store.Upsert(TraceRule("edited", @"{ .a = ""x\ty"" }", before: @"{ .z = ""\z"" }"));
         store.Upsert(TraceRule("turned", @"{ .a = ""x\ty"" }"));
+        store.Upsert(TraceRule("plain",  @"{ .a = ""x\ty"" }", before: @"{ .z = ""\z"" }"));
 
         // The release before writes a rule's data and its time, and names no other column.
         SaveAsBefore("kept",   @"{ .a = ""x\ty"" }");
         SaveAsBefore("edited", @"{ .b = ""x\ty"" }");
         SaveAsBefore("new",    @"{ .c = ""x\ty"" }");
+        SaveAsBefore("plain",  @"{ .d = ""x"" }");
 
         store = NewStore();
         Assert.Equal((@"{ .a = ""x\ty"" }", null),                  Filters(store, "kept"));
         Assert.Equal((@"{ .b = `x\ty` }", @"{ .b = ""x\ty"" }"),   Filters(store, "edited"));
         Assert.Equal((@"{ .c = `x\ty` }", @"{ .c = ""x\ty"" }"),   Filters(store, "new"));
+        Assert.Equal((@"{ .d = ""x"" }", null),                     Filters(store, "plain"));   // what it had before ours is not what this one had
 
         // A rule made another kind of rule keeps no mark of the filter it had.
         store.Upsert(new AlertRule { Id = "turned", Name = "turned", Source = AlertSource.Log, Filter = "@l = 'Error'" });
@@ -101,9 +114,9 @@ public sealed class AlertRuleStoreTests : IDisposable
     private static (string?, string?) Filters(AlertRuleStore store, string id) =>
         (store.GetById(id)!.Filter, store.GetById(id)!.FilterBeforeEscapes);
 
-    private static AlertRule TraceRule(string id, string filter) => new()
+    private static AlertRule TraceRule(string id, string filter, string? before = null) => new()
     {
-        Id = id, Name = id, Source = AlertSource.Trace, Filter = filter, Measure = new AlertMeasure { Kind = AlertMeasureKind.Count },
+        Id = id, Name = id, Source = AlertSource.Trace, Filter = filter, FilterBeforeEscapes = before, Measure = new AlertMeasure { Kind = AlertMeasureKind.Count },
     };
 
     /// <summary>A rule's row as the release before writes it.</summary>

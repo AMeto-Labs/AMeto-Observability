@@ -168,10 +168,12 @@ public static class TraceQLString
 
     // ── Text written before ─────────────────────────────────────────────────────
 
-    /// <summary>A string as it was read before it had escapes: its text as written, a quote after a backslash not its end.</summary>
-    internal static string ReadBeforeEscapes(ReadOnlySpan<char> src, ref int pos)
+    /// <summary>
+    /// A string as it was read before it had escapes: its text as written, a quote after a backslash not its
+    /// end. False when it is not closed.
+    /// </summary>
+    private static bool TryReadBeforeEscapes(ReadOnlySpan<char> src, ref int pos, out string value)
     {
-        int  open  = pos;
         char quote = src[pos++];
         int  start = pos;
         while (pos < src.Length && src[pos] != quote)
@@ -179,22 +181,25 @@ public static class TraceQLString
             if (src[pos] == '\\') pos++;
             pos++;
         }
-        if (pos >= src.Length) throw NotClosed(open, quote);
-        return src[start..pos++].ToString();
+        bool closed = pos < src.Length;
+        value = closed ? src[start..pos++].ToString() : "";
+        return closed;
     }
 
     /// <summary>
     /// A query written before strings had escapes, in words that ask the same now. Each string that would be
     /// read as another is written in backticks, <c>"\d+"</c> as <c>`\d+`</c>, which the release before reads
     /// alike, so the text holds after a rollback too; one with a backtick or a carriage return in it, which
-    /// backticks cannot hold, in double quotes (<see cref="Quote"/>). The same instance when nothing changes,
-    /// and for text that was refused then as well.
+    /// backticks cannot hold, in double quotes (<see cref="Quote"/>). The same instance when nothing changes.
+    ///
+    /// <para>WHATEVER ELSE THE TEXT ASKS: every quote outside a string begins one, so its strings are found
+    /// without parsing it. A filter refused for another reason — <c>{ kind = abc &amp;&amp; name =~ "\d+" }</c>, which
+    /// was taken then — has its strings rewritten too: whoever corrects the kind alone must not be left with
+    /// a string that says another thing. Text with a string that is not closed was refused then, and is left.</para>
     /// </summary>
     public static string FromBeforeEscapes(string query)
     {
         if (!query.AsSpan().ContainsAny('\\', '\n', '\r')) return query;   // read alike, whatever it holds
-        try { TraceQLParser.ParseBeforeEscapes(query); }
-        catch (TraceQLException) { return query; }
 
         StringBuilder? text = null;
         var src = query.AsSpan();
@@ -202,8 +207,8 @@ public static class TraceQLString
         for (int pos = 0; pos < src.Length;)
         {
             if (src[pos] is not ('"' or '\'' or '`')) { pos++; continue; }
-            int    open  = pos;
-            string value = ReadBeforeEscapes(src, ref pos);
+            int open = pos;
+            if (!TryReadBeforeEscapes(src, ref pos, out string value)) return query;
             if (ReadsAs(src, open, value)) continue;
             (text ??= new StringBuilder(query.Length + 16)).Append(src[copied..open]);
             text.Append(value.AsSpan().ContainsAny('`', '\r') ? Quote(value) : $"`{value}`");

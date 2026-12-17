@@ -1627,32 +1627,75 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// firing, under their ids, nothing sent — and the first check writes the words it has now into their
     /// rows. The rule's own row keeps its text until the rule is saved, and the groups outlive that too.
     /// </summary>
+    /// <remarks>Saved before that first check, see <see cref="A_rule_saved_before_its_first_check_after_the_upgrade_keeps_its_groups"/>.</remarks>
     [Fact]
     public async Task A_group_tracked_under_a_filter_written_before_strings_had_escapes_survives_the_upgrade()
     {
-        const string Before = @"{ status = error && service =~ ""Check\w+"" }", Now = @"{ status = error && service =~ `Check\w+` }";
-        static string Hash(string filter) => AlertGroup.IdOf(string.Join('\u0001', "traceql", filter, "Count", "service"));
-
-        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
-        TraceRule("escapes", Now, AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
-        await Check();
-        var group = Assert.Single(State("escapes").Groups!);
-        Assert.Equal(("Checkout", AlertState.Firing), (group.Label, group.State));
-        Assert.Equal([Hash(Now)], DefinitionHashes("escapes"));
-        SaveAsTheReleaseBefore("escapes", Before, Hash(Before));
-        _sent.Clear();
+        var group = await FiringUnderAFilterBeforeEscapes();
 
         for (int start = 0; start < 3; start++)
         {
             if (start == 2) _store.Upsert(_store.GetById("escapes")!);   // saved as it is read: its row has the words now
             await RestartReadingTheRules();
-            Assert.Equal((Now, start < 2 ? Before : null), (_store.GetById("escapes")!.Filter, _store.GetById("escapes")!.FilterBeforeEscapes));
+            Assert.Equal((ReadNow, WrittenBefore), (_store.GetById("escapes")!.Filter, _store.GetById("escapes")!.FilterBeforeEscapes));
             await Check();
             Assert.Empty(_sent);
             var after = Assert.Single(State("escapes").Groups!);
             Assert.Equal((group.Id, AlertState.Firing, group.FiringSince), (after.Id, after.State, after.FiringSince));
-            Assert.Equal([Hash(Now)], DefinitionHashes("escapes"));
+            Assert.Equal([DefinitionOf(ReadNow)], DefinitionHashes("escapes"));
         }
+    }
+
+    /// <summary>
+    /// The same rule saved after the upgrade before any check of it — turned off and on, its name changed — and
+    /// the server started again: its groups' rows still say the text its filter had, and they are its groups.
+    /// Not when the save gave it another filter: they were tracked under another definition then, and the next
+    /// check closes them, as after any edit no check saw.
+    /// </summary>
+    [Theory]
+    [InlineData(ReadNow)]
+    [InlineData("{ status = error && service = \"checkout\" }")]
+    public async Task A_rule_saved_before_its_first_check_after_the_upgrade_keeps_its_groups(string saved)
+    {
+        var group = await FiringUnderAFilterBeforeEscapes();
+        await RestartReadingTheRules();
+        var rule = _store.GetById("escapes")!;
+        _store.Upsert(new AlertRule
+        {
+            Id = rule.Id, Name = "renamed", Source = rule.Source, Filter = saved, FilterBeforeEscapes = rule.FilterBeforeEscapes, Measure = rule.Measure,
+            GroupBy = rule.GroupBy, PerGroup = rule.PerGroup, Threshold = rule.Threshold, Window = rule.Window, Cooldown = rule.Cooldown,
+        });
+        await RestartReadingTheRules();
+        Assert.Equal([DefinitionOf(WrittenBefore)], DefinitionHashes("escapes"));   // no check has been made since
+        await Check();
+
+        var after = Assert.Single(State("escapes").Groups!);
+        Assert.Equal((group.Id, AlertState.Firing), (after.Id, after.State));
+        Assert.Equal([DefinitionOf(saved)], DefinitionHashes("escapes"));
+        if (saved == ReadNow)
+        {
+            Assert.Empty(_sent);
+            Assert.Equal(group.FiringSince, after.FiringSince);
+        }
+        else Assert.Equal([AlertState.Ok, AlertState.Firing], _sent.Select(f => f.State).Order());
+    }
+
+    private const string WrittenBefore = @"{ status = error && service =~ ""Check\w+"" }", ReadNow = @"{ status = error && service =~ `Check\w+` }";
+
+    private static string DefinitionOf(string filter) => AlertGroup.IdOf(string.Join('\u0001', "traceql", filter, "Count", "service"));
+
+    /// <summary>The group "Checkout" of the rule "escapes", firing, as the release before strings had escapes left it.</summary>
+    private async Task<AlertGroupStateSnapshot> FiringUnderAFilterBeforeEscapes()
+    {
+        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
+        TraceRule("escapes", ReadNow, AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
+        await Check();
+        var group = Assert.Single(State("escapes").Groups!);
+        Assert.Equal(("Checkout", AlertState.Firing), (group.Label, group.State));
+        Assert.Equal([DefinitionOf(ReadNow)], DefinitionHashes("escapes"));
+        SaveAsTheReleaseBefore("escapes", WrittenBefore, DefinitionOf(WrittenBefore));
+        _sent.Clear();
+        return group;
     }
 
     /// <summary>A trace rule's row and its groups' rows as the release before wrote them, with <paramref name="filter"/>.</summary>

@@ -137,13 +137,15 @@ public sealed class AlertRuleStore : IDisposable
             """;
         cmd.ExecuteNonQuery();
 
-        // The filter as this build last wrote it: a TraceQL one's strings have escapes (#214). Null, or not
-        // the rule's filter: the filter was written before them, or by the release before after a rollback,
-        // which names no such column and leaves it as it is (ReadFilterBeforeEscapes).
-        cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM pragma_table_info('alert_rules') WHERE name = 'filter_go')";
-        if (Convert.ToInt64(cmd.ExecuteScalar()) == 0)
+        // filter_go: the filter as this build last wrote it — a TraceQL one's strings have escapes (#214).
+        // Null, or not the rule's filter: the filter was written before them, or by the release before after
+        // a rollback, which names no such column and leaves it as it is (ReadFilterBeforeEscapes).
+        // filter_before: the text it had before them (AlertRule.FilterBeforeEscapes), of a rule saved since.
+        foreach (string column in (string[])["filter_go", "filter_before"])
         {
-            cmd.CommandText = "ALTER TABLE alert_rules ADD COLUMN filter_go TEXT NULL";
+            cmd.CommandText = $"SELECT EXISTS (SELECT 1 FROM pragma_table_info('alert_rules') WHERE name = '{column}')";
+            if (Convert.ToInt64(cmd.ExecuteScalar()) != 0) continue;
+            cmd.CommandText = $"ALTER TABLE alert_rules ADD COLUMN {column} TEXT NULL";
             cmd.ExecuteNonQuery();
         }
     }
@@ -151,11 +153,13 @@ public sealed class AlertRuleStore : IDisposable
     /// <summary>
     /// A TraceQL filter saved before its strings had escapes, in words that ask the same now — in memory:
     /// the row keeps its text until the rule is saved, so until then a rollback finds it as it was. One
-    /// that did not parse then is left as it is, and the rule says why it is not checked.
+    /// with a string that is not closed is left as it is, and the rule says why it is not checked. Of a filter
+    /// this build wrote, only the text it had before is taken, from the column a save keeps it in.
     /// </summary>
-    private void ReadFilterBeforeEscapes(string id, AlertRuleDto dto, string? writtenNow)
+    private void ReadFilterBeforeEscapes(string id, AlertRuleDto dto, string? writtenNow, string? before)
     {
-        if (dto.Filter is not { } saved || saved == writtenNow) return;
+        if (dto.Filter == writtenNow) { dto.FilterBeforeEscapes = before; return; }
+        if (dto.Filter is not { } saved) return;
         if (dto.Measure is null || ParseEnum(dto.Source, AlertSource.Log) != AlertSource.Trace) return;   // AlertRule.IsTraceQuery
         string now = TraceQLString.FromBeforeEscapes(saved);
         if (now == saved) return;
@@ -174,7 +178,7 @@ public sealed class AlertRuleStore : IDisposable
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT id, data, filter_go FROM alert_rules";
+            cmd.CommandText = "SELECT id, data, filter_go, filter_before FROM alert_rules";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -185,7 +189,7 @@ public sealed class AlertRuleStore : IDisposable
                     // Row-level isolation: a single corrupt rule is skipped, not fatal.
                     var dto = JsonSerializer.Deserialize<AlertRuleDto>(raw, _jsonOpts);
                     if (dto is null) { unread.Add(id); continue; }
-                    ReadFilterBeforeEscapes(id, dto, r.IsDBNull(2) ? null : r.GetString(2));
+                    ReadFilterBeforeEscapes(id, dto, r.IsDBNull(2) ? null : r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3));
                     rules.Add(FromDto(dto));
                 }
                 catch (Exception ex)
@@ -213,13 +217,14 @@ public sealed class AlertRuleStore : IDisposable
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO alert_rules (id, data, updated_at, filter_go) VALUES (@id, @data, @ts, @go)
-                ON CONFLICT(id) DO UPDATE SET data = @data, updated_at = @ts, filter_go = @go
+                INSERT INTO alert_rules (id, data, updated_at, filter_go, filter_before) VALUES (@id, @data, @ts, @go, @before)
+                ON CONFLICT(id) DO UPDATE SET data = @data, updated_at = @ts, filter_go = @go, filter_before = @before
                 """;
             cmd.Parameters.AddWithValue("@id",   rule.Id);
             cmd.Parameters.AddWithValue("@data", json);
             cmd.Parameters.AddWithValue("@ts",   DateTimeOffset.UtcNow.ToString("O"));
             cmd.Parameters.AddWithValue("@go",   (object?)rule.Filter ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@before", (object?)rule.FilterBeforeEscapes ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex)
@@ -430,7 +435,7 @@ internal sealed class AlertRuleDto
     public int                  RepeatSeconds   { get; set; }
     public int                  EscalateSeconds { get; set; }
     public string?              Filter          { get; set; }
-    /// <summary>Not in the row: the text <see cref="Filter"/> was read from, when it was read as another (<see cref="AlertRule.FilterBeforeEscapes"/>).</summary>
+    /// <summary>Not in the row's data, but in a column of its own: <see cref="AlertRule.FilterBeforeEscapes"/>.</summary>
     [JsonIgnore]
     public string?              FilterBeforeEscapes { get; set; }
     public bool                 NoData          { get; set; }

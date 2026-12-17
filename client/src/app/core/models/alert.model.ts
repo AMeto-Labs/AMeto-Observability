@@ -83,6 +83,11 @@ export interface AlertRuleUpsertRequest {
   repeatSeconds?: number;
   escalateSeconds?: number;
   filter?:       string;
+  /**
+   * The filter's TraceQL strings are written with escapes. Without it the server reads the text a rule's
+   * filter had before strings had them as it was read then: a page left open over that upgrade sends it.
+   */
+  stringEscapes: true;
   noData?:       boolean;
   metric?:       string;
   aggregation?:  string;

@@ -31,10 +31,7 @@ public readonly struct Token
 /// </summary>
 public static class TraceQLLexer
 {
-    public static List<Token> Tokenize(ReadOnlySpan<char> input) => Tokenize(input, beforeEscapes: false);
-
-    /// <param name="beforeEscapes">Strings as they were read before they had escapes: see <see cref="TraceQLString.FromBeforeEscapes"/>.</param>
-    internal static List<Token> Tokenize(ReadOnlySpan<char> input, bool beforeEscapes)
+    public static List<Token> Tokenize(ReadOnlySpan<char> input)
     {
         var tokens = new List<Token>(16);
         int pos = 0;
@@ -89,8 +86,7 @@ public static class TraceQLLexer
                         $"'|' at position {pos} is not an operator; 'or' is written '||' (pipelines such as '| count()' are not supported)");
                     break;
                 case '"': case '\'': case '`':
-                    tokens.Add(new Token(TokenKind.String,
-                        beforeEscapes ? TraceQLString.ReadBeforeEscapes(input, ref pos) : TraceQLString.Read(input, ref pos)));
+                    tokens.Add(new Token(TokenKind.String, TraceQLString.Read(input, ref pos)));
                     break;
                 case '.':
                     tokens.Add(ReadAttr(input, ref pos));

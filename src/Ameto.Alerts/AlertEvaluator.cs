@@ -221,8 +221,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // The hash is of GroupDefinition's text: a release that changes how that text is made closes
         // every split rule's groups ("rule changed") at its first check after the upgrade. A filter the
         // store read in other words that ask the same (AlertRule.FilterBeforeEscapes, #214) is no such
-        // change: a row with the hash of the text the rule's row still has is taken as one that says no
-        // definition, and the rule's first check writes the hash of the words now.
+        // change: a row with the hash of the text the filter had is taken as one that says no definition, and
+        // the rule's first check writes the hash of the words now. So it is of a rule saved since, before any
+        // check — the store keeps that text — unless the save gave it a filter that asks something else.
         //
         // A row whose key cannot be read is skipped, and said with its rule and group; the check that
         // takes its group in again replaces it whole (RuleGroups.Unreadable). It is not deleted here:
@@ -239,7 +240,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 var rule = _store.GetById(ruleId);
                 kinds[ruleId] = kind = KeyOf(rule);
                 if (rg.Definition is null && rule is not null) rg.SetDefinition(GroupDefinition(rule));
-                if (rule?.FilterBeforeEscapes is { } written) reworded[ruleId] = AlertGroup.IdOf(GroupDefinition(rule, written));
+                if (rule?.FilterBeforeEscapes is { } written && TraceQLString.FromBeforeEscapes(written) == rule.Filter)
+                    reworded[ruleId] = AlertGroup.IdOf(GroupDefinition(rule, written));
             }
             // A group an operator forgot (#202) whose close no check sent before the stop: not taken
             // back as a group. The close of one that fired, or is open at a receiver, waits for the

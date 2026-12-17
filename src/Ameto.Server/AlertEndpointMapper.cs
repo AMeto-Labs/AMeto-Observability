@@ -6,6 +6,7 @@ using Ameto.Alerts;
 using Ameto.Core;
 using Ameto.Query.Filtering;
 using Ameto.Server.Auth;
+using Ameto.Tracing.TraceQL;
 
 namespace Ameto.Server;
 
@@ -152,9 +153,11 @@ public static class AlertEndpointMapper
         //
         // The value comes from the evaluator's own reading of the window (ReadAsync) — the one a
         // check acts on — under a search slot of the preview's own. With `range`, the rule is also
-        // replayed over that much history (BacktestAsync), every point read the same way.
-        manage.MapPost("/preview", async (AlertRuleUpsertRequest req, AlertEvaluator ev, HttpContext ctx, CancellationToken ct) =>
+        // replayed over that much history (BacktestAsync), every point read the same way. The stored
+        // rule is asked for one thing, the text its filter had (FilterMeant).
+        manage.MapPost("/preview", async (AlertRuleUpsertRequest req, AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, CancellationToken ct) =>
         {
+            if (!string.IsNullOrEmpty(req.Id)) req.Filter = FilterMeant(req, store.GetById(req.Id));
             if (!TryBuildRule(req.Id, req, null, validateAll: true, out var rule, out var error, out var field))
                 return Results.BadRequest(new { error, field });
 
@@ -438,6 +441,7 @@ public static class AlertEndpointMapper
         out AlertRule rule, out string? error, out string? field)
     {
         field = null;
+        req.Filter = FilterMeant(req, existing);
 
         var source = ParseEnum(req.Source, AlertSource.Log);
         bool filterChanged = validateAll || existing is null || existing.Source != source
@@ -530,6 +534,7 @@ public static class AlertEndpointMapper
             RepeatInterval = TimeSpan.FromSeconds(req.RepeatSeconds > 0 ? req.RepeatSeconds : 0),
             EscalateAfter  = TimeSpan.FromSeconds(req.EscalateSeconds > 0 ? req.EscalateSeconds : 0),
             Filter      = req.Filter,
+            FilterBeforeEscapes = existing?.FilterBeforeEscapes is { } before && before != req.Filter ? before : null,
             NoData      = req.NoData,
             Measure     = measure,
             PerGroup    = req.PerGroup,
@@ -549,6 +554,21 @@ public static class AlertEndpointMapper
         };
         return true;
     }
+
+    /// <summary>
+    /// The filter the caller means. One that read the rule before TraceQL's strings had escapes (#214) — a page
+    /// left open over the upgrade, a script that puts the whole rule — sends the text it read, to turn the rule
+    /// off as well: read by the rules of now, <c>"\d+"</c> would be refused, and <c>"C:\new"</c> saved as another
+    /// filter, with nothing said. So that text is taken for the words the store reads it as, whatever the rule's
+    /// filter is by now. A caller that knows the escapes says so
+    /// (<see cref="AlertRuleUpsertRequest.StringEscapes"/>), and the same text is what it says: <c>"\\d+"</c>,
+    /// typed over a rule that had it and asked for a backslash, is digits.
+    /// </summary>
+    private static string? FilterMeant(AlertRuleUpsertRequest req, AlertRule? existing) =>
+        !req.StringEscapes && existing?.FilterBeforeEscapes is { } before && req.Filter == before
+        && ParseEnum(req.Source, AlertSource.Log) == AlertSource.Trace
+            ? TraceQLString.FromBeforeEscapes(before)
+            : req.Filter;
 
     /// <summary>No measure and a count are not the same: with a group-by, only the count makes groups (<see cref="AlertRule.IsPlainLogCount"/>).</summary>
     private static bool SameMeasure(AlertMeasure? a, AlertMeasure? b) =>
@@ -1042,7 +1062,12 @@ public sealed class AlertRuleUpsertRequest
     public int      CooldownSeconds { get; init; } = 900;
     public int      RepeatSeconds   { get; init; }
     public int      EscalateSeconds { get; init; }
-    public string?  Filter      { get; init; }
+    public string?  Filter      { get; set; }
+    /// <summary>
+    /// The caller writes a TraceQL filter's strings with escapes (#214). Without it, the text a rule's filter
+    /// had before strings had them is read as it was then.
+    /// </summary>
+    public bool     StringEscapes { get; init; }
     public bool     NoData      { get; init; }
     public string?  Metric      { get; init; }
     public string?  Aggregation { get; init; }

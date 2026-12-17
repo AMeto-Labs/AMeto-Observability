@@ -391,6 +391,10 @@ What each page stores: **logs** — the filter expression as typed; **traces** �
 through the TraceQL box); **metrics** — the committed builder tuple as
 `metric=…&agg=…[&q=…][&gb=…][&filters=…]`, the same encoding the page's own URL uses.
 
+A trace entry recorded before TraceQL's strings had escapes is rewritten, once, when its owner's page
+reads the `traces` scope, into text that asks the same ([Traces](#traces), «Strings in TraceQL»). Two
+entries that come to the same text become one, pinned if either was and as recent as the later.
+
 > **Changed in this release — an unknown `status`.** A **traces** entry that compares `status` with anything but `error`, `err`, `ok` and `unset` was replayed as `unset`; it now replays to a query error until it is edited, and so does one that compares `duration` with more than 9223372036854775807 ns — see [Traces](#traces).
 
 > **Changed in this release — `=~` and `nestedSetParent`.** A **traces** entry written with `=~` and a string holding any of `\ . * + ? | ( ) [ ] { } ^ $` now replays as a regular expression, anchored and blind to case, and can find other traces; one that is not a valid pattern replays to a query error. One holding `nestedSetParent` now asks for root spans, where it found nothing — see [Traces](#traces).
@@ -692,11 +696,14 @@ Any other escape, an unfinished one, a line break in quotes and bytes that are n
 > | `= "a\"b"` | `a\"b`, with its backslash | `a"b` |
 > | `= "C:\new"` | `C:\new` | `C:`, a line break, `ew` — **with no error** |
 > | `=~ "\bpay\b"` | the word | a query error |
+> | a line break inside `"…"` or `'…'` | part of the text | a query error |
 > | `kind = abc` | spans of no kind | a query error |
 > | `status > error`, `kind < server` | nothing | a query error |
 > | `name > "a"`, `service < "b"` | nothing | the spans whose name comes after, whose service comes before |
 >
-> **A trace entry in [Search history](#search-history) is rewritten** when its owner's page first reads it, into text that asks the same: `"\d+"` becomes `` `\d+` ``. **A trace alert rule** saved before is read the same way when the server starts, and its row keeps the old text until the rule is saved; the log names each such rule. Its open incidents stay open. A shared `/traces?ql=…` link and a script are not rewritten: one with a backslash in quotes has to be written anew.
+> **A trace entry in [Search history](#search-history) is rewritten** when its owner's page first reads it, into text that asks the same: `"\d+"` becomes `` `\d+` ``. **A trace alert rule** saved before is read the same way when the server starts, and its row keeps the old text until the rule is saved; the log names each such rule. Its open incidents stay open. A shared `/traces?ql=…` link and a script are not rewritten: one with a backslash or a line break in quotes has to be written anew.
+>
+> **A rule sent back with the text its filter had** — by a page left open over the upgrade, or by a script that puts the whole rule — keeps what it asks: `PUT /api/alerts/{id}`, and `validate`, `preview` and `test` with its `id`, read exactly that text as it was read then. A request with `"stringEscapes": true`, as the rule editor sends it, says that its filter is written by the rules above, and is read by them. So is any other text, a new rule's filter included.
 >
 > **After a rollback** text in backticks and text with no backslash mean the same to the older release. `"\\d+"` does not, in a search or in a rule saved since: it asks there for a backslash and finds nothing, without an error. A rule not saved since reads as it did; the groups of one whose text had been translated close once with "rule changed". A saved rule with `kind = abc`, or with an order of `status` or `kind`, is no longer checked, and the rules list says why.
 

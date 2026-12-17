@@ -39,18 +39,13 @@ public static class TraceQLParser
     public const int MaxQueryChars = 8 * 1024;
 
     /// <exception cref="TraceQLException">On syntax error.</exception>
-    public static SpanPredicate Parse(string query) => Parse(query, beforeEscapes: false);
-
-    /// <summary>The query as it was read before strings had escapes (<see cref="TraceQLString.FromBeforeEscapes"/>).</summary>
-    internal static SpanPredicate ParseBeforeEscapes(string query) => Parse(query, beforeEscapes: true);
-
-    private static SpanPredicate Parse(string query, bool beforeEscapes)
+    public static SpanPredicate Parse(string query)
     {
         if (query.Length > MaxQueryChars)
             throw new TraceQLException(
                 $"Query is {query.Length} characters; the limit is {MaxQueryChars}");
 
-        var tokens = TraceQLLexer.Tokenize(query.AsSpan(), beforeEscapes);
+        var tokens = TraceQLLexer.Tokenize(query.AsSpan());
         var p = new ParserState(tokens);
         p.Expect(TokenKind.LBrace);
 
