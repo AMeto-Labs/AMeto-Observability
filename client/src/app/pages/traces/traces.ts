@@ -232,6 +232,13 @@ export class TracesComponent implements OnInit, OnDestroy {
   filterMinDurationMs: number | null = null;
   filterMaxDurationMs: number | null = null;
   filterHttpStatus   = '';
+  /** The HTTP menu's entries: a class or one code. */
+  readonly httpStatuses = ['2xx', '4xx', '5xx', '400', '401', '403', '404', '500', '502', '503'];
+  private readonly minMs = viewChild<ElementRef<HTMLInputElement>>('minMs');
+  private readonly maxMs = viewChild<ElementRef<HTMLInputElement>>('maxMs');
+  private readonly phoneSearch = viewChild<ElementRef<HTMLElement>>('phoneSearch');
+  /** The bound that stopped the last search the user asked for, until its field is typed in again. */
+  readonly refusedBound = signal<'Min ms' | 'Max ms' | null>(null);
   preset             = '1h';
   /** Custom [from,to] as datetime-local strings — used when preset === 'custom'. */
   customFrom         = '';
@@ -820,7 +827,7 @@ export class TracesComponent implements OnInit, OnDestroy {
 
     this.filterService    = q.get('svc')    ?? '';
     this.filterName       = q.get('name')   ?? '';
-    this.filterStatus     = q.get('status') ?? '';
+    this.filterStatus     = statusFromUrl(q.get('status'));
     this.filterHttpStatus = q.get('http')   ?? '';
     this.filterMinDurationMs = boundFromUrl(q.get('min'));
     this.filterMaxDurationMs = boundFromUrl(q.get('max'));
@@ -942,7 +949,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.syncUrl();
     // 'custom' just reveals the date inputs; the query runs on Apply — so the phone sheet stays
     // open for them, and closes for a chip that runs the search there and then.
-    if (p !== 'custom') { this.setWindow(); this.loadAll(); this.filtersOpen.set(false); }
+    if (p !== 'custom') { this.setWindow(); this.loadAll(); this.leaveSheet(); }
   }
 
   /** Apply a custom range. `from` is required; `to` optional (empty → open-ended / now). */
@@ -951,7 +958,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.syncUrl();
     this.setWindow();
     this.loadAll();
-    this.filtersOpen.set(false);
+    this.leaveSheet();
   }
 
   /** The range button's label on a phone: the chip that is active, or "Custom". */
@@ -962,6 +969,8 @@ export class TracesComponent implements OnInit, OnDestroy {
   // ── Phone filter sheet ────────────────────────────────────────────────────
   openFilters(): void  { this.filtersOpen.set(true); }
   closeFilters(): void { this.filtersOpen.set(false); }
+  /** The sheet goes once its search runs. A refused one keeps it: the field and the words are in it. */
+  private leaveSheet(): void { if (!this.refusedBound()) this.filtersOpen.set(false); }
 
   /** The sheet's Apply: whichever search the mode means. Both paths close the sheet themselves. */
   applySheet(): void {
@@ -994,6 +1003,7 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   setTraceqlMode(on: boolean) {
     this.traceqlMode.set(on);
+    this.refusedBound.set(null);
     this.traceqlError.set('');
     this.syncUrl();
   }
@@ -1179,6 +1189,9 @@ export class TracesComponent implements OnInit, OnDestroy {
       this.runTraceQL(origin);
       return true;
     }
+    // Text that is no number is an empty field to the model, and the search ran without the bound.
+    // A refresh nobody asked for leaves the rows as they are and says nothing: it may be half typed.
+    if (origin === 'user' ? this.refuseBound() : this.unreadBound()) return false;
     this.startStream(this.api.streamTraceList({
       from,
       to,
@@ -1606,6 +1619,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   applyFilters() {
+    if (this.refuseBound()) return;
     const q = this.synthesizeTraceql();
     if (q) this.history.record(q);
     // Same reason Run switches tabs: the filter bar renders above the tab strip, so Apply is
@@ -1615,6 +1629,27 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.syncUrl();
     this.loadAll();
     this.filtersOpen.set(false);
+  }
+
+  /**
+   * The bound whose field holds text that is no number ("5e", "250ms"), or null. Only the field
+   * knows: a number input hands such text over as '', and the model reads that as no bound.
+   */
+  private unreadBound(): 'Min ms' | 'Max ms' | null {
+    if (this.minMs()?.nativeElement.validity.badInput) return 'Min ms';
+    if (this.maxMs()?.nativeElement.validity.badInput) return 'Max ms';
+    return null;
+  }
+
+  /** Stops a search the user asked for at a bound that is no number, and says so. */
+  private refuseBound(): boolean {
+    const bound = this.unreadBound();
+    this.refusedBound.set(bound);
+    // On a phone — the one layout with a search row of its own — the fields, and the words under
+    // them, are in the sheet, and the search may have been asked for outside it. Told by that row
+    // and not by the fields, which stay visible while the sheet is still sliding away.
+    if (bound && this.phoneSearch()?.nativeElement.getClientRects().length) this.openFilters();
+    return bound !== null;
   }
 
   /** The filter bar's Clear: blank every field and re-run. Deliberately NOT applyFilters() —
@@ -1627,6 +1662,9 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.filterMinDurationMs = null;
     this.filterMaxDurationMs = null;
     this.filterHttpStatus    = '';
+    // The model was null already over text that is no number, so it would leave the text standing.
+    for (const field of [this.minMs(), this.maxMs()]) if (field) field.nativeElement.value = '';
+    this.refusedBound.set(null);
     this.syncUrl();
     this.loadAll();
   }
@@ -1664,10 +1702,19 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   /** The Filter mode's fields, as traceqlFromFilters reads them. */
   private filterFields(): TraceFilterFields {
+    // NaN for text that is no number: a bound the query cannot spell, and the rule editor names it.
+    const ms = (field: ElementRef<HTMLInputElement> | undefined, value: number | null) =>
+      field?.nativeElement.validity.badInput ? NaN : value;
     return {
       service: this.filterService, name: this.filterName, status: this.filterStatus,
-      minMs: this.filterMinDurationMs, maxMs: this.filterMaxDurationMs, http: this.filterHttpStatus,
+      minMs: ms(this.minMs(), this.filterMinDurationMs), maxMs: ms(this.maxMs(), this.filterMaxDurationMs),
+      http: this.filterHttpStatus,
     };
+  }
+
+  /** A status the list refuses: none of the three it reads (statusFromUrl spells those its way). */
+  statusUnknown(): boolean {
+    return !!this.filterStatus && !STATUSES.includes(this.filterStatus);
   }
 
   /**
@@ -1692,6 +1739,7 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   toggleTraceQL() {
     this.traceqlMode.update(v => !v);
+    this.refusedBound.set(null);
     this.traceqlError.set('');
     this.syncUrl();
   }
@@ -2155,6 +2203,18 @@ function boundFromUrl(text: string | null): number | null {
   if (!t) return null;
   const ms = +t;
   return Number.isFinite(ms) ? ms : null;
+}
+
+/** The statuses the list reads, as it names them. */
+const STATUSES = ['Unset', 'Ok', 'Error'];
+
+/**
+ * A status off the page's address, as the status menu names it: the list reads its three names in
+ * any case, and the menu only as they are. Any other text stands as it is, for the list to refuse.
+ */
+function statusFromUrl(text: string | null): string {
+  const t = text?.trim() ?? '';
+  return STATUSES.find(s => s.toLowerCase() === t.toLowerCase()) ?? t;
 }
 
 /** datetime-local ("yyyy-MM-ddTHH:mm") → ISO-8601, or '' when empty/invalid. */

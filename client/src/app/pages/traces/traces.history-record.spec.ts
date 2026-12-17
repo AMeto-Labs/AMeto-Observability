@@ -142,7 +142,7 @@ describe('traces filter bar — what a search records in the history', () => {
   // search with any other is sent all the same — the refusal is the list's, and the banner shows it —
   // but recorded it read `status = abc`, which TraceQL took for unset: the replay found other spans.
   it('records nothing for a status the list refuses, and one of its three names in any case', () => {
-    for (const status of ['abc', 'err', '2', 'Ok, Error', 'errors', 'not ok', ' ']) {
+    for (const status of ['abc', 'err', '2', 'Ok, Error', 'errors', 'not ok']) {
       const c = boot();
       c.filterService = 'checkout';
       c.filterStatus  = status;
@@ -169,8 +169,15 @@ describe('traces filter bar — what a search records in the history', () => {
 
     const { page: known, asked: askedKnown } = await bootAt('/?status=error');
     known.applyFilters();
-    expect(askedKnown.at(-1)).toBe('error');
+    expect(askedKnown.at(-1)).toBe('Error');
     expect(recorded.map(r => r.query)).toEqual(['{ status = error }']);
+    TestBed.resetTestingModule();
+
+    // A blank one is no filter to the list, and none to the history: what is recorded is the rest.
+    const { page: blank, asked: askedBlank } = await bootAt('/?status=%20&svc=checkout');
+    blank.applyFilters();
+    expect(askedBlank.at(-1)).toBeUndefined();
+    expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" }']);
   });
 
   it('leaves out a minimum of 0, and spells a whole number above 0', () => {

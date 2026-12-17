@@ -358,6 +358,7 @@
   background-position: right 7px center;
 
   &:focus { border-color: var(--accent); }
+  &.bad   { border-color: var(--error); }
   option  { background: var(--bg-elevated); }
 
   &--http { width: 96px; }
@@ -383,6 +384,7 @@
 
   &::placeholder { color: var(--text-muted); }
   &:focus { border-color: var(--accent); }
+  &.bad   { border-color: var(--error); }
   &::-webkit-inner-spin-button,
   &::-webkit-outer-spin-button { -webkit-appearance: none; }
   -moz-appearance: textfield;
@@ -853,6 +855,7 @@
 .trace-rows {
   flex: 1;
   overflow-y: auto;
+  container: trace-rows / inline-size;
 }
 
 // ── Virtual list scaffolding ───────────────────────────────────────────────
@@ -939,6 +942,21 @@
   font-size: var(--fs-2xs);
   color: var(--text-muted);
   white-space: nowrap;
+
+  // What gives way on the first line when the row is still too long for it: never the badge.
+  .trace-ts-line & { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+  &.low { display: none; margin-left: auto; }
+}
+
+// The narrow list: beside an open trace, and in any window below 1280px (320 and 280px). With the
+// whole date the first line is longer than the list, which cut the badge off and put a scroll bar
+// under the rows. The year goes — the whole date is the hint's — and the count moves down to the
+// services. By the rows' own width: 318px and less in those lists, 341 and more in the 360px one with
+// a scroll bar of 17.
+@container trace-rows (max-width: 330px) {
+  .ts-year, .trace-ts-line .span-count { display: none; }
+  .span-count.low { display: inline; }
 }
 
 .trace-path-line {
@@ -1014,7 +1032,7 @@
 
 // In the row it closes the first line, pushed to the right edge so the eye finds the outcome
 // at the same place in every row.
-.trace-ts-line .status-badge { margin-left: auto; }
+.trace-ts-line .status-badge { margin-left: auto; flex-shrink: 0; }
 
 // ── Trace detail panel ────────────────────────────────────────────────────────
 .trace-detail-panel {

@@ -577,7 +577,7 @@ export class CompareTraceComponent {
 
   diffLabel(ms: number): string {
     if (Math.abs(ms) < 0.01) return '±0';
-    const sign = ms > 0 ? '+' : '';
+    const sign = ms > 0 ? '+' : '−';
     return sign + this.fmtMs(Math.abs(ms));
   }
 

@@ -51,7 +51,7 @@ describe('the Compare tab\'s totals', () => {
   it('are the two roots\' durations and the difference between them', async () => {
     expect(await totals(whole(184), whole(412))).toEqual([['184.00ms', '', ''], ['412.00ms', '', ''], ['+228.00ms', 'slower', '']]);
     expect(await totals(whole(412, '0000000000000000'), whole(184)))
-      .toEqual([['412.00ms', '', ''], ['184.00ms', '', ''], ['228.00ms', 'faster', '']]);
+      .toEqual([['412.00ms', '', ''], ['184.00ms', '', ''], ['−228.00ms', 'faster', '']]);
   });
 
   it('are not known of a trace that came without its root, nor is the difference', async () => {
