@@ -109,6 +109,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
         Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ status = }", measure = new { kind = "count" } }));
         Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "status = error", measure = new { kind = "count" } }));
+        Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ status = eror }", measure = new { kind = "count" } }));   // was saved, and read as unset
         // A string the filter ends inside — right after an escaping backslash too, which threw past
         // the end of the text and answered 500 — is the parser's refusal, as any other.
         Assert.Equal("filter",  await FieldOf(new { source = "Trace", filter = "{ .a = \"x\\", measure = new { kind = "count" } }));
