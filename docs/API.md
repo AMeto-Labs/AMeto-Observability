@@ -331,7 +331,7 @@ Event JSON:
 
 `@x`, `@tr`, `@sp` and `@service` are present only when the event has them. **Changed in this release:** the service is sent as `@service`; it used to be sent as `service.name`, in the same place. An OTLP event no longer repeats it as `props["service.name"]` either — events stored before the change still carry that property.
 
-**Property values JSON cannot hold.** A property that is NaN or ±Infinity is answered as the string `"NaN"`, `"Infinity"` or `"-Infinity"`. (One such event used to end the list it was on with a `query-error`.) Maps and arrays are read 64 deep: one nested further is answered as `null`, and as `"<null>"` inside an array, and filters see it the same way. The event is stored as it was sent.
+**Property values JSON cannot hold.** A property that is NaN or ±Infinity is answered as the string `"NaN"`, `"Infinity"` or `"-Infinity"`. (One such event used to end the list it was on with a `query-error`.) Maps and arrays are read 64 deep: one nested further is answered as `null`, and as `"<null>"` inside an array, and filters see it the same way. The event is stored as it was sent. With the event and its `props` around them that is 66 levels of JSON in a list, and one more for each array the answer holds its events in; many JSON readers stop at 64 unless told otherwise (`MaxDepth` of `System.Text.Json`), so a client that reads events with values nested that deep raises its limit.
 
 ### `GET /api/events/live` (SSE live tail)
 
