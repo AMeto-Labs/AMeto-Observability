@@ -3095,6 +3095,16 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal("reached", Assert.Single(_sent).Rule.Id);
     }
 
+    /// <summary>A row of no spans has no shortest one: its 0 is not the shortest of the others, whose percentile it would draw down.</summary>
+    [Fact]
+    public async Task A_service_of_no_spans_gives_a_percentile_no_lower_end()
+    {
+        var ev = NewEvaluator(traces: new StatsAlone([Timed("checkout", 100, durationMs: 6), new ServiceSegmentStats { ServiceName = "billing" }]));
+        _more.Add(ev);
+        foreach (var rule in new[] { TraceRule("all", "{}", AlertMeasureKind.P50, 8), LegacyRule("l-all", null, TraceMetricKind.P50Ms, 8) })
+            Assert.Equal((rule.Id, 6.0), (rule.Id, ValueOf(rule, await Read(rule, ev))));
+    }
+
     [Fact]
     public async Task AvgDurationMs_is_the_mean_of_the_spans_not_their_median()
     {
