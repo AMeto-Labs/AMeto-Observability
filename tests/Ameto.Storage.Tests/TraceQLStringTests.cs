@@ -90,6 +90,16 @@ public sealed class TraceQLStringTests
     [InlineData("\"ab\n\"",          "has a line break at position 10")]
     public void A_refusal_names_the_place(string literal, string words) => Assert.Contains(words, Refusal(literal));
 
+    /// <summary>A query cut short inside a string, after a backslash too.</summary>
+    [Theory]
+    [InlineData(@"{ .a = ""ab")]
+    [InlineData(@"{ .a = ""ab\")]
+    [InlineData(@"{ .a = ""ab")]
+    [InlineData(@"{ .a = 'ab")]
+    [InlineData(@"{ .a = `ab")]
+    public void A_string_the_query_ends_in_is_not_closed(string query) =>
+        Assert.Contains("The string opened at position 7 is not closed", Assert.Throws<TraceQLException>(() => TraceQLParser.Parse(query)).Message);
+
     /// <summary>In quotes an escaped quote does not end the string, and an escaped backslash does not escape the quote after it.</summary>
     [Fact]
     public void Where_a_string_ends()

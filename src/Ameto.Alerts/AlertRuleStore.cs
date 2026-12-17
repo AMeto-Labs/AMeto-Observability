@@ -137,7 +137,7 @@ public sealed class AlertRuleStore : IDisposable
             """;
         cmd.ExecuteNonQuery();
 
-        // The TraceQL filter as this build last wrote it, whose strings have escapes (#214). Null, or not
+        // The filter as this build last wrote it: a TraceQL one's strings have escapes (#214). Null, or not
         // the rule's filter: the filter was written before them, or by the release before after a rollback,
         // which names no such column and leaves it as it is (ReadFilterBeforeEscapes).
         cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM pragma_table_info('alert_rules') WHERE name = 'filter_go')";
@@ -219,7 +219,7 @@ public sealed class AlertRuleStore : IDisposable
             cmd.Parameters.AddWithValue("@id",   rule.Id);
             cmd.Parameters.AddWithValue("@data", json);
             cmd.Parameters.AddWithValue("@ts",   DateTimeOffset.UtcNow.ToString("O"));
-            cmd.Parameters.AddWithValue("@go",   rule.IsTraceQuery && rule.Filter is { } filter ? filter : DBNull.Value);
+            cmd.Parameters.AddWithValue("@go",   (object?)rule.Filter ?? DBNull.Value);
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex)

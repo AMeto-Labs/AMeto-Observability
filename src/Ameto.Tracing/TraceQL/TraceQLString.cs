@@ -204,7 +204,7 @@ public static class TraceQLString
             if (src[pos] is not ('"' or '\'' or '`')) { pos++; continue; }
             int    open  = pos;
             string value = ReadBeforeEscapes(src, ref pos);
-            if (ReadsAs(src, open, pos, value)) continue;
+            if (ReadsAs(src, open, value)) continue;
             (text ??= new StringBuilder(query.Length + 16)).Append(src[copied..open]);
             text.Append(value.AsSpan().ContainsAny('`', '\r') ? Quote(value) : $"`{value}`");
             copied = pos;
@@ -212,10 +212,13 @@ public static class TraceQLString
         return text is null ? query : text.Append(src[copied..]).ToString();
     }
 
-    /// <summary>Whether the string at <paramref name="open"/> is read as <paramref name="value"/> now, and ends at <paramref name="end"/>.</summary>
-    private static bool ReadsAs(ReadOnlySpan<char> src, int open, int end, string value)
+    /// <summary>
+    /// Whether the string at <paramref name="open"/> is read as <paramref name="value"/> now — and so ends
+    /// where it did: one that ends sooner, at a quote a backslash used to pass, is shorter.
+    /// </summary>
+    private static bool ReadsAs(ReadOnlySpan<char> src, int open, string value)
     {
-        try { return Read(src, ref open) == value && open == end; }
+        try { return Read(src, ref open) == value; }
         catch (TraceQLException) { return false; }
     }
 

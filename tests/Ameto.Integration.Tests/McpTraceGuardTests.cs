@@ -221,6 +221,23 @@ public sealed class McpTraceGuardTests
         // A token never stands in an order, on any of the three.
         foreach (string field in fields)
             Assert.Equal(RefusalKind.Masking, Judge($"{{ {field} < \"h:91c0e2aa5d17\" }}", Every).Kind);
+
+        // Nor one the server remembers, where it may stand as the value of =: ordered against the value
+        // behind it, other hidden values would tell on which side of it they are.
+        var vault = new TokenVault();
+        vault.Remember(0x91c0e2aa5d17, "maria", isNumber: false);
+        var policy = new MaskingPolicy(McpMaskingMode.Standard, [HideUser, HideName], MaskDetectors.None, new byte[32], vault, McpSignals.Traces);
+        foreach (string field in (string[])["name", ".user.id"])
+        {
+            Assert.NotNull(TraceGuard.Prepare($"{{ {field} = \"h:91c0e2aa5d17\" }}", policy, vault, Every, service: null).Predicate);
+            foreach (string order in orders)
+            {
+                var refused = TraceGuard.Prepare($"{{ {field} {order} \"h:91c0e2aa5d17\" }}", policy, vault, Every, service: null);
+                Assert.Null(refused.Predicate);
+                Assert.Equal(RefusalKind.Masking, refused.Kind);
+                Assert.Contains("never in a comparison of order", refused.Error);
+            }
+        }
     }
 
     [Fact]
