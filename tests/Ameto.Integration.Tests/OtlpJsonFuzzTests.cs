@@ -33,11 +33,15 @@ public sealed class OtlpJsonFuzzTests
         SurrogateKeys  = 16,
         /// <summary>Properties no parser knows, named with a lone-surrogate escape, at every level.</summary>
         SurrogateNames = 32,
+        /// <summary>Pairs written value first, with a member twice, or with a value and no key (#138).</summary>
+        ValueFirst     = 64,
     }
 
     [Theory]
     [InlineData(Shape.Escapes | Shape.Nested | Shape.DupResource)]
     [InlineData(Shape.Escapes | Shape.Nested | Shape.Surrogates | Shape.SurrogateKeys | Shape.SurrogateNames)]
+    [InlineData(Shape.Escapes | Shape.Nested | Shape.DupResource | Shape.ValueFirst)]
+    [InlineData(Shape.Escapes | Shape.Nested | Shape.Surrogates | Shape.SurrogateKeys | Shape.SurrogateNames | Shape.ValueFirst)]
     public void A_record_map_is_counted_to_the_byte_and_reads_as_its_pairs(Shape shape)
     {
         var failures = new List<string>();
@@ -198,6 +202,15 @@ public sealed class OtlpJsonFuzzTests
         private void KeyValue(int depth)
         {
             if (rng.Next(12) == 0) { A("{"); MaybeUnknown(); A("\"key\":"); Key(); A("}"); return; }   // a key with no value
+            if ((shape & Shape.ValueFirst) != 0 && rng.Next(4) is > 0 and var order)
+            {
+                A("{"); MaybeUnknown(); A("\"value\":"); Any(depth);
+                if (order == 1 && rng.Next(2) == 0) { A(",\"value\":"); Any(depth); }
+                if (order != 2 || rng.Next(4) != 0) { A(","); MaybeUnknown(); A("\"key\":"); Key(); }   // else a value with no key
+                if (order == 1 && rng.Next(2) == 0) { A(",\"key\":"); Key(); }
+                A("}");
+                return;
+            }
             A("{"); MaybeUnknown(); A("\"key\":"); Key(); A(",\"value\":"); Any(depth); A("}");
         }
 
@@ -213,7 +226,14 @@ public sealed class OtlpJsonFuzzTests
             A("\"resource\":{"); MaybeUnknown(); A("\"attributes\":[");
             int n = rng.Next(4) == 0 ? 14 + rng.Next(4) : rng.Next(0, 4);
             bool first = true;
-            if (rng.Next(2) == 0) { A("{\"key\":\"service.name\",\"value\":{\"stringValue\":"); Str(); A("}}"); first = false; }
+            if (rng.Next(2) == 0)
+            {
+                bool valueFirst = (shape & Shape.ValueFirst) != 0 && rng.Next(2) == 0;
+                A(valueFirst ? "{" : "{\"key\":\"service.name\",");
+                A("\"value\":{\"stringValue\":"); Str(); A("}");
+                A(valueFirst ? ",\"key\":\"service.name\"}" : "}");
+                first = false;
+            }
             for (int i = 0; i < n; i++) { if (!first) A(","); first = false; KeyValue(0); }
             A("]}");
         }
