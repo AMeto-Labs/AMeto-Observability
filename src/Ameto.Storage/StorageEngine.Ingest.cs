@@ -168,7 +168,9 @@ public sealed partial class StorageEngine
             // the builder with a copy of this method's state taken at that suspension; the method went on
             // in its own copy (a Release build's struct state machine), and the next suspension that
             // succeeded reused the box and resumed that stale copy: every event written since, written
-            // again (16 384 events twice for a batch of 16 784, in the review's Release probe).
+            // again (16 384 events twice for a batch of 16 784, in the review's Release probe). The builder
+            // lets go of such a box itself now (#178; OwnerAsync's remarks); this rule stays, and the two
+            // do not depend on each other.
             bool awaitable = true;
 
             while (next < batch.Count)

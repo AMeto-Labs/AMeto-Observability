@@ -41,6 +41,12 @@ namespace Ameto.Core;
 /// of memory too, may have been registered first. A failure past the last try reaches the method, as before: the
 /// seams above stand for that road.</para>
 ///
+/// <para><b>And a first suspension that fails leaves no box behind</b> (#178). The box is made before the
+/// registration, with the state machine as it is at that suspension: a copy of it, in a Release build. The builder
+/// kept it, and a method whose catch went on — in its own copy — had its next suspension registered with that box:
+/// it resumed at the await that had failed and ran everything since a second time. The builder lets go of it now,
+/// and the next suspension makes a box of the method as it then is.</para>
+///
 /// <para>In production they are the runtime's builders: a suspension reads one field, null in production.</para>
 /// </summary>
 internal static class OwnerAsync
@@ -78,9 +84,9 @@ internal static class OwnerAsync
     /// with its state machine's type; true makes the box — the state machine copied into it, as the
     /// runtime makes it before it registers the continuation — and then throws, as a registration that
     /// fails after the box would (the TPL event source, async debugging, a second continuation, a queue's
-    /// growth). In a Release build the method then goes on in its own copy of the state machine, while
-    /// the builder keeps the box with the copy taken at that suspension. Created by the first test that
-    /// asks for it, like <see cref="FirstSuspensionFailsForTest"/>.
+    /// growth). In a Release build the method then goes on in its own copy of the state machine, while the
+    /// box holds the copy taken at that suspension — which the builder must not use again (#178). Created by
+    /// the first test that asks for it, like <see cref="FirstSuspensionFailsForTest"/>.
     /// </summary>
     internal static AsyncLocal<Func<Type, bool>?> BoxThenFailForTest =>
         Volatile.Read(ref s_boxThenFail)
@@ -122,7 +128,7 @@ internal static class OwnerAsync
     /// Makes the box <see cref="BoxThenFailForTest"/> just made hold what a Release build's holds: a COPY of
     /// the state machine as it was at this suspension (round-6 review, the LOW on M-C's test). In Release the
     /// state machine is a struct, copied into the box, and the method goes on in its own copy; a later await
-    /// that reuses the box resumes the stale one. In Debug it is a class, the box holds the object itself,
+    /// that reused the box would resume the stale one. In Debug it is a class, the box holds the object itself,
     /// and the same later await resumed where the method was — so a test of that road could not fail in
     /// Debug, which is all CI runs. Here a class state machine is cloned member by member, after the box was
     /// made (the clone's builder points at the box, as a Release copy's does), and the clone put in the box.
@@ -240,40 +246,58 @@ internal struct OwnerTaskMethodBuilder
     public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : INotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
     public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : ICriticalNotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
@@ -287,8 +311,21 @@ internal struct OwnerTaskMethodBuilder
     }
 
     /// <summary>
+    /// After a FIRST suspension that failed: the box it may have made holds the state machine as it was there, and the
+    /// next suspension must not resume that (see <see cref="OwnerAsync"/>'s remarks). A new inner builder boxes the method
+    /// again, where it then is. Nothing else holds the old box or its task: a caller is handed the task only once the
+    /// method has first suspended or ended, and a registration that failed on a task's awaiter left nothing registered.
+    /// </summary>
+    private void LetGoOfTheBox()
+    {
+        _inner = AsyncTaskMethodBuilder.Create();
+        _boxed = false;
+    }
+
+    /// <summary>
     /// Makes the box — registered on a task that never completes — and throws as a registration that failed
-    /// after it. The box holds a copy of the state machine in Debug too (<see cref="OwnerAsync.LeaveACopyInTheBox"/>).
+    /// after it, inside the try whose catch lets go of that box. The box holds a copy of the state machine in Debug
+    /// too (<see cref="OwnerAsync.LeaveACopyInTheBox"/>).
     /// </summary>
     private void BoxThenFail<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
     {
@@ -325,40 +362,58 @@ internal struct OwnerTaskMethodBuilder<TResult>
     public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : INotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
     public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : ICriticalNotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
@@ -369,6 +424,13 @@ internal struct OwnerTaskMethodBuilder<TResult>
         OwnerAsync.FirstSuspension(typeof(TStateMachine));
         _boxed = true;
         return OwnerAsync.BoxThenFail(typeof(TStateMachine));
+    }
+
+    /// <summary>See <see cref="OwnerTaskMethodBuilder"/>.</summary>
+    private void LetGoOfTheBox()
+    {
+        _inner = AsyncTaskMethodBuilder<TResult>.Create();
+        _boxed = false;
     }
 
     /// <summary>See <see cref="OwnerTaskMethodBuilder"/>.</summary>
@@ -404,40 +466,58 @@ internal struct OwnerValueTaskMethodBuilder<TResult>
     public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : INotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
     public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
         where TAwaiter : ICriticalNotifyCompletion where TStateMachine : IAsyncStateMachine
     {
-        if (_boxed) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
-        else if (Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
-        for (int attempt = 0; ; attempt++)
+        bool first = !_boxed;
+        if (!first) OwnerAsync.LaterSuspension(typeof(TStateMachine), typeof(TAwaiter));
+        try
         {
-            try
+            if (first && Suspending<TStateMachine>()) BoxThenFail(ref stateMachine);
+            for (int attempt = 0; ; attempt++)
             {
-                OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
-                _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
-                return;
+                try
+                {
+                    OwnerAsync.Registering(typeof(TStateMachine), typeof(TAwaiter), attempt);
+                    _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
+                    return;
+                }
+                catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
+                {
+                    OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
+                }
             }
-            catch (OutOfMemoryException) when (OwnerAsync.RetriesRegistration<TAwaiter>(attempt))
-            {
-                OwnerAsync.PauseBeforeRetry(attempt);   // made again: see the type's remarks
-            }
+        }
+        catch (Exception) when (first)
+        {
+            LetGoOfTheBox();   // it holds this suspension's state, which the method is about to leave behind
+            throw;
         }
     }
 
@@ -448,6 +528,13 @@ internal struct OwnerValueTaskMethodBuilder<TResult>
         OwnerAsync.FirstSuspension(typeof(TStateMachine));
         _boxed = true;
         return OwnerAsync.BoxThenFail(typeof(TStateMachine));
+    }
+
+    /// <summary>See <see cref="OwnerTaskMethodBuilder"/>.</summary>
+    private void LetGoOfTheBox()
+    {
+        _inner = AsyncValueTaskMethodBuilder<TResult>.Create();
+        _boxed = false;
     }
 
     /// <summary>See <see cref="OwnerTaskMethodBuilder"/>.</summary>

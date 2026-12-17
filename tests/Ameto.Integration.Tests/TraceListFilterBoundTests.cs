@@ -9,7 +9,7 @@ using Ameto.Tracing.Storage;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// THE TRACE LIST APPLIES ITS DURATION BOUNDS AND STATUS AS WRITTEN, OR SAYS WHY NOT (D7).
+/// THE TRACE LIST APPLIES ITS DURATION BOUNDS AND STATUSES AS WRITTEN, OR SAYS WHY NOT (D7, #211).
 ///
 /// <para><c>GET /api/traces</c> and <c>/api/traces/stream</c> used to drop, without a word, a
 /// bound that was not a whole number above 0 and a status <c>Enum.TryParse</c> could not read: the
@@ -17,7 +17,8 @@ namespace Ameto.Integration.Tests;
 /// "at most 0.5 ms" listed every trace. Now a bound is applied exactly — 0 and a part of a
 /// millisecond included — and what cannot be applied is refused, naming the parameter: a 400 with
 /// the sentence on REST, a <c>query-error</c> frame on a 200 on the stream, which the page shows in
-/// its banner (EventSource never exposes the body of a non-200).</para>
+/// its banner (EventSource never exposes the body of a non-200). An <c>httpStatus</c> with a typo
+/// used to match no trace: an empty list, and not a word.</para>
 /// </summary>
 public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -39,7 +40,7 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
     private static long BaseOf(int slot) => Anchor + slot * 1_000_000_000_000L;
 
     private void WriteRootSpan(ulong id, long startNano, long durationNanos,
-                               SpanStatusCode status = SpanStatusCode.Ok)
+                               SpanStatusCode status = SpanStatusCode.Ok, short httpStatus = 0)
         => _traces.WriteSpan(new SpanIngestItem
         {
             TraceId           = new TraceId(0, id),
@@ -51,6 +52,7 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
             ServiceName       = "duration-bounds",
             Kind              = SpanKind.Server,
             Status            = status,
+            HttpStatusCode    = httpStatus,
         });
 
     /// <summary>
@@ -285,6 +287,36 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         await AssertListsAsync($"status=Unset&{window}", Ids(5, 2));
     }
 
+    /// <summary>
+    /// An <c>httpStatus</c> is a class, in any case, or one code; a trace with no HTTP status is in
+    /// none. Both ends of a class are in it, and <c>1xx</c> is one: it used to match nothing.
+    /// </summary>
+    [Fact]
+    public async Task An_http_status_is_a_class_or_a_code()
+    {
+        short[] codes = [0, 100, 199, 200, 299, 300, 399, 400, 404, 499, 500, 599];
+        long baseNano = BaseOf(7);
+        for (int k = 0; k < codes.Length; k++)
+            WriteRootSpan(Id(7, k), baseNano + k * Ms, Ms, httpStatus: codes[k]);
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000);
+        var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000);
+        string window = $"from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}";
+
+        await AssertListsAsync($"httpStatus=1xx&{window}", Ids(7, 1, 2));
+        await AssertListsAsync($"httpStatus=2xx&{window}", Ids(7, 3, 4));
+        await AssertListsAsync($"httpStatus=3Xx&{window}", Ids(7, 5, 6));
+        await AssertListsAsync($"httpStatus=4xX&{window}", Ids(7, 7, 8, 9));
+        await AssertListsAsync($"httpStatus=5XX&{window}", Ids(7, 10, 11));
+        await AssertListsAsync($"httpStatus=404&{window}", Ids(7, 8));
+        await AssertListsAsync($"httpStatus=100&{window}", Ids(7, 1));
+        await AssertListsAsync($"httpStatus=599&{window}", Ids(7, 11));
+        await AssertListsAsync($"httpStatus=201&{window}", []);              // a status no trace has is no typo
+        await AssertListsAsync($"httpStatus=%20404%09&{window}", Ids(7, 8));
+        // empty is absent, and so is white space: every trace, the one without a status too
+        await AssertListsAsync($"httpStatus=&{window}",    Ids(7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+        await AssertListsAsync($"httpStatus=%20&{window}", Ids(7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+    }
+
     // ── What cannot be applied is refused, naming the parameter ───────────────
 
     public static TheoryData<string, string> Refusals => new()
@@ -309,7 +341,23 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         // Enum.TryParse read a number as the status it numbers, and "Ok, Error" as one no span has
         { "status=2",    "status \"2\" is none of Unset, Ok and Error" },
         { "status=Ok,%20Error", "status \"Ok, Error\" is none of Unset, Ok and Error" },
+        { "httpStatus=abc",       HttpStatusRefusal("abc") },
+        { "httpStatus=0xx",       HttpStatusRefusal("0xx") },
+        { "httpStatus=6xx",       HttpStatusRefusal("6xx") },
+        { "httpStatus=5x",        HttpStatusRefusal("5x") },
+        { "httpStatus=5x5",       HttpStatusRefusal("5x5") },
+        { "httpStatus=50x",       HttpStatusRefusal("50x") },
+        { "httpStatus=99",        HttpStatusRefusal("99") },
+        { "httpStatus=600",       HttpStatusRefusal("600") },
+        { "httpStatus=0404",      HttpStatusRefusal("0404") },   // int.TryParse read it as 404
+        { "httpStatus=-404",      HttpStatusRefusal("-404") },
+        { "httpStatus=404,500",   HttpStatusRefusal("404,500") },
+        { "httpStatus=5%D9%A0%D9%A0", HttpStatusRefusal("5\u0660\u0660") },   // ARABIC-INDIC zeros: digits, not ASCII ones
+        { "httpStatus=%20abc%09", HttpStatusRefusal("abc") },
     };
+
+    private static string HttpStatusRefusal(string text) =>
+        $"httpStatus \"{text}\" is neither a class of HTTP statuses, 1xx to 5xx, nor a status from 100 to 599";
 
     [Theory]
     [MemberData(nameof(Refusals))]

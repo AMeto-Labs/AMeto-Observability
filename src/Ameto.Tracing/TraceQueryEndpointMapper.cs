@@ -1288,15 +1288,23 @@ public static class TraceQueryEndpointMapper
         SpanStatusCode? Status,
         long?           MinDurationNanos,
         long?           MaxDurationNanos,
-        string          HttpStatus);
+        HttpStatuses?   HttpStatus);
+
+    /// <summary>The HTTP statuses a list is asked for, both ends included: one, or a class of them.</summary>
+    private readonly record struct HttpStatuses(int From, int To)
+    {
+        /// <summary>A trace whose root carries no HTTP status (0) is in no range.</summary>
+        internal bool Holds(int code) => code >= From && code <= To;
+    }
 
     /// <summary>
     /// The list filters of <c>GET /api/traces</c> and its stream, read off the query string — or
     /// the sentence that refuses them (D7). A status or a duration bound the server could not
     /// apply as written used to be dropped without a word, so the search ran wider than the one
     /// asked: "at most 0.5 ms" listed every trace, and so did <c>status=Eror</c>. A bound is now
-    /// applied exactly, 0 included (<see cref="DurationBound"/>), and a status is one of the three
-    /// names; anything else is refused, naming the parameter. An empty parameter is an absent one.
+    /// applied exactly, 0 included (<see cref="DurationBound"/>), a status is one of the three names,
+    /// and an HTTP status a class or a code (#211: a typo in it matched no trace, and the list came
+    /// back empty); anything else is refused, naming the parameter. An empty parameter is an absent one.
     /// </summary>
     private static bool TryReadTraceFilter(
         HttpContext ctx, out TraceFilter filter, [NotNullWhen(false)] out string? refusal)
@@ -1319,6 +1327,9 @@ public static class TraceQueryEndpointMapper
                 return false;
             }
         }
+
+        if (!TryReadHttpStatus(query["httpStatus"].ToString().Trim(), out HttpStatuses? httpStatus, out refusal))
+            return false;
 
         if (!TryReadDurationBound(query, "minDurationMs", out string? minText, out long minAtLeast, out long minAtMost, out refusal)
          || !TryReadDurationBound(query, "maxDurationMs", out string? maxText, out long maxAtLeast, out long maxAtMost, out refusal))
@@ -1344,9 +1355,39 @@ public static class TraceQueryEndpointMapper
             Status           : status,
             MinDurationNanos : minText is null ? null : minAtLeast,
             MaxDurationNanos : maxText is null ? null : maxAtMost,
-            HttpStatus       : query["httpStatus"].ToString());
+            HttpStatus       : httpStatus);
         refusal = null;
         return true;
+    }
+
+    /// <summary>
+    /// <c>httpStatus</c>, trimmed: a class <c>1xx</c> to <c>5xx</c>, in any case, or a code of three
+    /// digits, 100 to 599 — absent when empty, refused otherwise.
+    /// </summary>
+    private static bool TryReadHttpStatus(
+        string text, out HttpStatuses? range, [NotNullWhen(false)] out string? refusal)
+    {
+        range = null;
+        refusal = null;
+        if (text.Length == 0) return true;
+
+        if (text is [>= '1' and <= '5', _, _])
+        {
+            int hundreds = (text[0] - '0') * 100;
+            if (text[1] is 'x' or 'X' && text[2] is 'x' or 'X')
+            {
+                range = new HttpStatuses(hundreds, hundreds + 99);
+                return true;
+            }
+            if (char.IsAsciiDigit(text[1]) && char.IsAsciiDigit(text[2]))
+            {
+                int code = hundreds + (text[1] - '0') * 10 + (text[2] - '0');
+                range = new HttpStatuses(code, code);
+                return true;
+            }
+        }
+        refusal = $"httpStatus \"{text}\" is neither a class of HTTP statuses, 1xx to 5xx, nor a status from 100 to 599";
+        return false;
     }
 
     /// <summary>
@@ -1399,7 +1440,7 @@ public static class TraceQueryEndpointMapper
         CancellationToken     ct)
     {
         // Over-fetch when a post-filter (httpStatus) is active so the page still fills.
-        int fetch = string.IsNullOrEmpty(filter.HttpStatus) ? limit : Math.Min(1000, limit * 3);
+        int fetch = filter.HttpStatus is null ? limit : Math.Min(1000, limit * 3);
 
         var page = await provider.GetTraceListAsync(
             from, to, filter.Service, filter.SpanName, filter.Status,
@@ -1415,7 +1456,7 @@ public static class TraceQueryEndpointMapper
         foreach (var s in summaries)
         {
             int? httpSc = s.HttpStatusCode != 0 ? s.HttpStatusCode : null;
-            if (!MatchHttpStatus(httpSc, filter.HttpStatus)) continue;
+            if (filter.HttpStatus is { } asked && !asked.Holds(s.HttpStatusCode)) continue;
 
             traces.Add(new TraceRowDto
             {
@@ -1512,17 +1553,6 @@ public static class TraceQueryEndpointMapper
 
     private static DateTimeOffset? ParseDate(string? s) =>
         DateTimeOffset.TryParse(s, out var v) ? v : null;
-
-    private static bool MatchHttpStatus(int? code, string filter)
-    {
-        if (string.IsNullOrEmpty(filter)) return true;
-        if (code is null) return false;
-        if (filter.Equals("4xx", StringComparison.OrdinalIgnoreCase)) return code >= 400 && code < 500;
-        if (filter.Equals("5xx", StringComparison.OrdinalIgnoreCase)) return code >= 500 && code < 600;
-        if (filter.Equals("2xx", StringComparison.OrdinalIgnoreCase)) return code >= 200 && code < 300;
-        if (filter.Equals("3xx", StringComparison.OrdinalIgnoreCase)) return code >= 300 && code < 400;
-        return int.TryParse(filter, out var exact) && code == exact;
-    }
 
 }
 

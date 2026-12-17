@@ -152,12 +152,14 @@
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms"
+                     (keyup.enter)="applyFilters()" />
             </div>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms"
+                     (keyup.enter)="applyFilters()" />
             </div>
 
             <select class="filter-select filter-select--http" [(ngModel)]="filterHttpStatus">

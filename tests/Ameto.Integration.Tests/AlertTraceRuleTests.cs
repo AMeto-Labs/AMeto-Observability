@@ -640,6 +640,41 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Contains("some", StringComparison.Ordinal) && l.Contains("the second read failed", StringComparison.Ordinal));
     }
 
+    // ── A filter an earlier parser read as another (#209, #216) ─────────────────
+
+    /// <summary>
+    /// A RULE SAVED WITH A STATUS THAT IS NONE — <c>status = eror</c>, which the parser read as
+    /// <c>unset</c> until #216 — counted the spans whose status was never set, and stops being checked:
+    /// it neither fires on them nor is rewritten to say <c>unset</c>, which nobody asked for. Its state
+    /// says why, in the parser's words, the log says it once, and the edit that names a status has it
+    /// checked again. So does one by a duration past the longest, which was cut to it.
+    /// </summary>
+    [Theory]
+    [InlineData("{ status = eror }",          "'eror' is not a status: a span's status is error, ok or unset")]
+    [InlineData("{ duration < 10000000h }",   "10000000h is above 9223372036854775807 ns, the longest a span's duration can be")]
+    public async Task A_rule_whose_filter_is_refused_now_is_not_checked_until_it_is_edited(string filter, string why)
+    {
+        Spans(6, status: SpanStatusCode.Unset);
+        Spans(2, status: SpanStatusCode.Error);
+        var rule = TraceRule("typo", filter, AlertMeasureKind.Count, 1);
+
+        await Check();
+        await Check();
+
+        var state = State("typo");
+        Assert.Equal(why, state.Error);
+        Assert.Equal((AlertState.Ok, DateTimeOffset.MinValue), (state.State, state.EvaluatedAt));
+        Assert.Empty(_sent);
+        Assert.Equal(filter, _store.GetById("typo")!.Filter);   // kept as it was written
+        Assert.Single(_log.Lines, l => l.Contains("typo", StringComparison.Ordinal) && l.Contains("does not parse", StringComparison.Ordinal)
+                                    && l.Contains(why, StringComparison.Ordinal));
+
+        Save(WithFilter(rule, "{ status = error }"));
+        await Check();
+        Assert.Null(State("typo").Error);
+        Assert.Equal(2, Assert.Single(_sent).Value);
+    }
+
     // ── A filter slow to match (Д4.1, round 2) ──────────────────────────────────
 
     /// <summary>
