@@ -343,9 +343,14 @@ public sealed class AlertPersistence
 
     /// <summary>
     /// A row's <c>receiver_open</c> and <c>receivers_missed</c>, the first of three columns at
-    /// <paramref name="at"/> — unknown, null, when the row was not written whole by a build that knows
-    /// them: every write of one stamps them with the row's own <c>evaluated_ticks</c>
-    /// (<c>receiver_open_at_ticks</c>), and an earlier build's check moves that time and leaves the stamp.
+    /// <paramref name="at"/> — unknown, null, when the row was last written by a build that does not know
+    /// them: every write of one that does stamps them with the row's own <c>evaluated_ticks</c>
+    /// (<c>receiver_open_at_ticks</c>), and an earlier build's write moves that time and leaves the stamp.
+    ///
+    /// <para>The stamp tells only a row that build wrote. It writes a firing one when its state changes
+    /// and at its escalation, not for a re-send: an incident muted whole here, whose re-send an earlier
+    /// build sent after a rollback, reads as one nothing went out of, and its close keeps to a silence.
+    /// Nothing in the row tells it.</para>
     /// </summary>
     private static (bool? Open, IReadOnlySet<string>? Missed) OpenOf(SqliteDataReader r, int at, int evaluated)
     {

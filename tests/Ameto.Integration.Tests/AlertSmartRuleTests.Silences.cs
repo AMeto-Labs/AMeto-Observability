@@ -248,7 +248,7 @@ public sealed partial class AlertSmartRuleTests
 
     /// <summary>
     /// A row an earlier build wrote does not say what was heard, nor does one it wrote over this
-    /// build's: it names none of the columns, and its check moves the row's evaluation time from the one
+    /// build's: it names none of the columns, and its write moves the row's evaluation time from the one
     /// they were written with. A firing one is taken as heard, and its close goes through a silence —
     /// wrong, it is one "resolved" too many; the other way, an incident nobody closes — and to every
     /// receiver; a pending one as not heard, as it was before. What this build wrote is taken as it says.
@@ -280,7 +280,7 @@ public sealed partial class AlertSmartRuleTests
         string table = split ? "alert_group_state" : "alert_state";
         Assert.Equal(state == "pending", OpenOnDisk(rule, split));
         if (row == "an earlier one") AlertStoreSql($"UPDATE {table} SET receiver_open = NULL, receivers_missed = NULL, receiver_open_at_ticks = NULL");
-        if (row == "written over")   AlertStoreSql($"UPDATE {table} SET evaluated_ticks = evaluated_ticks + 10000000");   // what an earlier build's check leaves of it
+        if (row == "written over")   AlertStoreSql($"UPDATE {table} SET evaluated_ticks = evaluated_ticks + 10000000");   // what an earlier build's write leaves of it
         if (row != "this build's") Assert.Null(OpenOnDisk(rule, split));
 
         var ev = Restart();

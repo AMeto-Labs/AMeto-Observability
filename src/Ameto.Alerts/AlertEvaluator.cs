@@ -1149,7 +1149,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para><see cref="Dispatch"/> and <see cref="Audible"/> ask it of every notice a silence mutes, the
     /// rule's and each group's, and nothing else decides. To whom a close that goes through is sent: every
     /// receiver but those known to have been handed nothing of the incident
-    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>).</para>
+    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>) — of the channels that take a
+    /// resolve at the rule's severity as it is then, with a silence or without.</para>
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
     /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
