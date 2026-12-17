@@ -207,10 +207,12 @@ describe('the alert rules list', () => {
   describe('a rule its own filter stops', () => {
     const words = 'The regular expression "(.{0,30}){30}timeout" ran longer than 250 ms on one value of 4812 characters, and the query was stopped. '
       + 'A counted repetition inside another one makes a pattern slow; write it without them';
-    const since = new Date(Date.now() - 25 * 60_000).toISOString();
     const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ .m =~ "(.{0,30}){30}timeout" }', measure: { kind: 'Count', property: null } };
-    const state = (error: string | null): AlertStateSnapshot =>
-      ({ ruleId: 't', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since, error } });
+    // The time is the test's own: taken once for all of them, it would be 26 minutes ago by the time a slow run gets to the last.
+    const state = (error: string | null): AlertStateSnapshot => {
+      const since = new Date(Date.now() - 25 * 60_000).toISOString();
+      return { ruleId: 't', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since, error } };
+    };
     const line = (el: HTMLElement) => el.querySelector('.rule-error')?.textContent?.replace(/\s+/g, ' ').trim();
 
     it('says why in the filter\'s words, whole, and opens the rule to fix it', () => {
