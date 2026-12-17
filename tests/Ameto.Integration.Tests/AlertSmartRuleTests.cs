@@ -3485,6 +3485,46 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// And when that wait cannot be set up — out of memory at the await (AlertShutdownTests has the wait for the loop):
+    /// the stop still returns only after they are answered.
+    /// </summary>
+    [Fact]
+    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications()
+    {
+        var time = new ManualTimeProvider();
+        var wire = new GatedWebhook("hooks.invalid");
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire), time: time);
+        _more.Add(ev);
+        Write(_t0, "payments", 5);
+        Save(SplitRule("stop", 3, b => b.Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }]));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await Until(() => wire.Of("hooks.invalid").Count == 1, "the notification on the wire");
+        await Until(() => ev.LoopEndedForTest, "the loop, which this evaluator never runs, to end");   // so the wait failed is the second
+
+        int failed = 0;
+        bool Fails(Type stateMachine)
+        {
+            if (stateMachine.DeclaringType != typeof(AlertEvaluator) || !stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)) return false;
+            Interlocked.Increment(ref failed);
+            return true;
+        }
+
+        var stop = Task.Run(() =>
+        {
+            Ameto.Core.OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+            Ameto.Core.OwnerAsync.LaterSuspensionFailsForTest.Value = (t, _) => Fails(t);
+            return ev.DisposeAsync().AsTask();
+        });
+        await Until(() => Volatile.Read(ref failed) > 0, "the wait for the notifications to fail");
+        bool left = stop.Wait(200);   // a pause that can only give a stop that does not wait the time to return
+        wire.Let("hooks.invalid", 0);
+        await stop.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(left, "the stop returned with a notification still on the wire");
+        Assert.True(wire.AllAnswered("hooks.invalid"));
+    }
+
+    /// <summary>
     /// A receiver that does not answer holds the stop for its limit, on the clock, and no longer; the
     /// log says what was not waited for — the batches still unanswered when the limit came, of which
     /// rules: not one answered while the stop waited.
