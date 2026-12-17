@@ -434,6 +434,7 @@ public sealed class AlertStateSnapshot
 /// and say what to change. Null for any other failure: a store's or the server's own may carry a path
 /// or an internal of the server, so those stay in its log. The words are about the rule's filter and
 /// the length of a value it met — data of the rule's source, for a reader who may view that source.
+/// A rule saved with another filter, or over another source, shows no skip with words until its next check.
 /// </param>
 public sealed record AlertSkip(string Reason, DateTimeOffset Since, int? Groups = null, string? Error = null);
 

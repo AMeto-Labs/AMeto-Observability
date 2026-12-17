@@ -81,7 +81,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _ruleErrors = new();
 
     /// <summary>The rules the checks have been passing by, why and since when, by rule id (see <see cref="AlertStateSnapshot.Skipped"/>).</summary>
-    private readonly ConcurrentDictionary<string, AlertSkip> _skipped = new();
+    private readonly ConcurrentDictionary<string, (AlertSkip Skip, AlertSource Source, string? Filter)> _skipped = new();
     private readonly ConcurrentDictionary<string, AlertSilence> _silences = new();
     private readonly ConcurrentDictionary<string, MaintenanceWindow> _maintenance = new();
     private readonly AlertHistoryEntry[]   _history = new AlertHistoryEntry[HistoryCapacity];
@@ -320,10 +320,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         foreach (var r in rules)
         {
             string? error = _ruleErrors.GetValueOrDefault(r.Id);
-            var skipped = _skipped.GetValueOrDefault(r.Id);
-            // The words of a TraceQL filter's fault go with the rule's source: a rule saved since over
-            // another one is not shown them, until its next check, to who may view that other source.
-            if (skipped?.Error is not null && r.Source != AlertSource.Trace) skipped = skipped with { Error = null };
+            var (skipped, source, filter) = _skipped.GetValueOrDefault(r.Id);
+            // A filter's own fault goes with that filter and its source: a rule saved since with another is
+            // not said to be stopped by it, until its next check — nor are its words, data of that source,
+            // shown to who may view the other one.
+            if (skipped?.Error is not null && (r.Source != source || r.Filter != filter)) skipped = null;
             if (r.IsPerGroup)
             {
                 list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error, skipped));

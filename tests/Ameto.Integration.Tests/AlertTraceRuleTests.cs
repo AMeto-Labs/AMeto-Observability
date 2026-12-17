@@ -721,6 +721,8 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         await ev.EvaluateOnceAsync(_now.AddSeconds(30));   // "read 3 failed": the store's
         Assert.Equal(new AlertSkip("failed", _now), Skipped());
+        TraceRule("words", """{ name =~ "GET.*" || name = "none" }""", AlertMeasureKind.Count, 1, groupBy: split ? ["service"] : null, perGroup: split);
+        Assert.Equal(new AlertSkip("failed", _now), Skipped());   // the store's, whatever the filter
 
         await ev.EvaluateOnceAsync(_now.AddSeconds(45));
         Assert.Null(Skipped());
@@ -728,20 +730,37 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The words of a filter's fault are data of the rule's source: a rule saved over another one since is not
-    /// shown them — its state would hand them to who may view that other source — though no check has read it yet.
+    /// A filter's fault goes with that filter, and its words are data of the rule's source: a rule saved with
+    /// another filter since, or over another source, is not said to be stopped by it — its state would hand the
+    /// words to who may view that other source — though no check has read it yet. Saved with the same filter,
+    /// it is; and a filter that fails in its turn is, since the first check passed by.
     /// </summary>
     [Fact]
-    public async Task The_words_of_a_filters_fault_go_with_the_rules_source()
+    public async Task A_filters_fault_is_not_shown_for_a_rule_saved_with_another_filter_or_source()
     {
+        const string Slow = """{ name =~ "GET.*" }""";
         Spans(50);
-        var rule = TraceRule("moved", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1);
-        using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10)))
-            await _evaluator.EvaluateOnceAsync(_now);
-        Assert.NotNull(State("moved").Skipped?.Error);
+        var rule = TraceRule("moved", Slow, AlertMeasureKind.Count, 1);
+        async Task Check(double seconds)
+        {
+            using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10)))
+                await _evaluator.EvaluateOnceAsync(_now.AddSeconds(seconds));
+        }
+        await Check(0);
+        var skip = State("moved").Skipped;
+        Assert.NotNull(skip?.Error);
 
-        Save(new AlertRule { Id = rule.Id, Name = rule.Name, Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1, Window = rule.Window });
-        Assert.Equal(new AlertSkip("failed", _now), State("moved").Skipped);
+        TraceRule("moved", Slow, AlertMeasureKind.Count, 2);   // another threshold: the filter still stops it
+        Assert.Equal(skip, State("moved").Skipped);
+
+        TraceRule("moved", """{ name =~ "GET.*" || name = "none" }""", AlertMeasureKind.Count, 1);
+        Assert.Null(State("moved").Skipped);
+        await Check(15);   // the same pattern stops this one too, in the same words
+        Assert.Equal(skip, State("moved").Skipped);
+
+        // Not a word of it where the same text is another source's filter.
+        Save(new AlertRule { Id = rule.Id, Name = rule.Name, Source = AlertSource.Log, Filter = """{ name =~ "GET.*" || name = "none" }""", Threshold = 1, Window = rule.Window });
+        Assert.Null(State("moved").Skipped);
     }
 
     /// <summary>
