@@ -5,7 +5,7 @@ import {
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 import { ApiService } from '../../../core/services/api.service';
-import { SpanDto } from '../../../core/models/span.model';
+import { SpanDto, rootSpanOf } from '../../../core/models/span.model';
 
 interface AlignedRow {
   name:     string;
@@ -64,17 +64,21 @@ interface AlignedRow {
         <div class="cmp-summary">
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace A total</span>
-            <span class="cmp-sum-val">{{ fmtMs(totalA()) }}</span>
+            <span class="cmp-sum-val" [class.none]="totalA() === null">{{ totalLabel(totalA()) }}</span>
+            @if (totalA() === null) { <span class="cmp-sum-why">no root span</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace B total</span>
-            <span class="cmp-sum-val">{{ fmtMs(totalB()) }}</span>
+            <span class="cmp-sum-val" [class.none]="totalB() === null">{{ totalLabel(totalB()) }}</span>
+            @if (totalB() === null) { <span class="cmp-sum-why">no root span</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Δ total</span>
-            <span class="cmp-sum-val" [class.faster]="totalB() < totalA()"
-                  [class.slower]="totalB() > totalA()">
-              {{ diffLabel(totalB() - totalA()) }}
+            @let diff = totalDiff();
+            <span class="cmp-sum-val" [class.none]="diff === null"
+                  [class.faster]="diff !== null && diff < 0"
+                  [class.slower]="diff !== null && diff > 0">
+              {{ diff === null ? '—' : diffLabel(diff) }}
             </span>
           </div>
           <div class="cmp-sum-item">
@@ -288,6 +292,13 @@ interface AlignedRow {
 
       &.faster { color: var(--success); }
       &.slower { color: var(--error); }
+      &.none   { color: var(--text-muted); }
+    }
+
+    .cmp-sum-why {
+      font-size: var(--fs-2xs);
+      color: var(--text-muted);
+      white-space: nowrap;
     }
 
     .cmp-empty {
@@ -504,6 +515,10 @@ export class CompareTraceComponent {
 
   totalA = computed(() => this.rootDurMs(this.spansA()));
   totalB = computed(() => this.rootDurMs(this.spansB()));
+  totalDiff = computed(() => {
+    const a = this.totalA(), b = this.totalB();
+    return a === null || b === null ? null : b - a;
+  });
 
   rows = computed<AlignedRow[]>(() => {
     const a = this.spansA();
@@ -573,10 +588,16 @@ export class CompareTraceComponent {
     return `${(ms / 1_000).toFixed(3)}s`;
   }
 
-  private rootDurMs(spans: SpanDto[]): number {
+  totalLabel(ms: number | null): string {
+    return ms === null ? '—' : this.fmtMs(ms);
+  }
+
+  /** A trace's duration is its root span's, and null when its spans came without one: it was the first
+   *  span's, whichever that was, and the Δ was taken from it (#210). */
+  private rootDurMs(spans: SpanDto[]): number | null {
     if (!spans.length) return 0;
-    const root = spans.find(s => !s.parentSpanId || /^0+$/.test(s.parentSpanId)) ?? spans[0];
-    return root.durationNanos / 1_000_000;
+    const root = rootSpanOf(spans);
+    return root ? root.durationNanos / 1_000_000 : null;
   }
 
   private readonly PALETTE = [

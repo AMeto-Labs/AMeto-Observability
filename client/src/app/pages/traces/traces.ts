@@ -14,7 +14,7 @@ import { UserPreferencesService } from '../../core/services/user-preferences.ser
 import { serviceColor } from '../../shared/utils/service-color';
 import { copyToClipboard } from '../../shared/utils/clipboard';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto, TraceRowDto, TraceStatsDto } from '../../core/models/span.model';
+import { SpanDto, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 import { subHours, formatISO } from 'date-fns';
 import { ServiceGraphComponent } from './service-graph/service-graph';
@@ -2020,10 +2020,21 @@ export class TracesComponent implements OnInit, OnDestroy {
     }));
   }
 
-  totalDurLabel(): string {
+  /** The open trace came without its root span: what its spans cover is the least it lasted (#210). */
+  readonly rootless = computed(() => this.traceSpans().length > 0 && !rootSpanOf(this.traceSpans()));
+
+  /** What the open trace's spans cover, from the first start to the last end. */
+  extentLabel(): string {
     const { totalNs } = this.traceRange();
     return fmtMs(totalNs / 1_000_000);
   }
+
+  totalDurLabel(): string {
+    return this.rootless() ? `≥ ${this.extentLabel()}` : this.extentLabel();
+  }
+
+  /** On a list row with no root, over its dash and over the words in place of its name. */
+  readonly noRootHint = 'The root span is not in this time range, so the duration is not known';
 
   traceServicesLabel(trace: TraceRowDto): string[] {
     return trace.services?.length ? trace.services : [trace.serviceName].filter(Boolean);
