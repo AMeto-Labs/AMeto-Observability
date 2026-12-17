@@ -96,6 +96,11 @@ public sealed class SpanPercentileTests
     public void A_limit_that_says_nothing_of_the_bucket_leaves_its_edge(long min, long max) =>
         Assert.Equal(5 + 5 * 0.95, HistogramBuckets.Percentile(Counted([.. Enumerable.Repeat(6 * Ms, 100)]), 0.95, min, max), 9);
 
+    /// <summary>The open bucket too: a shortest span longer than the longest is not taken for its lower edge.</summary>
+    [Fact]
+    public void In_the_last_bucket_a_shortest_past_the_longest_leaves_its_edge() =>
+        Assert.Equal((30 * Minute / 1e6, 40 * Minute / 1e6), HistogramBuckets.EdgesMs(HistogramBuckets.Count - 1, 90 * Minute, 40 * Minute));
+
     [Fact]
     public void Unmeasured_the_last_bucket_still_ends_at_an_hour() =>
         Assert.Equal(60, HistogramBuckets.Percentile(Counted(31 * Minute), 1.0, 0, long.MaxValue) / 60_000, 9);
