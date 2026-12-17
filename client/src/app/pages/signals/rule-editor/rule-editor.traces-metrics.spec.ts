@@ -119,24 +119,15 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(el.querySelector('.filter-mode')).not.toBeNull();
   });
 
-  it('marks a name in the quotes it went over in, and says which fields of the Traces filter TraceQL could not spell', async () => {
-    const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: `{ status = error && name = 'say "hi"' }`, inexact: 'say "hi"', dropped: 'service' });
+  it('marks a name as it went over, its quotes escaped, and says nothing of a field it does not know', async () => {
+    const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error && name = "say \\"hi\\"" }', inexact: 'say "hi"', dropped: 'service,bogus' });
     await fixture.whenStable();
     fixture.detectChanges();
-    expect(text(el.querySelector('.inexact'))).toContain(`check name = 'say "hi"'.`);
-    expect(text(el.querySelector('.dropped'))).toBe("The Traces filter's service cannot be written as a TraceQL string, so this filter "
-      + 'leaves it out: the rule reads more than the page searched for.');
-
-    TestBed.resetTestingModule();
-    const two = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'service,name,bogus' });
-    two.fixture.detectChanges();
-    expect(text(two.el.querySelector('.dropped'))).toContain("The Traces filter's service and name cannot be written as a TraceQL string, "
-      + 'so this filter leaves them out');
-    expect(two.el.querySelector('.inexact')).toBeNull();
+    expect(text(el.querySelector('.inexact'))).toContain('check name = "say \\"hi\\"".');
+    expect(el.querySelector('.dropped')).toBeNull();
   });
 
-  // TEMPORARY words, as the hand-over's patch is (traceqlFromFilters): a duration bound is not "a TraceQL
-  // string" — it is a bound the hand-over does not carry yet.
+  // TEMPORARY words, as the hand-over's patch is (traceqlFromFilters): a bound the hand-over does not carry yet.
   it('says a duration bound of the Traces filter was not carried over, in words true of a duration', async () => {
     const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: '{ service = "checkout" }', dropped: 'max' });
     await fixture.whenStable();
@@ -145,9 +136,9 @@ describe('the rule editor, for trace and metric rules', () => {
       + 'number of milliseconds above 0 is), so this filter leaves it out: the rule reads more than the page searched for.');
 
     TestBed.resetTestingModule();
-    const all = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'service,min,max' });
+    const all = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'min,max' });
     all.fixture.detectChanges();
-    expect(text(all.el.querySelector('.dropped'))).toBe("The Traces filter's service cannot be written as a TraceQL string, and its minimum "
+    expect(text(all.el.querySelector('.dropped'))).toBe("The Traces filter's minimum "
       + 'and maximum durations are not carried over to a rule yet (only a whole number of milliseconds above 0 is), so this filter '
       + 'leaves them out: the rule reads more than the page searched for.');
   });
@@ -463,46 +454,31 @@ describe('the rule editor, for trace and metric rules', () => {
     // The button went with the old form: the focus is in the filter that replaced it.
     expect(document.activeElement).toBe(tqlInput(el));
     const d = ed.draft();
-    // The service has a double quote of its own, which would close a string in them: it is quoted with another quote.
-    expect([d.legacyTrace, d.filter, d.measureKind, d.groupBy]).toEqual([false, `{ service = 'check"out' }`, 'P95', []]);
+    // The service has a double quote of its own, which would close the string: it is escaped.
+    expect([d.legacyTrace, d.filter, d.measureKind, d.groupBy]).toEqual([false, '{ service = "check\\"out" }', 'P95', []]);
     expect(tqlInput(el)).not.toBeNull();
 
     vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
     ed.save();
     const [id, req] = updates[0];
     expect(id).toBe('r2');
-    expect(req).toMatchObject({ source: 'Trace', filter: `{ service = 'check"out' }`, measure: { kind: 'P95', property: null } });
+    expect(req).toMatchObject({ source: 'Trace', filter: '{ service = "check\\"out" }', measure: { kind: 'P95', property: null } });
     expect([req.service, req.traceMetric]).toEqual([undefined, undefined]);
   });
 
-  it('keeps a trace rule of the old kind in its form when no TraceQL string can hold its service, and says why', async () => {
-    for (const service of [`a"b'c\`d`, 'checkout\\']) {
-      const { fixture, ed, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, service } });
-      await fixture.whenStable();
-      fixture.detectChanges();
-
-      expect(text(el.querySelector('.legacy-note'))).toContain(
-        'It stays in this form: no TraceQL string can hold this service\'s name — it holds all three kinds of quotes unescaped, or ends in an odd number of backslashes.');
-      expect([...el.querySelectorAll('.legacy-note button')].some(b => b.textContent?.includes('Write it as TraceQL'))).toBe(false);
-      ed.rewriteAsTraceQL();   // and asked anyway, writes no empty filter in its place
-      expect([ed.draft().legacyTrace, ed.draft().service, ed.draft().filter]).toEqual([true, service, '']);
-      TestBed.resetTestingModule();
-    }
-  });
-
-  it('writes a service of the old kind as the rule holds it and the server reads it: spaces, backslashes and escaped quotes kept', async () => {
+  it('writes a service of the old kind as the rule holds it and the server reads it: spaces, backslashes and quotes kept', async () => {
     for (const [service, filter] of [
-      // A backslash before a space keeps the space: trimmed, the backslash would end the name, and no string could hold it.
-      ['checkout\\ ', '{ service = "checkout\\ " }'],
+      ['checkout\\ ', '{ service = "checkout\\\\ " }'],
       // A service of spaces is that service: the server reads every service only for none.
       [' ', '{ service = " " }'],
-      // All three kinds of quotes, every double one after a backslash: held in double quotes.
-      ['a\\"b\'c`d', '{ service = "a\\"b\'c`d" }'],
+      // All three kinds of quotes, and a backslash at the end: no string could hold either before.
+      ['a"b\'c`d', '{ service = "a\\"b\'c`d" }'],
+      ['checkout\\', '{ service = "checkout\\\\" }'],
     ]) {
       const { fixture, ed, el } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, service } });
       await fixture.whenStable();
       fixture.detectChanges();
-      expect(ed.serviceUnquotable()).toBe(false);
+      expect([...el.querySelectorAll('.legacy-note button')].some(b => b.textContent?.includes('Write it as TraceQL'))).toBe(true);
       ed.rewriteAsTraceQL();
       expect([ed.draft().legacyTrace, ed.draft().filter]).toEqual([false, filter]);
       TestBed.resetTestingModule();

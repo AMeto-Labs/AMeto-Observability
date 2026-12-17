@@ -201,6 +201,24 @@ public sealed class TraceQLStringTests
         _                   => throw new InvalidOperationException(p.GetType().Name),
     };
 
+    /// <summary>The literal of a text. The client writes the same ones: <c>tqlString</c>, traceql.spec.ts.</summary>
+    [Theory]
+    [InlineData("plain",              @"""plain""")]
+    [InlineData("",                   @"""""")]
+    [InlineData("say \"hi\"",         @"""say \""hi\""""")]
+    [InlineData("it's `x`",           @"""it's `x`""")]
+    [InlineData("C:\\new",            @"""C:\\new""")]
+    [InlineData("a\\",                @"""a\\""")]
+    [InlineData("a\\\"b",             @"""a\\\""b""")]
+    [InlineData("one\r\n\ttwo",       @"""one\r\n\ttwo""")]
+    [InlineData("\0\u0007\u001f\u007f", @"""\x00\x07\x1f\x7f""")]
+    [InlineData("café 😀",            @"""café 😀""")]
+    public void The_literal_of_a_text(string text, string literal)
+    {
+        Assert.Equal(literal, TraceQLString.Quote(text));
+        Assert.Equal(text, Read(literal));
+    }
+
     /// <summary>Any text has a literal, and it is read back as that text.</summary>
     [Fact]
     public void Any_text_can_be_quoted()
