@@ -1622,6 +1622,72 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A rule whose filter was saved before TraceQL's strings had escapes (#214) is read in other words
+    /// that ask the same, and its groups were tracked under the words it had: they are its groups still —
+    /// firing, under their ids, nothing sent — and the first check writes the words it has now into their
+    /// rows. The rule's own row keeps its text until the rule is saved, and the groups outlive that too.
+    /// </summary>
+    [Fact]
+    public async Task A_group_tracked_under_a_filter_written_before_strings_had_escapes_survives_the_upgrade()
+    {
+        const string Before = @"{ status = error && service =~ ""Check\w+"" }", Now = @"{ status = error && service =~ `Check\w+` }";
+        static string Hash(string filter) => AlertGroup.IdOf(string.Join('\u0001', "traceql", filter, "Count", "service"));
+
+        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
+        TraceRule("escapes", Now, AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
+        await Check();
+        var group = Assert.Single(State("escapes").Groups!);
+        Assert.Equal(("Checkout", AlertState.Firing), (group.Label, group.State));
+        Assert.Equal([Hash(Now)], DefinitionHashes("escapes"));
+        SaveAsTheReleaseBefore("escapes", Before, Hash(Before));
+        _sent.Clear();
+
+        for (int start = 0; start < 3; start++)
+        {
+            if (start == 2) _store.Upsert(_store.GetById("escapes")!);   // saved as it is read: its row has the words now
+            await RestartReadingTheRules();
+            Assert.Equal((Now, start < 2 ? Before : null), (_store.GetById("escapes")!.Filter, _store.GetById("escapes")!.FilterBeforeEscapes));
+            await Check();
+            Assert.Empty(_sent);
+            var after = Assert.Single(State("escapes").Groups!);
+            Assert.Equal((group.Id, AlertState.Firing, group.FiringSince), (after.Id, after.State, after.FiringSince));
+            Assert.Equal([Hash(Now)], DefinitionHashes("escapes"));
+        }
+    }
+
+    /// <summary>A trace rule's row and its groups' rows as the release before wrote them, with <paramref name="filter"/>.</summary>
+    private void SaveAsTheReleaseBefore(string ruleId, string filter, string definitionHash)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT data FROM alert_rules WHERE id = $rule";
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        var data = System.Text.Json.Nodes.JsonNode.Parse((string)cmd.ExecuteScalar()!)!;
+        data["Filter"] = filter;
+        cmd.CommandText = """
+            UPDATE alert_rules SET data = $data, filter_go = NULL WHERE id = $rule;
+            UPDATE alert_group_state SET definition_hash = $hash WHERE rule_id = $rule;
+            """;
+        cmd.Parameters.AddWithValue("$data", data.ToJsonString());
+        cmd.Parameters.AddWithValue("$hash", definitionHash);
+        cmd.ExecuteNonQuery();
+    }
+
+    private List<string?> DefinitionHashes(string ruleId)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT definition_hash FROM alert_group_state WHERE rule_id = $rule";
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        using var r = cmd.ExecuteReader();
+        var hashes = new List<string?>();
+        while (r.Read()) hashes.Add(r.IsDBNull(0) ? null : r.GetString(0));
+        return hashes;
+    }
+
+    /// <summary>
     /// A rule split by service whose filter no longer parses — saved under a build whose parser took
     /// it — keeps its groups through a restart, under the ids its read gave them, the service folded
     /// as it was: which key is the service, its keys alone say. A row whose key does not give its id
