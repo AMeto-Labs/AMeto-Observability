@@ -21,7 +21,8 @@ namespace Ameto.Tracing.TraceQL;
 /// </list>
 /// <para>The scope is the complement of <c>F</c> of the whole filter: where it is <c>¬S</c>, only the
 /// services <c>S</c> are read; where it is a finite <c>E</c>, the services <c>E</c> are not. A pattern on the
-/// service (<c>=~</c>) gives no set: what it matches is not a list of names.</para>
+/// service (<c>=~</c>) gives no set, and neither does an order (<c>service &gt; "a"</c>): what they match is
+/// not a list of names.</para>
 ///
 /// <para><b>Linear in the filter.</b> Each node is visited once, for the one set its parent asks of it;
 /// a chain of one connective is gathered without recursion, as the evaluator gathers it, and folded into
@@ -141,10 +142,6 @@ internal sealed class SpanServiceScope
                 case ServicePredicate svc when svc.Op is TraceQLOp.Neq:
                     Ops++;
                     return column == Column.T ? NameSet.Of(svc.Value, co: true) : NameSet.Of(svc.Value, co: false);
-
-                // Any other comparison of the service answers false for every span (ServicePredicate).
-                case ServicePredicate:
-                    return column == Column.T ? NameSet.Empty : NameSet.All;
 
                 case TruePredicate:
                     return column == Column.T ? NameSet.All : NameSet.Empty;

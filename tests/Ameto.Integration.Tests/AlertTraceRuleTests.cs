@@ -688,7 +688,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     {
         const string Slow = @"(\w{0,99}){10}x";
         Spans(1, name: new string('a', 2_000));
-        var rule = TraceRule("slow", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var reading = await Read(rule);
         Assert.NotNull(reading.Error);
@@ -794,7 +794,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         _more.Add(ev);
         Spans(3);
         Spans(1, name: new string('a', 2_000), agoMs: SegmentFaults.SegmentAgoMs);   // in the segment
-        var rule = TraceRule("slow-again", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow-again", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var reading = await Read(rule, ev);
         Assert.Equal(2, store.Reads);
@@ -1488,7 +1488,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         const string Slow = @"(\w{0,99}){10}x";
         Spans(3);
         Spans(1, name: new string('a', 2_000), agoMs: 35 * 60_000);
-        var rule = TraceRule("slow-history", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow-history", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var b = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
         Assert.Null(b.Error);

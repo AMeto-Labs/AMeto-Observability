@@ -315,7 +315,7 @@ internal static class TraceGuard
         }
 
         /// <summary>
-        /// The span's name: a built-in part, compared only for equality, and hidden only by a rule
+        /// The span's name: a built-in part, compared for equality or for order, and hidden only by a rule
         /// on <see cref="McpMaskRule.SpanName"/> — where a token for it is judged as a token for an
         /// attribute is, by the same function.
         /// </summary>

@@ -327,7 +327,17 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
             return CompareOp(attrNum, op, qv.Number);
         }
 
-        int cmp = string.Compare(attrStr, qv.StringVal, StringComparison.OrdinalIgnoreCase);
+        return CompareText(attrStr, op, qv.StringVal);
+    }
+
+    /// <summary>
+    /// Two texts by the one order this TraceQL has, ordinal and blind to case: an attribute's, and a span's
+    /// name and service (#214), for which <c>&lt;</c> and <c>&gt;</c> used to match nothing. Tempo orders
+    /// strings too, by their bytes.
+    /// </summary>
+    internal static bool CompareText(string text, TraceQLOp op, string? value)
+    {
+        int cmp = string.Compare(text, value, StringComparison.OrdinalIgnoreCase);
         return op switch
         {
             TraceQLOp.Eq  => cmp == 0,
@@ -394,34 +404,16 @@ public sealed class ServicePredicate(TraceQLOp op, string value) : SpanPredicate
     public readonly TraceQLOp Op    = op;
     public readonly string    Value = value;
 
-    public override bool? Evaluate(SpanRecord s)
-    {
-        int cmp = string.Compare(s.ServiceName, Value, StringComparison.OrdinalIgnoreCase);
-        return Op switch
-        {
-            TraceQLOp.Eq  => cmp == 0,
-            TraceQLOp.Neq => cmp != 0,
-            _             => false,
-        };
-    }
+    public override bool? Evaluate(SpanRecord s) => AttributePredicate.CompareText(s.ServiceName, Op, Value);
 }
 
-/// <summary>Matches <see cref="SpanRecord.Name"/> (substring or exact via op).</summary>
+/// <summary>Matches <see cref="SpanRecord.Name"/>, the whole of it.</summary>
 public sealed class NamePredicate(TraceQLOp op, string value) : SpanPredicate
 {
     public readonly TraceQLOp Op    = op;
     public readonly string    Value = value;
 
-    public override bool? Evaluate(SpanRecord s)
-    {
-        int cmp = string.Compare(s.Name, Value, StringComparison.OrdinalIgnoreCase);
-        return Op switch
-        {
-            TraceQLOp.Eq  => cmp == 0,
-            TraceQLOp.Neq => cmp != 0,
-            _             => false,
-        };
-    }
+    public override bool? Evaluate(SpanRecord s) => AttributePredicate.CompareText(s.Name, Op, Value);
 }
 
 /// <summary>Matches <see cref="SpanRecord.Kind"/>.</summary>

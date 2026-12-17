@@ -374,7 +374,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         {
             var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
             {
-                source = "Trace", filter = "{ service = \"pv-slow\" && name =~ \"" + Slow + "\" }",
+                source = "Trace", filter = "{ service = \"pv-slow\" && name =~ `" + Slow + "` }",
                 measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range,
             });
             Assert.Equal(HttpStatusCode.BadRequest, status);
@@ -399,7 +399,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
         var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
         {
-            source = "Trace", filter = "{ service = \"pv-slow-history\" && name =~ \"" + Slow + "\" }",
+            source = "Trace", filter = "{ service = \"pv-slow-history\" && name =~ `" + Slow + "` }",
             measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range = "1h",
         });
         Assert.Equal(HttpStatusCode.OK, status);

@@ -189,6 +189,41 @@ public sealed class McpTraceGuardTests
     }
 
     [Fact]
+    public void AnOrder_IsTakenWhereAPatternIs_AndRefusedWhereItIsNot()
+    {
+        // An order finds a hidden value by halves, as a pattern does by letters: on the name, the
+        // service and an attribute it is judged alike, by the same rules and in the same words.
+        string[] fields = ["name", "service", ".user.id", ".http.route"];
+        string[] orders = ["<", "<=", ">", ">="];
+        foreach (var profile in new[] { Every, Limited })
+            foreach (McpMaskRule[] rules in new McpMaskRule[][] { [], [HideUser], [HideName], [HideUser, HideName], [HideUser with { Services = ["billing"] }] })
+                foreach (string field in fields)
+                {
+                    var pattern = Judge($"{{ {field} =~ \"m.*\" }}", profile, rules);
+                    foreach (string order in orders)
+                        foreach (string filter in (string[])[$"{{ {field} {order} \"m\" }}", $"{{ status = error || !({field} {order} \"m\") }}"])
+                        {
+                            var judged = Judge(filter, profile, rules);
+                            Assert.Equal((filter, pattern.Predicate is null, pattern.Error, pattern.Kind),
+                                         (filter, judged.Predicate is null,  judged.Error,  judged.Kind));
+                        }
+                }
+
+        // The service is shown in every answer and no rule hides it; what a limited profile may
+        // order is its own services: one it does not see is selected by no order.
+        Assert.Null(Judge("{ name > \"m\" }", Every, HideName).Predicate);
+        Assert.Null(Judge("{ .user.id > \"m\" }", Every, HideUser).Predicate);
+        var ordered = Judge("{ service > \"a\" }", Limited, HideName).Predicate;
+        Assert.NotNull(ordered);
+        Assert.True(ordered.Evaluate(new SpanRecord { ServiceName = "checkout" }));
+        Assert.False(ordered.Evaluate(new SpanRecord { ServiceName = "billing" }));
+
+        // A token never stands in an order, on any of the three.
+        foreach (string field in fields)
+            Assert.Equal(RefusalKind.Masking, Judge($"{{ {field} < \"h:91c0e2aa5d17\" }}", Every).Kind);
+    }
+
+    [Fact]
     public void ATokenSpelledInAPattern_IsRefused_ForThePatternWouldMatchTheTokensOwnText()
     {
         foreach (string pattern in (string[])["h:91c0e2aa5d17.*", "(H:91C0E2AA5D17)?x", ":x|h:91c0e2aa5d17", "x|h:91c0e2aa5d17"])
@@ -256,8 +291,8 @@ public sealed class McpTraceGuardTests
     // ── A string the filter never closes ──────────────────────────────────────
 
     [Theory]
-    [InlineData("{ .a = \"x\\")]       // ends right after the backslash that escapes its last character
-    [InlineData(".a = \"x\\")]         // the same without the braces the guard adds
+    [InlineData("{ .a = \"x\\")]       // ends right after the backslash that begins an escape
+    [InlineData(".a = \"x")]           // without the braces, which the guard adds: its own closes nothing either
     [InlineData("{ .a = \"x\\\" }")]   // the escaped quote closes nothing
     public void AStringTheFilterNeverCloses_IsRefusedAsUnreadable_InTheLexersWords(string filter)
     {
