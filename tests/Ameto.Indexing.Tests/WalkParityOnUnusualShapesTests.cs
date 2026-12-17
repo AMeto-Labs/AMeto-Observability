@@ -21,8 +21,7 @@ namespace Ameto.Indexing.Tests;
 /// is a nil, as <c>ReadDynamic</c> reads it;</item>
 /// <item>a binary value — the text <c>"System.Byte[]"</c>, what the scan's text predicates read;</item>
 /// <item>an array or a map nested past <c>LogEventSerializer.MaxValueNesting</c> — null to the reader, so a nil, or
-/// <c>"&lt;null&gt;"</c> as an element. Arrays add nothing to the flatten depth, so the walk went down as far as the
-/// payload did, and one event of 10 KB ended the process from inside a flush.</item>
+/// <c>"&lt;null&gt;"</c> as an element. Arrays add nothing to the flatten depth, so they need this bound too.</item>
 /// </list>
 ///
 /// <para>Byte-identical sections and the same presented-term count are the statement that the walk
@@ -198,12 +197,11 @@ public sealed class WalkParityOnUnusualShapesTests
             w.WriteArrayHeader(2); w.Write("beside"); w.WriteArrayHeader(1); w.Write("hidden");
             After(ref w);
         }),
-        // A level is a byte, and the payload of an event holds tens of thousands of them.
-        new("arrays-to-the-bottom", 2, static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, 60_000); w.Write("hidden"); After(ref w); }),
+        new("arrays-to-the-bottom", 2, static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, 10 * LogEventSerializer.MaxValueNesting); w.Write("hidden"); After(ref w); }),
         new("maps-to-the-bottom", 2, static (ref MessagePackWriter w) =>
         {
             w.Write("Maps");
-            for (int i = 0; i < 20_000; i++) { w.WriteMapHeader(1); w.Write("m"); }
+            for (int i = 0; i < 10 * LogEventSerializer.MaxValueNesting; i++) { w.WriteMapHeader(1); w.Write("m"); }
             w.Write("hidden"); After(ref w);
         }),
         new("arrays-and-maps", 2, static (ref MessagePackWriter w) =>

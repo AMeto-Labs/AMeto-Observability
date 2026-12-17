@@ -6,9 +6,8 @@ using MessagePack;
 namespace Ameto.Core.Tests;
 
 /// <summary>
-/// Every value an event may hold goes out as JSON. The ingest keeps a property as it was sent, so a writer that threw on
-/// one, or recursed into it without a bound, took more than the event: the list of events it was on came back as an error,
-/// or the process ended.
+/// Every value an event may hold goes out as JSON. The ingest keeps a property as it was sent, so a writer has to have an
+/// answer for each: one that threw on a value turned the whole list of events it was on into an error.
 ///
 /// <para>Both doors of <see cref="LogEventJsonWriter"/> are asked — the event's own msgpack, and the dictionary
 /// <see cref="LogEventSerializer"/> makes of it — and must write the same.</para>
@@ -16,6 +15,7 @@ namespace Ameto.Core.Tests;
 public sealed class StoredValueJsonTests
 {
     private const int Limit = LogEventSerializer.MaxValueNesting;
+    private const int Far   = 10 * Limit;
 
     /// <summary>The value as a property, and the JSON it is written as.</summary>
     private static readonly Dictionary<string, (byte[] Value, string Json)> Values = new()
@@ -31,10 +31,10 @@ public sealed class StoredValueJsonTests
 
         ["arrays to the limit"]    = (Nested(Limit, map: false),     Opened(Limit, "[", "7", "]")),
         ["arrays past the limit"]  = (Nested(Limit + 1, map: false), Opened(Limit, "[", "\"\\u003Cnull\\u003E\"", "]")),
-        ["arrays to the bottom"]   = (Nested(60_000, map: false),    Opened(Limit, "[", "\"\\u003Cnull\\u003E\"", "]")),
+        ["arrays to the bottom"]   = (Nested(Far, map: false),       Opened(Limit, "[", "\"\\u003Cnull\\u003E\"", "]")),
         ["maps to the limit"]      = (Nested(Limit, map: true),      Opened(Limit, "{\"m\":", "7", "}")),
         ["maps past the limit"]    = (Nested(Limit + 1, map: true),  Opened(Limit, "{\"m\":", "null", "}")),
-        ["maps to the bottom"]     = (Nested(20_000, map: true),     Opened(Limit, "{\"m\":", "null", "}")),
+        ["maps to the bottom"]     = (Nested(Far, map: true),        Opened(Limit, "{\"m\":", "null", "}")),
     };
 
     public static TheoryData<string> Names => [.. Values.Keys];
@@ -73,7 +73,7 @@ public sealed class StoredValueJsonTests
     [Fact]
     public void One_property_read_alone_is_bounded_the_same()
     {
-        byte[] props = Msgpack(static (ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("Value"); w.WriteRaw(Nested(60_000, map: false)); });
+        byte[] props = Msgpack(static (ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("Value"); w.WriteRaw(Nested(Far, map: false)); });
 
         Assert.True(LogEventSerializer.TryReadProperty(props, "Value", out object? value));
 

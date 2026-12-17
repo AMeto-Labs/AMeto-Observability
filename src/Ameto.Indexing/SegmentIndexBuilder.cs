@@ -664,9 +664,8 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
 
     /// <param name="depth">The maps this one lies in: what <see cref="_maxFlattenDepth"/> bounds.</param>
     /// <param name="nesting">
-    /// The maps AND arrays it lies in: what <see cref="LogEventSerializer.MaxValueNesting"/> bounds. An array adds nothing
-    /// to <paramref name="depth"/>, so arrays within arrays were walked as deep as the payload had bytes for, and one
-    /// event of them overflowed the stack of the flush.
+    /// The maps AND arrays it lies in: what <see cref="LogEventSerializer.MaxValueNesting"/> bounds, for this walk as for
+    /// the reader. An array adds nothing to <paramref name="depth"/>.
     /// </param>
     private void WalkMap(ref MessagePackReader reader, int prefixLen, uint offset, int depth, int nesting)
     {

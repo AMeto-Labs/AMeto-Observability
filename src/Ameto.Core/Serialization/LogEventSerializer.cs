@@ -684,11 +684,8 @@ public static class LogEventSerializer
 
     /// <summary>
     /// How many arrays and maps may lie one in another inside an event's property map before what is deeper is read as
-    /// nothing. The readers of a stored event walk its values by recursion, and the ingest takes any nesting a payload
-    /// has bytes for — one byte a level — so 10 KB of arrays in one property were accepted with a 200, and the first
-    /// filter that decoded them, or the flush that indexed them, ended the PROCESS: a stack overflow is not an exception
-    /// anything catches. Bounded here and not at the door, because such an event may already be on disk, or come from a
-    /// replica; its bytes are kept as they were sent.
+    /// nothing. The readers of a stored event walk its values by recursion, so each of them needs a bound of its own: the
+    /// ingest keeps a value as it was sent, and an event may already be on disk or come from a replica.
     ///
     /// <para>One number for every reader — this one, <see cref="MsgPackJsonTranscoder"/> and <c>SegmentIndexBuilder</c>'s
     /// walk — which have to agree on what is there: a container past it is null, and <c>"&lt;null&gt;"</c> as an element

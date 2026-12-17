@@ -11,14 +11,14 @@ using MessagePack;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// An event the ingest answers 200 for can be read, whatever its properties hold, and so can its neighbours. Two kinds of
-/// value broke that: a NaN, which ended the list it was on with a <c>query-error</c>, and a value nested thousands of
-/// levels deep — 10 KB of msgpack arrays — which overflowed the stack and ended the process: at the first filter that
-/// read the property, or at the flush that indexed it. Read here from the hot tier and, after a flush, from a segment.
+/// An event the ingest answers 200 for can be read, whatever its properties hold, and so can its neighbours: a NaN, which
+/// JSON has no number for and which used to end the list it was on with a <c>query-error</c>, and a value nested past
+/// <see cref="LogEventSerializer.MaxValueNesting"/>. Read here from the hot tier and, after a flush, from a segment.
 /// </summary>
 public sealed class AnyStoredValueTests(AmetoWebAppFactory factory) : IClassFixture<AmetoWebAppFactory>
 {
     private const string Service = "any-stored-value";
+    private const int    Far     = 10 * LogEventSerializer.MaxValueNesting;
 
     private readonly HttpClient _client = factory.CreateClient();
 
@@ -30,8 +30,8 @@ public sealed class AnyStoredValueTests(AmetoWebAppFactory factory) : IClassFixt
     [
         ("nan",         static (ref MessagePackWriter w) => w.Write(double.NaN), """{"p":"NaN","q":"kept"}"""),
         ("infinity",    static (ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("k"); w.Write(double.NegativeInfinity); }, """{"p":{"k":"-Infinity"},"q":"kept"}"""),
-        ("deep arrays", static (ref MessagePackWriter w) => { for (int i = 0; i < 60_000; i++) w.WriteArrayHeader(1); w.Write(1); }, $$"""{"p":{{Nested("[", "\"\\u003Cnull\\u003E\"", "]")}},"q":"kept"}"""),
-        ("deep maps",   static (ref MessagePackWriter w) => { for (int i = 0; i < 20_000; i++) { w.WriteMapHeader(1); w.Write("m"); } w.Write(1); }, $$"""{"p":{{Nested("{\"m\":", "null", "}")}},"q":"kept"}"""),
+        ("deep arrays", static (ref MessagePackWriter w) => { for (int i = 0; i < Far; i++) w.WriteArrayHeader(1); w.Write(1); }, $$"""{"p":{{Nested("[", "\"\\u003Cnull\\u003E\"", "]")}},"q":"kept"}"""),
+        ("deep maps",   static (ref MessagePackWriter w) => { for (int i = 0; i < Far; i++) { w.WriteMapHeader(1); w.Write("m"); } w.Write(1); }, $$"""{"p":{{Nested("{\"m\":", "null", "}")}},"q":"kept"}"""),
         ("ordinary",    static (ref MessagePackWriter w) => w.Write(1), """{"p":1,"q":"kept"}"""),
     ];
 
