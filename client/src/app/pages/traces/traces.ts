@@ -192,6 +192,8 @@ export class TracesComponent implements OnInit, OnDestroy {
   selectedTraceId = signal<string | null>(null);
   traceSpans      = signal<SpanDto[]>([]);
   traceLoading    = signal(false);
+  /** The open trace has no spans to show because its read failed, not because it has none. */
+  traceUnread     = signal(false);
   selectedSpan    = signal<SpanDto | null>(null);
   private traceSub: Subscription | null = null;
   private logsSub: Subscription | null = null;
@@ -1789,6 +1791,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     const shown = this.traceSpans().length > 0;
     this.traceSub?.unsubscribe();
     this.traceLoading.set(!shown);
+    this.traceUnread.set(false);
     this.traceSub = this.api.getTrace(traceId).subscribe({
       next: spans => {
         this.traceLoading.set(false);
@@ -1802,6 +1805,7 @@ export class TracesComponent implements OnInit, OnDestroy {
       },
       error: () => {
         this.traceLoading.set(false);
+        this.traceUnread.set(!shown);
         this.lateRootRead = false;
       },
     });
@@ -2128,11 +2132,12 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   totalDurLabel(): string {
+    if (!this.traceSpans().length) return '—';
     return this.rootless() ? `≥ ${this.extentLabel()}` : this.extentLabel();
   }
 
   /** On a list row with no root, over its dash and over the words in place of its name. */
-  readonly noRootHint = 'The root span is not in this time range, so the duration is not known';
+  readonly noRootHint = 'The list found no root span of this trace, so its duration is not known';
 
   traceServicesLabel(trace: TraceRowDto): string[] {
     return trace.services?.length ? trace.services : [trace.serviceName].filter(Boolean);

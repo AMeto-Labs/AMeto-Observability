@@ -142,11 +142,15 @@
             <select class="filter-select" [(ngModel)]="filterService">
               <option value="">All services</option>
               @for (sv of serviceOptions(); track sv) { <option [value]="sv">{{ sv }}</option> }
+              @if (filterService && !serviceOptions().includes(filterService)) {
+                <option [value]="filterService">{{ filterService }}</option>
+              }
             </select>
 
-            <!-- The page's address may name a status or a code the menu has no entry for, and the
-                 list is searched by it: it stands in the field as its own entry, for as long as it
-                 is the one searched by. -->
+            <!-- A field shows what the list is searched by. The page's address may name a service, a
+                 status or a code the menu has no entry for, and the menu loses the service picked from
+                 it when a search finds no trace: such a value stands in the field as its own entry,
+                 for as long as it is the one searched by. -->
             <select class="filter-select" [class.bad]="statusUnknown()" [(ngModel)]="filterStatus">
               <option value="">All statuses</option>
               <option value="Ok">OK</option>
@@ -551,7 +555,7 @@
             </div>
             <div class="detail-meta">
               <span class="meta-chip">{{ totalDurLabel() }}</span>
-              <span class="meta-chip">{{ traceSpans().length }} spans</span>
+              @if (!traceUnread()) { <span class="meta-chip">{{ traceSpans().length }} spans</span> }
             </div>
             <button class="icon-btn detail-close" (click)="closeTrace()" title="Close">
               <lucide-icon name="x" [size]="14" />
@@ -576,8 +580,12 @@
                     (click)="setTraceTab('details')">Details</button>
           </div>
 
+          <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
+          @if (!traceSpans().length) {
+            <div class="panel-empty">{{ traceUnread() ? 'The trace could not be read' : 'No spans found for this trace' }}</div>
+
           <!-- ── Timeline ─────────────────────────────────────────────────── -->
-          @if (activeTraceTab === 'timeline') {
+          } @else if (activeTraceTab === 'timeline') {
 
             <div class="waterfall">
 
@@ -803,7 +811,8 @@
 
           <!-- ── Flamegraph ───────────────────────────────────────────────── -->
           } @else if (activeTraceTab === 'flamegraph') {
-            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()" />
+            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()"
+                             [extent]="extentLabel()" />
 
           <!-- ── Details tab ──────────────────────────────────────────────── -->
           } @else {

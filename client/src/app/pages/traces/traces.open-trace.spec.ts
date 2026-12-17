@@ -110,7 +110,12 @@ describe('the open trace', () => {
       spans:  () => rowsOf().map(r => text(r.querySelector('.wf-op'))),
       note:   () => text(root.querySelector('.detail-note')),
       chip:   () => text(root.querySelector('.detail-meta .meta-chip')),
-      busy:   () => !!root.querySelector('.trace-detail-panel > .panel-empty'),
+      chips:  () => [...root.querySelectorAll('.detail-meta .meta-chip')].map(text),
+      tabs:   () => [...root.querySelectorAll('.detail-tabs .tab-btn')].map(text),
+      busy:   () => !!root.querySelector('.trace-detail-panel > .panel-empty .spin'),
+      says:   () => text(root.querySelector('.trace-detail-panel > .panel-empty')),
+      stat:   () => text(root.querySelector('.fg-stat')),
+      shown:  () => ['.waterfall', 'app-flame-graph', '.detail-info-tab'].filter(s => root.querySelector(s)),
       bars:   () => [...root.querySelectorAll<HTMLElement>('.fg-bar')].map(b => b.title),
     };
   }
@@ -268,6 +273,64 @@ describe('the open trace', () => {
       await page.answer(page.asked.graph[1], node('new'));
       expect(page.bars()).toEqual(['new · 1.00ms']);
     });
+  });
+
+  describe('with no spans to show', () => {
+    const EVERY = ['Timeline', 'Flamegraph', 'Details'];
+
+    it('says that none were found, on every tab, and no duration: it was 1ns over an empty scale', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer(page.asked.spans[0], []);
+      for (const tab of EVERY) {
+        await page.tab(tab);
+        expect({ tab, says: page.says(), chips: page.chips(), shown: page.shown() })
+          .toEqual({ tab, says: 'No spans found for this trace', chips: ['—', '0 spans'], shown: [] });
+      }
+      expect([page.tabs(), page.asked.graph.length]).toEqual([EVERY, 0]);
+    });
+
+    it('says that it could not be read, and not that it has 0 spans', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.fail(page.asked.spans[0]);
+      for (const tab of EVERY) {
+        await page.tab(tab);
+        expect({ tab, says: page.says(), chips: page.chips(), shown: page.shown() })
+          .toEqual({ tab, says: 'The trace could not be read', chips: ['—'], shown: [] });
+      }
+      // Read again by a click, it has them after all, or has none.
+      await page.open('t');
+      await page.answer(page.asked.spans[1], []);
+      expect([page.says(), page.chips()]).toEqual(['No spans found for this trace', ['—', '0 spans']]);
+      await page.tab('Timeline');
+      await page.open('t');
+      await page.answer(page.asked.spans[2], [ROOT]);
+      expect([page.says(), page.chips(), page.shown()]).toEqual([null, ['500.00ms', '1 spans'], ['.waterfall']]);
+    });
+
+    it('does not say so of the next trace, nor of one whose spans are on screen when a read fails', async () => {
+      const page = await boot();
+      await page.open('one');
+      await page.fail(page.asked.spans[0]);
+      await page.open('two');
+      await page.answer(page.asked.spans[1], []);
+      expect(page.says()).toBe('No spans found for this trace');
+      await page.open('three');
+      await page.answer(page.asked.spans[2], [ROOT]);
+      await page.open('three');
+      await page.fail(page.asked.spans[3]);
+      expect([page.says(), page.chips(), page.spans()]).toEqual([null, ['500.00ms', '1 spans'], ['op r']]);
+    });
+  });
+
+  it('without its root, says the same of how long it lasted on its card and on its flame graph', async () => {
+    const page = await boot();
+    await page.open('t');
+    await page.answer(page.asked.spans[0], [span('a', 'x', 0, 240 * MS), span('b', 'x', 262, 150_006_900)]);
+    await page.tab('Flamegraph');
+    await page.answer(page.asked.graph[0], { ...node(''), totalMs: 412.006, noRoot: true, children: [node('a'), node('b')] });
+    expect([page.chip(), page.stat(), page.bars()[0]]).toEqual(['≥ 412.00ms', '2 spans · ≥ 412.00ms', 'No root span · ≥ 412.00ms']);
   });
 
   describe('without its root, lasted at least', () => {

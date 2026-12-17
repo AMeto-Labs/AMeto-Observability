@@ -2,17 +2,19 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
-import { NEVER, of } from 'rxjs';
+import { NEVER, Observable, of } from 'rxjs';
 import { describe, it, expect, afterEach } from 'vitest';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
-import { SpanQueryParams } from '../../core/models/span.model';
+import { SpanQueryParams, TraceRowDto } from '../../core/models/span.model';
+import { StreamFrame } from '../../core/models/stream.model';
 
 /**
- * THE STATUS AND HTTP FIELDS SHOW WHAT THE LIST IS SEARCHED BY. An address may name a status in
+ * THE SERVICE, STATUS AND HTTP FIELDS SHOW WHAT THE LIST IS SEARCHED BY. An address may name a status in
  * another case than the menu's, or a value the menu has no entry for: the list was searched by it
- * and the field was blank.
+ * and the field was blank. The service field went blank without an address too: its menu is made of the
+ * services of the traces found, so a search by one of them that found none took it off the menu.
  */
 class NoopResizeObserver {
   observe(): void { /* no layout in jsdom */ }
@@ -22,13 +24,13 @@ class NoopResizeObserver {
 (globalThis as any).ResizeObserver ??= NoopResizeObserver;
 
 describe('the fields of a search off the address', () => {
-  async function bootAt(url: string) {
+  async function bootAt(url: string, rows: () => Observable<StreamFrame<TraceRowDto>> = () => NEVER) {
     const asked: SpanQueryParams[] = [];
     const api: Partial<ApiService> = {
-      streamTraceList:  ((p: SpanQueryParams) => { asked.push(p); return NEVER; }) as any,
+      streamTraceList:  ((p: SpanQueryParams) => { asked.push(p); return rows(); }) as any,
       streamTraceQuery: () => NEVER as any,
       getTraceStats:    () => NEVER as any,
-      getServiceNames:  () => of([]) as any,
+      getServiceNames:  () => of(['billing']) as any,
       getSearchHistory: () => NEVER as any,
       recordSearch:     () => NEVER as any,
     };
@@ -45,10 +47,11 @@ describe('the fields of a search off the address', () => {
     const fixture = TestBed.createComponent(TracesComponent);
     const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges(); };
     await settle();
-    const [, status, http] = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLSelectElement>('.filter-bar .filter-select')];
+    const [service, status, http] = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLSelectElement>('.filter-bar .filter-select')];
     const shown = (s: HTMLSelectElement) => s.selectedOptions[0]?.textContent!.trim() ?? null;
     const entries = (s: HTMLSelectElement) => [...s.options].map(o => o.textContent!.trim());
-    return { asked, status, http, shown, entries, settle };
+    const apply = async () => { (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.btn-apply')!.click(); await settle(); };
+    return { asked, service, status, http, shown, entries, settle, apply };
   }
 
   afterEach(() => TestBed.resetTestingModule());
@@ -76,6 +79,38 @@ describe('the fields of a search off the address', () => {
         .toEqual({ raw, sent: raw || undefined, shown, entries: [...HTTP_MENU, ...extra], red: false });
       TestBed.resetTestingModule();
     }
+  });
+
+  it('a service the menu has no entry for stands as one more', async () => {
+    for (const [raw, shown, extra] of [['payments', 'payments', ['payments']], ['billing', 'billing', []], ['', 'All services', []]] as const) {
+      const p = await bootAt(`/?svc=${raw}`);
+      expect({ raw, sent: p.asked.at(-1)!.service, shown: p.shown(p.service), entries: p.entries(p.service) })
+        .toEqual({ raw, sent: raw || undefined, shown, entries: ['All services', 'billing', ...extra] });
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('a service picked from the traces found stays in the field when the search finds none', async () => {
+    const end: StreamFrame<TraceRowDto> = { kind: 'end', end: { complete: true, reason: 'exhausted' } };
+    const row: TraceRowDto = {
+      traceId: 't', spanId: 's', name: 'op', serviceName: 'inventory', services: ['inventory'], status: 'Ok', httpMethod: '', httpPath: '',
+      httpStatusCode: null, startTimeUnixNano: 1_700_000_000_000_000_000, durationNanos: 1, spanCount: 1, hasRoot: true,
+    };
+    let found: StreamFrame<TraceRowDto>[] = [{ kind: 'row', row }, end];
+    const p = await bootAt('/', () => of(...found));
+    expect(p.entries(p.service)).toEqual(['All services', 'billing', 'inventory']);
+
+    p.service.value = 'inventory';
+    p.service.dispatchEvent(new Event('change', { bubbles: true }));
+    found = [end];
+    await p.apply();
+    expect([p.asked.at(-1)!.service, p.shown(p.service), p.entries(p.service)])
+      .toEqual(['inventory', 'inventory', ['All services', 'billing', 'inventory']]);
+
+    p.service.value = '';
+    p.service.dispatchEvent(new Event('change', { bubbles: true }));
+    await p.apply();
+    expect([p.asked.at(-1)!.service, p.shown(p.service), p.entries(p.service)]).toEqual([undefined, 'All services', ['All services', 'billing']]);
   });
 
   it('the entry goes when another is picked', async () => {

@@ -21,10 +21,28 @@ export interface FlamegraphNode {
    * `totalMs` / `selfMs` still count every descendant. Absent on every other node.
    */
   truncated?: boolean;
+  /**
+   * The top of a trace whose root span was not received: no span at all, its name and service empty,
+   * over the spans whose parents are missing. Its `totalMs` is what the spans cover.
+   */
+  noRoot?: boolean;
+  /** A span whose parent was not received. It stands under the top, which did not call it. */
+  orphan?: boolean;
   // layout (computed)
   _x?:      number; // 0–1 fraction
   _w?:      number; // width fraction
   _depth?:  number;
+}
+
+/**
+ * What the widths under `n` are fractions of: its own time. The empty top's is cut down to the
+ * microsecond, where a span's is rounded, so one that covers the whole trace can be longer than it, and
+ * the top of a trace shorter than a microsecond lasts 0: the longest child is the measure then.
+ */
+export function wholeMs(n: FlamegraphNode): number {
+  let whole = n.totalMs;
+  if (n.noRoot) for (const c of n.children) whole = Math.max(whole, c.totalMs);
+  return whole;
 }
 
 /**
@@ -49,9 +67,11 @@ export function layoutFlamegraph(root: FlamegraphNode): FlamegraphNode[] {
     const n = stack.pop()!;
     out.push(n);
     const kids = n.children;
+    const whole = wholeMs(n);
     let cx = n._x!;
     for (const c of kids) {
-      const cw = n._w! * (c.totalMs / n.totalMs);
+      // Under an empty top that lasts nothing, spans that last nothing share the width.
+      const cw = n._w! * (n.noRoot && !whole ? 1 / kids.length : c.totalMs / whole);
       c._depth = n._depth! + 1;
       c._x = cx;
       c._w = cw;
@@ -103,7 +123,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
       } @else {
 
         <div class="fg-toolbar">
-          <span class="fg-stat">{{ flatNodes().length }} spans · {{ fmtMs(rootMs()) }}</span>
+          <span class="fg-stat">{{ spanCount() }} spans · {{ rootLabel() }}</span>
           @if (cutCount()) {
             <!-- A cut subtree still counts in its node's width, so the picture LOOKS whole: the
                  note is what says spans are missing (the partial-result convention). -->
@@ -128,10 +148,14 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
             <!-- On a desktop the hovered bar's row, on a touch screen the pressed bar's: the
                  same strip either way. -->
             <div class="fg-tooltip">
-              <strong>{{ node.name }}</strong>
-              <span class="fg-tt-svc">{{ node.service }}</span>
-              <span class="fg-tt-dur">{{ fmtMs(node.totalMs) }} total · {{ fmtMs(node.selfMs) }} self</span>
-              <span class="fg-tt-pct">{{ pct(node.totalMs) }}%</span>
+              <strong>{{ nameOf(node) }}</strong>
+              @if (node.noRoot) {
+                <span class="fg-tt-dur">{{ rootLabel() }}</span>
+              } @else {
+                <span class="fg-tt-svc">{{ node.service }}</span>
+                <span class="fg-tt-dur">{{ fmtMs(node.totalMs) }} total · {{ fmtMs(node.selfMs) }} self</span>
+                @if (rootMs() > 0) { <span class="fg-tt-pct">{{ pct(node.totalMs) }}%</span> }
+              }
               @if (node.truncated) {
                 <span class="fg-tt-cut">{{ CUT_NOTE }}</span>
               }
@@ -154,13 +178,15 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
                    [style.background]="barColor(node)"
                    [class.fg-bar--error]="node.status === 'Error'"
                    [class.fg-bar--cut]="node.truncated"
+                   [class.fg-bar--none]="node.noRoot"
+                   [class.fg-bar--orphan]="node.orphan"
                    [class.fg-bar--focused]="focused() === node"
                    [class.fg-bar--pressed]="pressed() === node"
                    (mouseenter)="hovered.set(node)"
                    (mouseleave)="hovered.set(null)"
                    (click)="onBarClick(node)">
                 @if (barWidth(node) > 4) {
-                  <span class="fg-label">{{ node.name }}</span>
+                  <span class="fg-label">{{ nameOf(node) }}</span>
                 }
               </div>
             }
@@ -174,6 +200,11 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
           <span class="fg-legend-item">
             <span class="fg-legend-dot" style="background:#ef4444"></span> Error
           </span>
+          @if (orphansShown()) {
+            <span class="fg-legend-item">
+              <span class="fg-legend-dot fg-legend-orphan" style="background:#38bdf8"></span> Parent not received
+            </span>
+          }
           @if (cutCount()) {
             <span class="fg-legend-item">
               <span class="fg-legend-dot fg-legend-cut" style="background:#38bdf8"></span> Cut — deeper spans not drawn
@@ -305,6 +336,9 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
        its right edge says "continues, not drawn" — a box-shadow, so it survives the inline
        background and composes with the error and focus outlines. */
     .fg-bar.fg-bar--cut     { box-shadow: inset -4px 0 0 var(--warning); }
+    /* Dashed: what was not received. The top in place of the root, and a span with its parent missing. */
+    .fg-bar.fg-bar--none    { border: 1px dashed var(--text-muted); }
+    .fg-bar.fg-bar--orphan  { border: 1px dashed var(--text-primary); }
 
     .fg-label {
       display: block;
@@ -319,6 +353,8 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
       pointer-events: none;
       font-weight: var(--fw-semibold);
     }
+    .fg-bar--none .fg-label, .fg-bar--orphan .fg-label { margin-top: 3px; }   /* inside the border */
+    .fg-bar--none .fg-label { color: var(--text-secondary); }
 
     .fg-legend {
       display: flex;
@@ -333,6 +369,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
     .fg-legend-dot    { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
     .fg-legend-hint   { margin-left: auto; font-style: italic; }
     .fg-legend-cut    { box-shadow: inset -3px 0 0 var(--warning); }
+    .fg-legend-orphan { box-sizing: border-box; border: 1px dashed var(--text-primary); }
 
     /* Touch: the zoom needs buttons, since a tap selects. */
     @media (pointer: coarse) {
@@ -354,6 +391,8 @@ export class FlamegraphComponent implements OnChanges {
   readonly traceId = input<string | null>(null);
   /** Counts the reads of the trace's spans after the first: one more, and the graph is read again. */
   readonly reads = input(0);
+  /** What the trace's spans cover, as its card says it: one figure, read and cut down in one place. */
+  readonly extent = input('');
 
   private api = inject(ApiService);
   private cdr = inject(ChangeDetectorRef);
@@ -387,7 +426,17 @@ export class FlamegraphComponent implements OnChanges {
   /** The bar the toolbar row describes: the pressed one when there is one, else the hovered. */
   shown = computed(() => this.pressed() ?? this.hovered());
 
-  rootMs = computed(() => this.root()?.totalMs ?? 1);
+  rootMs = computed(() => { const r = this.root(); return r ? wholeMs(r) : 1; });
+
+  /** How long the trace lasted: its root's time, or without one the least it can have been. */
+  rootLabel = computed(() => {
+    const r = this.root();
+    if (!r?.noRoot) return this.fmtMs(r?.totalMs ?? 1);
+    return '≥ ' + (this.extent() || this.fmtMs(r.totalMs));
+  });
+
+  /** The spans drawn. The empty top is none. */
+  spanCount = computed(() => this.flatNodes().length - (this.root()?.noRoot ? 1 : 0));
 
   readonly CUT_NOTE = CUT_NOTE;
 
@@ -429,6 +478,9 @@ export class FlamegraphComponent implements OnChanges {
     const inside = subtreeNodes(f);
     return all.filter(n => inside.has(n));
   });
+
+  /** In view, like {@link cutCount}: the legend names the mark where one is to be seen. */
+  orphansShown = computed(() => this.visibleNodes().some(n => n.orphan));
 
   /**
    * The stretch of the full layout the canvas shows: the focused node's — so it fills the width
@@ -538,8 +590,12 @@ export class FlamegraphComponent implements OnChanges {
     return ((n._depth ?? 0) - this.zoom().depth) * this.ROW_H;
   }
 
+  nameOf(n: FlamegraphNode): string {
+    return n.noRoot ? 'No root span' : n.name;
+  }
+
   barTitle(n: FlamegraphNode): string {
-    const t = n.name + ' · ' + this.fmtMs(n.totalMs);
+    const t = this.nameOf(n) + ' · ' + (n.noRoot ? this.rootLabel() : this.fmtMs(n.totalMs));
     return n.truncated ? t + ' · ' + CUT_NOTE : t;
   }
 
@@ -551,6 +607,7 @@ export class FlamegraphComponent implements OnChanges {
   ];
 
   barColor(n: FlamegraphNode): string {
+    if (n.noRoot) return 'var(--bg-elevated)';
     if (n.status === 'Error') return '#ef4444';
     let h = 0;
     for (const c of n.service) h = (h * 31 + c.charCodeAt(0)) & 0x7fff_ffff;

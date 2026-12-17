@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
-import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
-import { of } from 'rxjs';
+import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
+import { Observable, Subject, of, throwError } from 'rxjs';
 import { CompareTraceComponent } from './compare-trace';
 import { ApiService } from '../../../core/services/api.service';
 import { SpanDto } from '../../../core/models/span.model';
@@ -18,6 +18,8 @@ const whole = (ms: number, none = '') => [span('child', 'root', 7), span('root',
 /** A trace whose root was not received: its first span lasted 300 ms. */
 const CUT = [span('x', 'f0f0f0f0f0f0f0f0', 300), span('y', 'x', 12)];
 
+const ID = '0af7651916cd43dd8448eb211c80319c', GONE = 'fffffffffffffffffffffffffffffff1';
+
 /**
  * THE TOTALS ARE THE ROOTS' (#210). For a trace that came without its root the total was its first
  * span's, whichever that was, and the Δ was taken from it. Neither is known.
@@ -33,8 +35,8 @@ describe('the Compare tab\'s totals', () => {
     });
     const fixture = TestBed.createComponent(CompareTraceComponent);
     const c = fixture.componentInstance;
-    c.traceAInput = 'a';
-    c.traceBInput = 'b';
+    c.traceAInput = ID;
+    c.traceBInput = GONE;
     c.compare();
     fixture.detectChanges();
     await fixture.whenStable();
@@ -46,7 +48,7 @@ describe('the Compare tab\'s totals', () => {
       return [val.textContent!.trim(), cls, i.querySelector('.cmp-sum-why')?.textContent?.trim() ?? ''];
     });
   }
-  const UNKNOWN = ['—', 'none', 'no root span'], NO_DIFF = ['—', 'none', ''];
+  const UNKNOWN = ['—', 'none', 'no root span'], NOTHING = ['—', 'none', 'no spans found'], NO_DIFF = ['—', 'none', ''];
 
   it('are the two roots\' durations and the difference between them', async () => {
     expect(await totals(whole(184), whole(412))).toEqual([['184.00ms', '', ''], ['412.00ms', '', ''], ['+228.00ms', 'slower', '']]);
@@ -60,8 +62,104 @@ describe('the Compare tab\'s totals', () => {
     expect(await totals(CUT, CUT)).toEqual([UNKNOWN, UNKNOWN, NO_DIFF]);
   });
 
+  it('are not known of a trace that has no spans: it was 0ns, and faster by all of the other', async () => {
+    expect(await totals(whole(184), [])).toEqual([['184.00ms', '', ''], NOTHING, NO_DIFF]);
+    expect(await totals([], whole(184))).toEqual([NOTHING, ['184.00ms', '', ''], NO_DIFF]);
+    expect(await totals(CUT, [])).toEqual([UNKNOWN, NOTHING, NO_DIFF]);
+  });
+
   it('are 0 of a root that lasted nothing', async () => {
     expect(await totals(whole(0), whole(0))).toEqual([['0ns', '', ''], ['0ns', '', ''], ['±0', '', '']]);
     expect(await totals(whole(0), whole(5))).toEqual([['0ns', '', ''], ['5.00ms', '', ''], ['+5.00ms', 'slower', '']]);
+  });
+});
+
+/** THE TAB SAYS WHAT IT DID WITH THE TWO IDS. It asked the server about text that is no ID and showed the
+ *  request that failed, and after an answer with no spans it still invited the user to enter the IDs. */
+describe('the Compare tab over what it was given', () => {
+  const INVITED = 'Enter two trace IDs above and click Compare';
+  const refused = (which: string) => `Trace ${which} is not a trace ID: it takes 32 characters, 0-9 and a-f`;
+
+  function boot(answer: (a: string, b: string) => Observable<{ traceA: SpanDto[]; traceB: SpanDto[] }>) {
+    const asked: [string, string][] = [];
+    TestBed.configureTestingModule({
+      imports: [CompareTraceComponent],
+      providers: [
+        { provide: ApiService, useValue: { compareTraces: (a: string, b: string) => { asked.push([a, b]); return answer(a, b); } } },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
+      ],
+    });
+    const fixture = TestBed.createComponent(CompareTraceComponent);
+    const root = fixture.nativeElement as HTMLElement;
+    const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges(); };
+    const inputs = () => [...root.querySelectorAll<HTMLInputElement>('.cmp-id-input')];
+    const type = async (at: 0 | 1, text: string) => {
+      const i = inputs()[at];
+      i.value = text;
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+      await settle();
+    };
+    return {
+      asked, settle, type,
+      compare: async (a: string, b: string) => { await settle(); await type(0, a); await type(1, b); root.querySelector<HTMLElement>('.cmp-btn')!.click(); await settle(); },
+      says: () => ({
+        errors: [...root.querySelectorAll('.cmp-error')].map(e => e.textContent!.trim()),
+        red: inputs().map(i => [i.classList.contains('bad'), i.getAttribute('aria-invalid')]),
+        body: root.querySelector('.cmp-empty')?.textContent?.trim() ?? null,
+        spans: [...root.querySelectorAll('.cmp-sum-val')].slice(3).map(v => v.textContent!.trim()),
+      }),
+    };
+  }
+  const CALM = [[false, null], [false, null]], RED = [true, 'true'];
+  afterEach(() => TestBed.resetTestingModule());
+
+  it('says that neither trace has spans', async () => {
+    const t = boot(() => of({ traceA: [], traceB: [] }));
+    await t.settle();
+    expect(t.says()).toEqual({ errors: [], red: CALM, body: INVITED, spans: [] });
+    await t.compare(ID, GONE);
+    expect(t.says()).toEqual({ errors: [], red: CALM, body: 'No spans found for either trace', spans: [] });
+    await t.compare(ID, 'zz');   // and takes it back when it has asked nothing
+    expect(t.says().body).toBe(INVITED);
+  });
+
+  it('does not ask about text that is no trace ID, and says which field holds it', async () => {
+    const t = boot(() => of({ traceA: whole(5), traceB: whole(6) }));
+    for (const [a, b, bad] of [[ID, 'zz', ['B']], ['zz', ID, ['A']], [ID.slice(1), ID + '0', ['A', 'B']], [ID, 'g' + ID.slice(1), ['B']]] as const) {
+      await t.compare(a, b);
+      expect({ a, b, ...t.says() }).toEqual({ a, b, errors: bad.map(refused), red: [0, 1].map(i => bad.includes('AB'[i] as never) ? RED : [false, null]), body: INVITED, spans: [] });
+    }
+    expect(t.asked).toEqual([]);
+  });
+
+  it('takes an ID in capitals and with spaces around it, as the server and the field do', async () => {
+    const t = boot(() => of({ traceA: whole(5), traceB: whole(6) }));
+    await t.compare(` ${ID.toUpperCase()} `, GONE);
+    expect(t.asked).toEqual([[ID.toUpperCase(), GONE]]);
+    expect(t.says()).toEqual({ errors: [], red: CALM, body: null, spans: ['2', '2'] });
+  });
+
+  it('takes the word back when the field is typed in, and only of that field', async () => {
+    const t = boot(() => of({ traceA: whole(5), traceB: whole(6) }));
+    await t.compare('zz', 'yy');
+    await t.type(1, ID);
+    expect(t.says()).toEqual({ errors: [refused('A')], red: [RED, [false, null]], body: INVITED, spans: [] });
+  });
+
+  it('leaves no comparison of other traces under a refused ID, not even one still on its way', async () => {
+    const answers: Subject<{ traceA: SpanDto[]; traceB: SpanDto[] }>[] = [];
+    const t = boot(() => { answers.push(new Subject()); return answers.at(-1)!; });
+    await t.compare(ID, GONE);
+    expect(t.says().body).toBe('Loading…');
+    await t.compare(ID, 'zz');
+    answers[0].next({ traceA: whole(5), traceB: whole(6) });
+    await t.settle();
+    expect(t.says()).toEqual({ errors: [refused('B')], red: [[false, null], RED], body: INVITED, spans: [] });
+  });
+
+  it('still says that a comparison failed, and does not call it an answer', async () => {
+    const t = boot(() => throwError(() => ({ message: 'store is shutting down' })));
+    await t.compare(ID, GONE);
+    expect(t.says()).toEqual({ errors: ['store is shutting down'], red: CALM, body: INVITED, spans: [] });
   });
 });
