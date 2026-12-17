@@ -95,6 +95,10 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
         { """{"boolValue":"true"}""",         "nil" },
         { """{"boolValue":{"a":[1]}}""",      "nil" },
         { """{"bytesValue":"AAE="}""",        "nil" },
+        // The same inside a list and a map, where the next one is read from where this one ends.
+        { """{"arrayValue":{"values":[{"intValue":{"a":[1]}},{"boolValue":[{}]},{"stringValue":"x"}]}}""", "[nil,nil,'x']" },
+        { """{"arrayValue":{"values":[{"doubleValue":{"a":1},"stringValue":"y"},{"intValue":"2"}]}}""", "[nil,2]" },
+        { """{"kvlistValue":{"values":[{"key":"k","value":{"intValue":{"a":{"b":1}}}},{"key":"l","value":{"boolValue":true}}]}}""", "{'k':nil,'l':true}" },
         // null is proto3 JSON's word for a member that is not set: the next one is read, and with none there is no value.
         { """{"arrayValue":null}""",                                  "nil" },
         { """{"kvlistValue":null}""",                                 "nil" },
