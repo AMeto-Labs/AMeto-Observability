@@ -578,6 +578,69 @@ public sealed class TraceQLRootAndRegexTests
         await Assert.ThrowsAsync<TraceQLException>(() => page);
     }
 
+    /// <summary>Statements of 1.5 to 12.6 KB, each ending in <paramref name="end"/>; the same on every run.</summary>
+    private static string[] Statements(int count, string end)
+    {
+        string[] words = ["select ", "from ", "table_a ", "where ", "a.id ", "= ", "b.ref ", "and ", "join ", "x, ", "y, ", "limit 10 ", "id = 5 "];
+        var all = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            var random = new Random(i);
+            var text   = new System.Text.StringBuilder();
+            while (text.Length < 1_500 + i * 11_100 / count) text.Append(words[random.Next(words.Length)]);
+            all[i] = text.Append(end).ToString();
+        }
+        return all;
+    }
+
+    /// <summary>
+    /// A "NO" THE CLOCK CUT SHORT IS NOT AN ANSWER. Past its state cap .NET 10's linear-time engine,
+    /// given a clock, stops a thousand characters on and says "no match" of a value it has not read:
+    /// every statement here matches at its very end, and of a hundred the engine alone loses all but
+    /// the first twenty or so — under <c>!~</c> it selects them instead. Asked of the node, and of the
+    /// shared walk on an attribute. Reverted (<c>IsMatch</c> returning the engine's word): both fail.
+    /// </summary>
+    [Fact]
+    public void A_match_past_the_engine_s_state_cap_is_found_at_the_end_of_a_long_value()
+    {
+        const string Pattern = ".*a.{0,100}zz.*";
+        string[] statements = Statements(100, " a zz");
+
+        var name = new RegexPredicate(RegexTarget.Name, null, Pattern, negated: false);
+        var lost = statements.Count(s => name.Evaluate(Span(name: s)) != true);
+        _out.WriteLine($"the linear-time engine alone lost {statements.Count(s => !name.RegexForTest.IsMatch(s))} of {statements.Length}");
+        Assert.Equal(0, lost);
+        Assert.True(name.AskedAgainForTest);
+
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ \"" + Pattern + "\" }"));
+        Assert.DoesNotContain(statements, s => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = s }))) != false);
+    }
+
+    /// <summary>
+    /// Asked once where one answer is enough: of an ordinary pattern, whose automaton stays far under
+    /// the cap whatever it reads, and of a value the clock cuts nothing from — a thousand characters —
+    /// whatever the pattern. A "no" asked twice on every long statement would double a scan's matching.
+    /// </summary>
+    [Fact]
+    public void An_answer_the_clock_could_not_cut_is_asked_once()
+    {
+        string[] statements = Statements(200, "");
+        foreach (string pattern in new[]
+                 {
+                     ".*checkout.*", ".*(timeout|refused|reset).*", "GET /api/.*", @".*\d{3}-\d{4}zz.*", ".*select.*from.*zz.*where.*",
+                     @".*order by \w+ (asc|desc).*zz", "(select|insert|update|delete) .* (from|into) (orders|customers|products|invoices)[^x]*zz.*",
+                 })
+        {
+            var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+            Assert.DoesNotContain(statements, s => node.Evaluate(Span(name: s)) != false);
+            Assert.False(node.AskedAgainForTest, $"{pattern} was asked again");
+        }
+
+        var capped = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*", negated: false);
+        foreach (string s in Statements(100, "")) Assert.Equal(false, capped.Evaluate(Span(name: s[..1_000])));
+        Assert.False(capped.AskedAgainForTest, "a value of a thousand characters was asked of twice");
+    }
+
     /// <summary>
     /// NOTHING ALLOCATED PER MATCH once the automata are warm: a name, a short text attribute, a
     /// number formatted on the stack, a value past the stack's 256 characters (a pooled buffer), and

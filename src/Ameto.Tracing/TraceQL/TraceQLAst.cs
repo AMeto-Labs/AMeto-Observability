@@ -599,16 +599,24 @@ public enum RegexTarget { Name, Service, Attribute }
 /// costly: measured, <c>(\w{0,99}){10}x</c> took 6 to 13 seconds on its first value, whatever the
 /// value's length, and <c>(.{0,30}){30}x</c> 3 to 5 — from a pattern of a dozen characters, on every
 /// query, since each query builds its own. Past the automaton's state cap a match walks every
-/// state at every character: <c>.*a.{0,800}b.*</c> took 57 ms on a 10 KB value and 0.7 s on a
-/// 100 KB one, per span. So a match that runs past <see cref="MatchTimeout"/> ends the query with a
-/// <see cref="TraceQLException"/> that names the pattern — not an unknown: a span answered unknown
-/// after its clock ran out would leave the next span to run it out again, and the query would
-/// still take all night. The clock stops the first-value build too (measured: 200 ms, not 13 s).
+/// state at every character: <c>.*a.{0,800}zz.*</c> takes 7 ms on a 10 KB value it does not match
+/// and 30 to 40 on a 50 KB one, per span, after a first match of 120 to 250 ms. So a match that runs
+/// past <see cref="MatchTimeout"/> ends the query with a <see cref="TraceQLException"/> that names
+/// the pattern — not an unknown: a span answered unknown after its clock ran out would leave the next
+/// span to run it out again, and the query would still take all night. The clock stops the first-value build too (measured: 200 ms, not 13 s).
 /// Ordinary patterns are thousands of times inside it: a scan of 100 KB costs a fraction of a
 /// millisecond.</para>
 ///
-/// <para><b>AND ONE ON THE QUERY</b>: a pattern inside its clock can still be slow — 57 ms a value is
-/// ten minutes over the ten thousand spans a page reads — so each match is also timed against its
+/// <para><b>AND A SECOND ENGINE WHERE THAT CLOCK CUTS AN ANSWER</b>. Past its state cap .NET 10's
+/// engine walks a value a thousand characters at a time when it has a clock to look at, and takes the
+/// end of the first thousand for the end of the value: "no match", whatever follows. A filter over
+/// statements longer than that lost spans under <c>=~</c> and found the same ones under <c>!~</c> —
+/// measured, <c>.*a.{0,100}zz.*</c> answered 282 of 300 statements wrong, all past the 18th. Such a
+/// "no" is asked again of the backtracking engine, under the same clock (<see cref="IsMatch"/>): the
+/// answer is right, or the query ends in words.</para>
+///
+/// <para><b>AND ONE ON THE QUERY</b>: a pattern inside its clock can still be slow — 7 ms a value is
+/// over a minute for the ten thousand spans a page reads — so each match is also timed against its
 /// query's <see cref="TraceQLMatchBudget"/>, <see cref="TraceQLMatchBudget.Limit"/> for all of them
 /// together, when an evaluator runs it (every query does).</para>
 ///
@@ -657,6 +665,28 @@ public sealed class RegexPredicate : SpanPredicate
     private readonly Regex   _regex;
     private readonly byte[]? _keyUtf8;
 
+    /// <summary>
+    /// The run of a value the engine walks between two looks at its clock once it is past its state
+    /// cap, in characters: a value no longer than this is walked whole.
+    /// </summary>
+    private const int ClockedRun = 1_000;
+
+    /// <summary>
+    /// What <see cref="_regex"/>'s matches may allocate with its automaton surely under the engine's
+    /// state cap — 125 000 nodes, each an object, so millions of bytes; measured, 50 MB when it is
+    /// reached. An ordinary pattern's matches allocate 2 to 110 KB in all.
+    /// </summary>
+    private const long SmallAutomatonBytes = 1 << 20;
+
+    /// <summary>
+    /// Held for a match of <see cref="_regex"/>, so that what it allocated is counted before another's
+    /// answer is judged by the count. Uncontended but for an alert rule, whose check and preview
+    /// may run one predicate at a time.
+    /// </summary>
+    private readonly Lock _counted = new();
+    private long   _automatonBytes;
+    private Regex? _backtracking;
+
     /// <exception cref="TraceQLException">The pattern is not one this TraceQL runs — and nothing else:
     /// the alerts parse a saved filter when a check first meets its rule's shape, keep it for the checks
     /// after (<c>AlertEvaluator.TraceQueryOf</c>), and catch only this.</exception>
@@ -679,6 +709,9 @@ public sealed class RegexPredicate : SpanPredicate
     /// <summary>Test hook: the expression the pattern became.</summary>
     internal Regex RegexForTest => _regex;
 
+    /// <summary>Test hook: whether an answer was asked of the second engine.</summary>
+    internal bool AskedAgainForTest => _backtracking is not null;
+
     /// <summary>
     /// The anchored, case-blind, linear-time expression of <paramref name="pattern"/>, or a
     /// <see cref="TraceQLException"/> saying why there is none.
@@ -699,7 +732,7 @@ public sealed class RegexPredicate : SpanPredicate
             throw new TraceQLException($"\"{pattern}\" is not a regular expression: {ex.Message}");
         }
 
-        try { return new Regex(@"\A(?:" + pattern + @")\z", Options, MatchTimeout); }
+        try { return new Regex(Anchored(pattern), Options, MatchTimeout); }
         catch (NotSupportedException ex)
         {
             throw new TraceQLException(
@@ -725,11 +758,39 @@ public sealed class RegexPredicate : SpanPredicate
         var  budget  = TraceQLMatchBudget.Current;
         long started = budget?.Started() ?? 0;
         bool answer;
-        try { answer = _regex.IsMatch(text) != Negated; }
+        try { answer = IsMatch(text) != Negated; }
         catch (RegexMatchTimeoutException) { throw TooSlow(text.Length); }
         budget?.Charge(started, this, text.Length);
         return answer;
     }
+
+    /// <summary>
+    /// Whether the pattern matches the whole of <paramref name="text"/>. "Yes" is always right; "no"
+    /// is, unless the engine had its state cap behind it and more than <see cref="ClockedRun"/>
+    /// characters before it — then it may have stopped short of the value's end. The engine does not
+    /// say that it is past the cap, but it cannot be before it has allocated
+    /// <see cref="SmallAutomatonBytes"/>, and an ordinary pattern never does: its answers are asked once.
+    ///
+    /// <para>THE SECOND ENGINE IS THE BACKTRACKING ONE, which reads the same patterns to the same
+    /// answers, needs no automaton, and looks at its clock however long the value. What it can be is
+    /// slow, and then the query ends as it does for any match past its clock.</para>
+    /// </summary>
+    private bool IsMatch(ReadOnlySpan<char> text)
+    {
+        lock (_counted)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            try
+            {
+                if (_regex.IsMatch(text)) return true;
+            }
+            finally { _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before; }
+            if (text.Length <= ClockedRun || _automatonBytes < SmallAutomatonBytes) return false;
+        }
+        return (_backtracking ??= new Regex(Anchored(Pattern), Options & ~RegexOptions.NonBacktracking, MatchTimeout)).IsMatch(text);
+    }
+
+    private static string Anchored(string pattern) => @"\A(?:" + pattern + @")\z";
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private TraceQLException TooSlow(int chars) => new(

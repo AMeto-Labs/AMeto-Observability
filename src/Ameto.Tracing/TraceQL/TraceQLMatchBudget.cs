@@ -9,9 +9,9 @@ namespace Ameto.Tracing.TraceQL;
 ///
 /// <para><b>Why, on top of <see cref="RegexPredicate.MatchTimeout"/>.</b> That clock bounds ONE match,
 /// and a pattern can stay inside it and still be slow: past the automaton's state cap,
-/// <c>.*a.{0,800}b.*</c> takes 57 ms on a 10 KB value. A page reads up to ten thousand spans
-/// (<c>limit × 10</c>), so one such query matched for ten minutes on a thread of the pool, and nothing
-/// stopped it — not even its client going away. What a query spends on its patterns is the sum of its
+/// <c>.*a.{0,800}zz.*</c> takes 7 ms on a 10 KB value it does not match. A page reads up to ten
+/// thousand spans (<c>limit × 10</c>), so one such query would match for over a minute on a thread of
+/// the pool, and nothing would stop it — not even its client going away. What a query spends on its patterns is the sum of its
 /// matches' times, so that is what is bounded.</para>
 ///
 /// <para><b>One per query, made by its <see cref="SpanPredicateEvaluator"/></b>, never kept with the
