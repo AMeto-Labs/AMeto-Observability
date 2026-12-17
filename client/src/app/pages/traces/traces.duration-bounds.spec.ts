@@ -79,6 +79,26 @@ describe('the Traces page\'s duration bounds', () => {
     expect(asked.at(-1)).toMatchObject({ minDurationMs: 0, maxDurationMs: 0.5 });
   });
 
+  // Enter in the name's field has always run the search; in these two it did nothing, and nothing
+  // said that the bound was not applied.
+  it('runs the search on Enter in either field, with the bound just typed', async () => {
+    for (const [placeholder, min, max] of [['Min ms', 250, undefined], ['Max ms', undefined, 250]] as const) {
+      const fixture = await boot();
+      const field = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
+      const before = asked.length;
+      field.value = '250';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new KeyboardEvent('keyup', { key: '0', bubbles: true }));
+      expect({ placeholder, asked: asked.length - before }).toEqual({ placeholder, asked: 0 });
+
+      field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      expect({ placeholder, asked: asked.length - before }).toEqual({ placeholder, asked: 1 });
+      const sent = asked.at(-1)!;
+      expect({ placeholder, sent: [sent.minDurationMs, sent.maxDurationMs] }).toEqual({ placeholder, sent: [min, max] });
+      TestBed.resetTestingModule();
+    }
+  });
+
   /**
    * A Min or Max ms off the page's address is the number it spells, or no bound. A blank one — `%20`,
    * and `+`, which an address reads as a space — used to read as 0, "at most 0 ms", and text as NaN,

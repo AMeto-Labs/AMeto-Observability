@@ -1407,9 +1407,12 @@ describe('Settings → AI / MCP', () => {
     expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal-backdrop$`))).toEqual([
       'align-items: flex-end; padding-top: var(--m-key-pad); padding-bottom: var(--m-key-edge)']);
     // No taller than the room; in a window lower than the least it is, all of it scrolls — the
-    // title's line and the key's are seen first, Done's row is at its end.
+    // title's line and the key's are seen first, Done's row is at its end — and the body holds
+    // the key's line there (below).
     expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal$`))).toEqual(['max-height: var(--m-key-room)', 'overflow-y: auto']);
-    expect(sheets).toMatch(/@media \(max-height: 134\.5px\) \{ \[_nghost-[\w-]+\] \.m-key-dialog \.modal \{ overflow-y: auto; \} \}/);
+    expect(sheets).toMatch(new RegExp(
+      `@media \\(max-height: 134\\.5px\\) \\{ ${host} \\.m-key-dialog \\.modal \\{ overflow-y: auto; \\} ` +
+      `${host} \\.m-key-dialog \\.modal__body \\{ min-height: 94px; \\} \\}`));
     // The title: broken anywhere, whole while there is room, and where there is not, scrolled
     // by whole lines of its own down to one — with no scroll bar to narrow it and wrap it anew.
     // What it leaves the rest is 117 px: the key's line and Done's row, with what stands round
@@ -1419,24 +1422,35 @@ describe('Settings → AI / MCP', () => {
     // the name under it — an animation run by the title's own scrolling. It is named in this
     // one rule, after other declarations: named first in a rule of its own inside an @supports,
     // it lost the framework's mark in the production build, the key frames kept theirs, and
-    // nothing faded. (The build also writes the mask a second time, under the name older
-    // browsers know it by.)
+    // nothing faded.
     const title = declared(new RegExp(`^${host} \\.m-key-dialog \\.modal__title$`));
     expect(title).toHaveLength(1);
-    const fade = 'linear-gradient(#000 calc(100% - 1lh), rgb(0 0 0 / calc(1 - 0.75 * var(--m-key-cut, 0))))';
     const marked = /; animation: ([\w-]*)m-key-title-cut linear both; /.exec(title[0])?.[1];
     expect(marked).toMatch(/^_ngcontent-[\w-]+_$/);
-    expect(title[0].replace(`animation: ${marked}m-key`, 'animation: m-key').replace(`-webkit-mask-image: ${fade}; `, '')).toBe(
+    expect(title[0].replace(`animation: ${marked}m-key`, 'animation: m-key')).toBe(
       'min-width: 0; overflow-wrap: anywhere; min-height: 1lh; ' +
       'max-height: round(down, calc(var(--m-key-room) - 117px), 1lh); ' +
       'overflow-y: auto; scrollbar-width: none; ' +
-      `animation: m-key-title-cut linear both; animation-timeline: scroll(self); mask-image: ${fade}`);
+      'animation: m-key-title-cut linear both; animation-timeline: scroll(self)');
     expect(sheets).toContain(`@keyframes ${marked}m-key-title-cut { 0%, 90% { --m-key-cut: 1; } 100% { --m-key-cut: 0; } }`);
     expect(sheets).not.toMatch(/@supports[^{]*\{[^{}]*\.m-key-dialog/);
     expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal__title::-webkit-scrollbar$`))).toEqual(['display: none']);
-    // The body does not scroll; its middle does, and gives way first — down to the key's line,
-    // which the body is never too low for: 94 px.
-    expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal__body$`))).toEqual(['gap: 0; min-height: 94px; overflow: hidden']);
+    // What fades the line is the dialog's own colour laid over it, at the foot of what is seen
+    // of the title and taking no room there — not a mask on the title, which cut the focus ring
+    // of a title that is a stop for Tab — and no further than half-way to that colour: past
+    // it the feet of the letters had less contrast than a text of this size is owed.
+    expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal__title::after$`))).toEqual([
+      'display: block; position: sticky; bottom: 0; height: 1lh; margin-top: -1lh; ' +
+      'background: linear-gradient(transparent, var(--bg-secondary)); ' +
+      'opacity: calc(0.5 * var(--m-key-cut, 0)); pointer-events: none; content: ""']);
+    expect(sheets).not.toMatch(/\.m-key-dialog[^{}]*\{[^{}]*mask/);
+    // The body does not scroll; its middle does, and gives way first. In a window the dialog
+    // fits, the least the body is is its padding and Done's row: the title's ceiling leaves it
+    // the key's line, and what the sums do not know of — borders drawn thicker at a page zoom
+    // below 100 % — the middle gives up, not Done's place. Lower than that the body holds the
+    // key's line, 94 px, and the dialog scrolls. The second rule is the later one: it has to be.
+    expect(declared(new RegExp(`^${host} \\.m-key-dialog \\.modal__body$`))).toEqual([
+      'gap: 0; min-height: 56px; overflow: hidden', 'min-height: 94px']);
     expect(declared(new RegExp(`^\\.m-key-scroll${own}$`))).toEqual([
       'display: flex; flex-direction: column; flex-shrink: 1; gap: var(--gap); min-height: 0; overflow-y: auto']);
     expect(declared(new RegExp(`^\\.m-key-scroll${own}::after$`))).toEqual(['flex: none; height: 4px; content: ""']);
@@ -1444,12 +1458,14 @@ describe('Settings → AI / MCP', () => {
     expect(declared(new RegExp(`^\\.m-key-dialog${own} \\.m-actions${own}$`))).toEqual([
       'flex-shrink: 0; align-items: center; min-height: 32px; margin-top: 0']);
 
-    // Three of those numbers — 94, 117 and 134.5 px — are sums of what other rules say: the
-    // dialog's own, the row of the key, a line of the title. A change to one of these has to be
-    // a change to the sums, and nothing else here would say so. (The theme's sizes are a part
-    // of them too, and are in no style sheet a test page has.)
+    // Those numbers — 56, 94, 117 and 134.5 px — are sums of what other rules say: the dialog's
+    // own, the row of the key, a line of the title. A change to one of these has to be a change
+    // to the sums, and nothing else here would say so. (The theme's sizes are a part of them
+    // too, and are in no style sheet a test page has.) The colour the title's last line fades
+    // to is the dialog's as well.
     const parts = (selector: RegExp): string[] => declared(selector).flatMap(rule => rule.split('; '));
-    expect(parts(new RegExp(`^\\.modal${own}$`))).toContain('border: 1px solid var(--border)');
+    expect(parts(new RegExp(`^\\.modal${own}$`))).toEqual(expect.arrayContaining([
+      'border: 1px solid var(--border)', 'background: var(--bg-secondary)']));
     expect(parts(new RegExp(`^\\.modal__header${own}$`))).toEqual(expect.arrayContaining([
       'padding: var(--gap) var(--section-pad)', 'border-bottom: 1px solid var(--border)']));
     expect(parts(new RegExp(`^\\.modal__title${own}$`))).toEqual(expect.arrayContaining([
@@ -1600,7 +1616,7 @@ describe('Settings → AI / MCP', () => {
 
     // The last key is taken down and the dialog goes. What stood behind its Done — a question
     // a tab still has open, a switch that saves on a click — is where the second click of a
-    // double click would land. For as long as Done would have been held, this takes it.
+    // double click would land. This takes it.
     button(f, 'Done', '.modal').click();
     await settle(f);
     expect(all(f, '.modal')).toEqual([]);
@@ -1611,9 +1627,62 @@ describe('Settings → AI / MCP', () => {
     // Last in the section, as the key dialog was: over whatever dialog a tab has open.
     expect(shield.nextElementSibling).toBeNull();
 
-    await vi.advanceTimersByTimeAsync(DONE_PAUSE_MS);
+    // For as long as a click may be the rest of a double click, which is longer than Done would
+    // have been held: a system set to a slow double click sends the second click 900 ms after
+    // the first, and with the shield gone at the end of the pause it fell on the page — on a
+    // profile's row, which it selected, or on the navigation.
+    await vi.advanceTimersByTimeAsync(900);
+    await settle(f);
+    expect(all(f, '.m-key-shield')).toEqual([shield]);
+    await vi.advanceTimersByTimeAsync(DOUBLE_CLICK_MS - 900);
     await settle(f);
     expect(all(f, '.m-key-shield')).toEqual([]);
+  });
+
+  it('a key that arrives while the page is still shielded is shown, with nothing over its dialog', async () => {
+    const f = await open('profiles');
+    const post = await createSupport(f);
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    all(f, '[role=row].pick')[0].click();
+    await settle(f);
+    const rotate = await rotateInCard(f);
+    post.flush({ profile: SUPPORT, key: 'the-new-key-shown-once' });
+    await lists(f, [PROFILES[0], SUPPORT], TOOLS);
+    expect(el(f, '.m-key-text').textContent).toBe('the-new-key-shown-once');
+
+    // The one key on screen is taken down, and the page is shielded for its second. (The
+    // question the rotation was asked by is still up behind: its answer is on the way.)
+    vi.useFakeTimers();
+    button(f, 'Done', '.modal').click();
+    await settle(f);
+    expect(all(f, 'app-modal.m-key-dialog .modal')).toEqual([]);
+    expect(all(f, '.m-key-shield')).toHaveLength(1);
+
+    // The rotated key arrives 800 ms later: Done's own pause is over, the shield's second is not.
+    // The shield is as high as the dialogs and later in the page — left there, it would lie
+    // over the new key's Done. The keys go with it: Enter on that Done is Done's.
+    await vi.advanceTimersByTimeAsync(800);
+    rotate.flush({ key: 'the-rotated-key' });
+    await vi.advanceTimersByTimeAsync(50);
+    await settle(f);
+    expect(el(f, '.m-key-text').textContent).toBe('the-rotated-key');
+    expect(all(f, '.m-key-shield')).toEqual([]);
+    const done = button(f, 'Done', '.modal');
+    expect(done.hasAttribute('aria-disabled')).toBe(false);
+    expect(done.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))).toBe(true);
+
+    // It is the last key in its turn: from its own Done the page is shielded for a whole second
+    // again, not for what was left of the one before.
+    done.click();
+    await settle(f);
+    await vi.advanceTimersByTimeAsync(900);
+    await settle(f);
+    expect(all(f, '.m-key-shield')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(DOUBLE_CLICK_MS - 900);
+    await settle(f);
+    expect(all(f, '.m-key-shield')).toEqual([]);
+    vi.useRealTimers();
+    await lists(f, [{ ...PROFILES[0], keyPreview: 'c0ffee00…' }, SUPPORT], TOOLS);
   });
 
   it('for that moment Enter and Space do not reach the page either, and a key held down never does', async () => {
@@ -1648,7 +1717,7 @@ describe('Settings → AI / MCP', () => {
     expect(heard.splice(0)).toEqual(['Tab', 'Escape']);
 
     // Past the moment a press is a press — and what a key held since before then repeats is not.
-    await vi.advanceTimersByTimeAsync(DONE_PAUSE_MS);
+    await vi.advanceTimersByTimeAsync(DOUBLE_CLICK_MS);
     await settle(f);
     expect(all(f, '.m-key-shield')).toEqual([]);
     expect([kept('Enter', true), kept('Enter', true)]).toEqual([true, true]);
@@ -1671,16 +1740,19 @@ describe('Settings → AI / MCP', () => {
     // One word draws the shield and stops the key. However long the shield is made to last, a
     // press is the page's again when a click is, and not a moment sooner: a shield that outlived
     // the keys' would let the second Enter through under it.
+    const taken = Date.now();
     button(f, 'Done', '.modal').click();
     await settle(f);
-    const seen: boolean[][] = [];
-    for (let at = 0; at <= 2 * DOUBLE_CLICK_MS; at += 50) {
-      seen.push([all(f, '.m-key-shield').length === 1, kept()]);
+    const seen: { at: number; shield: boolean; key: boolean }[] = [];
+    while (Date.now() - taken <= 2 * DOUBLE_CLICK_MS) {
+      seen.push({ at: Date.now() - taken, shield: all(f, '.m-key-shield').length === 1, key: kept() });
       await vi.advanceTimersByTimeAsync(50);
       await settle(f);
     }
-    expect(seen.filter(([shield, key]) => shield !== key)).toEqual([]);
-    expect([seen[0], seen[seen.length - 1]]).toEqual([[true, true], [false, false]]);
+    expect(seen.filter(s => s.shield !== s.key)).toEqual([]);
+    // That long: as a click may be the rest of a double click, not as Done is held.
+    expect(seen.filter(s => s.shield !== s.at < DOUBLE_CLICK_MS)).toEqual([]);
+    expect([seen[0].shield, seen[seen.length - 1].shield]).toEqual([true, false]);
   });
 
   it('Enter held down on the last Done does not go on to the page once the dialog has gone', async () => {
@@ -1698,7 +1770,7 @@ describe('Settings → AI / MCP', () => {
     // repeats a key sends the first repeat after the moment is over.
     button(f, 'Done', '.modal').click();
     await settle(f);
-    await vi.advanceTimersByTimeAsync(DONE_PAUSE_MS + 300);
+    await vi.advanceTimersByTimeAsync(DOUBLE_CLICK_MS);
     await settle(f);
     expect(all(f, '.m-key-shield')).toEqual([]);
     expect([kept(true), kept(true)]).toEqual([true, true]);

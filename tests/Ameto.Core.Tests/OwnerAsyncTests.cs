@@ -186,6 +186,100 @@ public sealed class OwnerAsyncTests
         Assert.True(seen.Caught && !seen.FinallyRan, $"caught {seen.Caught}, finally {seen.FinallyRan}");
     }
 
+    // ── A first suspension that fails leaves no box (#178) ───────────────────
+
+    /// <summary>What a method that goes on past a failed first suspension ran, in order.</summary>
+    private sealed class Steps
+    {
+        private readonly List<string> _ran = [];
+        public void Ran(string step) { lock (_ran) _ran.Add(step); }
+        public string[] All { get { lock (_ran) return [.. _ran]; } }
+    }
+
+    /// <summary>
+    /// #178, item 3. A first suspension can make its box and then fail to register. The method's catch goes on — in a
+    /// Release build in its own copy of the state machine — and its next suspension used to register that box: the method
+    /// was resumed at the await that had failed, and ran everything since again. Each step runs once now, and the task the
+    /// caller was handed completes. The same when the suspension after it fails that way too: that one is the first again,
+    /// and lets go of its own box. Each builder in turn. The seam leaves a copy in the box in a Debug build too.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_first_suspension_that_fails_after_its_box_was_made_does_not_run_the_method_twice(int failures)
+    {
+        await Check(failures, static (s, a, b, c) => GoesOnTask(s, a, b, c));
+        await Check(failures, static (s, a, b, c) => GoesOnTaskOfT(s, a, b, c));
+        await Check(failures, static (s, a, b, c) => GoesOnValueTaskOfT(s, a, b, c).AsTask());
+
+        static async Task Check(int failures, Func<Steps, Task, Task, Task, Task> method)
+        {
+            var first  = new TaskCompletionSource();
+            var second = new TaskCompletionSource();
+            var third  = new TaskCompletionSource();
+            int asked  = 0;
+            OwnerAsync.BoxThenFailForTest.Value =
+                t => t.Name.Contains("<GoesOn", StringComparison.Ordinal) && Interlocked.Increment(ref asked) <= failures;
+            var steps = new Steps();
+            Task run;
+            try { run = method(steps, first.Task, second.Task, third.Task); }
+            finally { OwnerAsync.BoxThenFailForTest.Value = null; }
+
+            // Suspended for good at the first await that did not fail. The task of one that did ends now: a box still
+            // holding that await's state would take it for done, and go on from there.
+            string[] before = failures == 1 ? ["start", "caught"] : ["start", "caught", "caught again", "before the third"];
+            Assert.Equal(before, steps.All);
+            Assert.False(run.IsCompleted);
+            first.SetResult();
+            second.SetResult();
+            third.SetResult();
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+            string[] after = failures == 1 ? ["after the second", "before the third", "end"] : ["end"];
+            Assert.Equal([.. before, .. after], steps.All);
+        }
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private static async Task GoesOnTask(Steps steps, Task first, Task second, Task third)
+    {
+        steps.Ran("start");
+        try { await first; steps.Ran("after the first"); }
+        catch (OutOfMemoryException) { steps.Ran("caught"); }
+        try { await second; steps.Ran("after the second"); }
+        catch (OutOfMemoryException) { steps.Ran("caught again"); }
+        steps.Ran("before the third");
+        await third;
+        steps.Ran("end");
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder<>))]
+    private static async Task<int> GoesOnTaskOfT(Steps steps, Task first, Task second, Task third)
+    {
+        steps.Ran("start");
+        try { await first; steps.Ran("after the first"); }
+        catch (OutOfMemoryException) { steps.Ran("caught"); }
+        try { await second; steps.Ran("after the second"); }
+        catch (OutOfMemoryException) { steps.Ran("caught again"); }
+        steps.Ran("before the third");
+        await third;
+        steps.Ran("end");
+        return 1;
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerValueTaskMethodBuilder<>))]
+    private static async ValueTask<int> GoesOnValueTaskOfT(Steps steps, Task first, Task second, Task third)
+    {
+        steps.Ran("start");
+        try { await first; steps.Ran("after the first"); }
+        catch (OutOfMemoryException) { steps.Ran("caught"); }
+        try { await second; steps.Ran("after the second"); }
+        catch (OutOfMemoryException) { steps.Ran("caught again"); }
+        steps.Ran("before the third");
+        await third;
+        steps.Ran("end");
+        return 1;
+    }
+
     private static readonly object Gate = new();
 
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]

@@ -1647,9 +1647,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
-    // Nor is a search the list refuses (D7): a minimum above the maximum, a bound above the longest a
-    // span can last — recorded, each would replay as an empty list, not as the refusal. Any other
-    // bound it refuses is one the query does not spell (below).
+    // Nor is a search the list refuses (D7). A status off the page's address that is none of the
+    // three the list reads, in any case: TraceQL took one it did not know for unset, and replayed
+    // another search. A minimum above the maximum, a bound above the longest a span can last:
+    // recorded, each would replay as an empty list, not as the refusal. Any other bound it refuses
+    // is one the query does not spell (below).
+    if (this.filterStatus && !/^(unset|ok|error)$/i.test(this.filterStatus.trim())) return '';
     const min = this.filterMinDurationMs, max = this.filterMaxDurationMs;
     if (min != null && max != null && min > max) return '';
     if ((min ?? 0) > LONGEST_SPAN_MS || (max ?? 0) > LONGEST_SPAN_MS) return '';

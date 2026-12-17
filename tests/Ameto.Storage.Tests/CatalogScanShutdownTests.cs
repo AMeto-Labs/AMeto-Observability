@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -661,30 +662,32 @@ public sealed class CatalogScanShutdownTests : IDisposable
     }
 
     /// <summary>
-    /// What CAN end the teardown at its wait for the scan is the wait's own registration running
-    /// out of memory — and it is let to. Caught there, the method went on with its later
-    /// finallys unrun until some await suspended and resumed (the owner builders' remarks): through
-    /// the writer fence and two lock statements, whose exits were among them while they were in the
-    /// teardown's own body (they are methods of their own now: <see cref="ShutdownLoopJoinTests"/>).
-    /// With nothing in the live tier no final flush came to put that right, the teardown reported the
-    /// store closed, and a write after it blocked for good where it should be answered. The failure
-    /// still ends the teardown there, as at the <c>CancelAsync</c> that begins it (#173's choice; see
-    /// the comment at the wait), and nothing is left locked.
+    /// The wait for the scan whose own registration runs out of memory does not end the teardown (#178). It did: it was
+    /// let to while going on meant passing the writer fence and two lock statements with their exits skipped, and those are
+    /// methods of their own now (<see cref="ShutdownLoopJoinTests"/>). Ended there, the engine was left half torn down —
+    /// the write path open, so a write after the teardown was TAKEN; the WAL and <c>counts.db</c> open; a second
+    /// <c>DisposeAsync</c> returning at once. The teardown polls for the scan instead, within the budget its waits share,
+    /// says so at Error, apart by whether the scan then ended, and goes on to its end.
     ///
-    /// <para>The seam fails the teardown's first later suspension on a configured task awaiter,
-    /// which is the wait for the scan. THE ENGINE IS LEFT HALF TORN DOWN — the teardown is claimed,
-    /// a second <c>DisposeAsync</c> returns at once — and what it still holds is closed here.</para>
+    /// <para>Nothing is written, so no final flush comes to resume the method. The seam fails the teardown's first later
+    /// suspension on a configured task awaiter, which is the wait for the scan; a callback on the shutdown token holds the
+    /// teardown's <c>CancelAsync</c> until the teardown has suspended on it, so that every wait after it is a later one.</para>
     /// </summary>
-    [Fact]
-    public async Task An_out_of_memory_at_the_wait_for_the_scan_ends_the_teardown_and_leaves_nothing_locked()
+    [Theory]
+    [InlineData(true)]    // the scan's call comes back 250 ms into the poll: a pause that can only give an engine that does not wait the time to return first
+    [InlineData(false)]   // it does not within the budget (1 s)
+    public async Task An_out_of_memory_at_the_wait_for_the_scan_is_polled_past_and_the_teardown_goes_on_to_its_end(bool comesBack)
     {
         var (dir, segments) = await StoreAsync(flushes: 2);
         string stuck = segments[1];
+        var log    = new CapturingLogger();
         var hold   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var engine = OpenHeld(dir, hold.Task, new CapturingLogger());
+        var engine = OpenHeld(dir, hold.Task, log);
+        if (!comesBack) engine._shutdownWaitBudget = TimeSpan.FromSeconds(1);
 
         var atFile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var release = new ManualResetEventSlim();
+        using var release   = new ManualResetEventSlim();
+        using var suspended = new ManualResetEventSlim();
         engine._beforeScanOpensSegment = file =>
         {
             if (!Same(file, stuck)) return;
@@ -692,45 +695,94 @@ public sealed class CatalogScanShutdownTests : IDisposable
             release.Wait(HangGuard);
         };
 
+        var polled = new List<string>();
+        int pauses = 0;
+        long polledUntil = 0, cancelled = 0;
+        engine._onPollPauseAtShutdownForTest = _ => Interlocked.Increment(ref pauses);
+        engine._onPollingAtShutdownForTest = (what, budgetEnds) =>
+        {
+            lock (polled) polled.Add(what);
+            polledUntil = budgetEnds;
+            if (comesBack) _ = Task.Delay(250).ContinueWith(_ => release.Set(), TaskScheduler.Default);
+            else while (Environment.TickCount64 < budgetEnds) Thread.Sleep(1);   // a poll on the shared budget then makes no pause
+        };
+
+        Task? dispose = null;
         try
         {
             hold.SetResult();
-            await atFile.Task.WaitAsync(HangGuard);   // nothing is written: no final flush would resume the method
+            await atFile.Task.WaitAsync(HangGuard);
 
+            engine.ShutdownTokenForTest.Register(() =>
+            {
+                suspended.Wait(HangGuard);
+                cancelled = Environment.TickCount64;
+                while (Environment.TickCount64 - cancelled < 50) Thread.Sleep(1);   // a budget the poll started for itself would end that much later
+            });
             int asked = 0;
+            static bool Teardown(Type stateMachine) => stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal);
+            OwnerAsync.FirstSuspensionFailsForTest.Value = stateMachine =>
+            {
+                if (Teardown(stateMachine)) suspended.Set();
+                return false;
+            };
             OwnerAsync.LaterSuspensionFailsForTest.Value = (stateMachine, awaiter) =>
-                stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)
+                Teardown(stateMachine)
                 && awaiter == typeof(ConfiguredTaskAwaitable.ConfiguredTaskAwaiter)
                 && Interlocked.Increment(ref asked) == 1;
-            Task dispose;
             try { dispose = engine.DisposeAsync().AsTask(); }
-            finally { OwnerAsync.LaterSuspensionFailsForTest.Value = null; }
+            finally
+            {
+                OwnerAsync.FirstSuspensionFailsForTest.Value = null;
+                OwnerAsync.LaterSuspensionFailsForTest.Value = null;
+            }
 
-            var failure = await Record.ExceptionAsync(() => dispose.WaitAsync(TeardownGuard));
-            Assert.Equal(1, Volatile.Read(ref asked));   // setup: the wait for the scan was a later suspension, and the seam failed it
-            Assert.IsType<OutOfMemoryException>(failure);
+            var scanEnded = dispose.ContinueWith(_ => engine.CatalogLoaded.IsCompleted, CancellationToken.None,
+                                                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            await dispose.WaitAsync(TeardownGuard);      // rethrows what the teardown threw: nothing, it goes on
+            Assert.True(Volatile.Read(ref asked) >= 1);  // setup: the wait for the scan was a later suspension, and the seam failed it
 
-            // Nothing is left locked: a write is ANSWERED, and a reader opens. (Answered how is not this
-            // fact's: today the write is taken, since a teardown that ended here never closed the write
-            // path — the engine is half torn down, as the summary says.)
+            // The scan was polled for: waited for, or left behind at the shared deadline and not a pause later. The shared
+            // deadline is the one the teardown set before it cancelled the scan.
+            lock (polled) Assert.Equal(new[] { "boot catalog scan" }, polled);
+            Assert.True(polledUntil <= cancelled + (long)engine._shutdownWaitBudget.TotalMilliseconds, "the poll was given a budget of its own");
+            Assert.Equal(comesBack, await scanEnded);
+            if (!comesBack) Assert.Equal(0, Volatile.Read(ref pauses));
+
+            // And the teardown went on to its end: the write path and the snapshots closed, nothing left locked or open.
+            Assert.Equal(QueryAvailability.Closed, engine.Availability);
             var write = Task.Run(() => engine.TryWrite(new LogEventHeader
             {
                 TimestampUtcTicks        = DateTime.UtcNow.Ticks,
                 Level                    = LogLevel.Information,
                 MessageTemplatePoolIndex = engine.TemplatePool.Intern("evt {n}"),
             }, Props(0)));
-            await write.WaitAsync(HangGuard);
-            await Task.Run(() => engine.OpenHotTierReader().Dispose()).WaitAsync(HangGuard);
+            Assert.False(await write.WaitAsync(HangGuard), "a write was taken after the teardown: it ended at its wait for the scan");
+            await Assert.ThrowsAsync<ObjectDisposedException>(
+                () => Task.Run(() => engine.OpenHotTierReader().Dispose()).WaitAsync(HangGuard));
+            Assert.True(IsDisposed(engine.LiveWalForTest!), "the live WAL is still open");
+            Assert.True(IsDisposed(engine.CountsStoreForTest!), "the counts store is still open");
+
+            var line = Assert.Single(log.Snapshot(), static l => l.Level == MsLogLevel.Error);
+            Assert.Contains("could not set up its wait for the boot catalog scan", line.Message, StringComparison.Ordinal);
+            Assert.Contains(comesBack ? "has ended since" : "had not ended after", line.Message, StringComparison.Ordinal);
         }
         finally
         {
-            release.Set();
-            try { await engine.DisposeAsync(); } catch { /* the teardown's own failure is the fact's, above */ }
-            await Task.WhenAny(engine.CatalogLoaded, Task.Delay(HangGuard));
-            engine.LiveWalForTest?.Dispose();
-            engine.CountsStoreForTest?.Dispose();
+            suspended.Set();
+            await LetGoAsync(release, dispose, engine);
+            if (!IsDisposed(engine.CountsStoreForTest!))
+            {
+                // A teardown that ended half way still holds these.
+                engine.LiveWalForTest?.Dispose();
+                engine.CountsStoreForTest?.Dispose();
+            }
         }
     }
+
+    /// <summary>Whether a write-ahead log or a counts store has been disposed: its own flag, which neither says out loud.</summary>
+    private static bool IsDisposed(object disposable) =>
+        (bool)disposable.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(disposable)!;
 
     // ── The budget ────────────────────────────────────────────────────────────
 
