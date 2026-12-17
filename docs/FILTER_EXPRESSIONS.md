@@ -339,7 +339,8 @@ concat(FirstName, ' ', LastName) = 'John Smith'
 
 ### `datePart(Property, 'part', offsetHours?)` (in comparisons)
 
-Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`.
+Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`. A value that is no instant, or one whose
+clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`.
 
 ```
 datePart(StartedAt, 'hour', 0) = 10
@@ -351,6 +352,24 @@ Returns time-of-day as ticks.
 
 ```
 timeOfDay(StartedAt, 0) > 0
+```
+
+### `toIsoString(Property, offsetHours?)` (in comparisons)
+
+An instant (text, or ticks) as ISO 8601, in UTC or at the offset.
+
+```
+toIsoString(StartedAt, 5) = '2026-06-05T15:00:00.0000000+05:00'
+```
+
+### `fromXml(Property, 'xpath')` (in comparisons)
+
+The first node the XPath finds in a property that holds an XML document, or the value the XPath computes. Elements may be
+nested 64 deep. A document nested further matches nothing, as one that is not well formed does. A DOCTYPE is passed over,
+and no entity it declares is expanded.
+
+```
+fromXml(Soap, '//code') = '200'
 ```
 
 ### `timeSpan(Property)` / `totalMilliseconds(Property)` (in comparisons)

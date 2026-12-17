@@ -74,13 +74,13 @@ public sealed class AnyStoredValueTests
     }
 
     /// <summary>
-    /// The events are in the log of a server that was killed. The next one replays them, flushes them, and merges their
-    /// segment with that of the same events sent again.
+    /// The events are in the log a server replays when it starts. It flushes them, and merges their segment with that of the
+    /// same events sent again.
     /// </summary>
     [Fact]
     public async Task Every_event_of_a_log_is_read_after_the_replay_the_flush_and_the_merge()
     {
-        using var host   = new HostOnAKilledServersLog();
+        using var host   = new HostWithALogToReplay();
         using var client = host.CreateClient();
         var engine = host.Services.GetRequiredService<StorageEngine>();
         await engine.CatalogLoaded;
@@ -100,8 +100,8 @@ public sealed class AnyStoredValueTests
     /// <summary>A month back, at noon: days of a merge's bucket that is closed, and not at its edge.</summary>
     private static readonly DateTimeOffset LongAgo = new(DateTime.UtcNow.Date.AddDays(-30).AddHours(12), TimeSpan.Zero);
 
-    /// <summary>A server whose data directory, before it starts, holds the log of one that ended with its events in nothing else.</summary>
-    private sealed class HostOnAKilledServersLog : AmetoWebAppFactory
+    /// <summary>A server whose data directory holds, before it starts, a log with the events and no segment.</summary>
+    private sealed class HostWithALogToReplay : AmetoWebAppFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
