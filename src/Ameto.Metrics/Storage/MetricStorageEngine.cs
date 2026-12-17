@@ -453,9 +453,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// out of the middle of its response. A query WAITING on it was worse:
     /// <see cref="ReaderWriterLockSlim.Dispose"/> throws
     /// <see cref="SynchronizationLockException"/> when a thread is waiting, nothing caught around
-    /// that line, and the <c>finally</c> completed <c>_disposeCompleted</c> anyway — so the other
-    /// two disposers returned believing the teardown had finished, with the fault still
-    /// propagating out of the first.</para>
+    /// that line, and the other two disposers were let go all the same: they returned believing
+    /// the teardown had finished, with the fault still propagating out of the first.</para>
     ///
     /// <para>So the lock is NOT disposed, for the same reason <see cref="_snapshotLock"/> is not:
     /// it is a process-lifetime singleton whose wait handles are finalizable, and a fence costs
@@ -573,14 +572,13 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     private int _disposed;
 
     /// <summary>
-    /// Completed once the teardown has actually finished. A later caller awaits this rather
+    /// The one teardown. A later caller waits for it to end rather
     /// than returning on the <see cref="_disposed"/> exchange: being idempotent means not
     /// tearing down twice, not telling the second caller that a teardown it never waited for
     /// is over. Three call sites dispose this engine at host shutdown, and a shutdown timeout
     /// turns that sequence into an overlap — see <see cref="DisposeAsync"/>.
     /// </summary>
-    private readonly TaskCompletionSource _disposeCompleted =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly SharedTeardown _teardown = new();
 
     /// <summary>
     /// 1 once the log is about to be unmapped. <see cref="Ingest"/> is gated on THIS and not
@@ -3996,7 +3994,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         if (seeded > 0) _logger.LogInformation("Seeded metric catalog with {Count} series from cold segments", seeded);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         // Idempotent: this engine is disposed more than once at host shutdown —
         // the DI container disposes the singleton IAsyncDisposable, and
@@ -4010,107 +4008,128 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         // of its own, so when the host's shutdown timeout elapses it stops waiting on
         // StopAsync and goes on to dispose the container — a second, CONCURRENT call, which
         // returned in microseconds and let the process exit on top of a running flush.
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        return _teardown.Run(ref _disposed, DisposeCoreAsync);
+    }
+
+    /// <summary>
+    /// The teardown. A wait of it that cannot be set up — out of memory, past the owner builder's tries — ends neither it
+    /// nor the waiting: what it waited for is polled for (<see cref="SharedTeardown.Poll"/>), and the log is closed only then.
+    /// From there on its finallys are skipped (<see cref="OwnerAsync"/>'s remarks), so the lock sections that
+    /// close the store are in a method of their own (<see cref="CloseAtShutdown"/>).
+    /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private async Task DisposeCoreAsync()
+    {
+        // First, so the pressure loop cannot start a sweep or schedule a flush against an
+        // engine that is on its way down. The registry's weak reference is a backstop for a
+        // registrant that was dropped without this; it is not the mechanism.
+        lock (_shedLock)
         {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
+            _shedRegistration?.Dispose();
+            _shedRegistration = null;
         }
 
-        try
+        _cts.Cancel();
+        Exception? notSetUp = null;
+        try { await Task.WhenAll(_flushTask, _rollupTask).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception ex) { notSetUp = ex; }
+        if (notSetUp is not null)
         {
-            // First, so the pressure loop cannot start a sweep or schedule a flush against an
-            // engine that is on its way down. The registry's weak reference is a backstop for a
-            // registrant that was dropped without this; it is not the mechanism.
-            lock (_shedLock)
-            {
-                _shedRegistration?.Dispose();
-                _shedRegistration = null;
-            }
-
-            _cts.Cancel();
-            try { await Task.WhenAll(_flushTask, _rollupTask); }
-            catch (OperationCanceledException) { }
-            // Everything below this line is the teardown itself — the ingest fence, the log's
-            // close, the locks — and a background loop that faulted must not be able to skip
-            // it. Catching only the cancellation let one exception out of the flush loop take
-            // the whole sequence with it, while the `finally` still completed _disposeCompleted:
-            // the host's other two disposers then returned believing the engine was down, with
-            // the log still mapped and the OTLP door still open. The line itself may not throw
-            // past this point either (#137).
-            catch (Exception ex)
-            {
-                try { _logger.LogError(ex, "Metric background loop faulted before shutdown"); }
-                catch (Exception) { /* the line is lost; the teardown is not */ }
-            }
-
-            // Threshold flushes are scheduled off the ingest path, so they are in neither loop
-            // and used to outlive shutdown entirely. Ingest keeps scheduling them throughout
-            // this — the engine is disposed by MetricStorageHostedService.StopAsync, hosted
-            // services stop in reverse registration order, and Kestrel can still be serving
-            // /otlp/v1/metrics for all of it — and ONE drain covers them, because _disposed
-            // was set above and a flush is registered before its body can run (see
-            // ScheduleThresholdFlush). For any flush: either this snapshot holds it and awaits
-            // it, or it was registered after the snapshot, hence after _disposed, and its body
-            // returns before reaching a lock, the log or the disk. There is no third case.
-            //
-            // StorageEngine.DisposeAsync drains twice for a reason that does not carry over:
-            // it FLUSHES between its two calls, and that flush can schedule more work. Two
-            // back-to-back calls would close only the window between them, which is empty.
-            await DrainThresholdFlushesAsync().ConfigureAwait(false);
-
-            // For threshold flushes this is now exact: one already running was awaited above,
-            // and one that registers from here on returns without touching anything.
-            //
-            // Shut the door on ingest, and wait for the callers already through it. Ingest is
-            // ungated for the whole shutdown up to this line, deliberately: the log is open
-            // until a few instructions below, so a point arriving during the final flush is
-            // still written and still replayed, and refusing it early would turn a point that
-            // survives into one that does not.
-            //
-            // What it must not do is keep accepting points once the log is gone. Ingest holds
-            // the snapshot lock shared across a WHOLE batch — an OTLP request — and taking it
-            // exclusively here is what makes "no Append is in flight" true rather than likely:
-            // ReaderWriterLockSlim.Dispose does NOT throw for a read lock held on another
-            // thread (it inspects the calling thread's counts and the global waiter counts),
-            // so without this fence the unmapping below happened underneath a live batch,
-            // every remaining Append hit `if (_disposed) return;` and the caller was told its
-            // points had landed. Measured at ~48 000 points per shutdown under load, silently.
-            _snapshotLock.EnterWriteLock();
-            try { Volatile.Write(ref _ingestClosed, 1); }
-            finally { _snapshotLock.ExitWriteLock(); }
-
-            // The log first: nothing durable depends on the locks, and disposing a
-            // ReaderWriterLockSlim throws if a thread happens to be WAITING on it, which must
-            // not be able to skip the unmap. After the loop's final flush, which commits it.
-            _wal.Dispose();
-            _cts.Dispose();
-
-            // The cold tier closes behind a FENCE, and the lock is not disposed — see the note
-            // on _coldClosed for what disposing it did to a query that was holding or waiting on
-            // it while Kestrel was still serving. Taken exclusively so that every reader is
-            // either already finished or has yet to start, and the ones yet to start answer
-            // empty.
-            _coldLock.EnterWriteLock();
-            try { Volatile.Write(ref _coldClosed, 1); }
-            finally { _coldLock.ExitWriteLock(); }
-
-            // _snapshotLock is deliberately NOT disposed. Its only two users are Ingest and
-            // FlushHotTierAsync; both are shut above, and the gate turns a late ingest away by
-            // itself, so disposal would buy nothing — while costing something real, because a
-            // reader released by the ExitWriteLock a few lines up is still counted as waiting
-            // until it wakes, and Dispose throws SynchronizationLockException on a waiter. Its
-            // wait handles are finalizable and this engine is a process-lifetime singleton.
+            SharedTeardown.Poll(_flushTask);
+            SharedTeardown.Poll(_rollupTask);
+            try { _logger.LogError(notSetUp, "Metric shutdown could not set up its wait for the background loops; they have ended since, and the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
-        finally { _disposeCompleted.TrySetResult(); }
+        // Everything below this line is the teardown itself — the ingest fence, the log's
+        // close, the locks — and a background loop that faulted must not be able to skip
+        // it. Catching only the cancellation let one exception out of the flush loop take
+        // the whole sequence with it, and the host's other two disposers returned all the same,
+        // believing the engine was down, with the log still mapped and the OTLP door still open.
+        // The line itself may not throw past this point either (#137).
+        if ((_flushTask.Exception ?? _rollupTask.Exception)?.InnerException is { } fault)
+        {
+            try { _logger.LogError(fault, "Metric background loop faulted before shutdown"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
+        }
+
+        // Threshold flushes are scheduled off the ingest path, so they are in neither loop
+        // and used to outlive shutdown entirely. Ingest keeps scheduling them throughout
+        // this — the engine is disposed by MetricStorageHostedService.StopAsync, hosted
+        // services stop in reverse registration order, and Kestrel can still be serving
+        // /otlp/v1/metrics for all of it — and ONE drain covers them, because _disposed
+        // was set above and a flush is registered before its body can run (see
+        // ScheduleThresholdFlush). For any flush: either this snapshot holds it and awaits
+        // it, or it was registered after the snapshot, hence after _disposed, and its body
+        // returns before reaching a lock, the log or the disk. There is no third case.
+        //
+        // StorageEngine.DisposeAsync drains twice for a reason that does not carry over:
+        // it FLUSHES between its two calls, and that flush can schedule more work. Two
+        // back-to-back calls would close only the window between them, which is empty.
+        Task drain = DrainThresholdFlushesAsync();
+        try { await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { SharedTeardown.Poll(drain); }
+
+        // For threshold flushes this is now exact: one already running was awaited above,
+        // and one that registers from here on returns without touching anything.
+        CloseAtShutdown();
+    }
+
+    /// <summary>The teardown's last step: ingest, the log and the cold tier, in that order.</summary>
+    private void CloseAtShutdown()
+    {
+        // Shut the door on ingest, and wait for the callers already through it. Ingest is
+        // ungated for the whole shutdown up to this line, deliberately: the log is open
+        // until a few instructions below, so a point arriving during the final flush is
+        // still written and still replayed, and refusing it early would turn a point that
+        // survives into one that does not.
+        //
+        // What it must not do is keep accepting points once the log is gone. Ingest holds
+        // the snapshot lock shared across a WHOLE batch — an OTLP request — and taking it
+        // exclusively here is what makes "no Append is in flight" true rather than likely:
+        // ReaderWriterLockSlim.Dispose does NOT throw for a read lock held on another
+        // thread (it inspects the calling thread's counts and the global waiter counts),
+        // so without this fence the unmapping below happened underneath a live batch,
+        // every remaining Append hit `if (_disposed) return;` and the caller was told its
+        // points had landed. Measured at ~48 000 points per shutdown under load, silently.
+        _snapshotLock.EnterWriteLock();
+        try { Volatile.Write(ref _ingestClosed, 1); }
+        finally { _snapshotLock.ExitWriteLock(); }
+
+        // The log first: nothing durable depends on the locks, and disposing a
+        // ReaderWriterLockSlim throws if a thread happens to be WAITING on it, which must
+        // not be able to skip the unmap. After the loop's final flush, which commits it.
+        _wal.Dispose();
+        _cts.Dispose();
+
+        // The cold tier closes behind a FENCE, and the lock is not disposed — see the note
+        // on _coldClosed for what disposing it did to a query that was holding or waiting on
+        // it while Kestrel was still serving. Taken exclusively so that every reader is
+        // either already finished or has yet to start, and the ones yet to start answer
+        // empty.
+        _coldLock.EnterWriteLock();
+        try { Volatile.Write(ref _coldClosed, 1); }
+        finally { _coldLock.ExitWriteLock(); }
+
+        // _snapshotLock is deliberately NOT disposed. Its only two users are Ingest and
+        // FlushHotTierAsync; both are shut above, and the gate turns a late ingest away by
+        // itself, so disposal would buy nothing — while costing something real, because a
+        // reader released by the ExitWriteLock a few lines up is still counted as waiting
+        // until it wakes, and Dispose throws SynchronizationLockException on a waiter. Its
+        // wait handles are finalizable and this engine is a process-lifetime singleton.
     }
 
     /// <summary>Awaits every threshold flush registered as of this call.</summary>
-    private async ValueTask DrainThresholdFlushesAsync()
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private async Task DrainThresholdFlushesAsync()
     {
         var pending = _inFlightFlushes.Keys.ToArray();
         if (pending.Length == 0) return;
         try { await Task.WhenAll(pending).ConfigureAwait(false); }
-        catch (Exception ex) { _logger.LogWarning(ex, "Metric threshold flush failed during shutdown"); }
+        catch (Exception ex)
+        {
+            foreach (var flush in pending) SharedTeardown.Poll(flush);   // the wait itself could not be set up: they run on
+            _logger.LogWarning(ex, "Metric threshold flush failed during shutdown");
+        }
     }
 
     // ── IRetentionTarget ──────────────────────────────────────────────────────
