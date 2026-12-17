@@ -5,15 +5,24 @@ namespace Ameto.Mcp.Tools;
 /// <summary>A tool as it is offered: its name, what it is for, and the JSON Schema of its arguments.</summary>
 public sealed record ToolDefinition(string Name, string Title, string Description, JsonElement InputSchema)
 {
+    /// <summary>The signal the tool reads: its store, its rules, its place in Settings.</summary>
+    public required McpSignals Signal { get; init; }
+
     /// <summary>True for a tool that takes a filter or a query the AI writes itself.</summary>
     public bool TakesFreeFilter { get; init; }
+
+    /// <summary>
+    /// True for a tool a new profile is given when the request names no tools — the one
+    /// definition both <c>McpStore.CreateProfile</c> and the client's new-profile form read. The
+    /// log tools only: the tools of another signal are switched on by an admin, by name.
+    /// </summary>
+    public bool DefaultOn { get; init; }
 }
 
 /// <summary>
-/// The log tools every installation has. Five, and deliberately not more: a model picks well
-/// among a handful of tools whose purposes do not overlap, and each of these is a step of one
-/// investigation — the shape of a window, the events, the numbers, one event up close, the
-/// vocabulary.
+/// The tools every installation has. Each signal's tools are a handful whose purposes do not
+/// overlap, and each of them is a step of one investigation — the shape of a window, the rows,
+/// the numbers, one row up close, the vocabulary: a model picks well among few.
 /// </summary>
 public static class BuiltInTools
 {
@@ -22,6 +31,11 @@ public static class BuiltInTools
     public const string Aggregate = "logs_aggregate";
     public const string Context   = "logs_context";
     public const string Fields    = "logs_fields";
+
+    public const string TracesOverview = "traces_overview";
+    public const string TracesSearch   = "traces_search";
+    public const string TracesGet      = "traces_get";
+    public const string TracesFields   = "traces_fields";
 
     private const string TimeProperties = """
         "from": { "type": "string", "description": "Start of the window: ISO-8601, or relative such as -15m, -2h, -1d. Default: one hour before 'to'." },
@@ -38,7 +52,8 @@ public static class BuiltInTools
                     {{TimeProperties}},
                     "service": { "type": "string", "description": "Only this service." }
                 } }
-                """)),
+                """))
+            { Signal = McpSignals.Logs, DefaultOn = true },
 
         new(Search, "Search log events",
             "Events matching a filter, grouped by message template: the template once, then a table of the properties that differ. " +
@@ -56,7 +71,7 @@ public static class BuiltInTools
                     "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it. An end of the window not passed is the one the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window. The other arguments are those of the call that handed it on: with another filter, service, levels or order it is refused." }
                 } }
                 """))
-            { TakesFreeFilter = true },
+            { Signal = McpSignals.Logs, DefaultOn = true, TakesFreeFilter = true },
 
         new(Aggregate, "Count and group log events",
             "Answers with a table instead of events: select count(*) where @l = 'Error' group by @service. " +
@@ -70,7 +85,7 @@ public static class BuiltInTools
                     {{TimeProperties}}
                 } }
                 """))
-            { TakesFreeFilter = true },
+            { Signal = McpSignals.Logs, DefaultOn = true, TakesFreeFilter = true },
 
         new(Context, "One event and what surrounds it",
             "One event in full — every property, the whole exception with its stack trace — and the events of the same service " +
@@ -82,7 +97,8 @@ public static class BuiltInTools
                     "after": { "type": "integer", "minimum": 0, "description": "Events of the same service after it. Default 5." },
                     "trace": { "type": "boolean", "description": "Also list the events of the same trace. Default true." }
                 } }
-                """)),
+                """))
+            { Signal = McpSignals.Logs, DefaultOn = true },
 
         new(Fields, "Properties a service logs",
             "The properties found in recent events, each with how often it occurs, its type, sample values, and whether it is hidden " +
@@ -92,7 +108,62 @@ public static class BuiltInTools
                     "service": { "type": "string", "description": "Only this service." },
                     {{TimeProperties}}
                 } }
-                """)),
+                """))
+            { Signal = McpSignals.Logs, DefaultOn = true },
+
+        new(TracesOverview, "Trace overview",
+            "The shape of a time window before reading any trace: per service, spans, errors, the error rate and the p50, p95 and p99 " +
+            "of span durations; the calls between services, with their errors and p95. Start here.",
+            Schema($$"""
+                { "type": "object", "properties": {
+                    {{TimeProperties}},
+                    "service": { "type": "string", "description": "Only this service." }
+                } }
+                """))
+            { Signal = McpSignals.Traces },
+
+        new(TracesSearch, "Search traces",
+            "Traces with at least one span matching a TraceQL filter, newest first. Each trace is one row, made of all its spans in the window " +
+            "that match, as its read by id returned them (a note names a row whose read is known to have left out a span the search met): " +
+            "its 'ref' for traces_get, the start, service, name and duration of its root span (or of its earliest matching span " +
+            "when the root does not match), its status, how many spans matched, and their services. " +
+            "Filter examples: { status = error }, { .http.route = \"/pay\" && duration > 500ms }, { service = \"api\" && name = \"GET /users\" }. " +
+            "Values replaced by tokens (h:…) can be filtered on by the token with = or !=. " +
+            "The answer is cut to a budget: when it says 'more', call again with the same arguments and the cursor it gives.",
+            Schema($$"""
+                { "type": "object", "properties": {
+                    "filter": { "type": "string", "description": "A TraceQL span filter in braces, e.g. { status = error && .db.system = \"postgresql\" }. Empty: every span." },
+                    {{TimeProperties}},
+                    "service": { "type": "string", "description": "Only spans of this service." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Most traces to return. Default 20." },
+                    "cursor": { "type": "string", "description": "The cursor from the previous answer, to continue after it, with the same filter and service. An end of the window not passed is the one the cursor was handed on in; from and to passed with it are taken relative to when the search began, so the same ones read the same window." }
+                } }
+                """))
+            { Signal = McpSignals.Traces, TakesFreeFilter = true },
+
+        new(TracesGet, "One trace as a tree of spans",
+            "The spans of one trace as a tree: offset from the trace's start, duration, service, kind, name, status and span id, " +
+            "indented by depth. Attributes are shown for the root, for the spans with an error and then as the budget allows. " +
+            "Takes the 'ref' of a traces_search row, or a trace id from a log event's @tr; 'span' shows one span with every attribute.",
+            Schema("""
+                { "type": "object", "required": ["trace"], "properties": {
+                    "trace": { "type": "string", "description": "The trace id: 32 hex digits, as a traces_search row or a log event's @tr gave it." },
+                    "span": { "type": "string", "description": "One span of the trace, by its id (16 hex digits): that span with every attribute." },
+                    "attributes": { "type": "string", "enum": ["auto", "all", "none"], "description": "auto: the root's, the failed spans' and then as the budget allows. Default auto." }
+                } }
+                """))
+            { Signal = McpSignals.Traces },
+
+        new(TracesFields, "Attributes spans carry",
+            "The attribute keys found in recent spans, each with how often it occurs, its type, sample values, and whether it is hidden " +
+            "(a hidden attribute can only be tested with = or != in a filter). Ends with a short reference of the TraceQL syntax.",
+            Schema($$"""
+                { "type": "object", "properties": {
+                    "service": { "type": "string", "description": "Only this service." },
+                    {{TimeProperties}}
+                } }
+                """))
+            { Signal = McpSignals.Traces },
     ];
 
     /// <summary>What a client is told about the server as a whole, once, before it uses any tool.</summary>
@@ -129,6 +200,48 @@ public static class BuiltInTools
           aggregation  select count(*) where @l = 'Error' group by @service limit 20   (logs_aggregate)
           strings are in single quotes; a quote inside one is doubled: 'can''t'
         """;
+
+    /// <summary>What a client is told about the trace tools, after <see cref="Instructions"/>, when it is offered one of them.</summary>
+    public const string TraceInstructions =
+        """
+        Ameto trace tools. A trace is the spans of one request across services. A span has a service, a name, a kind (server, client, producer, consumer, internal), a start, a duration, a status (ok, error, unset) and attributes such as http.route or db.system.
+
+        Workflow: traces_overview for the services, their latency and errors and the calls between them; traces_search to find traces with a TraceQL filter; traces_get for one trace as a tree of spans; traces_fields for the attributes spans carry. A log event's @tr is a trace id traces_get takes.
+
+        Filters use TraceQL in braces, and one span must meet the whole filter: { status = error }, { .http.route = "/pay" && duration > 500ms }, { service = "checkout" && .http.response.status_code >= 500 }, { kind = server && .db.system != nil }. An attribute is written with a leading dot and no span. or resource. prefix; strings are in double quotes and compared ignoring case. =~ and !~ take a regular expression that must match the whole value, also ignoring case: { name =~ "GET /orders/.*" }; there is no other substring match.
+
+        Hidden values: a hidden attribute or span name shows a token such as h:91c0e2aa5d17; one value has the same token wherever it is hidden the same way, in logs too. To find spans with that value, the token stands, in quotes, as the value of = or != — only with an attribute that hides the value wherever it is read: one traces_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked attribute it was found in. Example: { .user.id = "h:91c0e2aa5d17" }. A hidden attribute takes = and != only: no order, no pattern. Do not try to work out the value behind a token.
+
+        Answers are cut to a budget. When traces_search ends with 'more', call again with the same arguments and the cursor it gives.
+        """;
+
+    /// <summary>The filter reference <c>traces_fields</c> ends with.</summary>
+    public const string TraceQLReference =
+        """
+        TraceQL syntax (traces_search)
+          braces       { ... } around the filter; one span must meet all of it, and its trace is the result
+          attributes   .http.route = "/pay"   .http.response.status_code >= 500   .retry.count > 2   (a leading dot; no span. or resource. prefix)
+          intrinsics   duration > 500ms   status = error   service = "checkout"   name = "GET /pay"   kind = server
+          compare      =  !=  >  >=  <  <=
+          patterns     name =~ "GET /orders/.*"   .db.statement !~ "select .*"   (a regular expression on the whole value, ignoring case, on a name, a service or an attribute; a quoted string with none of \.*+?|()[]{}^$ is compared as = and != compare)
+          logic        &&  ||  !( )
+          presence     .tenant = nil (absent)   .tenant != nil (present)
+          roots        nestedSetParent < 0 (a trace's root span)   nestedSetParent >= 0 (any other); only for a profile that sees every service
+          values       strings "in double quotes", compared ignoring case; numbers 42, 1.5, -3; durations 150us, 200ms, 1.5s, 2m, 1h
+          status       error  ok  unset            kind   server  client  producer  consumer  internal
+          hidden       an attribute marked "= only" takes = and !=, no order and no pattern; so does "= only, no token", shown as stored in some services, but not with a token
+          tokens       a token (h:…) stands only, in quotes, as the value of = or != with an attribute marked "= only", or the span name when it is hidden; never in a pattern
+          too slow     a pattern that runs too long stops the search, and the answer names it: write it without a counted repetition after .* or inside another one
+        """;
+
+    /// <summary>
+    /// The server's instructions for a profile offered tools of <paramref name="offered"/>: the
+    /// part of each signal it has a tool of, and no word of one it has none of.
+    /// </summary>
+    public static string InstructionsFor(McpSignals offered) =>
+        (offered & McpSignals.Traces) == 0 ? Instructions
+        : (offered & McpSignals.Logs) == 0 ? TraceInstructions
+        : string.Concat(Instructions, "\n\n", TraceInstructions);
 
     public static ToolDefinition? Find(string name)
     {

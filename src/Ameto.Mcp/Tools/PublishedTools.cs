@@ -224,7 +224,10 @@ internal static partial class PublishedToolBinder
     {
         if (!ToolName().IsMatch(tool.Name))
             return ("A tool name is 3 to 64 characters: lowercase letters, digits and underscores, starting with a letter.", "name");
-        if (BuiltInTools.Find(tool.Name) is not null)
+        // A tool saved before a later build gave its name to a built-in tool keeps the name, and is
+        // saved again under it (McpToolHost.PublishedUnder); no tool takes such a name anew.
+        if (BuiltInTools.Find(tool.Name) is not null
+            && !others.Any(o => o.Id == tool.Id && o.Name.Equals(tool.Name, StringComparison.Ordinal)))
             return ($"'{tool.Name}' is the name of a built-in tool.", "name");
         if (others.Any(o => o.Id != tool.Id && o.Name.Equals(tool.Name, StringComparison.Ordinal)))
             return ($"There is already a tool named '{tool.Name}'.", "name");

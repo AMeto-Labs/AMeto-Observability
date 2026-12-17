@@ -2,7 +2,7 @@
   <div class="m-main">
     <app-section title="AI profiles">
       <div class="m-row between">
-        <span class="m-sub">A profile is a key plus what that key may do: tools, services, masking and limits.</span>
+        <span class="m-sub">A profile is a key plus what that key may do with logs, traces and metrics: tools, services, masking and limits.</span>
         <button type="button" class="btn primary m-fixed" (click)="startNew()">
           <lucide-icon name="plus" [size]="13" />
           New profile
@@ -33,7 +33,10 @@
               <span class="m-hint m-el">{{ r.note }}</span>
             </span>
             <span class="m-cd m-mut" role="cell">{{ r.profile.keyPreview }}</span>
-            <span class="m-mut m-el" role="cell">{{ r.tools }}</span>
+            <span class="m-two-lines" role="cell">
+              <span class="m-mut m-el">{{ r.tools }}</span>
+              @if (r.published) { <span class="m-hint m-el">{{ r.published }}</span> }
+            </span>
             <span role="cell"><span class="m-pill">{{ r.masking }}</span></span>
             <span class="m-mut" role="cell">{{ r.last }}</span>
           </div>
@@ -41,6 +44,21 @@
           <div class="m-empty">No profiles yet. Without one the endpoint answers nobody: create a profile and give its key to a client.</div>
         }
       </div>
+
+      <div class="m-callout">
+        <lucide-icon name="info" [size]="12" />
+        <span>A new profile starts with the five log tools; trace and metric tools are switched on in it. A profile created before them keeps the tools it had — the log tools.</span>
+      </div>
+      @for (s of sharedNames(); track s.id) {
+        <div class="m-callout">
+          <lucide-icon name="info" [size]="12" />
+          @if (s.published) {
+            <span>{{ s.name }} under Published is a log query saved before the built-in tool took that name. A profile it is switched on in is offered it under that name, in place of the built-in {{ s.name }}; any other profile is offered the built-in one where it has that switched on.</span>
+          } @else {
+            <span>{{ s.name }} under Published is a draft of a log query saved before the built-in tool took that name. A draft is offered to no profile: a profile it is switched on in is still offered the built-in {{ s.name }} where it has that switched on.</span>
+          }
+        </div>
+      }
     </app-section>
   </div>
 
@@ -52,37 +70,38 @@
           <span class="m-hint m-fixed">{{ created() }}</span>
         </div>
 
-        <label class="m-fld">
-          <span class="m-lbl">Name</span>
-          <input class="field-input" placeholder="Payments team" maxlength="100"
-                 [class.invalid]="invalid().name"
-                 [attr.aria-invalid]="invalid().name || null" [attr.aria-describedby]="describes('name')"
-                 [ngModel]="form().name" (ngModelChange)="patch({ name: $event })" />
-        </label>
+        <div class="names">
+          <label class="m-fld">
+            <span class="m-lbl">Name</span>
+            <input class="field-input" placeholder="Payments team" maxlength="100"
+                   [class.invalid]="invalid().name"
+                   [attr.aria-invalid]="invalid().name || null" [attr.aria-describedby]="describes('name')"
+                   [ngModel]="form().name" (ngModelChange)="patch({ name: $event })" />
+          </label>
 
-        <label class="m-fld">
-          <span class="m-lbl">Description</span>
-          <input class="field-input" placeholder="Who or what uses this key?"
-                 [ngModel]="form().description" (ngModelChange)="patch({ description: $event })" />
-        </label>
+          <label class="m-fld">
+            <span class="m-lbl">Description</span>
+            <input class="field-input" placeholder="Who or what uses this key?"
+                   [ngModel]="form().description" (ngModelChange)="patch({ description: $event })" />
+          </label>
+        </div>
 
         @if (!isNew()) {
           <div class="m-fld">
             <span class="m-lbl">Key</span>
             <div class="m-row">
-              <span class="m-inp m-cd m-mut m-grow">{{ selected()?.keyPreview }}</span>
+              <span class="m-inp m-cd m-mut m-grow" title="Shown in full only once, when created or rotated.">{{ selected()?.keyPreview }}</span>
               <button type="button" class="btn" (click)="confirming.set('rotate')">
                 <lucide-icon name="refresh-cw" [size]="13" />
                 Rotate
               </button>
             </div>
-            <span class="m-hint">Shown in full only once, when created or rotated.</span>
           </div>
         }
 
         <div class="m-fld">
-          <span class="m-lbl">Tools</span>
-          <div>
+          <div class="m-row between">
+            <span class="m-lbl">Tools</span>
             <div class="m-seg" role="group" aria-label="Tools">
               <button type="button" [attr.aria-pressed]="form().toolsMode === 'builtInAndPublished'"
                       (click)="patch({ toolsMode: 'builtInAndPublished' })">Built-in and published</button>
@@ -90,17 +109,41 @@
                       (click)="patch({ toolsMode: 'publishedOnly' })">Published only</button>
             </div>
           </div>
-          <div class="tool-grid">
-            @for (t of toolSwitches(); track t.key) {
-              <span class="m-row tight" [class.blocked]="t.blocked" [attr.title]="t.blocked">
-                <button type="button" class="m-sw" role="switch"
-                        [attr.aria-checked]="t.on && !t.blocked" [attr.aria-label]="t.name"
-                        [disabled]="!!t.blocked" (click)="toggleTool(t)"></button>
-                <span class="m-cd m-el">{{ t.name }}</span>
-                @if (t.draft) { <span class="m-hint m-fixed">draft</span> }
-              </span>
-            }
-          </div>
+          @for (g of toolGroups(); track g.id) {
+            <div class="group" role="group" [attr.aria-label]="g.label + ' tools'">
+              <div class="m-row between">
+                <span class="m-row tight m-grow">
+                  <button type="button" class="m-sw" role="switch"
+                          [attr.aria-checked]="g.on" [attr.aria-label]="g.label + ' tools'"
+                          [disabled]="!g.usable" (click)="toggleGroup(g)"></button>
+                  <span class="group-name">{{ g.label }}</span>
+                  @if (g.later) { <span class="m-sig" [attr.title]="laterNote">later</span> }
+                  <span class="m-hint m-el">{{ g.hint }}</span>
+                </span>
+                <span class="m-pill m-fixed">{{ g.count }}</span>
+              </div>
+              <div class="tool-grid" [class.wide]="g.wide">
+                @for (t of g.switches; track t.key) {
+                  <span class="m-row tight" [class.blocked]="t.blocked" [class.later]="t.later && !g.later" [attr.title]="t.blocked">
+                    <button type="button" class="m-sw" role="switch"
+                            [attr.aria-checked]="t.on" [attr.aria-label]="t.label"
+                            [attr.aria-describedby]="t.blocked ? t.whyId : null"
+                            [disabled]="!!t.blocked" (click)="toggleTool(t)"></button>
+                    <span class="m-cd m-el">{{ t.name }}</span>
+                    @if (t.blocked) { <span class="why" [id]="t.whyId">{{ t.blocked }}</span> }
+                    @if (t.later && !g.later) { <span class="m-sig">later</span> }
+                    @if (t.draft) { <span class="m-hint m-fixed">draft</span> }
+                    @if (t.sharesName) {
+                      <span class="shared" role="img" aria-label="Holds the name of a built-in tool"
+                            [attr.title]="'Saved before the built-in tool took the name: a profile it is switched on in is offered it in place of the built-in ' + t.name + '.'">
+                        <lucide-icon name="info" [size]="12" />
+                      </span>
+                    }
+                  </span>
+                }
+              </div>
+            </div>
+          }
         </div>
 
         <div class="m-fld">
@@ -129,26 +172,26 @@
               </button>
             </span>
           </div>
-          <span class="m-hint">Events of other services are neither returned nor counted.</span>
+          <span class="m-hint">Other services' events, spans and series are neither returned nor counted.</span>
         </div>
 
         <div class="m-fld">
           <span class="m-lbl">Masking</span>
-          <div>
+          <div class="m-row">
             <div class="m-seg" role="group" aria-label="Masking">
               <button type="button" [attr.aria-pressed]="form().maskingMode === 'standard'"
                       (click)="patch({ maskingMode: 'standard' })">Standard</button>
               <button type="button" [attr.aria-pressed]="form().maskingMode === 'strict'"
                       (click)="patch({ maskingMode: 'strict' })">Strict</button>
             </div>
+            <span class="m-hint">One mode for all signals; which rule applies to which signal is set on Masking.</span>
           </div>
-          <span class="m-hint">Standard hashes the listed fields and what detectors find. Strict hashes everything except allowed fields.</span>
         </div>
 
         <div class="m-row between">
           <span class="m-two-lines">
             <span class="m-lbl">Free-form filters</span>
-            <span class="m-hint">Off: the AI can only call published tools with their parameters.</span>
+            <span class="m-hint">{{ freeFilterNote() }}</span>
           </span>
           <button type="button" class="m-sw" role="switch" aria-label="Free-form filters"
                   [attr.aria-checked]="form().freeFilters" (click)="patch({ freeFilters: !form().freeFilters })"></button>
@@ -156,7 +199,7 @@
 
         <div class="limits">
           <label class="m-fld">
-            <span class="m-lbl">Events per call</span>
+            <span class="m-lbl">Rows per call</span>
             <input class="field-input" type="number" min="1" max="5000"
                    [class.invalid]="invalid().maxEvents"
                    [attr.aria-invalid]="invalid().maxEvents || null" [attr.aria-describedby]="describes('maxEvents')"

@@ -328,7 +328,9 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
 
         var list = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools");
-        Assert.Equal(5, list.GetProperty("builtIn").GetArrayLength());
+        // The five log tools, then the four trace tools.
+        Assert.Equal(["logs_overview", "logs_search", "logs_aggregate", "logs_context", "logs_fields", .. McpTraceTesting.TraceTools],
+                     list.GetProperty("builtIn").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!));
         var mine = list.GetProperty("published").EnumerateArray().Single(t => t.GetProperty("id").GetString() == id);
         Assert.Equal(renamed, mine.GetProperty("name").GetString());
         Assert.Equal("oldest", mine.GetProperty("order").GetString());
@@ -339,6 +341,185 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
         using var gone = await admin.DeleteAsync($"/api/mcp/tools/{id}");
         Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+    }
+
+    [Fact]
+    public async Task AToolSavedUnderANameABuiltInToolTookLater_IsTheOneItsProfilesAreOfferedAndRun()
+    {
+        // A tool saved before the trace tools were built in may hold one of their names: no check
+        // stopped it then. It stays its profiles' tool under that name — their list holds the name
+        // once, and a call runs the tool the list showed. A profile it is not granted to is offered
+        // the built-in tool.
+        var admin = await _host.AdminAsync();
+        string service = McpTesting.NewService();
+        var (granted, grantedKey) = await McpTraceTesting.ProfileAsync(admin, "granted the older tool", [service]);
+        var (other, otherKey)     = await McpTraceTesting.ProfileAsync(admin, "the built-in one", [service]);
+        var store = _host.Services.GetRequiredService<McpStore>();
+        var usedBefore = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+        var older = store.SaveTool(new McpPublishedTool
+        {
+            Id          = Guid.NewGuid().ToString("N"),
+            Name        = "traces_search",
+            Description = "Checkout errors, saved before the trace tools were built in.",
+            Filter      = $"@service = '{service}' and @l = 'Error'",
+            Published   = true,
+            Profiles    = [granted],
+            CreatedBy   = "test",
+            CreatedAt   = DateTimeOffset.UtcNow,
+        });
+        try
+        {
+            await using (var client = await McpTesting.ConnectAsync(_host, grantedKey))
+            {
+                var tools = await client.ListToolsAsync();
+                Assert.Equal(older.Description, Assert.Single(tools, static t => t.Name == "traces_search").Description);
+                Assert.Contains(tools, static t => t.Name == "traces_get");
+                var (answer, error) = await McpTesting.CallAsync(client, "traces_search", Args());
+                Assert.False(error, answer);
+            }
+            await using (var client = await McpTesting.ConnectAsync(_host, otherKey))
+            {
+                Assert.NotEqual(older.Description, Assert.Single(await client.ListToolsAsync(), static t => t.Name == "traces_search").Description);
+                var (answer, error) = await McpTesting.CallAsync(client, "traces_search", Args());
+                Assert.False(error, answer);
+            }
+
+            // Settings' list of a profile's tools tells them apart by the tool offered, not by its name.
+            async Task<bool> OffersTheBuiltInOne(string profile) =>
+                Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/profiles/{profile}/tools")).GetProperty("tools").EnumerateArray(),
+                              static t => t.GetProperty("name").GetString() == "traces_search").GetProperty("builtIn").GetBoolean();
+            Assert.False(await OffersTheBuiltInOne(granted));
+            Assert.True(await OffersTheBuiltInOne(other));
+
+            // Each call is recorded as the tool it ran — the saved log filter, and the trace search —
+            // and the record tells the two apart by the tool, not by the name they share.
+            async Task<List<JsonElement>> CallsOf(string profile) =>
+                [.. (await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profile}")).GetProperty("calls").EnumerateArray()];
+            var ofGranted = Assert.Single(await CallsOf(granted));
+            Assert.Equal("logs", ofGranted.GetProperty("signal").GetString());
+            Assert.Equal(older.Id, ofGranted.GetProperty("toolId").GetString());
+            Assert.False(ofGranted.GetProperty("builtIn").GetBoolean());
+            var ofOther = Assert.Single(await CallsOf(other));
+            Assert.Equal("traces", ofOther.GetProperty("signal").GetString());
+            Assert.Equal(JsonValueKind.Null, ofOther.GetProperty("toolId").ValueKind);
+            Assert.True(ofOther.GetProperty("builtIn").GetBoolean());
+
+            // The usage counts them apart as well: the published tool by its id, the built-in one by
+            // its name — and by the name alone, as the list of tools has read it, both together.
+            static long Used(JsonElement usage, string group, string key) =>
+                usage.GetProperty(group).TryGetProperty(key, out var count) ? count.GetInt64() : 0;
+            var used = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+            Assert.Equal(1, Used(used, "published", older.Id));
+            Assert.Equal(1, Used(used, "builtIn", "traces_search") - Used(usedBefore, "builtIn", "traces_search"));
+            Assert.Equal(2, Used(used, "calls", "traces_search") - Used(usedBefore, "calls", "traces_search"));
+
+            // A record an earlier build wrote names no tool, and is read by its name, as that build
+            // read it: the published tool's, which held the name before any built-in tool did.
+            _host.Services.GetRequiredService<McpAudit>().Record(
+                store.Current.FindProfile(granted)!, "traces_search", "{}", new ToolResult { Text = "" }, TimeSpan.Zero, client: null);
+            var legacy = (await CallsOf(granted))[0];
+            Assert.Equal(JsonValueKind.Null, legacy.GetProperty("toolId").ValueKind);
+            Assert.Equal(JsonValueKind.Null, legacy.GetProperty("builtIn").ValueKind);
+            var usedLater = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+            Assert.Equal(2, Used(usedLater, "published", older.Id));
+            Assert.Equal(Used(used, "builtIn", "traces_search"), Used(usedLater, "builtIn", "traces_search"));
+
+            // Settings marks it, and it is saved again under its name; no tool takes such a name anew.
+            var listed = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools")).GetProperty("published").EnumerateArray()
+                                                                                      .Single(t => t.GetProperty("id").GetString() == older.Id);
+            Assert.True(listed.GetProperty("sharesBuiltInName").GetBoolean());
+            using (var kept = await admin.PutAsJsonAsync($"/api/mcp/tools/{older.Id}", new
+            {
+                name = "traces_search", description = "Checkout errors.", filter = $"@service = '{service}' and @l = 'Error'",
+                published = true, profiles = new[] { granted },
+            }))
+                Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
+            using (var taken = await admin.PutAsJsonAsync($"/api/mcp/tools/{older.Id}", new { name = "traces_get", description = "Renamed.", filter = "@l = 'Error'" }))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, taken.StatusCode);
+                Assert.Contains("is the name of a built-in tool", (await taken.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+            }
+            var anew = await SaveAsync(admin, new { name = "traces_search", description = "New.", filter = "@l = 'Error'" }, HttpStatusCode.BadRequest);
+            Assert.Contains("is the name of a built-in tool", anew.GetProperty("error").GetString());
+            var plain = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools")).GetProperty("published").EnumerateArray()
+                                                                                     .Where(t => t.GetProperty("id").GetString() != older.Id);
+            Assert.All(plain, static t => Assert.False(t.GetProperty("sharesBuiltInName").GetBoolean()));
+
+            // Renamed, the tool no longer has the name the earlier build's record gives. The record
+            // is then in `calls` alone — not the tool's, and not the built-in tool's whose name it
+            // is now: that build had no trace tools. A record by the name of a tool that build had
+            // built in, a log tool, is that tool's.
+            using (var renamed = await admin.PutAsJsonAsync($"/api/mcp/tools/{older.Id}", new
+            {
+                name = "older_checkout_errors", description = "Checkout errors.", filter = $"@service = '{service}' and @l = 'Error'",
+                published = true, profiles = new[] { granted },
+            }))
+                Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+            _host.Services.GetRequiredService<McpAudit>().Record(
+                store.Current.FindProfile(granted)!, "logs_search", "{}", new ToolResult { Text = "" }, TimeSpan.Zero, client: null);
+            var usedRenamed = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+            Assert.Equal(1, Used(usedRenamed, "published", older.Id));
+            Assert.Equal(Used(used, "builtIn", "traces_search"), Used(usedRenamed, "builtIn", "traces_search"));
+            Assert.Equal(Used(usedLater, "calls", "traces_search"), Used(usedRenamed, "calls", "traces_search"));
+            Assert.Equal(1, Used(usedRenamed, "builtIn", "logs_search") - Used(usedLater, "builtIn", "logs_search"));
+        }
+        finally
+        {
+            store.DeleteTool(older.Id);
+        }
+    }
+
+    [Fact]
+    public async Task ACallToANameNoToolHad_IsRecordedSo_AndIsNotCountedForAToolPublishedUnderThatNameLater()
+    {
+        var admin = await _host.AdminAsync();
+        var (profile, key) = await McpTesting.CreateProfileAsync(admin, new { name = "asks for what is not there" });
+        string name = NewName("not_there_yet");
+        await using (var client = await McpTesting.ConnectAsync(_host, key))
+        {
+            var (answer, error) = await McpTesting.CallAsync(client, name, Args());
+            Assert.True(error, answer);
+            Assert.Contains("is not offered to this profile", answer);
+        }
+
+        // The record says no tool had the name: neither a published tool's call nor a built-in one's.
+        var call = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={profile}")).GetProperty("calls").EnumerateArray());
+        Assert.Equal(name, call.GetProperty("tool").GetString());
+        Assert.Equal(JsonValueKind.Null, call.GetProperty("toolId").ValueKind);
+        Assert.False(call.GetProperty("builtIn").GetBoolean());
+
+        // A tool published under the name since is not counted the call made before it was; the
+        // name alone still counts it, as an earlier build counted every call.
+        var saved = await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { profile } });
+        string id = saved.GetProperty("id").GetString()!;
+        var usage = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+        Assert.False(usage.GetProperty("published").TryGetProperty(id, out var counted), $"counted for the tool: {counted}");
+        Assert.False(usage.GetProperty("published").TryGetProperty(McpAudit.NoTool, out _));
+        Assert.Equal(1, usage.GetProperty("calls").GetProperty(name).GetInt64());
+    }
+
+    [Fact]
+    public async Task ACallToAPublishedToolTheProfileIsNotGranted_IsRefused_AndRecordedAsACallToThatTool()
+    {
+        var admin = await _host.AdminAsync();
+        var (granted, _)    = await McpTesting.CreateProfileAsync(admin, new { name = "granted the tool" });
+        var (other, key)    = await McpTesting.CreateProfileAsync(admin, new { name = "not granted it" });
+        string name = NewName("granted_elsewhere");
+        var saved = await SaveAsync(admin, new { name, description = "Errors.", filter = "@l = 'Error'", published = true, profiles = new[] { granted } });
+        string id = saved.GetProperty("id").GetString()!;
+        await using (var client = await McpTesting.ConnectAsync(_host, key))
+        {
+            var (answer, error) = await McpTesting.CallAsync(client, name, Args());
+            Assert.True(error, answer);
+            Assert.Contains("is not offered to this profile", answer);
+        }
+
+        // A tool had the name: the call was to it, though not one the profile may make.
+        var call = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={other}")).GetProperty("calls").EnumerateArray());
+        Assert.Equal(id, call.GetProperty("toolId").GetString());
+        Assert.False(call.GetProperty("builtIn").GetBoolean());
+        var usage = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
+        Assert.Equal(1, usage.GetProperty("published").GetProperty(id).GetInt64());
     }
 
     [Fact]
@@ -437,6 +618,8 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
 
         var usage = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools/usage");
         Assert.Equal(2, usage.GetProperty("calls").GetProperty(name).GetInt64());
+        Assert.Equal(2, usage.GetProperty("published").GetProperty(saved.GetProperty("id").GetString()!).GetInt64());
+        Assert.False(usage.GetProperty("builtIn").TryGetProperty(name, out _));
 
         using var delete = await admin.DeleteAsync($"/api/mcp/profiles/{profile}");
         Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);

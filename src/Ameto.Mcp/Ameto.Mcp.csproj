@@ -21,6 +21,8 @@
     <ProjectReference Include="..\Ameto.Core\Ameto.Core.csproj" />
     <ProjectReference Include="..\Ameto.Query\Ameto.Query.csproj" />
     <ProjectReference Include="..\Ameto.Storage\Ameto.Storage.csproj" />
+    <!-- The trace tools read through the engine's own providers and parse with its own parser. -->
+    <ProjectReference Include="..\Ameto.Tracing\Ameto.Tracing.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -16,13 +16,18 @@ internal enum RefusalKind : byte
     None = 0,
     /// <summary>The arguments: a filter that does not parse, an unknown parameter, a bad cursor, time or reference.</summary>
     Input,
-    /// <summary>A limit: the profile's calls per minute, the AI searches at once, the server's search slots.</summary>
+    /// <summary>A limit: the profile's calls per minute, the AI searches at once, the server's search slots, the spans one answer reads of a trace.</summary>
     Limit,
     /// <summary>The masking rules: a hidden field asked about in a way that would spell it out, or a token nobody was given.</summary>
     Masking,
-    /// <summary>What the profile may reach: a tool it is not offered, a service or an event it does not see.</summary>
+    /// <summary>What the profile may reach: a tool it is not offered, a service, an event, a trace or a span it does not see.</summary>
     Scope,
-    /// <summary>The log store is not there to be read.</summary>
+    /// <summary>
+    /// The store is not there to be read: the log store, or for a trace tool the trace store, has
+    /// shut down — or, for a trace tool, the trace store was not whole while the call read it (still
+    /// reading what it holds on disk, or unable to read a part of it), and what the call asked for
+    /// was not in what it read.
+    /// </summary>
     Unavailable,
 }
 
@@ -67,6 +72,10 @@ internal sealed class ToolCall
     public required Func<bool> TimedOut { get; init; }
 
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
+
+    /// <summary>The policy of the traces rules: the hiding rules that apply to traces, and the span name's own.</summary>
+    public MaskingPolicy TracesPolicy => Snapshot.PolicyFor(Profile, McpSignals.Traces);
+
     public int           MaxEvents => Math.Min(Profile.MaxEvents, Snapshot.Settings.MaxEvents);
     public TimeSpan      MaxWindow => TimeSpan.FromMinutes(Math.Min(Profile.MaxWindowMinutes, Snapshot.Settings.MaxWindowMinutes));
 

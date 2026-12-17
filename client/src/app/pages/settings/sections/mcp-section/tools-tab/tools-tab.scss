@@ -1,17 +1,48 @@
-.side { width: 340px; }
+.side { width: 420px; }
 
-.builtin-cols   { grid-template-columns: 28px 124px minmax(0, 1fr) 64px; }
-.published-cols { grid-template-columns: minmax(0, 1fr) 190px 54px 76px 60px 52px; }
+.builtin-cols   { grid-template-columns: 28px 150px minmax(0, 1fr) 56px 64px; }
+.published-cols { grid-template-columns: minmax(0, 1.7fr) minmax(0, .6fr) minmax(0, .9fr) 70px 56px 52px; }
 
-.row    { min-height: 32px; }
-.tall   { min-height: 46px; }
-.offered {
-  grid-template-columns: minmax(0, 1fr);
-  min-height: 44px;
+.row { min-height: 26px; }
+
+/* A signal's name over its tools, and what the last column counts. */
+.group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+  padding: 4px 8px 3px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-dense);
 }
 
 .row-actions {
   display: inline-flex;
   justify-content: flex-end;
   gap: 2px;
+}
+
+.profile-pick { width: 200px; }
+
+.offered-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.offered-label { padding: 4px 0 2px; }
+
+.offered {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 24px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--fs-dense);
+}
+
+.offered-name {
+  flex-shrink: 0;
+  width: 170px;
 }
