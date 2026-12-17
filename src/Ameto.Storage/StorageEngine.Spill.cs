@@ -1469,29 +1469,17 @@ public sealed partial class StorageEngine
         int count   = 0;
         int refused = 0;
         var undecoded = new UndecodedExceptions();
+        var share     = InternShare.Unlimited;   // no request's; a service's part of the pool holds here too (#138)
         try
         {
             do
             {
                 count++;
                 undecoded.Note(in e);
-                // A template with no pool row — outside a saturated pool, past its request's share of the
-                // pool, or longer than a row holds — is in the entry itself (v6); the spill file is the
-                // event's only copy, and such a template used to come back empty, or cut at 65 535 bytes.
-                //
-                // Attached as it was logged (round-6 review R6-M1): the entry's own text stays unpooled, with
-                // no pool index, as the startup replay attaches it (ReplayOrphanedWal), and the tier counts it
-                // as its own text. Interned here, it spent the pool the ingest's share had kept it out of: 3
-                // texts pooled at ingest, 1 049 after the despill, in the review's probe. A row's text is
-                // interned by its text, as it was pooled when it was logged.
-                string? tmpl;
-                int     tmplIdx;
-                if (e.Template is { } own) { tmpl = own; tmplIdx = -1; }
-                else if (!e.Unpooled && rows.TryGetValue(e.TemplateIndex, out var t) && t.Length != 0) tmplIdx = TemplatePool.Intern(t, out tmpl);
-                else { tmpl = null; tmplIdx = -1; }
                 // The service by its row, interned into the live pool by text and kept beside the event when
-                // that pool is full — the name used to be dropped there, the event despilled with none — or the
-                // text the entry carries (logged outside the pool), kept beside the event as it was logged.
+                // that pool does not take it — the name used to be dropped there, the event despilled with none —
+                // or the text the entry carries (logged outside the pool), kept beside the event as it was logged.
+                // Before the template, which is counted as this service's.
                 int     svcAt   = e.ServiceIndexIn(rows);
                 int     svcIdx  = -1;
                 string? svcKept = null;
@@ -1500,11 +1488,27 @@ public sealed partial class StorageEngine
                     string svcRow = rows[(ushort)svcAt];
                     if (!string.IsNullOrEmpty(svcRow))
                     {
-                        svcIdx = TemplatePool.Intern(svcRow, out string canonicalSvc);
+                        svcIdx = TemplatePool.InternService(svcRow, out string canonicalSvc, ref share);
                         if (svcIdx < 0) svcKept = canonicalSvc;
                     }
                 }
                 else if (!string.IsNullOrEmpty(e.Service)) svcKept = e.Service;
+
+                // A template with no pool row — outside a saturated pool, past its request's share of the
+                // pool, or longer than a row holds — is in the entry itself (v6); the spill file is the
+                // event's only copy, and such a template used to come back empty, or cut at 65 535 bytes.
+                //
+                // Attached as it was logged (round-6 review R6-M1): the entry's own text stays unpooled, with
+                // no pool index, as the startup replay attaches it (ReplayOrphanedWal), and the tier counts it
+                // as its own text. Interned here, it spent the pool the ingest's share had kept it out of: 3
+                // texts pooled at ingest, 1 049 after the despill, in the review's probe. A row's text is
+                // interned by its text, as it was pooled when it was logged — under the rules the ingest has:
+                // one the pool no longer takes is the row's own string, shared by the events that name the row.
+                string? tmpl;
+                int     tmplIdx;
+                if (e.Template is { } own) { tmpl = own; tmplIdx = -1; }
+                else if (!e.Unpooled && rows.TryGetValue(e.TemplateIndex, out var t) && t.Length != 0) tmplIdx = TemplatePool.Intern(t, out tmpl, ref share, svcIdx);
+                else { tmpl = null; tmplIdx = -1; }
 
                 var header = new LogEventHeader
                 {

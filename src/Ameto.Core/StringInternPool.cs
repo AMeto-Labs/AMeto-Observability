@@ -22,7 +22,7 @@ namespace Ameto.Core;
 /// pool log templates are indexed in (every event past that point would carry its own
 /// template string, permanently).</para>
 /// </summary>
-public sealed class StringInternPool
+public sealed partial class StringInternPool
 {
     /// <summary>The cap <see cref="Shared"/> and the parameterless constructor use.</summary>
     public const int DefaultMaxPoolSize = 65536;
@@ -116,7 +116,9 @@ public sealed class StringInternPool
     public int MaxTextChars => _maxTextChars;
 
     /// <summary>The text this pool claimed, in UTF-16 units — at most its budget (see <see cref="DefaultMaxPooledChars"/>). What recovery restored is <see cref="RestoredChars"/>, on top.</summary>
-    public long PooledChars => Interlocked.Read(ref _pooledChars);
+    /// <remarks>A volatile read, whole on any platform: <c>Interlocked.Read</c> is an exchange, a write to the line every
+    /// ingest thread reads the pool's fields from, and the rules of #138 read this on each miss.</remarks>
+    public long PooledChars => Volatile.Read(ref _pooledChars);
 
     /// <summary>
     /// The text recovery restored (<see cref="ForceIntern"/>), in UTF-16 units: held outside the budget, which bounds
@@ -130,7 +132,9 @@ public sealed class StringInternPool
     /// Raised once, the first time the pool saturates. Past that point every event carries
     /// its own template string in the hot tier instead of a 2-byte pool index, so memory per
     /// event rises permanently and never recovers (there is no eviction). That used to happen
-    /// in complete silence; the storage layer subscribes so it reaches the operator.
+    /// in complete silence; the storage layer subscribes so it reaches the operator. A pool that
+    /// is told whose its texts are does not fill: there it is raised once the texts it took and
+    /// the ones it turned away would have filled it (#138).
     /// </summary>
     public event Action<int>? PoolExhausted;
 
@@ -159,9 +163,13 @@ public sealed class StringInternPool
     /// <see cref="Get"/> as well, and an OutOfMemoryException between the two can no longer
     /// leave a published index with an empty slot.</para>
     /// </summary>
-    private int Claim(string template, out string canonical)
+    private int Claim(string template, out string canonical) => Claim(template, out canonical, out _);
+
+    /// <summary><see cref="Claim(string, out string)"/>; <paramref name="kept"/>: this very string is the one the pool keeps now.</summary>
+    private int Claim(string template, out string canonical, out bool kept)
     {
         canonical = template;
+        kept      = false;
 
         // Longer than one text may be (DefaultMaxPooledTextChars): its own string, unpooled, nothing spent.
         if (template.Length > _maxTextChars) return -1;
@@ -179,7 +187,6 @@ public sealed class StringInternPool
             Interlocked.Add(ref _pooledChars, -length);
             return Exhausted();
         }
-        bool kept = false;
         try
         {
             return ClaimIndex(template, out canonical, ref kept);
@@ -276,7 +283,7 @@ public sealed class StringInternPool
     public int Intern(ReadOnlySpan<byte> utf8, out string canonical)
     {
         var unlimited = InternShare.Unlimited;
-        return Intern(utf8, out canonical, ref unlimited);
+        return Intern(utf8, out canonical, ref unlimited, Anyones);
     }
 
     /// <summary>
@@ -286,7 +293,16 @@ public sealed class StringInternPool
     /// without spending anything or signalling <see cref="PoolExhausted"/>; a miss within it takes the text from the
     /// share as the pool takes it.
     /// </summary>
-    public int Intern(ReadOnlySpan<byte> utf8, out string canonical, ref InternShare share)
+    public int Intern(ReadOnlySpan<byte> utf8, out string canonical, ref InternShare share) =>
+        Intern(utf8, out canonical, ref share, Anyones);
+
+    /// <summary>
+    /// As <see cref="Intern(ReadOnlySpan{byte}, out string, ref InternShare)"/>, for a text an event of
+    /// <paramref name="service"/> came with — the service's index in this pool, <see cref="NoService"/> when it has none
+    /// here — within what one service may hold of the pool (#138; the rules are in StringInternPool.Sources.cs). A hit
+    /// knows no service; a miss past the service's part, or at its first sight, is answered as on a full pool.
+    /// </summary>
+    public int Intern(ReadOnlySpan<byte> utf8, out string canonical, ref InternShare share, int service)
     {
         if (utf8.IsEmpty) { canonical = string.Empty; return -1; }
 
@@ -296,7 +312,7 @@ public sealed class StringInternPool
 
         // Decode UTF-8 → chars for the ordinal lookup. Short by nature ⇒ stack; pool the rare long one,
         // and a very long one is decoded into its own string (see DecodeInPlaceBytes).
-        if (utf8.Length > DecodeInPlaceBytes) return Intern(Decode(utf8), out canonical, ref share);
+        if (utf8.Length > DecodeInPlaceBytes) return Intern(Decode(utf8), out canonical, ref share, service);
         char[]? rented = utf8.Length > 512 ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length) : null;
         Span<char> chars = rented ?? stackalloc char[utf8.Length];
         int charCount = DecodeInto(utf8, chars);
@@ -314,8 +330,8 @@ public sealed class StringInternPool
 
             // Miss: materialise once and claim. Claim answers with the pooled instance —
             // its own on a win, the winner's on a loss — never through Get() — or with this one,
-            // unpooled, for a text longer than the pool takes or past its caller's share.
-            return ClaimWithin(new string(key), out canonical, ref share);
+            // unpooled, for a text longer than the pool takes, past its caller's share or past its service's.
+            return ClaimWithin(new string(key), out canonical, ref share, service);
         }
         finally
         {
@@ -404,11 +420,15 @@ public sealed class StringInternPool
     public int Intern(string template, out string canonical)
     {
         var unlimited = InternShare.Unlimited;
-        return Intern(template, out canonical, ref unlimited);
+        return Intern(template, out canonical, ref unlimited, Anyones);
     }
 
     /// <summary>As <see cref="Intern(string, out string)"/>, within <paramref name="share"/> (see <see cref="Intern(ReadOnlySpan{byte}, out string, ref InternShare)"/>).</summary>
-    public int Intern(string template, out string canonical, ref InternShare share)
+    public int Intern(string template, out string canonical, ref InternShare share) =>
+        Intern(template, out canonical, ref share, Anyones);
+
+    /// <summary>As <see cref="Intern(string, out string)"/>, for a text of <paramref name="service"/> (see <see cref="Intern(ReadOnlySpan{byte}, out string, ref InternShare, int)"/>).</summary>
+    public int Intern(string template, out string canonical, ref InternShare share, int service)
     {
         if (template.Length > _maxTextChars) { canonical = template; return -1; }   // never pooled: not looked up
         var lookup = _stringToIndex.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -418,7 +438,7 @@ public sealed class StringInternPool
             return idx;
         }
 
-        return ClaimWithin(template, out canonical, ref share);
+        return ClaimWithin(template, out canonical, ref share, service);
     }
 
     /// <summary>
@@ -426,10 +446,14 @@ public sealed class StringInternPool
     /// unpooled (index -1), nothing spent and nothing signalled. A claim takes the text from the share — one that
     /// lost its race to another caller's claim of the same text too, which over-counts by that text at the most.
     /// </summary>
-    private int ClaimWithin(string template, out string canonical, ref InternShare share)
+    private int ClaimWithin(string template, out string canonical, ref InternShare share, int service)
     {
-        if (share.Texts <= 0 || template.Length > share.Chars) { canonical = template; return -1; }
-        int index = Claim(template, out canonical);
+        // Too long to be pooled (bytes can reach here with one): no rule looks at it, nothing remembers or counts it.
+        if (share.Texts <= 0 || template.Length > share.Chars || template.Length > _maxTextChars) { canonical = template; return -1; }
+        int index = service != Anyones      ? ClaimFor(template, out canonical, service)
+                  : _secondHalf is { } seen ? ClaimPastHalf(template, out canonical, seen)
+                  :                           Claim(template, out canonical);
+
         if (index >= 0)
         {
             share.Texts--;
@@ -613,6 +637,9 @@ public sealed class StringInternPool
     /// earlier version wrote — over today's budget — left every new text unpooled for good (round-5 L-14).
     /// The replay runs before anything claims, so a slot it overwrites held restored text too.</para>
     ///
+    /// <para>And restored text is nobody's (#138): a pool row does not say whose it was, so it is on no service's
+    /// account — but its place is not free, and what each service may take shrinks with what is free.</para>
+    ///
     /// <para>The slot is stored before the string is mapped, as a claim does (#126 review F5): mapped first,
     /// a slot array's doubling that ran out of memory left the string mapped to a slot that still held the
     /// other WAL's string, and every live event of the string after the start was filed under that one.</para>
@@ -649,6 +676,9 @@ public sealed class StringInternPool
         System.Threading.Interlocked.Exchange(ref _exhaustedSignalled, 0);
         System.Threading.Interlocked.Exchange(ref _pooledChars, 0);
         System.Threading.Interlocked.Exchange(ref _restoredChars, 0);
+        System.Threading.Interlocked.Exchange(ref _refused, 0);
+        System.Threading.Interlocked.Exchange(ref _refusedChars, 0);
+        System.Threading.Volatile.Write(ref _sources, null);
     }
 }
 

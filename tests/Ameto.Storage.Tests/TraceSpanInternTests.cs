@@ -104,17 +104,14 @@ public sealed class TraceSpanInternTests : IDisposable
         Assert.True(e.PoolsForTest.UnpooledNames    > 0, "the name pool never saturated — the fact tests nothing");
         Assert.True(e.PoolsForTest.UnpooledServices > 0, "the service pool never saturated — the fact tests nothing");
 
-        // The budget pays for what the pool could not share — exactly the unshared strings.
+        // The budget pays for what the pool could not share — exactly the strings that are not its own instances.
         long unshared = 0;
-        var  poolNames    = new HashSet<string>(StringComparer.Ordinal);
-        var  poolServices = new HashSet<string>(StringComparer.Ordinal);
         foreach (var r in hot)
         {
-            if (poolNames.Count < 8 || poolNames.Contains(r.Name)) poolNames.Add(r.Name);
-            else unshared += SpanStringPools.UnpooledStringBytes(r.Name);
-            if (poolServices.Count < 2 || poolServices.Contains(r.ServiceName)) poolServices.Add(r.ServiceName);
-            else unshared += SpanStringPools.UnpooledStringBytes(r.ServiceName);
+            if (!IsIn(pools.NamesForTest, r.Name))   unshared += SpanStringPools.UnpooledStringBytes(r.Name);
+            if (!IsIn(pools.Services, r.ServiceName)) unshared += SpanStringPools.UnpooledStringBytes(r.ServiceName);
         }
+        static bool IsIn(Ameto.Core.StringInternPool pool, string s) => pool.TryGet(s, out string? own, out _) && ReferenceEquals(own, s);
         Assert.Equal(expectedBytes + unshared, e.HotBytesForTest);
     }
 
