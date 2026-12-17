@@ -1145,6 +1145,39 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     }
 
     /// <summary>
+    /// #138 item 4. The rows of a spilled block go back into the pool under the rules the ingest has: a service's texts
+    /// that each came once do not take more of it than they would have live. The despill interned every row, so a block
+    /// of one noisy service spent on the next start what its part had kept it from. Nothing of an event is lost by it.
+    /// </summary>
+    [Fact]
+    public async Task A_despill_gives_a_service_no_more_of_the_pool_than_the_ingest_does()
+    {
+        const int Events = 2_000;
+        string dir    = NewDir();
+        var    opts   = Options(dir);
+        string walDir = Path.Combine(dir, "wal");
+        Directory.CreateDirectory(walDir);
+        string spill = Path.Combine(walDir, $"{opts.NodeId.Value}-9000{StorageEngine.SpillExtension}");
+        using (var wal = WriteAheadLog.Open(spill, opts.NodeId, new SegmentId(9_000), 1 << 20))
+            for (int i = 0; i < Events; i++)
+                wal.Append(T0 + i * TimeSpan.TicksPerMillisecond, LogLevel.Information, 100 + i, $"order {i} paid", Props(i),
+                           serviceIndex: 41, service: "noisy");
+
+        var hold   = new TaskCompletionSource();
+        var engine = HeldOneSlotEngine(opts, hold);
+        await using (engine)
+        {
+            hold.SetResult();
+            WaitFor(() => engine.SpillFilesPending == 0 && engine.DespilledEvents == Events, "the block to be despilled", ShortGuard);
+            Assert.True(engine.TemplatePool.TryGet("noisy", out _, out int noisy));
+            Assert.Equal(StringInternPool.DefaultMaxPoolSize / StringInternPool.AtOnceDivisor, engine.TemplatePool.HeldForTest(noisy));
+            var events = ReadAll(engine);
+            Assert.Equal(Events, events.Count);
+            Assert.All(events, e => Assert.Equal(($"order {e.Key} paid", "noisy"), (e.Value.Template, e.Value.Service)));
+        }
+    }
+
+    /// <summary>
     /// R4-3. One transient swap failure, spilling off: the despill does not take the free slot (for a
     /// whole block), and the writers waiting are written once the swap installs at its first retry, a
     /// re-check interval later. The despill took the slot at the first failure while the writers were

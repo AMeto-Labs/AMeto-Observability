@@ -183,6 +183,7 @@ public static class TraceQLParser
                 string key        = t.Text;
                 var (op, negated) = ParseOp();
                 var val           = ParseScalar();
+                if (negated is not null) RefuseBackspace(val);
                 return negated is { } neg && IsPattern(val)
                     ? new RegexPredicate(RegexTarget.Attribute, key, val.StringVal!, neg)
                     : BuildAttrPredicate(key, op, val);
@@ -192,8 +193,9 @@ public static class TraceQLParser
             {
                 Consume();
                 var (op, negated) = ParseOp();
+                string literal    = Peek().Text;
                 var val           = ParseScalar();
-                return BuildIntrinsicPredicate(t.Text, op, negated, val);
+                return BuildIntrinsicPredicate(t.Text, op, negated, val, literal);
             }
 
             throw new TraceQLException($"Unexpected token {t.Kind}('{t.Text}')");
@@ -236,6 +238,19 @@ public static class TraceQLParser
         /// </summary>
         private static bool IsPattern(in TraceQLValue v) =>
             !v.IsNumber && !v.IsIdent && v.StringVal is { } s && s.AsSpan().ContainsAny(RegexMetacharacters);
+
+        /// <summary>
+        /// <c>\b</c> IN QUOTES IS A BACKSPACE, not a word boundary: <c>=~ ".*\bpay\b.*"</c> would ask for a
+        /// name with two backspaces in it and find nothing, without a word. Every other escape of a regular
+        /// expression — <c>\d</c>, <c>\w</c>, <c>\.</c> — is no escape of a string, and refused by the lexer.
+        /// </summary>
+        private static void RefuseBackspace(in TraceQLValue v)
+        {
+            if (!v.IsNumber && !v.IsIdent && v.StringVal is { } s && s.Contains('\b'))
+                throw new TraceQLException(
+                    @"The value of =~ and !~ has a backspace in it, which is what \b spells in quotes: "
+                  + @"a word boundary is written \\b, or \b with the string in backticks");
+        }
 
         /// <summary>The characters a regular expression reads as more than themselves — whitespace and <c>#</c> only under <c>(?x)</c>, which needs a <c>(</c>.</summary>
         private static readonly System.Buffers.SearchValues<char> RegexMetacharacters =
@@ -299,12 +314,15 @@ public static class TraceQLParser
                 : new AttributePresencePredicate(key, present);
         }
 
-        private static SpanPredicate BuildIntrinsicPredicate(string name, TraceQLOp op, bool? negated, TraceQLValue val)
+        /// <param name="literal">The value as it was written: what a duration is read from, and what a refusal quotes.</param>
+        private static SpanPredicate BuildIntrinsicPredicate(
+            string name, TraceQLOp op, bool? negated, TraceQLValue val, string literal)
         {
             string lower = name.ToLowerInvariant();
 
             if (lower == "nestedsetparent") return BuildRootPredicate(op, negated, val);
 
+            if (negated is not null) RefuseBackspace(val);
             if (negated is { } neg && IsPattern(val))
             {
                 return lower switch
@@ -337,18 +355,10 @@ public static class TraceQLParser
                 case "duration":
                     if (!val.IsNumber)
                         throw new TraceQLException("duration requires a number or duration literal");
-                    // A NEGATIVE DURATION IS REFUSED HERE, not compared: no span lasts -1ms, so
-                    // `duration > -1ms` would select everything and `duration < -1ms` nothing, each
-                    // without a word — and the bare-number spelling (nanoseconds) likewise. Only for
-                    // this intrinsic: an attribute can hold a negative duration (`.clock.skew < -5ms`).
-                    if (val.Number < 0)
-                        throw new TraceQLException(
-                            $"A span's duration cannot be negative ({val.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} ns)");
-                    return new DurationPredicate(op, (long)val.Number);
+                    return BuildDurationPredicate(op, literal);
 
                 case "status":
-                    var status = ParseStatus(val.StringVal ?? val.Number.ToString());
-                    return new StatusPredicate(op, status);
+                    return new StatusPredicate(EqualityOf(lower, op), ParseStatus(literal));
 
                 case "service" or "service.name":
                     return new ServicePredicate(op, val.StringVal ?? val.Number.ToString());
@@ -357,14 +367,51 @@ public static class TraceQLParser
                     return new NamePredicate(op, val.StringVal ?? val.Number.ToString());
 
                 case "kind" or "span.kind":
-                    var kind = ParseKind(val.StringVal ?? val.Number.ToString());
-                    return new KindPredicate(op, kind);
+                    return new KindPredicate(EqualityOf("kind", op), ParseKind(literal));
 
                 default:
                     // Treat unknown intrinsic as attribute lookup — including `foo = nil`, which
                     // has to mean the same thing here as `.foo = nil` does above.
                     return TryBuildPresence(name, op, val) ?? new AttributePredicate(name, op, val);
             }
+        }
+
+        /// <summary>
+        /// The span's own duration against a literal, or a bare number of nanoseconds, read exactly
+        /// (#209). A span lasts a whole number of nanoseconds, so a literal with a part of one is
+        /// rounded by its operator, the way that keeps the condition the one asked: <c>&gt;=</c> and
+        /// <c>&lt;</c> take the next whole one up, <c>&gt;</c> and <c>&lt;=</c> the one below.
+        /// <c>=</c> is both of its ends, at least 2 ns and at most 1 for <c>1.5ns</c>, which no span is,
+        /// and <c>!=</c> either of the other two, which every span is — the plain answer to what was
+        /// asked, and no reason to refuse it.
+        ///
+        /// <para>A NEGATIVE DURATION IS REFUSED, not compared: no span lasts -1ms, so
+        /// <c>duration &gt; -1ms</c> would select everything and <c>duration &lt; -1ms</c> nothing, each
+        /// without a word. Only for this intrinsic: an attribute can hold a negative duration
+        /// (<c>.clock.skew &lt; -5ms</c>). So is one past the longest a span can last, which used to
+        /// be cut to it.</para>
+        /// </summary>
+        private static SpanPredicate BuildDurationPredicate(TraceQLOp op, string literal)
+        {
+            switch (DurationLiteral.Read(literal, out long atLeast, out long atMost))
+            {
+                case DurationBound.Reading.Negative:
+                    throw new TraceQLException($"A span's duration cannot be negative, and {literal} is");
+                case DurationBound.Reading.TooLarge:
+                    throw new TraceQLException(
+                        $"{literal} is above {long.MaxValue} ns, the longest a span's duration can be");
+                case DurationBound.Reading.NotANumber:   // the lexer read one: there is no such literal
+                    throw new TraceQLException($"'{literal}' is not a duration");
+            }
+
+            if (atLeast == atMost) return new DurationPredicate(op, atLeast);
+            return op switch
+            {
+                TraceQLOp.Gte or TraceQLOp.Lt => new DurationPredicate(op, atLeast),
+                TraceQLOp.Gt or TraceQLOp.Lte => new DurationPredicate(op, atMost),
+                TraceQLOp.Eq => new AndPredicate(new DurationPredicate(TraceQLOp.Gte, atLeast), new DurationPredicate(TraceQLOp.Lte, atMost)),
+                _            => new OrPredicate(new DurationPredicate(TraceQLOp.Lt, atLeast), new DurationPredicate(TraceQLOp.Gt, atMost)),
+            };
         }
 
         /// <summary>
@@ -395,24 +442,39 @@ public static class TraceQLParser
               + "'nestedSetParent >= 0' any other");
         }
 
+        /// <summary>
+        /// The status a word names, in any case; any other text is refused (#216). It used to be read
+        /// as <c>unset</c>, so <c>{ status = eror }</c> answered with every span whose status was never
+        /// set — most of a store — and nothing said that it was not the question.
+        /// </summary>
         private static SpanStatusCode ParseStatus(string s) => s.ToLowerInvariant() switch
         {
-            "error"       => SpanStatusCode.Error,
-            "ok"          => SpanStatusCode.Ok,
-            "unset"       => SpanStatusCode.Unset,
-            "err"         => SpanStatusCode.Error,
-            _             => SpanStatusCode.Unset,
+            "error" or "err" => SpanStatusCode.Error,
+            "ok"             => SpanStatusCode.Ok,
+            "unset"          => SpanStatusCode.Unset,
+            _                => throw new TraceQLException($"'{s}' is not a status: a span's status is error, ok or unset"),
         };
 
+        /// <summary>The kind a word names, in any case; any other text is refused, as for a status: it was read as <c>unspecified</c>.</summary>
         private static SpanKind ParseKind(string s) => s.ToLowerInvariant() switch
         {
-            "server"   => SpanKind.Server,
-            "client"   => SpanKind.Client,
-            "producer" => SpanKind.Producer,
-            "consumer" => SpanKind.Consumer,
-            "internal" => SpanKind.Internal,
-            _          => SpanKind.Unspecified,
+            "server"      => SpanKind.Server,
+            "client"      => SpanKind.Client,
+            "producer"    => SpanKind.Producer,
+            "consumer"    => SpanKind.Consumer,
+            "internal"    => SpanKind.Internal,
+            "unspecified" => SpanKind.Unspecified,
+            _             => throw new TraceQLException(
+                $"'{s}' is not a span's kind: it is server, client, producer, consumer, internal or unspecified"),
         };
+
+        /// <summary>
+        /// The operator of a status or a kind, which are words with no order: only <c>=</c> and <c>!=</c>, as in
+        /// Tempo. <c>{ status &gt; error }</c> matched no span, and did not say that it could not.
+        /// </summary>
+        private static TraceQLOp EqualityOf(string field, TraceQLOp op) => op is TraceQLOp.Eq or TraceQLOp.Neq
+            ? op
+            : throw new TraceQLException($"A span's {field} has no order: compare it with = or !=");
     }
 }
 

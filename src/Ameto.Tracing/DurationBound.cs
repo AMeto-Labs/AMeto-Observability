@@ -14,6 +14,10 @@ namespace Ameto.Tracing;
 /// one — <c>250</c>, <c>0.5</c>, <c>.5</c>, <c>5.</c>, <c>1e-3</c>, <c>2.5E+2</c>, a leading
 /// <c>+</c>, white space around it — with no group separator, no unit and no <c>NaN</c> or
 /// infinity. Allocation-free: it reads the span it is given.</para>
+///
+/// <para>A duration literal of TraceQL — a number and its unit — is read by the same digits
+/// (<see cref="TraceQL.DurationLiteral"/>): the number is <see cref="ReadNanos"/>'s, its unit a
+/// factor and a power of ten.</para>
 /// </summary>
 internal static class DurationBound
 {
@@ -36,13 +40,23 @@ internal static class DurationBound
     /// <param name="atLeastNanos">As a minimum: the least whole number of nanoseconds at or above the value.</param>
     /// <param name="atMostNanos">As a maximum: the greatest whole number of nanoseconds at or below it.</param>
     /// <returns><see cref="Reading.Read"/>, with both set; otherwise why not, and both 0.</returns>
-    internal static Reading Read(ReadOnlySpan<char> text, out long atLeastNanos, out long atMostNanos)
+    /// <remarks>
+    /// The white space around it is what char.IsWhiteSpace says it is: the set the endpoint uses
+    /// too, where a blank parameter is an absent one and a refusal quotes the text trimmed of it.
+    /// One set, so a bound the endpoint would quote as "5" is never "not a number".
+    /// </remarks>
+    internal static Reading Read(ReadOnlySpan<char> text, out long atLeastNanos, out long atMostNanos) =>
+        ReadNanos(text.Trim(), factor: 1, power: 6, out atLeastNanos, out atMostNanos);
+
+    /// <summary>
+    /// Reads <paramref name="s"/>, a decimal number and nothing around it, in a unit of
+    /// <paramref name="factor"/> × 10^<paramref name="power"/> nanoseconds: 1 and 6 for a
+    /// millisecond, 6 and 10 for a minute. The factor is at most 100.
+    /// </summary>
+    internal static Reading ReadNanos(
+        ReadOnlySpan<char> s, int factor, int power, out long atLeastNanos, out long atMostNanos)
     {
         atLeastNanos = atMostNanos = 0;
-        // The white space around it is what char.IsWhiteSpace says it is: the set the endpoint uses
-        // too, where a blank parameter is an absent one and a refusal quotes the text trimmed of it.
-        // One set, so a bound the endpoint would quote as "5" is never "not a number".
-        var s = text.Trim();
         int i = 0;
         bool negative = false;
         if (i < s.Length && s[i] is '+' or '-') { negative = s[i] == '-'; i++; }
@@ -83,20 +97,38 @@ internal static class DurationBound
         if (first < 0) return Reading.Read;      // zero — "-0" and "0e9" too — is 0 ns either way
         if (negative) return Reading.Negative;
 
-        // The value is M × 10^E, M the digits from `first` to `last`; in nanoseconds M × 10^k,
-        // k = E + 6. Its whole nanoseconds are M's first m + k digits — all of M followed by k
-        // zeros when k ≥ 0 — and a part of a nanosecond is left exactly when a digit is cut off,
-        // for M's last digit is not 0.
+        // The value is M × 10^E, M the digits from `first` to `last`; in nanoseconds
+        // M × factor × 10^k, k = E + power. M splits before its last -k digits: the head, its first
+        // m + k of them — all of M followed by k zeros when k ≥ 0 — counts factor whole nanoseconds
+        // a unit, and the tail, below 1, less than factor of them in all.
         int  m           = last - first + 1;
-        long k           = beforePoint - 1L - last + exponent + 6;
+        long k           = beforePoint - 1L - last + exponent + power;
         long wholeDigits = m + k;
         if (wholeDigits > 19) return Reading.TooLarge;      // 10^19 ns and more: past long.MaxValue
 
-        ulong whole = 0;                                    // 19 digits at most: inside a ulong
+        ulong head = 0;                                     // 19 digits at most: inside a ulong
         for (long j = 0; j < wholeDigits; j++)
-            whole = whole * 10 + (j < m ? (ulong)(DigitAt(s, mantissa, point, first + (int)j) - '0') : 0UL);
+            head = head * 10 + (j < m ? (ulong)(DigitAt(s, mantissa, point, first + (int)j) - '0') : 0UL);
 
-        bool part = k < 0;
+        // The tail times the factor, as by hand, from its last digit up: each place's digit is of a
+        // fraction — part of a nanosecond is left when one of them is not 0 — and what is carried
+        // past the first place is whole. Past M's first digit the places hold zeros, and the carry,
+        // below the factor, is out of them in two.
+        int  carry = 0;
+        bool part  = false;
+        for (long n = m - 1; n >= Math.Max(wholeDigits, 0); n--)
+        {
+            int at = (DigitAt(s, mantissa, point, first + (int)n) - '0') * factor + carry;
+            part  |= at % 10 != 0;
+            carry  = at / 10;
+        }
+        for (long zeros = -wholeDigits; zeros > 0 && carry > 0; zeros--)
+        {
+            part  |= carry % 10 != 0;
+            carry /= 10;
+        }
+
+        UInt128 whole = (UInt128)head * (uint)factor + (uint)carry;
         if (whole > long.MaxValue || part && whole == long.MaxValue) return Reading.TooLarge;
 
         atMostNanos  = (long)whole;

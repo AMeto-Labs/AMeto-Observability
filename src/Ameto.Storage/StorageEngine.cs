@@ -1064,13 +1064,20 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // string instead of a pool index, so per-event memory rises permanently. Either limit
         // saturates it — the count of strings or the text they hold (round-5 M-E: the line named
         // only the count, and a pool spent by a few long texts read as one built by interpolation).
-        TemplatePool.PoolExhausted += size => _logger.LogWarning(
-            "Message-template intern pool exhausted: {Count} of {Size} entries, {Chars} of {MaxChars} characters of text. " +
-            "New templates and service names are no longer de-duplicated — each event carries its own, and per-event " +
-            "memory and WAL size rise for good. Many entries usually means templates built by interpolation (a distinct " +
-            "template per event) rather than passed as structured parameters; much text, long templates (a text over " +
-            "{MaxText} characters is never pooled).",
-            TemplatePool.ClaimedCount, size, TemplatePool.PooledChars, TemplatePool.MaxPooledChars, TemplatePool.MaxTextChars);
+        // With a part for each service (#138) the pool no longer fills: the line comes when it would
+        // have, and names the service that took most — the one to look at.
+        TemplatePool.PoolExhausted += size =>
+        {
+            var (service, held) = TemplatePool.LargestSource();
+            _logger.LogWarning(
+                "Message-template intern pool exhausted: {Count} of {Size} entries, {Chars} of {MaxChars} characters of text, " +
+                "and {Refused} new texts turned away. Most entries came from service {Service}: {Held}. A template or service " +
+                "name the pool turns away is not de-duplicated — each event carries its own, and per-event memory and WAL size " +
+                "rise. Many entries usually means templates built by interpolation (a distinct template per event) rather than " +
+                "passed as structured parameters; much text, long templates (a text over {MaxText} characters is never pooled).",
+                TemplatePool.ClaimedCount, size, TemplatePool.PooledChars, TemplatePool.MaxPooledChars, TemplatePool.RefusedCount,
+                service, held, TemplatePool.MaxTextChars);
+        };
 
         _write = new WriteState(CreateHotTier(), null, 0);
         // The next segment id MUST be known before any flush, but it lives in the
@@ -8401,16 +8408,15 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// that throws on it loses the line, not the teardown.
     ///
     /// <para>The poll blocks the teardown's thread: the thread the join's registration failed on, the caller's when the
-    /// join was the teardown's first suspension. Under a single-threaded synchronization context that is also where the
-    /// loop's own continuation is posted, and the poll then waits out the budget — there is none in an ASP.NET Core host.</para>
+    /// join was the teardown's first suspension. Under a single-threaded synchronization context that can also be where
+    /// the loop's own continuation is posted, and the poll then waits out the budget and says the loop had not ended: what
+    /// a loop stuck in its round costs, and no more. Left so (#178, item 4): it takes an engine CONSTRUCTED on such a
+    /// context — the loops capture it there — and an ASP.NET Core host has none; loops that captured nothing would change
+    /// the ordinary road for it.</para>
     /// </summary>
     private void LoopNotJoinedAtShutdown(Exception ex, Task loop, string name, long deadline)
     {
-        if (!loop.IsCompleted)
-        {
-            _onPollingForLoopForTest?.Invoke(name, deadline);
-            while (!loop.IsCompleted && Environment.TickCount64 < deadline) Thread.Sleep(10);
-        }
+        PollAtShutdown(loop, name, deadline);
         try
         {
             if (loop.IsFaulted)
@@ -8440,12 +8446,72 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     }
 
     /// <summary>
-    /// Test hook: called by the teardown, with the loop's name and the budget's deadline (on
-    /// <see cref="Environment.TickCount64"/>), when the join of a background loop could not be set up and the loop is
-    /// still running — just before it polls for the loop instead (<see cref="LoopNotJoinedAtShutdown"/>). Null in
+    /// The teardown's wait for the boot catalog scan did not see it end, and the teardown goes on (#178, item 2). Two roads:
+    /// <list type="bullet">
+    /// <item>The budget ran out (<paramref name="notSetUp"/> null): the scan is inside one call that has not returned.</item>
+    /// <item>The wait itself could not be set up — out of memory, <paramref name="notSetUp"/>: the scan is polled for
+    /// instead, within the budget, as a loop whose join failed the same way is
+    /// (<see cref="LoopNotJoinedAtShutdown"/>). The scan runs on the pool and posts nothing to the caller's context.</item>
+    /// </list>
+    /// Said at Error, apart by whether the scan then ended; how it ended is its own line
+    /// (<see cref="LoadSegmentCatalog"/>). The line may not end the teardown: a sink that threw on it did, before the final
+    /// flush, the write path never closed and the log and counts.db left open.
+    /// </summary>
+    private void ScanNotWaitedForAtShutdown(Exception? notSetUp, long deadline)
+    {
+        const string LeftBehind =
+            "had not ended after {Budget}s. It has been told to stop, " +
+            "and does at its next check: it is inside one file (a read that has not returned, the recovery of " +
+            "one interrupted merge), in the listing of the directory, or has not been given a thread yet. " +
+            "Until it ends it may hold a segment open. The rest of the teardown goes on without it";
+
+        if (notSetUp is not null) PollAtShutdown(_catalogLoad, "boot catalog scan", deadline);
+        try
+        {
+            if (notSetUp is null)
+                _logger.LogError("Shutdown: the boot catalog scan of {Dir} " + LeftBehind, _segDir, _shutdownWaitBudget.TotalSeconds);
+            else if (_catalogLoad.IsCompleted)
+                _logger.LogError(notSetUp,
+                    "Shutdown could not set up its wait for the boot catalog scan of {Dir}; the scan, told to stop, has ended " +
+                    "since, and the teardown goes on", _segDir);
+            else
+                _logger.LogError(notSetUp,
+                    "Shutdown could not set up its wait for the boot catalog scan of {Dir}, and the scan " + LeftBehind,
+                    _segDir, _shutdownWaitBudget.TotalSeconds);
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
+    }
+
+    /// <summary>
+    /// Waits for a task of this engine whose awaited wait could not be set up at shutdown: on the teardown's thread, in
+    /// pauses that allocate nothing, until it has ended or the <see cref="Environment.TickCount64"/>
+    /// <paramref name="deadline"/> of the budget the teardown's waits share.
+    /// </summary>
+    private void PollAtShutdown(Task task, string name, long deadline)
+    {
+        if (task.IsCompleted) return;
+        _onPollingAtShutdownForTest?.Invoke(name, deadline);
+        while (!task.IsCompleted && Environment.TickCount64 < deadline)
+        {
+            _onPollPauseAtShutdownForTest?.Invoke(name);
+            Thread.Sleep(10);
+        }
+    }
+
+    /// <summary>
+    /// Test hook: called by the teardown, with a name and the budget's deadline (on
+    /// <see cref="Environment.TickCount64"/>), when its wait for a background loop or for the boot scan could not be set
+    /// up and that task is still running — just before it polls for it instead (<see cref="PollAtShutdown"/>). Null in
     /// production.
     /// </summary>
-    internal Action<string, long>? _onPollingForLoopForTest;
+    internal Action<string, long>? _onPollingAtShutdownForTest;
+
+    /// <summary>
+    /// Test hook: called, with the same name, before each pause of that poll — the teardown's own mark of a poll that
+    /// goes on, for a test to tell one that ends at the shared deadline from one that does not, with no clock of its
+    /// own (#178, item 5). Null in production.
+    /// </summary>
+    internal Action<string>? _onPollPauseAtShutdownForTest;
 
     /// <param name="order">
     /// Tier indices this segment will contain; null = the whole tier. The file name
@@ -8477,24 +8543,40 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     private int _disposed;
 
     /// <summary>
-    /// Completed once the teardown has finished. A later <see cref="DisposeAsync"/> caller awaits
-    /// it: host shutdown can dispose this engine from two chains at once, and the one that
-    /// returned on the exchange used to let the process — or a test fixture deleting the data
+    /// The teardown's own task, handed over by the <see cref="DisposeAsync"/> call that began it, as soon as it has
+    /// first suspended or ended. A later caller awaits it: host shutdown can dispose this engine from two chains at
+    /// once, and the one that returned on the exchange used to let the process — or a test fixture deleting the data
     /// directory — run on top of a flush still writing.
     /// </summary>
-    private readonly TaskCompletionSource _disposeCompleted =
+    private readonly TaskCompletionSource<Task> _teardown =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// The first call runs the teardown (<see cref="DisposeCoreAsync"/>); every later one waits for it to end, and does
+    /// not hear how it ended.
+    ///
+    /// <para>NOT an async method (#178, item 1; a fact holds it to that). It was one — <c>try { await the teardown; }
+    /// finally { complete the source later callers await; }</c> — and an async method's finally is skipped when the await
+    /// inside it cannot be set up (<see cref="OwnerAsync"/>'s remarks): out of memory there, the first caller got the
+    /// exception, the teardown ran on to its end, and every later caller waited for good. Here nothing is awaited and the
+    /// finally is an ordinary one: the first caller is handed the teardown's task itself, and so are the later ones, so
+    /// that what a caller's own await does to that caller is no other's.</para>
+    /// </summary>
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
-        }
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return new ValueTask(TeardownEndedAsync());
 
-        try { await DisposeCoreAsync().ConfigureAwait(false); }
-        finally { _disposeCompleted.TrySetResult(); }
+        Task? teardown = null;
+        try { return new ValueTask(teardown = DisposeCoreAsync()); }
+        // A teardown with no task to hand over threw out of its own start: ended, for whoever waits.
+        finally { _teardown.TrySetResult(teardown ?? Task.CompletedTask); }
+    }
+
+    /// <summary>Completes once the teardown a first <see cref="DisposeAsync"/> began has ended, however it ended.</summary>
+    private async Task TeardownEndedAsync()
+    {
+        Task teardown = await _teardown.Task.ConfigureAwait(false);
+        await teardown.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     /// <summary>
@@ -8509,8 +8591,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// of its awaits can throw into it with the compiler's state still that suspension's — a
     /// registration that runs out of memory past the owner builder's tries
     /// (<see cref="OwnerTaskMethodBuilder"/>) — and from there every finally of the method is skipped
-    /// until an await suspends and resumes. The joins of the loops and the best-effort waits take such
-    /// a failure and go on. The writer fence and the two lock sections used to be in here: on an idle
+    /// until an await suspends and resumes. The joins of the loops, the wait for the scan and the
+    /// best-effort waits take such a failure and go on — in this method's own state, also when the await
+    /// that failed was its first suspension and had made its box already (the builder lets go of that
+    /// box; #178). The writer fence and the two lock sections used to be in here: on an idle
     /// engine nothing resumed the method, the teardown reported the store closed, and a write after it
     /// blocked for good. They are methods of their own (<see cref="FenceWritersAtShutdown"/>,
     /// <see cref="CloseSnapshotsAtShutdown"/>, <see cref="RetireTiersAtShutdown"/>), whose exits are
@@ -8558,32 +8642,17 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         if (!_catalogLoad.IsCompleted)
         {
             _onWaitingForCatalogScan?.Invoke();
-            // However the scan ends — stopped, failed, or not within the budget — this does not throw
-            // for it: what it did is read off its task below.
-            //
-            // NOT in a try of its own (#173): what can throw here is the wait's own setup running out
-            // of memory, and that ends the teardown, as it does at the CancelAsync that begins it. The
-            // reason it was kept out of a try — going on reached the writer fence and the two lock
-            // sections below with their exits skipped, and a write after the teardown blocked for
-            // good — is gone: those are methods of their own now (see the summary), and the joins of
-            // the loops above go on past the same failure. Making this wait go on too is a choice of
-            // its own, not made here.
-            await _catalogLoad.WaitAsync(Until(deadline)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (!_catalogLoad.IsCompleted)
-            {
-                // The line may not end it, though: a sink that threw on it ended the teardown before
-                // its final flush, the write path never closed and the log and counts.db left open.
-                try
-                {
-                    _logger.LogError(
-                        "Shutdown: the boot catalog scan of {Dir} had not ended after {Budget}s. It has been told to stop, " +
-                        "and does at its next check: it is inside one file (a read that has not returned, the recovery of " +
-                        "one interrupted merge), in the listing of the directory, or has not been given a thread yet. " +
-                        "Until it ends it may hold a segment open. The rest of the teardown goes on without it",
-                        _segDir, _shutdownWaitBudget.TotalSeconds);
-                }
-                catch (Exception) { /* the line is lost; the teardown is not */ }
-            }
+            // However the scan ends — stopped, failed, or not within the budget — the wait does not throw
+            // for it: what it did is read off its task below. What throws here is the wait's own setup
+            // running out of memory, and that does not end the teardown either (#178): the scan is polled
+            // for instead, like a loop whose join failed the same way. It used to end it here — the write
+            // path never closed, the log and counts.db left open, and a second DisposeAsync returning at
+            // once — for a reason that has gone: the lock sections below, whose exits it would have
+            // skipped, are methods of their own (see the summary).
+            Exception? notSetUp = null;
+            try { await _catalogLoad.WaitAsync(Until(deadline)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+            catch (Exception ex) { notSetUp = ex; }
+            if (notSetUp is not null || !_catalogLoad.IsCompleted) ScanNotWaitedForAtShutdown(notSetUp, deadline);
         }
         // Deferred segment deletes: cancellation ends the retry loop's delay at once, so this
         // waits out at most one pass in progress, never a backoff. Then one last attempt each;

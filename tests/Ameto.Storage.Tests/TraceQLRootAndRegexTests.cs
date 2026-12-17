@@ -295,7 +295,7 @@ public sealed class TraceQLRootAndRegexTests
     [InlineData("a$")]
     public void Each_metacharacter_alone_makes_a_pattern(string pattern)
     {
-        string query = "{ .k =~ \"" + pattern + "\" }";
+        string query = "{ .k =~ `" + pattern + "` }";
         try { Assert.IsType<RegexPredicate>(TraceQLParser.Parse(query)); }
         catch (TraceQLException ex) { Assert.Contains("is not a regular expression", ex.Message); }
     }
@@ -319,32 +319,10 @@ public sealed class TraceQLRootAndRegexTests
         Assert.Equal(false, Eval("""{ .db.statement =~ "SELECT.*" }""",     statement));
         Assert.Equal(true,  Eval("""{ .db.statement =~ "(?s)SELECT.*" }""", statement));
 
-        Assert.Equal(true,  Eval("""{ name =~ "\d+" }""",  Span(name: "123")));
-        Assert.Equal(false, Eval("""{ name =~ "a\.b" }""", Span(name: "axb")));
-        Assert.Equal(true,  Eval("""{ name =~ "a\.b" }""", Span(name: "a.b")));
+        Assert.Equal(true,  Eval("""{ name =~ `\d+` }""",  Span(name: "123")));
+        Assert.Equal(false, Eval("""{ name =~ `a\.b` }""", Span(name: "axb")));
+        Assert.Equal(true,  Eval("""{ name =~ `a\.b` }""", Span(name: "a.b")));
         Assert.Equal(true,  Eval("""{ service =~ "check.*" }""", Span(service: "CHECKOUT")));
-    }
-
-    /// <summary>
-    /// A STRING KEEPS ITS BACKSLASHES AS WRITTEN — a pattern's, and any other's — where Tempo reads a
-    /// string as Go does (<c>strconv.Unquote</c>). Tempo's <c>"a\\.b"</c> is the pattern of a literal
-    /// dot; here it is a, a backslash, any one character and b, and a literal dot is <c>"a\.b"</c>. A
-    /// quote's backslash stays too: <c>= "a\"b"</c> finds <c>a\"b</c>, never <c>a"b</c>, which a quote
-    /// of the other kind holds. What docs/API.md and the handbook say.
-    /// </summary>
-    [Fact]
-    public void A_string_keeps_its_backslashes_as_written_where_Tempo_unquotes_them()
-    {
-        Assert.Equal(@"a\\.b", Assert.IsType<RegexPredicate>(TraceQLParser.Parse(@"{ name =~ ""a\\.b"" }")).Pattern);
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\xb")));
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\.b")));
-        Assert.Equal(false, Eval(@"{ name =~ ""a\\.b"" }", Span(name: "a.b")));    // Tempo's: true
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\.b"" }",  Span(name: "a.b")));
-        Assert.Equal(false, Eval(@"{ name =~ ""a\.b"" }",  Span(name: @"a\.b")));
-
-        Assert.Equal(false, Eval(@"{ name = ""a\""b"" }", Span(name: "a\"b")));     // Tempo's: true
-        Assert.Equal(true,  Eval(@"{ name = ""a\""b"" }", Span(name: "a\\\"b")));
-        Assert.Equal(true,  Eval("""{ name = 'a"b' }""",  Span(name: "a\"b")));
     }
 
     /// <summary>
@@ -397,7 +375,7 @@ public sealed class TraceQLRootAndRegexTests
             var span = Span(attrs: new() { ["http.status_code"] = 503L, ["ratio"] = 0.375, ["cached"] = true });
             Assert.Equal(true,  Eval("""{ .http.status_code =~ "5.." }""", span));
             Assert.Equal(false, Eval("""{ .http.status_code =~ "4.." }""", span));
-            Assert.Equal(true,  Eval("""{ .ratio =~ "0\.37.*" }""",          span));
+            Assert.Equal(true,  Eval("""{ .ratio =~ `0\.37.*` }""",          span));
             Assert.Equal(true,  Eval("""{ .cached =~ "t.ue" }""",            span));
             Assert.Equal(true,  Eval("""{ .cached !~ "f.*" }""",             span));
         }
@@ -566,16 +544,173 @@ public sealed class TraceQLRootAndRegexTests
 
         // The build grows with the states a value walks the automaton through — a value of 300
         // characters built this one in under the clock — so these are as long as the first.
-        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement =~ \"" + Slow + "\" }"));
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement =~ `" + Slow + "` }"));
         sw.Restart();
         Assert.Throws<TraceQLException>(() =>
             walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = new string('a', 2_000) }))));
         _out.WriteLine($"the shared walk stopped after {sw.ElapsedMilliseconds} ms");
 
         var page = TraceQLExecutor.ExecuteAsync(new OneSpan(Span(name: new string('a', 2_000))),
-            TraceQLParser.Parse("{ name =~ \"" + Slow + "\" }"),
+            TraceQLParser.Parse("{ name =~ `" + Slow + "` }"),
             DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch.AddSeconds(1), 10, CancellationToken.None);
         await Assert.ThrowsAsync<TraceQLException>(() => page);
+    }
+
+    /// <summary>Statements of 1.5 to 12.6 KB, each ending in <paramref name="end"/>; the same on every run.</summary>
+    private static string[] Statements(int count, string end)
+    {
+        string[] words = ["select ", "from ", "table_a ", "where ", "a.id ", "= ", "b.ref ", "and ", "join ", "x, ", "y, ", "limit 10 ", "id = 5 "];
+        var all = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            var random = new Random(i);
+            var text   = new System.Text.StringBuilder();
+            while (text.Length < 1_500 + i * 11_100 / count) text.Append(words[random.Next(words.Length)]);
+            all[i] = text.Append(end).ToString();
+        }
+        return all;
+    }
+
+    /// <summary>
+    /// The answer, asked up to five times: a pause of the machine can stretch one match past its 250 ms,
+    /// and what a match built of the automaton is there for the next.
+    /// </summary>
+    private static bool? Asked(Func<bool?> answer)
+    {
+        for (int tries = 1; ; tries++)
+        {
+            try { return answer(); }
+            catch (TraceQLException) when (tries < 5) { }
+        }
+    }
+
+    /// <summary>
+    /// A "NO" THE CLOCK CUT SHORT IS NOT AN ANSWER. Past its state cap .NET 10's linear-time engine,
+    /// given a clock, stops a thousand characters on and says "no match" of a value it has not read:
+    /// every statement here matches at its very end, and of a hundred the engine alone loses all but
+    /// the first twenty or so — under <c>!~</c> it selects them instead. Asked of the node, and of the
+    /// shared walk on an attribute. Reverted (<c>IsMatch</c> returning the engine's word): both fail.
+    /// </summary>
+    [Fact]
+    public void A_match_past_the_engine_s_state_cap_is_found_at_the_end_of_a_long_value()
+    {
+        const string Pattern = ".*a.{0,100}zz.*";
+        string[] statements = Statements(100, " a zz");
+
+        var name = new RegexPredicate(RegexTarget.Name, null, Pattern, negated: false);
+        int lost = statements.Count(s => Asked(() => name.Evaluate(Span(name: s))) != true);
+        Assert.Equal(0, lost);
+        Assert.True(name.AskedAgainForTest);
+
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ \"" + Pattern + "\" }"));
+        Assert.DoesNotContain(statements, s => Asked(() => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = s })))) != false);
+    }
+
+    /// <summary>
+    /// EVERY CHARACTER IS READ, AND READ ONCE, in a value longer than the hundred thousand the engine
+    /// reads between two looks at its clock: a word that lies across that place is found, and three
+    /// digits there are not four. Asked of the node and of the shared walk on an attribute, under
+    /// <c>=~</c> and <c>!~</c>. Reverted (the end anchored by <c>\z</c> alone): both answers are wrong.
+    /// </summary>
+    [Fact]
+    public void A_value_longer_than_the_clock_s_stride_is_read_to_the_letter()
+    {
+        foreach (int at in new[] { 99_999, 100_000, 100_001, 200_000 })
+        {
+            string before = new('x', at - 2), after = new('y', 60);
+            foreach (var (pattern, value, matches) in new[]
+                     {
+                         (".*TimeoutException.*", before + "TimeoutException" + after, true),
+                         (@".*\d{4}.*",          before + "x123" + after,             false),
+                         (@".*\d{3}.*",          before + "x123" + after,             true),
+                         (".*[^x]",               before + "x",                        false),
+                     })
+            {
+                string told = $"{pattern} at {at}";
+                var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+                Assert.Equal((told, matches), (told, Asked(() => node.Evaluate(Span(name: value)))!.Value));
+                var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ `" + pattern + "` }"));
+                Assert.Equal((told, !matches), (told, Asked(() => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = value }))))!.Value));
+            }
+        }
+    }
+
+    /// <summary>
+    /// THE LAST CHARACTER COUNTS when the automaton is at its state cap: of a value whose last one needs a
+    /// state the automaton does not have, the answer was the one for the value without it — a "no" for one
+    /// that ends as it must, and a "yes" for one that does not. The values are short: nothing here is asked
+    /// of the second engine. Reverted (<c>\z</c> alone): 1183 of the 1700 wrong under the first pattern,
+    /// 510 under the second.
+    /// </summary>
+    [Theory]
+    [InlineData(".*a.{0,100}z",    true)]
+    [InlineData(".*a.{0,100}[^z]", false)]
+    public void Past_the_state_cap_the_last_character_of_a_value_is_read_too(string pattern, bool endsInZ)
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+        string[] statements = Statements(100, "");
+        foreach (string s in statements) Asked(() => node.Evaluate(Span(name: s)));   // and the automaton is at its cap
+
+        int wrong = 0;
+        foreach (string s in statements[..20])
+            for (int n = 110; n < 700; n += 7)
+            {
+                bool matches = endsInZ && s.LastIndexOf('a', n - 1) >= n - 101;       // a z, and an a at most a hundred before it
+                if (Asked(() => node.Evaluate(Span(name: s[..n] + "z"))) != matches) wrong++;
+            }
+        Assert.Equal(0, wrong);
+    }
+
+    /// <summary>
+    /// THE SECOND ASKING HAS THE FIRST'S CLOCK: the engine it is asked of backtracks, and
+    /// <c>(a+)+b</c> over two thousand a's, which the linear one answers at once, would keep it for
+    /// longer than anyone waits. The query ends with the words of any match past its 250 ms.
+    /// </summary>
+    [Fact]
+    public void A_second_asking_past_the_clock_ends_the_query_with_words()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*|(a+)+b", negated: false);
+        foreach (string s in Statements(5, " a zz")) Asked(() => node.Evaluate(Span(name: s)));
+
+        var ex = Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('a', 2_000))));
+        _out.WriteLine(ex.Message);
+        Assert.True(node.AskedAgainForTest);
+        Assert.Contains("ran longer than 250 ms on one value", ex.Message);
+        Assert.Contains("2000 characters", ex.Message);
+    }
+
+    /// <summary>
+    /// Asked once where one answer is enough: of an ordinary pattern, whose automaton stays far under
+    /// the cap whatever it reads, and of a value the clock cuts nothing from — a thousand characters —
+    /// whatever the pattern. A "no" asked twice on every long statement would double a scan's matching.
+    /// </summary>
+    [Fact]
+    public void An_answer_the_clock_could_not_cut_is_asked_once()
+    {
+        string[] statements = Statements(200, "");
+        foreach (string pattern in new[]
+                 {
+                     ".*checkout.*", ".*(timeout|refused|reset).*", "GET /api/.*", @".*\d{3}-\d{4}zz.*", ".*select.*from.*zz.*where.*",
+                     @".*order by \w+ (asc|desc).*zz", "(select|insert|update|delete) .* (from|into) (orders|customers|products|invoices)[^x]*zz.*",
+                 })
+        {
+            var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+            Assert.DoesNotContain(statements, s => node.Evaluate(Span(name: s)) != false);
+            Assert.False(node.AskedAgainForTest, $"{pattern} was asked again");
+        }
+
+        // An automaton of a few megabytes is far from the cap as well: what it allocates is not judged
+        // by what an ordinary pattern's does. Counted, so that the case stays one of megabytes.
+        var middling = new RegexPredicate(RegexTarget.Name, null, @".*select \w+.{0,30}zz.*", negated: false);
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        foreach (string s in statements[..20]) Assert.Equal(false, Asked(() => middling.Evaluate(Span(name: s))));
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.InRange(allocated, 2 << 20, 7 << 20);
+        Assert.False(middling.AskedAgainForTest, $"an automaton of {allocated:N0} bytes was taken for one at its cap");
+
+        var capped = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*", negated: false);
+        foreach (string s in Statements(100, "")) Assert.Equal(false, Asked(() => capped.Evaluate(Span(name: s[..1_000]))));
+        Assert.False(capped.AskedAgainForTest, "a value of a thousand characters was asked of twice");
     }
 
     /// <summary>

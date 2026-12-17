@@ -37,7 +37,7 @@ internal static partial class ServiceGraphSidecar
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != GraphMagic) return false;
-            br.ReadUInt16(); // version
+            ushort version = br.ReadUInt16();
             uint count = br.ReadUInt32();
             int perEdge = 2 + 2 + 4 + 4 + 4 * HistogramBuckets.Count;
             if (!FileBounds.CountFits(count, fs.Length - fs.Position, perEdge)) return false;
@@ -53,6 +53,7 @@ internal static partial class ServiceGraphSidecar
                 for (int b = 0; b < HistogramBuckets.Count; b++) buckets[b] = br.ReadUInt32();
                 edges.Add(new ServiceEdgeRecord { From = from, To = to, CallCount = calls, ErrorCount = errors, Buckets = buckets });
             }
+            ReadLimits(br, version, edges);
             return fs.Position == fs.Length;
         }
         catch (Exception ex) when (FileBounds.DescribesContent(ex))
@@ -120,6 +121,8 @@ internal static partial class ServiceGraphSidecar
                 acc.ErrorCount += e.ErrorCount;
                 var b = e.Buckets;
                 for (int i = 0; i < HistogramBuckets.Count && i < b.Length; i++) acc.Buckets[i] += b[i];
+                acc.MinNanos = Math.Min(acc.MinNanos, e.MinDurationNanos);
+                acc.MaxNanos = Math.Max(acc.MaxNanos, e.MaxDurationNanos);
             }
         }
 
@@ -164,10 +167,7 @@ internal static partial class ServiceGraphSidecar
         private void Count(string from, string to, SpanStatusCode status, long durationNanos)
         {
             if (string.Equals(from, to, StringComparison.Ordinal)) return;
-            var e = EdgeFor(from, to);
-            e.CallCount++;
-            if (status == SpanStatusCode.Error) e.ErrorCount++;
-            e.Buckets[HistogramBuckets.IndexOf(durationNanos)]++;
+            EdgeFor(from, to).Count(status, durationNanos);
             CrossSourceCalls++;
         }
 
@@ -197,26 +197,7 @@ internal static partial class ServiceGraphSidecar
         /// <summary>Writes the summed edges to <paramref name="path"/>, fsynced — or nothing for an empty set, as the flush does.</summary>
         public void Write(string path)
         {
-            if (_edges.Count == 0) return;
-            using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096);
-            using var bw = new BinaryWriter(fs);
-
-            bw.Write(GraphMagic);
-            bw.Write(Version);
-            bw.Write((uint)_edges.Count);
-            foreach (var ((from, to), e) in _edges)
-            {
-                var fb = Encoding.UTF8.GetBytes(from);
-                var tb = Encoding.UTF8.GetBytes(to);
-                bw.Write((ushort)fb.Length); bw.Write(fb);
-                bw.Write((ushort)tb.Length); bw.Write(tb);
-                bw.Write(e.CallCount);
-                bw.Write(e.ErrorCount);
-                foreach (var b in e.Buckets) bw.Write(b);
-            }
-
-            bw.Flush();
-            fs.Flush(flushToDisk: true);
+            if (_edges.Count > 0) WriteFile(path, _edges);
         }
 
         private readonly record struct Pending(string Service, int Source, SpanStatusCode Status, long DurationNanos);

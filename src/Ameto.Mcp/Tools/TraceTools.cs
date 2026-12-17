@@ -259,9 +259,9 @@ internal sealed class TraceTools
                     row.SpanCount.ToString(CultureInfo.InvariantCulture),
                     row.ErrorCount.ToString(CultureInfo.InvariantCulture),
                     Percent(row.ErrorCount, row.SpanCount),
-                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.50)),
-                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.95)),
-                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.99)),
+                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.50, row.MinDurationNanos, row.MaxDurationNanos)),
+                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.95, row.MinDurationNanos, row.MaxDurationNanos)),
+                    Ms(HistogramBuckets.Percentile(row.Buckets, 0.99, row.MinDurationNanos, row.MaxDurationNanos)),
                 ]);
             sb.Append('\n');
             EventTable.WriteGrid(sb, ["service", "spans", "errors", "error %", "p50", "p95", "p99"], grid);

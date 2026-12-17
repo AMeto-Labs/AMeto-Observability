@@ -93,15 +93,6 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
   max-height: var(--m-key-room);
 }
 
-/* A window lower than the least the dialog is. Its margins are gone by then, and it scrolls as
-   a whole: the line of its title and the key's are what is seen first, Done's row is at its
-   end. Where it is scrolled to is kept from one key to the next, and Done with it. */
-@media (max-height: $m-key-least) {
-  :host ::ng-deep .m-key-dialog .modal {
-    overflow-y: auto;
-  }
-}
-
 /* The header takes the height its title has, and keeps it. */
 :host ::ng-deep .m-key-dialog .modal__header {
   flex-shrink: 0;
@@ -140,7 +131,6 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
   scrollbar-width: none;
   animation: m-key-title-cut linear both;
   animation-timeline: scroll(self);
-  mask-image: #{'linear-gradient(#000 calc(100% - 1lh), rgb(0 0 0 / calc(1 - 0.75 * var(--m-key-cut, 0))))'};
 }
 
 :host ::ng-deep .m-key-dialog .modal__title::-webkit-scrollbar {
@@ -153,14 +143,48 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
   100% { --m-key-cut: 0; }
 }
 
-/* The body does not scroll; its middle does, and Done's row stands under that. It is never
-   lower than the key's line and the row in its padding: the key is not what gives way to a
-   low window. The space between the middle and the row belongs to the middle (below), so
-   that it gives way with it. */
+/* What fades the line: the dialog's own colour, laid over the last line in sight — it stays
+   at the foot of what is seen of the title, and takes no room there. Laid over, not cut out
+   of the title with a mask: a mask cut the title's focus ring away with the line, and a title
+   that is cut is a stop for Tab. And no further than half-way to that colour: past it the
+   feet of the letters fell under the contrast a text of this size is owed (4.5 to 1). */
+:host ::ng-deep .m-key-dialog .modal__title::after {
+  display: block;
+  position: sticky;
+  bottom: 0;
+  height: 1lh;
+  margin-top: -1lh;
+  background: linear-gradient(transparent, var(--bg-secondary));
+  opacity: calc(0.5 * var(--m-key-cut, 0));
+  pointer-events: none;
+  content: '';
+}
+
+/* The body does not scroll; its middle does, and Done's row stands under that. The least the
+   body is: its padding and the row. In a window the dialog fits, the title's ceiling leaves it
+   the key's line as well; what those sums do not know of — borders drawn thicker at a page
+   zoom below 100 %, a line of the title drawn taller — the middle gives up, and Done stays
+   where it is for every key. The space between the middle and the row belongs to the middle
+   (below), so that it gives way with it. */
 :host ::ng-deep .m-key-dialog .modal__body {
   gap: 0;
-  min-height: $m-key-body;
+  min-height: $m-key-body - $m-key-row;
   overflow: hidden;
+}
+
+/* A window lower than the least the dialog is. Its margins are gone by then, and the key's
+   line gives way no further: the dialog scrolls as a whole instead — the line of its title and
+   the key's are what is seen first, Done's row is at its end. Where it is scrolled to is kept
+   from one key to the next, and Done with it. (After the body's own rule: of two that say how
+   low the body may be, the later one holds.) */
+@media (max-height: $m-key-least) {
+  :host ::ng-deep .m-key-dialog .modal {
+    overflow-y: auto;
+  }
+
+  :host ::ng-deep .m-key-dialog .modal__body {
+    min-height: $m-key-body;
+  }
 }
 
 /* The key and what is said of it: what scrolls first, and all that a scroll bar narrows while

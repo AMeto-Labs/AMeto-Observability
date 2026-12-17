@@ -161,15 +161,17 @@
         touches its digits (<code>- 3</code> is an error), and <code>duration</code> refuses a negative value.
         Any other character outside a quoted string is an error, named by its code point — including the
         <code>−</code> (U+2212) that documents and chat tools paste for a minus.</li>
-        <li>Strings: <code>'…'</code> <code>"…"</code> or backticks</li>
+        <li>Strings: <code>'…'</code> <code>"…"</code> or backticks. In quotes a backslash begins an escape, as in
+        Tempo: <code>\"</code> is a quote, <code>\\</code> a backslash, <code>\n</code> a line break. In backticks
+        it stands for itself.</li>
         <li>Regular expressions: <code>=~</code> matches <code>name</code>, <code>service</code> or an attribute
         against a pattern <b>anchored at both ends</b>, as in Tempo — <code>&#123; name =~ '.*checkout.*' &#125;</code>
         is "contains" — and, like every string comparison here, ignoring case (<code>(?-i)</code> in the
         pattern turns case back on); <code>!~</code> is its negation. A string with none of
         <code>\ . * + ? | ( ) [ ] &#123; &#125; ^ $</code> is not a pattern: it compares as <code>=</code>
         and <code>!=</code> do. <code>.</code> stops at a line break; <code>(?s)</code> lets it pass.
-        Backslashes are kept as written: <code>"a\.b"</code> is a literal dot, which Tempo writes
-        <code>"a\\.b"</code>; here <code>\\</code> is two backslashes, in a pattern one literal backslash.
+        Write a pattern with a backslash in backticks: <code>`a\.b`</code> is a literal dot. In quotes it is
+        <code>"a\\.b"</code>, as in Tempo.
         Matching takes linear time: lookarounds, backreferences, atomic groups, conditionals and
         <code>\G</code> are an error, and so is a pattern longer than 1 024 characters. A match that runs
         longer than 250 ms on one value, or a query's matches longer than 5 s all together, ends the query

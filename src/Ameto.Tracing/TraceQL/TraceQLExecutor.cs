@@ -238,7 +238,8 @@ public static partial class TraceQLExecutor
     /// </summary>
     /// <exception cref="TraceQLException">A regular expression of the query ran past its clock on one
     /// value, or the page's matches past its <see cref="TraceQLMatchBudget"/> — a budget of the page's
-    /// own; a caller running one query over several pages hands each page's evaluator the same one.</exception>
+    /// own; a caller running one query over several pages hands every page the same one, through the overload
+    /// that takes one.</exception>
     public static Task<TraceQueryPage> ExecuteAsync(
         ITraceProvider  provider,
         SpanPredicate   predicate,
@@ -299,6 +300,32 @@ public static partial class TraceQLExecutor
         SpanScanLimits  limits,
         CancellationToken ct) =>
         ExecuteAsync(provider, new SpanPredicateEvaluator(predicate), fromNano, toNano, limit, limits, ct);
+
+    /// <summary>
+    /// The same in nanoseconds, bounded by <paramref name="limits"/> (<c>default</c>: by nothing beside its limit), its
+    /// matches timed against <paramref name="matches"/>: the ONE budget of a query read page after page. A caller paging
+    /// one query hands every page the same one, so that its pages match for <see cref="TraceQLMatchBudget.Limit"/>
+    /// together, not for that long each — as the TraceQL stream's pages do, and an alert rule's asks
+    /// (<c>AggregateAsync</c>, the overload that takes one). Null: a budget of this page's own, as the overloads
+    /// without one. One page at a time: a budget is not for two pages at once (<see cref="TraceQLMatchBudget"/>).
+    ///
+    /// <para>One overload takes both, and none the budget alone: beside the one with limits, it would make a call
+    /// that passes <c>default</c> in that place ambiguous.</para>
+    /// </summary>
+    /// <exception cref="TraceQLException">As for the overload in milliseconds; the matches past
+    /// <paramref name="matches"/> — this page's together with those of the pages that charged it before.</exception>
+    public static Task<TraceQueryPage> ExecuteAsync(
+        ITraceProvider      provider,
+        SpanPredicate       predicate,
+        long                fromNano,
+        long                toNano,
+        int                 limit,
+        SpanScanLimits      limits,
+        TraceQLMatchBudget? matches,
+        CancellationToken   ct) =>
+        ExecuteAsync(provider,
+            matches is null ? new SpanPredicateEvaluator(predicate) : new SpanPredicateEvaluator(predicate, matches),
+            fromNano, toNano, limit, limits, ct);
 
     /// <summary>
     /// The page, its spans selected by <paramref name="evaluator"/> — ONE per page, never shared: it
@@ -488,6 +515,7 @@ public static partial class TraceQLExecutor
             if (s.Status == SpanStatusCode.Error) hasErr = true;
             services.Add(s.ServiceName);
         }
+        bool ofRoot = root is not null;
         root ??= spans.MinBy(s => s.StartTimeUnixNano)!;
 
         // OUT OF THE BLOB, NOT OUT OF THE MEMOISED DICTIONARY — the same walk the trace list
@@ -513,6 +541,7 @@ public static partial class TraceQLExecutor
             StartTimeUnixNano = root.StartTimeUnixNano,
             DurationNanos     = root.DurationNanos,
             SpanCount         = spans.Count,
+            HasRoot           = ofRoot ? true : null,
         };
     }
 

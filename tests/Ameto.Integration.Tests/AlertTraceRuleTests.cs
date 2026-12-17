@@ -640,6 +640,41 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Contains("some", StringComparison.Ordinal) && l.Contains("the second read failed", StringComparison.Ordinal));
     }
 
+    // ── A filter an earlier parser read as another (#209, #216) ─────────────────
+
+    /// <summary>
+    /// A RULE SAVED WITH A STATUS THAT IS NONE — <c>status = eror</c>, which the parser read as
+    /// <c>unset</c> until #216 — counted the spans whose status was never set, and stops being checked:
+    /// it neither fires on them nor is rewritten to say <c>unset</c>, which nobody asked for. Its state
+    /// says why, in the parser's words, the log says it once, and the edit that names a status has it
+    /// checked again. So does one by a duration past the longest, which was cut to it.
+    /// </summary>
+    [Theory]
+    [InlineData("{ status = eror }",          "'eror' is not a status: a span's status is error, ok or unset")]
+    [InlineData("{ duration < 10000000h }",   "10000000h is above 9223372036854775807 ns, the longest a span's duration can be")]
+    public async Task A_rule_whose_filter_is_refused_now_is_not_checked_until_it_is_edited(string filter, string why)
+    {
+        Spans(6, status: SpanStatusCode.Unset);
+        Spans(2, status: SpanStatusCode.Error);
+        var rule = TraceRule("typo", filter, AlertMeasureKind.Count, 1);
+
+        await Check();
+        await Check();
+
+        var state = State("typo");
+        Assert.Equal(why, state.Error);
+        Assert.Equal((AlertState.Ok, DateTimeOffset.MinValue), (state.State, state.EvaluatedAt));
+        Assert.Empty(_sent);
+        Assert.Equal(filter, _store.GetById("typo")!.Filter);   // kept as it was written
+        Assert.Single(_log.Lines, l => l.Contains("typo", StringComparison.Ordinal) && l.Contains("does not parse", StringComparison.Ordinal)
+                                    && l.Contains(why, StringComparison.Ordinal));
+
+        Save(WithFilter(rule, "{ status = error }"));
+        await Check();
+        Assert.Null(State("typo").Error);
+        Assert.Equal(2, Assert.Single(_sent).Value);
+    }
+
     // ── A filter slow to match (Д4.1, round 2) ──────────────────────────────────
 
     /// <summary>
@@ -653,7 +688,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     {
         const string Slow = @"(\w{0,99}){10}x";
         Spans(1, name: new string('a', 2_000));
-        var rule = TraceRule("slow", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var reading = await Read(rule);
         Assert.NotNull(reading.Error);
@@ -778,7 +813,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         _more.Add(ev);
         Spans(3);
         Spans(1, name: new string('a', 2_000), agoMs: SegmentFaults.SegmentAgoMs);   // in the segment
-        var rule = TraceRule("slow-again", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow-again", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var reading = await Read(rule, ev);
         Assert.Equal(2, store.Reads);
@@ -1472,7 +1507,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         const string Slow = @"(\w{0,99}){10}x";
         Spans(3);
         Spans(1, name: new string('a', 2_000), agoMs: 35 * 60_000);
-        var rule = TraceRule("slow-history", "{ name =~ \"" + Slow + "\" }", AlertMeasureKind.Count, 1);
+        var rule = TraceRule("slow-history", "{ name =~ `" + Slow + "` }", AlertMeasureKind.Count, 1);
 
         var b = await _evaluator.BacktestAsync(rule, TimeSpan.FromHours(1));
         Assert.Null(b.Error);
@@ -1603,6 +1638,115 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         var after = Assert.Single(State("restart").Groups!);
         Assert.Equal((before.Id, AlertState.Firing, before.FiringSince, "tester"), (after.Id, after.State, after.FiringSince, after.AckedBy));
+    }
+
+    /// <summary>
+    /// A rule whose filter was saved before TraceQL's strings had escapes (#214) is read in other words
+    /// that ask the same, and its groups were tracked under the words it had: they are its groups still —
+    /// firing, under their ids, nothing sent — and the first check writes the words it has now into their
+    /// rows. The rule's own row keeps its text until the rule is saved, and the groups outlive that too.
+    /// </summary>
+    /// <remarks>Saved before that first check, see <see cref="A_rule_saved_before_its_first_check_after_the_upgrade_keeps_its_groups"/>.</remarks>
+    [Fact]
+    public async Task A_group_tracked_under_a_filter_written_before_strings_had_escapes_survives_the_upgrade()
+    {
+        var group = await FiringUnderAFilterBeforeEscapes();
+
+        for (int start = 0; start < 3; start++)
+        {
+            if (start == 2) _store.Upsert(_store.GetById("escapes")!);   // saved as it is read: its row has the words now
+            await RestartReadingTheRules();
+            Assert.Equal((ReadNow, WrittenBefore), (_store.GetById("escapes")!.Filter, _store.GetById("escapes")!.FilterBeforeEscapes));
+            await Check();
+            Assert.Empty(_sent);
+            var after = Assert.Single(State("escapes").Groups!);
+            Assert.Equal((group.Id, AlertState.Firing, group.FiringSince), (after.Id, after.State, after.FiringSince));
+            Assert.Equal([DefinitionOf(ReadNow)], DefinitionHashes("escapes"));
+        }
+    }
+
+    /// <summary>
+    /// The same rule saved after the upgrade before any check of it — turned off and on, its name changed — and
+    /// the server started again: its groups' rows still say the text its filter had, and they are its groups.
+    /// Not when the save gave it another filter: they were tracked under another definition then, and the next
+    /// check closes them, as after any edit no check saw.
+    /// </summary>
+    [Theory]
+    [InlineData(ReadNow)]
+    [InlineData("{ status = error && service = \"checkout\" }")]
+    public async Task A_rule_saved_before_its_first_check_after_the_upgrade_keeps_its_groups(string saved)
+    {
+        var group = await FiringUnderAFilterBeforeEscapes();
+        await RestartReadingTheRules();
+        var rule = _store.GetById("escapes")!;
+        _store.Upsert(new AlertRule
+        {
+            Id = rule.Id, Name = "renamed", Source = rule.Source, Filter = saved, FilterBeforeEscapes = rule.FilterBeforeEscapes, Measure = rule.Measure,
+            GroupBy = rule.GroupBy, PerGroup = rule.PerGroup, Threshold = rule.Threshold, Window = rule.Window, Cooldown = rule.Cooldown,
+        });
+        await RestartReadingTheRules();
+        Assert.Equal([DefinitionOf(WrittenBefore)], DefinitionHashes("escapes"));   // no check has been made since
+        await Check();
+
+        var after = Assert.Single(State("escapes").Groups!);
+        Assert.Equal((group.Id, AlertState.Firing), (after.Id, after.State));
+        Assert.Equal([DefinitionOf(saved)], DefinitionHashes("escapes"));
+        if (saved == ReadNow)
+        {
+            Assert.Empty(_sent);
+            Assert.Equal(group.FiringSince, after.FiringSince);
+        }
+        else Assert.Equal([AlertState.Ok, AlertState.Firing], _sent.Select(f => f.State).Order());
+    }
+
+    private const string WrittenBefore = @"{ status = error && service =~ ""Check\w+"" }", ReadNow = @"{ status = error && service =~ `Check\w+` }";
+
+    private static string DefinitionOf(string filter) => AlertGroup.IdOf(string.Join('\u0001', "traceql", filter, "Count", "service"));
+
+    /// <summary>The group "Checkout" of the rule "escapes", firing, as the release before strings had escapes left it.</summary>
+    private async Task<AlertGroupStateSnapshot> FiringUnderAFilterBeforeEscapes()
+    {
+        Spans(6, service: "Checkout", status: SpanStatusCode.Error);
+        TraceRule("escapes", ReadNow, AlertMeasureKind.Count, 5, groupBy: ["service"], perGroup: true);
+        await Check();
+        var group = Assert.Single(State("escapes").Groups!);
+        Assert.Equal(("Checkout", AlertState.Firing), (group.Label, group.State));
+        Assert.Equal([DefinitionOf(ReadNow)], DefinitionHashes("escapes"));
+        SaveAsTheReleaseBefore("escapes", WrittenBefore, DefinitionOf(WrittenBefore));
+        _sent.Clear();
+        return group;
+    }
+
+    /// <summary>A trace rule's row and its groups' rows as the release before wrote them, with <paramref name="filter"/>.</summary>
+    private void SaveAsTheReleaseBefore(string ruleId, string filter, string definitionHash)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT data FROM alert_rules WHERE id = $rule";
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        var data = System.Text.Json.Nodes.JsonNode.Parse((string)cmd.ExecuteScalar()!)!;
+        data["Filter"] = filter;
+        cmd.CommandText = """
+            UPDATE alert_rules SET data = $data, filter_go = NULL WHERE id = $rule;
+            UPDATE alert_group_state SET definition_hash = $hash WHERE rule_id = $rule;
+            """;
+        cmd.Parameters.AddWithValue("$data", data.ToJsonString());
+        cmd.Parameters.AddWithValue("$hash", definitionHash);
+        cmd.ExecuteNonQuery();
+    }
+
+    private List<string?> DefinitionHashes(string ruleId)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_root, "alerts", "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT definition_hash FROM alert_group_state WHERE rule_id = $rule";
+        cmd.Parameters.AddWithValue("$rule", ruleId);
+        using var r = cmd.ExecuteReader();
+        var hashes = new List<string?>();
+        while (r.Read()) hashes.Add(r.IsDBNull(0) ? null : r.GetString(0));
+        return hashes;
     }
 
     /// <summary>
@@ -2189,12 +2333,12 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
             Buckets = buckets, OutsideAtMost = 4,
         }]));
         _more.Add(ev);
-        double p95 = HistogramBuckets.Percentile(buckets, 0.95), p50 = HistogramBuckets.Percentile(buckets, 0.50);
+        double p95 = HistogramBuckets.Percentile(buckets, 0.95, 4_000_000, 320_000_000), p50 = HistogramBuckets.Percentile(buckets, 0.50, 4_000_000, 320_000_000);
         foreach (var (kind, threshold, value) in new (AlertMeasureKind, double, double)[]
                  {
-                     (AlertMeasureKind.P95, 200, p95), (AlertMeasureKind.P95, 250, p95), (AlertMeasureKind.P95, 400, double.NaN), (AlertMeasureKind.P95, 501, p95),
+                     (AlertMeasureKind.P95, 200, p95), (AlertMeasureKind.P95, 250, p95), (AlertMeasureKind.P95, 300, double.NaN), (AlertMeasureKind.P95, 321, p95),
                      (AlertMeasureKind.Max, 250, 320), (AlertMeasureKind.Max, 300, double.NaN), (AlertMeasureKind.Max, 321, 320),
-                     (AlertMeasureKind.P50, 1,   p50), (AlertMeasureKind.P50, 4,   double.NaN), (AlertMeasureKind.P50, 6,   p50),
+                     (AlertMeasureKind.P50, 4,   p50), (AlertMeasureKind.P50, 4.5, double.NaN), (AlertMeasureKind.P50, 5.1, p50),
                  })
         {
             var rule = TraceRule($"{kind}-{threshold}", "{}", kind, threshold);
@@ -2215,7 +2359,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         // 95 short spans and 5 long, up to 1 outside: the p95 of 100 is the 95th shortest, the last
         // short one; of 99 it is the 95th too — the first long one, if the one outside is short. A p95
-        // of 1 to 5 ms or of 250 to 500: no verdict at 200.
+        // of 4 to 5 ms or of 250 to 320: no verdict at 200.
         var edges = new uint[HistogramBuckets.Count];
         edges[HistogramBuckets.IndexOf(4_000_000)]   = 95;
         edges[HistogramBuckets.IndexOf(300_000_000)] = 5;
@@ -2227,6 +2371,32 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         _more.Add(ranked);
         var rank = TraceRule("rank", "{}", AlertMeasureKind.P95, 200);
         Assert.Equal(double.NaN, ValueOf(rank, await Read(rank, ranked)));
+    }
+
+    /// <summary>
+    /// THE LAST BUCKET'S BOUND IS THE LONGEST SPAN, not twice the shortest one counted: of a span of 31
+    /// minutes and one of a day, the first may be the one outside, and the p50 of what is left is a day.
+    /// Reverted (the bucket's own edge): a p50 of at most 62 minutes, and "not past two hours" is said of
+    /// a window whose p50 may be a day.
+    /// </summary>
+    [Fact]
+    public async Task In_the_last_bucket_a_percentile_is_decided_past_the_longest_span_alone()
+    {
+        const long Minute = 60_000_000_000;
+        var buckets = new uint[HistogramBuckets.Count];
+        buckets[^1] = 2;
+        var ev = NewEvaluator(traces: new StatsAlone([new ServiceSegmentStats
+        {
+            ServiceName = "checkout", SpanCount = 2, MinDurationNanos = 31 * Minute, MaxDurationNanos = 24 * 60 * Minute,
+            Buckets = buckets, OutsideAtMost = 1,
+        }]));
+        _more.Add(ev);
+        double p50 = HistogramBuckets.Percentile(buckets, 0.50, 31 * Minute, 24 * 60 * Minute);
+        foreach (var (minutes, value) in new[] { (30, p50), (120, double.NaN), (24 * 60 + 1, p50) })
+        {
+            var rule = TraceRule($"day-{minutes}", "{}", AlertMeasureKind.P50, minutes * 60_000.0);
+            Assert.Equal((rule.Id, value), (rule.Id, ValueOf(rule, await Read(rule, ev))));
+        }
     }
 
     /// <summary>
@@ -3029,9 +3199,9 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         {
             (TraceMetricKind.SpanCount,    40),
             (TraceMetricKind.ErrorRatePct, 25),
-            (TraceMetricKind.P50Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.50)),
-            (TraceMetricKind.P95Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.95)),
-            (TraceMetricKind.P99Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.99)),
+            (TraceMetricKind.P50Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.50, 4_000_000, 300_000_000)),
+            (TraceMetricKind.P95Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.95, 4_000_000, 300_000_000)),
+            (TraceMetricKind.P99Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.99, 4_000_000, 300_000_000)),
         };
         var doubted = Doubted();
         var bounded = Doubted(spanLimit: 5);
@@ -3053,6 +3223,69 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         // A window with no span of the service is 0 for every statistic, as it always was.
         foreach (var metric in Enum.GetValues<TraceMetricKind>())
             Assert.Equal(0, await ValueAsync(LegacyRule("none-" + metric, "nobody", metric, 1)));
+    }
+
+    /// <summary>
+    /// The bounds of a value read from statistics that may count spans from outside the window are drawn in
+    /// to the shortest and the longest span counted (#213): a hundred spans of 6 to 8 ms, one of them
+    /// perhaps outside, have a p95 and a longest of 6 to 8 ms — decided at 5.5 and at 9, where the bucket's
+    /// 5 to 10 left both open. A service with no span counted has no shortest one to draw in to.
+    /// </summary>
+    [Fact]
+    public async Task The_bounds_of_a_doubted_value_are_drawn_in_to_the_spans_counted()
+    {
+        var buckets = new uint[HistogramBuckets.Count];
+        buckets[HistogramBuckets.IndexOf(6_000_000)] = 100;
+        var ev = NewEvaluator(traces: new StatsAlone(
+        [
+            new ServiceSegmentStats { ServiceName = "checkout", SpanCount = 100, MinDurationNanos = 6_000_000, MaxDurationNanos = 8_000_000, Buckets = buckets, OutsideAtMost = 1 },
+            new ServiceSegmentStats { ServiceName = "idle" },
+        ]));
+        _more.Add(ev);
+        foreach (var (kind, value) in new[] { (AlertMeasureKind.P50, 7.0), (AlertMeasureKind.P95, 7.9), (AlertMeasureKind.Max, 8.0) })
+            foreach (var (threshold, read) in new[] { (5.5, value), (7, double.NaN), (9, value) })
+            {
+                var rule = TraceRule($"{kind}-{threshold}", "{}", kind, threshold);
+                Assert.Equal((rule.Id, read), (rule.Id, Math.Round(ValueOf(rule, await Read(rule, ev)), 9)));
+            }
+    }
+
+    /// <summary>
+    /// A percentile lies between the shortest and the longest span (#213): of spans of 6 ms it is 6 ms,
+    /// where it was read off the bucket's edges — a p95 of 9.75 ms, past a threshold no span reached. From
+    /// the statistics and from the spans, of a measure and of a rule saved before measures.
+    /// </summary>
+    [Fact]
+    public async Task A_percentile_rule_does_not_fire_at_a_threshold_no_span_reached()
+    {
+        Spans(100, service: "checkout", durationMs: 6);
+        var doubted = Doubted();
+        foreach (var kind in new[] { AlertMeasureKind.P50, AlertMeasureKind.P95, AlertMeasureKind.P99 })
+        {
+            var rule = TraceRule("m-" + kind, "{ service = \"checkout\" }", kind, 8, cmp: AlertComparator.GreaterThan);
+            var stats = await Read(rule);
+            var spans = await Read(rule, doubted);
+            Assert.Equal((AlertReadRoad.Stats, 6.0, AlertReadRoad.Spans, 6.0), (stats.Road, ValueOf(rule, stats), spans.Road, ValueOf(rule, spans)));
+        }
+        foreach (var metric in new[] { TraceMetricKind.P50Ms, TraceMetricKind.P95Ms, TraceMetricKind.P99Ms })
+            Assert.Equal(6, await ValueAsync(LegacyRule("l-" + metric, "checkout", metric, 8)));
+
+        await Check();
+        Assert.Empty(_sent);
+
+        TraceRule("reached", "{ service = \"checkout\" }", AlertMeasureKind.P95, 6);   // at least 6: every span did
+        await Check();
+        Assert.Equal("reached", Assert.Single(_sent).Rule.Id);
+    }
+
+    /// <summary>A row of no spans has no shortest one: its 0 is not the shortest of the others, whose percentile it would draw down.</summary>
+    [Fact]
+    public async Task A_service_of_no_spans_gives_a_percentile_no_lower_end()
+    {
+        var ev = NewEvaluator(traces: new StatsAlone([Timed("checkout", 100, durationMs: 6), new ServiceSegmentStats { ServiceName = "billing" }]));
+        _more.Add(ev);
+        foreach (var rule in new[] { TraceRule("all", "{}", AlertMeasureKind.P50, 8), LegacyRule("l-all", null, TraceMetricKind.P50Ms, 8) })
+            Assert.Equal((rule.Id, 6.0), (rule.Id, ValueOf(rule, await Read(rule, ev))));
     }
 
     [Fact]

@@ -154,6 +154,7 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     windowSeconds: +d.windowSeconds, forSeconds: +d.forSeconds, cooldownSeconds: +d.cooldownSeconds,
     repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
     filter: log || tql ? d.filter : undefined,
+    stringEscapes: true,
     noData: log ? d.noData : undefined,
     // Sent for every split, a count's included: on a log rule a group-by takes effect with a
     // measure (or a per-group split), so "the worst group's count" says Count explicitly. A

@@ -285,6 +285,35 @@ public sealed class StatsPageEndpointsTests
             DateTimeOffset.ParseExact(roundTrip.GetString()!, "O", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds();
     }
 
+    /// <summary>
+    /// The percentiles lie between the window's shortest and longest span (#213): the tiles' over every
+    /// service, a latency row's over its own. They were placed between their bucket's edges — these
+    /// spans' p95 was 9.75 ms beside a Max of 8. A service with no span counted has no shortest one.
+    /// </summary>
+    [Fact]
+    public async Task Percentiles_lie_between_the_shortest_and_the_longest_span()
+    {
+        static ServiceSegmentStats Of(string service, uint count, long minMs, long maxMs)
+        {
+            var buckets = new uint[HistogramBuckets.Count];
+            buckets[HistogramBuckets.IndexOf(maxMs * 1_000_000)] = count;
+            return new() { ServiceName = service, SpanCount = count, Buckets = buckets, MinDurationNanos = minMs * 1_000_000, MaxDurationNanos = maxMs * 1_000_000 };
+        }
+        long to = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+        using var factory = new FixedSpanReadFactory(new TraceStatsRead(
+            [Of("billing", 60, 6, 6), Of("idle", 0, 0, 0), Of("ledger", 40, 7, 8)], to - 3_600_000_000_000L, to, 0, false));
+        var client = factory.CreateClient();
+
+        var tiles = await client.GetFromJsonAsync<JsonElement>("/api/traces/stats");
+        Assert.Equal((7.0, 7.9, 7.98, 8.0), (Ms(tiles, "p50LatencyMs"), Ms(tiles, "p95LatencyMs"), Ms(tiles, "p99LatencyMs"), Ms(tiles, "maxLatencyMs")));
+
+        var rows = (await client.GetFromJsonAsync<JsonElement>("/api/traces/latency")).EnumerateArray().ToDictionary(r => r.GetProperty("service").GetString()!);
+        foreach (string p in new[] { "p50Ms", "p95Ms", "p99Ms", "p999Ms" }) Assert.Equal((p, 6.0), (p, Ms(rows["billing"], p)));
+        Assert.Equal((7.5, 7.95, 8.0), (Ms(rows["ledger"], "p50Ms"), Ms(rows["ledger"], "p95Ms"), Ms(rows["ledger"], "p999Ms")));   // of 40: the 20th, the 38th and the last
+
+        static double Ms(JsonElement of, string property) => Math.Round(of.GetProperty(property).GetDouble(), 9);
+    }
+
     /// <summary>The span statistics provider replaced by one that gives the same read, whatever the window.</summary>
     private sealed class FixedSpanReadFactory(TraceStatsRead read) : AmetoWebAppFactory
     {

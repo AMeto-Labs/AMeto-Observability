@@ -56,7 +56,10 @@ public sealed partial class AlertEvaluator
     /// label filter and keys, as the engine reads them. Groups tracked under one definition mean
     /// nothing under another (see <see cref="EvaluateGroups"/>).
     /// </summary>
-    private static string GroupDefinition(AlertRule rule)
+    private static string GroupDefinition(AlertRule rule) => GroupDefinition(rule, rule.Filter);
+
+    /// <summary>The same, of the rule with <paramref name="filter"/>: a restart asks for the text the rule's filter had (<see cref="AlertRule.FilterBeforeEscapes"/>).</summary>
+    private static string GroupDefinition(AlertRule rule, string? filter)
     {
         var m = rule.EffectiveMeasure;
         string keys = string.Join('\u0002', rule.GroupBy ?? []);
@@ -69,10 +72,10 @@ public sealed partial class AlertEvaluator
                 string.Join('\u0002', (rule.Labels ?? []).OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => l.Key + "=" + l.Value)),
                 keys),
             AlertSource.Trace => string.Join('\u0001',
-                rule.IsTraceQuery ? "traceql" : "trace", rule.Filter ?? "", m.Kind.ToString(), keys),
+                rule.IsTraceQuery ? "traceql" : "trace", filter ?? "", m.Kind.ToString(), keys),
             _ => string.Join('\u0001',
                 rule.IsPlainLogCount ? "count" : "select",
-                rule.Filter ?? "", m.Kind.ToString(), m.Property ?? "", keys),
+                filter ?? "", m.Kind.ToString(), m.Property ?? "", keys),
         };
     }
 

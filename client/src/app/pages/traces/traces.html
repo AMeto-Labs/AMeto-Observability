@@ -152,12 +152,14 @@
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms"
+                     (keyup.enter)="applyFilters()" />
             </div>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms" />
+              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms"
+                     (keyup.enter)="applyFilters()" />
             </div>
 
             <select class="filter-select filter-select--http" [(ngModel)]="filterHttpStatus">
@@ -455,7 +457,13 @@
                     <div class="trace-row-body">
                       <div class="trace-ts-line">
                         <span class="trace-ts">{{ fmtTraceTime(trace.startTimeUnixNano) }}</span>
-                        <span class="trace-dur">{{ fmtDurNs(trace.durationNanos) }}</span>
+                        <!-- hasRoot is false only where the list read the trace and found no root;
+                             null (a TraceQL row) and undefined (an older server) are not that. -->
+                        @if (trace.hasRoot === false) {
+                          <span class="trace-dur none" [title]="noRootHint">—</span>
+                        } @else {
+                          <span class="trace-dur">{{ fmtDurNs(trace.durationNanos) }}</span>
+                        }
                         @if (trace.spanCount > 1) {
                           <span class="span-count">{{ trace.spanCount }} spans</span>
                         }
@@ -469,7 +477,11 @@
                             {{ trace.httpMethod }}
                           </span>
                         }
-                        <span class="trace-path">{{ trace.httpPath || trace.name }}</span>
+                        @if (trace.hasRoot === false) {
+                          <span class="trace-path none" [title]="noRootHint">No root span</span>
+                        } @else {
+                          <span class="trace-path">{{ trace.httpPath || trace.name }}</span>
+                        }
                       </div>
 
                       <!-- Service chips -->
@@ -528,6 +540,14 @@
               <lucide-icon name="x" [size]="14" />
             </button>
           </div>
+
+          <!-- Above the tabs: it is of the trace, whichever of them is open. -->
+          @if (rootless()) {
+            <div class="detail-note">
+              <lucide-icon name="info" [size]="12" />
+              <span>No root span received: the trace lasted at least {{ extentLabel() }}</span>
+            </div>
+          }
 
           <!-- Tabs -->
           <div class="detail-tabs">

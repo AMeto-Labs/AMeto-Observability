@@ -63,6 +63,12 @@ describe('a rule as a request', () => {
     });
   });
 
+  it('says that its filter is written with escapes, which a page opened before they came does not', () => {
+    const rule: AlertRule = { ...base, source: 'Trace', filter: '{ name =~ `\\d+` }', measure: { kind: 'Count' } };
+    expect(ruleToRequest(rule)).toMatchObject({ filter: '{ name =~ `\\d+` }', stringEscapes: true });
+    expect(definitionOnly(draftToRequest(ruleToDraft(rule))).stringEscapes).toBe(true);
+  });
+
   it('marks a channel added in the editor as matching no stored one', () => {
     const req = draftToRequest({ ...blankDraft(), name: 'n', channels: [newChannel('slack')] });
     expect((req.channels![0] as unknown as { ref: number }).ref).toBe(-1);

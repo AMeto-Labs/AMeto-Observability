@@ -192,7 +192,7 @@ public sealed class McpTraceStoppedFilterTests(McpTraceStoppedFilterTests.Host h
         var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "slow pattern", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
 
-        string filter = $"{{ name =~ \"{McpStoppedFilter.Slow}\" }}";
+        string filter = $"{{ name =~ `{McpStoppedFilter.Slow}` }}";
         var (text, isError) = await McpTraceTesting.Call(client, "traces_search", ("filter", filter));
         Assert.True(isError, text);
         Assert.StartsWith(
@@ -245,7 +245,7 @@ public sealed class McpTraceStoppedFilterTests(McpTraceStoppedFilterTests.Host h
         var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "slow in the read", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
 
-        string filter = $"{{ name =~ \"{McpStoppedFilter.Slow}\" }}";
+        string filter = $"{{ name =~ `{McpStoppedFilter.Slow}` }}";
         var (text, isError) = await McpTraceTesting.Call(client, "traces_search", ("filter", filter));
         Assert.True(isError, text);
         Assert.StartsWith(
@@ -269,8 +269,8 @@ public sealed class McpTraceStoppedFilterTests(McpTraceStoppedFilterTests.Host h
         // As the admin wrote it, and joined to a profile's scope: the engine's words, at the query.
         foreach (object body in new object[]
         {
-            new { signal = "traces", query = $"service = \"{service}\" && name =~ \"{McpStoppedFilter.Slow}\"" },
-            new { signal = "traces", profileId, query = $"name =~ \"{McpStoppedFilter.Slow}\"" },
+            new { signal = "traces", query = $"service = \"{service}\" && name =~ `{McpStoppedFilter.Slow}`" },
+            new { signal = "traces", profileId, query = $"name =~ `{McpStoppedFilter.Slow}`" },
         })
         {
             using var response = await admin.PostAsJsonAsync("/api/mcp/preview", body);
@@ -355,7 +355,7 @@ public sealed class McpTraceStoppedFilterOutOfTimeTests(McpTraceStoppedFilterOut
         var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "cut read", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
 
-        var (text, _) = await McpTraceTesting.Call(client, "traces_search", ("filter", $"{{ name =~ \"{McpStoppedFilter.Slow}\" }}"));
+        var (text, _) = await McpTraceTesting.Call(client, "traces_search", ("filter", $"{{ name =~ `{McpStoppedFilter.Slow}` }}"));
         Assert.Contains($"the time budget ran out while trace {trace} was read whole", text);
         Assert.DoesNotContain("could not be run to its end", text);
 

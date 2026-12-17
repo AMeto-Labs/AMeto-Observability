@@ -121,6 +121,17 @@ public sealed class AlertRule
     /// </summary>
     public string?                Filter     { get; init; }
     /// <summary>
+    /// The text this rule's TraceQL filter had before strings had escapes (#214), where the store read it in
+    /// other words that ask the same (<c>TraceQLString.FromBeforeEscapes</c>). Null otherwise.
+    ///
+    /// <para>KEPT WHEN THE RULE IS SAVED, and through a restart: a client that read the rule before — a page
+    /// left open over the upgrade, a script that puts the whole rule — sends this text and means it as it was
+    /// read then, and a group's row may still say it was tracked under it. Gone once the same text is saved
+    /// by a client that knows the escapes: it is the filter then, and says what it says now.</para>
+    /// </summary>
+    [JsonIgnore]
+    public string?                FilterBeforeEscapes { get; init; }
+    /// <summary>
     /// When true, the rule fires on the ABSENCE of matching events (dead-man's switch): its
     /// condition is <c>count &lt; 1</c>, whatever <see cref="Comparator"/> and
     /// <see cref="Threshold"/> were saved beside it (see <see cref="EffectiveComparator"/>).

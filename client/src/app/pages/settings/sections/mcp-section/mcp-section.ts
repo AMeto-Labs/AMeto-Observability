@@ -46,6 +46,9 @@ export const DONE_PAUSE_MS = 700;
  * 900 ms apart as one run, which is longer than the pause. Past this a click is somebody
  * clicking, however the browser counts it: every click made inside the system's interval
  * lengthens the run, and a rule with no end to it would drop them all, without a word.
+ *
+ * The page behind the last key's dialog is shielded for as long, from the click that took the
+ * key down (`pageShielded`): there is no Done left to count the click.
  */
 export const DOUBLE_CLICK_MS = 1000;
 
@@ -143,19 +146,30 @@ export class McpSectionComponent {
   readonly doneHeld = signal(false);
   private donePause: ReturnType<typeof setTimeout> | undefined;
   /**
-   * True for the moment after the last key was taken down, while the page behind its dialog
-   * takes neither a click nor a press of Enter or Space. The shield in the template is drawn
-   * by this and shieldKey reads it: one word for both, so that the page is never shielded
-   * longer from the pointer than from the keys.
+   * True for a moment after the last key was taken down: for as long as a click may still be the
+   * rest of a double click on its Done (DOUBLE_CLICK_MS), which is longer than Done is held. A
+   * system set to a slow double click sends the second click after that pause, and it fell on the
+   * page — on a profile's row, on the navigation.
    */
-  readonly pageShielded = computed(() => this.doneHeld() && this.revealed() === null);
+  private readonly lastTakenDown = signal(false);
+  private shieldPause: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * True for that moment, while the page behind the last key's dialog takes neither a click nor a
+   * press of Enter or Space; a key that comes up meanwhile ends it, and has its own dialog over
+   * the page. The shield in the template is drawn by this and shieldKey reads it: one word for
+   * both, so that the page is never shielded longer from the pointer than from the keys.
+   */
+  readonly pageShielded = computed(() => this.lastTakenDown() && this.revealed() === null);
   /** When the key on screen came up (see DOUBLE_CLICK_MS). */
   private shownAt = 0;
   /** True from a press of Enter or Space that is not the page's (see shieldKey) until a press that is. */
   private pressSpent = false;
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => clearTimeout(this.donePause));
+    inject(DestroyRef).onDestroy(() => {
+      clearTimeout(this.donePause);
+      clearTimeout(this.shieldPause);
+    });
     // At the window and on the way down: before anything in the page hears the key.
     const shieldKey = (key: KeyboardEvent): void => this.shieldKey(key);
     window.addEventListener('keydown', shieldKey, true);
@@ -233,11 +247,16 @@ export class McpSectionComponent {
     if (click instanceof MouseEvent && click.detail > 1 && Date.now() - this.shownAt < DOUBLE_CLICK_MS) return;
     if (this.doneHeld() || this.revealed() !== key) return;
     this.store.acknowledgeKey(key);
-    // The press that took the last key down has done its work: what it repeats is not the page's.
-    if (this.revealed() === null) this.pressSpent = true;
     this.doneHeld.set(true);
     clearTimeout(this.donePause);
     this.donePause = setTimeout(() => this.doneHeld.set(false), DONE_PAUSE_MS);
+    if (this.revealed() !== null) return;
+    // That was the last key: its dialog goes, and the page behind it is shielded (pageShielded).
+    // The press that took it down has done its work: what it repeats is not the page's.
+    this.pressSpent = true;
+    this.lastTakenDown.set(true);
+    clearTimeout(this.shieldPause);
+    this.shieldPause = setTimeout(() => this.lastTakenDown.set(false), DOUBLE_CLICK_MS);
   }
 
   /**

@@ -256,15 +256,16 @@ the trace's events when the profile is offered that tool.
 `{ status = error }`, `{ .http.route = "/pay" && duration > 500ms }`,
 `{ service = "checkout" && .http.response.status_code >= 500 }`, `{ kind = server && .db.system != nil }`,
 `{ name =~ "GET /orders/.*" }`.
-An attribute is written with a leading dot and without a `span.` or `resource.` prefix; strings
-are in double quotes and compared without regard to case. `=~` and `!~` take a regular expression
-on `name`, `service` or an attribute, anchored at both ends and blind to case, as on the Traces
-page ([API](API.md#traces)); a string with none of `\ . * + ? | ( ) [ ] { } ^ $` is compared as
-`=` and `!=` compare it, and there is no other substring match. `nestedSetParent < 0` asks for
-root spans and `nestedSetParent >= 0` for the others, to a profile that sees every service. A
-filter is at most 4 000 characters. A filter may compare attributes, `name`, `service`, `kind`,
-`status` and `duration`; a kind of condition the guard does not know is refused by name (see
-[What a filter may ask about a hidden field](#what-a-filter-may-ask-about-a-hidden-field)).
+An attribute is written with a leading dot and without a `span.` or `resource.` prefix. Strings are
+in double quotes, where a backslash begins an escape (`\"`, `\\`, `\n`), or in backticks, where it
+stands for itself, as a pattern needs: `` name =~ `/orders/\d+` ``. They are compared without regard
+to case. `=~` and `!~` take a regular expression on `name`, `service` or an attribute, anchored at
+both ends and blind to case, as on the Traces page ([API](API.md#traces)); a string with none of
+`\ . * + ? | ( ) [ ] { } ^ $` is compared as `=` and `!=` compare it, and there is no other
+substring match. `nestedSetParent < 0` asks for root spans and `nestedSetParent >= 0` for the others,
+to a profile that sees every service. A filter is at most 4 000 characters. A filter may compare
+attributes, `name`, `service`, `kind`, `status` and `duration`; a kind of condition the guard does not
+know is refused by name (see [What a filter may ask about a hidden field](#what-a-filter-may-ask-about-a-hidden-field)).
 
 **A pattern that runs too long stops the call.** A regular expression that runs longer than
 250 ms on one value, or one page's matches that run longer than 5 s all together, end a search as
