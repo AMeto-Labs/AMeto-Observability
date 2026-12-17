@@ -40,7 +40,7 @@ public interface ISpanSink
     /// <summary>
     /// Interns a resource block's <c>service.name</c> ONCE and returns its pool index, so the
     /// spans under it do not each re-hash the same name. -1 when there is nothing to intern or
-    /// the pool is full — the span's bytes then carry it alone, and nothing is lost.
+    /// the pool does not take it — the span's bytes then carry it alone, and nothing is lost.
     /// </summary>
     int InternService(ReadOnlySpan<byte> serviceUtf8);
 
