@@ -112,10 +112,10 @@ public sealed class SpanPercentileTests
     }
 
     [Fact]
-    public void The_buckets_alone_say_the_edges_of_the_first_and_the_last_that_hold_a_span()
+    public void The_buckets_alone_say_what_the_first_and_the_last_that_hold_a_span_can_hold()
     {
-        Assert.Equal((5 * Ms, 10 * Ms),         HistogramBuckets.Limits(Counted(6 * Ms)));
-        Assert.Equal((0L, 500 * Ms),            HistogramBuckets.Limits(Counted(0, 6 * Ms, 300 * Ms)));
+        Assert.Equal((5 * Ms, 10 * Ms - 1),      HistogramBuckets.Limits(Counted(6 * Ms)));
+        Assert.Equal((0L, 500 * Ms - 1),         HistogramBuckets.Limits(Counted(0, 6 * Ms, 300 * Ms)));
         Assert.Equal((30 * Minute, 60 * Minute), HistogramBuckets.Limits(Counted(45 * Minute)));
     }
 }

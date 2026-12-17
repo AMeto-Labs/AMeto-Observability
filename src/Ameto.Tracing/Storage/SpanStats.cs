@@ -100,7 +100,11 @@ public static class HistogramBuckets
         return (low, high);
     }
 
-    /// <summary>What the buckets alone say of the shortest and the longest duration counted: the outer edges of the first and the last that hold one.</summary>
+    /// <summary>
+    /// What the buckets alone say of the shortest and the longest duration counted: the shortest the first
+    /// bucket that holds one can hold, and the longest the last can — which has no longest of its own when it
+    /// is the open one, and is taken to reach as far as <see cref="EdgesMs(int)"/> takes it.
+    /// </summary>
     internal static (long MinNanos, long MaxNanos) Limits(ReadOnlySpan<uint> buckets)
     {
         int first = 0, last = buckets.Length - 1;
@@ -108,7 +112,7 @@ public static class HistogramBuckets
         while (last > first && buckets[last] == 0) last--;
         var bounds = Bounds;
         return (first == 0 || first > bounds.Length ? 0 : bounds[first - 1],
-                last < bounds.Length ? bounds[last] : bounds[^1] * 2);
+                last < bounds.Length ? bounds[last] - 1 : bounds[^1] * 2);
     }
 }
 

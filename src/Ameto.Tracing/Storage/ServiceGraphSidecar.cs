@@ -12,10 +12,13 @@ public sealed class ServiceEdgeRecord
     public uint   ErrorCount  { get; init; }
     public uint[] Buckets     { get; init; } = new uint[HistogramBuckets.Count];
 
-    /// <summary>The shortest of the calls — of a sidecar written before it was recorded, the lower edge of the first bucket that holds one.</summary>
+    /// <summary>
+    /// No call is shorter. Measured where every call counted was counted by a build that records it; of calls
+    /// that came from an older sidecar, the shortest the first bucket in use can hold.
+    /// </summary>
     public long   MinDurationNanos { get; internal set; }
 
-    /// <summary>The longest of them — likewise, the upper edge of the last bucket that holds one.</summary>
+    /// <summary>No call is longer: likewise, or the longest the last bucket in use can hold.</summary>
     public long   MaxDurationNanos { get; internal set; }
 }
 
@@ -33,6 +36,10 @@ public sealed class ServiceEdgeRecord
 /// <para>The limits come after the edges so that a build that knows version 1 alone still draws the map
 /// from such a file: it reads the edges and stops. Its merge asks that the file end there and leaves the
 /// source to the merge that rebuilds edges from spans.</para>
+/// <para>A LIMIT IS NOT ALWAYS A CALL'S DURATION. A merge that took an edge from a version-1 file writes what
+/// that file's buckets allow, and the result is version 2 like any other: the limits are never narrower than
+/// the calls, and may be wider. And two limits that their own edge's buckets contradict — a damaged file —
+/// are not taken; the buckets' are.</para>
 /// </summary>
 internal static partial class ServiceGraphSidecar
 {
@@ -201,13 +208,26 @@ internal static partial class ServiceGraphSidecar
 
     /// <summary>
     /// Each edge's shortest and longest call, from where <paramref name="br"/> stands after the edges; of a
-    /// file that records none, what its buckets allow (<see cref="HistogramBuckets.Limits"/>).
+    /// file that records none, what its buckets allow (<see cref="HistogramBuckets.Limits"/>). So too of a
+    /// file whose two are not in the first and the last bucket in use: the limits of every segment in a
+    /// window are summed, and one damaged file — a longest call of two hundred years — would put the edge's
+    /// p95 there for all of them.
     /// </summary>
     private static void ReadLimits(BinaryReader br, ushort version, List<ServiceEdgeRecord> edges)
     {
         foreach (var e in edges)
-            (e.MinDurationNanos, e.MaxDurationNanos) =
-                version >= LimitsSince ? (br.ReadInt64(), br.ReadInt64()) : HistogramBuckets.Limits(e.Buckets);
+        {
+            var (min, max) = HistogramBuckets.Limits(e.Buckets);
+            if (version >= LimitsSince)
+            {
+                long shortest = br.ReadInt64(), longest = br.ReadInt64();
+                if (shortest <= longest
+                    && HistogramBuckets.IndexOf(shortest) == HistogramBuckets.IndexOf(min)
+                    && HistogramBuckets.IndexOf(longest)  == HistogramBuckets.IndexOf(max))
+                    (min, max) = (shortest, longest);
+            }
+            (e.MinDurationNanos, e.MaxDurationNanos) = (min, max);
+        }
     }
 
     private sealed class MutableEdge
