@@ -2191,6 +2191,32 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// THE LAST BUCKET'S BOUND IS THE LONGEST SPAN, not twice the shortest one counted: of a span of 31
+    /// minutes and one of a day, the first may be the one outside, and the p50 of what is left is a day.
+    /// Reverted (the bucket's own edge): a p50 of at most 62 minutes, and "not past two hours" is said of
+    /// a window whose p50 may be a day.
+    /// </summary>
+    [Fact]
+    public async Task In_the_last_bucket_a_percentile_is_decided_past_the_longest_span_alone()
+    {
+        const long Minute = 60_000_000_000;
+        var buckets = new uint[HistogramBuckets.Count];
+        buckets[^1] = 2;
+        var ev = NewEvaluator(traces: new StatsAlone([new ServiceSegmentStats
+        {
+            ServiceName = "checkout", SpanCount = 2, MinDurationNanos = 31 * Minute, MaxDurationNanos = 24 * 60 * Minute,
+            Buckets = buckets, OutsideAtMost = 1,
+        }]));
+        _more.Add(ev);
+        double p50 = HistogramBuckets.Percentile(buckets, 0.50, 31 * Minute, 24 * 60 * Minute);
+        foreach (var (minutes, value) in new[] { (30, p50), (120, double.NaN), (24 * 60 + 1, p50) })
+        {
+            var rule = TraceRule($"day-{minutes}", "{}", AlertMeasureKind.P50, minutes * 60_000.0);
+            Assert.Equal((rule.Id, value), (rule.Id, ValueOf(rule, await Read(rule, ev))));
+        }
+    }
+
+    /// <summary>
     /// A service whose every counted span may have started outside the window may have none in it:
     /// its value is decided only where a window that holds none of its spans would be decided alike —
     /// a count of none for a rule of no groups; for a group of a count, 0 if the rule tracks it and no

@@ -40,15 +40,39 @@ public sealed class SpanPercentileTests
     }
 
     /// <summary>
-    /// The last bucket counts everything from half an hour on and was taken to end at an hour: its
-    /// percentiles now end at the longest span, above the hour as below it.
+    /// The last bucket counts everything from half an hour on and was taken to end at an hour, whatever it
+    /// held. It reaches twice the shortest span in it now, and no further than the longest.
     /// </summary>
     [Fact]
-    public void The_last_bucket_reaches_the_longest_span_and_no_further()
+    public void The_last_bucket_reaches_twice_its_shortest_span_and_no_further_than_the_longest()
     {
         Assert.Equal(40, Of(1.0, 31 * Minute, 40 * Minute) / 60_000, 9);
-        Assert.Equal(90, Of(1.0, 31 * Minute, 90 * Minute) / 60_000, 9);
-        Assert.Equal(31 + 59 * 0.5, Of(0.5, 31 * Minute, 90 * Minute) / 60_000, 9);   // the first of the two: half the way up
+        Assert.Equal(62, Of(1.0, 31 * Minute, 90 * Minute) / 60_000, 9);
+        Assert.Equal(31 + 31 * 0.5, Of(0.5, 31 * Minute, 90 * Minute) / 60_000, 9);   // the first of the two: half the way up
+        Assert.Equal(60, Of(1.0, 2 * Ms, 90 * Minute) / 60_000, 9);                   // the shortest is elsewhere: from half an hour
+    }
+
+    /// <summary>
+    /// ONE SPAN OF A DAY DOES NOT MOVE THE OTHERS: nine of 31 to 40 minutes beside it have a p50 of less than
+    /// an hour. Reverted (the bucket reaching the longest span): twelve hours, and a rule on `p50 > 2h` fires.
+    /// </summary>
+    [Fact]
+    public void One_span_of_a_day_does_not_carry_the_median_of_the_rest_away()
+    {
+        long[] spans = [.. Enumerable.Range(0, 9).Select(i => (31 + i) * Minute), 24 * 60 * Minute];
+        Assert.Equal(31 + 31 * 0.5, Of(0.50, spans) / 60_000, 9);
+        Assert.Equal(62, Of(1.0, spans) / 60_000, 9);
+    }
+
+    /// <summary>Spans all longer than the hour the bucket was taken to end at: between their shortest and twice that.</summary>
+    [Fact]
+    public void Spans_all_past_the_hour_have_percentiles_past_it()
+    {
+        long[] spans = [.. Enumerable.Range(1, 12).Select(i => i * 120 * Minute)];   // 2 to 24 hours
+        foreach (double p in Ranks)
+            Assert.InRange(Of(p, spans) / 60_000, 120, 240);
+        Assert.Equal(240, Of(1.0, spans) / 60_000, 9);
+        Assert.Equal(180, Of(0.5, spans) / 60_000, 9);
     }
 
     /// <summary>A limit is drawn only into the bucket it falls in: the buckets between are placed in as before.</summary>

@@ -781,6 +781,10 @@ public sealed partial class AlertEvaluator
         /// n counted, r up to <see cref="Outside"/> and n − r one at least. The rank ⌈p·(n − r)⌉ is
         /// least when r is most; the k-th shortest of what is left is at least the k-th counted; it is
         /// at most the (k + r)-th counted, and ⌈p·(n − r)⌉ + r is most when r is most too.
+        ///
+        /// <para>In the last bucket the upper bound is the longest span counted, not the edge: that bucket
+        /// reaches twice its shortest span, and the shortest of what is left may be longer than the one
+        /// counted — of a span of half an hour and one of a day, the day's alone.</para>
         /// </summary>
         private (double Low, double High) PercentileBounds(double p)
         {
@@ -789,7 +793,10 @@ public sealed partial class AlertEvaluator
             long gone  = Math.Min(Outside, n - 1);
             long least = Math.Max((long)Math.Ceiling(p * (n - gone)), 1);
             long most  = Math.Min(least + gone, n);
-            return (EdgesMs(BucketOf(least)).Low, EdgesMs(BucketOf(most)).High);
+            int    last = BucketOf(most);
+            double high = EdgesMs(last).High;
+            if (last == HistogramBuckets.Count - 1) high = Math.Max(high, MaxNanos / 1_000_000.0);
+            return (EdgesMs(BucketOf(least)).Low, high);
         }
 
         /// <summary>The spans the histogram holds: what a percentile is over.</summary>

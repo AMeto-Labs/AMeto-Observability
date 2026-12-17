@@ -88,15 +88,23 @@ public static class HistogramBuckets
     /// <summary>
     /// The part of a bucket the durations counted can lie in: its edges, drawn in to the shortest and the
     /// longest of them where these fall inside it. One that falls outside says nothing of this bucket and
-    /// leaves its edge — as a limit nobody measured does, given as 0 or <c>long.MaxValue</c>. The last bucket
-    /// reaches the longest duration however far that is.
+    /// leaves its edge — as a limit nobody measured does, given as 0 or <c>long.MaxValue</c>.
+    ///
+    /// <para>THE LAST BUCKET REACHES TWICE ITS LOWER EDGE, the shortest duration where that is in it, AND NO
+    /// FURTHER THAN THE LONGEST. Not the longest itself: one call of a day among nine of half an hour would
+    /// put their p50 at twelve hours.</para>
     /// </summary>
     public static (double Low, double High) EdgesMs(int bucket, long minNanos, long maxNanos)
     {
         var (low, high) = EdgesMs(bucket);
         double min = minNanos / 1_000_000.0, max = maxNanos / 1_000_000.0;
-        if (max >= low && (max < high || bucket == Count - 1 && maxNanos != long.MaxValue)) high = max;
-        if (min > low && min <= high) low = min;
+        bool open = bucket == Count - 1;
+        if (min > low && min <= (open ? max : high))
+        {
+            low = min;
+            if (open) high = low * 2;
+        }
+        if (max >= low && max < high) high = max;
         return (low, high);
     }
 

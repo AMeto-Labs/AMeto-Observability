@@ -214,9 +214,9 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
     [Fact]
     public async Task A_TraceQL_row_of_a_child_keeps_its_name_and_duration_and_does_not_say_it_has_no_root()
     {
-        long baseNano = BaseOf(7);
-        WriteRootSpan(Id(7, 0), baseNano, 9 * Ms);
-        WriteChildSpan(Id(7, 0), baseNano + Ms, 2 * Ms);
+        long baseNano = BaseOf(8);
+        WriteRootSpan(Id(8, 0), baseNano, 9 * Ms);
+        WriteChildSpan(Id(8, 0), baseNano + Ms, 2 * Ms);
         string from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000).ToString("O");
         string to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000).ToString("O");
 
