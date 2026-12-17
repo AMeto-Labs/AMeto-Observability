@@ -247,8 +247,16 @@ internal enum SpanPoolKind : byte { Names, Services }
 /// low-cardinality by nature and their pool is bounded and never shed; the span ring's producers
 /// intern into it once per resource block.</para>
 ///
+/// <para><b>One source does not take a pool from the rest</b> (#138 item 6). One request of 4 096 service
+/// names filled their pool until a restart, and one of 16 384 span names filled that tier's. The first half
+/// of either pool is taken at once, as all of it was; the second by what is seen AGAIN
+/// (<see cref="Ameto.Core.TextSights"/>) — for a service, a minute after its first sight at the soonest, so
+/// one request and its retries are one sight however many of its blocks name it. A name that keeps coming
+/// gets its place; names that each come once never take the second half. What a name turned away costs is
+/// its own string beside its span, gone with the tier; for a service, one a run of its spans.</para>
+///
 /// <para><b>A full pool never drops a span.</b> <see cref="StringInternPool"/> answers −1 once it
-/// has reached its cap; the span then keeps its own string — the argument itself, or a fresh one
+/// has reached its cap, or turns the text away; the span then keeps its own string — the argument itself, or a fresh one
 /// built from the bytes — exactly as it would have with no pool at all, and the hot tier's byte
 /// budget charges that string to the span (see <see cref="UnpooledStringBytes"/>).</para>
 /// </summary>
@@ -261,28 +269,35 @@ internal sealed class SpanStringPools
     internal const int DefaultMaxServices = 4_096;
 
     private readonly int _maxNames;
+    /// <summary>The names seen once past a pool's first half. One table for every tier's pool: a name of the last tier is taken at its first sight in this one.</summary>
+    private readonly Ameto.Core.TextSights _namesSeen;
     private volatile Ameto.Core.StringInternPool _names;
     private long _unpooledNames;
     private long _unpooledServices;
     private long _saturations;
 
-    public SpanStringPools(int maxNames = DefaultMaxNames, int maxServices = DefaultMaxServices)
+    /// <param name="clock">What a service's two sights are timed by; a test's, or the system's.</param>
+    public SpanStringPools(int maxNames = DefaultMaxNames, int maxServices = DefaultMaxServices, TimeProvider? clock = null)
     {
-        _maxNames = maxNames;
-        _names    = NewNamePool();
-        Services  = new Ameto.Core.StringInternPool(maxServices);
+        _maxNames  = maxNames;
+        _namesSeen = new(Ameto.Core.TextSights.SlotsFor(maxNames, Ameto.Core.StringInternPool.MostTextSights));
+        _names     = NewNamePool();
+        Services   = new Ameto.Core.StringInternPool(maxServices, secondHalf: new(
+            Ameto.Core.TextSights.SlotsFor(maxServices, Ameto.Core.StringInternPool.MostNameSights),
+            Ameto.Core.StringInternPool.NameSightsApart, clock));
         Services.PoolExhausted += cap => OnSaturated(SpanPoolKind.Services, cap);
     }
 
     /// <summary>
-    /// Raised when a pool fills up (review F4): the service pool once for the life of the process
-    /// (it is never shed), the name pool at most once per tier. Past that point every span of the
-    /// kind keeps its own string, which used to happen in silence. The ingest endpoint subscribes and
+    /// Raised when a pool fills up (review F4), or has turned away as many texts as would have filled
+    /// it: the service pool once for the life of the process (it is never shed), the name pool at most
+    /// once per tier. Past that point spans of the kind keep their own strings, which used to happen in
+    /// silence. The ingest endpoint subscribes and
     /// turns it into a rate-limited warning.
     /// </summary>
     public event Action<SpanPoolKind, int>? Saturated;
 
-    /// <summary>How many times a pool has filled up since the process started.</summary>
+    /// <summary>How many times a pool has filled up, or would have (<see cref="Saturated"/>), since the process started.</summary>
     public long Saturations => Interlocked.Read(ref _saturations);
 
     private void OnSaturated(SpanPoolKind kind, int cap)
@@ -301,14 +316,14 @@ internal sealed class SpanStringPools
     private Ameto.Core.StringInternPool NewNamePool()
     {
         _beforeNewNamePoolForTest?.Invoke();
-        var pool = new Ameto.Core.StringInternPool(_maxNames);
+        var pool = new Ameto.Core.StringInternPool(_maxNames, _namesSeen);
         pool.PoolExhausted += cap => OnSaturated(SpanPoolKind.Names, cap);
         return pool;
     }
 
     /// <summary>
     /// A resource block's service interned for the ring — its pool index, or -1 when there is nothing
-    /// to intern or the pool is full. Not counted here: the drainer counts the string it then has to
+    /// to intern or the pool does not take it. Not counted here: the drainer counts the string it then has to
     /// build (<see cref="Service(ReadOnlySpan{byte}, out bool)"/>), once per run of spans.
     /// </summary>
     public int ServiceIndex(ReadOnlySpan<byte> serviceUtf8)
@@ -323,15 +338,15 @@ internal sealed class SpanStringPools
     /// <summary>Test hook: the name pool currently in use.</summary>
     internal Ameto.Core.StringInternPool NamesForTest => _names;
 
-    /// <summary>Names that did not fit the pool, since the process started. Each kept its own string.</summary>
+    /// <summary>Names the pool did not take, since the process started. Each kept its own string.</summary>
     public long UnpooledNames => Interlocked.Read(ref _unpooledNames);
 
-    /// <summary>Services that did not fit the pool, since the process started. Each kept its own string.</summary>
+    /// <summary>Services the pool did not take, since the process started. Each kept its own string.</summary>
     public long UnpooledServices => Interlocked.Read(ref _unpooledServices);
 
     /// <summary>
     /// The pool's instance of <paramref name="name"/>, or <paramref name="name"/> itself when the
-    /// pool is full — <paramref name="pooled"/> says which. Allocation-free on a hit.
+    /// pool does not take it — <paramref name="pooled"/> says which. Allocation-free on a hit.
     /// </summary>
     public string Name(string name, out bool pooled)
     {
@@ -350,7 +365,7 @@ internal sealed class SpanStringPools
         return canonical;
     }
 
-    /// <summary>The service pool's instance of <paramref name="service"/>, or the argument when the pool is full.</summary>
+    /// <summary>The service pool's instance of <paramref name="service"/>, or the argument when the pool does not take it. The road of the log's replay and of ingest items, where nothing asked the pool for the name before.</summary>
     public string Service(string service, out bool pooled)
     {
         if (service.Length == 0) { pooled = true; return string.Empty; }
@@ -359,13 +374,19 @@ internal sealed class SpanStringPools
         return canonical;
     }
 
-    /// <summary>As <see cref="Service(string, out bool)"/>, from UTF-8.</summary>
+    /// <summary>
+    /// The service pool's instance of a name that has been through <see cref="ServiceIndex"/>, or a string of its own
+    /// when the pool did not take it there. LOOKED UP, not interned: this is the drainer, behind the request that asked,
+    /// and a second request to the pool for the same block would be the second sight that lets a name in — every name
+    /// of a request of 5 000 would have taken its place after all.
+    /// </summary>
     public string Service(ReadOnlySpan<byte> serviceUtf8, out bool pooled)
     {
         if (serviceUtf8.IsEmpty) { pooled = true; return string.Empty; }
-        pooled = Services.Intern(serviceUtf8, out string canonical) >= 0;
-        if (!pooled) Interlocked.Increment(ref _unpooledServices);
-        return canonical;
+        pooled = Services.TryGet(serviceUtf8, out string? canonical, out _);
+        if (pooled) return canonical!;
+        Interlocked.Increment(ref _unpooledServices);
+        return Ameto.Core.StringInternPool.Decode(serviceUtf8);
     }
 
     /// <summary>
