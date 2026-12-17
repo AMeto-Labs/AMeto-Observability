@@ -219,12 +219,17 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // check before a restart would go unseen at that restart, and at every one after it.
         //
         // The hash is of GroupDefinition's text: a release that changes how that text is made closes
-        // every split rule's groups ("rule changed") at its first check after the upgrade.
+        // every split rule's groups ("rule changed") at its first check after the upgrade. A filter the
+        // store read in other words that ask the same (AlertRule.FilterBeforeEscapes, #214) is no such
+        // change: a row with the hash of the text the filter had is taken as one that says no definition, and
+        // the rule's first check writes the hash of the words now. So it is of a rule saved since, before any
+        // check — the store keeps that text — unless the save gave it a filter that asks something else.
         //
         // A row whose key cannot be read is skipped, and said with its rule and group; the check that
         // takes its group in again replaces it whole (RuleGroups.Unreadable). It is not deleted here:
         // a row a later build wrote is read again by that build after a rollback.
         var kinds = new Dictionary<string, (bool Trace, bool[] Folded)>(StringComparer.Ordinal);
+        var reworded = new Dictionary<string, string>(StringComparer.Ordinal);
         var stale = new Dictionary<string, (int Rows, int Firing, int Edited)>(StringComparer.Ordinal);
         var unreadable = new List<(string RuleId, string GroupId)>();
         foreach (var (ruleId, row) in _persist.LoadGroupStates(unreadable))
@@ -235,6 +240,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 var rule = _store.GetById(ruleId);
                 kinds[ruleId] = kind = KeyOf(rule);
                 if (rg.Definition is null && rule is not null) rg.SetDefinition(GroupDefinition(rule));
+                if (rule?.FilterBeforeEscapes is { } written && TraceQLString.FromBeforeEscapes(written) == rule.Filter)
+                    reworded[ruleId] = AlertGroup.IdOf(GroupDefinition(rule, written));
             }
             // A group an operator forgot (#202) whose close no check sent before the stop: not taken
             // back as a group. The close of one that fired, or is open at a receiver, waits for the
@@ -256,7 +263,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 continue;
             }
             var group = kind.Trace ? AlertGroup.OfTrace(row.Key, kind.Folded) : AlertGroup.Of(row.Key);
-            bool edited = row.Definition is { } was && rg.DefinitionHash is { } current && was != current;
+            string? definition = row.Definition == reworded.GetValueOrDefault(ruleId) ? null : row.Definition;
+            bool edited = definition is { } was && rg.DefinitionHash is { } current && was != current;
             bool held = edited || group.Id != row.GroupId;
             if (held)
             {
@@ -268,8 +276,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             {
                 WrittenKey = null,   // the row is there, with its key
                 Stale      = held,
-                DefinitionHash = row.Definition ?? rg.DefinitionHash,
-                Unwritten      = !held && row.Definition is null && rg.DefinitionHash is not null,
+                DefinitionHash = definition ?? rg.DefinitionHash,
+                Unwritten      = !held && definition is null && rg.DefinitionHash is not null,
                 State = new MutableState
                 {
                     State = row.State, LastValue = row.LastValue, PendingSince = row.PendingSince,

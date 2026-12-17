@@ -167,8 +167,8 @@ export class RuleEditorComponent implements MayLeave {
   /** From the Traces page's Filter mode: the page listed traces, the rule counts spans — said under the filter. */
   readonly fromFilterMode = signal(false);
   /**
-   * The Filter mode's fields the rule's filter leaves out: a service or a name TraceQL cannot
-   * spell, a duration bound the hand-over does not carry yet ('min', 'max').
+   * The Filter mode's fields the rule's filter leaves out: a duration bound the hand-over does not
+   * carry yet ('min', 'max').
    */
   readonly droppedFields = signal<string[]>([]);
   /** A Logs table with several value columns: the ones the rule could watch. */
@@ -260,25 +260,21 @@ export class RuleEditorComponent implements MayLeave {
     const name = this.inexactName();
     if (!name) return null;
     const condition = nameCondition(name);
-    return condition && this.draft().filter.includes(condition) ? { name, condition } : null;
+    return this.draft().filter.includes(condition) ? { name, condition } : null;
   });
 
   /**
-   * What of the Traces filter this filter leaves out, and why, as one sentence: a service or a name
-   * no TraceQL quote can hold; a duration bound the hand-over does not carry yet — a part of a
-   * millisecond, "at most 0" — whose words are TEMPORARY, as that patch is (traceqlFromFilters):
-   * the alerts' hand-over carries any bound. Null when nothing was left out.
+   * What of the Traces filter this filter leaves out, and why, as one sentence: a duration bound the
+   * hand-over does not carry yet — a part of a millisecond, "at most 0" — whose words are TEMPORARY,
+   * as that patch is (traceqlFromFilters): the alerts' hand-over carries any bound. Null when nothing
+   * was left out.
    */
   readonly droppedNote = computed(() => {
-    const fields = this.droppedFields();
-    const quoted = fields.filter(f => f === 'service' || f === 'name');
-    const bounds = fields.filter(f => f === 'min' || f === 'max').map(f => f === 'min' ? 'minimum' : 'maximum');
-    const why: string[] = [];
-    if (quoted.length) why.push(`${quoted.join(' and ')} cannot be written as a TraceQL string`);
-    if (bounds.length) why.push(`${bounds.join(' and ')} duration${bounds.length > 1 ? 's are' : ' is'} not carried over to `
-      + 'a rule yet (only a whole number of milliseconds above 0 is)');
-    if (!why.length) return null;
-    return `The Traces filter's ${why.join(', and its ')}, so this filter leaves ${fields.length > 1 ? 'them' : 'it'} out: `
+    const bounds = this.droppedFields().map(f => f === 'min' ? 'minimum' : 'maximum');
+    if (!bounds.length) return null;
+    const many = bounds.length > 1;
+    return `The Traces filter's ${bounds.join(' and ')} duration${many ? 's are' : ' is'} not carried over to `
+      + `a rule yet (only a whole number of milliseconds above 0 is), so this filter leaves ${many ? 'them' : 'it'} out: `
       + 'the rule reads more than the page searched for.';
   });
 
@@ -560,14 +556,14 @@ export class RuleEditorComponent implements MayLeave {
    * The Traces page's search: its TraceQL as typed — the server's parser reads it here as it does
    * there — counted until another measure is chosen. From the Filter mode, the editor says that the
    * page listed traces and the rule counts spans, marks a name the page matched as a part, and names
-   * a field TraceQL could not spell.
+   * a bound the query leaves out.
    */
   private fromTraces(qp: { get(name: string): string | null }): void {
     this.fromPage.set('Traces');
     this.fromFilterMode.set(qp.get('mode') === 'filter');
     this.inexactName.set(qp.get('inexact')?.trim() || null);
     this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim())
-      .filter(f => f === 'service' || f === 'name' || f === 'min' || f === 'max'));
+      .filter(f => f === 'min' || f === 'max'));
     const filter = (qp.get('q') ?? '').trim();
     this.patch({
       source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,
@@ -687,32 +683,19 @@ export class RuleEditorComponent implements MayLeave {
   useExample(q: string): void { this.patch({ filter: q }); }
 
   /**
-   * A rule of the old kind whose service no TraceQL string can hold (<code>tqlString</code>): it
-   * holds all three kinds of quotes unescaped, or ends in an odd run of backslashes. It stays in its
-   * own form — written as TraceQL, its filter would be empty, every service.
-   */
-  readonly serviceUnquotable = computed(() => {
-    const service = this.draft().service;
-    return !!service && tqlString(service) === null;
-  });
-
-  /**
    * A trace rule saved before TraceQL rules, written as one: its service as the filter, its
    * statistic as the measure that reads the same figure. Saved, it is read as every TraceQL rule is
    * — a window with no span has no duration or error rate then, where the old rule read 0; a count
    * is 0 either way. The button goes with the old form, and the focus to the filter that replaces it.
-   * Nothing for a service no TraceQL string can hold (<code>serviceUnquotable</code>).
    *
    * <p>The service as the rule holds it and the server reads it: every service only when there is
    * none, and the one named — spaces and all — otherwise. Trimmed, a service of spaces became every
-   * service, and one ending in a backslash and a space one no string could hold.</p>
+   * service.</p>
    */
   rewriteAsTraceQL(): void {
-    if (this.serviceUnquotable()) return;
     const d = this.draft();
-    const quoted = d.service ? tqlString(d.service) : null;
     this.patch({
-      legacyTrace: false, filter: quoted ? `{ service = ${quoted} }` : '',
+      legacyTrace: false, filter: d.service ? `{ service = ${tqlString(d.service)} }` : '',
       measureKind: LEGACY_MEASURE[d.traceMetric] ?? 'Count', measureProperty: '', groupBy: [], perGroup: true,
     });
     afterNextRender(() => this.tqlInput()?.nativeElement.focus(), { injector: this.injector });

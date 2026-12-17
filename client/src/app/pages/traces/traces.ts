@@ -29,7 +29,7 @@ import { PropertyMenuComponent } from '../../shared/components/property-menu/pro
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
-import { TRACEQL_TOKENS, TraceFilterFields, traceqlFromFilters } from '../../shared/utils/traceql';
+import { TRACEQL_TOKENS, TraceFilterFields, tqlString, traceqlFromFilters } from '../../shared/utils/traceql';
 
 /**
  * Who asked for a load of the trace list.
@@ -1656,8 +1656,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     const min = this.filterMinDurationMs, max = this.filterMaxDurationMs;
     if (min != null && max != null && min > max) return '';
     if ((min ?? 0) > LONGEST_SPAN_MS || (max ?? 0) > LONGEST_SPAN_MS) return '';
-    // A field the query leaves out — a service no quote can hold, a duration bound it does not
-    // spell yet (traceqlFromFilters' dropped) — makes it wider than the search: not recorded either.
+    // A field the query leaves out — a duration bound it does not spell yet (traceqlFromFilters'
+    // dropped) — makes it wider than the search: not recorded either.
     const tql = traceqlFromFilters(this.filterFields());
     return tql.dropped.length ? '' : tql.query;
   }
@@ -1675,9 +1675,8 @@ export class TracesComponent implements OnInit, OnDestroy {
    * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
    * — the editor says that the page lists traces and the rule counts spans — the span name, which
    * the bar matches as a part of a name and TraceQL whole, to mark, and the fields the query leaves
-   * out — a service or a name no quote can hold, a duration bound it does not carry yet (TEMPORARY,
-   * see traceqlFromFilters) — for the editor to say so. The server's parser reads the query there, as
-   * it reads it here.
+   * out — a duration bound it does not carry yet (TEMPORARY, see traceqlFromFilters) — for the editor
+   * to say so. The server's parser reads the query there, as it reads it here.
    */
   createAlert(): void {
     if (this.traceqlMode()) {
@@ -1851,7 +1850,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     const op = neq ? '!=' : '=';
     const v  = /^-?\d+(\.\d+)?$/.test(value) || value === 'true' || value === 'false'
       ? value
-      : `"${value.replaceAll('"', '')}"`;
+      : tqlString(value);
     return `${tqlKey} ${op} ${v}`;
   }
 

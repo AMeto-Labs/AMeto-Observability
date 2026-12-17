@@ -295,7 +295,7 @@ public sealed class TraceQLRootAndRegexTests
     [InlineData("a$")]
     public void Each_metacharacter_alone_makes_a_pattern(string pattern)
     {
-        string query = "{ .k =~ \"" + pattern + "\" }";
+        string query = "{ .k =~ `" + pattern + "` }";
         try { Assert.IsType<RegexPredicate>(TraceQLParser.Parse(query)); }
         catch (TraceQLException ex) { Assert.Contains("is not a regular expression", ex.Message); }
     }
@@ -319,32 +319,10 @@ public sealed class TraceQLRootAndRegexTests
         Assert.Equal(false, Eval("""{ .db.statement =~ "SELECT.*" }""",     statement));
         Assert.Equal(true,  Eval("""{ .db.statement =~ "(?s)SELECT.*" }""", statement));
 
-        Assert.Equal(true,  Eval("""{ name =~ "\d+" }""",  Span(name: "123")));
-        Assert.Equal(false, Eval("""{ name =~ "a\.b" }""", Span(name: "axb")));
-        Assert.Equal(true,  Eval("""{ name =~ "a\.b" }""", Span(name: "a.b")));
+        Assert.Equal(true,  Eval("""{ name =~ `\d+` }""",  Span(name: "123")));
+        Assert.Equal(false, Eval("""{ name =~ `a\.b` }""", Span(name: "axb")));
+        Assert.Equal(true,  Eval("""{ name =~ `a\.b` }""", Span(name: "a.b")));
         Assert.Equal(true,  Eval("""{ service =~ "check.*" }""", Span(service: "CHECKOUT")));
-    }
-
-    /// <summary>
-    /// A STRING KEEPS ITS BACKSLASHES AS WRITTEN — a pattern's, and any other's — where Tempo reads a
-    /// string as Go does (<c>strconv.Unquote</c>). Tempo's <c>"a\\.b"</c> is the pattern of a literal
-    /// dot; here it is a, a backslash, any one character and b, and a literal dot is <c>"a\.b"</c>. A
-    /// quote's backslash stays too: <c>= "a\"b"</c> finds <c>a\"b</c>, never <c>a"b</c>, which a quote
-    /// of the other kind holds. What docs/API.md and the handbook say.
-    /// </summary>
-    [Fact]
-    public void A_string_keeps_its_backslashes_as_written_where_Tempo_unquotes_them()
-    {
-        Assert.Equal(@"a\\.b", Assert.IsType<RegexPredicate>(TraceQLParser.Parse(@"{ name =~ ""a\\.b"" }")).Pattern);
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\xb")));
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\\.b"" }", Span(name: @"a\.b")));
-        Assert.Equal(false, Eval(@"{ name =~ ""a\\.b"" }", Span(name: "a.b")));    // Tempo's: true
-        Assert.Equal(true,  Eval(@"{ name =~ ""a\.b"" }",  Span(name: "a.b")));
-        Assert.Equal(false, Eval(@"{ name =~ ""a\.b"" }",  Span(name: @"a\.b")));
-
-        Assert.Equal(false, Eval(@"{ name = ""a\""b"" }", Span(name: "a\"b")));     // Tempo's: true
-        Assert.Equal(true,  Eval(@"{ name = ""a\""b"" }", Span(name: "a\\\"b")));
-        Assert.Equal(true,  Eval("""{ name = 'a"b' }""",  Span(name: "a\"b")));
     }
 
     /// <summary>
@@ -397,7 +375,7 @@ public sealed class TraceQLRootAndRegexTests
             var span = Span(attrs: new() { ["http.status_code"] = 503L, ["ratio"] = 0.375, ["cached"] = true });
             Assert.Equal(true,  Eval("""{ .http.status_code =~ "5.." }""", span));
             Assert.Equal(false, Eval("""{ .http.status_code =~ "4.." }""", span));
-            Assert.Equal(true,  Eval("""{ .ratio =~ "0\.37.*" }""",          span));
+            Assert.Equal(true,  Eval("""{ .ratio =~ `0\.37.*` }""",          span));
             Assert.Equal(true,  Eval("""{ .cached =~ "t.ue" }""",            span));
             Assert.Equal(true,  Eval("""{ .cached !~ "f.*" }""",             span));
         }
@@ -566,14 +544,14 @@ public sealed class TraceQLRootAndRegexTests
 
         // The build grows with the states a value walks the automaton through — a value of 300
         // characters built this one in under the clock — so these are as long as the first.
-        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement =~ \"" + Slow + "\" }"));
+        var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement =~ `" + Slow + "` }"));
         sw.Restart();
         Assert.Throws<TraceQLException>(() =>
             walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = new string('a', 2_000) }))));
         _out.WriteLine($"the shared walk stopped after {sw.ElapsedMilliseconds} ms");
 
         var page = TraceQLExecutor.ExecuteAsync(new OneSpan(Span(name: new string('a', 2_000))),
-            TraceQLParser.Parse("{ name =~ \"" + Slow + "\" }"),
+            TraceQLParser.Parse("{ name =~ `" + Slow + "` }"),
             DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch.AddSeconds(1), 10, CancellationToken.None);
         await Assert.ThrowsAsync<TraceQLException>(() => page);
     }
@@ -651,7 +629,7 @@ public sealed class TraceQLRootAndRegexTests
                 string told = $"{pattern} at {at}";
                 var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
                 Assert.Equal((told, matches), (told, Asked(() => node.Evaluate(Span(name: value)))!.Value));
-                var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ \"" + pattern + "\" }"));
+                var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ `" + pattern + "` }"));
                 Assert.Equal((told, !matches), (told, Asked(() => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = value }))))!.Value));
             }
         }

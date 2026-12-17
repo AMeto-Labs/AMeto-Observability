@@ -910,10 +910,12 @@ public sealed class IngestionEndpoint
         // UTF-8 decode + hash that used to run once per record. A full pool answers -1 with the
         // name materialised, and it is then kept beside the event, as a template is (the name
         // used to be lost from every event ingested past saturation); -1 and null when empty.
+        // Asked for again here when the block's lookup was turned away: the pool counts that as the
+        // one sight it is (StringInternPool.NameSightsApart).
         string? service = null;
         if (serviceIdx < 0 && !serviceUtf8.IsEmpty)
         {
-            serviceIdx = _pool.Intern(serviceUtf8, out string svcText, ref batch.Share);
+            serviceIdx = _pool.InternService(serviceUtf8, out string svcText, ref batch.Share);
             if (serviceIdx < 0 && svcText.Length != 0) service = svcText;
         }
 
@@ -922,7 +924,7 @@ public sealed class IngestionEndpoint
 
         // Intern hands back the pool's OWN instance, so the tier stores the shared string
         // rather than a per-event duplicate — and one dictionary probe does the work of two.
-        int     tmplIdx = _pool.Intern(templateUtf8, out string canonicalTmpl, ref batch.Share); // -1 when empty, or past the request's share
+        int     tmplIdx = _pool.Intern(templateUtf8, out string canonicalTmpl, ref batch.Share, serviceIdx); // -1 when empty, or past the request's share or the service's
         // Attach on CONTENT, not on the index. A full pool answers -1 with the template
         // materialised in canonicalTmpl, and past that point the attached string is the only
         // copy of it anywhere: the header says -1 and pool.Get(-1) is "". Keying this on
@@ -986,7 +988,7 @@ public sealed class IngestionEndpoint
         string? service = null;
         if (serviceIdx < 0 && !serviceUtf8.IsEmpty)
         {
-            serviceIdx = _pool.Intern(serviceUtf8, out string svcText, ref batch.Share);
+            serviceIdx = _pool.InternService(serviceUtf8, out string svcText, ref batch.Share);
             if (serviceIdx < 0 && svcText.Length != 0) service = svcText;
         }
         return StageOversizedCore(batch, tsTicks, level, templateUtf8, payloadBytes, traceHi, traceLo, spanId, serviceUtf8, serviceIdx, service);
@@ -1047,7 +1049,7 @@ public sealed class IngestionEndpoint
             string  tmplStr = MarkerTemplate(templateUtf8);
             string? svcStr  = serviceUtf8.IsEmpty  ? null         : StringInternPool.Decode(serviceUtf8);
 
-            int markerSvcIdx = svcStr is not null ? _pool.Intern(svcStr, out _, ref batch.Share) : -1;
+            int markerSvcIdx = svcStr is not null ? _pool.InternService(svcStr, out _, ref batch.Share) : -1;
             StageServerDropMarker(
                 batch, tsTicks, level, tmplStr, msgpackProps.Length, traceHi, traceLo, spanId,
                 markerSvcIdx, markerSvcIdx < 0 ? svcStr : null,
@@ -1056,11 +1058,12 @@ public sealed class IngestionEndpoint
         }
 
         // Intern returns the pool's own instance, so the hot tier shares one string per
-        // template instead of retaining this event's copy (see StageRaw).
-        int     tmplIdx  = _pool.Intern(templateUtf8, out string canonical, ref batch.Share); // -1 when empty, or past the share
-        string? tmpl     = canonical.Length != 0 ? canonical : null;   // see StageRaw: kept past saturation, never ""
-        int     svcIdx   = _pool.Intern(serviceUtf8, out string svcText, ref batch.Share);   // -1 when empty
+        // template instead of retaining this event's copy (see StageRaw). The service first: the
+        // template is counted as that service's (#138).
+        int     svcIdx   = _pool.InternService(serviceUtf8, out string svcText, ref batch.Share);   // -1 when empty
         string? service  = svcIdx < 0 && svcText.Length != 0 ? svcText : null;   // see StageRaw: kept past saturation
+        int     tmplIdx  = _pool.Intern(templateUtf8, out string canonical, ref batch.Share, svcIdx); // -1 when empty, or past the request's share or the service's
+        string? tmpl     = canonical.Length != 0 ? canonical : null;   // see StageRaw: kept past saturation, never ""
 
         // Charged as in StageRaw. The event's @x is bytes in the batch's payload array — charged as
         // that array grows, like the properties — not a tree of strings decoded for it alone.

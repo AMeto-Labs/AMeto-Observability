@@ -74,14 +74,14 @@ describe('the Traces page\'s Alert button', () => {
     } }]);
   });
 
-  it('names the fields TraceQL cannot spell, which the query leaves out', () => {
+  it('hands over a service and a name of any characters', () => {
     const { fixture, c, el, toEditor } = boot(true);
     c.filterService = 'a"b\'c`d';
     c.filterName = 'pay\\';
     c.filterStatus = 'Error';
     fixture.detectChanges();
     (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: '{ status = error }', inexact: null, dropped: 'service,name' } }]);
+    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: '{ service = "a\\"b\'c`d" && status = error && name = "pay\\\\" }', inexact: 'pay\\', dropped: null } }]);
   });
 
   // TEMPORARY, as the spelling of a duration is (traceqlFromFilters): the list applies "at most 0" and a
@@ -143,18 +143,34 @@ describe('the Traces page\'s Alert button', () => {
     expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: null, inexact: null, dropped: null } }]);
   });
 
+  it('searches by a field of any characters from its menu: its quotes and backslashes escaped, not dropped', () => {
+    const { c } = boot(false);
+    const ev = new MouseEvent('click');
+    for (const [value, query] of [
+      ['SELECT "id" FROM t', '{ .db.statement = "SELECT \\"id\\" FROM t" }'],
+      ['C:\\new',            '{ .db.statement = "C:\\\\new" }'],
+      ['one\ntwo',           '{ .db.statement = "one\\ntwo" }'],
+      [42,                   '{ .db.statement = 42 }'],
+      [true,                 '{ .db.statement = true }'],
+    ] as const) {
+      c.openAttrMenu(ev, 'db.statement', value);
+      c.attrFind(false);
+      expect(c.traceqlInput).toBe(query);
+    }
+  });
+
   it('records a search in the history in the spelling the Alert button gives it', () => {
     const recorded: string[] = [];
     const { c } = boot(true);
     TestBed.inject(ApiService).recordSearch = ((q: string) => { recorded.push(q); return NEVER; }) as any;
-    c.filterService = 'check"out';   // another quote, not a quote dropped
+    c.filterService = 'check"out';   // its quote escaped, not dropped
     c.filterMinDurationMs = 0;       // no limit there, and none in the entry
     c.filterMaxDurationMs = 900;
     c.applyFilters();
-    expect(recorded).toEqual([`{ service = 'check"out' && duration <= 900ms }`]);
+    expect(recorded).toEqual(['{ service = "check\\"out" && duration <= 900ms }']);
 
-    // A service TraceQL cannot spell: the query would be wider than the search — no entry.
-    c.filterService = 'a"b\'c`d';
+    // A bound the query does not spell: it would be wider than the search — no entry.
+    c.filterMaxDurationMs = 0.5;
     c.applyFilters();
     expect(recorded).toHaveLength(1);
   });

@@ -367,6 +367,8 @@ OTEL_RESOURCE_ATTRIBUTES=env=prod,prid=wallet
 | Traces | all resource attributes are merged into every span's attributes (span's own keys win) |
 | Metrics | all resource attributes become series labels (point attributes win). Note: adding a new resource attribute changes series identity, so existing series continue without it and new ones appear with it |
 
+Set `service.name` on every source: a service has a part of its own in the server's pool of message templates, and events that name none share one part between them, so past it their templates are not promised a place there — nothing is lost, each event then carries its own copy.
+
 `service.name` is always extracted into the dedicated service field/label; for logs that is the event's `@service` (changed in this release: it used to be repeated among the event's properties as well). The SDK's self-description (`telemetry.sdk.*` / `telemetry.distro.*`) is excluded from metric labels — the sender never sets those explicitly, and an SDK upgrade would otherwise fork every series.
 
 ---

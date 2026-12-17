@@ -672,7 +672,7 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
         WriteLongNamedRootSpan(14_000_001, baseNano, Service);
 
         var capture = await TestHelpers.CaptureSseAsync(_client,
-            $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" && name =~ \"{Slow}\" }}")}&max=10" +
+            $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" && name =~ `{Slow}` }}")}&max=10" +
             $"&{Window(baseNano, baseNano + Ms)}",
             timeout: TimeSpan.FromSeconds(20));
 
@@ -712,7 +712,7 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
         var from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000).ToString("O");
         var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000).ToString("O");
         using var post = await _client.PostAsJsonAsync("/api/traces/query",
-            new { query = $"{{ service = \"{Service}\" && name =~ \"{Slow}\" }}", from, to, limit = 10 });
+            new { query = $"{{ service = \"{Service}\" && name =~ `{Slow}` }}", from, to, limit = 10 });
 
         Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
         string body = await post.Content.ReadAsStringAsync();
