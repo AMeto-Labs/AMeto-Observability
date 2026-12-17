@@ -84,7 +84,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     {
         AlertEvaluator.NoTimedLoopForTest.Value = true;
         var ev = new AlertEvaluator(
-            _store, dispatcher ?? new AlertDispatcher(NullLogger<AlertDispatcher>.Instance), _persist, _query, _engine,
+            _store, dispatcher ?? new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, new GatedWebhook()), _persist, _query, _engine,
             AlertHeaderCountTests.ThrowingProxy.For<Ameto.Metrics.IMetricAggregator>(),
             traces ?? AlertHeaderCountTests.ThrowingProxy.For<Ameto.Tracing.ITraceStatsProvider>(),
             _log, time: time, options: null, searchGate: gate);
@@ -126,7 +126,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         return b.Build();
     }
 
-    /// <summary>The fields a test varies; the rest are a split count of errors by service, firing at once.</summary>
+    /// <summary>The fields a test varies; the rest are a split count of errors by service, firing at once, sent to one webhook.</summary>
     private sealed class AlertRuleBuilder
     {
         public required string Id;
@@ -144,7 +144,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         public TimeSpan        For        = TimeSpan.Zero;
         public TimeSpan        Cooldown   = TimeSpan.Zero;
         public TimeSpan        Escalate   = TimeSpan.Zero;
-        public IReadOnlyList<AlertChannel> Channels = [];
+        public IReadOnlyList<AlertChannel> Channels = [Hook(Main)];
 
         public AlertRule Build() => new()
         {
@@ -1755,7 +1755,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Null(StoredState(rule));
         Assert.Single(_log.Lines, l => l.StartsWith(
-            "Alert rule gone-unseen is deleted, and 1 incident(s) of it were firing in the state the server started with", StringComparison.Ordinal));
+            "Alert rule gone-unseen is deleted, and 1 incident(s) of it were firing, or open at a receiver, in the state the server started with", StringComparison.Ordinal));
 
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));   // said once
         Assert.Single(_log.Lines, l => l.StartsWith("Alert rule gone-unseen is deleted", StringComparison.Ordinal));
@@ -2027,14 +2027,14 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Contains("Alert rule unread-beside has a state on disk", StringComparison.Ordinal));
     }
 
-    // ── What an operator's act closes, under a silence (#203) ────────────────────
+    // ── What closes an incident under a silence (#203, #204) ─────────────────────
 
     /// <summary>
-    /// The resolve that closes what an operator's act ended — the rule disabled, deleted, or split
-    /// now, which closes the state it had as a whole — goes out under a silence of the rule and under
-    /// a maintenance window: the state is forgotten with it, and nothing after it would close the
-    /// incident a receiver opened. The resolve a check decides — the errors over — keeps to them.
-    /// Either is in the history.
+    /// The resolve of an incident whose trigger went out goes out under a silence of the rule and under
+    /// a maintenance window, whatever made it — the rule disabled, deleted, or split now, which closes
+    /// the state it had as a whole, or a check, the errors over: nothing after it would close the
+    /// incident a receiver opened. It is in the history. What the silence muted whole:
+    /// <see cref="A_close_goes_through_a_silence_when_something_of_its_incident_was_heard"/>.
     /// </summary>
     [Theory]
     [InlineData("disable", "rule")]
@@ -2045,7 +2045,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     [InlineData("split", "maintenance")]
     [InlineData("check", "rule")]
     [InlineData("check", "maintenance")]
-    public async Task A_rules_close_by_an_operators_act_goes_out_under_a_silence_and_its_checks_resolve_does_not(string act, string mute)
+    public async Task A_rules_close_goes_out_under_a_silence_its_trigger_went_out_before(string act, string mute)
     {
         Write(_t0, "payments", 5);
         var rule = Save(WholeRule("muted-whole", 3));
@@ -2062,9 +2062,8 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(act == "check" ? 7 : 2));   // "check": the errors are over
 
         Assert.Contains(_evaluator.GetHistory(), h => h.RuleId == rule.Id && h.Group is null && h.State == AlertState.Ok);
-        if (act == "check") { Assert.Empty(_sent); return; }
         var closed = Assert.Single(_sent);
-        string note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", _ => "rule changed" };
+        string? note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", "check" => null, _ => "rule changed" };
         Assert.Equal((AlertState.Ok, note, 0), (closed.State, closed.Note, closed.Groups.Count));
     }
 
@@ -2074,8 +2073,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     /// deleted, no longer split, or given a new filter, which closes the groups tracked under the old
     /// one, whether a check saw the edit before a restart or the first check after it, which finds the
     /// group's row tracked under the old one (stale); a filter that no longer takes the group, so the
-    /// incident is not going on (one that takes it again: below) — and the resolve a check decides
-    /// keeps to all three.
+    /// incident is not going on (one that takes it again: below) — or by a check, the errors over.
     /// </summary>
     [Theory]
     [InlineData("disable", "rule")]
@@ -2096,7 +2094,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     [InlineData("check", "rule")]
     [InlineData("check", "group")]
     [InlineData("check", "maintenance")]
-    public async Task A_groups_close_by_an_operators_act_goes_out_under_a_silence_and_its_checks_resolve_does_not(string act, string mute)
+    public async Task A_groups_close_goes_out_under_a_silence_its_trigger_went_out_before(string act, string mute)
     {
         Write(_t0, "payments", 5);
         var rule = Save(SplitRule("muted-split", 3));
@@ -2121,9 +2119,8 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         await ev.EvaluateOnceAsync(_t0.AddMinutes(act == "check" ? 7 : 2));   // "check": the errors are over
 
         Assert.Contains(ev.GetHistory(), h => h.RuleId == rule.Id && h.Group == "payments" && h.State == AlertState.Ok);
-        if (act == "check") { Assert.Empty(_sent); return; }
         var closed = Assert.Single(_sent, e => e.State == AlertState.Ok);
-        string note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", _ => "rule changed" };
+        string? note = act switch { "disable" => "rule disabled", "delete" => "rule deleted", "check" => null, _ => "rule changed" };
         Assert.Equal(("payments", note), (Assert.Single(closed.Groups).Label, closed.Groups[0].Note));
     }
 
@@ -2135,9 +2132,10 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     /// changed", and the same check takes it again under the same id. Taken again pending or firing,
     /// its incident goes on at the receivers: under a silence of the rule or of the group, or a
     /// maintenance window, the close keeps to it with the new trigger, and nothing is sent — the
-    /// incident stays open, as the group is — and once the silence is over the group's own resolve
-    /// closes it; one taken again pending that goes back to normal before it fires sends nothing. Taken
-    /// again quiet, the close goes through, as any close of an operator's act. With no silence the
+    /// incident stays open, as the group is — and the group's own resolve closes it, one taken again
+    /// pending that goes back to normal before it fires too (#204), as it would under the silence
+    /// (<see cref="A_pending_group_that_has_an_incident_open_closes_it_under_the_silence_however_it_ends"/>).
+    /// Taken again quiet, the close goes through: its trigger went out. With no silence the
     /// close goes, then the new trigger. The same for an edit no check saw before a restart, whose
     /// group the first check after it finds stale.
     /// </summary>
@@ -2181,12 +2179,12 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         _sent.Clear();
         Unmute(ev, mute);
         await ev.EvaluateOnceAsync(_t0.AddMinutes(7));   // the errors are over
-        if (taken == "firing")
+        if (taken == "firing" || taken == "pending" && mute != "none")
         {
             var resolved = Assert.Single(_sent);   // the group's own resolve closes the incident that went on
             Assert.Equal((AlertState.Ok, "payments", (string?)null), (resolved.State, Assert.Single(resolved.Groups).Label, resolved.Groups[0].Note));
         }
-        else Assert.Empty(_sent);   // pending: never fired, it sends nothing; quiet: closed by the edit already
+        else Assert.Empty(_sent);   // closed by the edit already: pending, with no silence, or quiet
     }
 
     public static TheoryData<string, bool, string> KeysKeptCases()
@@ -2201,19 +2199,20 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
     /// <summary>
     /// What one check closes goes to the channels as one notice, and each group in it is heard or not
-    /// on its own: under a silence of the rule, the close of a group restored stale — its row's id no
-    /// longer given by its key, so the check does not take it again under that id — goes through, and
-    /// the resolve the check decided for another group, at the same check, keeps to the silence.
+    /// on its own: under a silence of the rule, the close of a group whose trigger went out before it —
+    /// restored stale, its row's id no longer given by its key — goes through, and the resolve of
+    /// another, which fired under the silence, at the same check, keeps to it.
     /// </summary>
     [Fact]
     public async Task One_checks_closes_under_a_silence_are_heard_each_on_its_own()
     {
         Write(_t0, "payments", 5);
-        Write(_t0, "orders", 5);
+        Write(_t0.AddMinutes(1.5), "orders", 5);
         var rule = Save(SplitRule("one-notice", 3));
-        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // both fire: announced
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // payments fires: announced
         var ids = GroupsOf(StateOf(rule)).ToDictionary(kv => kv.Key, kv => kv.Value.Id);
         Mute(rule, "rule");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));   // orders fires: muted
         SetGroupRowId(rule.Id, ids["payments"], "0123456789abcdef");   // its key no longer gives the id it is tracked by
         _sent.Clear();
 
@@ -2228,30 +2227,20 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The one place that decides what goes through a silence (#203), as #204 is to take it up: a
-    /// close an operator's act made — the rule changed, disabled or deleted, a group forgotten (#202),
-    /// with the login that forgot it or none — whose incident does not go on under the same id, and
-    /// nothing else: not a close a check decided, with no note or one of its own (a group gone), and
-    /// not a trigger, a re-send or an escalation, whatever note it carried.
+    /// The one place that decides what goes through a silence (#203, #204): the close of an incident a
+    /// receiver has open and that does not go on under the same id, and nothing else — not a trigger, a
+    /// re-send or an escalation.
     /// </summary>
     [Theory]
-    [InlineData(AlertState.Ok, "rule changed", false, true)]
-    [InlineData(AlertState.Ok, "rule disabled", false, true)]
-    [InlineData(AlertState.Ok, "rule deleted", false, true)]
-    [InlineData(AlertState.Ok, "group forgotten by aigerim", false, true)]
-    [InlineData(AlertState.Ok, "group forgotten", false, true)]
-    [InlineData(AlertState.Ok, "group forgotten by aigerim", true, false)]
-    [InlineData(AlertState.Firing, "group forgotten by aigerim", false, false)]
-    [InlineData(AlertState.Ok, "rule changed", true, false)]
-    [InlineData(AlertState.Ok, null, false, false)]
-    [InlineData(AlertState.Ok, "no data since 10:00 UTC", false, false)]
-    [InlineData(AlertState.Firing, "rule changed", false, false)]
-    [InlineData(AlertState.Firing, "rule disabled", false, false)]
-    [InlineData(AlertState.Firing, "rule deleted", false, false)]
-    [InlineData(AlertState.Firing, null, false, false)]
-    [InlineData(AlertState.Pending, "rule changed", false, false)]
-    public void Only_a_close_an_operators_act_made_goes_through_a_silence(AlertState state, string? note, bool goesOn, bool passes) =>
-        Assert.Equal(passes, AlertEvaluator.PassesSilence(state, note, goesOn));
+    [InlineData(AlertState.Ok, false, true, true)]
+    [InlineData(AlertState.Ok, false, false, false)]
+    [InlineData(AlertState.Ok, true, true, false)]
+    [InlineData(AlertState.Ok, true, false, false)]
+    [InlineData(AlertState.Firing, false, true, false)]
+    [InlineData(AlertState.Firing, false, false, false)]
+    [InlineData(AlertState.Pending, false, true, false)]
+    public void Only_the_close_of_an_incident_a_receiver_has_open_goes_through_a_silence(AlertState state, bool goesOn, bool open, bool passes) =>
+        Assert.Equal(passes, AlertEvaluator.PassesSilence(state, goesOn, open));
 
     // ── A rule's own incident across a restart (#180) ────────────────────────────
 
@@ -2691,8 +2680,8 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     /// characters, under the id of its whole key — the id every release gives it — with its whole key
     /// in its row, firing, acknowledged, and silenced on its own. This build goes on under that id:
     /// firing and acknowledged, shown with its key cut, and nothing is sent. Once its value resolves
-    /// it — silenced, so nothing is sent then either — the check writes its row, which keeps the
-    /// whole key: a row's key is written once. The definition the group is tracked under, which a
+    /// it — sent through the silence: that row does not say whether its trigger went out (#204) — the
+    /// check writes its row, which keeps the whole key: a row's key is written once. The definition the group is tracked under, which a
     /// row 42f09136 wrote does not say, is written with it.
     /// </summary>
     [Fact]
@@ -2724,8 +2713,10 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         var group = Assert.Single(upgraded.GetStates().Single(s => s.RuleId == rule.Id).Groups!);
         Assert.Equal((oldId, AlertState.Firing, "ops", (double?)5), (group.Id, group.State, group.AckedBy, group.Value));
 
-        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(7));   // past the window: 0, resolved
-        Assert.Empty(_sent);
+        // Past the window: 0, resolved — through the silence, as a row that does not say whether its trigger
+        // went out is taken as one whose did (#204).
+        await upgraded.EvaluateOnceAsync(_t0.AddMinutes(7));
+        Assert.Equal(oldId, Assert.Single(Assert.Single(_sent, e => e.State == AlertState.Ok).Groups).Id);
         var row = Assert.Single(_persist.LoadGroupStates(), r => r.RuleId == rule.Id).Row;
         Assert.Equal((oldId, AlertState.Ok), (row.GroupId, row.State));
         Assert.Equal(new[] { service }, row.Key);
@@ -3785,17 +3776,18 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Write(_t0, "payments", 5);
         Write(_t0, "checkout", 5);
         var rule = Save(SplitRule("hush", 3));
-        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
-        var payments = GroupsOf(StateOf(rule))["payments"];
+        string payments = IdBefore("payments");
         _evaluator.AddSilence(new AlertSilence
         {
-            Id = "s1", RuleId = rule.Id, GroupId = payments.Id, Group = payments.Label, Until = DateTimeOffset.UtcNow.AddHours(1),
+            Id = "s1", RuleId = rule.Id, GroupId = payments, Group = "payments", Until = DateTimeOffset.UtcNow.AddHours(1),
         });
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // both fire, payments muted
+        Assert.Equal("checkout", Assert.Single(Assert.Single(_sent).Groups).Label);
 
         var restarted = NewEvaluator();
         _more.Add(restarted);
         var silence = Assert.Single(restarted.GetSilences());
-        Assert.Equal((payments.Id, "payments"), (silence.GroupId, silence.Group));
+        Assert.Equal((payments, "payments"), (silence.GroupId, silence.Group));
 
         _sent.Clear();
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(8));       // nothing in the window: both resolve — payments silenced, checkout said
