@@ -47,7 +47,7 @@ public sealed class ShutdownWaitThatFailsTests : IDisposable
         AssertClosed(engine);
     }
 
-    /// <summary>The flush is let go only once the teardown polls for it, so it polls, and does not free the tier under it.</summary>
+    /// <summary>The flush is let go only at the poll's third pause, so the teardown polls for it, and does not free the tier under it.</summary>
     [Fact]
     public async Task A_wait_for_a_flush_that_fails_is_a_poll_for_it()
     {
@@ -69,13 +69,15 @@ public sealed class ShutdownWaitThatFailsTests : IDisposable
         Assert.True(parked.Wait(HangGuard), "setup: the flush reached no level");
 
         using var seam = new FailingWait();
-        engine._onWaitingForHeavyPhases    = seam.Arm;
-        engine._onPollingAtShutdownForTest = (name, _) => { if (name == "heavy phases") letGo.Set(); };
+        int pauses = 0;
+        engine._onWaitingForHeavyPhases      = seam.Arm;
+        engine._onPollPauseAtShutdownForTest = name => { if (name == "heavy phases" && ++pauses == 3) letGo.Set(); };
         try { await seam.Dispose(engine).WaitAsync(HangGuard); }
         finally { letGo.Set(); }
         await flush.WaitAsync(HangGuard);
 
         Assert.True(seam.Failed, "setup: the wait for the flush did not fail");
+        Assert.True(pauses >= 3, $"the flush was polled for {pauses} times, and it was still running");
         Assert.False(freedUnderIt, "the tier was freed under the flush that was writing it");
         Assert.True(tier.IsDisposed, "the tier was not freed once its flush had ended");
         AssertClosed(engine);
@@ -91,10 +93,11 @@ public sealed class ShutdownWaitThatFailsTests : IDisposable
 
         using var seam = new FailingWait();
         bool freedUnderIt = true;
-        engine._onWaitingForReaders        = seam.Arm;
-        engine._onPollingAtShutdownForTest = (name, _) =>
+        int  pauses       = 0;
+        engine._onWaitingForReaders          = seam.Arm;
+        engine._onPollPauseAtShutdownForTest = name =>
         {
-            if (name != "readers") return;
+            if (name != "readers" || ++pauses != 3) return;
             freedUnderIt = tier.IsDisposed;
             reader.Dispose();
         };
