@@ -4389,7 +4389,7 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             while (engine.TemplatePool.Intern(new string((char)('a' + i % 26), each - 8) + i.ToString("D8")) >= 0)
                 Assert.True(++i < 4_096, "setup: the pool never ran out of text");
 
-            var line = Assert.Single(log.Lines, l => l.Line.Contains("intern pool exhausted")).Line;
+            var line = Assert.Single(log.Lines, l => l.Line.Contains("intern pool turns new texts away")).Line;
             Assert.True(line.Contains($" of {StringInternPool.DefaultMaxPoolSize} entries") &&
                         line.Contains($"of {StringInternPool.DefaultMaxPooledChars} characters of text") &&
                         line.Contains($"over {StringInternPool.DefaultMaxPooledTextChars} characters is never pooled"),

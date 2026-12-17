@@ -1065,13 +1065,15 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // saturates it — the count of strings or the text they hold (round-5 M-E: the line named
         // only the count, and a pool spent by a few long texts read as one built by interpolation).
         // With a part for each service (#138) the pool no longer fills: the line comes when it would
-        // have, and names the service that took most — the one to look at.
+        // have, and names the service that took most — the one to look at. Of service names alone it comes
+        // later than that: a name that waits for another's slot is not counted, so at most
+        // StringInternPool.MostNameSights of them are in a minute.
         TemplatePool.PoolExhausted += size =>
         {
             var (service, held) = TemplatePool.LargestSource();
             _logger.LogWarning(
-                "Message-template intern pool exhausted: {Count} of {Size} entries, {Chars} of {MaxChars} characters of text, " +
-                "and {Refused} new texts turned away. Most entries came from service {Service}: {Held}. A template or service " +
+                "Message-template intern pool turns new texts away: {Count} of {Size} entries and {Chars} of {MaxChars} characters " +
+                "of text are taken, and {Refused} new texts were turned away. Most entries came from service {Service}: {Held}. A template or service " +
                 "name the pool turns away is not de-duplicated — each event carries its own, and per-event memory and WAL size " +
                 "rise. Many entries usually means templates built by interpolation (a distinct template per event) rather than " +
                 "passed as structured parameters; much text, long templates (a text over {MaxText} characters is never pooled).",
