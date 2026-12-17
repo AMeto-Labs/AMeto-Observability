@@ -6,6 +6,7 @@ using Ameto.Query.Filtering;
 using Ameto.Storage;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.TraceQL;
 
 // Two LogLevels are in scope (ours and the logging framework's); in this file the level of
 // a LOG EVENT is the one that matters.
@@ -309,6 +310,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         {
             string? error = _ruleErrors.GetValueOrDefault(r.Id);
             var skipped = _skipped.GetValueOrDefault(r.Id);
+            // The words of a TraceQL filter's fault go with the rule's source: a rule saved since over
+            // another one is not shown them, until its next check, to who may view that other source.
+            if (skipped?.Error is not null && r.Source != AlertSource.Trace) skipped = skipped with { Error = null };
             if (r.IsPerGroup)
             {
                 list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error, skipped));
@@ -695,8 +699,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             {
                 // A check that fails is a check that passed the rule by, as one with no slot or no
                 // time: said in the rule's state, and in the log once a minute — not with a stack at
-                // every cycle for as long as it fails.
-                NoteSkipped(rule, "failed", now);
+                // every cycle for as long as it fails. The filter's own fault is said in its words
+                // (#208): the operator's to fix, and no more than the rule and a value's length. Any
+                // other failure is said as one, its words left to the log: they may hold a path or an
+                // internal of the server.
+                NoteSkipped(rule, "failed", now, error: (ex as TraceQLException)?.Message);
                 WarnFailed(rule, ex);
             }
             finally

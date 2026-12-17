@@ -676,4 +676,49 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             Assert.Equal("(a group)", entry.GetProperty("group").GetString());
         }
     }
+
+    /// <summary>
+    /// The words of a filter's fault that failed a rule's check (#208) give the length of a value the filter
+    /// met: the state shows them to a user who may view the rule's source, and to anyone else that the checks
+    /// fail, and since when — with or without groups to withhold as well, and the rest of the state as it is.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_words_of_a_filters_fault_are_shown_only_to_a_user_who_may_view_the_source(bool split)
+    {
+        string service = split ? "slow-split" : "slow-whole";
+        await SeedSpans(service, 50);
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = service, source = "Trace", filter = $"{{ service = \"{service}\" && name =~ \"GET.*\" }}", measure = new { kind = "count" },
+            groupBy = split ? new[] { "service" } : null, perGroup = split, threshold = 1.0, windowSeconds = 600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+
+        // Held to the end: a check of the host's own meanwhile meets the same.
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
+        await _factory.Services.GetRequiredService<AlertEvaluator>().EvaluateOnceAsync();
+
+        async Task<JsonElement> StateAs(string role, ViewPermissions perm) =>
+            (await As(role, (int)perm).GetFromJsonAsync<JsonElement>("/api/alerts/state"))
+                .EnumerateArray().Single(s => s.GetProperty("ruleId").GetString() == id);
+
+        var shown = (await StateAs("viewer", ViewPermissions.Traces)).GetProperty("skipped");
+        Assert.Equal("failed", shown.GetProperty("reason").GetString());
+        Assert.StartsWith(
+            "The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the query was stopped; "
+          + "the slowest match, 10 ms, was \"GET.*\" on a value of 6 characters.",
+            shown.GetProperty("error").GetString());
+
+        var state  = await StateAs("manager", ViewPermissions.Logs | ViewPermissions.Metrics);
+        var hidden = state.GetProperty("skipped");
+        Assert.Equal("failed", hidden.GetProperty("reason").GetString());
+        Assert.Equal(shown.GetProperty("since").GetDateTimeOffset(), hidden.GetProperty("since").GetDateTimeOffset());
+        Assert.Equal(JsonValueKind.Null, hidden.GetProperty("error").ValueKind);
+        Assert.Equal("Ok", state.GetProperty("state").GetString());
+        Assert.Equal(JsonValueKind.Null, state.GetProperty("error").ValueKind);
+        Assert.DoesNotContain("GET.*", state.GetRawText());
+    }
 }

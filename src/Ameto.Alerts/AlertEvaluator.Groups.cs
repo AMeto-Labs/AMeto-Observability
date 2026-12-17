@@ -1385,12 +1385,14 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// Keeps that a check passed a rule by, and why — shown in its state, not only in the log once a
     /// minute. The time is the first skip of the run: a rule blind for an hour says an hour, whatever
-    /// the reason was at each check.
+    /// the reason was at each check. The rest is the last check's: its reason, how many groups it left
+    /// undecided, and the words of the filter's fault that failed it (<see cref="AlertSkip.Error"/>).
     /// </summary>
-    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null) =>
-        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups),
-            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups ? old : old with { Reason = a.Reason, Groups = a.Groups },
-            (Reason: reason, Now: now, Groups: groups));
+    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null, string? error = null) =>
+        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups, a.Error),
+            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups && old.Error == a.Error
+                ? old : old with { Reason = a.Reason, Groups = a.Groups, Error = a.Error },
+            (Reason: reason, Now: now, Groups: groups, Error: error));
 
     /// <summary>
     /// After a check that read the rule: no longer skipped — unless the read was partial, or a
