@@ -287,6 +287,85 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
     }
 
     /// <summary>
+    /// A page left open over the upgrade, or a script, puts a rule back whole with the text its filter had
+    /// before strings had escapes (#214): it means the rule as it read it, so the rule keeps what it asks —
+    /// the first time and after it, once another page has changed the filter, and in the checks the page
+    /// makes as one types. A client that knows the escapes means what the text says now.
+    /// </summary>
+    [Theory]
+    [InlineData(@"{ name =~ ""/\d+"" }",    @"{ name =~ `/\d+` }",    false)]   // refused now
+    [InlineData(@"{ .dir = ""C:\new"" }",   @"{ .dir = `C:\new` }",   true)]    // another text now, without a word
+    [InlineData(@"{ name =~ ""a\\.b"" }",  @"{ name =~ `a\\.b` }",  true)]
+    public async Task A_rule_sent_with_the_text_its_filter_had_before_strings_had_escapes_keeps_what_it_asks(string before, string now, bool readsNow)
+    {
+        var admin = As();
+        var store = _factory.Services.GetRequiredService<AlertRuleStore>();
+        string id = "before-" + Guid.NewGuid().ToString("N")[..8];
+        store.Upsert(new AlertRule
+        {
+            Id = id, Name = id, Enabled = false, Source = AlertSource.Trace, Filter = now, FilterBeforeEscapes = before,
+            Measure = new AlertMeasure { Kind = AlertMeasureKind.Count },
+        });
+        object Rule(string filter, bool enabled = false, bool? stringEscapes = null, string source = "Trace") => new
+        {
+            id, name = id, enabled, source, filter, stringEscapes = stringEscapes ?? false, measure = source == "Trace" ? new { kind = "count" } : null,
+        };
+        async Task<HttpStatusCode> Put(object rule)
+        {
+            var answer = await admin.PutAsJsonAsync($"/api/alerts/{id}", rule);
+            if (answer.StatusCode == HttpStatusCode.OK)
+            {
+                var body = await answer.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(store.GetById(id)!.Filter, body.GetProperty("filter").GetString());
+                Assert.False(body.TryGetProperty("filterBeforeEscapes", out _));
+            }
+            return answer.StatusCode;
+        }
+        (string?, string?, bool) Stored() => (store.GetById(id)!.Filter, store.GetById(id)!.FilterBeforeEscapes, store.GetById(id)!.Enabled);
+
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(admin, "/api/alerts/validate", Rule(before))).Status);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(admin, "/api/alerts/preview", Rule(before))).Status);
+        Assert.Equal(HttpStatusCode.OK, await Put(Rule(before, enabled: true)));
+        Assert.Equal((now, before, true), Stored());
+        Assert.Equal(HttpStatusCode.OK, await Put(Rule(before)));
+        Assert.Equal((now, before, false), Stored());
+
+        Assert.Equal(HttpStatusCode.OK, await Put(Rule("{ status = error }", stringEscapes: true)));
+        Assert.Equal(("{ status = error }", before, false), Stored());
+        Assert.Equal(HttpStatusCode.OK, await Put(Rule(before)));
+        Assert.Equal((now, before, false), Stored());
+
+        // Typed by one that knows the escapes, the text is what it says: refused, or the rule's filter from then on.
+        var expected = readsNow ? HttpStatusCode.OK : HttpStatusCode.BadRequest;
+        Assert.Equal(expected, (await PostAsync(admin, "/api/alerts/validate", Rule(before, stringEscapes: true))).Status);
+        Assert.Equal(expected, (await PostAsync(admin, "/api/alerts/preview", Rule(before, stringEscapes: true))).Status);
+        Assert.Equal(expected, await Put(Rule(before, stringEscapes: true)));
+        Assert.Equal(readsNow ? (before, null, false) : (now, before, false), Stored());
+        if (readsNow)
+        {
+            Assert.Equal(HttpStatusCode.OK, await Put(Rule(before)));
+            Assert.Equal((before, null, false), Stored());
+        }
+        store.Delete(id);
+    }
+
+    /// <summary>The same text as a log rule's filter is the log query it spells: backslashes have always been that language's own.</summary>
+    [Fact]
+    public async Task A_log_rules_filter_is_not_taken_for_the_text_a_trace_filter_had()
+    {
+        var store = _factory.Services.GetRequiredService<AlertRuleStore>();
+        store.Upsert(new AlertRule
+        {
+            Id = "turned-to-logs", Name = "turned", Enabled = false, Source = AlertSource.Trace, Measure = new AlertMeasure { Kind = AlertMeasureKind.Count },
+            Filter = @"Path = `C:\new`", FilterBeforeEscapes = @"Path = 'C:\new'",
+        });
+        var answer = await As().PutAsJsonAsync("/api/alerts/turned-to-logs", new { name = "turned", enabled = false, source = "Log", filter = @"Path = 'C:\new'" });
+        Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        Assert.Equal(@"Path = 'C:\new'", store.GetById("turned-to-logs")!.Filter);
+        store.Delete("turned-to-logs");
+    }
+
+    /// <summary>
     /// The editor says where a trace rule's numbers come from as soon as the rule parses, before
     /// its preview: the save check names the road a check reads it by, by the evaluator's own choice —
     /// its spans, or, for a rule the statistics can answer, the statistics or its spans, by what the
@@ -374,7 +453,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
         {
             var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
             {
-                source = "Trace", filter = "{ service = \"pv-slow\" && name =~ \"" + Slow + "\" }",
+                source = "Trace", filter = "{ service = \"pv-slow\" && name =~ `" + Slow + "` }",
                 measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range,
             });
             Assert.Equal(HttpStatusCode.BadRequest, status);
@@ -399,7 +478,7 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
 
         var (status, body) = await PostAsync(As(), "/api/alerts/preview", new
         {
-            source = "Trace", filter = "{ service = \"pv-slow-history\" && name =~ \"" + Slow + "\" }",
+            source = "Trace", filter = "{ service = \"pv-slow-history\" && name =~ `" + Slow + "` }",
             measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 600, range = "1h",
         });
         Assert.Equal(HttpStatusCode.OK, status);
@@ -676,5 +755,50 @@ public sealed class AlertTraceMetricApiTests : IClassFixture<AmetoWebAppFactory>
             var entry = history.EnumerateArray().First(h => h.GetProperty("ruleId").GetString() == id);
             Assert.Equal("(a group)", entry.GetProperty("group").GetString());
         }
+    }
+
+    /// <summary>
+    /// The words of a filter's fault that failed a rule's check (#208) give the length of a value the filter
+    /// met: the state shows them to a user who may view the rule's source, and to anyone else that the checks
+    /// fail, and since when — with or without groups to withhold as well, and the rest of the state as it is.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_words_of_a_filters_fault_are_shown_only_to_a_user_who_may_view_the_source(bool split)
+    {
+        string service = split ? "slow-split" : "slow-whole";
+        await SeedSpans(service, 50);
+        var (status, created) = await PostAsync(As(), "/api/alerts", new
+        {
+            name = service, source = "Trace", filter = $"{{ service = \"{service}\" && name =~ \"GET.*\" }}", measure = new { kind = "count" },
+            groupBy = split ? new[] { "service" } : null, perGroup = split, threshold = 1.0, windowSeconds = 600, cooldownSeconds = 1,
+        });
+        Assert.Equal(HttpStatusCode.Created, status);
+        string id = created.GetProperty("id").GetString()!;
+
+        // Held to the end: a check of the host's own meanwhile meets the same.
+        using var budget = new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10));
+        await _factory.Services.GetRequiredService<AlertEvaluator>().EvaluateOnceAsync();
+
+        async Task<JsonElement> StateAs(string role, ViewPermissions perm) =>
+            (await As(role, (int)perm).GetFromJsonAsync<JsonElement>("/api/alerts/state"))
+                .EnumerateArray().Single(s => s.GetProperty("ruleId").GetString() == id);
+
+        var shown = (await StateAs("viewer", ViewPermissions.Traces)).GetProperty("skipped");
+        Assert.Equal("failed", shown.GetProperty("reason").GetString());
+        Assert.StartsWith(
+            "The regular expressions of this query ran longer than 100 ms in all, over 11 matches, and the query was stopped; "
+          + "the slowest match, 10 ms, was \"GET.*\" on a value of 6 characters.",
+            shown.GetProperty("error").GetString());
+
+        var state  = await StateAs("manager", ViewPermissions.Logs | ViewPermissions.Metrics);
+        var hidden = state.GetProperty("skipped");
+        Assert.Equal("failed", hidden.GetProperty("reason").GetString());
+        Assert.Equal(shown.GetProperty("since").GetDateTimeOffset(), hidden.GetProperty("since").GetDateTimeOffset());
+        Assert.Equal(JsonValueKind.Null, hidden.GetProperty("error").ValueKind);
+        Assert.Equal("Ok", state.GetProperty("state").GetString());
+        Assert.Equal(JsonValueKind.Null, state.GetProperty("error").ValueKind);
+        Assert.DoesNotContain("GET.*", state.GetRawText());
     }
 }

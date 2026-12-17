@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { signal } from '@angular/core';
+import { describe, it, expect, vi } from 'vitest';
 
 import { EventDto } from '../../../../core/models/event.model';
-import { buildClefView, buildProps, countJsonHits } from './event-detail';
+import { EventDetailComponent, buildClefView, buildProps, countJsonHits } from './event-detail';
 
 /**
  * The detail panel shows the service once, in its own row, as the header field `@service`. A
@@ -46,6 +47,20 @@ describe('Event detail — the service and the properties beside it', () => {
     expect(countJsonHits(view, 'http')).toBe(1);   // the container's own row
     expect(countJsonHits(view, '')).toBe(0);
     expect(countJsonHits(view, 'nothing')).toBe(0);
+  });
+
+  it('looks a property up in the traces by its value as it is: quotes and backslashes escaped, not dropped', () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      for (const [value, query] of [
+        ['say "hi"', '{ .note = "say \\"hi\\"" }'],
+        ['C:\\new',  '{ .note = "C:\\\\new" }'],
+        ['42',       '{ .note = 42 }'],
+      ]) {
+        EventDetailComponent.prototype.propFindInTraces.call({ propMenu: signal({ entry: { label: 'note', value } }) } as never);
+        expect(new URL(String(open.mock.lastCall![0]), 'http://x').searchParams.get('ql')).toBe(query);
+      }
+    } finally { open.mockRestore(); }
   });
 
   it('the JSON tab takes the service from @service alone, not from the key servers before it sent', () => {

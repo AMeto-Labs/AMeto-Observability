@@ -286,6 +286,7 @@ internal sealed class SpanGroupFolder : IDisposable
         long d = s.DurationNanos;
         g.Buckets[HistogramBuckets.IndexOf(d)]++;
         if (d > g.MaxDurationNanos) g.MaxDurationNanos = d;
+        if (d < g.MinDurationNanos) g.MinDurationNanos = d;
         g.TotalDurationNanos += d;
     }
 
@@ -784,10 +785,13 @@ public sealed class SpanGroupStats
 
     /// <summary>
     /// Their durations, counted in the <see cref="HistogramBuckets"/> buckets (<see cref="HistogramBuckets.Count"/>
-    /// of them): <c>HistogramBuckets.Percentile(Buckets, 0.95)</c> is the group's p95 in ms, read as the
-    /// Latency tab and the per-service statistics read theirs.
+    /// of them): <c>HistogramBuckets.Percentile(Buckets, 0.95, MinDurationNanos, MaxDurationNanos)</c> is the
+    /// group's p95 in ms, read as the Latency tab and the per-service statistics read theirs.
     /// </summary>
     public uint[] Buckets            { get; } = new uint[HistogramBuckets.Count];
+
+    /// <summary>The shortest of them, exactly.</summary>
+    public long   MinDurationNanos   { get; internal set; } = long.MaxValue;
 
     /// <summary>The longest of them, exactly.</summary>
     public long   MaxDurationNanos   { get; internal set; }

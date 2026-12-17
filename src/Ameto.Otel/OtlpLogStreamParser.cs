@@ -21,8 +21,9 @@ namespace Ameto.Otel;
 ///
 /// Reads the standard OTLP document order in one pass (a resourceLogs' <c>resource</c> precedes its
 /// <c>scopeLogs</c>; a KeyValue's <c>key</c> precedes its <c>value</c>) — what every conformant
-/// exporter writes. A <c>resource</c> after the block's scopes is looked for ahead, once per block, on a
-/// copy of the reader (#138 item 2); other out-of-order input degrades gracefully, it never corrupts.
+/// exporter writes. The order of an object's members means nothing in JSON, so what comes the other way
+/// round is looked for ahead, on a copy of the reader (#138): a <c>resource</c> after the block's scopes,
+/// once per block, and a <c>key</c> after its value, once per pair (<see cref="OtlpJsonKeyOrder"/>).
 /// A nested array or kvlist value is counted on a copy of the reader and then written in place, so
 /// nothing is buffered for it.
 ///
@@ -524,7 +525,8 @@ public static class OtlpLogStreamParser
     /// (see <see cref="ServiceCapture"/>): its key is held back until the value is known, and a
     /// value that becomes the service writes nothing at all — the pair is not in the map. One pair:
     /// a second <c>key</c> or <c>value</c> in the same KeyValue (not OTLP) is skipped, as a pair
-    /// with two keys was a map whose count no longer matched it.
+    /// with two keys was a map whose count no longer matched it. A value written before its key is
+    /// that key's all the same (<see cref="TryWriteKeyPastValue"/>).
     /// </summary>
     private static bool WriteKeyValue(
         ref Utf8JsonReader reader, ref MessagePackWriter w, ref ServiceCapture svc, bool captureService, ref MapBudget map)
@@ -534,6 +536,7 @@ public static class OtlpLogStreamParser
         bool wroteKey = false, wrote = false;
         bool heldKey  = false;   // the service.name key, not yet written
         bool captured = false;   // …and its value became the service: write neither
+        bool keyless  = false;   // a value with no key before it or after it: nothing to write
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
@@ -543,19 +546,20 @@ public static class OtlpLogStreamParser
                 reader.Read();
                 if (reader.TokenType == JsonTokenType.String && !wroteKey)
                 {
-                    if (captureService && !svc.Seen && JsonStringText.NameIs(ref reader, "service.name"u8))
-                    {
-                        svc.Seen = true;
-                        heldKey  = true;
-                    }
-                    else WriteString(ref reader, ref w, ref map);
+                    heldKey  = !WriteKey(ref reader, ref w, ref svc, captureService, ref map);
                     wroteKey = true;
                 }
                 else reader.Skip();
             }
             else if (JsonStringText.NameIs(ref reader, "value"u8))
             {
-                if (!wroteKey || captured || wrote) { reader.Skip(); continue; } // value before key (non-standard), or a second one — skip
+                if (captured || wrote || keyless) { reader.Skip(); continue; }   // a second value, or one with no key
+                if (!wroteKey)
+                {
+                    wroteKey = TryWriteKeyPastValue(in reader, ref w, ref svc, captureService, ref map, out heldKey);
+                    keyless  = !wroteKey;   // asked once: no later value has a key after it either
+                    if (keyless) { reader.Skip(); continue; }
+                }
                 if (heldKey)
                 {
                     heldKey = false;
@@ -578,6 +582,39 @@ public static class OtlpLogStreamParser
         if (heldKey) WriteServiceNameKey(ref w, ref map);              // a held key whose value never came
         if (wroteKey && !wrote && Room(ref map, 1)) w.WriteNil();      // key with no value object
         return wroteKey;
+    }
+
+    /// <summary>
+    /// The key the reader is on, written — or, the resource's first <c>service.name</c>, held back until its value is
+    /// known, and false.
+    /// </summary>
+    private static bool WriteKey(
+        ref Utf8JsonReader reader, ref MessagePackWriter w, ref ServiceCapture svc, bool captureService, ref MapBudget map)
+    {
+        if (captureService && !svc.Seen && JsonStringText.NameIs(ref reader, "service.name"u8))
+        {
+            svc.Seen = true;
+            return false;
+        }
+        WriteString(ref reader, ref w, ref map);
+        return true;
+    }
+
+    /// <summary>
+    /// The key of the pair whose <c>value</c> property the reader is on, when it comes after that value: written, or
+    /// held, as <see cref="WriteKey"/> has it; false when the pair has none. The reader does not move, and reads the
+    /// value next. The copy that does is made HERE, in a frame of its own: a parameter by value is the caller's to copy,
+    /// and the caller is every attribute, at every level.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryWriteKeyPastValue(
+        in Utf8JsonReader reader, ref MessagePackWriter w, ref ServiceCapture svc, bool captureService, ref MapBudget map, out bool held)
+    {
+        held = false;
+        var peek = reader;
+        if (!OtlpJsonKeyOrder.ToKeyPastValue(ref peek)) return false;
+        held = !WriteKey(ref peek, ref w, ref svc, captureService, ref map);
+        return true;
     }
 
     /// <summary>The <c>service.name</c> key, written as an ordinary property's.</summary>

@@ -56,7 +56,10 @@ public sealed partial class AlertEvaluator
     /// label filter and keys, as the engine reads them. Groups tracked under one definition mean
     /// nothing under another (see <see cref="EvaluateGroups"/>).
     /// </summary>
-    private static string GroupDefinition(AlertRule rule)
+    private static string GroupDefinition(AlertRule rule) => GroupDefinition(rule, rule.Filter);
+
+    /// <summary>The same, of the rule with <paramref name="filter"/>: a restart asks for the text the rule's filter had (<see cref="AlertRule.FilterBeforeEscapes"/>).</summary>
+    private static string GroupDefinition(AlertRule rule, string? filter)
     {
         var m = rule.EffectiveMeasure;
         string keys = string.Join('\u0002', rule.GroupBy ?? []);
@@ -69,10 +72,10 @@ public sealed partial class AlertEvaluator
                 string.Join('\u0002', (rule.Labels ?? []).OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => l.Key + "=" + l.Value)),
                 keys),
             AlertSource.Trace => string.Join('\u0001',
-                rule.IsTraceQuery ? "traceql" : "trace", rule.Filter ?? "", m.Kind.ToString(), keys),
+                rule.IsTraceQuery ? "traceql" : "trace", filter ?? "", m.Kind.ToString(), keys),
             _ => string.Join('\u0001',
                 rule.IsPlainLogCount ? "count" : "select",
-                rule.Filter ?? "", m.Kind.ToString(), m.Property ?? "", keys),
+                filter ?? "", m.Kind.ToString(), m.Property ?? "", keys),
         };
     }
 
@@ -331,8 +334,7 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// Whether a note is that of a close an operator's act made — a group forgotten, the rule
     /// changed, disabled or deleted — not one a check decided ("no data since …"): the resolves that
-    /// go through a silence (<see cref="PassesSilence"/>) and keep their note in the history
-    /// (<see cref="HistoryNote"/>).
+    /// keep their note in the history (<see cref="HistoryNote"/>).
     /// </summary>
     private static bool IsActNote(string? note) =>
         note is RuleChanged or RuleDisabled or RuleDeleted or GroupForgotten
@@ -527,6 +529,8 @@ public sealed partial class AlertEvaluator
     /// <summary>What one check did to a rule's groups: the notices it owes, the rows to write, the groups to forget.</summary>
     private sealed class GroupStep
     {
+        /// <summary>What was muted when the check began (<see cref="MutingOf"/>); null for a history check, which sends nothing.</summary>
+        public Muting? Muting;
         public readonly List<AlertGroupNotice>   Fired      = [];
         public readonly List<AlertGroupNotice>   Resolved   = [];
         public readonly List<AlertGroupNotice>   Renotified = [];
@@ -546,7 +550,8 @@ public sealed partial class AlertEvaluator
         /// Groups the check closed — "rule changed", or an operator's "group forgotten" — and took
         /// again under the same id, pending or firing — a rule changed with its keys kept, a group
         /// forgotten that is back: the incident a receiver holds under that id goes on, so the close
-        /// keeps to a silence, as what the check decided for the group does (<see cref="PassesSilence"/>).
+        /// keeps to a silence, as what the check decided for the group does (<see cref="PassesSilence"/>),
+        /// and the group has the incident open in its turn (<see cref="MutableState.GoesOnFrom"/>).
         /// Null when there are none.
         /// </summary>
         public HashSet<string>? GoOn;
@@ -588,23 +593,25 @@ public sealed partial class AlertEvaluator
         _onCheckAtGateForTest?.Invoke(rule.Id);
         lock (rg.SaveGate)
         {
-            lock (rg.Gate) step = EvaluateGroups(rule, rg, reading, now, PreviousTick(now), _evalInterval, _onCheckClosesTakenForTest);
+            var muting = MutingOf(rule, now);
+            lock (rg.Gate) step = EvaluateGroups(rule, rg, reading, now, PreviousTick(now), _evalInterval, muting, _onCheckClosesTakenForTest);
             _onCheckRowsTakenForTest?.Invoke(rule.Id);
             WriteStep(rule.Id, rg, step);
         }
         _onCheckRowsWrittenForTest?.Invoke(rule.Id);
 
         // Outside the locks: the history and the channels.
-        foreach (var n in step.Resolved) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
+        foreach (var n in step.Resolved) if (n.WasFiring) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
         foreach (var n in step.Fired)    Record(rule, AlertState.Firing, n.Value, now, n.Id, n.Label);
 
-        DispatchGroups(outbox, rule, AlertState.Ok,     step.Resolved,   now, step.Firing, step.OverLimit, readNote: reading.ReadNote, goOn: step.GoOn);
+        var muted = step.Muting!;
+        DispatchGroups(outbox, rule, AlertState.Ok,     Audible(muted, AlertState.Ok, step.Resolved, step.GoOn), now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
         // The forgotten groups' closes are in the outbox, sent with it however this check ends: they
         // leave the queue now, and not before — a check that failed earlier left them to the next.
         if (step.Queued.Count > 0) Dequeue(rg, step.Queued);
-        DispatchGroups(outbox, rule, AlertState.Firing, step.Fired,      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
-        DispatchGroups(outbox, rule, AlertState.Firing, step.Renotified, now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
-        DispatchGroups(outbox, rule, AlertState.Firing, step.Escalated,  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, Audible(muted, AlertState.Firing, step.Fired),      now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, Audible(muted, AlertState.Firing, step.Renotified), now, step.Firing, step.OverLimit, readNote: reading.ReadNote);
+        DispatchGroups(outbox, rule, AlertState.Firing, Audible(muted, AlertState.Firing, step.Escalated),  now, step.Firing, step.OverLimit, escalation: true, readNote: reading.ReadNote);
         return (step.Decided, step.Undecided);
     }
 
@@ -705,13 +712,15 @@ public sealed partial class AlertEvaluator
     /// </summary>
     /// <param name="interval">How far apart the checks are meant to be: the live check's interval, a
     /// history check's step (<see cref="AbsenceCap"/>).</param>
+    /// <param name="muting">What is muted at this check, which decides what the receivers hold after it
+    /// (<see cref="NoteHeard"/>); null for a history check, which sends nothing.</param>
     /// <param name="onClosesTaken">Test seam: the check has taken its forgotten groups' closes and
     /// decided nothing else yet (<see cref="_onCheckClosesTakenForTest"/>); null for a history check.</param>
     private static GroupStep EvaluateGroups(
         AlertRule rule, RuleGroups rg, AlertReading reading, DateTimeOffset now, DateTimeOffset previousTick, TimeSpan interval,
-        Action<string>? onClosesTaken = null)
+        Muting? muting = null, Action<string>? onClosesTaken = null)
     {
-        var step = new GroupStep();
+        var step = new GroupStep { Muting = muting };
 
         // The groups an operator forgot since the rule's last check (#202): their closes go with this
         // one, the first to read the window since, and their rows — marked, with the group's last
@@ -729,14 +738,14 @@ public sealed partial class AlertEvaluator
         else if (rg.Definition != definition)
         {
             foreach (var gs in rg.Groups.Values)
-                if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+                if (gs.State.ToClose) step.Resolved.Add(Close(gs, RuleChanged));
             step.Forgotten.AddRange(rg.Groups.Keys);
             rg.Groups.Clear();
             rg.SetDefinition(definition);
         }
         foreach (var gs in rg.Groups.Values.Where(static g => g.Stale).ToList())
         {
-            if (gs.State.State == AlertState.Firing) step.Resolved.Add(Notice(gs, gs.State.LastValue, RuleChanged));
+            if (gs.State.ToClose) step.Resolved.Add(Close(gs, RuleChanged));
             rg.Groups.Remove(gs.Group.Id);
             step.Forgotten.Add(gs.Group.Id);
         }
@@ -825,9 +834,8 @@ public sealed partial class AlertEvaluator
                     // that met data it could not read read the rest of the window, old and new.
                     string unseen = !reading.Sampled ? "no data"
                         : reading.SpansRead is not null ? "not among the newest spans read" : "not among the spans read";
-                    if (st.State == AlertState.Firing)
-                        step.Resolved.Add(Notice(gs, st.LastValue,
-                            gs.LastSeen is { } at ? $"{unseen} since {at:HH:mm} UTC" : unseen));
+                    if (st.ToClose)
+                        step.Resolved.Add(Close(gs, gs.LastSeen is { } at ? $"{unseen} since {at:HH:mm} UTC" : unseen));
                     rg.Groups.Remove(gs.Group.Id);
                     step.Forgotten.Add(gs.Group.Id);
                     continue;
@@ -848,7 +856,7 @@ public sealed partial class AlertEvaluator
             step.Decided++;
 
             var o = Step(rule, st, value, now, previousTick);
-            if (o.Resolved) step.Resolved.Add(Notice(gs, value));
+            if (o.Resolved || o.ClosesOpen) step.Resolved.Add(Notice(gs, value) with { WasFiring = o.Resolved });
             if (o.Fired)    step.Fired.Add(Notice(gs, value));
             if (o.Renotify) step.Renotified.Add(Notice(gs, value));
             if (o.Escalate) step.Escalated.Add(Notice(gs, value));
@@ -877,6 +885,10 @@ public sealed partial class AlertEvaluator
             if (rg.Groups.TryGetValue(n.Id, out var again) && again.State.State is AlertState.Pending or AlertState.Firing)
                 (step.GoOn ??= new HashSet<string>(StringComparer.Ordinal)).Add(n.Id);
 
+        if (muting is not null)
+            foreach (var gs in NoteHeard(rule, rg, step, muting))
+                if (!toWrite.Contains(gs)) Write(gs);
+
         // The rows are those of the groups the check keeps: a group forgotten after it was changed —
         // quiet for a day after its resolve — has its row deleted, and not written back after the
         // delete with its key cut.
@@ -900,6 +912,35 @@ public sealed partial class AlertEvaluator
         {
             rg.Groups[group.Id] = new GroupState(group) { LastSeen = seen ? now : null, Unwritten = true, DefinitionHash = rg.DefinitionHash };
             if (rg.Unreadable.Remove(group.Id)) step.Replaced.Add(group.Id);
+        }
+    }
+
+    /// <summary>
+    /// What the receivers hold of each group after a check's notices, in the order they are sent — a
+    /// close, then a trigger, a re-send, an escalation (<see cref="TransitionGroups"/>) — decided with
+    /// the rows, before they are sent, from the same reading of what is muted. Gives the groups it
+    /// changed, whose rows say so. Under <see cref="RuleGroups.Gate"/>.
+    /// </summary>
+    private static HashSet<GroupState> NoteHeard(AlertRule rule, RuleGroups rg, GroupStep step, Muting muting)
+    {
+        var changed = new HashSet<GroupState>();
+        foreach (var n in Audible(muting, AlertState.Ok, step.Resolved, step.GoOn))
+            if (rg.Groups.TryGetValue(n.Id, out var gs) && gs.State.Closed()) changed.Add(gs);
+        // A close a silence muted, of a group the check took again: the incident is the new group's.
+        if (step.GoOn is not null)
+            foreach (var n in step.Resolved)
+                if (step.GoOn.Contains(n.Id) && muting.Mutes(n.Id) && rg.Groups[n.Id] is var again && again.State.GoesOnFrom(n)) changed.Add(again);
+        Note(step.Fired, escalation: false);
+        Note(step.Renotified, escalation: false);
+        Note(step.Escalated, escalation: true);
+        return changed;
+
+        void Note(List<AlertGroupNotice> sent, bool escalation)
+        {
+            if (sent.Count == 0) return;
+            var to = AlertDispatcher.ReceiversOf(rule, escalation);
+            foreach (var n in Audible(muting, AlertState.Firing, sent))
+                if (rg.Groups.TryGetValue(n.Id, out var gs) && gs.State.Handed(to)) changed.Add(gs);
         }
     }
 
@@ -969,7 +1010,8 @@ public sealed partial class AlertEvaluator
     private static AlertGroupStateRow Row(GroupState gs) => new(
         gs.Group.Id, gs.WrittenKey ?? gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
-        gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated, gs.DefinitionHash);
+        gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated, gs.DefinitionHash,
+        Open: gs.State.Open, Missed: gs.State.Missed);
 
     /// <summary>
     /// An acknowledgement, or its withdrawal, of a rule's groups (<paramref name="change"/>, under
@@ -1021,9 +1063,10 @@ public sealed partial class AlertEvaluator
     /// deleted or no longer split before then (<see cref="CloseGroupsOf"/>). So the close is decided by
     /// a check that knows whether the group is back: one it takes again under the same id, pending or
     /// firing, goes on at the receivers, and its close keeps to a silence with what the check decided
-    /// for the group; any other goes through a silence and a maintenance window, as nothing after it
-    /// would close what the group opened (<see cref="PassesSilence"/>). A pending or Ok group has
-    /// nothing open at the receivers, and nothing is sent for it.</para>
+    /// for the group; any other goes through a silence and a maintenance window when a receiver has the
+    /// incident open, as nothing after it would close it (<see cref="PassesSilence"/>). A pending or Ok
+    /// group has nothing open at the receivers, and nothing is sent for it — but for a pending one
+    /// whose incident a silence kept open (<see cref="MutableState.Open"/>), closed as a firing one is.</para>
     ///
     /// <para>Under the rule's <see cref="RuleGroups.SaveGate"/>, as every writer of its rows is: a
     /// check that took its rows before writes them first, and one after finds the group gone. A mark
@@ -1037,7 +1080,7 @@ public sealed partial class AlertEvaluator
         if (_store.GetById(ruleId) is null || !_groups.TryGetValue(ruleId, out var rg)) return AlertForgetResult.NotTracked;
         _onForgetGroupFoundForTest?.Invoke(ruleId);
         AlertState state;
-        bool marked;
+        bool closes, marked;
         Exception? error;
         lock (rg.SaveGate)
         {
@@ -1047,8 +1090,8 @@ public sealed partial class AlertEvaluator
             {
                 if (!rg.Groups.Remove(groupId, out var gs)) return AlertForgetResult.NotTracked;
                 state = gs.State.State;
-                if (state == AlertState.Firing)
-                    rg.ForgottenCloses[groupId] = Notice(gs, gs.State.LastValue, ForgetNote(by));
+                closes = gs.State.ToClose;
+                if (closes) rg.ForgottenCloses[groupId] = Close(gs, ForgetNote(by));
                 row = Row(gs) with { ForgottenBy = by ?? "" };
             }
             rg.Undeleted.Add(groupId);   // the next check's write deletes the row
@@ -1059,7 +1102,7 @@ public sealed partial class AlertEvaluator
         // An operator's act, said each time — not once a minute, as a store's refusals are: who
         // forgot which group, in what state, and what goes out for it.
         string who = string.IsNullOrEmpty(by) ? "an operator whose login is not known" : by;
-        if (state == AlertState.Firing)
+        if (closes)
             _logger.LogInformation(
                 "Alert rule {Rule}: group {Group} ({State}) was forgotten by {By}; its close goes with the rule's next check that "
               + "reads its window", ruleId, groupId, state, who);
@@ -1144,7 +1187,12 @@ public sealed partial class AlertEvaluator
     private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
     {
         Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, Value = value, Note = note,
+        Open = gs.State.Open, Missed = gs.State.Missed,
     };
+
+    /// <summary>The close of a group that ends as it stands, for <paramref name="note"/>, not for its value.</summary>
+    private static AlertGroupNotice Close(GroupState gs, string note) =>
+        Notice(gs, gs.State.LastValue, note) with { WasFiring = gs.State.State == AlertState.Firing };
 
     /// <summary>
     /// Forgets a rule's groups — in memory and on disk — without a word: the groups of a rule this
@@ -1169,20 +1217,21 @@ public sealed partial class AlertEvaluator
     private void CloseGroupsOf(AlertRule rule, DateTimeOffset now, List<AlertFiredEvent> outbox, string note)
     {
         if (!_groups.TryRemove(rule.Id, out var rg)) return;
+        var muting = MutingOf(rule, now);
         var closed = new List<AlertGroupNotice>();
         lock (rg.SaveGate)
         {
             lock (rg.Gate)
             {
                 foreach (var gs in rg.Groups.Values)
-                    if (gs.State.State == AlertState.Firing) closed.Add(Notice(gs, gs.State.LastValue, note));
+                    if (gs.State.ToClose) closed.Add(Close(gs, note));
                 closed.AddRange(rg.ForgottenCloses.Values);
                 rg.ForgottenCloses.Clear();
             }
             DropRows(rule.Id, rg);
         }
-        foreach (var n in closed) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
-        DispatchGroups(outbox, rule, AlertState.Ok, closed, now, firing: 0, overLimit: 0);
+        foreach (var n in closed) if (n.WasFiring) Record(rule, AlertState.Ok, n.Value, now, n.Id, n.Label, HistoryNote(n.Note));
+        DispatchGroups(outbox, rule, AlertState.Ok, Audible(muting, AlertState.Ok, closed), now, firing: 0, overLimit: 0);
     }
 
     /// <summary>
@@ -1266,7 +1315,7 @@ public sealed partial class AlertEvaluator
             if (st.State == AlertState.Firing)
             {
                 Record(rule, AlertState.Ok, st.LastValue, now, note: HistoryNote(note));
-                Dispatch(outbox, rule, AlertState.Ok, st.LastValue, now, note: note);
+                Dispatch(outbox, rule, st, AlertState.Ok, st.LastValue, now, MutingOf(rule, now).Mutes(), note: note);
             }
             DeleteRuleState(rule.Id, st, note switch
             {
@@ -1385,12 +1434,14 @@ public sealed partial class AlertEvaluator
     /// <summary>
     /// Keeps that a check passed a rule by, and why — shown in its state, not only in the log once a
     /// minute. The time is the first skip of the run: a rule blind for an hour says an hour, whatever
-    /// the reason was at each check.
+    /// the reason was at each check. The rest is the last check's: its reason, how many groups it left
+    /// undecided, and the words of the filter's fault that failed it (<see cref="AlertSkip.Error"/>).
     /// </summary>
-    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null) =>
-        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups),
-            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups ? old : old with { Reason = a.Reason, Groups = a.Groups },
-            (Reason: reason, Now: now, Groups: groups));
+    private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null, string? error = null) =>
+        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups, a.Error),
+            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups && old.Error == a.Error
+                ? old : old with { Reason = a.Reason, Groups = a.Groups, Error = a.Error },
+            (Reason: reason, Now: now, Groups: groups, Error: error));
 
     /// <summary>
     /// After a check that read the rule: no longer skipped — unless the read was partial, or a

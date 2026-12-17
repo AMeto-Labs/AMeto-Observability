@@ -28,6 +28,7 @@ import {
 } from '../../../../shared/components/json-viewer/json-viewer.actions';
 import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services/overlay';
 import { appPath } from '../../../../shared/utils/app-url';
+import { tqlString } from '../../../../shared/utils/traceql';
 
 export interface PropEntry {
   /** Full dot-path usable in filter expressions, e.g. "Payload.Customer.Id" */
@@ -790,7 +791,7 @@ export class EventDetailComponent {
     const m = this.propMenu();
     if (!m) return;
     this.propMenu.set(null);
-    const v = /^-?\d+(\.\d+)?$/.test(m.entry.value) ? m.entry.value : `"${m.entry.value.replaceAll('"', '')}"`;
+    const v = /^-?\d+(\.\d+)?$/.test(m.entry.value) ? m.entry.value : tqlString(m.entry.value);
     window.open(appPath(`/traces?ql=${encodeURIComponent(`{ .${m.entry.label} = ${v} }`)}`), '_blank');
   }
 

@@ -207,6 +207,12 @@ internal sealed class AuthDatabase
         try { Exec(conn, "ALTER TABLE users ADD COLUMN provider_checked_at INTEGER NOT NULL DEFAULT 0"); }
         catch { /* column already exists */ }
 
+        // How the strings of an entry's TraceQL are written: 1 as before they had escapes (#214), 2 as
+        // now. 1 is the default because an older build names no such column, so what it writes after a
+        // rollback is marked as it is. Read by SearchHistoryStore, for the traces scope alone.
+        if (!HasColumn(conn, "search_history_v2", "string_syntax"))
+            Exec(conn, "ALTER TABLE search_history_v2 ADD COLUMN string_syntax INTEGER NOT NULL DEFAULT 1");
+
         // Carry an old un-scoped history into search_history_v2. Every row in the v1
         // table was written by the Events page — events.store.ts is the only recorder
         // that has ever existed — so 'logs' is the true retroactive scope, not a guess.
@@ -244,6 +250,15 @@ internal sealed class AuthDatabase
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = @n)";
         cmd.Parameters.AddWithValue("@n", name);
+        return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
+    }
+
+    private static bool HasColumn(SqliteConnection conn, string table, string column)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM pragma_table_info(@t) WHERE name = @c)";
+        cmd.Parameters.AddWithValue("@t", table);
+        cmd.Parameters.AddWithValue("@c", column);
         return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
     }
 

@@ -53,38 +53,35 @@ describe('a Traces filter as TraceQL', () => {
     expect(traceqlFromFilters({ ...none, maxMs: 0 })).toEqual({ query: '', inexactName: null, dropped: ['max'] });
     for (const ms of [-5, 0.5, 12.5])
       expect(traceqlFromFilters({ ...none, minMs: ms, maxMs: ms })).toEqual({ query: '', inexactName: null, dropped: ['min', 'max'] });
-    // Beside a field no quote can hold, in the bar's order, and beside a bound it writes.
-    expect(traceqlFromFilters({ ...none, service: 'a"b\'c`d', minMs: 200, maxMs: 0.5 }))
-      .toEqual({ query: '{ duration >= 200ms }', inexactName: null, dropped: ['service', 'max'] });
+    // Beside a bound it writes.
+    expect(traceqlFromFilters({ ...none, minMs: 200, maxMs: 0.5 }))
+      .toEqual({ query: '{ duration >= 200ms }', inexactName: null, dropped: ['max'] });
   });
 
   it('marks the name: the bar matched a part of it in any case, TraceQL compares it whole', () => {
     expect(traceqlFromFilters({ ...none, name: ' pay ' })).toEqual({ query: '{ name = "pay" }', inexactName: 'pay', dropped: [] });
-    expect(nameCondition('say "hi"')).toBe(`name = 'say "hi"'`);
+    expect(nameCondition('say "hi"')).toBe('name = "say \\"hi\\""');
     expect(traceqlFromFilters({ ...none, service: 'web' }).inexactName).toBeNull();
   });
 
-  it('quotes a text with the first quote that holds it as the lexer reads it, and none for a text no quote holds', () => {
-    expect(tqlString('plain')).toBe('"plain"');
-    expect(tqlString('say "hi"')).toBe(`'say "hi"'`);
-    expect(tqlString(`it's "x"`)).toBe('`it\'s "x"`');
-    expect(tqlString('a"b\'c`d')).toBeNull();
-    // A quote after a backslash is the character the backslash keeps, in the value as written: it
-    // does not close the string — so a text whose every double quote follows one is held in them.
-    expect(tqlString('say \\"hi\\"')).toBe('"say \\"hi\\""');
-    expect(tqlString('a\\"b\'c`d')).toBe('"a\\"b\'c`d"');
-    expect(tqlString('a"b\\\'c`d')).toBe('\'a"b\\\'c`d\'');
-    // After two backslashes it is a quote of its own again: they are one pair.
-    expect(tqlString('a\\\\"b')).toBe(`'a\\\\"b'`);
-    // A backslash keeps the character after it: inside a text it is the text's own; at its end it
-    // takes the closing quote, and the string never closes — unless it is one of a pair.
-    expect(tqlString('a\\b')).toBe('"a\\b"');
-    expect(tqlString('a\\\\')).toBe('"a\\\\"');
-    for (const odd of ['\\', 'a\\', 'a\\\\\\', 'say "hi"\\'])
-      expect(tqlString(odd)).toBeNull();
-    // A name or a service no quote can hold is left out, not written wrong — and the fields left out are said.
-    expect(traceqlFromFilters({ ...none, name: 'a"b\'c`d', status: 'Ok' })).toEqual({ query: '{ status = ok }', inexactName: null, dropped: ['name'] });
-    expect(traceqlFromFilters({ ...none, service: 'svc\\', name: 'x' })).toEqual({ query: '{ name = "x" }', inexactName: 'x', dropped: ['service'] });
+  // The table of the server's TraceQLStringTests.The_literal_of_a_text: it reads each back as the text.
+  it('writes any text in double quotes, as the server does: a quote, a backslash and a control character escaped', () => {
+    for (const [text, literal] of [
+      ['plain',              '"plain"'],
+      ['',                   '""'],
+      ['say "hi"',           '"say \\"hi\\""'],
+      ['it\'s `x`',          '"it\'s `x`"'],
+      ['C:\\new',            '"C:\\\\new"'],
+      ['a\\',                '"a\\\\"'],
+      ['a\\"b',              '"a\\\\\\"b"'],
+      ['one\r\n\ttwo',       '"one\\r\\n\\ttwo"'],
+      ['\x00\x07\x1f\x7f',   '"\\x00\\x07\\x1f\\x7f"'],
+      ['café 😀',            '"café 😀"'],
+    ])
+      expect([text, tqlString(text)]).toEqual([text, literal]);
+    // A service and a name no quote could hold as they are: both go over.
+    expect(traceqlFromFilters({ ...none, service: 'svc\\', name: 'a"b\'c`d' }))
+      .toEqual({ query: '{ service = "svc\\\\" && name = "a\\"b\'c`d" }', inexactName: 'a"b\'c`d', dropped: [] });
   });
 
   it('offers the span\'s fields and attributes as split keys, not the duration a measure reads', () => {

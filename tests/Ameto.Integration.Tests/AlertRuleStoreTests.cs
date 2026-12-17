@@ -41,6 +41,119 @@ public sealed class AlertRuleStoreTests : IDisposable
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
+    // ── A TraceQL filter saved before its strings had escapes (#214) ──────────
+
+    [Fact]
+    public void ATraceFilterSavedBeforeStringsHadEscapes_AsksTheSame_AndItsRowIsLeftAloneUntilTheRuleIsSaved()
+    {
+        Sql("CREATE TABLE alert_rules (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL)");
+        SaveAsBefore("digits", @"{ name =~ ""/\d+"" }");
+        SaveAsBefore("plain",  @"{ name = ""GET /"" }");
+        SaveAsBefore("broken", @"{ name = ""\d }");
+        SaveAsBefore("logs",   @"@mt like '\d""\d""'", source: "Log");
+        SaveAsBefore("old",    @"{ .a = ""\d"" }", measure: false);
+        var rows = Data();
+
+        for (int start = 0; start < 2; start++)
+        {
+            var store = NewStore();
+            Assert.Equal((@"{ name =~ `/\d+` }", @"{ name =~ ""/\d+"" }"), Filters(store, "digits"));
+            Assert.Equal((@"{ name = ""GET /"" }", null),       Filters(store, "plain"));
+            Assert.Equal((@"{ name = ""\d }", null),            Filters(store, "broken"));   // it did not parse, and does not
+            Assert.Equal((@"@mt like '\d""\d""'", null),        Filters(store, "logs"));     // not TraceQL
+            Assert.Equal((@"{ .a = ""\d"" }", null),            Filters(store, "old"));      // a rule whose filter nothing reads
+            Assert.Equal(rows, Data());
+        }
+
+        // Saved, the row has the text that is read, and that text is not read as the one before, which is
+        // kept beside it: a page opened before sends it yet. A new rule has none.
+        var saved = NewStore();
+        saved.Upsert(saved.GetById("digits")!);
+        saved.Upsert(TraceRule("tab", @"{ .a = ""x\ty"" }"));
+        for (int start = 0; start < 2; start++)
+        {
+            saved = NewStore();
+            Assert.Equal((@"{ name =~ `/\d+` }", @"{ name =~ ""/\d+"" }"), Filters(saved, "digits"));
+            Assert.Equal((@"{ .a = ""x\ty"" }", null),    Filters(saved, "tab"));
+        }
+
+        // Once the rule has another filter it is kept still, and a save that gives it none drops it.
+        saved.Upsert(TraceRule("digits", "{ status = error }", before: @"{ name =~ ""/\d+"" }"));
+        Assert.Equal(("{ status = error }", @"{ name =~ ""/\d+"" }"), Filters(NewStore(), "digits"));
+        saved.Upsert(TraceRule("digits", "{ status = error }"));
+        Assert.Equal(("{ status = error }", null), Filters(NewStore(), "digits"));
+    }
+
+    [Fact]
+    public void ATraceFilterTheReleaseBeforeSavedAfterARollback_IsReadAsItWroteIt_UnlessItKeptOurs()
+    {
+        var store = NewStore();
+        store.Upsert(TraceRule("kept",   @"{ .a = ""x\ty"" }"));
+        store.Upsert(TraceRule("edited", @"{ .a = ""x\ty"" }", before: @"{ .z = ""\z"" }"));
+        store.Upsert(TraceRule("turned", @"{ .a = ""x\ty"" }"));
+        store.Upsert(TraceRule("plain",  @"{ .a = ""x\ty"" }", before: @"{ .z = ""\z"" }"));
+
+        // The release before writes a rule's data and its time, and names no other column.
+        SaveAsBefore("kept",   @"{ .a = ""x\ty"" }");
+        SaveAsBefore("edited", @"{ .b = ""x\ty"" }");
+        SaveAsBefore("new",    @"{ .c = ""x\ty"" }");
+        SaveAsBefore("plain",  @"{ .d = ""x"" }");
+
+        store = NewStore();
+        Assert.Equal((@"{ .a = ""x\ty"" }", null),                  Filters(store, "kept"));
+        Assert.Equal((@"{ .b = `x\ty` }", @"{ .b = ""x\ty"" }"),   Filters(store, "edited"));
+        Assert.Equal((@"{ .c = `x\ty` }", @"{ .c = ""x\ty"" }"),   Filters(store, "new"));
+        Assert.Equal((@"{ .d = ""x"" }", null),                     Filters(store, "plain"));   // what it had before ours is not what this one had
+
+        // A rule made another kind of rule keeps no mark of the filter it had.
+        store.Upsert(new AlertRule { Id = "turned", Name = "turned", Source = AlertSource.Log, Filter = "@l = 'Error'" });
+        SaveAsBefore("turned", @"{ .a = ""x\ty"" }");
+        Assert.Equal((@"{ .a = `x\ty` }", @"{ .a = ""x\ty"" }"), Filters(NewStore(), "turned"));
+    }
+
+    private static (string?, string?) Filters(AlertRuleStore store, string id) =>
+        (store.GetById(id)!.Filter, store.GetById(id)!.FilterBeforeEscapes);
+
+    private static AlertRule TraceRule(string id, string filter, string? before = null) => new()
+    {
+        Id = id, Name = id, Source = AlertSource.Trace, Filter = filter, FilterBeforeEscapes = before, Measure = new AlertMeasure { Kind = AlertMeasureKind.Count },
+    };
+
+    /// <summary>A rule's row as the release before writes it.</summary>
+    private void SaveAsBefore(string id, string filter, string source = "Trace", bool measure = true) => Sql(
+        """
+        INSERT INTO alert_rules (id, data, updated_at) VALUES (@id, @data, '2026-12-01')
+        ON CONFLICT(id) DO UPDATE SET data = @data, updated_at = '2026-12-02'
+        """,
+        ("@id", id),
+        ("@data", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Id = id, Name = id, Enabled = true, Source = source, Filter = filter, Threshold = 1, WindowSeconds = 300,
+            Measure = measure ? new { Kind = "Count" } : null, Channels = Array.Empty<object>(),
+        })));
+
+    private void Sql(string sql, params (string Name, object Value)[] parameters)
+    {
+        using var conn = new SqliteConnection($"Data Source={Path.Combine(_dir, "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, value) in parameters) cmd.Parameters.AddWithValue(name, value);
+        cmd.ExecuteNonQuery();
+    }
+
+    private List<string> Data()
+    {
+        using var conn = new SqliteConnection($"Data Source={Path.Combine(_dir, "Ameto.db")}");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id || ' ' || updated_at || ' ' || data FROM alert_rules ORDER BY id";
+        using var r = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (r.Read()) rows.Add(r.GetString(0));
+        return rows;
+    }
+
     // ── Migration ─────────────────────────────────────────────────────────────
 
     [Fact]

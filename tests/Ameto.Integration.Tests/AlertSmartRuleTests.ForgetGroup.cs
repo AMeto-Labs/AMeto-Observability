@@ -73,9 +73,8 @@ public sealed partial class AlertSmartRuleTests
     /// still in the window. Taken again pending or firing, its incident goes on at the receivers:
     /// under a silence of the rule or of the group, or a maintenance window, the close keeps to it
     /// with what the check decided for the group, and nothing is sent — the incident stays open, as
-    /// the group is — and once the silence is over the group's own resolve closes it; one taken
-    /// again pending that goes back to normal before it fires sends nothing (#204). Taken again
-    /// quiet, the close goes through. With no silence the close goes, then the new trigger. The same
+    /// the group is — and the group's own resolve closes it, one taken again pending that goes back to
+    /// normal before it fires too (#204). Taken again quiet, the close goes through. With no silence the close goes, then the new trigger. The same
     /// after a restart between the forget and the check: the close waits in the row's mark. The
     /// group's row is its own again, the mark gone.
     /// </summary>
@@ -116,12 +115,12 @@ public sealed partial class AlertSmartRuleTests
         _sent.Clear();
         Unmute(ev, mute);
         await ev.EvaluateOnceAsync(_t0.AddMinutes(7));   // the errors are over
-        if (taken == "firing")
+        if (taken == "firing" || taken == "pending" && mute != "none")
         {
             var resolved = Assert.Single(_sent);   // the group's own resolve closes the incident that went on
             Assert.Equal((AlertState.Ok, "payments", (string?)null), (resolved.State, Assert.Single(resolved.Groups).Label, resolved.Groups[0].Note));
         }
-        else Assert.Empty(_sent);   // pending: never fired, it sends nothing; quiet: closed by the forget already
+        else Assert.Empty(_sent);   // closed by the forget already: pending, with no silence, or quiet
     }
 
     public static TheoryData<string, bool, string> ForgottenBackCases()

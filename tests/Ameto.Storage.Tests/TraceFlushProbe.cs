@@ -132,7 +132,7 @@ public sealed class TraceFlushProbe : IDisposable
 
     private const string V3Trc      = "6207B5CBA81C6F36DE9704DA15D3B99A5B94DB47D30EBA27C3C835DDF3A75FCA";
     private const string V3Stats    = "20337E856D3BA871937BEA75106AC09968BA26AADB9F51201CC082AFDFDD4CC9";
-    private const string V3SvcGraph = "44BE43D931468E9C74F5177BA89CAA5D252FA87FDF744AA98BA4F848C56C5A9F";
+    private const string V3SvcGraph = "8E4EC9F3D5607C75AEB3DFD6CF39751C8FC6DD561335F46BBB33EC0E5A6BF4C2";
     private const string V3TraceSum = "BB5C2FD272B3D86F3DB50870847F530601D234AE373A33D4AD0FD524FA54C773";
     private const string V4Trc      = "5C06D7975C4FA4399DEC6F967D27E2EA8AC01FB639E114E990515B56066F998D";
 
@@ -145,6 +145,9 @@ public sealed class TraceFlushProbe : IDisposable
 
     /// <summary>The format-1 <c>.stats</c> the writer produced for this corpus before the block section existed.</summary>
     private const string PreBlocksV3Stats = "FAF48AB485397E0F3B65E3ADCE5413D6B8702E8AB8E3A044214D5CD0CB79C423";
+
+    /// <summary>The format-1 <c>.svcgraph</c> the writer produced for this corpus before an edge's shortest and longest call were recorded.</summary>
+    private const string PreLimitsV3SvcGraph = "44BE43D931468E9C74F5177BA89CAA5D252FA87FDF744AA98BA4F848C56C5A9F";
 
     /// <summary>The pre-#86 <c>.trc</c> constants, as recorded under the invariant culture.</summary>
     private const string Pre86V3Trc = "81564E1FC2731519ABB87046EAB30D2EE23DDF5B7C96839261009FFDB992AA11";
@@ -212,6 +215,31 @@ public sealed class TraceFlushProbe : IDisposable
             string sha = Convert.ToHexString(SHA256.HashData(body));
             _out.WriteLine($".stats body {body.Length:N0} B of {stats.Length:N0}: {sha}");
             Assert.Equal(PreBlocksV3Stats, sha);
+        }
+        finally { Ameto.Testing.TestDataDirectory.Delete(dir); }
+    }
+
+    /// <summary>
+    /// The same of <c>.svcgraph</c> format 2 (#213), which added each edge's shortest and longest call after
+    /// the edges: cut them off, write the version word back to 1, and it is the file the writer produced
+    /// before. A release that knows format 1 alone reads the edges and stops, so after a rollback its
+    /// service map is the one it drew.
+    /// </summary>
+    [Fact]
+    public void The_service_graph_s_edges_are_the_format_1_file()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"Ameto-flush-svcgraph-body-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string trc   = SpanWriter.Write(dir, BuildCorpus(), version: 3).FilePath;
+            byte[] graph = File.ReadAllBytes(Path.ChangeExtension(trc, ".svcgraph"));
+            Assert.Equal(2, BitConverter.ToUInt16(graph, 4));
+            int edges = (int)BitConverter.ToUInt32(graph, 6);
+
+            byte[] body = graph[..^(edges * 2 * sizeof(long))];
+            BitConverter.TryWriteBytes(body.AsSpan(4, 2), (ushort)1);
+            Assert.Equal(PreLimitsV3SvcGraph, Convert.ToHexString(SHA256.HashData(body)));
         }
         finally { Ameto.Testing.TestDataDirectory.Delete(dir); }
     }

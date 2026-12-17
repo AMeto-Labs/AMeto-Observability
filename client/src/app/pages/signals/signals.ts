@@ -308,7 +308,9 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   /**
    * Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store
    * is loading", "reading its spans took too long" — or read it and decide nothing: a part of the
-   * window that cannot decide the rule, such as a count's floor below a "more than" threshold.
+   * window that cannot decide the rule, such as a count's floor below a "more than" threshold. Of
+   * a filter that stopped the check with words of its own (`s.error`) it says only that: the line
+   * shows the words after it, then {@link skipKeeps}.
    */
   skippedText(r: AlertRule, s: AlertSkip): string {
     if (s.reason === 'partial') {
@@ -324,6 +326,8 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
       return `No verdict for ${this.fmtAgo(s.since, false)}: each check read only part of the window, and that part cannot decide `
         + `this rule. It keeps its state until a check reads the window whole.${fewer}`;
     }
+    const notChecked = `Not checked for ${this.fmtAgo(s.since, false)}`;
+    if (s.error) return `${notChecked}: its filter stops the check each time.`;
     const store = r.source === 'Metric' ? 'Metrics' : r.source === 'Trace' ? 'Traces' : 'Logs';
     const why = s.reason === 'busy'     ? 'every search slot of the server is busy'
               : s.reason === 'failed'   ? 'its check fails each time — the server\'s log says why'
@@ -331,8 +335,10 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
               : s.reason === 'loading'  ? `the ${store} store is still loading`
               : s.reason === 'degraded' ? `the ${store} store could not load everything at startup`
               :                           `the ${store} store is closed`;
-    return `Not checked for ${this.fmtAgo(s.since, false)}: ${why}. The rule keeps its state and cannot fire until it is checked again.`;
+    return `${notChecked}: ${why}. ${this.skipKeeps}`;
   }
+  /** What being passed by means for the rule: the end of the line, whatever the reason. */
+  readonly skipKeeps = 'The rule keeps its state and cannot fire until it is checked again.';
 
   /**
    * A rule split by groups — its state carries them, or at least their counts: a log rule, a TraceQL

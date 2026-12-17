@@ -371,6 +371,9 @@ public sealed class SpanScanTests : IDisposable
     [InlineData("{ !(service = \"a\" && .k = \"v\") }",                             "a b",  "")]
     [InlineData("{ !(.k = \"v\") && service = \"a\" }",                             "a",    "b")]
     [InlineData("{ service =~ \"a.*\" }",                                           "a b",  "")]
+    [InlineData("{ service > \"a\" }",                                              "a b",  "")]
+    [InlineData("{ !(service > \"a\") }",                                           "a b",  "")]
+    [InlineData("{ service > \"a\" && service != \"c\" }",                          "a b",  "c")]
     [InlineData("{ (service = \"a\" || service = \"b\") && !(service = \"b\") }",   "a",    "b c")]
     public void The_services_a_filter_can_select(string query, string admitted, string refused)
     {

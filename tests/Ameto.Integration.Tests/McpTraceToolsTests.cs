@@ -412,7 +412,7 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         var (overview, overviewError) = await Call(client, "traces_overview");
         Assert.False(overviewError, overview);
         NothingForeign(overview);
-        Assert.Matches($@"(?m)^{a}\s+1\s+0\s+0%\s", overview);
+        Assert.Matches($@"(?m)^{a}\s+1\s+0\s+0%\s+20 ms\s+20 ms\s+20 ms$", overview);   // one span of 20 ms: every percentile is its
         Assert.DoesNotContain("calls between services", overview);
         // The counts by service are the window's — a segment an edge cuts is read span by span at
         // the edge — and the answer says what they vouch for: the server here holds other tests'

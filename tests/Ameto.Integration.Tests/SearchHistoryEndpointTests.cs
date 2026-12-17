@@ -261,6 +261,102 @@ public sealed class SearchHistoryEndpointTests : IClassFixture<AmetoWebAppFactor
         Assert.DoesNotContain(query, (await GetAsync(client, "logs")).Recent);
     }
 
+    /// <summary>
+    /// A trace entry written before TraceQL's strings had escapes (#214) is rewritten to ask the same now, and
+    /// in the table: its text is the key the page pins and deletes it by. Two that come to one text are one,
+    /// pinned as either was and as recent as the later. Other scopes are other languages, and are left; so is
+    /// another user's entry until they open the page, and one this build wrote. What an older build adds after
+    /// a rollback is taken up at the next read.
+    /// </summary>
+    [Fact]
+    public void ATraceEntryWrittenBeforeStringsHadEscapes_IsRewrittenOnce()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "Ameto-searchhistory-strings-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var connectionString = $"Data Source={Path.Combine(dir, "Ameto.db")}";
+            // As the release before wrote them: its table, with no column for how strings are written.
+            const string Add = "INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at) VALUES ";
+            Execute(connectionString, """
+                CREATE TABLE search_history_v2 (
+                    username   TEXT    NOT NULL,
+                    scope      TEXT    NOT NULL,
+                    query      TEXT    NOT NULL,
+                    pinned     INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT    NOT NULL,
+                    PRIMARY KEY (username, scope, query)
+                );
+                """ + Add + """
+                    ('ann', 'traces', '{ name =~ "/\d+" }',  1, '2026-08-01T10:00:00.0000000+00:00'),
+                    ('ann', 'traces', '{ name =~ `/\d+` }',  0, '2026-08-04T10:00:00.0000000+00:00'),
+                    ('ann', 'traces', '{ name = "GET /" }',   0, '2026-08-02T10:00:00.0000000+00:00'),
+                    ('ann', 'logs',   '@mt like "\d"',        0, '2026-08-03T10:00:00.0000000+00:00'),
+                    ('bob', 'traces', '{ .a = "x\y" }',       0, '2026-08-03T10:00:00.0000000+00:00');
+                """);
+            SqliteConnection.ClearAllPools();
+
+            var store = new SearchHistoryStore(new AuthDatabase(dir));
+            var ann   = store.Get("ann", "traces");
+            Assert.Equal([@"{ name =~ `/\d+` }"], ann.Pinned);
+            Assert.Equal([@"{ name = ""GET /"" }"], ann.Recent);
+            Assert.Equal([@"@mt like ""\d"""], store.Get("ann", "logs").Recent);
+            Assert.Equal(
+                [
+                    (@"@mt like ""\d""",       1L, "2026-08-03"),   // logs: not TraceQL, not looked at
+                    (@"{ .a = ""x\y"" }",      1L, "2026-08-03"),   // bob has not opened the page
+                    (@"{ name = ""GET /"" }",  2L, "2026-08-02"),
+                    (@"{ name =~ `/\d+` }",   2L, "2026-08-04"),
+                ], Rows(connectionString));
+
+            // This build's own entry: an escape, not a backslash and a letter.
+            store.Record("ann", "traces", @"{ .a = ""tab\t"" }");
+            store.SetPinned("ann", "traces", @"{ .a = ""tab\tb"" }", pinned: true);
+            Assert.Contains(@"{ .a = ""tab\t"" }",  store.Get("ann", "traces").Recent);
+            Assert.Contains(@"{ .a = ""tab\tb"" }", store.Get("ann", "traces").Pinned);
+
+            // And the release before, after a rollback.
+            Execute(connectionString, Add + """('ann', 'traces', '{ .b = "x\ty" }', 0, '2026-08-09T10:00:00.0000000+00:00')""");
+            store = new SearchHistoryStore(new AuthDatabase(dir));
+            Assert.Contains(@"{ .b = `x\ty` }", store.Get("ann", "traces").Recent);
+
+            // The same text searched or pinned here before the page reads the older entry: it is this build's from then on.
+            Execute(connectionString, Add + """
+                ('ann', 'traces', '{ .c = "x\ty" }', 0, '2026-08-09T10:00:00.0000000+00:00'),
+                ('ann', 'traces', '{ .d = "x\ty" }', 0, '2026-08-09T10:00:00.0000000+00:00')
+                """);
+            store.Record("ann", "traces", @"{ .c = ""x\ty"" }");
+            store.SetPinned("ann", "traces", @"{ .d = ""x\ty"" }", pinned: true);
+            Assert.Contains(@"{ .c = ""x\ty"" }", store.Get("ann", "traces").Recent);
+            Assert.Contains(@"{ .d = ""x\ty"" }", store.Get("ann", "traces").Pinned);
+
+            store.Delete("ann", "traces", @"{ name =~ `/\d+` }");
+            Assert.DoesNotContain(@"{ name =~ `/\d+` }", store.Get("ann", "traces").Pinned);
+        }
+        finally { TestDataDirectory.Delete(dir); }
+
+        static void Execute(string connectionString, string sql)
+        {
+            using var conn = new SqliteConnection(connectionString);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        static List<(string Query, long Syntax, string Day)> Rows(string connectionString)
+        {
+            using var conn = new SqliteConnection(connectionString);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT query, string_syntax, substr(updated_at, 1, 10) FROM search_history_v2 ORDER BY query";
+            using var r = cmd.ExecuteReader();
+            var rows = new List<(string, long, string)>();
+            while (r.Read()) rows.Add((r.GetString(0), r.GetInt64(1), r.GetString(2)));
+            return rows;
+        }
+    }
+
     [Fact]
     public void OpeningAPreScopeDatabase_CopiesEveryRowInAsLogs()
     {

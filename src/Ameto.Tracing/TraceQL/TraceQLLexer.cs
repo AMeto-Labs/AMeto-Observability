@@ -9,7 +9,7 @@ public enum TokenKind
     RegexNeq, // !~  its negation
     Attr,     // .key.sub-key  (leading dot consumed, dots in key kept)
     Ident,    // service / duration / status / name / kind / error / ok / unset / ...
-    String,   // "..." or `...`
+    String,   // "...", '...' or `...`: the text it spells; see TraceQLString
     Number,   // 123, 1.5, -3, -1e3
     Duration, // 1s / 500ms / 1.5m  — Number holds the nanoseconds, the double nearest to what is spelled
     Eof,
@@ -86,7 +86,7 @@ public static class TraceQLLexer
                         $"'|' at position {pos} is not an operator; 'or' is written '||' (pipelines such as '| count()' are not supported)");
                     break;
                 case '"': case '\'': case '`':
-                    tokens.Add(ReadString(input, ref pos, c));
+                    tokens.Add(new Token(TokenKind.String, TraceQLString.Read(input, ref pos)));
                     break;
                 case '.':
                     tokens.Add(ReadAttr(input, ref pos));
@@ -157,31 +157,6 @@ public static class TraceQLLexer
         while (pos < src.Length && (char.IsLetterOrDigit(src[pos]) || src[pos] is '_' or '-' or '.'))
             pos++;
         return new Token(TokenKind.Attr, src[start..pos].ToString());
-    }
-
-    // ── String literal ─────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// A quoted string, its escapes kept as written. One that is never closed is an error: the text
-    /// ending inside it — or right after the backslash that escapes its last character, as in
-    /// <c>{ .a = "x\</c>, where stepping past the escape stepped past the end and the slice threw —
-    /// is no string the query could mean.
-    /// </summary>
-    private static Token ReadString(ReadOnlySpan<char> src, ref int pos, char quote)
-    {
-        int open = pos;
-        pos++; // consume opening quote
-        int start = pos;
-        while (pos < src.Length && src[pos] != quote)
-        {
-            if (src[pos] == '\\') pos++; // skip escape
-            pos++;
-        }
-        if (pos >= src.Length)
-            throw new TraceQLException($"The string opened at position {open} is not closed: it needs a closing {quote}");
-        string val = src[start..pos].ToString();
-        pos++; // consume closing quote
-        return new Token(TokenKind.String, val);
     }
 
     // ── Number or duration ─────────────────────────────────────────────────────

@@ -34,33 +34,20 @@ export const TRACEQL_KEYS: readonly string[] = [
 ];
 
 /**
- * A text as a TraceQL string, in the first of double quotes, single quotes and backticks that holds
- * it exactly. The lexer keeps a backslash and the character after it as they are written — the pair
- * is in the value — and ends the string at the first quote of its kind that is not such a character.
- * So a quote holds a text none of whose quotes of that kind stands on its own — each is the
- * character after a backslash — and that does not end in an odd run of backslashes: the last one
- * would take the closing quote for its own, and the string would never close. Null for a text no
- * quote holds.
+ * A text as a TraceQL string: in double quotes, what they cannot hold as it is escaped by Go's
+ * rules, as the server reads it and as it writes one itself (<code>TraceQLString.Quote</code>). Any
+ * text has one.
  */
-export function tqlString(value: string): string | null {
-  for (const q of ['"', "'", '`'])
-    if (holds(q, value)) return q + value + q;
-  return null;
+export function tqlString(value: string): string {
+  return `"${value.replace(/["\\\x00-\x1f\x7f]/g, c =>
+    ESCAPES[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)}"`;
 }
 
-/** Whether the lexer, reading <code>value</code> after an opening <code>q</code>, reaches its end before a closing one. */
-function holds(q: string, value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    if (value[i] === '\\') { if (++i === value.length) return false; }
-    else if (value[i] === q) return false;
-  }
-  return true;
-}
+const ESCAPES: Readonly<Record<string, string>> = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
 
-/** A span name as a TraceQL condition — <code>name = "…"</code>, its quotes as tqlString picks them. Null for a name no quote can hold. */
-export function nameCondition(name: string): string | null {
-  const quoted = tqlString(name);
-  return quoted ? `name = ${quoted}` : null;
+/** A span name as a TraceQL condition — <code>name = "…"</code>. */
+export function nameCondition(name: string): string {
+  return `name = ${tqlString(name)}`;
 }
 
 /** The Traces page's Filter mode, field by field, as its bar holds them. */
@@ -90,11 +77,11 @@ export interface TraceQLFromFilters {
   inexactName: string | null;
   /**
    * The fields the search had that the query leaves out, so that it is wider than the search by
-   * them: a service or a name no quote can hold, a duration bound this spelling does not carry
-   * yet — <code>'min'</code>, <code>'max'</code>; see traceqlFromFilters — and an HTTP status off the
-   * page's address that is neither a code nor a class, <code>'http'</code>.
+   * them: a duration bound this spelling does not carry yet — <code>'min'</code>,
+   * <code>'max'</code>; see traceqlFromFilters — and an HTTP status off the page's address that is
+   * neither a code nor a class, <code>'http'</code>.
    */
-  dropped: ('service' | 'name' | 'min' | 'max' | 'http')[];
+  dropped: ('min' | 'max' | 'http')[];
 }
 
 /**
@@ -118,15 +105,12 @@ export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   let inexactName: string | null = null;
 
   const service = f.service.trim();
-  if (service) {
-    const svc = tqlString(service);
-    if (svc) parts.push(`service = ${svc}`); else dropped.push('service');
-  }
+  if (service) parts.push(`service = ${tqlString(service)}`);
   if (f.status) parts.push(`status = ${f.status.toLowerCase()}`);
   const name = f.name.trim();
   if (name) {
-    const condition = nameCondition(name);
-    if (condition) { parts.push(condition); inexactName = name; } else dropped.push('name');
+    parts.push(nameCondition(name));
+    inexactName = name;
   }
   // A bound as a condition, or left out — and named but for a minimum of 0 (TEMPORARY, see above).
   const bound = (ms: number | null, end: 'min' | 'max', op: '>=' | '<=') => {

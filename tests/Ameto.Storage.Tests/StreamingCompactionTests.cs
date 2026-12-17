@@ -238,13 +238,15 @@ public sealed class StreamingCompactionTests : IDisposable
         var expected = all.Where(s => !s.ParentSpanId.IsEmpty && byId.ContainsKey(s.ParentSpanId)
                                    && byId[s.ParentSpanId].ServiceName != s.ServiceName)
                           .GroupBy(s => (byId[s.ParentSpanId].ServiceName, s.ServiceName))
-                          .ToDictionary(g => g.Key, g => (Calls: (uint)g.Count(), Errors: (uint)g.Count(s => s.Status == SpanStatusCode.Error)));
+                          .ToDictionary(g => g.Key, g => (Calls: (uint)g.Count(), Errors: (uint)g.Count(s => s.Status == SpanStatusCode.Error),
+                                                          Min: g.Min(s => s.DurationNanos), Max: g.Max(s => s.DurationNanos)));
         var edges = ServiceGraphSidecar.ReadEdges(merged.FilePath).ToDictionary(x => (x.From, x.To));
         Assert.Equal(expected.Count, edges.Count);
         foreach (var (k, v) in expected)
         {
             Assert.Equal(v.Calls,  edges[k].CallCount);
             Assert.Equal(v.Errors, edges[k].ErrorCount);
+            Assert.Equal((v.Min, v.Max), (edges[k].MinDurationNanos, edges[k].MaxDurationNanos));
         }
         long mergedCalls = edges.Values.Sum(x => (long)x.CallCount);
         _out.WriteLine($"edges: sources {sourceEdges}, merged {mergedCalls} (+{mergedCalls - sourceEdges} across sources); "

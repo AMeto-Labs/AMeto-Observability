@@ -83,6 +83,11 @@ export interface AlertRuleUpsertRequest {
   repeatSeconds?: number;
   escalateSeconds?: number;
   filter?:       string;
+  /**
+   * The filter's TraceQL strings are written with escapes. Without it the server reads the text a rule's
+   * filter had before strings had them as it was read then: a page left open over that upgrade sends it.
+   */
+  stringEscapes: true;
   noData?:       boolean;
   metric?:       string;
   aggregation?:  string;
@@ -132,7 +137,7 @@ export interface AlertSkip {
    * busy: no search slot; budget: a span read took longer than a check may spend on one rule;
    * partial: the check read only part of the window, and that part left the rule — or, for a rule
    * split by groups, some of the groups it tracks — with no verdict; failed: the check failed, and
-   * the server's log says why.
+   * `error` or the server's log says why.
    */
   reason: 'busy' | 'loading' | 'degraded' | 'closed' | 'budget' | 'partial' | 'failed';
   since:  string;
@@ -141,6 +146,12 @@ export interface AlertSkip {
    * with no verdict while it decided the others. Null, or absent, when it decided none.
    */
   groups?: number | null;
+  /**
+   * For `failed`: the filter's own fault in its words — a regular expression past its clock, the
+   * pattern named. Null when the failure was not the filter's, or when the caller may not view the
+   * rule's source: the server's log says why.
+   */
+  error?:  string | null;
 }
 
 export interface AlertGroupState {
