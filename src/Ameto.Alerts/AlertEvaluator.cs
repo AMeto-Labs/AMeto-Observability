@@ -6,6 +6,7 @@ using Ameto.Query.Filtering;
 using Ameto.Storage;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.TraceQL;
 
 // Two LogLevels are in scope (ours and the logging framework's); in this file the level of
 // a LOG EVENT is the one that matters.
@@ -158,6 +159,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // acknowledgement made before that check, which a row with no beginning would not give back.
         // On the clock of the checks and the acknowledgements, not the rate limits' (_time). Every
         // release since the unified engine keeps a firing row's Pending, which the guard reads.
+        //
+        // Whether a receiver has the incident open (#204) is not known of a row an earlier build wrote:
+        // a firing one is taken as open, at every receiver — wrong, it costs one "resolved" of an
+        // incident a silence muted whole; the other way, an incident nobody closes — and any other as
+        // not, as it was before.
         var startedAt = DateTimeOffset.UtcNow;
         foreach (var row in _persist.LoadStates())
         {
@@ -174,6 +180,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 AckedAt     = itsIncident ? row.AckedAt : null,
                 AckedBy     = itsIncident ? row.AckedBy : null,
                 Escalated   = itsIncident && row.Escalated,
+                Open        = row.Open ?? row.State == AlertState.Firing,
+                Missed      = row.Missed,
                 Unsaved     = carried,
             };
         }
@@ -229,17 +237,19 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 if (rg.Definition is null && rule is not null) rg.SetDefinition(GroupDefinition(rule));
             }
             // A group an operator forgot (#202) whose close no check sent before the stop: not taken
-            // back as a group. A firing one's close waits for the rule's next check that reads its
-            // window, as it waited before the stop — the group's last state, as its row keeps it, under
-            // the row's id — and the row goes with that check's write.
+            // back as a group. The close of one that fired, or is open at a receiver, waits for the
+            // rule's next check that reads its window, as it waited before the stop — the group's last
+            // state, as its row keeps it, under the row's id — and the row goes with that check's write.
+            bool open = row.Open ?? row.State == AlertState.Firing;
             if (row.ForgottenBy is { } forgottenBy)
             {
-                if (row.State == AlertState.Firing)
+                if (row.State == AlertState.Firing || open)
                 {
                     var lastKey = AlertGroup.Held(row.GroupId, row.Key);
                     rg.ForgottenCloses[row.GroupId] = new AlertGroupNotice
                     {
                         Id = row.GroupId, Key = lastKey.Parts, Label = lastKey.Label, Value = row.LastValue, Note = ForgetNote(forgottenBy),
+                        Open = open, Missed = row.Missed, WasFiring = row.State == AlertState.Firing,
                     };
                 }
                 rg.Undeleted.Add(row.GroupId);
@@ -269,6 +279,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     // Kept with the row: an acknowledged group is not re-sent after a restart, and an
                     // escalated one is not escalated again by the first check (its FiringSince is kept too).
                     AckedAt = row.AckedAt, AckedBy = row.AckedBy, Escalated = row.Escalated,
+                    Open = open, Missed = row.Missed,
                 },
                 LastSeen      = row.LastSeen,
                 PersistedSeen = row.LastSeen,
@@ -309,6 +320,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         {
             string? error = _ruleErrors.GetValueOrDefault(r.Id);
             var skipped = _skipped.GetValueOrDefault(r.Id);
+            // The words of a TraceQL filter's fault go with the rule's source: a rule saved since over
+            // another one is not shown them, until its next check, to who may view that other source.
+            if (skipped?.Error is not null && r.Source != AlertSource.Trace) skipped = skipped with { Error = null };
             if (r.IsPerGroup)
             {
                 list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error, skipped));
@@ -695,8 +709,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             {
                 // A check that fails is a check that passed the rule by, as one with no slot or no
                 // time: said in the rule's state, and in the log once a minute — not with a stack at
-                // every cycle for as long as it fails.
-                NoteSkipped(rule, "failed", now);
+                // every cycle for as long as it fails. The filter's own fault is said in its words
+                // (#208): the operator's to fix, and no more than the rule and a value's length. Any
+                // other failure is said as one, its words left to the log: they may hold a path or an
+                // internal of the server.
+                NoteSkipped(rule, "failed", now, error: (ex as TraceQLException)?.Message);
                 WarnFailed(rule, ex);
             }
             finally
@@ -723,8 +740,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// disk. Once a cycle, after its last rule: a rule deleted while the cycle checked it is closed by
     /// that cycle, and one deleted after this scan by the next — the rule as last read is kept while
     /// anything of it is. A delete of its rows that does not go through is done again at every cycle,
-    /// with nothing sent again. The resolve goes through a silence or a maintenance window
-    /// (<see cref="PassesSilence"/>). A rule this run never read — the store did not hold it at the start: it was
+    /// with nothing sent again. The resolve goes through a silence or a maintenance window when the
+    /// incident's trigger went out (<see cref="PassesSilence"/>). A rule this run never read — the store did not hold it at the start: it was
     /// deleted after the last check before the stop, or under an earlier release, which left its
     /// state on disk — is not known any more, its channels with it: what it had is dropped with
     /// nothing sent (<see cref="DropUnknownRule"/>); unless the store could not read it, which is not
@@ -768,7 +785,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <summary>
     /// The state and the groups of a rule this run never read (<see cref="CloseDeletedRules"/>): gone,
     /// in memory and on disk, with nothing sent — its channels are not known. The log says so when one
-    /// of them was firing: an incident a receiver opened under it stays open until it is closed there,
+    /// of them was firing, or open at a receiver (<see cref="MutableState.Open"/>): an incident a receiver opened under it stays open until it is closed there,
     /// unless its close went out before the stop — a rule closed, deleted, whose rows a delete that did
     /// not go through left behind, which nothing on disk tells apart. A rule the store could not read
     /// is not taken as deleted (<see cref="KeepUnread"/>).
@@ -780,18 +797,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         if (_states.TryGetValue(ruleId, out var st))
             lock (st)
             {
-                if (st.State == AlertState.Firing) firing++;
+                if (st.ToClose) firing++;
                 DeleteRuleState(ruleId, st, DeletedStateNotDeleted);
             }
         if (_groups.TryGetValue(ruleId, out var rg))
         {
             // A group an operator forgot whose close was not sent counts too: its incident is open.
-            lock (rg.Gate) firing += rg.Groups.Values.Count(static g => g.State.State == AlertState.Firing) + rg.ForgottenCloses.Count;
+            lock (rg.Gate) firing += rg.Groups.Values.Count(static g => g.State.ToClose) + rg.ForgottenCloses.Count;
             DropGroupsOf(ruleId);
         }
         if (firing > 0)
             _logger.LogWarning(
-                "Alert rule {Rule} is deleted, and {Firing} incident(s) of it were firing in the state the server started with — "
+                "Alert rule {Rule} is deleted, and {Firing} incident(s) of it were firing, or open at a receiver, in the state the server started with — "
               + "it was deleted after the last check before a stop, or under an earlier release, which left its state behind, or "
               + "it was closed before the stop and the delete of its rows did not go through: its channels are not known any "
               + "more, so nothing is sent from here; an incident a receiver opened under it is closed only if that close went "
@@ -941,17 +958,20 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         lock (st)
         {
             var o = Step(rule, st, value, now, PreviousTick(now));
+            bool muted = MutingOf(rule, now).Mutes();
 
             // In the order the state machine has always acted in: a resolve, or a first notification;
             // then a re-send; then an escalation; then the write.
-            if (o.Resolved) { Record(rule, AlertState.Ok, value, now); Dispatch(outbox, rule, AlertState.Ok, value, now, readNote: readNote); }
-            if (o.Fired)    { Record(rule, AlertState.Firing, value, now); Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote); }
-            if (o.Renotify) Dispatch(outbox, rule, AlertState.Firing, value, now, readNote: readNote);
-            if (o.Escalate) Dispatch(outbox, rule, AlertState.Firing, value, now, escalation: true, readNote: readNote);
+            bool heard = false;   // what the receivers hold of the incident changed
+            if (o.Resolved) { Record(rule, AlertState.Ok, value, now); heard |= Dispatch(outbox, rule, st, AlertState.Ok, value, now, muted, readNote: readNote); }
+            if (o.Fired)    { Record(rule, AlertState.Firing, value, now); heard |= Dispatch(outbox, rule, st, AlertState.Firing, value, now, muted, readNote: readNote); }
+            if (o.Renotify) heard |= Dispatch(outbox, rule, st, AlertState.Firing, value, now, muted, readNote: readNote);
+            if (o.Escalate) heard |= Dispatch(outbox, rule, st, AlertState.Firing, value, now, muted, escalation: true, readNote: readNote);
 
-            // Written too: an escalation, so a restart does not escalate the incident again (#180).
-            if (o.StateChanged || o.Escalate || st.Unsaved) PersistState(rule.Id, st);
-            else                                            PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
+            // Written too: an escalation, so a restart does not escalate the incident again (#180), and
+            // what the receivers hold of it — the first re-send heard after a silence changes nothing else.
+            if (o.StateChanged || o.Escalate || heard || st.Unsaved) PersistState(rule.Id, st);
+            else                                                     PersistEvaluationIfDue(rule.Id, st, now);   // the For credit a restart restores (#94)
         }
     }
 
@@ -972,6 +992,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private struct StepOutcome
     {
         public bool Resolved, Fired, Renotify, Escalate, StateChanged;
+        /// <summary>
+        /// Quiet, and it was not firing, but a receiver has its incident open (<see cref="MutableState.Open"/>):
+        /// a close to send, with nothing to record. A group's only: a rule's own incident never goes on
+        /// past its close.
+        /// </summary>
+        public bool ClosesOpen;
     }
 
     /// <summary>
@@ -1011,6 +1037,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
             else
             {
+                o.ClosesOpen = st.Open;
                 st.State = AlertState.Ok;
                 st.PendingSince = null;
             }
@@ -1090,7 +1117,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     {
         DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
         var row = new AlertStateRow(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated,
-            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated);
+            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated, st.Open, st.Missed);
         _onStateRowTakenForTest?.Invoke(ruleId);
         if (!_persist.SaveState(row, out error))
         {
@@ -1103,39 +1130,81 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     }
 
     /// <summary>
-    /// THE ONE PLACE THAT DECIDES WHICH CLOSE GOES THROUGH A SILENCE (#203). A silence of the rule or
-    /// of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send, an
-    /// escalation, and a close a check decided — the condition no longer met, a group gone. A close an
-    /// operator's act made goes through them, known by its note (<see cref="IsActNote"/>): the rule
-    /// changed, disabled or deleted, a group forgotten (#202). Its state, or its group, is forgotten
-    /// with it, so nothing after it would close the incident a receiver opened under the rule's or the
-    /// group's id. Only a firing one is closed; one that fired under the silence is closed all the
-    /// same, as nothing kept tells whether its trigger went out.
+    /// THE ONE PLACE THAT DECIDES WHICH CLOSE GOES THROUGH A SILENCE (#203, #204). A silence of the rule
+    /// or of a group, and a maintenance window, mute what the rule's checks send: a trigger, a re-send,
+    /// an escalation, and a close. A close goes through them when a receiver has the incident open
+    /// (<see cref="MutableState.Open"/>) — a trigger, a re-send or an escalation of it was handed to a
+    /// channel before the silence, and no close since: nothing after it would close that incident. One
+    /// rule for every close, whatever made it: the condition no longer met, a group gone, the rule
+    /// changed, disabled or deleted, a group forgotten (#202). An incident a silence muted whole opened
+    /// nothing at a receiver, and its close keeps to the silence. "Handed" is put in the channel's turn
+    /// to send, not answered: a receiver may have taken a trigger whose answer was lost.
     ///
     /// <para>But for a group the same check took again under the same id, pending or firing — a rule
     /// changed with its keys kept, a group forgotten that is back at the rule's next check, which
     /// sends its close (<see cref="GroupStep.GoOn"/>): the incident a receiver holds under that id
-    /// goes on, so its close keeps to the silence with what the check decided for the group, and its
-    /// own resolve closes it, once it is heard.</para>
+    /// goes on, so its close keeps to the silence with what the check decided for the group. The group
+    /// taken again inherits the open incident, and its own close, once it is quiet, goes through.</para>
     ///
-    /// <para><see cref="Dispatch"/> and <see cref="DispatchGroups"/> ask it of every notice, the rule's
-    /// and each group's, and nothing else decides: a close that is to go through a silence is said
-    /// here — a close a check decided (#204), should it go through, by what tells it apart.</para>
+    /// <para><see cref="Dispatch"/> and <see cref="Audible"/> ask it of every notice a silence mutes, the
+    /// rule's and each group's, and nothing else decides. To whom a close that goes through is sent: every
+    /// receiver but those known to have been handed nothing of the incident
+    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>) — of the channels that take a
+    /// resolve at the rule's severity as it is then, with a silence or without.</para>
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
-    /// <param name="note">Why it was closed, when not by a check of the rule.</param>
     /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
     /// took the group again, pending or firing. Never for a rule's own state, whose incident is under
     /// the rule's id: a rule split now opens its groups under theirs.</param>
-    internal static bool PassesSilence(AlertState state, string? note, bool goesOn) =>
-        state == AlertState.Ok && !goesOn && IsActNote(note);
+    /// <param name="open">Whether a receiver has the incident it closes open.</param>
+    internal static bool PassesSilence(AlertState state, bool goesOn, bool open) =>
+        state == AlertState.Ok && !goesOn && open;
 
-    private void Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, double value, DateTimeOffset now, bool escalation = false, string? note = null, string? readNote = null)
+    /// <summary>
+    /// What of a rule is muted at one check: the rule whole — by a silence of it or a maintenance window —
+    /// or the groups silenced on their own. Read once a check (<see cref="MutingOf"/>) and used for all of
+    /// it, so a silence made while the check runs does not part what a row says the receivers hold
+    /// from what was sent.
+    /// </summary>
+    private sealed record Muting(bool Whole, IReadOnlySet<string>? Groups)
     {
-        if (!PassesSilence(state, note, goesOn: false) && (IsSilenced(rule.Id) || IsInMaintenance(rule, now))) return;
-        var fired = new AlertFiredEvent { Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote };
+        /// <summary>Whether the rule's own notice is muted — or, with <paramref name="groupId"/>, that group's.</summary>
+        public bool Mutes(string? groupId = null) => Whole || groupId is not null && Groups?.Contains(groupId) == true;
+    }
+
+    /// <summary>What is muted of a rule now: a silence of the whole rule mutes every group, a silence of one group that group only.</summary>
+    private Muting MutingOf(AlertRule rule, DateTimeOffset now)
+    {
+        if (IsInMaintenance(rule, now)) return new Muting(true, null);
+        PurgeExpiredSilences();
+        HashSet<string>? groups = null;
+        foreach (var s in _silences.Values)
+        {
+            if (s.RuleId != rule.Id || s.Until <= DateTimeOffset.UtcNow) continue;
+            if (s.GroupId is null) return new Muting(true, null);
+            (groups ??= new(StringComparer.Ordinal)).Add(s.GroupId);
+        }
+        return new Muting(false, groups);
+    }
+
+    /// <summary>
+    /// Puts one notice of a rule's own state in its check's outbox, unless it is muted and does not go
+    /// through (<see cref="PassesSilence"/>). True when it changed what the receivers hold of the rule's
+    /// incident, for the caller to write. Under the state.
+    /// </summary>
+    /// <param name="muted">Whether the rule is muted at this check (<see cref="MutingOf"/>).</param>
+    private bool Dispatch(List<AlertFiredEvent> outbox, AlertRule rule, MutableState st, AlertState state, double value, DateTimeOffset now,
+        bool muted, bool escalation = false, string? note = null, string? readNote = null)
+    {
+        if (muted && !PassesSilence(state, goesOn: false, st.Open)) return false;
+        var fired = new AlertFiredEvent
+        {
+            Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote,
+            Missed = muted ? st.Missed : null,
+        };
         _onDispatchForTest?.Invoke(fired);
         outbox.Add(fired);
+        return state == AlertState.Ok ? st.Closed() : st.Handed(AlertDispatcher.ReceiversOf(rule, escalation));
     }
 
     /// <summary>
@@ -1366,21 +1435,30 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     internal Action<IReadOnlyList<AlertFiredEvent>>? _onSendForTest;
 
     /// <summary>
+    /// The notices of a check's groups that are heard: those not muted, and the closes that go through
+    /// (<see cref="PassesSilence"/>), each of these with the receivers it does not go to.
+    /// </summary>
+    /// <param name="goOn">The groups whose incident goes on (<see cref="GroupStep.GoOn"/>).</param>
+    private static List<AlertGroupNotice> Audible(
+        Muting muting, AlertState state, List<AlertGroupNotice> groups, IReadOnlySet<string>? goOn = null)
+    {
+        var audible = new List<AlertGroupNotice>(groups.Count);
+        foreach (var g in groups)
+            if (!muting.Mutes(g.Id)) audible.Add(g with { Missed = null });
+            else if (PassesSilence(state, goOn?.Contains(g.Id) == true, g.Open)) audible.Add(g);
+        return audible;
+    }
+
+    /// <summary>
     /// ONE notification for the groups of a rule that did the same thing at this check — fired,
     /// resolved, were re-sent or escalated together — rather than one per group: a rule over a
-    /// hundred services must not send a hundred messages in one breath. A group silenced on its
-    /// own is left out; a silence of the whole rule, or a maintenance window, mutes all of them —
-    /// but for a close an operator's act made, which goes through them (<see cref="PassesSilence"/>).
+    /// hundred services must not send a hundred messages in one breath.
     /// </summary>
+    /// <param name="audible">The groups heard (<see cref="Audible"/>).</param>
     private void DispatchGroups(
-        List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> groups, DateTimeOffset now,
-        int firing, int overLimit, bool escalation = false, string? readNote = null, IReadOnlySet<string>? goOn = null)
+        List<AlertFiredEvent> outbox, AlertRule rule, AlertState state, List<AlertGroupNotice> audible, DateTimeOffset now,
+        int firing, int overLimit, bool escalation = false, string? readNote = null)
     {
-        if (groups.Count == 0) return;
-        // A silence of the rule or of the group (IsSilenced, with the group's id, reads both), or a
-        // maintenance window, mutes a group's notice; the close of an operator's act goes through.
-        bool inMaintenance = IsInMaintenance(rule, now);
-        var audible = groups.Where(g => PassesSilence(state, g.Note, goOn?.Contains(g.Id) == true) || !inMaintenance && !IsSilenced(rule.Id, g.Id)).ToList();
         if (audible.Count == 0) return;
         audible.Sort((a, b) => rule.FiresAbove ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value));
 
@@ -1420,20 +1498,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (_histCount < HistoryCapacity) _histCount++;
         }
         _persist.AppendHistory(entry);
-    }
-
-    /// <summary>
-    /// Whether a silence mutes the rule — or, with <paramref name="groupId"/>, that one group of it.
-    /// A silence of the whole rule mutes every group; a silence of one group mutes that group only.
-    /// </summary>
-    private bool IsSilenced(string ruleId, string? groupId = null)
-    {
-        PurgeExpiredSilences();
-        foreach (var s in _silences.Values)
-            if (s.RuleId == ruleId && s.Until > DateTimeOffset.UtcNow
-                && (s.GroupId is null || (groupId is not null && s.GroupId == groupId)))
-                return true;
-        return false;
     }
 
     private void PurgeExpiredSilences()
@@ -2123,6 +2187,63 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         public string?         AckedBy;
         public DateTimeOffset? FiringSince;
         public bool            Escalated;
+        /// <summary>
+        /// Whether a receiver has this incident open (#204): a trigger, a re-send or an escalation of it
+        /// was handed to a channel that takes it, and no close since. Not <see cref="Notified"/>, which a
+        /// trigger a silence muted sets too. A pending group has one open when a silence muted the close
+        /// of the incident it goes on from (<see cref="GroupStep.GoOn"/>); an Ok one never.
+        /// </summary>
+        public bool            Open;
+        /// <summary>
+        /// While <see cref="Open"/>: the rule's receivers known to have been handed nothing of the
+        /// incident (<see cref="AlertDispatcher.ReceiverIdOf"/>) — an escalation-only channel's of one not
+        /// escalated. Null when there are none. A receiver the rule was given since is not among them: it
+        /// cannot be told from one whose address was changed, which may have the incident open. Replaced,
+        /// never changed: a notice holds it.
+        /// </summary>
+        public IReadOnlySet<string>? Missed;
+
+        /// <summary>Whether there is something to close: the state fires, or a receiver has its incident open.</summary>
+        public bool ToClose => State == AlertState.Firing || Open;
+
+        /// <summary>A trigger, a re-send or an escalation went to the receivers that take it. True when that changed what they hold.</summary>
+        public bool Handed((IReadOnlySet<string> Handed, IReadOnlySet<string> Missed) to)
+        {
+            if (to.Handed.Count == 0) return false;
+            if (!Open)
+            {
+                Open   = true;
+                Missed = to.Missed.Count > 0 ? to.Missed : null;
+                return true;
+            }
+            if (Missed is null || !Missed.Overlaps(to.Handed)) return false;
+            var left = new HashSet<string>(Missed, StringComparer.Ordinal);
+            left.ExceptWith(to.Handed);
+            Missed = left.Count > 0 ? left : null;
+            return true;
+        }
+
+        /// <summary>The incident's close went out. True when a receiver had it open.</summary>
+        public bool Closed()
+        {
+            if (!Open) return false;
+            Open   = false;
+            Missed = null;
+            return true;
+        }
+
+        /// <summary>
+        /// A silence muted the close of an incident that goes on as this one: what the receivers hold of it
+        /// is this one's. True when they hold something.
+        /// </summary>
+        public bool GoesOnFrom(AlertGroupNotice closed)
+        {
+            if (!closed.Open) return false;
+            Open   = true;
+            Missed = closed.Missed;
+            return true;
+        }
+
         /// <summary>A rule's own state whose last write did not go through: its next check that decides it writes it (<see cref="PersistState"/>).</summary>
         public bool            Unsaved;
         /// <summary>

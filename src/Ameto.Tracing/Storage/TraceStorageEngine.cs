@@ -6167,6 +6167,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     {
         public readonly uint[] Buckets = new uint[HistogramBuckets.Count];
         public uint Calls, Errors;
+        public long MinNanos = long.MaxValue, MaxNanos;
     }
 
     private static EdgeAcc EdgeFor(Dictionary<(string, string), EdgeAcc> agg, string from, string to)
@@ -6221,6 +6222,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             e.Calls++;
             if (s.Status == SpanStatusCode.Error) e.Errors++;
             e.Buckets[BucketIndex(s.DurationNanos)]++;
+            e.MinNanos = Math.Min(e.MinNanos, s.DurationNanos);
+            e.MaxNanos = Math.Max(e.MaxNanos, s.DurationNanos);
         }
     }
 
@@ -6275,6 +6278,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 var acc = EdgeFor(edgeAgg, e.From, e.To);
                 acc.Calls  += e.CallCount;
                 acc.Errors += e.ErrorCount;
+                acc.MinNanos = Math.Min(acc.MinNanos, e.MinDurationNanos);
+                acc.MaxNanos = Math.Max(acc.MaxNanos, e.MaxDurationNanos);
                 var b = e.Buckets;
                 for (int i = 0; i < HistogramBuckets.Count; i++) acc.Buckets[i] += b[i];
             }
@@ -6292,7 +6297,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 CallCount  = e.Calls,
                 ErrorCount = e.Errors,
                 ErrorRate  = e.Calls > 0 ? (double)e.Errors / e.Calls : 0,
-                P95Ms      = HistogramBuckets.Percentile(e.Buckets, 0.95),
+                P95Ms      = HistogramBuckets.Percentile(e.Buckets, 0.95, e.MinNanos, e.MaxNanos),
             };
             nodeNames.Add(from2);
             nodeNames.Add(to2);
@@ -6314,7 +6319,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 ServiceName = name,
                 SpanCount   = st?.SpanCount ?? 0,
                 ErrorRate   = st is { SpanCount: > 0 } ? (double)st.ErrorCount / st.SpanCount : 0,
-                P95Ms       = st is not null ? HistogramBuckets.Percentile(st.Buckets, 0.95) : 0,
+                P95Ms       = st is not null ? HistogramBuckets.Percentile(st.Buckets, 0.95, st.MinDurationNanos, st.MaxDurationNanos) : 0,
             };
         }
 
@@ -6715,10 +6720,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 }
                 else
                 {
-                    // Legacy segment — fall back to the span read (bounded by segment + filters).
+                    // A segment written before summaries were: its spans, EVERY one in the window. The
+                    // search's filters are a trace's, not a span's, and are asked of the merged rows
+                    // below, as they are of a summary's and of the hot tier's. Asked here they took the
+                    // root out of a trace and left its children: under maxDurationMs=10 a root of 100 ms
+                    // went, its 1 ms children stayed, and the trace was listed with no root at all (#210).
                     await foreach (var s in SpanReader.SearchAsync(
-                        seg.FilePath, fromNano, toNano, serviceName, spanName, status, null,
-                        minDurationNanos, maxDurationNanos, null, ct))
+                        seg.FilePath, fromNano, toNano, null, null, null, null, null, null, null, ct))
                         MergeSpanInto(merged, s);
                 }
             }
@@ -6801,6 +6809,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             if (status is not null && rowStatus != status.Value) continue;
             if (serviceName is not null && !ServiceMatch(m, serviceName)) continue;
             if (spanName is not null && !m.Name.Contains(spanName, StringComparison.OrdinalIgnoreCase)) continue;
+            // A trace's duration is its root's. Of one whose root was not read it is unknown, and passes
+            // neither bound — as a TraceQL field a span does not carry matches no comparison (#74). The 0
+            // it is carried as passed every maximum (#210).
+            if ((minDurationNanos ?? maxDurationNanos) is not null && !m.HasRoot) continue;
             if (minDurationNanos is not null && m.DurationNanos < minDurationNanos.Value) continue;
             if (maxDurationNanos is not null && m.DurationNanos > maxDurationNanos.Value) continue;
             kept.Add(m);

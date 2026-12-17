@@ -415,20 +415,27 @@ public sealed class AlertStateSnapshot
 
     /// <summary>
     /// The checks have been passing the rule by — no search slot was free, its store could not
-    /// answer, its span read ran out of time, or a read of part of its window decided nothing — and
-    /// since when; null once a check reads it and decides. Said here, and not only in the server log
+    /// answer, its span read ran out of time, a check of it failed, or a read of part of its window
+    /// decided nothing — and since when; null once a check reads it and decides. Said here, and not only in the server log
     /// once a minute: a rule that is not checked cannot fire, and that is the operator's to know.
     /// </summary>
     public AlertSkip?              Skipped      { get; init; }
 }
 
 /// <summary>
-/// Why the checks pass a rule by — <c>busy</c>, <c>budget</c>, <c>partial</c>, <c>loading</c>,
-/// <c>degraded</c>, <c>closed</c> — and since when. <paramref name="Groups"/>: of a rule split by
-/// groups, <c>partial</c> for some of them — how many tracked groups the last check left with no
-/// verdict while it decided the others; null when it decided none, or the rule is not split.
+/// Why the checks pass a rule by — <c>busy</c>, <c>budget</c>, <c>partial</c>, <c>failed</c>,
+/// <c>loading</c>, <c>degraded</c>, <c>closed</c> — and since when. <paramref name="Groups"/>: of a
+/// rule split by groups, <c>partial</c> for some of them — how many tracked groups the last check left
+/// with no verdict while it decided the others; null when it decided none, or the rule is not split.
 /// </summary>
-public sealed record AlertSkip(string Reason, DateTimeOffset Since, int? Groups = null);
+/// <param name="Error">
+/// For <c>failed</c> by the filter's own fault, met while it ran (#208) — a pattern past its clock on
+/// a value, the matches of a read past theirs: the last check's words for it, which name the pattern
+/// and say what to change. Null for any other failure: a store's or the server's own may carry a path
+/// or an internal of the server, so those stay in its log. The words are about the rule's filter and
+/// the length of a value it met — data of the rule's source, for a reader who may view that source.
+/// </param>
+public sealed record AlertSkip(string Reason, DateTimeOffset Since, int? Groups = null, string? Error = null);
 
 /// <summary>One group of a rule split by groups, as the state endpoint shows it.</summary>
 public sealed class AlertGroupStateSnapshot
@@ -525,7 +532,7 @@ public sealed class MaintenanceWindow
 // ── Firing event ──────────────────────────────────────────────────────────────
 
 /// <summary>Payload passed to channel dispatchers on a state transition.</summary>
-public sealed class AlertFiredEvent
+public sealed record AlertFiredEvent
 {
     public required AlertRule      Rule    { get; init; }
     public required AlertState     State   { get; init; } // Firing or Ok (resolved)
@@ -565,10 +572,30 @@ public sealed class AlertFiredEvent
     /// read. Null when the read was whole.
     /// </summary>
     public string?                 ReadNote { get; init; }
+
+    /// <summary>
+    /// For a rule's own resolve that goes through a silence (#204): the rule's receivers known to have
+    /// been handed nothing of the incident (<see cref="AlertDispatcher.ReceiverIdOf"/>), which do not
+    /// get its resolve. Null on every other notification — a resolve no silence mutes goes to every
+    /// receiver. A group's are its own (<see cref="AlertGroupNotice.Missed"/>).
+    /// </summary>
+    internal IReadOnlySet<string>? Missed { get; init; }
+
+    /// <summary>
+    /// What of this notification one receiver is to get: all of it, but for the resolves of incidents
+    /// it was handed nothing of (<see cref="Missed"/>). Null when that leaves nothing.
+    /// </summary>
+    internal AlertFiredEvent? For(string receiverId)
+    {
+        if (Missed?.Contains(receiverId) == true) return null;
+        if (!Groups.Any(g => g.Missed?.Contains(receiverId) == true)) return this;
+        var its = Groups.Where(g => g.Missed?.Contains(receiverId) != true).ToList();
+        return its.Count == 0 ? null : this with { Groups = its, Value = its[0].Value };
+    }
 }
 
 /// <summary>One group in a notification.</summary>
-public sealed class AlertGroupNotice
+public sealed record AlertGroupNotice
 {
     public required string                 Id    { get; init; }
     public required IReadOnlyList<string?> Key   { get; init; }
@@ -576,4 +603,15 @@ public sealed class AlertGroupNotice
     public double                          Value { get; init; }
     /// <summary>Why a resolve happened other than by its value — "no data since 13:40". Null otherwise.</summary>
     public string?                         Note  { get; init; }
+
+    /// <summary>For a resolve: whether a receiver has the group's incident open (#204) — what lets it through a silence.</summary>
+    internal bool                          Open   { get; init; }
+    /// <summary>For a resolve: the rule's receivers known to have been handed nothing of that incident; null when there are none.</summary>
+    internal IReadOnlySet<string>?         Missed { get; init; }
+    /// <summary>
+    /// For a resolve: whether the group was firing, so the history records it. One of a group that is
+    /// not — pending, its incident still open at a receiver from before a silence — is only sent: the
+    /// history has that incident's resolve already, and nothing fired since.
+    /// </summary>
+    internal bool                          WasFiring { get; init; }
 }

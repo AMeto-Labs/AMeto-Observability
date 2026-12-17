@@ -77,6 +77,9 @@
 .rule-error { display: flex; align-items: flex-start; gap: 6px; padding: 6px 12px 9px 33px; border-top: 1px solid var(--border);
   font-size: var(--fs-xs); color: var(--error);
   lucide-icon { flex-shrink: 0; margin-top: 1px; }
+  // A filter's words hold its pattern, up to 1024 characters and often without a space: it breaks anywhere.
+  > span { min-width: 0; overflow-wrap: anywhere; }
+  .words { color: var(--text-primary); }
   code { font-family: var(--font-code); color: var(--text-primary); } }
 
 .action-error { display: flex; align-items: center; gap: 6px; margin: 0 0 var(--gap); font-size: var(--fs-sm); color: var(--error); }
@@ -128,7 +131,8 @@
 .state-text.st-pending { color: var(--accent); } .state-text.st-nodata { color: var(--text-muted); }
 
 .rule-cond { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); flex-wrap: wrap;
-  code { font-family: var(--font-code); color: var(--info); }
+  // A long pattern in a filter breaks anywhere, or on a phone it runs over the value and out of the card.
+  code { font-family: var(--font-code); color: var(--info); min-width: 0; overflow-wrap: anywhere; }
 }
 .cond-op   { color: var(--text-secondary); font-family: var(--font-ui); }
 .cond-meta { color: var(--text-muted); font-size: var(--fs-xs); }
