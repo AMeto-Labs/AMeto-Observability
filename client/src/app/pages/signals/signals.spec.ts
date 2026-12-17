@@ -117,6 +117,19 @@ describe('the alert rules list', () => {
     expect(manager.button('Edit')).toBeNull();
   });
 
+  it('says what a silence and a maintenance window let through, to every role, with nothing muted yet', () => {
+    for (const role of ['admin', 'viewer'] as const) {
+      const { fixture, page, el } = setup({ role, api: { getAlertSilences: () => of([]), getMaintenance: () => of([]) } });
+      page.setTab('silences');
+      fixture.detectChanges();
+      expect([...el.querySelectorAll('.mute-hint')].map(p => [p.previousElementSibling?.classList.contains('sub-hdr'), p.textContent])).toEqual([
+        [true, 'A silence mutes a rule\'s notifications. The resolve of an incident announced before it still goes out.'],
+        [role === 'viewer', 'Times are UTC. While a window is active, matching rules\' notifications are muted. The resolve of an incident announced before it still goes out.'],
+      ]);
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('tells a viewer with no rules who creates them, rather than to press buttons it does not have', () => {
     const { el } = setup({ role: 'viewer', rules: [] });
     expect(el.querySelector('.panel-empty')?.textContent).toContain('Rules are created by an admin');
