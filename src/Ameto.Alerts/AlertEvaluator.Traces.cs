@@ -175,8 +175,9 @@ public sealed partial class AlertEvaluator
             // on `filter`; the history as `history.error` in its 200 when its newest point meets it, and
             // as where it stopped, after the newer points it read, when an older one does
             // (BacktestAsync). A scheduled check lets it through to its catch-all, `skipped: failed`
-            // and a line in the log: a reading's error there is a filter that does not parse and
-            // cannot fire until it is edited, and this one may answer over the next window's spans.
+            // with these words (AlertSkip.Error) and a line in the log: a reading's error there is a
+            // filter that does not parse and cannot fire until it is edited, and this one may answer over
+            // the next window's spans.
             return AlertReading.Failed(ex.Message);
         }
 

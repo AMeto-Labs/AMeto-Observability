@@ -71,11 +71,13 @@ public static class AlertEndpointMapper
         // ── Live state / history (literal segments before {id}) ─────────────────
         // A group's key is data from the rule's source — a service, a route, a property's value —
         // so it is shown only to a user who may view that source; anyone else sees how many
-        // groups there are and how many fire, as every reader always saw the rule's own state.
+        // groups there are and how many fire, as every reader always saw the rule's own state. So
+        // are the words of a filter's fault that failed its checks (AlertSkip.Error): they give the
+        // length of a value the filter met. Anyone else sees that the checks fail.
         group.MapGet("/state", async (AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth) =>
         {
             var view = await ViewableSourcesAsync(auth, ctx.User);
-            return Results.Ok(ev.GetStates().Select(s => GroupsFor(s, store.GetById(s.RuleId), view)));
+            return Results.Ok(ev.GetStates().Select(s => StateFor(s, store.GetById(s.RuleId), view)));
         });
 
         group.MapGet("/history", async (AlertEvaluator ev, AlertRuleStore store, HttpContext ctx, IAuthorizationService auth, int? limit) =>
@@ -779,16 +781,17 @@ public static class AlertEndpointMapper
         new { error = "Naming one group of a rule takes the permission to view the rule's source." },
         statusCode: StatusCodes.Status403Forbidden);
 
-    private static AlertStateSnapshot GroupsFor(AlertStateSnapshot s, AlertRule? rule, HashSet<AlertSource> view)
+    /// <summary>A rule's state as the caller may see it: without its groups and the words of its filter's fault when they may not view its source.</summary>
+    private static AlertStateSnapshot StateFor(AlertStateSnapshot s, AlertRule? rule, HashSet<AlertSource> view)
     {
-        if (s.Groups is null || MayView(rule, view)) return s;
+        if ((s.Groups is null && s.Skipped?.Error is null) || MayView(rule, view)) return s;
         return new AlertStateSnapshot
         {
             RuleId = s.RuleId, State = s.State, LastValue = s.LastValue, PendingSince = s.PendingSince,
             LastFiredAt = s.LastFiredAt, EvaluatedAt = s.EvaluatedAt, AckedAt = s.AckedAt, AckedBy = s.AckedBy,
             Groups = null, GroupsOverLimit = s.GroupsOverLimit, GroupsNotTracked = s.GroupsNotTracked,
             GroupsTotal = s.GroupsTotal, GroupsFiring = s.GroupsFiring, GroupsPending = s.GroupsPending,
-            Error = s.Error, Skipped = s.Skipped,
+            Error = s.Error, Skipped = s.Skipped is null ? null : s.Skipped with { Error = null },
         };
     }
 

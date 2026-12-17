@@ -725,6 +725,61 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A CHECK THAT ITS FILTER FAILS SAYS SO IN THE FILTER'S WORDS, in the rule's state (#208) — split by
+    /// groups or not: the last check's words, since the first check passed by. A failure of the store's has
+    /// none, its message naming what the server read, and neither has a check that read the rule.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_check_its_filter_fails_says_so_in_the_filters_words_and_a_stores_failure_says_none(bool split)
+    {
+        var store = new SegmentFaults(_traces, _now) { Throws = static read => read == 3 };
+        var ev = NewEvaluator(spans: store);
+        _more.Add(ev);
+        Spans(50);
+        TraceRule("words", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1, groupBy: split ? ["service"] : null, perGroup: split);
+        AlertSkip? Skipped() => ev.GetStates().Single(s => s.RuleId == "words").Skipped;
+        static string Words(string limit, int matches) =>
+            $"The regular expressions of this query ran longer than {limit} in all, over {matches} matches, and the query was stopped; "
+          + "the slowest match, 10 ms, was \"GET.*\" on a value of 8 characters. A long counted repetition after .* — .*a.{0,800}b.* — "
+          + "makes a pattern slow on long values: write it without one, or narrow the query with conditions that need no pattern — "
+          + "service, name, duration — so that fewer values are matched";
+
+        using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10)))
+            await ev.EvaluateOnceAsync(_now);
+        Assert.Equal(new AlertSkip("failed", _now, Error: Words("100 ms", 11)), Skipped());
+
+        using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(10)))
+            await ev.EvaluateOnceAsync(_now.AddSeconds(15));
+        Assert.Equal(new AlertSkip("failed", _now, Error: Words("50 ms", 6)), Skipped());
+
+        await ev.EvaluateOnceAsync(_now.AddSeconds(30));   // "read 3 failed": the store's
+        Assert.Equal(new AlertSkip("failed", _now), Skipped());
+
+        await ev.EvaluateOnceAsync(_now.AddSeconds(45));
+        Assert.Null(Skipped());
+        Assert.Single(_sent);
+    }
+
+    /// <summary>
+    /// The words of a filter's fault are data of the rule's source: a rule saved over another one since is not
+    /// shown them — its state would hand them to who may view that other source — though no check has read it yet.
+    /// </summary>
+    [Fact]
+    public async Task The_words_of_a_filters_fault_go_with_the_rules_source()
+    {
+        Spans(50);
+        var rule = TraceRule("moved", """{ name =~ "GET.*" }""", AlertMeasureKind.Count, 1);
+        using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(10)))
+            await _evaluator.EvaluateOnceAsync(_now);
+        Assert.NotNull(State("moved").Skipped?.Error);
+
+        Save(new AlertRule { Id = rule.Id, Name = rule.Name, Source = AlertSource.Log, Filter = "@l = 'Error'", Threshold = 1, Window = rule.Window });
+        Assert.Equal(new AlertSkip("failed", _now), State("moved").Skipped);
+    }
+
+    /// <summary>
     /// A SECOND ASK THAT MEETS THE FILTER'S FAULT SAYS IT, as the first ask would have: the first read stopped
     /// at a segment it could not open, and the second opens it and meets a value the pattern runs past its
     /// clock on. The preview fails in the pattern's words and a check passes the rule by, `failed` — not the
