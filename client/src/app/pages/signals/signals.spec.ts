@@ -199,6 +199,46 @@ describe('the alert rules list', () => {
     expect(text).toContain("Not checked for 3 min: its check fails each time — the server's log says why.");
     expect(text).toContain('The rule keeps its state and cannot fire until it is checked again.');
     expect(text).not.toContain('closed');
+    // Nothing the list knows of to fix in the rule.
+    expect(el.querySelector('.rule-error .words')).toBeNull();
+    expect(el.querySelector('.rule-error .link')).toBeNull();
+  });
+
+  describe('a rule its own filter stops', () => {
+    const words = 'The regular expression "(.{0,30}){30}timeout" ran longer than 250 ms on one value of 4812 characters, and the query was stopped. '
+      + 'A counted repetition inside another one makes a pattern slow; write it without them';
+    const since = new Date(Date.now() - 25 * 60_000).toISOString();
+    const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ .m =~ "(.{0,30}){30}timeout" }', measure: { kind: 'Count', property: null } };
+    const state = (error: string | null): AlertStateSnapshot =>
+      ({ ruleId: 't', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since, error } });
+    const line = (el: HTMLElement) => el.querySelector('.rule-error')?.textContent?.replace(/\s+/g, ' ').trim();
+
+    it('says why in the filter\'s words, whole, and opens the rule to fix it', () => {
+      const { el, page } = setup({ rules: [tql], states: [state(words)] });
+      expect(line(el)).toBe(`Not checked for 25 min: its filter stops the check each time. ${words}. `
+        + 'The rule keeps its state and cannot fire until it is checked again. Edit to fix');
+      expect(el.querySelector('.rule-error .words')?.textContent).toBe(words + '.');
+      expect(el.querySelector('.rule-error')?.getAttribute('role')).toBe('status');
+      // The minutes grow at every read of the states: the words are not read out again with them.
+      expect(el.querySelector('.rule-error')?.getAttribute('aria-atomic')).toBe('false');
+
+      const edit = vi.spyOn(page, 'edit').mockImplementation(() => {});
+      el.querySelector<HTMLButtonElement>('.rule-error .link')!.click();
+      expect(edit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 't' }));
+    });
+
+    it('offers no edit to a user who may not write rules, and shows the words all the same', () => {
+      const { el } = setup({ role: 'manager', rules: [tql], states: [state(words)] });
+      expect(line(el)).toBe(`Not checked for 25 min: its filter stops the check each time. ${words}. `
+        + 'The rule keeps its state and cannot fire until it is checked again.');
+      expect(el.querySelector('.rule-error .link')).toBeNull();
+    });
+
+    it('sends a user the server gives no words to the server\'s log', () => {
+      const { el } = setup({ role: 'viewer', rules: [tql], states: [state(null)] });
+      expect(line(el)).toBe("Not checked for 25 min: its check fails each time — the server's log says why. "
+        + 'The rule keeps its state and cannot fire until it is checked again.');
+    });
   });
 
   it('says since when the checks read a rule in part and could not decide it, and that it keeps its state', () => {
