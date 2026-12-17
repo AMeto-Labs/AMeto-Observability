@@ -222,12 +222,12 @@ public static class BuiltInTools
           braces       { ... } around the filter; one span must meet all of it, and its trace is the result
           attributes   .http.route = "/pay"   .http.response.status_code >= 500   .retry.count > 2   (a leading dot; no span. or resource. prefix)
           intrinsics   duration > 500ms   status = error   service = "checkout"   name = "GET /pay"   kind = server
-          compare      =  !=  >  >=  <  <=
+          compare      =  !=  >  >=  <  <=   (status and kind take = and != only)
           patterns     name =~ "GET /orders/.*"   .db.statement !~ "select .*"   (a regular expression on the whole value, ignoring case, on a name, a service or an attribute; a quoted string with none of \.*+?|()[]{}^$ is compared as = and != compare)
           logic        &&  ||  !( )
           presence     .tenant = nil (absent)   .tenant != nil (present)
           roots        nestedSetParent < 0 (a trace's root span)   nestedSetParent >= 0 (any other); only for a profile that sees every service
-          values       strings "in double quotes", compared ignoring case; numbers 42, 1.5, -3; durations 150us, 200ms, 1.5s, 2m, 1h
+          values       strings "in double quotes", where a backslash begins an escape (\" \\ \n), or `in backticks`, where it stands for itself, as for a pattern: `/orders/\d+`; compared ignoring case; numbers 42, 1.5, -3; durations 150us, 200ms, 1.5s, 2m, 1h
           status       error  ok  unset            kind   server  client  producer  consumer  internal
           hidden       an attribute marked "= only" takes = and !=, no order and no pattern; so does "= only, no token", shown as stored in some services, but not with a token
           tokens       a token (h:…) stands only, in quotes, as the value of = or != with an attribute marked "= only", or the span name when it is hidden; never in a pattern
