@@ -84,7 +84,7 @@ public sealed class IngestInternSourceTests : IDisposable
     [InlineData("clef, oversized")]
     public void A_name_turned_away_is_one_sight_however_often_a_request_asks(string road)
     {
-        for (int i = 0; i < 2 * StringInternPool.DefaultMaxPoolSize / StringInternPool.AtOnceDivisor; i++)   // names past the ones taken at once
+        for (int i = 0; i < StringInternPool.DefaultMaxPoolSize / StringInternPool.AtOnceDivisor; i++)   // the names taken at once, and none that waits in a slot
             using (var batch = _endpoint.BeginBatch()) batch.InternService(Encoding.UTF8.GetBytes("run-" + i));
 
         for (int sent = 0; sent < 3; sent++) Request();

@@ -66,7 +66,8 @@ public sealed partial class StringInternPool
     /// How long after its first sight a service name's second one counts. A request asks for its service at its block and
     /// again at each record, and a sender repeats a request it was answered 503 for within seconds; counted each time,
     /// names of one batch apiece took the whole of their account, and a new ordinary service was not pooled again until a
-    /// restart. The price is a minute of a new service's own name beside its events, once the pool is half full.
+    /// restart. The price is a minute of a new service's own name beside its events, once the names have their
+    /// <see cref="AtOnceDivisor"/> places or the pool is half full.
     /// </summary>
     internal static readonly TimeSpan NameSightsApart = TimeSpan.FromMinutes(1);
 
@@ -111,7 +112,8 @@ public sealed partial class StringInternPool
 
     /// <summary>
     /// New texts the rules turned away, until the pool said so (<see cref="PoolExhausted"/>); not counted after. A text a
-    /// service brings again past its part is counted again: nothing remembers it, and each event carries it again.
+    /// service brings again past its part is counted again: nothing remembers it, and each event carries it again. A
+    /// service name that waits for another's slot (<see cref="TextSights"/>) is counted when it gets it.
     /// </summary>
     public long RefusedCount => Interlocked.Read(ref _refused);
 
@@ -158,7 +160,8 @@ public sealed partial class StringInternPool
     /// <summary>
     /// Whether <paramref name="account"/> may take <paramref name="text"/> now. Only a text inside the account's part is
     /// remembered: one past it is turned away whatever it was before. <paramref name="isNew"/>: not a text that is
-    /// remembered and came again too soon — a service name each event of its first minute asks for is one text.
+    /// remembered and came again too soon — a service name each event of its first minute asks for is one text — nor one
+    /// that waits for its slot, as each of its events would be new.
     /// </summary>
     private bool MayTake(Account account, string text, TextSights seen, out bool isNew)
     {

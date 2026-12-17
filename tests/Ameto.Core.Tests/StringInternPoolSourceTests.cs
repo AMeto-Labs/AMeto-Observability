@@ -37,12 +37,15 @@ public sealed class StringInternPoolSourceTests
         return _pool.InternService(Encoding.UTF8.GetBytes(service), out _, ref share);
     }
 
-    /// <summary>A service nobody has seen, and its templates, pooled by their second event a minute on — at the latest.</summary>
+    /// <summary>
+    /// A service nobody has seen, pooled a minute after its first event — or two, where the slot its sight goes into is
+    /// another name's for the first of them — and its templates by their second event.
+    /// </summary>
     private void AnOrdinaryServiceIsPooled(string name)
     {
-        if (Name(name) < 0) _clock.Advance(StringInternPool.NameSightsApart);
         int service = Name(name);
-        Assert.True(service >= 0, $"the service {name} is not pooled a minute after its first event");
+        for (int minute = 0; service < 0 && minute < 2; minute++) { _clock.Advance(StringInternPool.NameSightsApart); service = Name(name); }
+        Assert.True(service >= 0, $"the service {name} is not pooled two minutes after its first event");
         for (int i = 0; i < 2 * AtOnce; i++)
             if (Take($"{name} template {i}", service) < 0)
                 Assert.True(Take($"{name} template {i}", service) >= 0, $"{name}: template {i} is not pooled at its second event");
@@ -188,6 +191,48 @@ public sealed class StringInternPoolSourceTests
         Assert.True(Take("a text waits for no clock", service: 0) >= 0);            // the minute is a name's alone
     }
 
+    /// <summary>
+    /// Names that share a slot are all pooled, however often each is asked for: the slot is one name's for its minute, then
+    /// the next one's. They took it from each other at every request, and neither was pooled until a restart — nor was
+    /// the pool far from saying it was spent, with each of those requests counted as a text turned away.
+    /// </summary>
+    [Fact]
+    public void Names_that_share_a_slot_are_all_pooled_within_minutes()
+    {
+        const int Waiting = 3;
+        int signalled = 0;
+        var pool = new StringInternPool(Size, new TextSights(1, StringInternPool.NameSightsApart, _clock));
+        pool.PoolExhausted += _ => signalled++;
+        for (int i = 0; i < Half; i++) pool.Intern("name " + i);
+
+        for (int second = 0; second < Waiting * 60; second++)
+        {
+            for (int n = 0; n < Waiting; n++) pool.Intern("waits " + n);
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+        for (int n = 0; n < Waiting; n++) Assert.True(pool.Intern("waits " + n) >= 0, $"name {n} is not pooled after {Waiting} minutes");
+        Assert.Equal((Waiting, 0), (pool.RefusedCount, signalled));
+    }
+
+    /// <summary>The same through a log pool's own table, whose slots are as many as its places: of this many names some share one.</summary>
+    [Fact]
+    public void Every_service_asked_for_each_second_is_pooled_within_minutes()
+    {
+        const int Places = 1_024, Waiting = 150;                                    // a dozen pairs of them in one slot, by the birthday rule
+        var pool  = new StringInternPool(Places) { SightsClockForTest = _clock };
+        var share = InternShare.Unlimited;
+        for (int i = 0; i < Places / StringInternPool.AtOnceDivisor; i++) Assert.True(pool.InternService("svc-" + i, out _, ref share) >= 0);
+
+        for (int second = 0; second < 10 * 60; second++)
+        {
+            for (int n = 0; n < Waiting; n++) pool.InternService("waits " + n, out _, ref share);
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+        string[] left = [.. Enumerable.Range(0, Waiting).Select(n => "waits " + n).Where(n => pool.InternService(n, out _, ref share) < 0)];
+        Assert.True(left.Length == 0, $"not pooled after ten minutes: {string.Join(", ", left)}");
+        Assert.InRange(pool.RefusedCount, Waiting, 2 * Waiting);                    // one a name, and not one a request
+    }
+
     // ── What is under no rule ─────────────────────────────────────────────────
 
     /// <summary>A text interned with no word of whose it is — the server's own, a metric label — is taken as ever, to the last place.</summary>
@@ -300,8 +345,9 @@ public sealed class StringInternPoolSourceTests
         for (int again = 0; again < Size; again++) Assert.Equal(-1, pool.Intern("late"));
         Assert.Equal((1L, 0), (pool.RefusedCount, signalled));
 
-        for (int i = 0; i < Half - 1; i++) pool.Intern("once " + i);                // and the one above: as many as would have filled it
-        Assert.Equal(1, signalled);
+        // Names once each, until with the ones counted the pool would be full. One whose slot is another's is not counted.
+        for (int i = 0; i < 2 * Size && signalled == 0; i++) pool.Intern("once " + i);
+        Assert.Equal((Half, 1), (pool.RefusedCount, signalled));
 
         _clock.Advance(StringInternPool.NameSightsApart);
         pool.Intern("late again");                                                  // a slot of its own, whatever took the other

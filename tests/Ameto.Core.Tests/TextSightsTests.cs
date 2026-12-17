@@ -74,6 +74,52 @@ public sealed class TextSightsTests
         Assert.True(sights.Again("svc", out _));
     }
 
+    /// <summary>With a time apart a slot is its text's until that time is out: another waits, and is not called new while it does.</summary>
+    [Fact]
+    public void A_slot_is_its_texts_until_the_time_apart_is_out()
+    {
+        var clock  = new ManualTimeProvider();
+        var sights = new TextSights(1, TimeSpan.FromSeconds(10), clock);
+        Assert.False(sights.Again("first", out bool isNew));
+        Assert.True(isNew);
+        for (int s = 0; s < 10; s++)
+        {
+            Assert.False(sights.Again("second", out isNew));
+            Assert.False(isNew, $"second {s}: a text that waits for the slot is not a first sight");
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+        Assert.True(sights.Again("first", out _));                                  // what the other asked for in between took nothing from it
+
+        Assert.False(sights.Again("second", out isNew));
+        Assert.True(isNew);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        Assert.True(sights.Again("second", out _));
+    }
+
+    /// <summary>A slot another thread wrote a second later than this one read its clock is not four billion seconds old.</summary>
+    [Fact]
+    public void A_sight_a_second_ahead_of_the_clock_is_no_time_ago()
+    {
+        var clock  = new SteppedClock { Seconds = 3 };                    // seconds into the machine's uptime: an empty slot is free all the same
+        var sights = new TextSights(1, TimeSpan.FromSeconds(10), clock);
+        Assert.False(sights.Again("name", out bool isNew));
+        Assert.True(isNew);
+        clock.Seconds = 2;
+        Assert.False(sights.Again("name", out _));
+        Assert.False(sights.Again("other", out isNew));
+        Assert.False(isNew);                                                        // nor is the slot free for another
+        clock.Seconds = 13;
+        Assert.True(sights.Again("name", out _));
+    }
+
+    /// <summary>A clock a test may set back, as a thread that read it before another did sees it.</summary>
+    private sealed class SteppedClock : TimeProvider
+    {
+        public long Seconds;
+        public override long TimestampFrequency => 1;
+        public override long GetTimestamp() => Seconds;
+    }
+
     [Theory]
     [InlineData(65_536, 16_384, 16_384)]
     [InlineData(4_096, 16_384, 4_096)]

@@ -78,16 +78,24 @@ public sealed class SpanStringPoolSourceTests : IDisposable
         }
         Assert.Equal(SpanStringPools.DefaultMaxServices / 2, _pools.Services.ClaimedCount);
 
-        Block("billing");                                                              // its first minute: a string of its own a run
-        _clock.Advance(Ameto.Core.StringInternPool.NameSightsApart);
-        Block("billing");
+        // A block a minute, until one takes the place: the second — or the third, where the slot its first sight goes into
+        // is a pod's for the first minute. Until then, a string of its own a run.
+        int blocks = 0;
+        string? pooled = null;
+        for (; pooled is null && blocks < 3; blocks++)
+        {
+            Block("billing");
+            _clock.Advance(Ameto.Core.StringInternPool.NameSightsApart);
+            _pools.Services.TryGet("billing", out pooled, out _);
+        }
+        Assert.True(pooled is not null, "a service that came again two minutes later took no place");
+        Assert.True(blocks > 1, "a service took a place at its first sight");
         Block("other");
         Block("billing");
         Drain();
         var billing = _engine.HotSpansForTest.Where(static r => r.ServiceName == "billing").Select(static r => r.ServiceName).ToList();
-        Assert.Equal(6, billing.Count);
-        Assert.True(_pools.Services.TryGet("billing", out string? pooled, out _), "a service that came again a minute later took no place");
-        Assert.All(billing[2..], s => Assert.Same(pooled, s));                         // one string from then on
+        Assert.Equal(2 * blocks + 2, billing.Count);
+        Assert.All(billing[(2 * blocks - 2)..], s => Assert.Same(pooled, s));          // one string from the block that took it on
     }
 
     /// <summary>
