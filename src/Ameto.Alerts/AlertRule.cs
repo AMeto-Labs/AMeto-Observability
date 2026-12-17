@@ -532,7 +532,7 @@ public sealed class MaintenanceWindow
 // ── Firing event ──────────────────────────────────────────────────────────────
 
 /// <summary>Payload passed to channel dispatchers on a state transition.</summary>
-public sealed class AlertFiredEvent
+public sealed record AlertFiredEvent
 {
     public required AlertRule      Rule    { get; init; }
     public required AlertState     State   { get; init; } // Firing or Ok (resolved)
@@ -572,10 +572,30 @@ public sealed class AlertFiredEvent
     /// read. Null when the read was whole.
     /// </summary>
     public string?                 ReadNote { get; init; }
+
+    /// <summary>
+    /// For a rule's own resolve that goes through a silence (#204): the rule's receivers known to have
+    /// been handed nothing of the incident (<see cref="AlertDispatcher.ReceiverIdOf"/>), which do not
+    /// get its resolve. Null on every other notification — a resolve no silence mutes goes to every
+    /// receiver. A group's are its own (<see cref="AlertGroupNotice.Missed"/>).
+    /// </summary>
+    internal IReadOnlySet<string>? Missed { get; init; }
+
+    /// <summary>
+    /// What of this notification one receiver is to get: all of it, but for the resolves of incidents
+    /// it was handed nothing of (<see cref="Missed"/>). Null when that leaves nothing.
+    /// </summary>
+    internal AlertFiredEvent? For(string receiverId)
+    {
+        if (Missed?.Contains(receiverId) == true) return null;
+        if (!Groups.Any(g => g.Missed?.Contains(receiverId) == true)) return this;
+        var its = Groups.Where(g => g.Missed?.Contains(receiverId) != true).ToList();
+        return its.Count == 0 ? null : this with { Groups = its, Value = its[0].Value };
+    }
 }
 
 /// <summary>One group in a notification.</summary>
-public sealed class AlertGroupNotice
+public sealed record AlertGroupNotice
 {
     public required string                 Id    { get; init; }
     public required IReadOnlyList<string?> Key   { get; init; }
@@ -583,4 +603,15 @@ public sealed class AlertGroupNotice
     public double                          Value { get; init; }
     /// <summary>Why a resolve happened other than by its value — "no data since 13:40". Null otherwise.</summary>
     public string?                         Note  { get; init; }
+
+    /// <summary>For a resolve: whether a receiver has the group's incident open (#204) — what lets it through a silence.</summary>
+    internal bool                          Open   { get; init; }
+    /// <summary>For a resolve: the rule's receivers known to have been handed nothing of that incident; null when there are none.</summary>
+    internal IReadOnlySet<string>?         Missed { get; init; }
+    /// <summary>
+    /// For a resolve: whether the group was firing, so the history records it. One of a group that is
+    /// not — pending, its incident still open at a receiver from before a silence — is only sent: the
+    /// history has that incident's resolve already, and nothing fired since.
+    /// </summary>
+    internal bool                          WasFiring { get; init; }
 }

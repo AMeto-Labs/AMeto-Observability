@@ -93,15 +93,37 @@ public sealed class AlertDispatcher
     };
 
     /// <summary>
+    /// A receiver as the state of an incident keeps it (<see cref="AlertGroupNotice.Missed"/>): the hash
+    /// of where it sends (<see cref="ReceiverOf"/>), which holds secrets.
+    /// </summary>
+    internal static string ReceiverIdOf(AlertChannel channel) => AlertGroup.IdOf(ReceiverOf(channel));
+
+    /// <summary>
+    /// The receivers of a rule that get its trigger and its re-sends — with <paramref name="escalation"/>,
+    /// its escalation — and those that do not, by <see cref="ReceiverIdOf"/>. A receiver two channels send
+    /// to gets what either of them takes.
+    /// </summary>
+    internal static (IReadOnlySet<string> Handed, IReadOnlySet<string> Missed) ReceiversOf(AlertRule rule, bool escalation)
+    {
+        var handed = new HashSet<string>(StringComparer.Ordinal);
+        var missed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var c in rule.Channels) (TakesFiring(c, rule.Severity, escalation) ? handed : missed).Add(ReceiverIdOf(c));
+        missed.ExceptWith(handed);
+        return (handed, missed);
+    }
+
+    /// <summary>
     /// The parts of a check's sends, one per receiver, in the order the rule's channels name their
     /// receivers; a receiver no send of the check goes to has none. Each part holds, event by event in
-    /// the order given, the receiver's channels that take the event (<see cref="Takes"/>).
+    /// the order given, the receiver's channels that take the event (<see cref="Takes"/>), with what of
+    /// it the receiver is to get (<see cref="AlertFiredEvent.For"/>).
     /// </summary>
     internal static List<ReceiverPart> PartsOf(IReadOnlyList<AlertFiredEvent> events)
     {
         var parts = new List<ReceiverPart>();
         if (events.Count == 0) return parts;
         var channels = events[0].Rule.Channels;
+        var ids      = new string[channels.Count];
         var of       = new ReceiverPart[channels.Count];
         var byKey    = new Dictionary<string, ReceiverPart>(StringComparer.Ordinal);
         for (int i = 0; i < channels.Count; i++)
@@ -112,11 +134,12 @@ public sealed class AlertDispatcher
                 byKey[receiver] = part = new ReceiverPart { Receiver = receiver, First = channels[i], Position = i + 1 };
                 parts.Add(part);
             }
-            of[i] = part;
+            of[i]  = part;
+            ids[i] = AlertGroup.IdOf(receiver);
         }
         foreach (var e in events)
             for (int i = 0; i < channels.Count; i++)
-                if (Takes(channels[i], e)) of[i].Sends.Add((channels[i], e));
+                if (Takes(channels[i], e) && e.For(ids[i]) is { } its) of[i].Sends.Add((channels[i], its));
         parts.RemoveAll(static p => p.Sends.Count == 0);
         return parts;
     }
@@ -161,7 +184,11 @@ public sealed class AlertDispatcher
     /// the initial firing → non-escalation channels; a resolve → all matching channels).
     /// </summary>
     private static bool Takes(AlertChannel c, AlertFiredEvent f) =>
-        f.IsTest || SeverityAllows(c, f.Rule.Severity) && (f.State == AlertState.Ok || c.EscalationOnly == f.IsEscalation);
+        f.IsTest || (f.State == AlertState.Ok ? SeverityAllows(c, f.Rule.Severity) : TakesFiring(c, f.Rule.Severity, f.IsEscalation));
+
+    /// <summary>Whether a channel takes a rule's trigger or re-send — or, with <paramref name="escalation"/>, its escalation.</summary>
+    private static bool TakesFiring(AlertChannel c, AlertSeverity ruleSeverity, bool escalation) =>
+        SeverityAllows(c, ruleSeverity) && c.EscalationOnly == escalation;
 
     private static bool SeverityAllows(AlertChannel c, AlertSeverity ruleSeverity) =>
         c.MinSeverity is null || ruleSeverity >= c.MinSeverity.Value;
