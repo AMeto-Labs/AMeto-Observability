@@ -288,8 +288,10 @@ public static class LogEventJsonWriter
             case bool b:     writer.WriteBooleanValue(b);   break;
             case long l:     writer.WriteNumberValue(l);    break;
             case int i:      writer.WriteNumberValue(i);    break;
-            case double dbl: writer.WriteNumberValue(dbl);  break;
-            case float f:    writer.WriteNumberValue(f);    break;
+            case double dbl when double.IsFinite(dbl): writer.WriteNumberValue(dbl); break;
+            case double dbl: MsgPackJsonTranscoder.WriteNonFinite(writer, dbl);      break;
+            case float f when float.IsFinite(f):       writer.WriteNumberValue(f);   break;
+            case float f:    MsgPackJsonTranscoder.WriteNonFinite(writer, f);        break;
             case ulong u:    writer.WriteNumberValue(u);    break;
             default:         writer.WriteStringValue(value.ToString()); break;
         }

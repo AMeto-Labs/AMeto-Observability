@@ -682,18 +682,35 @@ public static class LogEventSerializer
         };
     }
 
-    private static object? ReadDynamic(ref MessagePackReader reader)
+    /// <summary>
+    /// How many arrays and maps may lie one in another inside an event's property map before what is deeper is read as
+    /// nothing. The readers of a stored event walk its values by recursion, and the ingest takes any nesting a payload
+    /// has bytes for — one byte a level — so 10 KB of arrays in one property were accepted with a 200, and the first
+    /// filter that decoded them, or the flush that indexed them, ended the PROCESS: a stack overflow is not an exception
+    /// anything catches. Bounded here and not at the door, because such an event may already be on disk, or come from a
+    /// replica; its bytes are kept as they were sent.
+    ///
+    /// <para>One number for every reader — this one, <see cref="MsgPackJsonTranscoder"/> and <c>SegmentIndexBuilder</c>'s
+    /// walk — which have to agree on what is there: a container past it is null, and <c>"&lt;null&gt;"</c> as an element
+    /// of an array, as an extension is. 64 is also the most the OTLP/protobuf parser accepts, and the JSON one accepts
+    /// less, so nothing that came over OTLP is cut.</para>
+    /// </summary>
+    public const int MaxValueNesting = 64;
+
+    /// <param name="nesting">The arrays and maps the value lies in, the property map itself not counted.</param>
+    private static object? ReadDynamic(ref MessagePackReader reader, int nesting)
     {
         return reader.NextMessagePackType switch
         {
+            MessagePackType.Array or MessagePackType.Map when nesting >= MaxValueNesting => SkipAndReturnNull(ref reader),
             MessagePackType.Nil      => ReadNil(ref reader),
             MessagePackType.Boolean  => (object)reader.ReadBoolean(),
             MessagePackType.Integer  => ReadInteger(ref reader),
             MessagePackType.Float    => reader.ReadDouble(),
             MessagePackType.String   => reader.ReadString(),
             MessagePackType.Binary   => reader.ReadBytes()?.ToArray(),
-            MessagePackType.Array    => ReadArray(ref reader),
-            MessagePackType.Map      => ReadMap(ref reader),
+            MessagePackType.Array    => ReadArray(ref reader, nesting + 1),
+            MessagePackType.Map      => ReadMap(ref reader, nesting + 1),
             _                        => SkipAndReturnNull(ref reader),
         };
     }
@@ -723,16 +740,16 @@ public static class LogEventSerializer
         return (object)reader.ReadInt64();
     }
 
-    private static object[] ReadArray(ref MessagePackReader reader)
+    private static object[] ReadArray(ref MessagePackReader reader, int nesting)
     {
         int count = reader.ReadArrayHeader();
         var arr   = new object[count];
-        // An element ReadDynamic answers null for — a nil or an extension — reads as the string
+        // An element ReadDynamic answers null for — a nil, an extension, a container nested too deep — reads as the string
         // "<null>": what the scan compares, what clients are shown (MsgPackJsonTranscoder writes
         // the same text) and what SegmentIndexBuilder files for it. A change here is a change to
         // all three.
         for (int i = 0; i < count; i++)
-            arr[i] = ReadDynamic(ref reader) ?? "<null>";
+            arr[i] = ReadDynamic(ref reader, nesting) ?? "<null>";
         return arr;
     }
 
@@ -746,7 +763,7 @@ public static class LogEventSerializer
         {
             span.CopyTo(rented);
             var reader = new MessagePackReader(rented.AsMemory(0, span.Length));
-            return ReadMap(ref reader);
+            return ReadMap(ref reader, nesting: 0);
         }
         catch { return null; }
         finally
@@ -906,7 +923,7 @@ public static class LogEventSerializer
                 switch (want)
                 {
                     case ProbeWant.Decode:
-                        value = ReadDynamic(ref hit);
+                        value = ReadDynamic(ref hit, nesting: 0);
                         return true;
 
                     case ProbeWant.Text:
@@ -984,7 +1001,7 @@ public static class LogEventSerializer
         return seq.HasValue ? seq.Value.ToArray() : EmptyKey;
     }
 
-    private static Dictionary<string, object?> ReadMap(ref MessagePackReader reader)
+    private static Dictionary<string, object?> ReadMap(ref MessagePackReader reader, int nesting)
     {
         int count = reader.ReadMapHeader();
         var dict  = new Dictionary<string, object?>(count);
@@ -1005,7 +1022,7 @@ public static class LogEventSerializer
                 continue;
             }
             string k = reader.ReadString()!;
-            dict[k]  = ReadDynamic(ref reader);
+            dict[k]  = ReadDynamic(ref reader, nesting);
         }
         return dict;
     }

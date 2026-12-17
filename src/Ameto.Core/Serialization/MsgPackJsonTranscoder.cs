@@ -49,17 +49,17 @@ public static class MsgPackJsonTranscoder
             writer.WriteEndObject();
             return;
         }
-        WriteMapCore(writer, ref reader);
+        WriteMapCore(writer, ref reader, nesting: 0);
     }
 
-    private static void WriteMapCore(Utf8JsonWriter writer, ref MessagePackReader reader)
+    private static void WriteMapCore(Utf8JsonWriter writer, ref MessagePackReader reader, int nesting)
     {
         int count = reader.ReadMapHeader();
         writer.WriteStartObject();
         for (int i = 0; i < count; i++)
         {
             WritePropertyName(writer, ref reader);
-            WriteValue(writer, ref reader, insideArray: false);
+            WriteValue(writer, ref reader, insideArray: false, nesting);
         }
         writer.WriteEndObject();
     }
@@ -87,7 +87,11 @@ public static class MsgPackJsonTranscoder
         writer.WritePropertyName(key?.ToString() ?? string.Empty);
     }
 
-    private static void WriteValue(Utf8JsonWriter writer, ref MessagePackReader reader, bool insideArray)
+    /// <param name="nesting">
+    /// The arrays and maps the value lies in, the property map itself not counted: past
+    /// <see cref="LogEventSerializer.MaxValueNesting"/> one more is written as the null the dictionary path reads.
+    /// </param>
+    private static void WriteValue(Utf8JsonWriter writer, ref MessagePackReader reader, bool insideArray, int nesting)
     {
         switch (reader.NextMessagePackType)
         {
@@ -116,7 +120,9 @@ public static class MsgPackJsonTranscoder
                 break;
 
             case MessagePackType.Float:
-                writer.WriteNumberValue(reader.ReadDouble());
+                double d = reader.ReadDouble();
+                if (double.IsFinite(d)) writer.WriteNumberValue(d);
+                else                    WriteNonFinite(writer, d);
                 break;
 
             case MessagePackType.String:
@@ -136,27 +142,35 @@ public static class MsgPackJsonTranscoder
                 writer.WriteStringValue(BinaryPlaceholder);
                 break;
 
-            case MessagePackType.Array:
+            case MessagePackType.Array when nesting < LogEventSerializer.MaxValueNesting:
             {
                 int n = reader.ReadArrayHeader();
                 writer.WriteStartArray();
-                for (int i = 0; i < n; i++) WriteValue(writer, ref reader, insideArray: true);
+                for (int i = 0; i < n; i++) WriteValue(writer, ref reader, insideArray: true, nesting + 1);
                 writer.WriteEndArray();
                 break;
             }
 
-            case MessagePackType.Map:
-                WriteMapCore(writer, ref reader);
+            case MessagePackType.Map when nesting < LogEventSerializer.MaxValueNesting:
+                WriteMapCore(writer, ref reader, nesting + 1);
                 break;
 
             default:
-                // Extension / unknown: the old path skipped it and yielded null.
+                // Extension / unknown, or nested too deep: the old path skipped it and yielded null.
                 reader.Skip();
                 if (insideArray) writer.WriteStringValue(NullPlaceholder);
                 else             writer.WriteNullValue();
                 break;
         }
     }
+
+    /// <summary>
+    /// A NaN or an infinity as a string: JSON has no number for it, and <see cref="Utf8JsonWriter"/> throws on one — which
+    /// ended the whole answer, so one such property hid every event of the page it was on. The three names are the ones
+    /// OTLP/JSON and a CLEF producer (Serilog) send the value under, and the ones the index files it under.
+    /// </summary>
+    internal static void WriteNonFinite(Utf8JsonWriter writer, double value) =>
+        writer.WriteStringValue(double.IsNaN(value) ? "NaN"u8 : value > 0 ? "Infinity"u8 : "-Infinity"u8);
 
     /// <summary>Reads one scalar for the rare non-string map key.</summary>
     private static object? ReadScalarAsObject(ref MessagePackReader reader) =>

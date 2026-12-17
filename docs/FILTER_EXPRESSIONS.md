@@ -261,7 +261,7 @@ length(Tags) >= 2
 
 ### `toJson(Property)` (in comparisons)
 
-Serializes the property value to JSON string.
+Serializes the property value to JSON string. A NaN or an infinity, which JSON has no number for, is the string `"NaN"`, `"Infinity"` or `"-Infinity"`.
 
 ```
 toJson(StatusCode) = '200'

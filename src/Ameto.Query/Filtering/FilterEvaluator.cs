@@ -1,10 +1,12 @@
 using System.Collections;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using System.Xml.XPath;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Indexing;
 
 namespace Ameto.Query.Filtering;
@@ -985,12 +987,24 @@ public static class FilterEvaluator
         });
     }
 
+    /// <summary>
+    /// How <c>ToJson</c> and <c>values</c> write a value. The serializer's defaults throw on two values an
+    /// event may hold, and one such event ended the search: a NaN or an infinity, written here under the name the event's
+    /// own JSON gives it, and a value nested past 64 levels — <see cref="LogEventSerializer.MaxValueNesting"/> containers
+    /// are read, with a scalar in the last one and <c>values</c>' own list around them.
+    /// </summary>
+    private static readonly JsonSerializerOptions _valueJson = new()
+    {
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+        MaxDepth       = LogEventSerializer.MaxValueNesting + 8,
+    };
+
     private static bool EvalToJsonCompare(ToJsonCompareNode node, LogEvent ev)
     {
         object? val = GetValue(ev, node.Property);
         return MatchAny(val, e =>
         {
-            string json = JsonSerializer.Serialize(e);
+            string json = JsonSerializer.Serialize(e, _valueJson);
             return Compare(json, node.Value, node.Op);
         });
     }
@@ -1318,8 +1332,8 @@ public static class FilterEvaluator
     private static bool CompareValuesJson(Dictionary<string, object?> dict, object? right)
     {
         if (right is null) return dict.Count == 0;
-        string l = JsonSerializer.Serialize(dict.Values);
-        string r = JsonSerializer.Serialize(right);
+        string l = JsonSerializer.Serialize(dict.Values, _valueJson);
+        string r = JsonSerializer.Serialize(right, _valueJson);
         return string.Equals(l, r, StringComparison.Ordinal);
     }
 

@@ -1,6 +1,7 @@
 using System.Buffers;
 using MessagePack;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Storage;
 
 namespace Ameto.Indexing;
@@ -635,7 +636,7 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
                 // A payload the reader cannot read either — truncated, or holding a code msgpack
                 // never uses. Not a key that is not a string: that is valid msgpack, and WalkMap
                 // skips its pair rather than ending here.
-                try { WalkMap(ref reader, 0, offset, 0); }
+                try { WalkMap(ref reader, 0, offset, depth: 0, nesting: 0); }
                 catch { /* malformed payload — index what we could, mirror old try/catch tolerance */ }
             }
             finally
@@ -661,7 +662,13 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
     // the side that is wrong, and `contains(Payload, 'Dictionary')` still finds a row hot that a
     // flushed group drops. That is left to the scan.
 
-    private void WalkMap(ref MessagePackReader reader, int prefixLen, uint offset, int depth)
+    /// <param name="depth">The maps this one lies in: what <see cref="_maxFlattenDepth"/> bounds.</param>
+    /// <param name="nesting">
+    /// The maps AND arrays it lies in: what <see cref="LogEventSerializer.MaxValueNesting"/> bounds. An array adds nothing
+    /// to <paramref name="depth"/>, so arrays within arrays were walked as deep as the payload had bytes for, and one
+    /// event of them overflowed the stack of the flush.
+    /// </param>
+    private void WalkMap(ref MessagePackReader reader, int prefixLen, uint offset, int depth, int nesting)
     {
         if (depth > _maxFlattenDepth) { reader.Skip(); return; }
         int count = reader.ReadMapHeader();
@@ -682,7 +689,7 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
             ReadOnlySpan<byte> keyUtf8 = ReadStr(ref reader);
             EnsureKey(prefixLen + keyUtf8.Length + 1);
             keyUtf8.CopyTo(_key.AsSpan(prefixLen));
-            WalkValue(ref reader, prefixLen + keyUtf8.Length, offset, depth, element: false);
+            WalkValue(ref reader, prefixLen + keyUtf8.Length, offset, depth, nesting, element: false);
         }
     }
 
@@ -691,19 +698,19 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
     /// reads a nil or an extension as the string <c>"&lt;null&gt;"</c> (<see cref="AddScalar"/>).
     /// A map resets it: its values are map values again, wherever the map sits.
     /// </param>
-    private void WalkValue(ref MessagePackReader reader, int flatLen, uint offset, int depth, bool element)
+    private void WalkValue(ref MessagePackReader reader, int flatLen, uint offset, int depth, int nesting, bool element)
     {
         switch (reader.NextMessagePackType)
         {
-            case MessagePackType.Map:
+            case MessagePackType.Map when nesting < LogEventSerializer.MaxValueNesting:
                 EnsureKey(flatLen + 1);
                 _key[flatLen] = (byte)ClefFields.PropertyPathSeparator;
-                WalkMap(ref reader, flatLen + 1, offset, depth + 1);
+                WalkMap(ref reader, flatLen + 1, offset, depth + 1, nesting + 1);
                 break;
 
-            case MessagePackType.Array:
+            case MessagePackType.Array when nesting < LogEventSerializer.MaxValueNesting:
                 int n = reader.ReadArrayHeader();
-                for (int i = 0; i < n; i++) WalkValue(ref reader, flatLen, offset, depth, element: true);
+                for (int i = 0; i < n; i++) WalkValue(ref reader, flatLen, offset, depth, nesting + 1, element: true);
                 break;
 
             default:
@@ -790,8 +797,9 @@ public sealed unsafe class SegmentIndexBuilder : ISegmentIndexSink
                 break;
 
             default:
-                // An extension. (The one code that is neither, 0xC1, is never valid msgpack: the
-                // skip throws on it, as the reader's does, and the row's walk ends there.)
+                // An extension, or a map or an array nested past what the reader reads: null to it. (The
+                // one code that is neither, 0xC1, is never valid msgpack: the skip throws on it, as the
+                // reader's does, and the row's walk ends there.)
                 reader.Skip();
                 if (element) AddString(offset, flatKey, NullElementText);
                 else         AddNil(offset, flatKey);

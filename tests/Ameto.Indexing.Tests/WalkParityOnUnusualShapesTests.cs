@@ -1,5 +1,6 @@
 using System.Buffers;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Indexing;
 using Ameto.Storage;
 using MessagePack;
@@ -7,7 +8,7 @@ using MessagePack;
 namespace Ameto.Indexing.Tests;
 
 /// <summary>
-/// The streaming property walk against the reference build, on the four shapes of value it used
+/// The streaming property walk against the reference build, on the five shapes of value it used
 /// to file otherwise than the scan reads them (and than the reference build, which reads the
 /// properties through <c>LogEventSerializer</c> as the scan does, files them):
 ///
@@ -18,7 +19,10 @@ namespace Ameto.Indexing.Tests;
 /// <c>LogEventSerializer.ReadArray</c> reads it (a nil map value stays a nil);</item>
 /// <item>an extension element of an array — <c>"&lt;null&gt;"</c> too; an extension map value
 /// is a nil, as <c>ReadDynamic</c> reads it;</item>
-/// <item>a binary value — the text <c>"System.Byte[]"</c>, what the scan's text predicates read.</item>
+/// <item>a binary value — the text <c>"System.Byte[]"</c>, what the scan's text predicates read;</item>
+/// <item>an array or a map nested past <c>LogEventSerializer.MaxValueNesting</c> — null to the reader, so a nil, or
+/// <c>"&lt;null&gt;"</c> as an element. Arrays add nothing to the flatten depth, so the walk went down as far as the
+/// payload did, and one event of 10 KB ended the process from inside a flush.</item>
 /// </list>
 ///
 /// <para>Byte-identical sections and the same presented-term count are the statement that the walk
@@ -99,10 +103,18 @@ public sealed class WalkParityOnUnusualShapesTests
         Assert.Equal(Of("binary"), index.Lookup(Flat("Ctx", "Bin"), "System.Byte[]"));
         Assert.Equal(Of("binary", "the-real-strings"), index.LookupTrigram("system.byte[]"));
 
+        // 5. An array nested as deep as the reader goes is read whole; one level more, and its innermost
+        // array is the null element the reader makes of it. What stands beside and after it is filed.
+        Assert.Equal(Of("arrays-to-the-limit"), index.Lookup("Deep", 7L));
+        Assert.Equal(Of("arrays-past-the-limit", "arrays-to-the-bottom", "arrays-and-maps"), index.Lookup("Deep", "<null>"));
+        Assert.Equal(Of("arrays-past-the-limit"), index.Lookup("Deep", "beside"));
+        Assert.Equal(Of("arrays-under-a-map"), index.Lookup(Flat("Ctx", "Deep"), "<null>"));
+        Assert.Equal(Of("arrays-to-the-limit", "arrays-past-the-limit", "arrays-to-the-bottom", "maps-to-the-bottom", "arrays-and-maps", "arrays-under-a-map"), index.Lookup("P", "after-deep"));
+
         // The texts are in the bloom and the trigram index, which is what the gates ask.
         Assert.True(index.Bloom.MightContain("<null>"));
         Assert.True(index.Bloom.MightContain("system.byte[]"));
-        Assert.Equal(Of("nil-elements", "ext-elements", "the-real-strings", "maps-in-an-array"), index.LookupTrigram("<null>"));
+        Assert.Equal(Of("nil-elements", "ext-elements", "the-real-strings", "maps-in-an-array", "arrays-past-the-limit", "arrays-to-the-bottom", "arrays-and-maps", "arrays-under-a-map"), index.LookupTrigram("<null>"));
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────
@@ -178,8 +190,44 @@ public sealed class WalkParityOnUnusualShapesTests
             w.WriteMapHeader(2); w.Write("a"); w.WriteNil(); w.Write("b"); w.WriteRaw(Ext8);
             w.WriteNil();
         }),
+        new("arrays-to-the-limit", 2, static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, LogEventSerializer.MaxValueNesting); w.Write(7); After(ref w); }),
+        new("arrays-past-the-limit", 2, static (ref MessagePackWriter w) =>
+        {
+            // The last array the reader opens holds a string and the one array too many.
+            w.Write("Deep"); Arrays(ref w, LogEventSerializer.MaxValueNesting - 1);
+            w.WriteArrayHeader(2); w.Write("beside"); w.WriteArrayHeader(1); w.Write("hidden");
+            After(ref w);
+        }),
+        // A level is a byte, and the payload of an event holds tens of thousands of them.
+        new("arrays-to-the-bottom", 2, static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, 60_000); w.Write("hidden"); After(ref w); }),
+        new("maps-to-the-bottom", 2, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Maps");
+            for (int i = 0; i < 20_000; i++) { w.WriteMapHeader(1); w.Write("m"); }
+            w.Write("hidden"); After(ref w);
+        }),
+        new("arrays-and-maps", 2, static (ref MessagePackWriter w) =>
+        {
+            // Within the flatten depth by its maps, past the reader's bound by its arrays.
+            w.Write("Deep"); Arrays(ref w, LogEventSerializer.MaxValueNesting); w.WriteMapHeader(1); w.Write("m"); w.Write("hidden");
+            After(ref w);
+        }),
+        // The map around the arrays is a level too.
+        new("arrays-under-a-map", 2, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Ctx"); w.WriteMapHeader(1); w.Write("Deep"); Arrays(ref w, LogEventSerializer.MaxValueNesting); w.Write("hidden");
+            After(ref w);
+        }),
         new("plain", 2, static (ref MessagePackWriter w) => { w.Write("P"); w.Write("other"); w.Write("Tags"); w.WriteArrayHeader(1); w.Write("b"); }),
     ];
+
+    /// <summary><paramref name="levels"/> arrays of one element, one in another; what is written next is inside the last.</summary>
+    private static void Arrays(ref MessagePackWriter w, int levels)
+    {
+        for (int i = 0; i < levels; i++) w.WriteArrayHeader(1);
+    }
+
+    private static void After(ref MessagePackWriter w) { w.Write("P"); w.Write("after-deep"); }
 
     /// <summary>Every row twice, in order, so the second pass meets every term as a repeat.</summary>
     private static HotTierSegment Tier(StringInternPool pool, Row[] rows)
