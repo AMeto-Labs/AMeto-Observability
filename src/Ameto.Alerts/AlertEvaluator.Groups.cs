@@ -1008,7 +1008,7 @@ public sealed partial class AlertEvaluator
         gs.Group.Id, gs.WrittenKey ?? gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
         gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated, gs.DefinitionHash,
-        Open: gs.State.Open, Missed: gs.State.Missed);
+        Open: gs.State.Open, Missed: gs.State.Missed, Reached: gs.State.Reached);
 
     /// <summary>
     /// An acknowledgement, or its withdrawal, of a rule's groups (<paramref name="change"/>, under
@@ -1184,7 +1184,7 @@ public sealed partial class AlertEvaluator
     private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
     {
         Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, Value = value, Note = note,
-        Open = gs.State.Open, Missed = gs.State.Missed,
+        Open = gs.State.Open, Missed = gs.State.Missed, Reached = gs.State.Reached,
     };
 
     /// <summary>The close of a group that ends as it stands, for <paramref name="note"/>, not for its value.</summary>

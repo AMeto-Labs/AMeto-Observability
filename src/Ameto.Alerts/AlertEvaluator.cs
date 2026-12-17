@@ -182,6 +182,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 Escalated   = itsIncident && row.Escalated,
                 Open        = row.Open ?? row.State == AlertState.Firing,
                 Missed      = row.Missed,
+                Reached     = row.Reached,
                 Unsaved     = carried,
             };
         }
@@ -249,7 +250,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     rg.ForgottenCloses[row.GroupId] = new AlertGroupNotice
                     {
                         Id = row.GroupId, Key = lastKey.Parts, Label = lastKey.Label, Value = row.LastValue, Note = ForgetNote(forgottenBy),
-                        Open = open, Missed = row.Missed, WasFiring = row.State == AlertState.Firing,
+                        Open = open, Missed = row.Missed, Reached = row.Reached, WasFiring = row.State == AlertState.Firing,
                     };
                 }
                 rg.Undeleted.Add(row.GroupId);
@@ -279,7 +280,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     // Kept with the row: an acknowledged group is not re-sent after a restart, and an
                     // escalated one is not escalated again by the first check (its FiringSince is kept too).
                     AckedAt = row.AckedAt, AckedBy = row.AckedBy, Escalated = row.Escalated,
-                    Open = open, Missed = row.Missed,
+                    Open = open, Missed = row.Missed, Reached = row.Reached,
                 },
                 LastSeen      = row.LastSeen,
                 PersistedSeen = row.LastSeen,
@@ -1117,7 +1118,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     {
         DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
         var row = new AlertStateRow(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated,
-            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated, st.Open, st.Missed);
+            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated, st.Open, st.Missed, st.Reached);
         _onStateRowTakenForTest?.Invoke(ruleId);
         if (!_persist.SaveState(row, out error))
         {
@@ -1149,8 +1150,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para><see cref="Dispatch"/> and <see cref="Audible"/> ask it of every notice a silence mutes, the
     /// rule's and each group's, and nothing else decides. To whom a close that goes through is sent: every
     /// receiver but those known to have been handed nothing of the incident
-    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>) — of the channels that take a
-    /// resolve at the rule's severity as it is then, with a silence or without.</para>
+    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>). Which of those the rule's
+    /// severity leaves is the dispatcher's, with a silence or without (<see cref="AlertDispatcher.PartsOf"/>).</para>
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
     /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
@@ -1200,7 +1201,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         var fired = new AlertFiredEvent
         {
             Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote,
-            Missed = muted ? st.Missed : null,
+            Missed = muted ? st.Missed : null, Reached = st.Reached,
         };
         _onDispatchForTest?.Invoke(fired);
         outbox.Add(fired);
@@ -2202,6 +2203,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         /// never changed: a notice holds it.
         /// </summary>
         public IReadOnlySet<string>? Missed;
+        /// <summary>
+        /// While <see cref="Open"/>: the receivers known to have been handed something of the incident, which
+        /// get its close whatever the rule's severity, or their channels' least one, is by then
+        /// (<see cref="AlertDispatcher.PartsOf"/>). Null when none is known: a row an earlier build wrote says
+        /// nothing of them, and the severity decides. One the rule has no longer is forgotten when another is
+        /// told, so the channels of an incident of months, changed over and over, leave no more receivers here
+        /// than the rule had at once. Replaced, never changed, as <see cref="Missed"/>.
+        /// </summary>
+        public IReadOnlySet<string>? Reached;
 
         /// <summary>Whether there is something to close: the state fires, or a receiver has its incident open.</summary>
         public bool ToClose => State == AlertState.Firing || Open;
@@ -2212,23 +2222,36 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (to.Handed.Count == 0) return false;
             if (!Open)
             {
-                Open   = true;
-                Missed = to.Missed.Count > 0 ? to.Missed : null;
+                Open    = true;
+                Missed  = to.Missed.Count > 0 ? to.Missed : null;
+                Reached = to.Handed;
                 return true;
             }
-            if (Missed is null || !Missed.Overlaps(to.Handed)) return false;
-            var left = new HashSet<string>(Missed, StringComparer.Ordinal);
-            left.ExceptWith(to.Handed);
-            Missed = left.Count > 0 ? left : null;
-            return true;
+            bool changed = false;
+            if (Missed is not null && Missed.Overlaps(to.Handed))
+            {
+                var left = new HashSet<string>(Missed, StringComparer.Ordinal);
+                left.ExceptWith(to.Handed);
+                Missed  = left.Count > 0 ? left : null;
+                changed = true;
+            }
+            if (Reached is null || !Reached.IsSupersetOf(to.Handed))
+            {
+                var all = new HashSet<string>(to.Handed, StringComparer.Ordinal);
+                if (Reached is not null) all.UnionWith(Reached.Where(to.Missed.Contains));   // those the rule still has
+                Reached = all;
+                changed = true;
+            }
+            return changed;
         }
 
         /// <summary>The incident's close went out. True when a receiver had it open.</summary>
         public bool Closed()
         {
             if (!Open) return false;
-            Open   = false;
-            Missed = null;
+            Open    = false;
+            Missed  = null;
+            Reached = null;
             return true;
         }
 
@@ -2239,8 +2262,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         public bool GoesOnFrom(AlertGroupNotice closed)
         {
             if (!closed.Open) return false;
-            Open   = true;
-            Missed = closed.Missed;
+            Open    = true;
+            Missed  = closed.Missed;
+            Reached = closed.Reached;
             return true;
         }
 
