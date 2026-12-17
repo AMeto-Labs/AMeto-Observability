@@ -183,6 +183,7 @@ public static class TraceQLParser
                 string key        = t.Text;
                 var (op, negated) = ParseOp();
                 var val           = ParseScalar();
+                if (negated is not null) RefuseBackspace(val);
                 return negated is { } neg && IsPattern(val)
                     ? new RegexPredicate(RegexTarget.Attribute, key, val.StringVal!, neg)
                     : BuildAttrPredicate(key, op, val);
@@ -237,6 +238,19 @@ public static class TraceQLParser
         /// </summary>
         private static bool IsPattern(in TraceQLValue v) =>
             !v.IsNumber && !v.IsIdent && v.StringVal is { } s && s.AsSpan().ContainsAny(RegexMetacharacters);
+
+        /// <summary>
+        /// <c>\b</c> IN QUOTES IS A BACKSPACE, not a word boundary: <c>=~ ".*\bpay\b.*"</c> would ask for a
+        /// name with two backspaces in it and find nothing, without a word. Every other escape of a regular
+        /// expression — <c>\d</c>, <c>\w</c>, <c>\.</c> — is no escape of a string, and refused by the lexer.
+        /// </summary>
+        private static void RefuseBackspace(in TraceQLValue v)
+        {
+            if (!v.IsNumber && !v.IsIdent && v.StringVal is { } s && s.Contains('\b'))
+                throw new TraceQLException(
+                    @"The value of =~ and !~ has a backspace in it, which is what \b spells in quotes: "
+                  + @"a word boundary is written \\b, or \b with the string in backticks");
+        }
 
         /// <summary>The characters a regular expression reads as more than themselves — whitespace and <c>#</c> only under <c>(?x)</c>, which needs a <c>(</c>.</summary>
         private static readonly System.Buffers.SearchValues<char> RegexMetacharacters =
@@ -308,6 +322,7 @@ public static class TraceQLParser
 
             if (lower == "nestedsetparent") return BuildRootPredicate(op, negated, val);
 
+            if (negated is not null) RefuseBackspace(val);
             if (negated is { } neg && IsPattern(val))
             {
                 return lower switch
@@ -343,7 +358,7 @@ public static class TraceQLParser
                     return BuildDurationPredicate(op, literal);
 
                 case "status":
-                    return new StatusPredicate(op, ParseStatus(literal));
+                    return new StatusPredicate(EqualityOf(lower, op), ParseStatus(literal));
 
                 case "service" or "service.name":
                     return new ServicePredicate(op, val.StringVal ?? val.Number.ToString());
@@ -352,8 +367,7 @@ public static class TraceQLParser
                     return new NamePredicate(op, val.StringVal ?? val.Number.ToString());
 
                 case "kind" or "span.kind":
-                    var kind = ParseKind(val.StringVal ?? val.Number.ToString());
-                    return new KindPredicate(op, kind);
+                    return new KindPredicate(EqualityOf("kind", op), ParseKind(literal));
 
                 default:
                     // Treat unknown intrinsic as attribute lookup — including `foo = nil`, which
@@ -441,15 +455,26 @@ public static class TraceQLParser
             _                => throw new TraceQLException($"'{s}' is not a status: a span's status is error, ok or unset"),
         };
 
+        /// <summary>The kind a word names, in any case; any other text is refused, as for a status: it was read as <c>unspecified</c>.</summary>
         private static SpanKind ParseKind(string s) => s.ToLowerInvariant() switch
         {
-            "server"   => SpanKind.Server,
-            "client"   => SpanKind.Client,
-            "producer" => SpanKind.Producer,
-            "consumer" => SpanKind.Consumer,
-            "internal" => SpanKind.Internal,
-            _          => SpanKind.Unspecified,
+            "server"      => SpanKind.Server,
+            "client"      => SpanKind.Client,
+            "producer"    => SpanKind.Producer,
+            "consumer"    => SpanKind.Consumer,
+            "internal"    => SpanKind.Internal,
+            "unspecified" => SpanKind.Unspecified,
+            _             => throw new TraceQLException(
+                $"'{s}' is not a span's kind: it is server, client, producer, consumer, internal or unspecified"),
         };
+
+        /// <summary>
+        /// The operator of a status or a kind, which are words with no order: only <c>=</c> and <c>!=</c>, as in
+        /// Tempo. <c>{ status &gt; error }</c> matched no span, and did not say that it could not.
+        /// </summary>
+        private static TraceQLOp EqualityOf(string field, TraceQLOp op) => op is TraceQLOp.Eq or TraceQLOp.Neq
+            ? op
+            : throw new TraceQLException($"A span's {field} has no order: compare it with = or !=");
     }
 }
 

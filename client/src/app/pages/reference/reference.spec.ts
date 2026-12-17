@@ -66,13 +66,15 @@ describe('the handbook on TraceQL', () => {
     expect(TRACEQL_TOKENS).not.toContain('http.status_code');
   });
 
-  // The lexer keeps a string's backslashes as written, where Tempo unquotes them as Go does; and a
+  // Strings are read as Tempo reads them, a backslash in quotes beginning an escape (#214); and a
   // query's matches are bounded all together, as each one is.
-  it('says backslashes are kept as written, unlike Tempo, and that a query\'s matches have 5 s in all', () => {
-    const patterns = words([...tracesSection().querySelectorAll('li')]
-      .find(li => words(li).startsWith('Regular expressions:'))!);
-    expect(patterns).toContain('Backslashes are kept as written: "a\\.b" is a literal dot, which Tempo writes "a\\\\.b"; '
-      + 'here \\\\ is two backslashes, in a pattern one literal backslash.');
+  it('says what a backslash is in quotes and in backticks, and that a query\'s matches have 5 s in all', () => {
+    const items = [...tracesSection().querySelectorAll('li')].map(words);
+    const item = (start: string) => items.find(text => text.startsWith(start));
+    expect(item('Strings:')).toContain('In quotes a backslash begins an escape, as in Tempo: '
+      + '\\" is a quote, \\\\ a backslash, \\n a line break.');
+    const patterns = item('Regular expressions:');
+    expect(patterns).toContain('Write a pattern with a backslash in backticks: `a\\.b` is a literal dot. In quotes it is "a\\\\.b"');
     expect(patterns).toContain("A match that runs longer than 250 ms on one value, or a query's matches longer than 5 s "
       + 'all together, ends the query with an error naming the pattern.');
   });

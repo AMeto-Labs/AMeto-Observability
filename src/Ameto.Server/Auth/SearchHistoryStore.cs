@@ -1,3 +1,6 @@
+using Ameto.Tracing.TraceQL;
+using Microsoft.Data.Sqlite;
+
 namespace Ameto.Server.Auth;
 
 /// <summary>The pinned + recent saved searches for one user.</summary>
@@ -35,9 +38,10 @@ internal sealed class SearchHistoryStore
         {
             // Preserve an existing row's pinned flag; only refresh recency.
             up.CommandText = """
-                INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at)
-                VALUES (@u, @s, @q, 0, @t)
-                ON CONFLICT(username, scope, query) DO UPDATE SET updated_at = excluded.updated_at
+                INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at, string_syntax)
+                VALUES (@u, @s, @q, 0, @t, 2)
+                ON CONFLICT(username, scope, query) DO UPDATE SET updated_at    = excluded.updated_at,
+                                                                  string_syntax = 2
                 """;
             up.Parameters.AddWithValue("@u", username);
             up.Parameters.AddWithValue("@s", scope);
@@ -69,10 +73,11 @@ internal sealed class SearchHistoryStore
         using var conn = _db.Open();
         using var cmd  = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at)
-            VALUES (@u, @s, @q, @p, @t)
-            ON CONFLICT(username, scope, query) DO UPDATE SET pinned     = excluded.pinned,
-                                                              updated_at = excluded.updated_at
+            INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at, string_syntax)
+            VALUES (@u, @s, @q, @p, @t, 2)
+            ON CONFLICT(username, scope, query) DO UPDATE SET pinned        = excluded.pinned,
+                                                              updated_at    = excluded.updated_at,
+                                                              string_syntax = 2
             """;
         cmd.Parameters.AddWithValue("@u", username);
         cmd.Parameters.AddWithValue("@s", scope);
@@ -119,12 +124,67 @@ internal sealed class SearchHistoryStore
     public SearchHistorySnapshot Get(string username, string scope)
     {
         using var conn = _db.Open();
+        if (scope == "traces") RewriteStringsBeforeEscapes(conn, username);
         var pinned = Query(conn, username, scope, pinned: 1, PinnedLimit);
         var recent = Query(conn, username, scope, pinned: 0, RecentLimit);
         return new SearchHistorySnapshot(pinned, recent);
     }
 
-    private static List<string> Query(Microsoft.Data.Sqlite.SqliteConnection conn, string username, string scope, int pinned, int limit)
+    /// <summary>
+    /// The caller's trace entries written before TraceQL's strings had escapes (#214), in words that ask the
+    /// same now. WRITTEN BACK, not only shown: an entry's text is its key, by which the page pins and deletes
+    /// it. Two entries that come to the same text are one, pinned if either was and as recent as the later.
+    /// Once per entry: a read that finds none is one look at the caller's own rows.
+    /// </summary>
+    private static void RewriteStringsBeforeEscapes(SqliteConnection conn, string username)
+    {
+        if (Before(conn, null, username).Count == 0) return;
+
+        using var tx = conn.BeginTransaction();
+        var entries = Before(conn, tx, username);   // again, with the write lock held: another request may have been first
+        var changed = new List<(string Query, long Pinned, string At)>();
+        foreach (var e in entries)
+        {
+            string now = TraceQLString.FromBeforeEscapes(e.Query);
+            if (now == e.Query) continue;
+            changed.Add((now, e.Pinned, e.At));
+            Run(conn, tx, "DELETE FROM search_history_v2 WHERE username = @u AND scope = 'traces' AND query = @q",
+                ("@u", username), ("@q", e.Query));
+        }
+        Run(conn, tx, "UPDATE search_history_v2 SET string_syntax = 2 WHERE username = @u AND scope = 'traces' AND string_syntax = 1",
+            ("@u", username));
+        foreach (var e in changed)
+            Run(conn, tx, """
+                INSERT INTO search_history_v2 (username, scope, query, pinned, updated_at, string_syntax)
+                VALUES (@u, 'traces', @q, @p, @t, 2)
+                ON CONFLICT(username, scope, query) DO UPDATE SET pinned     = MAX(pinned, excluded.pinned),
+                                                                  updated_at = MAX(updated_at, excluded.updated_at)
+                """, ("@u", username), ("@q", e.Query), ("@p", e.Pinned), ("@t", e.At));
+        tx.Commit();
+    }
+
+    private static List<(string Query, long Pinned, string At)> Before(SqliteConnection conn, SqliteTransaction? tx, string username)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT query, pinned, updated_at FROM search_history_v2 WHERE username = @u AND scope = 'traces' AND string_syntax = 1";
+        cmd.Parameters.AddWithValue("@u", username);
+        using var r = cmd.ExecuteReader();
+        var list = new List<(string, long, string)>();
+        while (r.Read()) list.Add((r.GetString(0), r.GetInt64(1), r.GetString(2)));
+        return list;
+    }
+
+    private static void Run(SqliteConnection conn, SqliteTransaction tx, string sql, params ReadOnlySpan<(string Name, object Value)> parameters)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (name, value) in parameters) cmd.Parameters.AddWithValue(name, value);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static List<string> Query(SqliteConnection conn, string username, string scope, int pinned, int limit)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
