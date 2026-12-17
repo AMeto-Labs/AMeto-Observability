@@ -681,15 +681,39 @@ public sealed class FilterEvaluatorTests
     }
 
     [Fact]
-    public void NaN_equals_nothing_and_differs_from_nothing()
+    public void NaN_equals_the_text_that_names_it_and_compares_with_no_number()
     {
         foreach (var ev in BothRoads("X", double.NaN))
         {
-            Assert.False(Eval("X = 'NaN'", ev));
+            Assert.True(Eval("X = 'NaN'", ev));      // what the event's JSON shows, and "filter by this value" asks for
             Assert.False(Eval("X <> 'NaN'", ev));
+            Assert.True(Eval("X in ['NaN']", ev));
+            Assert.False(Eval("X = 0", ev));
             Assert.False(Eval("X <> 0", ev));
-            Assert.True(Eval("X in ['NaN']", ev));   // `in` compares text
+            Assert.False(Eval("X <> '5'", ev));
+            Assert.False(Eval("X = X", ev));         // two properties compare by their numbers
+            Assert.False(Eval("X >= 'NaN' and X <= 'NaN' and X <> 'NaN'", ev));
         }
+        foreach (object number in new object[] { 5L, 5.5, double.PositiveInfinity })
+            foreach (var ev in BothRoads("X", number))
+            {
+                Assert.False(Eval("X = 'NaN'", ev));
+                Assert.True(Eval("X <> 'NaN'", ev)); // "exclude this value" leaves every other event
+                Assert.False(Eval("X < 'NaN' or X > 'NaN'", ev));
+            }
+    }
+
+    /// <summary>An infinity is a number, and the text an event's JSON has for it reads as that number.</summary>
+    [Fact]
+    public void An_infinity_equals_the_text_that_names_it()
+    {
+        foreach (var ev in BothRoads("X", double.NegativeInfinity))
+        {
+            Assert.True(Eval("X = '-Infinity'", ev));
+            Assert.False(Eval("X <> '-Infinity'", ev));
+            Assert.False(Eval("X = 'Infinity'", ev));
+        }
+        foreach (var ev in BothRoads("X", 5L)) Assert.True(Eval("X <> '-Infinity'", ev));
     }
 
     [Fact]
