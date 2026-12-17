@@ -12,6 +12,13 @@ export interface TraceRowDto {
   startTimeUnixNano: number;
   durationNanos:     number;
   spanCount:         number;
+  /**
+   * False: the list read no root span of this trace, so its name and its duration are not known —
+   * `name` is empty and `durationNanos` 0 for want of one. Only ever compare with `false`: a TraceQL
+   * row of a trace whose root did not match is `null`, its duration that of the span it is of, and
+   * a server older than the field sends none.
+   */
+  hasRoot?:          boolean | null;
 }
 
 /** All spans within a single trace (returned by GET /api/traces/{traceId}). */
@@ -27,6 +34,11 @@ export interface SpanDto {
   startTimeUnixNano: number;
   durationNanos:     number;
   attributes:        Record<string, string>;
+}
+
+/** The trace's root span, the one with no parent, or undefined when it is not among `spans`. */
+export function rootSpanOf(spans: readonly SpanDto[]): SpanDto | undefined {
+  return spans.find(s => !s.parentSpanId || /^0+$/.test(s.parentSpanId));
 }
 
 export interface TraceQueryRequest {
