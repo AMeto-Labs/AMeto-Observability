@@ -222,6 +222,36 @@ public sealed partial class AlertSmartRuleTests
     }
 
     /// <summary>
+    /// The same edit of a rule whose incident was muted whole: the group the check takes again, pending
+    /// or firing, goes on from an incident no receiver has open, so neither has it. Back to normal under
+    /// the silence it sends nothing, and after a restart too.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_group_that_goes_on_from_an_incident_muted_whole_sends_nothing_under_the_silence(bool pending, bool restart)
+    {
+        string id = IdBefore("payments");
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("goes-on-muted", 3));
+        Mute(rule, "rule");
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));   // fires: muted
+        Save(SplitRule("goes-on-muted", 3, b => { b.Filter = null; if (pending) b.For = TimeSpan.FromMinutes(25); }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal((pending ? AlertState.Pending : AlertState.Firing, false), (RowOf(rule, id)!.State, RowOf(rule, id)!.Open));
+
+        var ev = restart ? Restart() : _evaluator;
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(7));   // the errors are over
+
+        Assert.Empty(Heard());
+        Assert.NotEqual(true, RowOf(rule, id)?.Open);
+        var resolves = ev.GetHistory().Where(h => h.RuleId == rule.Id && h.State == AlertState.Ok).OrderBy(h => h.At).Select(h => h.Note);
+        Assert.Equal(pending ? ["rule changed"] : ["rule changed", null], resolves);
+    }
+
+    /// <summary>
     /// A rule deleted while the server was down, a group of it pending with an incident open: its
     /// channels are not known, so nothing is sent, and the log counts the incident.
     /// </summary>
