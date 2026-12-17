@@ -95,9 +95,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     // host shutdown (see DisposeAsync).
     private int _disposed;
 
-    /// <summary>Completed when the first DisposeAsync has finished; every later caller awaits it.</summary>
-    private readonly TaskCompletionSource _disposeCompleted =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>The one teardown; every later DisposeAsync waits for it.</summary>
+    private readonly SharedTeardown _teardown = new();
 
     /// <summary>
     /// 1 once the host has begun stopping (<see cref="StopEvaluating"/>) or this evaluator is being
@@ -2121,7 +2120,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         _                              => false,
     };
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         // Idempotent: AlertsHostedService disposes this from both StopAsync and
         // its own DisposeAsync, and the DI container disposes the singleton too.
@@ -2130,28 +2129,38 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // The later callers WAIT for the first rather than returning on the exchange. Returning
         // let a second stopper (app.Run()'s chain beside the host's own, say) walk on to the
         // engines' teardown while the first was still awaiting a cycle in flight here.
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        return _teardown.Run(ref _disposed, DisposeCoreAsync);
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private async Task DisposeCoreAsync()
+    {
+        StopEvaluating();
+
+        // The wait does not throw for how the loop ended. What it can throw is its own setup running out of memory, and
+        // a check is then still reading the stores the host tears down next: it is polled for instead.
+        Exception? notSetUp = null;
+        try { await _loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception ex) { notSetUp = ex; }
+        if (notSetUp is not null)
         {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
+            SharedTeardown.Poll(_loop);
+            try { _logger.LogError(notSetUp, "Shutdown could not set up its wait for the alert evaluation loop; the loop has ended since, and the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
 
-        try
+        if (_loop.Exception?.InnerException is { } fault)
         {
-            StopEvaluating();
-            try { await _loop.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                // A loop that had ended in a fault before shutdown: said, and the teardown goes on —
-                // it used to rethrow out of here and skip the source's disposal (#137).
-                try { _logger.LogError(ex, "The alert evaluation loop had failed before shutdown — the teardown goes on"); }
-                catch (Exception) { /* the line is lost; the teardown is not */ }
-            }
-            _cts.Dispose();
-            await DrainSendsAsync().ConfigureAwait(false);
+            // A loop that had ended in a fault before shutdown: said, and the teardown goes on —
+            // it used to rethrow out of here and skip the source's disposal (#137).
+            try { _logger.LogError(fault, "The alert evaluation loop had failed before shutdown — the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
-        finally { _disposeCompleted.TrySetResult(); }
+        _cts.Dispose();
+
+        Task drain = DrainSendsAsync();   // has a limit of its own
+        try { await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { SharedTeardown.Poll(drain); }
     }
 
     /// <summary>

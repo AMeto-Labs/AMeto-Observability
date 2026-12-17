@@ -13,7 +13,7 @@ namespace Ameto.Storage.Tests;
 
 /// <summary>
 /// A TEARDOWN WHOSE WAIT CANNOT BE SET UP — out of memory at an await of it (<see cref="OwnerAsync"/>'s remarks) — in the
-/// three stores beside the log store, which #178 closed first. Each had <see cref="IAsyncDisposable.DisposeAsync"/> as an
+/// three stores beside the log store, which #178 closed first. (The alert evaluator is the fourth: AlertShutdownTests.) Each had <see cref="IAsyncDisposable.DisposeAsync"/> as an
 /// async method with a finally around its own awaits: the finally was skipped, and every later caller waited for good.
 /// And each went on, or ended, while what it waited for was still at work in what it was about to free.
 ///

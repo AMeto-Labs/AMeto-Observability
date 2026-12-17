@@ -174,6 +174,63 @@ public sealed class AlertShutdownTests
         rig.AssertStillFiring();
     }
 
+    /// <summary>
+    /// A CHECK IS STILL READING A STORE WHEN THE STOP CANNOT SET UP ITS WAIT FOR THE LOOP — out of memory at that await
+    /// (<see cref="Ameto.Core.OwnerAsync"/>'s remarks). No disposal returns before the check has ended, as the host tears
+    /// the stores down next; and both return then: the second waited for good when DisposeAsync was an async method.
+    /// The seam fails every await of the teardown and nothing else. The clocks only bound a hang.
+    /// </summary>
+    [Fact]
+    public async Task A_stop_that_cannot_set_up_its_wait_does_not_leave_a_check_still_reading()
+    {
+        var guard = TimeSpan.FromSeconds(30);
+        AlertEvaluator.EvalIntervalForTest.Value = TimeSpan.FromMilliseconds(250);   // the loop's own check is the one held
+        EvaluatorRig started;
+        try { started = await EvaluatorRig.StartAsync(); }
+        finally { AlertEvaluator.EvalIntervalForTest.Value = null; }
+        await using var rig = started;
+
+        var reading     = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var letGo = new ManualResetEventSlim(false);
+        rig.Stats.OnRead = () =>
+        {
+            reading.TrySetResult();
+            letGo.Wait(guard);
+        };
+
+        int failed = 0;
+        bool Fails(Type stateMachine)
+        {
+            if (stateMachine.DeclaringType != typeof(AlertEvaluator) || !stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)) return false;
+            Interlocked.Increment(ref failed);
+            return true;
+        }
+
+        Task first, second;
+        bool leftTheCheck;
+        try
+        {
+            await reading.Task.WaitAsync(guard);
+            // On a thread of its own: the poll that stands in for the wait is made on the caller's.
+            first = Task.Run(() =>
+            {
+                Ameto.Core.OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+                Ameto.Core.OwnerAsync.LaterSuspensionFailsForTest.Value = (t, _) => Fails(t);
+                return rig.Evaluator.DisposeAsync().AsTask();
+            });
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref failed) > 0, guard), "setup: the wait for the loop was not failed");
+            second       = rig.Evaluator.DisposeAsync().AsTask();
+            leftTheCheck = first.Wait(200) || second.IsCompleted;   // a pause that can only give a stop that does not wait the time to return
+        }
+        finally { letGo.Set(); }
+
+        await first.WaitAsync(guard);
+        await second.WaitAsync(guard);
+        Assert.False(leftTheCheck, "a disposal returned while a check was still reading the span store");
+        Assert.True(rig.Evaluator.LoopEndedForTest);
+        rig.AssertStillFiring();
+    }
+
     private static AlertState StateOf(AlertEvaluator evaluator, string ruleId) =>
         evaluator.GetStates().Single(s => s.RuleId == ruleId).State;
 
