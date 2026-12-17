@@ -185,7 +185,7 @@ Ingest a batch of log events.
 | `@m` | string | Ingest-only fallback for `@mt`. Never re-emitted by the server. |
 | `@x` | string or object | Exception. String is auto-wrapped; or `{type, msg?, stk?, inner?}` recursive up to depth 3. |
 | `@service` | string | The service the event came from. `service.name` is accepted too (what the Serilog sink and older clients send); with both present, `@service` wins whatever the order, and an empty or nil `@service` counts as absent, so a `service.name` beside it still applies. Either way it is stored as the event's `@service` header field, never as a property. A value longer than 1 KiB (1 024 bytes of UTF-8) is cut to its first 1 KiB, at a whole character, before it is stored: a service is an identifier, and it is logged and indexed with every event of its batch. A value that is not a string (a number, a map, an array) under either key is a malformed element: the batch is answered `400` with `failedAtElement` pointing at it, and the elements before it are already ingested (see below). Before `@service` was a header key, a non-string `@service` went through as an ordinary property; a non-string `service.name` was already refused. One name is the server's own: `ameto-mcp`, the service its [record of AI calls](MCP.md#the-record-of-calls) is written under. An event that claims it, in any letter case, is stored under `ingested:ameto-mcp` instead. |
-| *(any)* | any | Structured properties. |
+| *(any)* | any | Structured properties. Maps and arrays nested more than 64 deep are stored but not read: see `GET /api/events`. |
 
 **Response `200 OK`:**
 ```json
@@ -330,6 +330,8 @@ Event JSON:
 ```
 
 `@x`, `@tr`, `@sp` and `@service` are present only when the event has them. **Changed in this release:** the service is sent as `@service`; it used to be sent as `service.name`, in the same place. An OTLP event no longer repeats it as `props["service.name"]` either — events stored before the change still carry that property.
+
+**Property values JSON cannot hold.** A property that is NaN or ±Infinity is answered as the string `"NaN"`, `"Infinity"` or `"-Infinity"`. (One such event used to end the list it was on with a `query-error`.) Maps and arrays are read 64 deep: one nested further is answered as `null`, and as `"<null>"` inside an array, and filters see it the same way. The event is stored as it was sent.
 
 ### `GET /api/events/live` (SSE live tail)
 
