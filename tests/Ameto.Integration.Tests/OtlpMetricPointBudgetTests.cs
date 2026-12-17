@@ -138,6 +138,33 @@ public sealed class OtlpMetricPointBudgetTests : IClassFixture<OtlpMetricPointBu
         Assert.Equal(4, OtlpMetricPointBudget.CountJson(json));
     }
 
+    /// <summary>
+    /// #138 item 5: an escape no text has — half a surrogate pair — throws out of the weigher where a name is compared
+    /// to one it looks for, and is a 400. It would be one without the weigher too: the deserializer, which binds every
+    /// name and reads every string the model has, stops at each place the weigher does, and at more.
+    /// </summary>
+    [Theory]
+    [InlineData("{\"LONE\":1,\"resourceMetrics\":[]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"LONE\":1}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"resource\":{\"LONE\":1}}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"LONE\":1}]}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"LONE\":1}]}]}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"gauge\":{\"LONE\":1}}]}]}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"histogram\":{\"dataPoints\":[{\"LONE\":1}]}}]}]}]}", true)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"gauge\":{\"dataPoints\":[{\"LONE\":1}]}}]}]}]}", false)]
+    [InlineData("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"LONE\"}]}]}]}", false)]
+    public async Task A_lone_surrogate_the_weigher_stops_at_stops_the_deserializer_too(string body, bool weigherStops)
+    {
+        byte[] json = Encoding.UTF8.GetBytes(body.Replace("LONE", "\\ud800 not one of its names"));
+
+        Exception? weighed = Record.Exception(() => { OtlpMetricPointBudget.WeighJson(json); });
+        Assert.Equal(weigherStops, weighed is not null);                        // setup: which of the two it is
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<Ameto.Otel.Models.ExportMetricsServiceRequest>(
+            json, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, AllowTrailingCommas = true }));
+        using var refused = await PostAsync(json, protobuf: false);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+    }
+
     // ── Resource labels (#132) ────────────────────────────────────────────────
 
     /// <summary>

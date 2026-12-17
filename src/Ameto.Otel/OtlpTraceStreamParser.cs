@@ -22,9 +22,11 @@ namespace Ameto.Otel;
 /// rules (missing/invalid ids; outbound CLIENT spans targeting Ameto's own endpoints), and
 /// the same duplicate-<c>service.name</c> rule as the protobuf parser (first string wins).
 ///
-/// Assumes standard OTLP document order (<c>resource</c> precedes <c>scopeSpans</c>;
-/// a KeyValue's <c>key</c> precedes its <c>value</c>) — true for conformant exporters.
-/// Out-of-order input degrades gracefully (missing service name), never corrupts.
+/// Reads the standard OTLP document order in one pass (<c>resource</c> precedes <c>scopeSpans</c>;
+/// a KeyValue's <c>key</c> precedes its <c>value</c>) — true for conformant exporters. The order of an
+/// object's members means nothing in JSON, so what comes the other way round is looked for ahead, on a
+/// copy of the reader (#138), as the log parser looks: a <c>resource</c> after the block's scopes, once
+/// per block, and a <c>key</c> after its value, once per pair (<see cref="OtlpJsonKeyOrder"/>).
 /// </summary>
 public static class OtlpTraceStreamParser
 {
@@ -269,6 +271,9 @@ public static class OtlpTraceStreamParser
         st.ServiceIdx = ServiceNotInterned;
         int resCount  = 0;
         resBuf.ResetWrittenCount();
+        bool resourceSeen      = false;
+        bool resourceReadAhead = false;   // the first "resource" was read ahead of the scopes: the real reader skips it
+        bool lookedAhead       = false;   // ONCE PER BLOCK: a look-ahead walks the rest of it (see the log parser's)
 
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
@@ -276,19 +281,29 @@ public static class OtlpTraceStreamParser
 
             if (JsonStringText.NameIs(ref reader, "resource"u8))
             {
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                if (resourceReadAhead)
                 {
-                    int svcLen = ReadResourceAttributes(ref reader, resBuf, ref resCount);
-                    if (svcLen >= 0)
-                    {
-                        st.Service    = _tSvcBlock.AsSpan(0, svcLen);
-                        st.ServiceIdx = ServiceNotInterned;
-                    }
+                    resourceReadAhead = false;   // a further one still adds to it, for the scopes after it
+                    reader.Skip();
+                }
+                else if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                {
+                    ReadResource(ref reader, resBuf, ref resCount, ref st);
+                    resourceSeen = true;
                 }
                 else reader.Skip();
             }
             else if (JsonStringText.NameIs(ref reader, "scopeSpans"u8))
             {
+                // A RESOURCE AFTER THE SCOPES (#138). A span is assembled and handed over as it is read, with the
+                // resource attributes read by then: a block whose "resource" came last stored its spans under the
+                // service "unknown" and without the resource's attributes. Looked for ahead, as the log parser does.
+                if (!resourceSeen && !lookedAhead)
+                {
+                    lookedAhead  = true;
+                    resourceSeen = resourceReadAhead = TryReadResourceAhead(reader, resBuf, ref resCount, ref st);
+                }
+
                 if (reader.Read() && reader.TokenType == JsonTokenType.StartArray)
                 {
                     while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
@@ -301,6 +316,43 @@ public static class OtlpTraceStreamParser
                 reader.Skip();
             }
         }
+    }
+
+    /// <summary>
+    /// A block's <c>resource</c> object, the reader on its <c>StartObject</c>: its attributes into
+    /// <paramref name="resBuf"/>, its <c>service.name</c> into the batch's state.
+    /// </summary>
+    private static void ReadResource(ref Utf8JsonReader reader, ArrayBufferWriter<byte> resBuf, ref int resCount, ref BatchState st)
+    {
+        int svcLen = ReadResourceAttributes(ref reader, resBuf, ref resCount);
+        if (svcLen < 0) return;
+        st.Service    = _tSvcBlock.AsSpan(0, svcLen);
+        st.ServiceIdx = ServiceNotInterned;
+    }
+
+    /// <summary>Test hook: look-aheads for a resource run on this thread — one per block at most, whatever the block holds.</summary>
+    [ThreadStatic] internal static int ResourceLookAheadsForTest;
+
+    /// <summary>
+    /// Looks past the <c>scopeSpans</c> property <paramref name="peek"/> stands on for a <c>resource</c> among the
+    /// block's remaining properties, and reads the first one. <paramref name="peek"/> is a COPY of the reader — a struct
+    /// over the whole body — so nothing of this moves the caller's; true when a resource was read. Run once per block
+    /// (the caller's <c>lookedAhead</c>): a block of N <c>scopeSpans</c> keys and no resource, looked past at each, is
+    /// N²/2 — some forty minutes of one core for 8 MiB of them, on the log road, before it was held to once.
+    /// </summary>
+    private static bool TryReadResourceAhead(Utf8JsonReader peek, ArrayBufferWriter<byte> resBuf, ref int resCount, ref BatchState st)
+    {
+        ResourceLookAheadsForTest++;
+        peek.Skip();   // the scopeSpans value: the spans are the real reader's to assemble
+        while (peek.Read() && peek.TokenType != JsonTokenType.EndObject)
+        {
+            if (peek.TokenType != JsonTokenType.PropertyName) { peek.Skip(); continue; }
+            if (!JsonStringText.NameIs(ref peek, "resource"u8)) { peek.Skip(); continue; }
+            if (!peek.Read() || peek.TokenType != JsonTokenType.StartObject) { peek.Skip(); return false; }
+            ReadResource(ref peek, resBuf, ref resCount, ref st);
+            return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -351,7 +403,7 @@ public static class OtlpTraceStreamParser
                 while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                 {
                     if (reader.TokenType != JsonTokenType.StartObject) { reader.Skip(); continue; }
-                    bool isService = false, wroteKey = false, wroteValue = false;
+                    bool isService = false, wroteKey = false, wroteValue = false, keyless = false;
                     // Held per ENTRY (its length in _tSvcEntry), adopted into _tSvcBlock once the entry closes: the
                     // first STRING-valued service.name in the list wins, as OtlpTraceMapper's
                     // ExtractServiceName and OtlpTraceProtoParser do. Within one entry the last
@@ -364,19 +416,18 @@ public static class OtlpTraceStreamParser
                         if (JsonStringText.NameIs(ref reader, "key"u8))
                         {
                             reader.Read();
-                            if (reader.TokenType != JsonTokenType.String) continue;
-                            if (JsonStringText.NameIs(ref reader, "service.name"u8))
-                            {
-                                isService = true;
-                            }
-                            else
-                            {
-                                WriteJsonStringToMsgpack(ref reader, ref w);
-                                wroteKey = true;
-                            }
+                            if (reader.TokenType != JsonTokenType.String || isService || wroteKey) { reader.Skip(); continue; }   // one key a pair
+                            isService = !WriteResourceKey(ref reader, ref w);
+                            wroteKey  = !isService;
                         }
                         else if (JsonStringText.NameIs(ref reader, "value"u8))
                         {
+                            if (!isService && !wroteKey && !keyless)
+                            {
+                                // Its key after it (#138), asked for once: no later value has one after it either.
+                                keyless  = !TryWriteResourceKeyPastValue(in reader, ref w, out isService);
+                                wroteKey = !keyless && !isService;
+                            }
                             if (isService)
                             {
                                 if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
@@ -395,7 +446,7 @@ public static class OtlpTraceStreamParser
                                 }
                                 else reader.Skip();
                             }
-                            else if (wroteKey)
+                            else if (wroteKey && !wroteValue)
                             {
                                 if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
                                     WriteAnyValue(ref reader, ref w, SpanKeyKind.Plain, ref none);
@@ -421,6 +472,28 @@ public static class OtlpTraceStreamParser
         }
         w.Flush();
         return service;
+    }
+
+    /// <summary>The resource attribute key the reader is on, written — or, <c>service.name</c>, not written, and false.</summary>
+    private static bool WriteResourceKey(ref Utf8JsonReader reader, ref MessagePackWriter w)
+    {
+        if (JsonStringText.NameIs(ref reader, "service.name"u8)) return false;
+        WriteJsonStringToMsgpack(ref reader, ref w);
+        return true;
+    }
+
+    /// <summary>
+    /// The key of the pair whose <c>value</c> property the reader is on, when it comes after that value: as
+    /// <see cref="WriteResourceKey"/> has it; false when the pair has none. The reader does not move.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool TryWriteResourceKeyPastValue(in Utf8JsonReader reader, ref MessagePackWriter w, out bool isService)
+    {
+        isService = false;
+        var peek  = reader;
+        if (!OtlpJsonKeyOrder.ToKeyPastValue(ref peek)) return false;
+        isService = !WriteResourceKey(ref peek, ref w);
+        return true;
     }
 
     // ── scopeSpans[] element ───────────────────────────────────────────────────
@@ -558,6 +631,8 @@ public static class OtlpTraceStreamParser
     /// Writes one <c>{ "key": …, "value": { AnyValue } }</c> pair as msgpack key + value,
     /// capturing the promoted HTTP status code and the "targets Ameto's own endpoints"
     /// URL check along the way (both old and new semconv key names, like the DOM mapper).
+    /// One pair: a second <c>key</c> or <c>value</c> in the same KeyValue (not OTLP) is skipped — written,
+    /// it left a map whose count no longer matched it.
     /// </summary>
     private static bool WriteSpanKeyValue(
         ref Utf8JsonReader reader, ref MessagePackWriter w,
@@ -565,7 +640,7 @@ public static class OtlpTraceStreamParser
     {
         if (reader.TokenType != JsonTokenType.StartObject) { reader.Skip(); return false; }
 
-        bool wroteKey = false, wroteValue = false;
+        bool wroteKey = false, wroteValue = false, keyless = false;
         var  keyKind  = SpanKeyKind.Plain;
 
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -575,23 +650,22 @@ public static class OtlpTraceStreamParser
             if (JsonStringText.NameIs(ref reader, "key"u8))
             {
                 reader.Read();
-                if (reader.TokenType == JsonTokenType.String)
+                if (reader.TokenType == JsonTokenType.String && !wroteKey)
                 {
-                    // THE SHARED LIST, over the reader's own UTF-8 bytes. An escaped key
-                    // (http.url) is unescaped into a stack buffer first, because
-                    // ValueTextEquals — which this replaces — did compare the unescaped form and
-                    // dropping that would quietly stop promoting such a key.
-                    keyKind = reader.ValueIsEscaped
-                        ? KindOfEscapedKey(ref reader)
-                        : SpanPromotion.KindOf(reader.ValueSpan);
-                    WriteJsonStringToMsgpack(ref reader, ref w);
+                    keyKind  = WriteSpanKey(ref reader, ref w);
                     wroteKey = true;
                 }
                 else reader.Skip();
             }
             else if (JsonStringText.NameIs(ref reader, "value"u8))
             {
-                if (!wroteKey) { reader.Skip(); continue; } // value before key (non-standard) — skip
+                if (wroteValue || keyless) { reader.Skip(); continue; }   // a second value, or one with no key
+                if (!wroteKey)
+                {
+                    wroteKey = TryWriteSpanKeyPastValue(in reader, ref w, out keyKind);
+                    keyless  = !wroteKey;   // asked once: no later value has a key after it either
+                    if (keyless) { reader.Skip(); continue; }
+                }
                 if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
                     WriteAnyValue(ref reader, ref w, keyKind, ref promo, depth);
                 else
@@ -603,6 +677,36 @@ public static class OtlpTraceStreamParser
 
         if (wroteKey && !wroteValue) w.WriteNil();
         return wroteKey;
+    }
+
+    /// <summary>The span attribute key the reader is on, written; returns what it promotes.</summary>
+    private static SpanKeyKind WriteSpanKey(ref Utf8JsonReader reader, ref MessagePackWriter w)
+    {
+        // THE SHARED LIST, over the reader's own UTF-8 bytes. An escaped key
+        // (http.url) is unescaped into a stack buffer first, because
+        // ValueTextEquals — which this replaces — did compare the unescaped form and
+        // dropping that would quietly stop promoting such a key.
+        var kind = reader.ValueIsEscaped
+            ? KindOfEscapedKey(ref reader)
+            : SpanPromotion.KindOf(reader.ValueSpan);
+        WriteJsonStringToMsgpack(ref reader, ref w);
+        return kind;
+    }
+
+    /// <summary>
+    /// The key of the pair whose <c>value</c> property the reader is on, when it comes after that value: written, and
+    /// what it promotes; false when the pair has none. The reader does not move, and reads the value next. The copy that
+    /// does is made HERE, in a frame of its own: a parameter by value is the caller's to copy, and the caller is every
+    /// attribute, at every level.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool TryWriteSpanKeyPastValue(in Utf8JsonReader reader, ref MessagePackWriter w, out SpanKeyKind keyKind)
+    {
+        keyKind  = SpanKeyKind.Plain;
+        var peek = reader;
+        if (!OtlpJsonKeyOrder.ToKeyPastValue(ref peek)) return false;
+        keyKind = WriteSpanKey(ref peek, ref w);
+        return true;
     }
 
     // ── AnyValue → msgpack (with promotion capture) ────────────────────────────
