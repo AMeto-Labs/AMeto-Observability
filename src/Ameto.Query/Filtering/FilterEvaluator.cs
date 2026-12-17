@@ -1376,9 +1376,10 @@ public static class FilterEvaluator
             else if (e is string s && DateTimeOffset.TryParse(s, out var parsed)) ticks = parsed.UtcTicks;
             else return false;
 
-            var utc = new DateTimeOffset(ticks, TimeSpan.Zero);
-            var withOffset = node.OffsetHours is int h ? utc.ToOffset(TimeSpan.FromHours(h)) : utc;
-            return Compare(withOffset.ToString("O"), node.Value, node.Op);
+            if (ticks < DateTimeOffset.MinValue.Ticks || ticks > DateTimeOffset.MaxValue.Ticks) return false;
+            var instant = new DateTimeOffset(ticks, TimeSpan.Zero);
+            if (node.OffsetHours is int h && !TryShift(ref instant, h)) return false;
+            return Compare(instant.ToString("O"), node.Value, node.Op);
         });
     }
 
@@ -1388,7 +1389,7 @@ public static class FilterEvaluator
         return MatchAny(val, e =>
         {
             if (!TryGetInstant(e, out var dt)) return false;
-            if (node.OffsetHours is int h) dt = dt.ToOffset(TimeSpan.FromHours(h));
+            if (node.OffsetHours is int h && !TryShift(ref dt, h)) return false;
 
             int part = node.Part.ToLowerInvariant() switch
             {
@@ -1411,8 +1412,7 @@ public static class FilterEvaluator
         object? val = GetValue(ev, node.Property);
         return MatchAny(val, e =>
         {
-            if (!TryGetInstant(e, out var dt)) return false;
-            var local = dt.ToOffset(TimeSpan.FromHours(node.OffsetHours));
+            if (!TryGetInstant(e, out var local) || !TryShift(ref local, node.OffsetHours)) return false;
             return Compare(local.TimeOfDay.Ticks, node.Value, node.Op);
         });
     }
@@ -1787,7 +1787,8 @@ public static class FilterEvaluator
             if (e is not string s) return false;
             try
             {
-                var doc = XDocument.Parse(s);
+                using var reader = new DepthBoundXmlReader(s);
+                var doc = XDocument.Load(reader);
                 var result = doc.XPathEvaluate(node.XPath);
                 object? extracted = result switch
                 {
@@ -1884,6 +1885,20 @@ public static class FilterEvaluator
             sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal => "number",
             _ => "undefined",
         };
+    }
+
+    /// <summary>
+    /// An instant as a clock <paramref name="hours"/> from UTC has it; false where that clock is past the calendar's first
+    /// day or its last, which is one event's value and no reason to end a search. An offset no clock has (past 14 hours)
+    /// is the filter's mistake, and throws as it did.
+    /// </summary>
+    private static bool TryShift(ref DateTimeOffset instant, int hours)
+    {
+        var  offset = TimeSpan.FromHours(hours);
+        long ticks  = instant.UtcTicks + offset.Ticks;
+        if (ticks < DateTimeOffset.MinValue.Ticks || ticks > DateTimeOffset.MaxValue.Ticks) return false;
+        instant = instant.ToOffset(offset);
+        return true;
     }
 
     private static bool TryGetInstant(object? value, out DateTimeOffset instant)

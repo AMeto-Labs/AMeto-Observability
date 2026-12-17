@@ -99,7 +99,8 @@ A property is compared in the terms of the value it holds, whatever the literal 
 | text | as text, case-insensitively; a number literal is read as its digits | `Code = 2.5` matches `'2.5'` |
 | `true` / `false` | with `true` / `false`, or the text `'true'` / `'false'` in any case | `Enabled = 'TRUE'` matches; `Enabled = 0`, `= 1` or `= 'no'` match no bool, so `!=` holds |
 
-A number that does not compare — text that is not numeric, `NaN` — satisfies neither `=` nor `!=`.
+A number that does not compare — text that is not numeric, `NaN` — satisfies neither `=` nor `!=`. A stored NaN is
+found by the text that names it, `Ratio = 'NaN'`, and `Ratio != 'NaN'` leaves every other number.
 Two properties compared with each other (`A = B`) compare by the numbers they hold, so `A = B` and
 `B = A` agree whatever their types: an integer equals a floating-point value only where that value
 is exactly the integer.
@@ -338,7 +339,8 @@ concat(FirstName, ' ', LastName) = 'John Smith'
 
 ### `datePart(Property, 'part', offsetHours?)` (in comparisons)
 
-Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`.
+Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`. A value that is no instant, or one whose
+clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`.
 
 ```
 datePart(StartedAt, 'hour', 0) = 10
@@ -350,6 +352,24 @@ Returns time-of-day as ticks.
 
 ```
 timeOfDay(StartedAt, 0) > 0
+```
+
+### `toIsoString(Property, offsetHours?)` (in comparisons)
+
+An instant (text, or ticks) as ISO 8601, in UTC or at the offset.
+
+```
+toIsoString(StartedAt, 5) = '2026-06-05T15:00:00.0000000+05:00'
+```
+
+### `fromXml(Property, 'xpath')` (in comparisons)
+
+The first node the XPath finds in a property that holds an XML document, or the value the XPath computes. Elements may be
+nested 64 deep. A document nested further matches nothing, as one that is not well formed does. A DOCTYPE is passed over,
+and no entity it declares is expanded.
+
+```
+fromXml(Soap, '//code') = '200'
 ```
 
 ### `timeSpan(Property)` / `totalMilliseconds(Property)` (in comparisons)

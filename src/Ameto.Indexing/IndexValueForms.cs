@@ -159,7 +159,7 @@ public static class IndexValueForms
     /// <summary>
     /// The double <paramref name="value"/> reads as: a number converted (the nearest double), numeric
     /// text parsed with <c>NumberStyles.Any</c> in the invariant culture, as the grammar parses a
-    /// literal. NaN is a double too — <c>'NaN'</c> parses — but equals nothing.
+    /// literal. NaN is a double too — <c>'NaN'</c> parses — and compares by its name alone (<see cref="CompareDouble"/>).
     /// </summary>
     public static bool TryReadDouble(object? value, out double d)
     {
@@ -186,7 +186,7 @@ public static class IndexValueForms
     /// <summary>How two numbers compare — which is what <c>=</c>, <c>!=</c> and the orderings ask.</summary>
     public enum NumberOrder : sbyte
     {
-        /// <summary>Nothing holds, not even "unequal": a side is NaN, or reads as no number of its kind.</summary>
+        /// <summary>Nothing holds, not even "unequal": a side is NaN (but see <see cref="CompareDouble"/>), or reads as no number of its kind.</summary>
         Unordered = -2,
         Less      = -1,
         Equal     = 0,
@@ -217,7 +217,8 @@ public static class IndexValueForms
     public static NumberOrder CompareInteger(Int128 value, object? other)
     {
         if (TryReadInteger(other, out Int128 exact)) return Order(value.CompareTo(exact));
-        if (!TryReadDouble(other, out double real) || double.IsNaN(real)) return NumberOrder.Unordered;
+        if (!TryReadDouble(other, out double real)) return NumberOrder.Unordered;
+        if (double.IsNaN(real)) return other is string ? NumberOrder.Unequal : NumberOrder.Unordered;
 
         int c = CompareIntegerWithReal(value, real);
         if (c != 0) return Order(c);
@@ -238,11 +239,18 @@ public static class IndexValueForms
     /// <summary>
     /// A DOUBLE property's value against <paramref name="other"/>, read as the double nearest it:
     /// IEEE order, so -0.0 equals 0. Unboxed, for the scan's numeric road.
+    ///
+    /// <para>A NaN equals no number, itself included, and differs from none. Its NAME is another matter: an event's JSON
+    /// has <c>"NaN"</c> where the value is one, and <c>P = 'NaN'</c> is what "filter by this value" asks for it — true of
+    /// a NaN, as <c>P in ['NaN']</c> always was, and <c>P != 'NaN'</c> true of every other number.</para>
     /// </summary>
     public static NumberOrder CompareDouble(double value, object? other)
-        => double.IsNaN(value) || !TryReadDouble(other, out double o) || double.IsNaN(o)
-            ? NumberOrder.Unordered
-            : Order(value.CompareTo(o));          // -0.0 and 0.0 are equal to CompareTo, as to ==
+    {
+        if (!TryReadDouble(other, out double o)) return NumberOrder.Unordered;
+        if (double.IsNaN(o) && other is string) return double.IsNaN(value) ? NumberOrder.Equal : NumberOrder.Unequal;
+        return double.IsNaN(value) || double.IsNaN(o) ? NumberOrder.Unordered
+             : Order(value.CompareTo(o));         // -0.0 and 0.0 are equal to CompareTo, as to ==
+    }
 
     /// <summary>
     /// Two PROPERTIES compared with each other (<c>A = B</c>): when both hold numbers, by the exact
@@ -336,8 +344,8 @@ public static class IndexValueForms
         }
 
         // A stored DOUBLE equals the one double the literal reads as. Zero is two of them: -0.0
-        // equals 0, and the builder files it under its own spelling, "-0". NaN equals nothing,
-        // but `in` compares text, and a stored NaN reads "NaN".
+        // equals 0, and the builder files it under its own spelling, "-0". A stored NaN is equal to
+        // the text that names it, and reads "NaN" to `in`.
         if (TryReadDouble(value, out double d))
         {
             AppendDouble(forms, ref n, d);
