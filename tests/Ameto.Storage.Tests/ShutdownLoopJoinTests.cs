@@ -56,7 +56,7 @@ public sealed class ShutdownLoopJoinTests : IDisposable
     {
         /// <summary>Let go 250 ms into the poll: a pause that can only give an engine that does not wait the time to return first.</summary>
         WhilePolled,
-        /// <summary>Not within the budget (1 s): the teardown's poll runs out at the budget's deadline, not a moment later.</summary>
+        /// <summary>Not within the budget (1 s): the teardown's poll ends at the budget's deadline, without one pause past it.</summary>
         Never,
         /// <summary>Its task faults during the poll: the line carries the loop's own failure, and the join's beside it.</summary>
         FailsWhilePolled,
@@ -117,21 +117,23 @@ public sealed class ShutdownLoopJoinTests : IDisposable
         var stand   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // The teardown polls for the loop it could not join.
-        int polled = 0;
-        long deadline = 0;
-        engine._onPollingForLoopForTest = (at, budgetEnds) =>
+        int polled = 0, pauses = 0;
+        long polledUntil = 0, cancelled = 0;
+        engine._onPollPauseAtShutdownForTest = at => { if (at == named) Interlocked.Increment(ref pauses); };
+        engine._onPollingAtShutdownForTest = (at, budgetEnds) =>
         {
             if (at != named) return;
             Interlocked.Increment(ref polled);
-            Volatile.Write(ref deadline, budgetEnds);
+            polledUntil = budgetEnds;
             switch (ending)
             {
                 case Ending.WhilePolled:
                     _ = Task.Delay(250).ContinueWith(_ => release[loop].Set(), TaskScheduler.Default);
                     break;
                 case Ending.Never:
-                    // Here until the deadline: a poll on the shared budget then ends at once, one on a budget of its own does not.
-                    Thread.Sleep((int)Math.Max(0, budgetEnds - Environment.TickCount64));
+                    // Here until the deadline has passed, on the clock the poll reads: a poll on the shared budget then
+                    // ends without a pause, however late this machine wakes it; one on a budget of its own pauses.
+                    while (Environment.TickCount64 < budgetEnds) Thread.Sleep(1);
                     break;
                 case Ending.FailsWhilePolled:
                     _ = Task.Delay(250).ContinueWith(_ => stand.SetException(failure), TaskScheduler.Default);
@@ -154,7 +156,13 @@ public sealed class ShutdownLoopJoinTests : IDisposable
             }
 
             // The teardown's first suspension is its CancelAsync, held until the teardown has suspended on it.
-            engine.ShutdownTokenForTest.Register(() => suspended.Wait(HangGuard));
+            // And 50 ms more: a budget the poll started for itself would end that much later than the teardown's own.
+            engine.ShutdownTokenForTest.Register(() =>
+            {
+                suspended.Wait(HangGuard);
+                cancelled = Environment.TickCount64;
+                while (Environment.TickCount64 - cancelled < 50) Thread.Sleep(1);
+            });
             int failed = 0;
             OwnerAsync.FirstSuspensionFailsForTest.Value = stateMachine =>
             {
@@ -181,8 +189,8 @@ public sealed class ShutdownLoopJoinTests : IDisposable
                 OwnerAsync.LaterSuspensionFailsForTest.Value = null;
             }
 
-            // Whether the loop had ended, and when, read as the teardown returns.
-            var atReturn = dispose.ContinueWith(_ => (Ended: loops[loop].IsCompleted, At: Environment.TickCount64), CancellationToken.None,
+            // Whether the loop had ended, read as the teardown returns.
+            var atReturn = dispose.ContinueWith(_ => loops[loop].IsCompleted, CancellationToken.None,
                                                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             await dispose.WaitAsync(HangGuard);   // rethrows what the teardown threw: nothing, it goes on
             Assert.Equal(1, Volatile.Read(ref failed));   // setup: the target's join was a later suspension, and the seam failed it
@@ -197,13 +205,18 @@ public sealed class ShutdownLoopJoinTests : IDisposable
             Assert.True(IsDisposed(engine.LiveWalForTest!), "the live WAL is still open");
             Assert.True(IsDisposed(engine.CountsStoreForTest!), "the counts store is still open");
 
-            // The loop it could not join was polled for: waited for — or left behind at the shared deadline, not later.
+            // The loop it could not join was polled for: waited for — or left behind at the shared deadline, not later. Told
+            // by the poll's own pauses (#178, item 5): how long the teardown took to RETURN past the deadline was read here,
+            // against 500 ms, and a slow runner's scheduler took 531 of them. The shared deadline is the one the teardown
+            // set before it cancelled the loops.
             Assert.Equal(1, Volatile.Read(ref polled));
-            var (ended, returnedAt) = await atReturn;
-            Assert.Equal(ending != Ending.Never, ended);
+            Assert.True(polledUntil <= cancelled + (long)engine._shutdownWaitBudget.TotalMilliseconds, "the poll was given a budget of its own");
+            Assert.Equal(ending != Ending.Never, await atReturn);
             if (ending == Ending.Never)
-                Assert.True(returnedAt - Volatile.Read(ref deadline) < 500,
-                    $"the teardown returned {returnedAt - Volatile.Read(ref deadline)} ms past its budget's deadline: it polled on a budget of its own");
+                Assert.True(Volatile.Read(ref pauses) == 0,
+                    $"the teardown paused {Volatile.Read(ref pauses)} time(s) past its budget's deadline: it polled on a budget of its own");
+            else
+                Assert.True(Volatile.Read(ref pauses) > 0, "setup: the poll made no pause, so none could have been counted");
 
             // And the line says what happened.
             var lines = log.Snapshot();
@@ -236,6 +249,85 @@ public sealed class ShutdownLoopJoinTests : IDisposable
                 engine.CountsStoreForTest?.Dispose();
             }
             foreach (var r in release) r.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// #178, item 3 (#176's review, F7). With nothing registered on the shutdown token the teardown's <c>CancelAsync</c>
+    /// completes at once, and a loop's join is the method's FIRST suspension: the one that makes its box. The box made and
+    /// the registration failed, the catch went on in a Release build's own copy of the state machine; the next suspension
+    /// then registered the box, and the teardown was resumed at that join and ran a second time — it waited until the
+    /// deadline for the swap lock it held already, said it could not take it, and returned with the tiers, the WAL and the
+    /// counts store open. The builder lets go of such a box now.
+    ///
+    /// <para>The shutdown source is swapped for one nothing is registered on, and the loops are told to stop by their own
+    /// while the first of them is polled for, so that the joins after it do not suspend. The next suspension is the wait
+    /// for an open reader, after the swap lock has been taken. The seam leaves a copy in the box in a Debug build too, so
+    /// the fact can fail in either.</para>
+    /// </summary>
+    [Fact]
+    public async Task A_join_whose_box_was_made_before_its_registration_failed_does_not_run_the_teardown_twice()
+    {
+        var log    = new CapturingLogger();
+        var engine = Open(NewDir(), Task.CompletedTask, log);
+        var loops  = engine.BackgroundLoopsForTest;
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        engine._shutdownWaitBudget = TimeSpan.FromSeconds(5);   // how long a teardown run twice waits for its own lock
+
+        var source       = typeof(StorageEngine).GetField("_cts", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var theirs = (CancellationTokenSource)source.GetValue(engine)!;   // what the loops and the scan listen to
+        source.SetValue(engine, new CancellationTokenSource());
+
+        var polled = new List<string>();
+        engine._onPollingAtShutdownForTest = (at, _) =>
+        {
+            polled.Add(at);
+            theirs.Cancel();
+            SpinWait.SpinUntil(() => loops.Skip(1).All(static t => t.IsCompleted), HangGuard);
+        };
+        int readerWaits = 0, lockWaits = 0, frees = 0;
+        engine._onWaitingForReaders   = () => Interlocked.Increment(ref readerWaits);
+        engine._onWaitingForFlushLock = () => Interlocked.Increment(ref lockWaits);
+        engine._beforeTiersFreed      = () => Interlocked.Increment(ref frees);
+
+        var reader = engine.OpenHotTierReader();
+        Task? dispose = null;
+        try
+        {
+            int asked = 0;
+            OwnerAsync.BoxThenFailForTest.Value = t => IsTeardown(t) && Interlocked.Increment(ref asked) == 1;
+            try { dispose = engine.DisposeAsync().AsTask(); }
+            finally { OwnerAsync.BoxThenFailForTest.Value = null; }
+
+            // Back here at the teardown's next suspension: its wait for the reader.
+            Assert.Equal(new[] { "hot-tier age" }, polled);   // setup: the suspension the seam failed was the first join's
+            Assert.Equal(1, Volatile.Read(ref readerWaits));
+            Assert.False(dispose.IsCompleted, "setup: the teardown did not wait for the open reader");
+            reader.Dispose();
+            await dispose.WaitAsync(HangGuard);
+
+            Assert.True(Volatile.Read(ref lockWaits) == 0, "the teardown waited for the swap lock it had taken: it ran again from the join that failed");
+            Assert.Equal(1, Volatile.Read(ref readerWaits));
+            Assert.Equal(1, Volatile.Read(ref frees));
+            Assert.DoesNotContain(log.Snapshot(), static l => l.Message.Contains("could not take the hot-tier swap lock", StringComparison.Ordinal));
+            Assert.Equal(QueryAvailability.Closed, engine.Availability);
+            Assert.True(IsDisposed(engine.LiveWalForTest!), "the live WAL is still open");
+            Assert.True(IsDisposed(engine.CountsStoreForTest!), "the counts store is still open");
+        }
+        finally
+        {
+            theirs.Cancel();
+            reader.Dispose();
+            dispose ??= engine.DisposeAsync().AsTask();
+            try { await dispose.WaitAsync(HangGuard); }
+            catch { /* the teardown's own failure is the fact's, above */ }
+            await Task.WhenAny(Task.WhenAll(loops), Task.Delay(HangGuard));
+            if (!IsDisposed(engine.CountsStoreForTest!))
+            {
+                // A teardown that ended half way still holds these.
+                engine.LiveWalForTest?.Dispose();
+                engine.CountsStoreForTest?.Dispose();
+            }
         }
     }
 
