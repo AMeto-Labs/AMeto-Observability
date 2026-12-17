@@ -675,7 +675,7 @@ public sealed class CatalogScanShutdownTests : IDisposable
     /// </summary>
     [Theory]
     [InlineData(true)]    // the scan's call comes back 250 ms into the poll: a pause that can only give an engine that does not wait the time to return first
-    [InlineData(false)]   // it does not within the budget (1 s)
+    [InlineData(false)]   // it does not within the budget: 5 s, as a slow machine must come to the wait with some of it left
     public async Task An_out_of_memory_at_the_wait_for_the_scan_is_polled_past_and_the_teardown_goes_on_to_its_end(bool comesBack)
     {
         var (dir, segments) = await StoreAsync(flushes: 2);
@@ -683,7 +683,7 @@ public sealed class CatalogScanShutdownTests : IDisposable
         var log    = new CapturingLogger();
         var hold   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var engine = OpenHeld(dir, hold.Task, log);
-        if (!comesBack) engine._shutdownWaitBudget = TimeSpan.FromSeconds(1);
+        if (!comesBack) engine._shutdownWaitBudget = TimeSpan.FromSeconds(5);
 
         var atFile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release   = new ManualResetEventSlim();

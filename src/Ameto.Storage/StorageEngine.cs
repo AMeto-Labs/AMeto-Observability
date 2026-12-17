@@ -8498,11 +8498,47 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         }
     }
 
+    /// <summary>The same wait for a count — of heavy phases, of open readers — to fall to zero. Whether it did.</summary>
+    private bool PollAtShutdown(ref int count, string name, long deadline)
+    {
+        if (Volatile.Read(ref count) == 0) return true;
+        _onPollingAtShutdownForTest?.Invoke(name, deadline);
+        while (Volatile.Read(ref count) != 0 && Environment.TickCount64 < deadline)
+        {
+            _onPollPauseAtShutdownForTest?.Invoke(name);
+            Thread.Sleep(10);
+        }
+        return Volatile.Read(ref count) == 0;
+    }
+
+    /// <summary>
+    /// The loop to join where the cancellation may have reached nobody (<see cref="DisposeCoreAsync"/>): it is told to stop
+    /// all the same, and ends at its next look at the token — after the rest of its sleep, which may be longer than a
+    /// shutdown waits. So it is polled for within the budget, and one that has not ended then is said and left
+    /// (<see cref="LoopNotJoinedAtShutdown"/>).
+    /// </summary>
+    private Task EndedByItself(Task loop, string name, long deadline)
+    {
+        PollAtShutdown(loop, name, deadline);
+        return loop.IsCompleted ? loop : throw new TimeoutException("the cancellation did not reach it");
+    }
+
+    /// <summary>The shutdown's cancellation failed. Said, and the teardown goes on: the line may not end it, nor what it says.</summary>
+    private void NotToldAtShutdown(Exception ex)
+    {
+        try
+        {
+            _logger.LogError(ex, "Shutdown could not cancel the background work in full. The teardown goes on, and gives the " +
+                                 "background loops {Budget}s in all to see it by themselves", _shutdownWaitBudget.TotalSeconds);
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
+    }
+
     /// <summary>
     /// Test hook: called by the teardown, with a name and the budget's deadline (on
-    /// <see cref="Environment.TickCount64"/>), when its wait for a background loop or for the boot scan could not be set
-    /// up and that task is still running — just before it polls for it instead (<see cref="PollAtShutdown"/>). Null in
-    /// production.
+    /// <see cref="Environment.TickCount64"/>), when its wait for a background loop, for the boot scan, for the heavy phases or
+    /// for the readers could not be set up and what it waits for is still running — just before it polls for it instead
+    /// (<see cref="PollAtShutdown(Task, string, long)"/>). Null in production.
     /// </summary>
     internal Action<string, long>? _onPollingAtShutdownForTest;
 
@@ -8591,8 +8627,9 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// of its awaits can throw into it with the compiler's state still that suspension's — a
     /// registration that runs out of memory past the owner builder's tries
     /// (<see cref="OwnerTaskMethodBuilder"/>) — and from there every finally of the method is skipped
-    /// until an await suspends and resumes. The joins of the loops, the wait for the scan and the
-    /// best-effort waits take such a failure and go on — in this method's own state, also when the await
+    /// until an await suspends and resumes. Every one of them takes such a failure and goes on — the cancellation, the
+    /// joins of the loops, the wait for the scan, the best-effort waits, and the waits for the swap lock, the heavy phases
+    /// and the readers, which are polled for instead — in this method's own state, also when the await
     /// that failed was its first suspension and had made its box already (the builder lets go of that
     /// box; #178). The writer fence and the two lock sections used to be in here: on an idle
     /// engine nothing resumed the method, the teardown reported the store closed, and a write after it
@@ -8605,21 +8642,25 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     {
         long deadline = Environment.TickCount64 + (long)_shutdownWaitBudget.TotalMilliseconds;
 
-        await _cts.CancelAsync();
+        // Told to stop. This await can fail as the joins below do — its registration out of memory, or the task the
+        // cancellation would have run on never started, and then nothing has woken a loop that sleeps out its interval.
+        bool told = true;
+        try { await _cts.CancelAsync(); }
+        catch (Exception ex) { told = false; NotToldAtShutdown(ex); }
         // A loop that died of anything else must not stop the teardown here, before the final flush
         // (round-5 review L-3: the WAL loop's own warning, thrown, ended it, and this await rethrew it).
         // Nor a join that could not be set up — its registration out of memory, the loop still in its
         // round: the loop is polled for instead, within the budget, the line tells the roads apart
         // (LoopNotJoinedAtShutdown), and the teardown goes on.
-        try { await _flushLoop; }
+        try { await (told ? _flushLoop : EndedByItself(_flushLoop, "hot-tier age", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _flushLoop, "hot-tier age", deadline); }
-        try { await _walFlushLoop; }
+        try { await (told ? _walFlushLoop : EndedByItself(_walFlushLoop, "WAL flush", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _walFlushLoop, "WAL flush", deadline); }
-        try { await _maintenanceLoop; }
+        try { await (told ? _maintenanceLoop : EndedByItself(_maintenanceLoop, "maintenance", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _maintenanceLoop, "maintenance", deadline); }
@@ -8627,7 +8668,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // counted like a flush and waited for below; one that had not reached it leaves its file
         // for the next start, as a loop that died anyway (it survives its own failures now) leaves
         // its blocks.
-        try { await _despillLoop; }
+        try { await (told ? _despillLoop : EndedByItself(_despillLoop, "despill", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _despillLoop, "despill", deadline); }
@@ -8657,7 +8698,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // Deferred segment deletes: cancellation ends the retry loop's delay at once, so this
         // waits out at most one pass in progress, never a backoff. Then one last attempt each;
         // what is still held stays on disk and the next start's retention pass expires it again.
-        try { await Volatile.Read(ref _segmentDeleteRetryLoop); } catch { /* best-effort */ }
+        try
+        {
+            Task retries = Volatile.Read(ref _segmentDeleteRetryLoop);
+            await (told ? retries : EndedByItself(retries, "segment delete retry", deadline));
+        }
+        catch { /* best-effort */ }
         try { RetryPendingSegmentDeletes(); } catch { /* best-effort */ }
 
         // Flushes scheduled before shutdown. Not the guarantee (see _inFlightFlushes) — only a
@@ -8707,7 +8753,11 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         {
             _onWaitingForFlushLock?.Invoke();
             for (int pause = 1; !(swapLockTaken = _flushLock.Wait(0)) && Environment.TickCount64 < deadline; )
-                await OwnerPoll(_flushLock, ref pause, deadline, CancellationToken.None).ConfigureAwait(false);
+            {
+                // A pause that could not be set up — out of memory — is slept out on this thread, and the poll goes on.
+                try { await OwnerPoll(_flushLock, ref pause, deadline, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception) { Thread.Sleep(pause); }
+            }
         }
         if (!swapLockTaken)
         {
@@ -8727,15 +8777,16 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // ── Wait for every heavy phase: the ones scheduled after the snapshot above, the inline
         //    FlushHotTierAsync one, the retries shutdown's cancellation is ending. Only the swap
         //    increments the count, under the lock now held, so it can only fall.
-        bool flushesEnded = true;
-        var heavyDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Volatile.Write(ref _heavyPhasesDrained, heavyDrained);
-        Interlocked.MemoryBarrier();   // the decrement's read of the source must see it, or this read must see the zero
-        if (Volatile.Read(ref _heavyPhases) != 0)
+        //    A wait that could not be set up — out of memory — is a poll of the count (PollAtShutdown), and so is the
+        //    readers' below: a teardown that ended here left the WALs and counts.db open behind it.
+        bool flushesEnded;
+        try
         {
-            _onWaitingForHeavyPhases?.Invoke();
-            flushesEnded = await CompletesBy(heavyDrained.Task, deadline).ConfigureAwait(false);
+            Task? drained = DrainOf(ref _heavyPhases, ref _heavyPhasesDrained);
+            if (drained is not null) _onWaitingForHeavyPhases?.Invoke();
+            flushesEnded = drained is null || await CompletesBy(drained, deadline).ConfigureAwait(false);
         }
+        catch (Exception) { flushesEnded = PollAtShutdown(ref _heavyPhases, "heavy phases", deadline); }
 
         // ── Collect what to free and close reader snapshots in the same step, under the lock
         //    snapshots are taken under. From here _activeReaders only falls.
@@ -8747,20 +8798,19 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                 Volatile.Read(ref _heavyPhases), _shutdownWaitBudget.TotalSeconds, leftFrozen);
 
         // ── Wait for open readers (queries still scanning a snapshot).
-        var readersDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Volatile.Write(ref _readersDrained, readersDrained);
-        Interlocked.MemoryBarrier();
-        if (Volatile.Read(ref _activeReaders) != 0)
+        bool readersClosed;
+        try
         {
-            _onWaitingForReaders?.Invoke();
-            if (!await CompletesBy(readersDrained.Task, deadline).ConfigureAwait(false))
-            {
-                _logger.LogError(
-                    "Shutdown: {Readers} hot-tier reader(s) still open after {Budget}s — {Tiers} tier(s) stay " +
-                    "allocated until the last of them closes",
-                    Volatile.Read(ref _activeReaders), _shutdownWaitBudget.TotalSeconds, tiers.Count);
-            }
+            Task? drained = DrainOf(ref _activeReaders, ref _readersDrained);
+            if (drained is not null) _onWaitingForReaders?.Invoke();
+            readersClosed = drained is null || await CompletesBy(drained, deadline).ConfigureAwait(false);
         }
+        catch (Exception) { readersClosed = PollAtShutdown(ref _activeReaders, "readers", deadline); }
+        if (!readersClosed)
+            _logger.LogError(
+                "Shutdown: {Readers} hot-tier reader(s) still open after {Budget}s — {Tiers} tier(s) stay " +
+                "allocated until the last of them closes",
+                Volatile.Read(ref _activeReaders), _shutdownWaitBudget.TotalSeconds, tiers.Count);
 
         _beforeTiersFreed?.Invoke();
 
@@ -8848,6 +8898,18 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                 _retired.Clear();
             }
         }
+    }
+
+    /// <summary>
+    /// What to wait on for <paramref name="count"/> to fall to zero — a task that whoever brings it there completes, through
+    /// <paramref name="source"/> — or null when it is zero already.
+    /// </summary>
+    private static Task? DrainOf(ref int count, ref TaskCompletionSource? source)
+    {
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref source, drained);
+        Interlocked.MemoryBarrier();   // the decrement's read of the source must see it, or this read must see the zero
+        return Volatile.Read(ref count) == 0 ? null : drained.Task;
     }
 
     /// <summary>True if <paramref name="task"/> completes by the <see cref="Environment.TickCount64"/> deadline.</summary>

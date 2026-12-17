@@ -82,13 +82,15 @@ public sealed class ReceiverFirstSuspensionTests : IClassFixture<AmetoWebAppFact
     /// completes asynchronously), and that await reused the box, whose copy of the state machine was taken at
     /// the Yield: the stale copy then ran the whole handler and wrote the batch under a call already answered
     /// UNAVAILABLE — which the exporter retries, storing it twice (the round-5 reviewer's P16, Release). The
-    /// catch answers synchronously now. The seam leaves Release's copy in the box in Debug too (fc652bd).
+    /// catch answers synchronously now, and that is held here by itself: the builder has let go of such a box since
+    /// (#178), so nothing would be written without it either. The seam leaves Release's copy in the box in Debug too
+    /// (fc652bd).
     /// </summary>
     [Fact]
     public async Task A_grpc_receiver_whose_box_was_made_before_its_first_suspension_failed_writes_nothing()
     {
         var storage = _factory.Services.GetRequiredService<StorageEngine>();
-        int writes = 0, armed = 1, fired = 0;
+        int writes = 0, armed = 1, fired = 0, suspensions = 0;
         storage._afterWriteGate = () => Interlocked.Increment(ref writes);
         var answer = new SlowlyCompletedResponse();
         try
@@ -103,12 +105,23 @@ public sealed class ReceiverFirstSuspensionTests : IClassFixture<AmetoWebAppFact
                 Interlocked.Increment(ref fired);
                 return true;
             };
+            // Asked at each suspension that has no box yet: the failed one lets go of its box, so one after it is counted too.
+            OwnerAsync.FirstSuspensionFailsForTest.Value = t =>
+            {
+                if (t.Name.Contains("<HandleCoreAsync>", StringComparison.Ordinal)) Interlocked.Increment(ref suspensions);
+                return false;
+            };
             try { handled = OtlpGrpcEndpointMapper.HandleLogsAsync(ctx, new OtlpInflateGate(1, TimeSpan.Zero), NoLog, NoMemoryLog); }
-            finally { OwnerAsync.BoxThenFailForTest.Value = null; }
+            finally
+            {
+                OwnerAsync.BoxThenFailForTest.Value          = null;
+                OwnerAsync.FirstSuspensionFailsForTest.Value = null;
+            }
             await handled.WaitAsync(TimeSpan.FromSeconds(10));
             await Task.Delay(100);   // a completion the catch awaited, and a stale copy resumed by it
 
             Assert.Equal(1, Volatile.Read(ref fired));   // setup: the box was made, then the suspension failed
+            Assert.True(Volatile.Read(ref suspensions) == 1, "the catch that answers awaited the response");
             int wrote = Volatile.Read(ref writes);
             Assert.True(wrote == 0, $"{wrote} write(s) of a batch already answered UNAVAILABLE: a stale copy of the handler ran it whole");
             Assert.Equal("14", ctx.Response.Headers["grpc-status"].ToString());   // UNAVAILABLE, which exporters retry

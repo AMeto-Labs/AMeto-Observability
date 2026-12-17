@@ -5994,8 +5994,8 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     /// the method's own copy of the state machine; the next suspension that succeeded reused the box and
     /// resumed the copy taken at the failed one — and wrote every event since a second time (the review's
     /// Release probe: 33 168 events stored for a batch of 16 784). A call that caught anything at that
-    /// await never awaits again now. A Debug build's state machine is a class and cannot show it: the
-    /// proof is run in Release.
+    /// await never awaits again now, and that rule is held here by itself: the builder has let go of such a
+    /// box since (#178), so the events alone would come out right without it.
     /// </summary>
     [Fact]
     public async Task A_batch_whose_box_was_made_before_its_registration_failed_writes_each_event_once()
@@ -6004,8 +6004,10 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         var  engine = Engine(Options(NewDir(), tierBytes: 8 * MB));
         long stored = 0;
         engine.EventWritten = (_, _) => Interlocked.Increment(ref stored);
-        int swaps = 0;
-        engine._beforeSwap = () => { if (Interlocked.Increment(ref swaps) == 2) Thread.Sleep(300); };   // a real wait for room
+        int swaps = 0, waits = 0, suspensions = 0;
+        using var secondWait = new ManualResetEventSlim();
+        engine._beforeSwap            = () => { if (Interlocked.Increment(ref swaps) == 2) secondWait.Wait(HangGuard); };
+        engine._beforeRoomWaitForTest = () => { if (Interlocked.Increment(ref waits) == 2) secondWait.Set(); };   // so there is one past the failure
         try
         {
             using (var fill = Batch(engine, 0, Tier - 100)) await engine.WriteBatchAsync(fill, HangGuard);
@@ -6015,11 +6017,23 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             int armed = 1;
             OwnerAsync.BoxThenFailForTest.Value =
                 t => t.Name.Contains("<WriteBatchAsync>", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1;
+            // Asked at each suspension that has no box yet: the failed one lets go of its box, so one after it is counted too.
+            OwnerAsync.FirstSuspensionFailsForTest.Value = t =>
+            {
+                if (t.Name.Contains("<WriteBatchAsync>", StringComparison.Ordinal)) Interlocked.Increment(ref suspensions);
+                return false;
+            };
             LogBatchWriteResult result;
             try { result = await engine.WriteBatchAsync(batch, TimeSpan.FromSeconds(10)); }
-            finally { OwnerAsync.BoxThenFailForTest.Value = null; }
+            finally
+            {
+                OwnerAsync.BoxThenFailForTest.Value          = null;
+                OwnerAsync.FirstSuspensionFailsForTest.Value = null;
+            }
 
             Assert.Equal(0, armed);   // setup: the seam made the box and failed
+            Assert.True(Volatile.Read(ref waits) >= 2, "setup: the write did not wait for room after the wait that failed");
+            Assert.True(Volatile.Read(ref suspensions) == 1, "the call awaited again after an await that failed");
             Assert.Equal(new LogBatchWriteResult(batch.Count, 0, 0), result);
             await Task.Delay(300);    // a stale copy resumed by the box would write on after the result
             long twice = Interlocked.Read(ref stored) - before - batch.Count;
@@ -6027,7 +6041,9 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         }
         finally
         {
-            engine._beforeSwap = null;
+            secondWait.Set();
+            engine._beforeSwap            = null;
+            engine._beforeRoomWaitForTest = null;
             await engine.DisposeAsync();
         }
     }
@@ -6443,41 +6459,8 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         }
     }
 
-    /// <summary>
-    /// Round-5 review M-B, the teardown's own wait for the swap lock (round-6: unreached). Out of memory while shutdown
-    /// waits for the lock, the shutdown fails — and the lock is free; a queued waiter there was handed it for good.
-    ///
-    /// <para>THE ENGINE IS LEFT HALF TORN DOWN, AND WHAT IT STILL HOLDS IS CLOSED HERE. The teardown is claimed, so a
-    /// second <c>DisposeAsync</c> returns at once: the boot log stays mapped (64 MB on disk) and <c>counts.db</c> open
-    /// for as long as the process lives. A server is on its way out and loses nothing by it. This fact was not: on
-    /// Windows nothing could delete the directory under the two, and every run of the suite left it in TEMP —
-    /// the largest single thing a run left there. The loops ended before the wait that failed, so nothing is
-    /// inside either, and the fact closes them itself.</para>
-    /// </summary>
-    [Fact]
-    public async Task An_out_of_memory_while_shutdown_waits_for_the_swap_lock_leaves_the_lock_free()
-    {
-        var engine = Engine(Options(NewDir()));   // nothing written: no final flush, the teardown's wait is the first
-        try
-        {
-            engine._shutdownWaitBudget = TimeSpan.FromSeconds(3);
-            Assert.True(engine.FlushLockForTest.Wait(HangGuard), "setup: the swap lock stayed taken");   // a swap holds it as the teardown comes
-            engine._beforeOwnerPollForTest = FailOnceWhileWaitingFor(engine.FlushLockForTest, static () => true, static () => { },
-                                                                     "shutdown waits for the swap lock");
-
-            await Assert.ThrowsAsync<OutOfMemoryException>(async () => await engine.DisposeAsync());
-            engine._beforeOwnerPollForTest = null;
-            Assert.True(engine.FlushLockForTest.CurrentCount == 1, "the swap lock shutdown waited for was kept by its failed wait");
-        }
-        finally
-        {
-            engine._beforeOwnerPollForTest = null;
-            // Returns at once after the teardown above; is the whole teardown if the fact failed before it.
-            try { await engine.DisposeAsync(); } catch { /* the teardown's own failure is the fact's, above */ }
-            engine.LiveWalForTest?.Dispose();
-            engine.CountsStoreForTest?.Dispose();
-        }
-    }
+    // The teardown's own wait for the swap lock (round-5 review M-B) goes on past such a failure and takes the lock:
+    // ShutdownWaitThatFailsTests.
 
     // ── A publish that fails keeps its block (round-5 H-A) ────────────────────
 
