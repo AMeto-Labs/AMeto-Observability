@@ -34,6 +34,7 @@ interface AlignedRow {
           <label class="cmp-label">Trace A</label>
           <input class="cmp-id-input" [(ngModel)]="traceAInput"
                  [class.bad]="notIds().includes('A')" [attr.aria-invalid]="notIds().includes('A') || null"
+                 [attr.aria-describedby]="notIds().includes('A') ? 'cmp-not-id-A' : null"
                  (input)="retyped('A')"
                  placeholder="32-char hex trace ID"
                  spellcheck="false"
@@ -44,6 +45,7 @@ interface AlignedRow {
           <label class="cmp-label">Trace B</label>
           <input class="cmp-id-input" [(ngModel)]="traceBInput"
                  [class.bad]="notIds().includes('B')" [attr.aria-invalid]="notIds().includes('B') || null"
+                 [attr.aria-describedby]="notIds().includes('B') ? 'cmp-not-id-B' : null"
                  (input)="retyped('B')"
                  placeholder="32-char hex trace ID"
                  spellcheck="false"
@@ -56,13 +58,13 @@ interface AlignedRow {
       </div>
 
       @if (error()) {
-        <div class="cmp-error">
+        <div class="cmp-error" role="alert">
           <lucide-icon name="alert-circle" [size]="12" />
           {{ error() }}
         </div>
       }
       @for (which of notIds(); track which) {
-        <div class="cmp-error">
+        <div class="cmp-error" role="alert" [id]="'cmp-not-id-' + which">
           <lucide-icon name="alert-circle" [size]="12" />
           <span>Trace {{ which }} is not a trace ID: it takes 32 characters, 0-9 and a-f</span>
         </div>

@@ -86,6 +86,17 @@ describe('traces filter bar — what a search records in the history', () => {
     expect(recorded.map(r => r.query)).toEqual(['{ service = "checkout" && .http.status_code = 404 }']);
   });
 
+  it('records nothing for a code the list refuses', () => {
+    for (const http of ['600', '99', '5000', 'abc']) {
+      const c = boot();
+      c.filterService    = 'checkout';
+      c.filterHttpStatus = http;
+      c.applyFilters();
+      expect({ http, recorded }).toEqual({ http, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('still records nothing for a status bucket, which has no single-value form', () => {
     const c = boot();
     c.filterService    = 'checkout';

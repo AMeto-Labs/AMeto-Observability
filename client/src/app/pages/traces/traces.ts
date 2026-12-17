@@ -245,8 +245,12 @@ export class TracesComponent implements OnInit, OnDestroy {
   private readonly minMs = viewChild<ElementRef<HTMLInputElement>>('minMs');
   private readonly maxMs = viewChild<ElementRef<HTMLInputElement>>('maxMs');
   private readonly phoneSearch = viewChild<ElementRef<HTMLElement>>('phoneSearch');
-  /** The bound that stopped the last search the user asked for, until its field is typed in again. */
-  readonly refusedBound = signal<'Min ms' | 'Max ms' | null>(null);
+  /**
+   * The bound that stopped a search the user asked for, until the list is read again: the rows are the
+   * search's before it till then, whatever the range chip and the field say. An object for each
+   * refusal, so that a stream can tell the one it answers from one that came while it ran.
+   */
+  readonly refusal = signal<{ readonly bound: 'Min ms' | 'Max ms' } | null>(null);
   preset             = '1h';
   /** Custom [from,to] as datetime-local strings — used when preset === 'custom'. */
   customFrom         = '';
@@ -841,7 +845,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.filterService    = q.get('svc')    ?? '';
     this.filterName       = q.get('name')   ?? '';
     this.filterStatus     = statusFromUrl(q.get('status'));
-    this.filterHttpStatus = q.get('http')   ?? '';
+    this.filterHttpStatus = (q.get('http')  ?? '').trim();
     this.filterMinDurationMs = boundFromUrl(q.get('min'));
     this.filterMaxDurationMs = boundFromUrl(q.get('max'));
 
@@ -982,8 +986,11 @@ export class TracesComponent implements OnInit, OnDestroy {
   // ── Phone filter sheet ────────────────────────────────────────────────────
   openFilters(): void  { this.filtersOpen.set(true); }
   closeFilters(): void { this.filtersOpen.set(false); }
-  /** The sheet goes once its search runs. A refused one keeps it: the field and the words are in it. */
-  private leaveSheet(): void { if (!this.refusedBound()) this.filtersOpen.set(false); }
+  /**
+   * The sheet goes once its search runs. A refused one keeps it: the field and the words are in it. Not
+   * the words alone: a list that is off screen leaves them standing, its search run when it is back.
+   */
+  private leaveSheet(): void { if (!this.refusal() || !this.unreadBound()) this.filtersOpen.set(false); }
 
   /** The sheet's Apply: whichever search the mode means. Both paths close the sheet themselves. */
   applySheet(): void {
@@ -1015,10 +1022,12 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   setTraceqlMode(on: boolean) {
+    const left = on !== this.traceqlMode();
     this.traceqlMode.set(on);
-    this.refusedBound.set(null);
     this.traceqlError.set('');
     this.syncUrl();
+    // The text that stopped a search goes with its field, so the search runs.
+    if (left && this.refusal()) { this.blankBounds(); this.loadAll(); }
   }
 
   toggleHistory(): void {
@@ -1287,6 +1296,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.stopStream();
     this.loading.set(true);
     this.streaming.set(true);
+    /** The refusal this stream makes good: one that comes later is of a search after it. */
+    const refusal = this.refusal();
 
     // Two questions, two answers, and they are allowed to disagree.
     //
@@ -1342,6 +1353,7 @@ export class TracesComponent implements OnInit, OnDestroy {
       // (see the `complete` handler), so a window that came back, a file the server's background
       // retry has read (#183), loses its banner with the next read, a background tick included.
       this.listLoss.set(null);
+      this.refusal.set(null);
       // The user is driving again, so the background refresh starts from a clean slate: its
       // failure count and its backoff both describe a run of unattended ticks, and this is
       // not one. Whatever the poll could not fetch, this query is about to fetch itself.
@@ -1430,6 +1442,7 @@ export class TracesComponent implements OnInit, OnDestroy {
         // screen immediately; a marker that waits one poll interval for the server to say it again
         // is not.
         this.listLoss.set(this.lossOf(ended));
+        if (this.refusal() === refusal) this.refusal.set(null);
         // The list holds a whole answer as of now, and the refresh behind it is working.
         this.listLoadedAt.set(Date.now());
         this.bgFailures.set(0);
@@ -1651,15 +1664,24 @@ export class TracesComponent implements OnInit, OnDestroy {
    * knows: a number input hands such text over as '', and the model reads that as no bound.
    */
   private unreadBound(): 'Min ms' | 'Max ms' | null {
-    if (this.minMs()?.nativeElement.validity.badInput) return 'Min ms';
-    if (this.maxMs()?.nativeElement.validity.badInput) return 'Max ms';
+    if (this.unread(this.minMs())) return 'Min ms';
+    if (this.unread(this.maxMs())) return 'Max ms';
     return null;
+  }
+
+  private unread(field: ElementRef<HTMLInputElement> | undefined): boolean {
+    return !!field?.nativeElement.validity.badInput;
+  }
+
+  /** The bound stopped a search, and its field still holds what is no number. */
+  boundBad(bound: 'Min ms' | 'Max ms'): boolean {
+    return this.refusal()?.bound === bound && this.unread(bound === 'Min ms' ? this.minMs() : this.maxMs());
   }
 
   /** Stops a search the user asked for at a bound that is no number, and says so. */
   private refuseBound(): boolean {
     const bound = this.unreadBound();
-    this.refusedBound.set(bound);
+    this.refusal.set(bound && { bound });
     // On a phone — the one layout with a search row of its own — the fields, and the words under
     // them, are in the sheet, and the search may have been asked for outside it. Told by that row
     // and not by the fields, which stay visible while the sheet is still sliding away.
@@ -1677,11 +1699,18 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.filterMinDurationMs = null;
     this.filterMaxDurationMs = null;
     this.filterHttpStatus    = '';
-    // The model was null already over text that is no number, so it would leave the text standing.
-    for (const field of [this.minMs(), this.maxMs()]) if (field) field.nativeElement.value = '';
-    this.refusedBound.set(null);
+    this.blankBounds();
     this.syncUrl();
     this.loadAll();
+  }
+
+  /**
+   * Takes the text out of the bounds' fields, and the refusal it was the cause of. The model was null
+   * already over text that is no number, so it would leave that text standing.
+   */
+  private blankBounds(): void {
+    for (const field of [this.minMs(), this.maxMs()]) if (field) field.nativeElement.value = '';
+    this.refusal.set(null);
   }
 
   /**
@@ -1693,13 +1722,13 @@ export class TracesComponent implements OnInit, OnDestroy {
   private synthesizeTraceql(): string {
     // Two fields are ALL-or-nothing here: the span-name box matches by case-insensitive
     // SUBSTRING server-side while the grammar's `=` is exact, and the history records an HTTP
-    // status only as one code, not a bucket pick ('2xx'/'4xx'/'5xx'). Dropping just the
+    // status only as one code the list reads, not a bucket pick ('2xx'/'4xx'/'5xx'). Dropping just the
     // offending field from a COMBINED search would record a strictly WIDER query than the one
     // that ran — replayed, it silently returns more than the user saw. A search touching
     // either is therefore not recorded at all: no entry beats an entry that lies about what
     // it will find, in either direction.
     if (this.filterName) return '';
-    if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
+    if (this.filterHttpStatus && (this.httpUnknown() || !/^\d+$/.test(this.filterHttpStatus))) return '';
     // Nor is a search the list refuses (D7). A status off the page's address that is none of the
     // three the list reads, in any case: TraceQL took one it did not know for unset, and replayed
     // another search. A minimum above the maximum, a bound above the longest a span can last:
@@ -1718,8 +1747,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   /** The Filter mode's fields, as traceqlFromFilters reads them. */
   private filterFields(): TraceFilterFields {
     // NaN for text that is no number: a bound the query cannot spell, and the rule editor names it.
-    const ms = (field: ElementRef<HTMLInputElement> | undefined, value: number | null) =>
-      field?.nativeElement.validity.badInput ? NaN : value;
+    const ms = (field: ElementRef<HTMLInputElement> | undefined, value: number | null) => this.unread(field) ? NaN : value;
     return {
       service: this.filterService, name: this.filterName, status: this.filterStatus,
       minMs: ms(this.minMs(), this.filterMinDurationMs), maxMs: ms(this.maxMs(), this.filterMaxDurationMs),
@@ -1732,14 +1760,19 @@ export class TracesComponent implements OnInit, OnDestroy {
     return !!this.filterStatus && !STATUSES.includes(this.filterStatus);
   }
 
+  /** An HTTP status the list refuses: neither a class, 1xx to 5xx, nor a code from 100 to 599. */
+  httpUnknown(): boolean {
+    return !!this.filterHttpStatus && !/^[1-5](xx|\d\d)$/i.test(this.filterHttpStatus);
+  }
+
   /**
    * A rule from the search on screen (design canvas, «Алерты», entry points): in TraceQL mode the
    * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
    * — the editor says that the page lists traces and the rule counts spans — the span name, which
    * the bar matches as a part of a name and TraceQL whole, to mark, and the fields the query leaves
    * out — a service or a name no quote can hold, a duration bound it does not carry yet (TEMPORARY,
-   * see traceqlFromFilters) — for the editor to say so. The server's parser reads the query there, as
-   * it reads it here.
+   * see traceqlFromFilters), an HTTP status that is none — for the editor to say so. The server's
+   * parser reads the query there, as it reads it here.
    */
   createAlert(): void {
     if (this.traceqlMode()) {
@@ -1752,12 +1785,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     } });
   }
 
-  toggleTraceQL() {
-    this.traceqlMode.update(v => !v);
-    this.refusedBound.set(null);
-    this.traceqlError.set('');
-    this.syncUrl();
-  }
+  toggleTraceQL() { this.setTraceqlMode(!this.traceqlMode()); }
 
   jumpToTrace() {
     const id = this.traceIdInput.trim();
@@ -1801,6 +1829,8 @@ export class TracesComponent implements OnInit, OnDestroy {
           const selected = this.selectedSpan()?.spanId;
           this.selectedSpan.set(spans.find(s => s.spanId === selected) ?? null);
           this.traceReads.update(n => n + 1);
+          // Its logs were read over the time the spans covered then.
+          if (this.traceLogsLoaded() || this.traceLogsLoading()) this.readLogs();
         }
       },
       error: () => {
@@ -2036,11 +2066,14 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.onlyThisSpan.set(false);
   }
 
-  /** Opens the Logs tab and lazily loads all logs for the trace (once). */
+  /** Opens the Logs tab and lazily loads all logs for the trace (once for a read of its spans). */
   openSpanLogs() {
     this.activeSpanTab = 'logs';
-    if (this.traceLogsLoaded() || this.traceLogsLoading()) return;
+    if (!this.traceLogsLoaded() && !this.traceLogsLoading()) this.readLogs();
+  }
 
+  /** Reads the open trace's logs. Those on screen stay until the new ones come, as its spans do. */
+  private readLogs(): void {
     const traceId = this.selectedTraceId();
     const spans   = this.traceSpans();
     if (!traceId || !spans.length) return;
@@ -2059,7 +2092,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     const from = new Date(minNs / 1_000_000 - BUF_MS).toISOString();
     const to   = new Date(maxNs / 1_000_000 + BUF_MS).toISOString();
 
-    this.traceLogsLoading.set(true);
+    this.logsSub?.unsubscribe();
+    this.traceLogsLoading.set(!this.traceLogsLoaded());
     this.logsSub = this.api.getTraceLogs(traceId, from, to).subscribe({
       next: logs => {
         this.traceLogs.set(logs);
@@ -2067,7 +2101,8 @@ export class TracesComponent implements OnInit, OnDestroy {
         this.traceLogsLoading.set(false);
         this.cdr.markForCheck();
       },
-      error: () => { this.traceLogsLoading.set(false); this.cdr.markForCheck(); },
+      // Not read, so the tab reads them when it is opened again.
+      error: () => { this.traceLogsLoaded.set(false); this.traceLogsLoading.set(false); this.cdr.markForCheck(); },
     });
   }
 
@@ -2114,21 +2149,24 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   wfTimeTicks(): { pct: number; label: string }[] {
     const { totalNs } = this.traceRange();
-    const totalMs = totalNs / 1_000_000;
     return Array.from({ length: 5 }, (_, i) => ({
       pct:   (i / 4) * 100,
-      label: fmtMs(totalMs * i / 4),
+      label: this.sinceStart(totalNs * i / 4),
     }));
   }
 
   /** The open trace came without its root span: what its spans cover is the least it lasted (#210). */
   readonly rootless = computed(() => this.traceSpans().length > 0 && !rootSpanOf(this.traceSpans()));
 
-  /** What the open trace's spans cover, from the first start to the last end. Said of a trace without
-   *  its root as the least it lasted, so rounded down there: 412.006ms is not at least 412.01ms. */
+  /** What the open trace's spans cover, from the first start to the last end. */
   extentLabel(): string {
-    const { totalNs } = this.traceRange();
-    return fmtMs((this.rootless() ? shownDown(totalNs) : totalNs) / 1_000_000);
+    return this.sinceStart(this.traceRange().totalNs);
+  }
+
+  /** A time from the open trace's start, on its card and on its scale alike. The card says of a trace
+   *  without its root that it lasted at least that, so rounded down there: 412.006ms is not at least 412.01ms. */
+  private sinceStart(nanos: number): string {
+    return fmtMs((this.rootless() ? shownDown(nanos) : nanos) / 1_000_000);
   }
 
   totalDurLabel(): string {

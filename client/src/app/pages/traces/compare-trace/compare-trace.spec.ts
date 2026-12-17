@@ -102,8 +102,10 @@ describe('the Compare tab over what it was given', () => {
     return {
       asked, settle, type,
       compare: async (a: string, b: string) => { await settle(); await type(0, a); await type(1, b); root.querySelector<HTMLElement>('.cmp-btn')!.click(); await settle(); },
+      /** The words each field is described by, for a screen reader. */
+      told: () => inputs().map(i => { const by = i.getAttribute('aria-describedby'); return by && root.querySelector('#' + by)!.textContent!.trim(); }),
       says: () => ({
-        errors: [...root.querySelectorAll('.cmp-error')].map(e => e.textContent!.trim()),
+        errors: [...root.querySelectorAll('.cmp-error[role=alert]')].map(e => e.textContent!.trim()),
         red: inputs().map(i => [i.classList.contains('bad'), i.getAttribute('aria-invalid')]),
         body: root.querySelector('.cmp-empty')?.textContent?.trim() ?? null,
         spans: [...root.querySelectorAll('.cmp-sum-val')].slice(3).map(v => v.textContent!.trim()),
@@ -128,6 +130,7 @@ describe('the Compare tab over what it was given', () => {
     for (const [a, b, bad] of [[ID, 'zz', ['B']], ['zz', ID, ['A']], [ID.slice(1), ID + '0', ['A', 'B']], [ID, 'g' + ID.slice(1), ['B']]] as const) {
       await t.compare(a, b);
       expect({ a, b, ...t.says() }).toEqual({ a, b, errors: bad.map(refused), red: [0, 1].map(i => bad.includes('AB'[i] as never) ? RED : [false, null]), body: INVITED, spans: [] });
+      expect({ a, b, told: t.told() }).toEqual({ a, b, told: ['A', 'B'].map(w => bad.includes(w as never) ? refused(w) : null) });
     }
     expect(t.asked).toEqual([]);
   });

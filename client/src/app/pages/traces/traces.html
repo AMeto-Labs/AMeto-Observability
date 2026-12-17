@@ -151,7 +151,8 @@
                  status or a code the menu has no entry for, and the menu loses the service picked from
                  it when a search finds no trace: such a value stands in the field as its own entry,
                  for as long as it is the one searched by. -->
-            <select class="filter-select" [class.bad]="statusUnknown()" [(ngModel)]="filterStatus">
+            <select class="filter-select" [class.bad]="statusUnknown()" [attr.aria-invalid]="statusUnknown() || null"
+                    [(ngModel)]="filterStatus">
               <option value="">All statuses</option>
               <option value="Ok">OK</option>
               <option value="Error">Error</option>
@@ -163,18 +164,21 @@
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
               <input #minMs class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms"
-                     [class.bad]="refusedBound() === 'Min ms'" (input)="refusedBound.set(null)"
+                     [class.bad]="boundBad('Min ms')" [attr.aria-invalid]="boundBad('Min ms') || null"
+                     [attr.aria-describedby]="refusal()?.bound === 'Min ms' ? 'bound-refusal' : null"
                      (keyup.enter)="applyFilters()" />
             </div>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
               <input #maxMs class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms"
-                     [class.bad]="refusedBound() === 'Max ms'" (input)="refusedBound.set(null)"
+                     [class.bad]="boundBad('Max ms')" [attr.aria-invalid]="boundBad('Max ms') || null"
+                     [attr.aria-describedby]="refusal()?.bound === 'Max ms' ? 'bound-refusal' : null"
                      (keyup.enter)="applyFilters()" />
             </div>
 
-            <select class="filter-select filter-select--http" [(ngModel)]="filterHttpStatus">
+            <select class="filter-select filter-select--http" [class.bad]="httpUnknown()"
+                    [attr.aria-invalid]="httpUnknown() || null" [(ngModel)]="filterHttpStatus">
               <option value="">All HTTP</option>
               @for (code of httpStatuses; track code) { <option [value]="code">{{ code }}</option> }
               @if (filterHttpStatus && !httpStatuses.includes(filterHttpStatus)) {
@@ -234,10 +238,10 @@
 
         <!-- Not a line of listBanner(): that one speaks of the rows on screen, and these are
              whole — they are the last search's, and no search has run since. -->
-        @if (refusedBound(); as bound) {
-          <div class="tql-error">
+        @if (refusal(); as refused) {
+          <div class="tql-error" id="bound-refusal" role="alert">
             <lucide-icon name="alert-circle" [size]="12" />
-            {{ bound }} is not a number, so the search did not run: write it as 250, 0.5 or 1e-3
+            {{ refused.bound }} is not a number, so the search did not run: write it as 250, 0.5 or 1e-3
           </div>
         }
 
@@ -253,7 +257,7 @@
              by how many rows happened to fit. The banner now follows the LOSS; the frame that
              carried it decides nothing. -->
         @if (listBanner(); as banner) {
-          <div class="tql-error">
+          <div class="tql-error" role="alert">
             <lucide-icon name="alert-circle" [size]="12" />
             {{ banner }}
           </div>

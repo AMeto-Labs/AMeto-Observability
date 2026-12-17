@@ -168,7 +168,7 @@ export class RuleEditorComponent implements MayLeave {
   readonly fromFilterMode = signal(false);
   /**
    * The Filter mode's fields the rule's filter leaves out: a service or a name TraceQL cannot
-   * spell, a duration bound the hand-over does not carry yet ('min', 'max').
+   * spell, a duration bound the hand-over does not carry yet ('min', 'max'), an HTTP status that is none.
    */
   readonly droppedFields = signal<string[]>([]);
   /** A Logs table with several value columns: the ones the rule could watch. */
@@ -267,7 +267,8 @@ export class RuleEditorComponent implements MayLeave {
    * What of the Traces filter this filter leaves out, and why, as one sentence: a service or a name
    * no TraceQL quote can hold; a duration bound the hand-over does not carry yet — a part of a
    * millisecond, "at most 0" — whose words are TEMPORARY, as that patch is (traceqlFromFilters):
-   * the alerts' hand-over carries any bound. Null when nothing was left out.
+   * the alerts' hand-over carries any bound; an HTTP status off the page's address that is neither a
+   * code nor a class. Null when nothing was left out.
    */
   readonly droppedNote = computed(() => {
     const fields = this.droppedFields();
@@ -277,6 +278,7 @@ export class RuleEditorComponent implements MayLeave {
     if (quoted.length) why.push(`${quoted.join(' and ')} cannot be written as a TraceQL string`);
     if (bounds.length) why.push(`${bounds.join(' and ')} duration${bounds.length > 1 ? 's are' : ' is'} not carried over to `
       + 'a rule yet (only a whole number of milliseconds above 0 is)');
+    if (fields.includes('http')) why.push('HTTP status is neither a code (500) nor a class (5xx)');
     if (!why.length) return null;
     return `The Traces filter's ${why.join(', and its ')}, so this filter leaves ${fields.length > 1 ? 'them' : 'it'} out: `
       + 'the rule reads more than the page searched for.';
@@ -567,7 +569,7 @@ export class RuleEditorComponent implements MayLeave {
     this.fromFilterMode.set(qp.get('mode') === 'filter');
     this.inexactName.set(qp.get('inexact')?.trim() || null);
     this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim())
-      .filter(f => f === 'service' || f === 'name' || f === 'min' || f === 'max'));
+      .filter(f => f === 'service' || f === 'name' || f === 'min' || f === 'max' || f === 'http'));
     const filter = (qp.get('q') ?? '').trim();
     this.patch({
       source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,

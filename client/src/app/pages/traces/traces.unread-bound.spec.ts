@@ -71,7 +71,22 @@ describe('a duration bound that is no number', () => {
     };
     const said = () => [...el.querySelectorAll('.tql-error')].map(e => e.textContent!.trim());
     const red  = () => [...el.querySelectorAll<HTMLInputElement>('.dur-input.bad')].map(f => f.placeholder);
-    return { fixture, c: fixture.componentInstance as any, el, settle, click, said, red,
+    /** What a screen reader has of the two fields: refused or not, and by which words. */
+    const heard = () => [...el.querySelectorAll<HTMLInputElement>('.dur-input')].map(f => {
+      const by = f.getAttribute('aria-describedby');
+      return [f.getAttribute('aria-invalid'), by && el.querySelector('#' + by)!.textContent!.trim()];
+    });
+    const range = () => el.querySelector('.preset-btn.active')!.textContent!.trim();
+    /** The list's last stream brings `rows` and ends, or with none given fails. */
+    const answer = async (rows: TraceRowDto[] | null) => {
+      const s = open.at(-1)!;
+      for (const row of rows ?? []) s.next({ kind: 'row', row });
+      if (!rows) s.error(new Error('no'));
+      else { s.next({ kind: 'end', end: { complete: true, reason: 'exhausted' } }); s.complete(); }
+      await settle();
+    };
+    const refresh = async () => { const c = fixture.componentInstance as any; c.nextBgPollAt = 0; c.nextBgListAt = 0; c.poll(); await settle(); };
+    return { fixture, c: fixture.componentInstance as any, el, settle, click, said, red, heard, range, answer, refresh,
              min: field(fixture, 'Min ms', settle), max: field(fixture, 'Max ms', settle) };
   }
 
@@ -108,17 +123,80 @@ describe('a duration bound that is no number', () => {
     }
   });
 
-  it('says it until the field is typed in, and then the search runs', async () => {
+  it('says it until the search runs, and the field is red while the text stands in it', async () => {
     const page = await boot();
     await page.min.type('5e');
     await page.click('Apply');
-    expect(page.said()).toEqual([words('Min ms')]);
+    expect([page.said(), page.red()]).toEqual([[words('Min ms')], ['Min ms']]);
+    await page.min.type('5e-');
+    expect([page.said(), page.red()]).toEqual([[words('Min ms')], ['Min ms']]);
 
-    await page.min.type('5e2');
-    expect([page.said(), page.red()]).toEqual([[], []]);
     const before = asked.length;
+    await page.min.type('5e2');
+    expect([page.said(), page.red(), asked.length - before]).toEqual([[words('Min ms')], [], 0]);
     await page.min.enter();
-    expect([asked.length - before, asked.at(-1)!.minDurationMs]).toEqual([1, 500]);
+    expect([page.said(), asked.length - before, asked.at(-1)!.minDurationMs]).toEqual([[], 1, 500]);
+  });
+
+  it('says it to a screen reader: out loud, and as the field\'s own words', async () => {
+    const page = await boot();
+    expect(page.heard()).toEqual([[null, null], [null, null]]);
+    for (const [bound, at] of [['Min ms', 0], ['Max ms', 1]] as const) {
+      const typed = at ? page.max : page.min;
+      await typed.type('5e');
+      await page.click('Apply');
+      expect(page.heard()[at]).toEqual(['true', words(bound)]);
+      expect(page.heard()[1 - at]).toEqual([null, null]);
+      expect(page.el.querySelector('.tql-error')!.getAttribute('role')).toBe('alert');
+      await typed.type('5');
+      expect(page.heard()[at]).toEqual([null, words(bound)]);   // the number is one; the search has not run
+      await page.click('Apply');
+      expect(page.heard()).toEqual([[null, null], [null, null]]);
+    }
+  });
+
+  // The range chip is the new one's at once, and the rows are the old range's until a search runs.
+  it('says it over the rows of the range before, though its text is gone, until they are read again', async () => {
+    const page = await boot();
+    await page.answer([ROW]);
+    await page.min.type('5e');
+    await page.click('6h');
+    await page.min.type('');
+    expect([page.range(), page.c.traces(), page.said(), page.red()]).toEqual(['6h', [ROW], [words('Min ms')], []]);
+
+    // The refresh reads the new range, and has made the words good when it has answered.
+    const before = asked.length;
+    await page.refresh();
+    expect([asked.length - before, page.said()]).toEqual([1, [words('Min ms')]]);
+    await page.answer(null);
+    expect([page.c.traces(), page.said()]).toEqual([[ROW], [words('Min ms')]]);
+    await page.refresh();
+    await page.answer([]);
+    expect([page.c.traces(), page.said()]).toEqual([[], []]);
+  });
+
+  it('keeps it when a stream that ran before the refusal ends', async () => {
+    const page = await boot();
+    await page.min.type('5e');
+    await page.click('6h');                      // the search of the first range is still on its way
+    await page.answer([ROW]);
+    expect([page.c.traces(), page.said()]).toEqual([[ROW], [words('Min ms')]]);
+    // Nor is one refusal's refresh the answer to the next.
+    await page.min.type('');
+    await page.refresh();
+    await page.min.type('7e');
+    await page.click('12h');
+    await page.answer([]);
+    expect([page.range(), page.said()]).toEqual(['12h', [words('Min ms')]]);
+  });
+
+  it('goes with a query run from the history, which replaces the rows', async () => {
+    const page = await boot();
+    await page.min.type('5e');
+    await page.click('Apply');
+    page.c.applyHistoryQuery('{ status = error }');
+    await page.settle();
+    expect(page.said()).toEqual([]);
   });
 
   it('stops a range chip\'s search too, and the rows stay the last search\'s', async () => {
@@ -172,14 +250,27 @@ describe('a duration bound that is no number', () => {
     expect([page.min.text(), page.said(), page.red(), asked.length - before]).toEqual(['', [], [], 0]);
   });
 
-  it('is the Filter mode\'s alone: in TraceQL mode nothing is said of it', async () => {
+  it('is the Filter mode\'s alone: its field goes with the text, and the search runs', async () => {
     const page = await boot();
+    page.c.filterService = 'checkout';
     await page.min.type('5e');
-    await page.click('Apply');
+    await page.click('6h');
+    const before = asked.length;
+    await page.click('Filter');                  // the mode it is in: the field stands, and so do the words
+    expect([page.said(), page.red(), asked.length - before]).toEqual([[words('Min ms')], ['Min ms'], 0]);
     await page.click('TraceQL');
-    expect(page.said()).toEqual([]);
+    expect([page.said(), asked.length - before, asked.at(-1)!.service]).toEqual([[], 1, 'checkout']);
     await page.click('Filter');
-    expect([page.said(), page.red()]).toEqual([[], []]);
+    expect([page.said(), page.red(), asked.length - before]).toEqual([[], [], 1]);
+  });
+
+  it('runs nothing on a change of mode when no search was refused', async () => {
+    const page = await boot();
+    const before = asked.length;
+    await page.min.type('5e');
+    await page.click('TraceQL');
+    await page.click('Filter');
+    expect([page.said(), asked.length - before]).toEqual([[], 0]);
   });
 
   it('keeps the phone\'s filter sheet open, and opens it for a search asked for outside it', async () => {
@@ -205,6 +296,26 @@ describe('a duration bound that is no number', () => {
     bar.click();
     await page.settle();
     expect(sheet()).toBe(false);
+  });
+
+  it('lets the phone\'s sheet go on a range once the field reads, over the Service Graph too', async () => {
+    const page = await boot();
+    (page.el.querySelector('.phone-search') as any).getClientRects = () => [{}];
+    const sheet = () => page.el.querySelector('.hdr-sheet')!.classList.contains('open');
+    page.c.setMainTab('graph');
+    page.c.openFilters();
+    await page.min.type('5e');
+    await page.click('Apply');
+    expect([sheet(), page.said()]).toEqual([true, [words('Min ms')]]);
+    await page.min.type('5');
+    await page.click('6h');
+    expect(sheet()).toBe(false);
+
+    // Back on screen, the list runs the search that was asked for, and takes the words with it.
+    const before = asked.length;
+    page.c.setMainTab('traces');
+    await page.settle();
+    expect([asked.length - before, asked.at(-1)!.minDurationMs, page.said()]).toEqual([1, 5, []]);
   });
 
   // Wider than a phone nothing shows that the sheet is open, and Escape would close it first.

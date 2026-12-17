@@ -36,12 +36,13 @@ export interface FlamegraphNode {
 
 /**
  * What the widths under `n` are fractions of: its own time. The empty top's is cut down to the
- * microsecond, where a span's is rounded, so one that covers the whole trace can be longer than it, and
- * the top of a trace shorter than a microsecond lasts 0: the longest child is the measure then.
+ * microsecond, where a span's is rounded, so one that covers the whole trace can be longer than it: its
+ * longest child is the measure then. And so it is under any node that lasted 0 — a span that took less
+ * than the server writes, with a child that outlived it or a span whose parent was not received.
  */
 export function wholeMs(n: FlamegraphNode): number {
   let whole = n.totalMs;
-  if (n.noRoot) for (const c of n.children) whole = Math.max(whole, c.totalMs);
+  if (n.noRoot || !whole) for (const c of n.children) whole = Math.max(whole, c.totalMs);
   return whole;
 }
 
@@ -70,8 +71,8 @@ export function layoutFlamegraph(root: FlamegraphNode): FlamegraphNode[] {
     const whole = wholeMs(n);
     let cx = n._x!;
     for (const c of kids) {
-      // Under an empty top that lasts nothing, spans that last nothing share the width.
-      const cw = n._w! * (n.noRoot && !whole ? 1 / kids.length : c.totalMs / whole);
+      // Under a node that lasted nothing, spans that lasted nothing share the width.
+      const cw = n._w! * (whole ? c.totalMs / whole : 1 / kids.length);
       c._depth = n._depth! + 1;
       c._x = cx;
       c._w = cw;
@@ -539,17 +540,16 @@ export class FlamegraphComponent implements OnChanges {
   }
 
   /**
-   * Zooms into `node`, or back out when it is the focused one. Only a node of a finite, positive
-   * width can be stretched to the canvas. One of no width — a span the server rounded to 0 ms,
-   * drawn as the minimum sliver — divided the zoom by zero; one of infinite width — a child under
-   * a 0 ms root, which the layout draws at width 1 whatever its duration — divided ∞ by ∞. Either
-   * way every bar in view got a NaN place, which the browser ignores, so the bars kept their
-   * pre-zoom places on the shifted rows (#118 review N1). Such a click leaves the view as it is.
+   * Zooms into `node`, or back out when it is the focused one. A node of no width — a span the
+   * server rounded to 0 ms, drawn as the minimum sliver — cannot be stretched to the canvas: it
+   * divided the zoom by zero, and every bar in view got a NaN place, which the browser ignores, so
+   * the bars kept their pre-zoom places on the shifted rows (#118 review N1). Such a click leaves
+   * the view as it is.
    */
   focusNode(node: FlamegraphNode) {
     if (this.focused() === node) {
       this.focused.set(null);
-    } else if (Number.isFinite(node._w) && node._w! > 0) {
+    } else if (node._w! > 0) {
       this.focused.set(node);
     }
   }
@@ -559,7 +559,7 @@ export class FlamegraphComponent implements OnChanges {
   /** The + button has something to do: a pressed bar that is not already the zoom. */
   canZoomIn(): boolean {
     const p = this.pressed();
-    return !!p && p !== this.focused() && Number.isFinite(p._w) && p._w! > 0;
+    return !!p && p !== this.focused() && p._w! > 0;
   }
 
   /** + : zoom into the pressed bar. */

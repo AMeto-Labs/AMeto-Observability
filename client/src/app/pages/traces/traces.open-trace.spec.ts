@@ -53,7 +53,7 @@ describe('the open trace', () => {
   async function boot() {
     /** Every read asked for, in order: of which trace, and the answer still to be given. */
     const asked = { spans: [] as [string, Subject<SpanDto[]>][], graph: [] as [string, Subject<any>][],
-                    logs: [] as [string, Subject<EventDto[]>][], lists: [] as Subject<StreamFrame<TraceRowDto>>[] };
+                    logs: [] as [string, Subject<EventDto[]>][], windows: [] as string[][], lists: [] as Subject<StreamFrame<TraceRowDto>>[] };
     const ask = <T>(list: [string, Subject<T>][]) => (id: string): Observable<T> => {
       const answer = new Subject<T>();
       list.push([id, answer]);
@@ -67,7 +67,7 @@ describe('the open trace', () => {
       getSearchHistory: () => NEVER as any,
       recordSearch:     () => NEVER as any,
       getTrace:         ask(asked.spans),
-      getTraceLogs:     ask(asked.logs) as any,
+      getTraceLogs:     ((id: string, from: string, to: string) => { asked.windows.push([from, to]); return ask(asked.logs)(id); }) as any,
       getServiceGraph:  () => NEVER as any,
       getFlamegraph:    ask(asked.graph) as any,
     };
@@ -111,6 +111,11 @@ describe('the open trace', () => {
       note:   () => text(root.querySelector('.detail-note')),
       chip:   () => text(root.querySelector('.detail-meta .meta-chip')),
       chips:  () => [...root.querySelectorAll('.detail-meta .meta-chip')].map(text),
+      ticks:  () => [...root.querySelectorAll('.wf-tick')].map(text),
+      openLogs: () => click([...root.querySelectorAll<HTMLElement>('.span-tab-bar .stab')][1]),
+      /** The span's Logs tab: the count on it, the words of its toolbar, the rows, and the wait. */
+      logs:   () => ({ count: text(root.querySelector('.stab-count')), total: text(root.querySelector('.logs-total')),
+                       rows: root.querySelectorAll('.tl-log-row').length, waits: !!root.querySelector('.logs-empty .spin') }),
       tabs:   () => [...root.querySelectorAll('.detail-tabs .tab-btn')].map(text),
       busy:   () => !!root.querySelector('.trace-detail-panel > .panel-empty .spin'),
       says:   () => text(root.querySelector('.trace-detail-panel > .panel-empty')),
@@ -275,6 +280,75 @@ describe('the open trace', () => {
     });
   });
 
+  describe('read again, has its logs read again', () => {
+    const log = (sp: string) => ({ '@t': '2023-11-14T22:13:20Z', '@mt': 'm', '@tr': 't', '@sp': sp } as any as EventDto);
+    const opened = async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer(page.asked.spans[0], [{ ...A }]);
+      await page.select(0);
+      return page;
+    };
+
+    it('over the time its spans cover now, the old ones staying until they come', async () => {
+      const page = await opened();
+      await page.openLogs();
+      await page.answer(page.asked.logs[0], [log('a')]);
+      expect(page.logs()).toEqual({ count: '1', total: '1 / 1 logs', rows: 1, waits: false });
+      page.c.onlyThisSpan.set(true);
+      await page.open('t');
+      expect(page.asked.logs.length).toBe(1);           // not before its spans are there
+      await page.answer(page.asked.spans[1], [{ ...ROOT }, { ...A }]);
+      expect(page.asked.windows.map(w => w.map(t => (Date.parse(t) * MS - T0) / MS))).toEqual([[20 - 60_000, 420 + 60_000], [-60_000, 500 + 60_000]]);
+      expect(page.logs()).toEqual({ count: '1', total: '1 / 1 logs', rows: 1, waits: false });
+      await page.answer(page.asked.logs[1], [log('r'), log('a'), log('a')]);
+      expect(page.logs()).toEqual({ count: '2', total: '2 / 3 logs', rows: 2, waits: false });
+    });
+
+    it('when they were still on their way, which is dropped', async () => {
+      const page = await opened();
+      await page.openLogs();
+      expect(page.logs().waits).toBe(true);
+      await page.open('t');
+      await page.answer(page.asked.spans[1], [{ ...ROOT }, { ...A }]);
+      expect([page.asked.logs.length, page.logs().waits]).toEqual([2, true]);
+      await page.answer(page.asked.logs[0], [log('a')]);
+      expect(page.logs().rows).toBe(0);
+      await page.answer(page.asked.logs[1], [log('r'), log('a')]);
+      expect(page.logs()).toEqual({ count: '1', total: '2 / 2 logs', rows: 2, waits: false });
+    });
+
+    it('when the tab is opened next, if they could not be', async () => {
+      const page = await opened();
+      await page.openLogs();
+      await page.answer(page.asked.logs[0], [log('a')]);
+      await page.open('t');
+      await page.answer(page.asked.spans[1], [{ ...ROOT }, { ...A }]);
+      await page.fail(page.asked.logs[1]);
+      expect(page.logs()).toMatchObject({ count: null, waits: false });
+      await page.openLogs();
+      await page.answer(page.asked.logs[2], [log('a'), log('a')]);
+      expect(page.logs()).toMatchObject({ count: '2', rows: 2 });
+    });
+
+    it('only when somebody asked for them, and spans came', async () => {
+      const page = await opened();
+      await page.open('t');
+      await page.answer(page.asked.spans[1], [{ ...A }]);
+      expect(page.asked.logs.length).toBe(0);
+      await page.openLogs();
+      await page.openLogs();                            // the tab clicked again, while they come and after
+      await page.answer(page.asked.logs[0], [log('a')]);
+      await page.openLogs();
+      expect(page.asked.logs.length).toBe(1);
+      await page.open('t');
+      await page.answer(page.asked.spans[2], []);
+      await page.open('t');
+      await page.fail(page.asked.spans[3]);
+      expect([page.asked.logs.length, page.logs().count]).toEqual([1, '1']);
+    });
+  });
+
   describe('with no spans to show', () => {
     const EVERY = ['Timeline', 'Flamegraph', 'Details'];
 
@@ -331,6 +405,19 @@ describe('the open trace', () => {
     await page.tab('Flamegraph');
     await page.answer(page.asked.graph[0], { ...node(''), totalMs: 412.006, noRoot: true, children: [node('a'), node('b')] });
     expect([page.chip(), page.stat(), page.bars()[0]]).toEqual(['≥ 412.00ms', '2 spans · ≥ 412.00ms', 'No root span · ≥ 412.00ms']);
+  });
+
+  it('has the figure of its card at the end of its scale, with its root and without', async () => {
+    for (const [parent, chip, ticks] of [
+      ['x', '≥ 412.00ms', ['0ns', '103.00ms', '206.00ms', '309.00ms', '412.00ms']],
+      ['', '412.01ms', ['0ns', '103.00ms', '206.00ms', '309.00ms', '412.01ms']],
+    ] as const) {
+      const page = await boot();
+      await page.open('t');
+      await page.answer(page.asked.spans[0], [span('a', parent, 0, 412_006_000)]);
+      expect([page.chip(), page.ticks()]).toEqual([chip, ticks]);
+      TestBed.resetTestingModule();
+    }
   });
 
   describe('without its root, lasted at least', () => {

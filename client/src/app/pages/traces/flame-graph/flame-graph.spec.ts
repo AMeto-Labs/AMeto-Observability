@@ -225,8 +225,18 @@ describe('flame graph of a trace with a lost parent', () => {
     expect(hover(await render(tree), 1)).toBe('a svc 0ns total · 0ns self');   // a share of nothing was NaN%
   });
 
-  it('measures only the empty top by its longest child: a root keeps its own time', () => {
+  it('measures a node that lasted something by its own time, and one that lasted nothing by its longest child', async () => {
     expect(places(layoutFlamegraph(node(10, [node(20)])))).toEqual([[0, 0, 1], [1, 0, 2]]);
+    // A root of 0 ms beside two spans whose parents were not received: their bars were Infinity% wide.
+    const tree = node(0, [orphan(40, 'a'), orphan(20, 'b')]);
+    expect(places(layoutFlamegraph(tree))).toEqual([[0, 0, 1], [1, 0, 1], [1, 1, 0.5]]);
+    const fixture = await render(tree);
+    expect(Array.from(fixture.nativeElement.querySelectorAll('.fg-bar') as NodeListOf<HTMLElement>).map(b => b.style.width)).toEqual(['100%', '100%', '50%']);
+    expect(hover(fixture, 2)).toBe('b svc 20.00ms total · 0ns self 50.0%');
+    // Inside a longer trace such a node has no width, and neither has what is under it.
+    expect(places(layoutFlamegraph(node(10, [node(0, [node(4), node(0)])])))).toEqual([[0, 0, 1], [1, 0, 0], [2, 0, 0], [2, 0, 0]]);
+    // Nothing lasted: equal shares, under a root as under the empty top.
+    expect(places(layoutFlamegraph(node(0, [node(0), node(0)])))).toEqual([[0, 0, 1], [1, 0, 0.5], [1, 0.5, 0.5]]);
   });
 });
 
@@ -412,17 +422,15 @@ describe('flame graph zoom', () => {
     expect(el.querySelector('.fg-btn')).toBeNull();
   });
 
-  it('does not zoom into a bar of infinite width: a child longer than a 0 ms root (#118 review N1)', async () => {
-    // The root is laid out at width 1 whatever its duration, so its child gets 1 × 5 / 0 = ∞.
-    const tree = node(0, [node(5, [node(2, [], { name: 'g' })], { name: 'c' })], { name: 'root' });
+  it('zooms into a child longer than a 0 ms root: its width was infinite, and the click did nothing (#118 review N1)', async () => {
+    const tree = node(0, [node(5, [node(2.5, [], { name: 'g' })], { name: 'c' })], { name: 'root' });
     const fixture = await render(tree);
     const el: HTMLElement = fixture.nativeElement;
-    const whole = geometry(el);
+    expect(geometry(el)).toEqual({ root: [0, 100, 0], c: [0, 100, 20], g: [0, 50, 40] });
 
     bar(el, 'c').click();
     fixture.detectChanges();
-    expect(geometry(el)).toEqual(whole);
-    expect(el.querySelector('.fg-btn')).toBeNull();
+    expect(geometry(el)).toEqual({ c: [0, 100, 0], g: [0, 50, 20] });
   });
 
   it('zooms by the node itself: an id-less span elsewhere in the trace stays out (#118 ultrareview)', async () => {

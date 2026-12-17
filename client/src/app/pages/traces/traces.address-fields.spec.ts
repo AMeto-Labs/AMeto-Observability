@@ -2,7 +2,7 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
-import { NEVER, Observable, of } from 'rxjs';
+import { NEVER, Observable, of, throwError } from 'rxjs';
 import { describe, it, expect, afterEach } from 'vitest';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
@@ -51,7 +51,8 @@ describe('the fields of a search off the address', () => {
     const shown = (s: HTMLSelectElement) => s.selectedOptions[0]?.textContent!.trim() ?? null;
     const entries = (s: HTMLSelectElement) => [...s.options].map(o => o.textContent!.trim());
     const apply = async () => { (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.btn-apply')!.click(); await settle(); };
-    return { asked, service, status, http, shown, entries, settle, apply };
+    const alerts = () => [...(fixture.nativeElement as HTMLElement).querySelectorAll('.tql-error[role=alert]')].map(e => e.textContent!.trim());
+    return { asked, service, status, http, shown, entries, settle, apply, alerts };
   }
 
   afterEach(() => TestBed.resetTestingModule());
@@ -66,19 +67,31 @@ describe('the fields of a search off the address', () => {
       ['%20', undefined, 'All statuses', [], false], ['', undefined, 'All statuses', [], false],
     ] as const) {
       const p = await bootAt(`/?status=${raw}`);
-      expect({ raw, sent: p.asked.at(-1)!.status, shown: p.shown(p.status), entries: p.entries(p.status), red: p.status.classList.contains('bad') })
-        .toEqual({ raw, sent, shown, entries: [...STATUS_MENU, ...extra], red });
+      expect({ raw, sent: p.asked.at(-1)!.status, shown: p.shown(p.status), entries: p.entries(p.status), red: p.status.classList.contains('bad'), heard: p.status.getAttribute('aria-invalid') })
+        .toEqual({ raw, sent, shown, entries: [...STATUS_MENU, ...extra], red, heard: red ? 'true' : null });
       TestBed.resetTestingModule();
     }
   });
 
-  it('an HTTP code the menu has no entry for stands as one more', async () => {
-    for (const [raw, shown, extra] of [['418', '418', ['418']], ['3xx', '3xx', ['3xx']], ['404', '404', []], ['5xx', '5xx', []], ['', 'All HTTP', []]] as const) {
+  // Red is what the server refuses: TryReadHttpStatus takes 1xx to 5xx, in any case, and 100 to 599.
+  it('an HTTP code the menu has no entry for stands as one more, red when the list refuses it', async () => {
+    for (const [raw, red] of [
+      ['418', false], ['3xx', false], ['1XX', false], ['100', false], ['599', false], ['404', false], ['5xx', false], ['', false],
+      ['abc', true], ['600', true], ['099', true], ['6xx', true], ['0xx', true], ['50', true], ['5000', true], ['5x', true], ['x500', true],
+    ] as const) {
       const p = await bootAt(`/?http=${raw}`);
-      expect({ raw, sent: p.asked.at(-1)!.httpStatus, shown: p.shown(p.http), entries: p.entries(p.http), red: p.http.classList.contains('bad') })
-        .toEqual({ raw, sent: raw || undefined, shown, entries: [...HTTP_MENU, ...extra], red: false });
+      expect({ raw, sent: p.asked.at(-1)!.httpStatus, shown: p.shown(p.http), entries: p.entries(p.http), red: p.http.classList.contains('bad'), heard: p.http.getAttribute('aria-invalid') })
+        .toEqual({ raw, sent: raw || undefined, shown: raw || 'All HTTP', entries: raw && !HTTP_MENU.includes(raw) ? [...HTTP_MENU, raw] : HTTP_MENU, red, heard: red ? 'true' : null });
       TestBed.resetTestingModule();
     }
+    // Spaces around it are the address's: the list takes them off too.
+    const p = await bootAt('/?http=%20500%20');
+    expect([p.asked.at(-1)!.httpStatus, p.shown(p.http), p.entries(p.http)]).toEqual(['500', '500', HTTP_MENU]);
+  });
+
+  it('what the list says of a value it refuses is said out loud', async () => {
+    const p = await bootAt('/?http=abc', () => throwError(() => new Error('httpStatus "abc" is neither')));
+    expect(p.alerts()).toEqual(['httpStatus "abc" is neither']);
   });
 
   it('a service the menu has no entry for stands as one more', async () => {
