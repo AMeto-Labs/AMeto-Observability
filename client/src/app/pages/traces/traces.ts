@@ -1,7 +1,7 @@
 import {
   Component, signal, computed, inject, OnInit, ElementRef,
   OnDestroy, HostListener, ChangeDetectionStrategy, ChangeDetectorRef,
-  viewChild, viewChildren, afterRenderEffect,
+  viewChild, viewChildren, afterRenderEffect, effect, untracked,
 } from '@angular/core';
 import { injectVirtualizer, measureElement as measureRenderedElement, type Virtualizer } from '@tanstack/angular-virtual';
 import { Observable, Subscription } from 'rxjs';
@@ -193,6 +193,12 @@ export class TracesComponent implements OnInit, OnDestroy {
   traceSpans      = signal<SpanDto[]>([]);
   traceLoading    = signal(false);
   selectedSpan    = signal<SpanDto | null>(null);
+  private traceSub: Subscription | null = null;
+  private logsSub: Subscription | null = null;
+  /** The open trace was read again because the list has its root (readLateRoot). */
+  private lateRootRead = false;
+  /** Counts the times the open trace was read again, for the flame graph to be read again too. */
+  readonly traceReads = signal(0);
 
   activeMainTab:  'traces' | 'graph' | 'latency' | 'compare' = 'traces';
   activeTraceTab: 'timeline' | 'flamegraph' | 'details' = 'timeline';
@@ -707,6 +713,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     afterRenderEffect(() => {
       for (const el of this.traceRowEls()) this.rowVirtualizer.measureElement(el.nativeElement);
     });
+    // The open trace came without its root, and the list has heard of one since.
+    effect(() => {
+      const id = this.selectedTraceId();
+      if (!id || !this.rootless()) return;
+      if (this.traces().find(t => t.traceId === id)?.hasRoot) untracked(() => this.readLateRoot(id));
+    });
   }
 
   /** Services offered in the filter — backend list ∪ services seen in loaded traces. */
@@ -721,13 +733,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     const spans = this.traceSpans();
     if (!spans.length) return { minNs: 0, totalNs: 1 };
     let minNs = spans[0].startTimeUnixNano;
-    let maxEnd = spans[0].startTimeUnixNano + spans[0].durationNanos;
-    for (const s of spans) {
-      if (s.startTimeUnixNano < minNs) minNs = s.startTimeUnixNano;
-      const end = s.startTimeUnixNano + s.durationNanos;
-      if (end > maxEnd) maxEnd = end;
-    }
-    return { minNs, totalNs: Math.max(1, maxEnd - minNs) };
+    for (const s of spans) if (s.startTimeUnixNano < minNs) minNs = s.startTimeUnixNano;
+    // From the offset, not from the end: a start in nanoseconds is a number only to the nearest 256,
+    // and a duration added to it would be too.
+    let totalNs = 1;
+    for (const s of spans) totalNs = Math.max(totalNs, s.startTimeUnixNano - minNs + s.durationNanos);
+    return { minNs, totalNs };
   });
 
   spanDepthMap = computed(() => {
@@ -1126,6 +1137,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     // there is nothing left to flush into it and nothing left to mark for check.
     this.streamSub?.unsubscribe();
     this.streamSub = null;
+    this.traceSub?.unsubscribe();
+    this.logsSub?.unsubscribe();
     this.flushPending = null;
     this.streamPaints = false;
     if (this._poll) clearInterval(this._poll);
@@ -1752,24 +1765,58 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.filtersOpen.set(false);
   }
 
+  /** Opens a trace. The one that is open is read again: more of its spans may have come since. */
   openTrace(traceId: string) {
-    if (this.selectedTraceId() === traceId) return;
+    if (this.selectedTraceId() === traceId) {
+      if (!this.traceLoading()) this.readTrace(traceId);
+      return;
+    }
     this.selectedTraceId.set(traceId);
+    this.traceSpans.set([]);
     this.selectedSpan.set(null);
     this.resetLogs();
+    this.lateRootRead = false;
     this.syncUrl();
-    this.traceLoading.set(true);
-    this.api.getTrace(traceId).subscribe({
+    this.readTrace(traceId);
+  }
+
+  /**
+   * Reads the open trace's spans, in place of any read still on its way: that one may be of the trace
+   * open before it, and its answer stood under this one's id. With spans on screen they stay until the
+   * new ones come, the selected span among them, and stay for good when none do.
+   */
+  private readTrace(traceId: string): void {
+    const shown = this.traceSpans().length > 0;
+    this.traceSub?.unsubscribe();
+    this.traceLoading.set(!shown);
+    this.traceSub = this.api.getTrace(traceId).subscribe({
       next: spans => {
-        this.traceSpans.set(spans.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
         this.traceLoading.set(false);
-        this.cdr.markForCheck();
+        if (shown && !spans.length) return;
+        this.traceSpans.set(spans.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
+        if (shown) {
+          const selected = this.selectedSpan()?.spanId;
+          this.selectedSpan.set(spans.find(s => s.spanId === selected) ?? null);
+          this.traceReads.update(n => n + 1);
+        }
       },
-      error: () => { this.traceLoading.set(false); this.cdr.markForCheck(); },
+      error: () => {
+        this.traceLoading.set(false);
+        this.lateRootRead = false;
+      },
     });
   }
 
+  /** Once for a trace: the list's rows land many times in one load, and each says it has a root. */
+  private readLateRoot(traceId: string): void {
+    if (this.lateRootRead) return;
+    this.lateRootRead = true;
+    this.readTrace(traceId);
+  }
+
   closeTrace() {
+    this.traceSub?.unsubscribe();
+    this.traceLoading.set(false);
     this.selectedTraceId.set(null);
     this.traceSpans.set([]);
     this.selectedSpan.set(null);
@@ -1978,6 +2025,8 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   private resetLogs() {
+    this.logsSub?.unsubscribe();
+    this.traceLogsLoading.set(false);
     this.traceLogs.set([]);
     this.traceLogsLoaded.set(false);
     this.onlyThisSpan.set(false);
@@ -2007,7 +2056,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     const to   = new Date(maxNs / 1_000_000 + BUF_MS).toISOString();
 
     this.traceLogsLoading.set(true);
-    this.api.getTraceLogs(traceId, from, to).subscribe({
+    this.logsSub = this.api.getTraceLogs(traceId, from, to).subscribe({
       next: logs => {
         this.traceLogs.set(logs);
         this.traceLogsLoaded.set(true);
@@ -2071,10 +2120,11 @@ export class TracesComponent implements OnInit, OnDestroy {
   /** The open trace came without its root span: what its spans cover is the least it lasted (#210). */
   readonly rootless = computed(() => this.traceSpans().length > 0 && !rootSpanOf(this.traceSpans()));
 
-  /** What the open trace's spans cover, from the first start to the last end. */
+  /** What the open trace's spans cover, from the first start to the last end. Said of a trace without
+   *  its root as the least it lasted, so rounded down there: 412.006ms is not at least 412.01ms. */
   extentLabel(): string {
     const { totalNs } = this.traceRange();
-    return fmtMs(totalNs / 1_000_000);
+    return fmtMs((this.rootless() ? shownDown(totalNs) : totalNs) / 1_000_000);
   }
 
   totalDurLabel(): string {
@@ -2242,4 +2292,10 @@ function fmtMs(ms: number): string {
   if (ms < 1)     return `${(ms * 1_000).toFixed(0)}µs`;
   if (ms < 1_000) return `${ms.toFixed(2)}ms`;
   return `${(ms / 1_000).toFixed(3)}s`;
+}
+
+/** Nanoseconds cut down to the last digit {@link fmtMs} shows of them. */
+function shownDown(nanos: number): number {
+  const step = nanos < 1_000 ? 1 : nanos < 1_000_000 ? 1_000 : nanos < 1_000_000_000 ? 10_000 : 1_000_000;
+  return Math.floor(nanos / step) * step;
 }

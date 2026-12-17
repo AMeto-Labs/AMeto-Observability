@@ -3,6 +3,7 @@ import {
   ChangeDetectionStrategy, ChangeDetectorRef,
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
+import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
 
 export interface FlamegraphNode {
@@ -351,9 +352,12 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
 })
 export class FlamegraphComponent implements OnChanges {
   readonly traceId = input<string | null>(null);
+  /** Counts the reads of the trace's spans after the first: one more, and the graph is read again. */
+  readonly reads = input(0);
 
   private api = inject(ApiService);
   private cdr = inject(ChangeDetectorRef);
+  private sub: Subscription | null = null;
 
   /** One row of bars, in px. The bar itself is ROW_H − 2 (the template), leaving the seam. */
   readonly ROW_H = 20;
@@ -447,7 +451,9 @@ export class FlamegraphComponent implements OnChanges {
   });
 
   ngOnChanges(ch: SimpleChanges) {
-    if (ch['traceId']) {
+    if (ch['traceId'] || ch['reads']) {
+      this.sub?.unsubscribe();   // of the trace before, it may be: its graph would stand under this one
+      this.loading.set(false);
       this.root.set(null);
       this.focused.set(null);
       this.hovered.set(null);
@@ -460,7 +466,7 @@ export class FlamegraphComponent implements OnChanges {
   private load(traceId: string) {
     this.loading.set(true);
     this.error.set('');
-    this.api.getFlamegraph(traceId).subscribe({
+    this.sub = this.api.getFlamegraph(traceId).subscribe({
       next: node => {
         this.root.set(node);
         this.loading.set(false);

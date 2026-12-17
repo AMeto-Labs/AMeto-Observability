@@ -803,7 +803,7 @@
 
           <!-- ── Flamegraph ───────────────────────────────────────────────── -->
           } @else if (activeTraceTab === 'flamegraph') {
-            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" />
+            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()" />
 
           <!-- ── Details tab ──────────────────────────────────────────────── -->
           } @else {
