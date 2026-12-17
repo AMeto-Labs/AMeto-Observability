@@ -9,9 +9,9 @@ namespace Ameto.Tracing.TraceQL;
 ///
 /// <para><b>Why, on top of <see cref="RegexPredicate.MatchTimeout"/>.</b> That clock bounds ONE match,
 /// and a pattern can stay inside it and still be slow: past the automaton's state cap,
-/// <c>.*a.{0,800}b.*</c> takes 57 ms on a 10 KB value. A page reads up to ten thousand spans
-/// (<c>limit × 10</c>), so one such query matched for ten minutes on a thread of the pool, and nothing
-/// stopped it — not even its client going away. What a query spends on its patterns is the sum of its
+/// <c>.*a.{0,800}zz.*</c> takes 7 ms on a 10 KB value it does not match. A page reads up to ten
+/// thousand spans (<c>limit × 10</c>), so one such query would match for over a minute on a thread of
+/// the pool, and nothing would stop it — not even its client going away. What a query spends on its patterns is the sum of its
 /// matches' times, so that is what is bounded.</para>
 ///
 /// <para><b>One per query, made by its <see cref="SpanPredicateEvaluator"/></b>, never kept with the
@@ -22,7 +22,9 @@ namespace Ameto.Tracing.TraceQL;
 /// at a segment it could not open included: the rule makes one budget and hands it to both asks
 /// (<c>TraceQLExecutor.AggregateAsync</c>, the overload that takes one), so the two match for 5 s
 /// together, not for 5 s each. The rule's own budget, 10 s for reading and
-/// matching together, bounds them from outside as well.</para>
+/// matching together, bounds them from outside as well. A caller outside the engine that pages one
+/// query — such as the MCP trace search — can hand every page the same budget the same way
+/// (<c>TraceQLExecutor.ExecuteAsync</c>, the overload in nanoseconds that takes one).</para>
 ///
 /// <para><b>Public for that hand-over alone</b>: a caller outside the engine can make one and hand it
 /// on; how it is charged, and the clock it reads, are the engine's.</para>

@@ -175,8 +175,9 @@ public sealed partial class AlertEvaluator
             // on `filter`; the history as `history.error` in its 200 when its newest point meets it, and
             // as where it stopped, after the newer points it read, when an older one does
             // (BacktestAsync). A scheduled check lets it through to its catch-all, `skipped: failed`
-            // and a line in the log: a reading's error there is a filter that does not parse and
-            // cannot fire until it is edited, and this one may answer over the next window's spans.
+            // with these words (AlertSkip.Error) and a line in the log: a reading's error there is a
+            // filter that does not parse and cannot fire until it is edited, and this one may answer over
+            // the next window's spans.
             return AlertReading.Failed(ex.Message);
         }
 
@@ -497,9 +498,9 @@ public sealed partial class AlertEvaluator
         TraceMetricKind.ErrorRatePct  => f.Count > 0 ? (double)f.Errors / f.Count * 100.0 : 0,
         TraceMetricKind.SpanCount     => f.Count,
         TraceMetricKind.AvgDurationMs => f.Count > 0 ? f.Measure(AlertMeasureKind.Avg) : 0,
-        TraceMetricKind.P95Ms         => HistogramBuckets.Percentile(f.Buckets, 0.95),
-        TraceMetricKind.P99Ms         => HistogramBuckets.Percentile(f.Buckets, 0.99),
-        _                             => HistogramBuckets.Percentile(f.Buckets, 0.50),   // P50Ms
+        TraceMetricKind.P95Ms         => f.Percentile(0.95),
+        TraceMetricKind.P99Ms         => f.Percentile(0.99),
+        _                             => f.Percentile(0.50),   // P50Ms
     };
 
     /// <summary>The measure a rule saved before measures reads from the statistics, for its bounds (<see cref="BoundedValue"/>).</summary>
@@ -641,7 +642,7 @@ public sealed partial class AlertEvaluator
     /// <summary>A group's span figures, summed from the statistics or from the span read: what every trace measure is computed from.</summary>
     private sealed class SpanFigures
     {
-        public long   Count, Errors, MaxNanos;
+        public long   Count, Errors, MaxNanos, MinNanos = long.MaxValue;
         /// <summary>The spans' durations summed, for a mean: a span read's only — a mean is never read from the statistics.</summary>
         public double TotalNanos = double.NaN;
         public readonly uint[] Buckets = new uint[HistogramBuckets.Count];
@@ -692,6 +693,7 @@ public sealed partial class AlertEvaluator
             Errors  += s.ErrorCount;
             Outside += Math.Min(s.OutsideAtMost, s.SpanCount);
             if (s.MaxDurationNanos > MaxNanos) MaxNanos = s.MaxDurationNanos;
+            if (s.SpanCount > 0 && s.MinDurationNanos < MinNanos) MinNanos = s.MinDurationNanos;
             for (int i = 0; i < Buckets.Length; i++) Buckets[i] += s.Buckets[i];
         }
 
@@ -700,9 +702,13 @@ public sealed partial class AlertEvaluator
             Count  += g.Count;
             Errors += g.Errors;
             if (g.MaxDurationNanos > MaxNanos) MaxNanos = g.MaxDurationNanos;
+            if (g.MinDurationNanos < MinNanos) MinNanos = g.MinDurationNanos;
             for (int i = 0; i < Buckets.Length; i++) Buckets[i] += g.Buckets[i];
             TotalNanos = (double.IsNaN(TotalNanos) ? 0 : TotalNanos) + g.TotalDurationNanos;
         }
+
+        /// <summary>The percentile of the spans' durations, in ms, between the shortest and the longest of them; 0 of none.</summary>
+        public double Percentile(double p) => HistogramBuckets.Percentile(Buckets, p, MinNanos, MaxNanos);
 
         /// <summary>The measure, in its unit — spans, percent, ms. NaN when there is no span to compute it from.</summary>
         public double Measure(AlertMeasureKind kind)
@@ -712,9 +718,9 @@ public sealed partial class AlertEvaluator
             return kind switch
             {
                 AlertMeasureKind.ErrorRate => Errors * 100.0 / Count,
-                AlertMeasureKind.P50       => HistogramBuckets.Percentile(Buckets, 0.50),
-                AlertMeasureKind.P95       => HistogramBuckets.Percentile(Buckets, 0.95),
-                AlertMeasureKind.P99       => HistogramBuckets.Percentile(Buckets, 0.99),
+                AlertMeasureKind.P50       => Percentile(0.50),
+                AlertMeasureKind.P95       => Percentile(0.95),
+                AlertMeasureKind.P99       => Percentile(0.99),
                 AlertMeasureKind.Max       => MaxNanos / 1_000_000.0,
                 AlertMeasureKind.Avg       => TotalNanos / Count / 1_000_000.0,
                 _                          => double.NaN,
@@ -735,9 +741,10 @@ public sealed partial class AlertEvaluator
         /// <item>A percentile: removing r spans moves the k-th shortest of what is left between the
         /// k-th and the (k+r)-th shortest counted, so the percentile lies between the lower edge of
         /// the bucket of the one it falls on when all of them go and the upper edge of the bucket the
-        /// most it can move up reaches (<see cref="PercentileBounds"/>).</item>
+        /// most it can move up reaches (<see cref="PercentileBounds"/>) — each edge drawn in to the
+        /// shortest and the longest counted, which no span that stays is outside of.</item>
         /// <item>The longest span: at most the longest counted, and at least the lower edge of the
-        /// bucket of the longest that must stay.</item>
+        /// bucket of the longest that must stay, drawn in alike.</item>
         /// </list>
         /// </summary>
         public (double Low, double High) Bounds(AlertMeasureKind kind)
@@ -761,7 +768,7 @@ public sealed partial class AlertEvaluator
                     long n = Bucketed;
                     double high = MaxNanos / 1_000_000.0;
                     if (n == 0) return (0, high);
-                    double low = LowerEdgeMs(BucketOf(n - Math.Min(Outside, n - 1)));
+                    double low = EdgesMs(BucketOf(n - Math.Min(Outside, n - 1))).Low;
                     return (Math.Min(low, high), high);
                 }
                 default:
@@ -775,6 +782,10 @@ public sealed partial class AlertEvaluator
         /// n counted, r up to <see cref="Outside"/> and n − r one at least. The rank ⌈p·(n − r)⌉ is
         /// least when r is most; the k-th shortest of what is left is at least the k-th counted; it is
         /// at most the (k + r)-th counted, and ⌈p·(n − r)⌉ + r is most when r is most too.
+        ///
+        /// <para>In the last bucket the upper bound is the longest span counted, not the edge: that bucket
+        /// reaches twice its shortest span, and the shortest of what is left may be longer than the one
+        /// counted — of a span of half an hour and one of a day, the day's alone.</para>
         /// </summary>
         private (double Low, double High) PercentileBounds(double p)
         {
@@ -783,7 +794,10 @@ public sealed partial class AlertEvaluator
             long gone  = Math.Min(Outside, n - 1);
             long least = Math.Max((long)Math.Ceiling(p * (n - gone)), 1);
             long most  = Math.Min(least + gone, n);
-            return (LowerEdgeMs(BucketOf(least)), UpperEdgeMs[BucketOf(most)]);
+            int    last = BucketOf(most);
+            double high = EdgesMs(last).High;
+            if (last == HistogramBuckets.Count - 1) high = Math.Max(high, MaxNanos / 1_000_000.0);
+            return (EdgesMs(BucketOf(least)).Low, high);
         }
 
         /// <summary>The spans the histogram holds: what a percentile is over.</summary>
@@ -809,27 +823,7 @@ public sealed partial class AlertEvaluator
             return Buckets.Length - 1;
         }
 
-        private static double LowerEdgeMs(int bucket) => bucket == 0 ? 0 : UpperEdgeMs[bucket - 1];
-
-        /// <summary>
-        /// Each bucket's upper edge, in ms, as <see cref="HistogramBuckets.Percentile"/> interpolates
-        /// within it: the percentile of one span in that bucket alone — the engine's edges, whatever
-        /// they are, and the last bucket's as it takes it. A bucket's lower edge is the upper edge of
-        /// the one before, and 0 for the first.
-        /// </summary>
-        private static readonly double[] UpperEdgeMs = BucketUpperEdges();
-
-        private static double[] BucketUpperEdges()
-        {
-            var edges = new double[HistogramBuckets.Count];
-            var one   = new uint[HistogramBuckets.Count];
-            for (int i = 0; i < edges.Length; i++)
-            {
-                one[i]   = 1;
-                edges[i] = HistogramBuckets.Percentile(one, 1.0);
-                one[i]   = 0;
-            }
-            return edges;
-        }
+        /// <summary>The edges <see cref="HistogramBuckets.Percentile"/> interpolates between in a bucket, in ms.</summary>
+        private (double Low, double High) EdgesMs(int bucket) => HistogramBuckets.EdgesMs(bucket, MinNanos, MaxNanos);
     }
 }

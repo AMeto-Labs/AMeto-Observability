@@ -107,10 +107,16 @@
                   @if (canWrite()) { <button type="button" class="link" (click)="edit(r)">Edit to fix</button> }</span>
               </div>
             } @else if (st?.skipped; as skip) {
-              <!-- The same line as a filter that no longer parses: the rule is blind, and says why. -->
-              <div class="rule-error" role="status">
+              <!-- The same line as a filter that no longer parses: the rule is blind, and says why. Not atomic:
+                   when the minutes grow a screen reader says them again, not the filter's long words with them. -->
+              <div class="rule-error" role="status" aria-atomic="false">
                 <lucide-icon name="circle-alert" [size]="13" />
-                <span>{{ skippedText(r, skip) }}</span>
+                @if (skip.error; as words) {
+                  <span>{{ skippedText(r, skip) }} <span class="words">{{ words }}.</span> {{ skipKeeps }}
+                    @if (canWrite()) { <button type="button" class="link" (click)="edit(r)">Edit to fix</button> }</span>
+                } @else {
+                  <span>{{ skippedText(r, skip) }}</span>
+                }
               </div>
             }
 

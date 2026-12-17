@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -317,6 +319,101 @@ public sealed class StorageEngineShutdownTests : IDisposable
 
         Assert.DoesNotContain(log.Snapshot(), static l => l.Contains("Segment flush failed", StringComparison.Ordinal));
         Assert.Equal(2, Directory.GetFiles(segDir, "*.seg").Length);   // both levels, then the marker, then the free
+    }
+
+    /// <summary>
+    /// #178, item 1 (#176's review, F3). <see cref="StorageEngine.DisposeAsync"/> was an async method that completed what
+    /// its later callers await in a finally around its own await of the teardown. Out of memory setting that await up
+    /// skipped the finally (<see cref="OwnerAsync"/>'s remarks): the teardown ran on to its end, and a second caller waited
+    /// for good. The runtime's builder has no seam to fail it at, so what is held here is that there is no such await:
+    /// the method is not an async one, and its finally is a real finally.
+    ///
+    /// <para>Measured once on the method as it was, by making the runtime's own box of it fail (its task-tracking
+    /// dictionary, through reflection; not kept — the switch is process-wide): the first call threw
+    /// <see cref="OutOfMemoryException"/>, the store read Closed, and the second call had not returned after 8 s.</para>
+    /// </summary>
+    [Fact]
+    public void Dispose_awaits_nothing_whose_failure_could_leave_a_later_caller_waiting()
+    {
+        var dispose = typeof(StorageEngine).GetMethod(nameof(StorageEngine.DisposeAsync), BindingFlags.Instance | BindingFlags.Public)!;
+        Assert.Null(dispose.GetCustomAttribute<AsyncStateMachineAttribute>());
+        Assert.Contains(dispose.GetMethodBody()!.ExceptionHandlingClauses, static c => c.Flags == ExceptionHandlingClauseOptions.Finally);
+    }
+
+    /// <summary>
+    /// A later caller waits for the teardown to end whether or not the first call has returned: after it has, on the task it
+    /// handed over; before — a teardown that never suspends runs to its end inside the first call — on the hand-over. The
+    /// second call is made from the teardown's own last step, on its own thread.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]   // the shutdown source is one nothing is registered on, and the loops have ended: no wait suspends
+    [InlineData(true)]    // a callback on the shutdown token holds CancelAsync until the first call has returned
+    public async Task A_second_dispose_made_while_the_first_is_at_work_waits_for_the_teardown(bool handedOver)
+    {
+        var engine = NewEngine();
+        await engine.CatalogLoaded;
+        var source       = typeof(StorageEngine).GetField("_cts", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var theirs = (CancellationTokenSource)source.GetValue(engine)!;   // what the loops listen to
+        using var firstReturned = new ManualResetEventSlim();
+        if (handedOver) engine.ShutdownTokenForTest.Register(() => firstReturned.Wait(HangGuard));
+        else
+        {
+            theirs.Cancel();
+            await Task.WhenAny(Task.WhenAll(engine.BackgroundLoopsForTest), Task.Delay(HangGuard));
+            source.SetValue(engine, new CancellationTokenSource());
+        }
+
+        Task? second = null;
+        bool doneInside = true, insideTheFirst = false;
+        engine._beforeTiersFreed = () =>
+        {
+            insideTheFirst = !firstReturned.IsSet;
+            second         = engine.DisposeAsync().AsTask();
+            doneInside     = second.Wait(100);   // a pause that can only give an engine that does not wait the time to return
+        };
+        var first = engine.DisposeAsync().AsTask();
+        firstReturned.Set();
+        await first.WaitAsync(HangGuard);
+
+        Assert.NotNull(second);
+        Assert.Equal(!handedOver, insideTheFirst);   // setup: the road this case is about
+        Assert.False(doneInside, "a second DisposeAsync completed while the first was still tearing the engine down");
+        await second.WaitAsync(HangGuard);
+    }
+
+    /// <summary>
+    /// A teardown that fails is the first caller's to hear; a later caller is told only that it has ended. Failed here at
+    /// the await of its <c>CancelAsync</c>, the first one it makes, which no catch takes: a callback on the shutdown token
+    /// keeps that await from completing at once.
+    /// </summary>
+    [Fact]
+    public async Task A_second_dispose_returns_when_the_teardown_failed_and_does_not_hear_why()
+    {
+        var engine = NewEngine();
+        await engine.CatalogLoaded;
+        using var suspended = new ManualResetEventSlim();
+        engine.ShutdownTokenForTest.Register(() => suspended.Wait(HangGuard));
+        Task first;
+        OwnerAsync.FirstSuspensionFailsForTest.Value = t =>
+        {
+            if (!t.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)) return false;
+            suspended.Set();
+            return true;
+        };
+        try { first = engine.DisposeAsync().AsTask(); }
+        finally { OwnerAsync.FirstSuspensionFailsForTest.Value = null; }
+        try
+        {
+            await Assert.ThrowsAsync<OutOfMemoryException>(() => first.WaitAsync(HangGuard));
+            await engine.DisposeAsync().AsTask().WaitAsync(HangGuard);
+        }
+        finally
+        {
+            // What the failed teardown never came to.
+            await Task.WhenAny(Task.WhenAll(engine.BackgroundLoopsForTest), Task.Delay(HangGuard));
+            engine.LiveWalForTest?.Dispose();
+            engine.CountsStoreForTest?.Dispose();
+        }
     }
 
     /// <summary>

@@ -931,6 +931,8 @@
   color: var(--text-secondary);
   font-family: var(--font-ui);
   white-space: nowrap;
+
+  &.none { color: var(--text-muted); }
 }
 
 .span-count {
@@ -953,6 +955,8 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+
+  &.none { color: var(--text-muted); }
 }
 
 // ── Service chips in trace rows ───────────────────────────────────────────────
@@ -1099,6 +1103,21 @@
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+// What the header's duration is when the trace came without its root span.
+.detail-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+
+  lucide-icon { color: var(--text-muted); flex-shrink: 0; }
 }
 
 // ── Span-attribute context menu ──────────────────────────────────────────────

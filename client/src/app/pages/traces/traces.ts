@@ -14,7 +14,7 @@ import { UserPreferencesService } from '../../core/services/user-preferences.ser
 import { serviceColor } from '../../shared/utils/service-color';
 import { copyToClipboard } from '../../shared/utils/clipboard';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto, TraceRowDto, TraceStatsDto } from '../../core/models/span.model';
+import { SpanDto, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 import { subHours, formatISO } from 'date-fns';
 import { ServiceGraphComponent } from './service-graph/service-graph';
@@ -1647,9 +1647,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     // it will find, in either direction.
     if (this.filterName) return '';
     if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
-    // Nor is a search the list refuses (D7): a minimum above the maximum, a bound above the longest a
-    // span can last — recorded, each would replay as an empty list, not as the refusal. Any other
-    // bound it refuses is one the query does not spell (below).
+    // Nor is a search the list refuses (D7). A status off the page's address that is none of the
+    // three the list reads, in any case: TraceQL took one it did not know for unset, and replayed
+    // another search. A minimum above the maximum, a bound above the longest a span can last:
+    // recorded, each would replay as an empty list, not as the refusal. Any other bound it refuses
+    // is one the query does not spell (below).
+    if (this.filterStatus && !/^(unset|ok|error)$/i.test(this.filterStatus.trim())) return '';
     const min = this.filterMinDurationMs, max = this.filterMaxDurationMs;
     if (min != null && max != null && min > max) return '';
     if ((min ?? 0) > LONGEST_SPAN_MS || (max ?? 0) > LONGEST_SPAN_MS) return '';
@@ -2017,10 +2020,21 @@ export class TracesComponent implements OnInit, OnDestroy {
     }));
   }
 
-  totalDurLabel(): string {
+  /** The open trace came without its root span: what its spans cover is the least it lasted (#210). */
+  readonly rootless = computed(() => this.traceSpans().length > 0 && !rootSpanOf(this.traceSpans()));
+
+  /** What the open trace's spans cover, from the first start to the last end. */
+  extentLabel(): string {
     const { totalNs } = this.traceRange();
     return fmtMs(totalNs / 1_000_000);
   }
+
+  totalDurLabel(): string {
+    return this.rootless() ? `≥ ${this.extentLabel()}` : this.extentLabel();
+  }
+
+  /** On a list row with no root, over its dash and over the words in place of its name. */
+  readonly noRootHint = 'The root span is not in this time range, so the duration is not known';
 
   traceServicesLabel(trace: TraceRowDto): string[] {
     return trace.services?.length ? trace.services : [trace.serviceName].filter(Boolean);

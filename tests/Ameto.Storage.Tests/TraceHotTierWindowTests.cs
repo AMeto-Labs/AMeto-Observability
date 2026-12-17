@@ -1402,8 +1402,9 @@ public sealed class TraceHotTierWindowTests : IDisposable
                 && !ServiceName.Equals(f.Service, StringComparison.OrdinalIgnoreCase)
                 && !Services.Exists(x => x.Equals(f.Service, StringComparison.OrdinalIgnoreCase))) return false;
             if (f.Name is not null && !Name.Contains(f.Name, StringComparison.OrdinalIgnoreCase)) return false;
-            if (f.MinDur is not null && DurationNanos < f.MinDur.Value) return false;
-            if (f.MaxDur is not null && DurationNanos > f.MaxDur.Value) return false;
+            // The root's: a trace whose root is not among the spans read has no known duration, and passes neither (#210).
+            if (f.MinDur is not null && (!HasRoot || DurationNanos < f.MinDur.Value)) return false;
+            if (f.MaxDur is not null && (!HasRoot || DurationNanos > f.MaxDur.Value)) return false;
             return true;
         }
 

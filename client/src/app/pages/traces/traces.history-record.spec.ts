@@ -1,11 +1,12 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { Router, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
 import { NEVER, of } from 'rxjs';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
+import { SpanQueryParams } from '../../core/models/span.model';
 
 /**
  * A filter-bar search with an HTTP status IS recorded in the search history (PR #107 review,
@@ -24,11 +25,31 @@ class NoopResizeObserver {
 
 describe('traces filter bar — what a search records in the history', () => {
   let recorded: { query: string; scope: string }[];
+  /** The status of every list asked for, in order. */
+  let statuses: (string | undefined)[];
 
   function boot() {
+    configure();
+    const fixture = TestBed.createComponent(TracesComponent);
+    fixture.detectChanges();
+    return fixture.componentInstance as any;
+  }
+
+  /** The page opened at an address: it reads its fields off the root route's as it starts. */
+  async function bootAt(url: string) {
+    configure();
+    await TestBed.inject(Router).navigateByUrl(url);
+    const fixture = TestBed.createComponent(TracesComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    return { page: fixture.componentInstance as any, asked: statuses };
+  }
+
+  function configure() {
     recorded = [];
+    statuses = [];
     const api: Partial<ApiService> = {
-      streamTraceList:  () => NEVER as any,
+      streamTraceList:  ((p: SpanQueryParams) => { statuses.push(p.status); return NEVER; }) as any,
       streamTraceQuery: () => NEVER as any,
       getTraceStats:    () => NEVER as any,
       getServiceNames:  () => of([]) as any,
@@ -48,9 +69,6 @@ describe('traces filter bar — what a search records in the history', () => {
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
       ],
     });
-    const fixture = TestBed.createComponent(TracesComponent);
-    fixture.detectChanges();
-    return fixture.componentInstance as any;
   }
 
   it('records a single status code as its TraceQL predicate', () => {
@@ -118,6 +136,41 @@ describe('traces filter bar — what a search records in the history', () => {
     c.filterMaxDurationMs = 9_223_372_036_854;
     c.applyFilters();
     expect(recorded.map(r => r.query)).toEqual(['{ duration <= 9223372036854ms }']);
+  });
+
+  // The address hands the page a status as it stands, and the list reads three names, in any case. A
+  // search with any other is sent all the same — the refusal is the list's, and the banner shows it —
+  // but recorded it read `status = abc`, which TraceQL took for unset: the replay found other spans.
+  it('records nothing for a status the list refuses, and one of its three names in any case', () => {
+    for (const status of ['abc', 'err', '2', 'Ok, Error', 'errors', 'not ok', ' ']) {
+      const c = boot();
+      c.filterService = 'checkout';
+      c.filterStatus  = status;
+      c.applyFilters();
+      expect({ status, recorded }).toEqual({ status, recorded: [] });
+      TestBed.resetTestingModule();
+    }
+    for (const status of ['Error', 'error', 'OK', 'Ok', 'unset', 'UNSET']) {
+      const c = boot();
+      c.filterStatus = status;
+      c.applyFilters();
+      expect({ status, recorded: recorded.map(r => r.query) }).toEqual({ status, recorded: [`{ status = ${status.toLowerCase()} }`] });
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('a status off the address that the list refuses is still asked for, and not recorded', async () => {
+    const { page, asked } = await bootAt('/?status=abc');
+    expect(page.filterStatus).toBe('abc');
+    page.applyFilters();
+    expect(asked.at(-1)).toBe('abc');
+    expect(recorded).toEqual([]);
+    TestBed.resetTestingModule();
+
+    const { page: known, asked: askedKnown } = await bootAt('/?status=error');
+    known.applyFilters();
+    expect(askedKnown.at(-1)).toBe('error');
+    expect(recorded.map(r => r.query)).toEqual(['{ status = error }']);
   });
 
   it('leaves out a minimum of 0, and spells a whole number above 0', () => {
