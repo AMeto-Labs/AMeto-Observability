@@ -365,6 +365,26 @@ public sealed partial class AlertSmartRuleTests
     }
 
     /// <summary>
+    /// A silence is one rule's, or one group's of one rule: another rule over the same events, whose group has
+    /// the same id, is announced.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "rule")]
+    [InlineData(true, "rule")]
+    [InlineData(true, "group")]
+    public async Task A_silence_of_one_rule_mutes_no_other(bool split, string mute)
+    {
+        Write(_t0, "payments", 5);
+        var muted = Save(CountRule(split, "muted", b => b.Channels = [Hook(Main)]));
+        var loud  = Save(CountRule(split, "loud", b => b.Channels = [Hook(Main)]));
+        Mute(muted, mute, IdBefore("payments"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Equal(loud.Id, Assert.Single(_sent).Rule.Id);
+        Assert.Equal((false, true), (OpenOnDisk(muted, split), OpenOnDisk(loud, split)));
+    }
+
+    /// <summary>
     /// A silence made, or ended, between a check's rows and its sends changes neither: the row says the
     /// receivers have the incident open exactly when its trigger was sent, and its close follows that.
     /// </summary>
