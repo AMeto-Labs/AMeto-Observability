@@ -2205,12 +2205,12 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
             Buckets = buckets, OutsideAtMost = 4,
         }]));
         _more.Add(ev);
-        double p95 = HistogramBuckets.Percentile(buckets, 0.95), p50 = HistogramBuckets.Percentile(buckets, 0.50);
+        double p95 = HistogramBuckets.Percentile(buckets, 0.95, 4_000_000, 320_000_000), p50 = HistogramBuckets.Percentile(buckets, 0.50, 4_000_000, 320_000_000);
         foreach (var (kind, threshold, value) in new (AlertMeasureKind, double, double)[]
                  {
-                     (AlertMeasureKind.P95, 200, p95), (AlertMeasureKind.P95, 250, p95), (AlertMeasureKind.P95, 400, double.NaN), (AlertMeasureKind.P95, 501, p95),
+                     (AlertMeasureKind.P95, 200, p95), (AlertMeasureKind.P95, 250, p95), (AlertMeasureKind.P95, 300, double.NaN), (AlertMeasureKind.P95, 321, p95),
                      (AlertMeasureKind.Max, 250, 320), (AlertMeasureKind.Max, 300, double.NaN), (AlertMeasureKind.Max, 321, 320),
-                     (AlertMeasureKind.P50, 1,   p50), (AlertMeasureKind.P50, 4,   double.NaN), (AlertMeasureKind.P50, 6,   p50),
+                     (AlertMeasureKind.P50, 4,   p50), (AlertMeasureKind.P50, 4.5, double.NaN), (AlertMeasureKind.P50, 5.1, p50),
                  })
         {
             var rule = TraceRule($"{kind}-{threshold}", "{}", kind, threshold);
@@ -2231,7 +2231,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
         // 95 short spans and 5 long, up to 1 outside: the p95 of 100 is the 95th shortest, the last
         // short one; of 99 it is the 95th too — the first long one, if the one outside is short. A p95
-        // of 1 to 5 ms or of 250 to 500: no verdict at 200.
+        // of 4 to 5 ms or of 250 to 320: no verdict at 200.
         var edges = new uint[HistogramBuckets.Count];
         edges[HistogramBuckets.IndexOf(4_000_000)]   = 95;
         edges[HistogramBuckets.IndexOf(300_000_000)] = 5;
@@ -2243,6 +2243,32 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         _more.Add(ranked);
         var rank = TraceRule("rank", "{}", AlertMeasureKind.P95, 200);
         Assert.Equal(double.NaN, ValueOf(rank, await Read(rank, ranked)));
+    }
+
+    /// <summary>
+    /// THE LAST BUCKET'S BOUND IS THE LONGEST SPAN, not twice the shortest one counted: of a span of 31
+    /// minutes and one of a day, the first may be the one outside, and the p50 of what is left is a day.
+    /// Reverted (the bucket's own edge): a p50 of at most 62 minutes, and "not past two hours" is said of
+    /// a window whose p50 may be a day.
+    /// </summary>
+    [Fact]
+    public async Task In_the_last_bucket_a_percentile_is_decided_past_the_longest_span_alone()
+    {
+        const long Minute = 60_000_000_000;
+        var buckets = new uint[HistogramBuckets.Count];
+        buckets[^1] = 2;
+        var ev = NewEvaluator(traces: new StatsAlone([new ServiceSegmentStats
+        {
+            ServiceName = "checkout", SpanCount = 2, MinDurationNanos = 31 * Minute, MaxDurationNanos = 24 * 60 * Minute,
+            Buckets = buckets, OutsideAtMost = 1,
+        }]));
+        _more.Add(ev);
+        double p50 = HistogramBuckets.Percentile(buckets, 0.50, 31 * Minute, 24 * 60 * Minute);
+        foreach (var (minutes, value) in new[] { (30, p50), (120, double.NaN), (24 * 60 + 1, p50) })
+        {
+            var rule = TraceRule($"day-{minutes}", "{}", AlertMeasureKind.P50, minutes * 60_000.0);
+            Assert.Equal((rule.Id, value), (rule.Id, ValueOf(rule, await Read(rule, ev))));
+        }
     }
 
     /// <summary>
@@ -3045,9 +3071,9 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         {
             (TraceMetricKind.SpanCount,    40),
             (TraceMetricKind.ErrorRatePct, 25),
-            (TraceMetricKind.P50Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.50)),
-            (TraceMetricKind.P95Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.95)),
-            (TraceMetricKind.P99Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.99)),
+            (TraceMetricKind.P50Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.50, 4_000_000, 300_000_000)),
+            (TraceMetricKind.P95Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.95, 4_000_000, 300_000_000)),
+            (TraceMetricKind.P99Ms,        HistogramBuckets.Percentile(stats.Buckets, 0.99, 4_000_000, 300_000_000)),
         };
         var doubted = Doubted();
         var bounded = Doubted(spanLimit: 5);
@@ -3069,6 +3095,69 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         // A window with no span of the service is 0 for every statistic, as it always was.
         foreach (var metric in Enum.GetValues<TraceMetricKind>())
             Assert.Equal(0, await ValueAsync(LegacyRule("none-" + metric, "nobody", metric, 1)));
+    }
+
+    /// <summary>
+    /// The bounds of a value read from statistics that may count spans from outside the window are drawn in
+    /// to the shortest and the longest span counted (#213): a hundred spans of 6 to 8 ms, one of them
+    /// perhaps outside, have a p95 and a longest of 6 to 8 ms — decided at 5.5 and at 9, where the bucket's
+    /// 5 to 10 left both open. A service with no span counted has no shortest one to draw in to.
+    /// </summary>
+    [Fact]
+    public async Task The_bounds_of_a_doubted_value_are_drawn_in_to_the_spans_counted()
+    {
+        var buckets = new uint[HistogramBuckets.Count];
+        buckets[HistogramBuckets.IndexOf(6_000_000)] = 100;
+        var ev = NewEvaluator(traces: new StatsAlone(
+        [
+            new ServiceSegmentStats { ServiceName = "checkout", SpanCount = 100, MinDurationNanos = 6_000_000, MaxDurationNanos = 8_000_000, Buckets = buckets, OutsideAtMost = 1 },
+            new ServiceSegmentStats { ServiceName = "idle" },
+        ]));
+        _more.Add(ev);
+        foreach (var (kind, value) in new[] { (AlertMeasureKind.P50, 7.0), (AlertMeasureKind.P95, 7.9), (AlertMeasureKind.Max, 8.0) })
+            foreach (var (threshold, read) in new[] { (5.5, value), (7, double.NaN), (9, value) })
+            {
+                var rule = TraceRule($"{kind}-{threshold}", "{}", kind, threshold);
+                Assert.Equal((rule.Id, read), (rule.Id, Math.Round(ValueOf(rule, await Read(rule, ev)), 9)));
+            }
+    }
+
+    /// <summary>
+    /// A percentile lies between the shortest and the longest span (#213): of spans of 6 ms it is 6 ms,
+    /// where it was read off the bucket's edges — a p95 of 9.75 ms, past a threshold no span reached. From
+    /// the statistics and from the spans, of a measure and of a rule saved before measures.
+    /// </summary>
+    [Fact]
+    public async Task A_percentile_rule_does_not_fire_at_a_threshold_no_span_reached()
+    {
+        Spans(100, service: "checkout", durationMs: 6);
+        var doubted = Doubted();
+        foreach (var kind in new[] { AlertMeasureKind.P50, AlertMeasureKind.P95, AlertMeasureKind.P99 })
+        {
+            var rule = TraceRule("m-" + kind, "{ service = \"checkout\" }", kind, 8, cmp: AlertComparator.GreaterThan);
+            var stats = await Read(rule);
+            var spans = await Read(rule, doubted);
+            Assert.Equal((AlertReadRoad.Stats, 6.0, AlertReadRoad.Spans, 6.0), (stats.Road, ValueOf(rule, stats), spans.Road, ValueOf(rule, spans)));
+        }
+        foreach (var metric in new[] { TraceMetricKind.P50Ms, TraceMetricKind.P95Ms, TraceMetricKind.P99Ms })
+            Assert.Equal(6, await ValueAsync(LegacyRule("l-" + metric, "checkout", metric, 8)));
+
+        await Check();
+        Assert.Empty(_sent);
+
+        TraceRule("reached", "{ service = \"checkout\" }", AlertMeasureKind.P95, 6);   // at least 6: every span did
+        await Check();
+        Assert.Equal("reached", Assert.Single(_sent).Rule.Id);
+    }
+
+    /// <summary>A row of no spans has no shortest one: its 0 is not the shortest of the others, whose percentile it would draw down.</summary>
+    [Fact]
+    public async Task A_service_of_no_spans_gives_a_percentile_no_lower_end()
+    {
+        var ev = NewEvaluator(traces: new StatsAlone([Timed("checkout", 100, durationMs: 6), new ServiceSegmentStats { ServiceName = "billing" }]));
+        _more.Add(ev);
+        foreach (var rule in new[] { TraceRule("all", "{}", AlertMeasureKind.P50, 8), LegacyRule("l-all", null, TraceMetricKind.P50Ms, 8) })
+            Assert.Equal((rule.Id, 6.0), (rule.Id, ValueOf(rule, await Read(rule, ev))));
     }
 
     [Fact]

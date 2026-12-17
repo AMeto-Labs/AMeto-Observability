@@ -21,7 +21,7 @@ public sealed class HistogramBucketsAllocTests
 
         // Warm: type initialiser, JIT.
         int acc = HistogramBuckets.IndexOf(1);
-        double pct = HistogramBuckets.Percentile(buckets, 0.5);
+        double pct = HistogramBuckets.Percentile(buckets, 0.5, 30_000_000, 4_000_000_000);
 
         // Read in up to five windows, the fewest held to nothing (AllocationWindows).
         var looking = AllocationWindows.Measure(below: 1, _ =>
@@ -29,7 +29,7 @@ public sealed class HistogramBucketsAllocTests
             for (int i = 0; i < 1_000; i++)
             {
                 acc += HistogramBuckets.IndexOf(i * 7_000_000L);
-                pct += HistogramBuckets.Percentile(buckets, 0.95);
+                pct += HistogramBuckets.Percentile(buckets, 0.95, 30_000_000, 4_000_000_000);
             }
         });
 
