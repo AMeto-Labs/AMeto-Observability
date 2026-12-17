@@ -118,6 +118,20 @@ public sealed class TraceQLExactValueTests
         }
     }
 
+    /// <summary>
+    /// A unit of one letter is one only where no letter follows: <c>5service</c> is a number and a word,
+    /// which the parser refuses by the word — not five seconds and <c>ervice</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("5service", "service")]
+    [InlineData("5minutes", "minutes")]
+    [InlineData("5hours",   "hours")]
+    public void A_letter_of_a_word_is_not_a_unit(string text, string word)
+    {
+        var tokens = TraceQLLexer.Tokenize(text.AsSpan());
+        Assert.Equal([(TokenKind.Number, "5"), (TokenKind.Ident, word)], tokens.Take(2).Select(t => (t.Kind, t.Text)));
+    }
+
     /// <summary>A negative one is refused as it was — one too small for a double to keep its sign included.</summary>
     [Theory]
     [InlineData("-1ms")]
