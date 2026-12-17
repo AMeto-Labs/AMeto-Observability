@@ -594,6 +594,19 @@ public sealed class TraceQLRootAndRegexTests
     }
 
     /// <summary>
+    /// The answer, asked up to five times: a pause of the machine can stretch one match past its 250 ms,
+    /// and what a match built of the automaton is there for the next.
+    /// </summary>
+    private static bool? Asked(Func<bool?> answer)
+    {
+        for (int tries = 1; ; tries++)
+        {
+            try { return answer(); }
+            catch (TraceQLException) when (tries < 5) { }
+        }
+    }
+
+    /// <summary>
     /// A "NO" THE CLOCK CUT SHORT IS NOT AN ANSWER. Past its state cap .NET 10's linear-time engine,
     /// given a clock, stops a thousand characters on and says "no match" of a value it has not read:
     /// every statement here matches at its very end, and of a hundred the engine alone loses all but
@@ -607,13 +620,30 @@ public sealed class TraceQLRootAndRegexTests
         string[] statements = Statements(100, " a zz");
 
         var name = new RegexPredicate(RegexTarget.Name, null, Pattern, negated: false);
-        var lost = statements.Count(s => name.Evaluate(Span(name: s)) != true);
-        _out.WriteLine($"the linear-time engine alone lost {statements.Count(s => !name.RegexForTest.IsMatch(s))} of {statements.Length}");
+        int lost = statements.Count(s => Asked(() => name.Evaluate(Span(name: s))) != true);
         Assert.Equal(0, lost);
         Assert.True(name.AskedAgainForTest);
 
         var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ \"" + Pattern + "\" }"));
-        Assert.DoesNotContain(statements, s => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = s }))) != false);
+        Assert.DoesNotContain(statements, s => Asked(() => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = s })))) != false);
+    }
+
+    /// <summary>
+    /// THE SECOND ASKING HAS THE FIRST'S CLOCK: the engine it is asked of backtracks, and
+    /// <c>(a+)+b</c> over two thousand a's, which the linear one answers at once, would keep it for
+    /// longer than anyone waits. The query ends with the words of any match past its 250 ms.
+    /// </summary>
+    [Fact]
+    public void A_second_asking_past_the_clock_ends_the_query_with_words()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*|(a+)+b", negated: false);
+        foreach (string s in Statements(5, " a zz")) Asked(() => node.Evaluate(Span(name: s)));
+
+        var ex = Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('a', 2_000))));
+        _out.WriteLine(ex.Message);
+        Assert.True(node.AskedAgainForTest);
+        Assert.Contains("ran longer than 250 ms on one value", ex.Message);
+        Assert.Contains("2000 characters", ex.Message);
     }
 
     /// <summary>
@@ -637,7 +667,7 @@ public sealed class TraceQLRootAndRegexTests
         }
 
         var capped = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*", negated: false);
-        foreach (string s in Statements(100, "")) Assert.Equal(false, capped.Evaluate(Span(name: s[..1_000])));
+        foreach (string s in Statements(100, "")) Assert.Equal(false, Asked(() => capped.Evaluate(Span(name: s[..1_000]))));
         Assert.False(capped.AskedAgainForTest, "a value of a thousand characters was asked of twice");
     }
 
