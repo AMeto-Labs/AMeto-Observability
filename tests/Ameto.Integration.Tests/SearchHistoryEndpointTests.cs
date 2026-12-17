@@ -320,6 +320,16 @@ public sealed class SearchHistoryEndpointTests : IClassFixture<AmetoWebAppFactor
             store = new SearchHistoryStore(new AuthDatabase(dir));
             Assert.Contains(@"{ .b = `x\ty` }", store.Get("ann", "traces").Recent);
 
+            // The same text searched or pinned here before the page reads the older entry: it is this build's from then on.
+            Execute(connectionString, Add + """
+                ('ann', 'traces', '{ .c = "x\ty" }', 0, '2026-08-09T10:00:00.0000000+00:00'),
+                ('ann', 'traces', '{ .d = "x\ty" }', 0, '2026-08-09T10:00:00.0000000+00:00')
+                """);
+            store.Record("ann", "traces", @"{ .c = ""x\ty"" }");
+            store.SetPinned("ann", "traces", @"{ .d = ""x\ty"" }", pinned: true);
+            Assert.Contains(@"{ .c = ""x\ty"" }", store.Get("ann", "traces").Recent);
+            Assert.Contains(@"{ .d = ""x\ty"" }", store.Get("ann", "traces").Pinned);
+
             store.Delete("ann", "traces", @"{ name =~ `/\d+` }");
             Assert.DoesNotContain(@"{ name =~ `/\d+` }", store.Get("ann", "traces").Pinned);
         }

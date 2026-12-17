@@ -886,7 +886,7 @@ describe('the rule editor, for trace and metric rules', () => {
     for (const [traceMetric, kind] of rows) {
       const { ed } = setup({ id: 'r2' }, {}, { rule: { ...LEGACY, traceMetric } });
       ed.rewriteAsTraceQL();
-      expect([traceMetric, ed.draft().measureKind, ed.draft().filter]).toEqual([traceMetric, kind, '{ service = \'check"out\' }']);
+      expect([traceMetric, ed.draft().measureKind, ed.draft().filter]).toEqual([traceMetric, kind, '{ service = "check\\"out" }']);
       TestBed.resetTestingModule();
     }
   });
