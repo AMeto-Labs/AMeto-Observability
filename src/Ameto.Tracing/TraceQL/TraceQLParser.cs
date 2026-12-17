@@ -192,8 +192,9 @@ public static class TraceQLParser
             {
                 Consume();
                 var (op, negated) = ParseOp();
+                string literal    = Peek().Text;
                 var val           = ParseScalar();
-                return BuildIntrinsicPredicate(t.Text, op, negated, val);
+                return BuildIntrinsicPredicate(t.Text, op, negated, val, literal);
             }
 
             throw new TraceQLException($"Unexpected token {t.Kind}('{t.Text}')");
@@ -299,7 +300,9 @@ public static class TraceQLParser
                 : new AttributePresencePredicate(key, present);
         }
 
-        private static SpanPredicate BuildIntrinsicPredicate(string name, TraceQLOp op, bool? negated, TraceQLValue val)
+        /// <param name="literal">The value as it was written: what a duration is read from, and what a refusal quotes.</param>
+        private static SpanPredicate BuildIntrinsicPredicate(
+            string name, TraceQLOp op, bool? negated, TraceQLValue val, string literal)
         {
             string lower = name.ToLowerInvariant();
 
@@ -337,18 +340,10 @@ public static class TraceQLParser
                 case "duration":
                     if (!val.IsNumber)
                         throw new TraceQLException("duration requires a number or duration literal");
-                    // A NEGATIVE DURATION IS REFUSED HERE, not compared: no span lasts -1ms, so
-                    // `duration > -1ms` would select everything and `duration < -1ms` nothing, each
-                    // without a word — and the bare-number spelling (nanoseconds) likewise. Only for
-                    // this intrinsic: an attribute can hold a negative duration (`.clock.skew < -5ms`).
-                    if (val.Number < 0)
-                        throw new TraceQLException(
-                            $"A span's duration cannot be negative ({val.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} ns)");
-                    return new DurationPredicate(op, (long)val.Number);
+                    return BuildDurationPredicate(op, literal);
 
                 case "status":
-                    var status = ParseStatus(val.StringVal ?? val.Number.ToString());
-                    return new StatusPredicate(op, status);
+                    return new StatusPredicate(op, ParseStatus(literal));
 
                 case "service" or "service.name":
                     return new ServicePredicate(op, val.StringVal ?? val.Number.ToString());
@@ -365,6 +360,44 @@ public static class TraceQLParser
                     // has to mean the same thing here as `.foo = nil` does above.
                     return TryBuildPresence(name, op, val) ?? new AttributePredicate(name, op, val);
             }
+        }
+
+        /// <summary>
+        /// The span's own duration against a literal, or a bare number of nanoseconds, read exactly
+        /// (#209). A span lasts a whole number of nanoseconds, so a literal with a part of one is
+        /// rounded by its operator, the way that keeps the condition the one asked: <c>&gt;=</c> and
+        /// <c>&lt;</c> take the next whole one up, <c>&gt;</c> and <c>&lt;=</c> the one below.
+        /// <c>=</c> is both of its ends, at least 2 ns and at most 1 for <c>1.5ns</c>, which no span is,
+        /// and <c>!=</c> either of the other two, which every span is — the plain answer to what was
+        /// asked, and no reason to refuse it.
+        ///
+        /// <para>A NEGATIVE DURATION IS REFUSED, not compared: no span lasts -1ms, so
+        /// <c>duration &gt; -1ms</c> would select everything and <c>duration &lt; -1ms</c> nothing, each
+        /// without a word. Only for this intrinsic: an attribute can hold a negative duration
+        /// (<c>.clock.skew &lt; -5ms</c>). So is one past the longest a span can last, which used to
+        /// be cut to it.</para>
+        /// </summary>
+        private static SpanPredicate BuildDurationPredicate(TraceQLOp op, string literal)
+        {
+            switch (DurationLiteral.Read(literal, out long atLeast, out long atMost))
+            {
+                case DurationBound.Reading.Negative:
+                    throw new TraceQLException($"A span's duration cannot be negative, and {literal} is");
+                case DurationBound.Reading.TooLarge:
+                    throw new TraceQLException(
+                        $"{literal} is above {long.MaxValue} ns, the longest a span's duration can be");
+                case DurationBound.Reading.NotANumber:   // the lexer read one: there is no such literal
+                    throw new TraceQLException($"'{literal}' is not a duration");
+            }
+
+            if (atLeast == atMost) return new DurationPredicate(op, atLeast);
+            return op switch
+            {
+                TraceQLOp.Gte or TraceQLOp.Lt => new DurationPredicate(op, atLeast),
+                TraceQLOp.Gt or TraceQLOp.Lte => new DurationPredicate(op, atMost),
+                TraceQLOp.Eq => new AndPredicate(new DurationPredicate(TraceQLOp.Gte, atLeast), new DurationPredicate(TraceQLOp.Lte, atMost)),
+                _            => new OrPredicate(new DurationPredicate(TraceQLOp.Lt, atLeast), new DurationPredicate(TraceQLOp.Gt, atMost)),
+            };
         }
 
         /// <summary>
@@ -395,13 +428,17 @@ public static class TraceQLParser
               + "'nestedSetParent >= 0' any other");
         }
 
+        /// <summary>
+        /// The status a word names, in any case; any other text is refused (#216). It used to be read
+        /// as <c>unset</c>, so <c>{ status = eror }</c> answered with every span whose status was never
+        /// set — most of a store — and nothing said that it was not the question.
+        /// </summary>
         private static SpanStatusCode ParseStatus(string s) => s.ToLowerInvariant() switch
         {
-            "error"       => SpanStatusCode.Error,
-            "ok"          => SpanStatusCode.Ok,
-            "unset"       => SpanStatusCode.Unset,
-            "err"         => SpanStatusCode.Error,
-            _             => SpanStatusCode.Unset,
+            "error" or "err" => SpanStatusCode.Error,
+            "ok"             => SpanStatusCode.Ok,
+            "unset"          => SpanStatusCode.Unset,
+            _                => throw new TraceQLException($"'{s}' is not a status: a span's status is error, ok or unset"),
         };
 
         private static SpanKind ParseKind(string s) => s.ToLowerInvariant() switch
