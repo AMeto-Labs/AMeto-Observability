@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Ameto.Core;
@@ -158,13 +159,13 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
     }
 
     /// <summary>
-    /// A row without its root lasts 0 as the list reads it, so "at most 0 ms" lists it, and a minimum
-    /// above 0 does not. The root has not arrived yet — a span is written when it ends, and a root ends
-    /// last — or it began before <c>from</c>, and the list, reading a window's spans by their start, did
-    /// not read it. Pinned as docs/API.md says it; issue #210 is to let an unknown duration pass no bound.
+    /// A trace lasts as long as its root, so of a row without one the list does not know how long: it
+    /// passes neither bound, and says <c>hasRoot: false</c> (#210). It was carried as 0, which every maximum
+    /// let through. The root has not arrived yet — a span is written when it ends, and a root ends last — or
+    /// it began before <c>from</c>, and the list, reading a window's spans by their start, did not read it.
     /// </summary>
     [Fact]
-    public async Task A_row_without_its_root_lasts_0_under_the_bounds()
+    public async Task A_row_without_its_root_passes_no_bound()
     {
         long baseNano = BaseOf(6);
         WriteChildSpan(Id(6, 0), baseNano, 2 * Ms);                     // its root not arrived
@@ -176,8 +177,57 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         var to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000);
         string window = $"from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}";
 
-        await AssertListsAsync($"maxDurationMs=0&{window}", Ids(6, 0, 1));
+        await AssertListsAsync($"maxDurationMs=0&{window}",      []);
+        await AssertListsAsync($"maxDurationMs=10000&{window}",  Ids(6, 2));
+        await AssertListsAsync($"minDurationMs=0&{window}",      Ids(6, 2));
         await AssertListsAsync($"minDurationMs=0.000001&{window}", Ids(6, 2));
+        await AssertListsAsync(window, Ids(6, 0, 1, 2));   // no bound: every one, as before
+
+        var whole = new TraceId(0, Id(6, 2)).ToString();
+        foreach (var row in await RowsAsync($"/api/traces?{window}&limit=100", $"/api/traces/stream?{window}&max=100"))
+            Assert.Equal(row.GetProperty("traceId").GetString() == whole ? (true, 3 * Ms) : (false, 0L),
+                         (row.GetProperty("hasRoot").GetBoolean(), row.GetProperty("durationNanos").GetInt64()));
+    }
+
+    /// <summary>The rows of the REST answer and, after them, of the stream's, as they were sent.</summary>
+    private async Task<List<JsonElement>> RowsAsync(string rest, string stream, object? post = null)
+    {
+        using var response = post is null ? await _client.GetAsync(rest) : await _client.PostAsJsonAsync(rest, post);
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.StatusCode == HttpStatusCode.OK, $"{(int)response.StatusCode}: {body}");
+        List<JsonElement> rows = [.. JsonDocument.Parse(body).RootElement.EnumerateArray()];
+        Assert.NotEmpty(rows);
+
+        var capture = await TestHelpers.CaptureSseAsync(_client, stream);
+        Assert.True(capture.Terminal == "done", $"the stream ended with {capture.Terminal}: {capture.Error}");
+        Assert.Equal(rows.Count, capture.Rows.Count);
+        return [.. rows, .. capture.Rows];
+    }
+
+    /// <summary>
+    /// A TraceQL row is of the spans that matched, and its duration is one of theirs: known, so never
+    /// <c>hasRoot: false</c>, which the page reads as "unknown". <c>null</c> where the root did not match —
+    /// the query cannot tell whether the trace has one — and <c>true</c> where it did.
+    /// </summary>
+    [Fact]
+    public async Task A_TraceQL_row_of_a_child_keeps_its_name_and_duration_and_does_not_say_it_has_no_root()
+    {
+        long baseNano = BaseOf(7);
+        WriteRootSpan(Id(7, 0), baseNano, 9 * Ms);
+        WriteChildSpan(Id(7, 0), baseNano + Ms, 2 * Ms);
+        string from = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms - 1000).ToString("O");
+        string to   = DateTimeOffset.FromUnixTimeMilliseconds(baseNano / Ms + 1000).ToString("O");
+
+        foreach (var (ql, name, duration, hasRoot) in new[]
+                 {
+                     ("{ name = \"SELECT orders\" }",           "SELECT orders", 2 * Ms, JsonValueKind.Null),
+                     ("{ service = \"duration-bounds\" }", "GET /orders",   9 * Ms, JsonValueKind.True),
+                 })
+            foreach (var row in await RowsAsync("/api/traces/query",
+                         $"/api/traces/query/stream?ql={Uri.EscapeDataString(ql)}&from={Uri.EscapeDataString(from)}&to={Uri.EscapeDataString(to)}&max=10",
+                         post: new { query = ql, from, to, limit = 10 }))
+                Assert.Equal((name, duration, hasRoot),
+                             (row.GetProperty("name").GetString(), row.GetProperty("durationNanos").GetInt64(), row.GetProperty("hasRoot").ValueKind));
     }
 
     /// <summary>

@@ -52,13 +52,14 @@ public static class TraceQueryEndpointMapper
             var  read          = await statsProvider.GetWindowStatsAsync(from, to, ctx.RequestAborted);
             var  perService    = read.Services;
             var  mergedBuckets = new uint[HistogramBuckets.Count];
-            long spans = 0, maxDuration = 0;
+            long spans = 0, maxDuration = 0, minDuration = long.MaxValue;
             foreach (var svc in perService)
             {
                 for (int i = 0; i < HistogramBuckets.Count; i++)
                     mergedBuckets[i] += svc.Buckets[i];
                 spans += svc.SpanCount;
                 if (svc.MaxDurationNanos > maxDuration) maxDuration = svc.MaxDurationNanos;
+                if (svc.SpanCount > 0 && svc.MinDurationNanos < minDuration) minDuration = svc.MinDurationNanos;
             }
 
             var volume = await summaryProvider.GetTraceVolumeAsync(from, to, buckets, ctx.RequestAborted);
@@ -90,9 +91,9 @@ public static class TraceQueryEndpointMapper
             {
                 TotalTraces    = volume.TotalTraces,
                 ErrorRate      = volume.TotalTraces > 0 ? (double)volume.ErrorTraces / volume.TotalTraces * 100.0 : 0,
-                P50LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.50),
-                P95LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.95),
-                P99LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.99),
+                P50LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.50, minDuration, maxDuration),
+                P95LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.95, minDuration, maxDuration),
+                P99LatencyMs   = HistogramBuckets.Percentile(mergedBuckets, 0.99, minDuration, maxDuration),
                 ThroughputRps  = volume.TotalTraces / windowSeconds,
                 TotalSparkline = volume.TotalSparkline,
                 ErrorSparkline = volume.ErrorSparkline,
@@ -155,10 +156,10 @@ public static class TraceQueryEndpointMapper
                         service       = s.ServiceName,
                         spanCount     = s.SpanCount,
                         errorCount    = s.ErrorCount,
-                        p50Ms         = HistogramBuckets.Percentile(buckets, 0.50),
-                        p95Ms         = HistogramBuckets.Percentile(buckets, 0.95),
-                        p99Ms         = HistogramBuckets.Percentile(buckets, 0.99),
-                        p999Ms        = HistogramBuckets.Percentile(buckets, 0.999),
+                        p50Ms         = HistogramBuckets.Percentile(buckets, 0.50,  s.MinDurationNanos, s.MaxDurationNanos),
+                        p95Ms         = HistogramBuckets.Percentile(buckets, 0.95,  s.MinDurationNanos, s.MaxDurationNanos),
+                        p99Ms         = HistogramBuckets.Percentile(buckets, 0.99,  s.MinDurationNanos, s.MaxDurationNanos),
+                        p999Ms        = HistogramBuckets.Percentile(buckets, 0.999, s.MinDurationNanos, s.MaxDurationNanos),
                         buckets       = BuildBucketList(s.Buckets),
                         exact         = s.OutsideAtMost == 0 && !read.Unreadable,
                         outsideAtMost = s.OutsideAtMost,
@@ -1430,6 +1431,7 @@ public static class TraceQueryEndpointMapper
                 StartTimeUnixNano = s.RootStartNano,
                 DurationNanos     = s.DurationNanos,
                 SpanCount         = (int)s.SpanCount,
+                HasRoot           = s.HasRoot,
             });
             // Stopped with summaries still unexamined — whatever is in them is behind this page.
             if (traces.Count >= limit) { postFilterStoppedEarly = true; break; }
@@ -1564,6 +1566,18 @@ public sealed class TraceRowDto
     public long     StartTimeUnixNano { get; init; }
     public long     DurationNanos     { get; init; }
     public int      SpanCount         { get; init; }
+
+    /// <summary>
+    /// Whether the row is the trace's ROOT span's: its name, start, duration and HTTP fields.
+    /// <list type="bullet">
+    /// <item><c>false</c> — on the trace list alone: the list read no root of the trace, so its duration is
+    /// not known and <see cref="DurationNanos"/> is 0 for want of one.</item>
+    /// <item><c>null</c> — a TraceQL row of a trace whose root is not among the spans that matched: the row
+    /// is of the earliest of those, its duration that span's own, and whether the trace has a root was
+    /// not asked.</item>
+    /// </list>
+    /// </summary>
+    public bool?    HasRoot           { get; init; }
 }
 
 /// <summary>

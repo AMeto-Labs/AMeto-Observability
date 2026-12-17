@@ -11,6 +11,12 @@ public sealed class ServiceEdgeRecord
     public uint   CallCount   { get; init; }
     public uint   ErrorCount  { get; init; }
     public uint[] Buckets     { get; init; } = new uint[HistogramBuckets.Count];
+
+    /// <summary>The shortest of the calls — of a sidecar written before it was recorded, the lower edge of the first bucket that holds one.</summary>
+    public long   MinDurationNanos { get; internal set; }
+
+    /// <summary>The longest of them — likewise, the upper edge of the last bucket that holds one.</summary>
+    public long   MaxDurationNanos { get; internal set; }
 }
 
 /// <summary>
@@ -21,12 +27,20 @@ public sealed class ServiceEdgeRecord
 ///   Magic uint32 | Version uint16 | EdgeCount uint32
 ///   per edge: fromLen uint16 | from UTF-8 | toLen uint16 | to UTF-8
 ///             callCount uint32 | errorCount uint32 | buckets uint32[19]
+///   from version 2, after the edges and in their order:
+///   per edge: minDurationNanos int64 | maxDurationNanos int64
 /// </code>
+/// <para>The limits come after the edges so that a build that knows version 1 alone still draws the map
+/// from such a file: it reads the edges and stops. Its merge asks that the file end there and leaves the
+/// source to the merge that rebuilds edges from spans.</para>
 /// </summary>
 internal static partial class ServiceGraphSidecar
 {
     private const uint   GraphMagic = 0x52_44_54_47; // "RDTG"
-    private const ushort Version    = 1;
+    private const ushort Version    = 2;
+
+    /// <summary>The first version that records each edge's shortest and longest call.</summary>
+    private const ushort LimitsSince = 2;
 
     // ── Writer ────────────────────────────────────────────────────────────────
 
@@ -92,14 +106,15 @@ internal static partial class ServiceGraphSidecar
                 edge = new MutableEdge();
                 edges[key] = edge;
             }
-            edge.CallCount++;
-            if (s.Status == SpanStatusCode.Error) edge.ErrorCount++;
-            edge.Buckets[HistogramBuckets.IndexOf(s.DurationNanos)]++;
+            edge.Count(s.Status, s.DurationNanos);
         }
 
-        if (edges.Count == 0) return;
+        if (edges.Count > 0) WriteFile(outputPath ?? Path.ChangeExtension(baseTrcPath, ".svcgraph"), edges);
+    }
 
-        string path = outputPath ?? Path.ChangeExtension(baseTrcPath, ".svcgraph");
+    /// <summary>Writes the edges to <paramref name="path"/>, fsynced: the one writer, of a flush and of a merge.</summary>
+    private static void WriteFile(string path, Dictionary<(string From, string To), MutableEdge> edges)
+    {
         // Create (not CreateNew): a temp name may carry the residue of a flush that died.
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096);
         using var bw = new BinaryWriter(fs);
@@ -117,6 +132,11 @@ internal static partial class ServiceGraphSidecar
             bw.Write(e.CallCount);
             bw.Write(e.ErrorCount);
             foreach (var b in e.Buckets) bw.Write(b);
+        }
+        foreach (var e in edges.Values)
+        {
+            bw.Write(e.MinNanos);
+            bw.Write(e.MaxNanos);
         }
 
         bw.Flush();
@@ -137,7 +157,7 @@ internal static partial class ServiceGraphSidecar
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != GraphMagic) return [];
-            br.ReadUInt16(); // version
+            ushort version = br.ReadUInt16();
             // THE RULE, AND IT IS THE SAME RULE EVERYWHERE: a count read out of a file is bounded
             // by the bytes of that file which could hold what it counts. An edge costs at least its
             // two length prefixes, its call and error counts, and one uint per histogram bucket, so
@@ -173,9 +193,21 @@ internal static partial class ServiceGraphSidecar
                     Buckets = buckets,
                 });
             }
+            ReadLimits(br, version, result);
             return result;
         }
         catch { return []; }
+    }
+
+    /// <summary>
+    /// Each edge's shortest and longest call, from where <paramref name="br"/> stands after the edges; of a
+    /// file that records none, what its buckets allow (<see cref="HistogramBuckets.Limits"/>).
+    /// </summary>
+    private static void ReadLimits(BinaryReader br, ushort version, List<ServiceEdgeRecord> edges)
+    {
+        foreach (var e in edges)
+            (e.MinDurationNanos, e.MaxDurationNanos) =
+                version >= LimitsSince ? (br.ReadInt64(), br.ReadInt64()) : HistogramBuckets.Limits(e.Buckets);
     }
 
     private sealed class MutableEdge
@@ -183,5 +215,17 @@ internal static partial class ServiceGraphSidecar
         public uint   CallCount  = 0;
         public uint   ErrorCount = 0;
         public uint[] Buckets    = new uint[HistogramBuckets.Count];
+        public long   MinNanos   = long.MaxValue;
+        public long   MaxNanos   = long.MinValue;
+
+        /// <summary>Counts one call: the child span's status and duration.</summary>
+        public void Count(SpanStatusCode status, long durationNanos)
+        {
+            CallCount++;
+            if (status == SpanStatusCode.Error) ErrorCount++;
+            Buckets[HistogramBuckets.IndexOf(durationNanos)]++;
+            MinNanos = Math.Min(MinNanos, durationNanos);
+            MaxNanos = Math.Max(MaxNanos, durationNanos);
+        }
     }
 }

@@ -53,32 +53,62 @@ public static class HistogramBuckets
         return bounds.Length; // last bucket
     }
 
-    /// <summary>Compute a percentile (0–1) from merged histogram buckets.</summary>
-    public static double Percentile(ReadOnlySpan<uint> buckets, double p)
+    /// <summary>
+    /// A percentile (0–1) of the durations counted in <paramref name="buckets"/>, in ms: the one of its rank
+    /// is in a bucket, and is placed there by its rank between the bucket's edges — drawn in to the shortest
+    /// and the longest duration counted (<see cref="EdgesMs(int, long, long)"/>), so a percentile never lies
+    /// outside [min, max]. A hundred spans of 6 ms gave a p95 of 9.75 ms, above their own longest.
+    /// 0 when nothing was counted.
+    /// </summary>
+    public static double Percentile(ReadOnlySpan<uint> buckets, double p, long minNanos, long maxNanos)
     {
         long total = 0;
         foreach (var b in buckets) total += b;
         if (total == 0) return 0;
 
-        long target = (long)Math.Ceiling(p * total);
-        long cum = 0;
-        var bounds = Bounds;
+        long rank = Math.Clamp((long)Math.Ceiling(p * total), 1, total);
+        long before = 0;
+        int  i = 0;
+        while (before + buckets[i] < rank) before += buckets[i++];
 
-        for (int i = 0; i < buckets.Length; i++)
-        {
-            cum += buckets[i];
-            if (cum >= target)
-            {
-                // Interpolate within bucket [lower, upper)
-                double lower = i == 0              ? 0 : bounds[i - 1] / 1_000_000.0;
-                double upper = i >= bounds.Length  ? bounds[^1] / 1_000_000.0 * 2
-                                                   : bounds[i]  / 1_000_000.0;
-                double prevCum = cum - buckets[i];
-                double frac = buckets[i] == 0 ? 0 : (target - prevCum) / (double)buckets[i];
-                return lower + (upper - lower) * frac;
-            }
-        }
-        return bounds[^1] / 1_000_000.0;
+        var (low, high) = EdgesMs(i, minNanos, maxNanos);
+        return Math.Min(low + (high - low) * ((rank - before) / (double)buckets[i]), high);
+    }
+
+    /// <summary>
+    /// A bucket's edges in ms. The last one has no upper bound: it is taken to reach twice its lower one.
+    /// </summary>
+    public static (double Low, double High) EdgesMs(int bucket)
+    {
+        var bounds = Bounds;
+        return (bucket == 0 ? 0 : bounds[bucket - 1] / 1_000_000.0,
+                bucket < bounds.Length ? bounds[bucket] / 1_000_000.0 : bounds[^1] / 1_000_000.0 * 2);
+    }
+
+    /// <summary>
+    /// The part of a bucket the durations counted can lie in: its edges, drawn in to the shortest and the
+    /// longest of them where these fall inside it. One that falls outside says nothing of this bucket and
+    /// leaves its edge — as a limit nobody measured does, given as 0 or <c>long.MaxValue</c>. The last bucket
+    /// reaches the longest duration however far that is.
+    /// </summary>
+    public static (double Low, double High) EdgesMs(int bucket, long minNanos, long maxNanos)
+    {
+        var (low, high) = EdgesMs(bucket);
+        double min = minNanos / 1_000_000.0, max = maxNanos / 1_000_000.0;
+        if (max >= low && (max < high || bucket == Count - 1 && maxNanos != long.MaxValue)) high = max;
+        if (min > low && min <= high) low = min;
+        return (low, high);
+    }
+
+    /// <summary>What the buckets alone say of the shortest and the longest duration counted: the outer edges of the first and the last that hold one.</summary>
+    internal static (long MinNanos, long MaxNanos) Limits(ReadOnlySpan<uint> buckets)
+    {
+        int first = 0, last = buckets.Length - 1;
+        while (first < buckets.Length && buckets[first] == 0) first++;
+        while (last > first && buckets[last] == 0) last--;
+        var bounds = Bounds;
+        return (first == 0 || first > bounds.Length ? 0 : bounds[first - 1],
+                last < bounds.Length ? bounds[last] : bounds[^1] * 2);
     }
 }
 

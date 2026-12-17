@@ -488,6 +488,7 @@ public static partial class TraceQLExecutor
             if (s.Status == SpanStatusCode.Error) hasErr = true;
             services.Add(s.ServiceName);
         }
+        bool ofRoot = root is not null;
         root ??= spans.MinBy(s => s.StartTimeUnixNano)!;
 
         // OUT OF THE BLOB, NOT OUT OF THE MEMOISED DICTIONARY — the same walk the trace list
@@ -513,6 +514,7 @@ public static partial class TraceQLExecutor
             StartTimeUnixNano = root.StartTimeUnixNano,
             DurationNanos     = root.DurationNanos,
             SpanCount         = spans.Count,
+            HasRoot           = ofRoot ? true : null,
         };
     }
 
