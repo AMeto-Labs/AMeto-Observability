@@ -710,6 +710,13 @@ public static class OtlpTraceStreamParser
     }
 
     // ── AnyValue → msgpack (with promotion capture) ────────────────────────────
+
+    /// <summary>
+    /// One AnyValue → one msgpack value, whatever it holds: the count in the map's header is of pairs, and a pair of no
+    /// value, or of two, leaves a map that does not read — stored as nil, so that the span loses every attribute it has.
+    /// The first case of the oneof decides; a second (not OTLP) is skipped. A member that is not what its name says is
+    /// the one value lost, nil, and not a request refused.
+    /// </summary>
     private static void WriteAnyValue(
         ref Utf8JsonReader reader, ref MessagePackWriter w,
         SpanKeyKind keyKind, ref SpanPromotion promo, int depth = 0)
@@ -718,6 +725,7 @@ public static class OtlpTraceStreamParser
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
+            if (wrote) { reader.Skip(); continue; }
 
             if (JsonStringText.NameIs(ref reader, "stringValue"u8))
             {
@@ -735,31 +743,31 @@ public static class OtlpTraceStreamParser
             else if (JsonStringText.NameIs(ref reader, "boolValue"u8))
             {
                 reader.Read();
-                w.Write(reader.TokenType == JsonTokenType.True); wrote = true;
+                if (reader.TokenType is JsonTokenType.True or JsonTokenType.False) w.Write(reader.TokenType == JsonTokenType.True);
+                else w.WriteNil();
+                wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "doubleValue"u8))
             {
                 reader.Read();
-                reader.TryGetDouble(out double d); w.Write(d); wrote = true;
+                WriteDouble(ref reader, ref w);
+                wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "arrayValue"u8))
             {
                 if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
                     WriteArrayValue(ref reader, ref w, depth);
-                else reader.Skip();
+                else w.WriteArrayHeader(0);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "kvlistValue"u8))
             {
                 if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
                     WriteKvlistValue(ref reader, ref w, depth);
-                else reader.Skip();
+                else w.WriteMapHeader(0);
                 wrote = true;
             }
-            else
-            {
-                reader.Skip();
-            }
+            reader.Skip();   // what an unknown member holds, or an object or an array where another kind belongs, whole
         }
         if (!wrote) w.WriteNil();
     }
@@ -820,9 +828,48 @@ public static class OtlpTraceStreamParser
             return;
         }
 
-        reader.TryGetInt64(out long v);   // a bare JSON number: 0 when it does not fit
+        // A bare JSON number, when it is an int64. Anything else is nil, as above: TryGetInt64 THROWS on a token that is
+        // not a number — the whole request was answered 400 for a true in one attribute — and leaves 0 for 1.5.
+        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt64(out long v))
+        {
+            w.WriteNil();
+            return;
+        }
         promo.Capture(keyKind, v);
         w.Write(v);
+    }
+
+    /// <summary>
+    /// <c>doubleValue</c>: a JSON number, or the text of one. proto3 JSON writes <c>"NaN"</c>, <c>"Infinity"</c> and
+    /// <c>"-Infinity"</c> as strings, JSON having no number for them, and lets a reader take any other double quoted;
+    /// <see cref="Utf8JsonReader.TryGetDouble"/> throws on a string, so one such attribute cost the request a 400.
+    /// Anything else is nil.
+    /// </summary>
+    private static void WriteDouble(ref Utf8JsonReader reader, ref MessagePackWriter w)
+    {
+        double value = 0;
+        bool   read  = reader.TokenType == JsonTokenType.Number ? reader.TryGetDouble(out value)
+                     : reader.TokenType == JsonTokenType.String && TryReadDoubleText(ref reader, out value);
+        if (read) w.Write(value);
+        else      w.WriteNil();
+    }
+
+    /// <summary>The current string token as a double, whole or not at all, as <see cref="TryReadInt64Text"/> reads an int64.</summary>
+    private static bool TryReadDoubleText(ref Utf8JsonReader reader, out double value)
+    {
+        if (reader.ValueIsEscaped) return TryReadEscapedDouble(ref reader, out value);
+
+        ReadOnlySpan<byte> raw = reader.ValueSpan;
+        return Utf8Parser.TryParse(raw, out value, out int consumed) && consumed == raw.Length;
+    }
+
+    /// <summary>Its own frame, as <see cref="TryReadEscapedInt64"/>. An exact double is 17 digits; a text past the buffer is nil.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool TryReadEscapedDouble(ref Utf8JsonReader reader, out double value)
+    {
+        Span<byte> tmp = stackalloc byte[64];
+        if (!JsonStringText.TryUnescape(reader.ValueSpan, tmp, out int len)) { value = 0; return false; }   // outgrew the buffer
+        return Utf8Parser.TryParse(tmp[..len], out value, out int used) && used == len;
     }
 
     /// <summary>
@@ -913,14 +960,22 @@ public static class OtlpTraceStreamParser
 
     // ── Nested array / kvlist (no promotion inside) ────────────────────────────
 
+    /// <summary>
+    /// ArrayValue → msgpack array. One with no <c>values</c> is the EMPTY array: proto3 JSON leaves an empty repeated
+    /// field out, so <c>{"arrayValue":{}}</c> is how a conformant exporter writes it, and protobuf stores the same. It
+    /// was no value at all, and the map lost its count.
+    /// </summary>
     private static void WriteArrayValue(ref Utf8JsonReader reader, ref MessagePackWriter w, int depth)
     {
+        bool header = false;
         SpanPromotion none = default;   // a nested value promotes nothing
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
             if (JsonStringText.NameIs(ref reader, "values"u8) && reader.Read() && reader.TokenType == JsonTokenType.StartArray)
             {
+                if (header) { reader.Skip(); continue; }   // a second "values" (not OTLP): the first is the array
+
                 var tmp = NestBuffer(depth);
                 var tw  = new MessagePackWriter(tmp);
                 int n = 0;
@@ -937,19 +992,25 @@ public static class OtlpTraceStreamParser
                 w.WriteArrayHeader(n);
                 w.WriteRaw(tmp.WrittenSpan);
                 ReleaseNestBuffer(depth);
+                header = true;
             }
             else reader.Skip();
         }
+        if (!header) w.WriteArrayHeader(0);
     }
 
+    /// <summary>KvlistValue → msgpack map; one with no <c>values</c> is the empty map, as <see cref="WriteArrayValue"/> has it.</summary>
     private static void WriteKvlistValue(ref Utf8JsonReader reader, ref MessagePackWriter w, int depth)
     {
+        bool header = false;
         SpanPromotion none = default;   // a nested kvlist entry promotes nothing
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
             if (JsonStringText.NameIs(ref reader, "values"u8) && reader.Read() && reader.TokenType == JsonTokenType.StartArray)
             {
+                if (header) { reader.Skip(); continue; }
+
                 var tmp = NestBuffer(depth);
                 var tw  = new MessagePackWriter(tmp);
                 int n = 0;
@@ -959,9 +1020,11 @@ public static class OtlpTraceStreamParser
                 w.WriteMapHeader(n);
                 w.WriteRaw(tmp.WrittenSpan);
                 ReleaseNestBuffer(depth);
+                header = true;
             }
             else reader.Skip();
         }
+        if (!header) w.WriteMapHeader(0);
     }
 
     // ── Small helpers ──────────────────────────────────────────────────────────
