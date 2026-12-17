@@ -629,6 +629,61 @@ public sealed class TraceQLRootAndRegexTests
     }
 
     /// <summary>
+    /// EVERY CHARACTER IS READ, AND READ ONCE, in a value longer than the hundred thousand the engine
+    /// reads between two looks at its clock: a word that lies across that place is found, and three
+    /// digits there are not four. Asked of the node and of the shared walk on an attribute, under
+    /// <c>=~</c> and <c>!~</c>. Reverted (the end anchored by <c>\z</c> alone): both answers are wrong.
+    /// </summary>
+    [Fact]
+    public void A_value_longer_than_the_clock_s_stride_is_read_to_the_letter()
+    {
+        foreach (int at in new[] { 99_999, 100_000, 100_001, 200_000 })
+        {
+            string before = new('x', at - 2), after = new('y', 60);
+            foreach (var (pattern, value, matches) in new[]
+                     {
+                         (".*TimeoutException.*", before + "TimeoutException" + after, true),
+                         (@".*\d{4}.*",          before + "x123" + after,             false),
+                         (@".*\d{3}.*",          before + "x123" + after,             true),
+                         (".*[^x]",               before + "x",                        false),
+                     })
+            {
+                string told = $"{pattern} at {at}";
+                var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+                Assert.Equal((told, matches), (told, Asked(() => node.Evaluate(Span(name: value)))!.Value));
+                var walk = new SpanPredicateEvaluator(TraceQLParser.Parse("{ .db.statement !~ \"" + pattern + "\" }"));
+                Assert.Equal((told, !matches), (told, Asked(() => walk.Evaluate(Blobbed(Span(attrs: new() { ["db.statement"] = value }))))!.Value));
+            }
+        }
+    }
+
+    /// <summary>
+    /// THE LAST CHARACTER COUNTS when the automaton is at its state cap: of a value whose last one needs a
+    /// state the automaton does not have, the answer was the one for the value without it — a "no" for one
+    /// that ends as it must, and a "yes" for one that does not. The values are short: nothing here is asked
+    /// of the second engine. Reverted (<c>\z</c> alone): 1183 of the 1700 wrong under the first pattern,
+    /// 510 under the second.
+    /// </summary>
+    [Theory]
+    [InlineData(".*a.{0,100}z",    true)]
+    [InlineData(".*a.{0,100}[^z]", false)]
+    public void Past_the_state_cap_the_last_character_of_a_value_is_read_too(string pattern, bool endsInZ)
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, pattern, negated: false);
+        string[] statements = Statements(100, "");
+        foreach (string s in statements) Asked(() => node.Evaluate(Span(name: s)));   // and the automaton is at its cap
+
+        int wrong = 0;
+        foreach (string s in statements[..20])
+            for (int n = 110; n < 700; n += 7)
+            {
+                bool matches = endsInZ && s.LastIndexOf('a', n - 1) >= n - 101;       // a z, and an a at most a hundred before it
+                if (Asked(() => node.Evaluate(Span(name: s[..n] + "z"))) != matches) wrong++;
+            }
+        Assert.Equal(0, wrong);
+    }
+
+    /// <summary>
     /// THE SECOND ASKING HAS THE FIRST'S CLOCK: the engine it is asked of backtracks, and
     /// <c>(a+)+b</c> over two thousand a's, which the linear one answers at once, would keep it for
     /// longer than anyone waits. The query ends with the words of any match past its 250 ms.
@@ -665,6 +720,15 @@ public sealed class TraceQLRootAndRegexTests
             Assert.DoesNotContain(statements, s => node.Evaluate(Span(name: s)) != false);
             Assert.False(node.AskedAgainForTest, $"{pattern} was asked again");
         }
+
+        // An automaton of a few megabytes is far from the cap as well: what it allocates is not judged
+        // by what an ordinary pattern's does. Counted, so that the case stays one of megabytes.
+        var middling = new RegexPredicate(RegexTarget.Name, null, @".*select \w+.{0,30}zz.*", negated: false);
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        foreach (string s in statements[..20]) Assert.Equal(false, Asked(() => middling.Evaluate(Span(name: s))));
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.InRange(allocated, 2 << 20, 7 << 20);
+        Assert.False(middling.AskedAgainForTest, $"an automaton of {allocated:N0} bytes was taken for one at its cap");
 
         var capped = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,100}zz.*", negated: false);
         foreach (string s in Statements(100, "")) Assert.Equal(false, Asked(() => capped.Evaluate(Span(name: s[..1_000]))));

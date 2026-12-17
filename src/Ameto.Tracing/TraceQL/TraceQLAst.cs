@@ -579,7 +579,8 @@ public enum RegexTarget { Name, Service, Attribute }
 ///
 /// <para><b>ANCHORED AT BOTH ENDS</b>, as Tempo's are: <c>=~ "ab"</c> finds "ab" and not "xaby", and
 /// "contains" is written <c>".*ab.*"</c>. Anchored by <c>\A</c> and <c>\z</c>, not <c>^</c> and
-/// <c>$</c>: <c>$</c> also matches before a last line break, so <c>^ab$</c> finds "ab\n".</para>
+/// <c>$</c>: <c>$</c> also matches before a last line break, so <c>^ab$</c> finds "ab\n". The end is
+/// written <c>\Z\z</c>, which means what <c>\z</c> means and is read by another loop (<see cref="Anchored"/>).</para>
 ///
 /// <para><b>CASE IS IGNORED</b>, as every string comparison of this TraceQL ignores it (Tempo's
 /// regular expressions do not, and the TraceQL reference says so) — by the rules of .NET's regular
@@ -673,10 +674,13 @@ public sealed class RegexPredicate : SpanPredicate
 
     /// <summary>
     /// What <see cref="_regex"/>'s matches may allocate with its automaton surely under the engine's
-    /// state cap — 125 000 nodes, each an object, so millions of bytes; measured, 50 MB when it is
-    /// reached. An ordinary pattern's matches allocate 2 to 110 KB in all.
+    /// state cap: 125 000 nodes, each an object of its own with its entry in the engine's cache, so no
+    /// less than a hundred bytes — measured over nine patterns, 41 to 70 MB when the cap is reached. An
+    /// ordinary pattern's matches allocate 2 to 110 KB in all. FAR ABOVE THAT, NOT JUST ABOVE: the count
+    /// of an alert rule's predicate lives as long as the process does, and a collection that runs during
+    /// a match adds up to some 8 KB that the match did not allocate.
     /// </summary>
-    private const long SmallAutomatonBytes = 1 << 20;
+    private const long SmallAutomatonBytes = 8 << 20;
 
     /// <summary>
     /// Held for a match of <see cref="_regex"/>, so that what it allocated is counted before another's
@@ -790,7 +794,21 @@ public sealed class RegexPredicate : SpanPredicate
         return (_backtracking ??= new Regex(Anchored(Pattern), Options & ~RegexOptions.NonBacktracking, MatchTimeout)).IsMatch(text);
     }
 
-    private static string Anchored(string pattern) => @"\A(?:" + pattern + @")\z";
+    /// <summary>
+    /// The pattern held to the whole value. <c>\Z\z</c> IS <c>\z</c> — the end, and not before a last line
+    /// break — AND IT IS NOT REDUNDANT: .NET 10 reads a pattern without <c>\Z</c> by a faster loop that is
+    /// wrong in two places, and one with it by the general loop, which is right in both.
+    /// <list type="bullet">
+    /// <item>It looks at the clock every hundred thousand characters, having taken the step already, and
+    /// reads the character it stopped at twice (dotnet/runtime#134653). Of a value longer than that,
+    /// <c>.*TimeoutException.*</c> lost the one that lay there, and <c>.*\d{4}.*</c> found three digits.</item>
+    /// <item>Its automaton at the state cap, a value whose last character needs a new state is answered
+    /// without that character, at any length.</item>
+    /// </list>
+    /// Measured on ordinary patterns, the general loop takes 1 to 1.4 times as long: 0.27 ms for a value of
+    /// 100 KB against 0.23. When .NET has both right, <c>\z</c> alone will do.
+    /// </summary>
+    private static string Anchored(string pattern) => @"\A(?:" + pattern + @")\Z\z";
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private TraceQLException TooSlow(int chars) => new(
