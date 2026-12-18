@@ -68,10 +68,11 @@ internal sealed class TraceTools
 
     /// <summary>
     /// Runs <paramref name="tool"/>. A filter the engine could not run to its end — a regular
-    /// expression past its clock on one value, or a query's matches past their budget
+    /// expression past its clock on one value, or a call's matches past their budget
     /// (<see cref="TraceQLMatchBudget"/>), wherever the tool evaluates it — is the filter's own fault,
     /// refused as a filter that does not parse is: an error for the AI, recorded as refused, and no
-    /// failure of the server's to log (<see cref="Stopped"/>).
+    /// failure of the server's to log (<see cref="Stopped"/>). Save a search that moved before it was
+    /// stopped: it answers what it sent, with its cursor, and says why it is a part (<see cref="PageAsync"/>).
     /// </summary>
     public async Task<ToolResult> RunAsync(string tool, ToolCall call, CancellationToken ct)
     {
@@ -437,6 +438,12 @@ internal sealed class TraceTools
             NoteOtherWindow(sb, handed, frame);
         bool storePartial = NoteAvailability(sb, state);
         if (timedOut) sb.Append("note: the search ran out of its time budget, so this is a part of the result. Narrow the window or the filter.\n");
+        // The filter's matches ran past their budget, or one past its clock, once the call had moved
+        // (PageAsync): what it sent stands, and the cursor goes on from there with a budget of its
+        // own. A call that cannot move past the same place is refused in the same words (RunAsync).
+        if (found.Matched is { } matched)
+            sb.Append("note: the search stopped before the end of the window, so this is a part of the result. ")
+              .Append(Stopped(matched, TraceGuard.ScopeHoldsPattern(call.Profile))).Append('\n');
         if (found.Unreadable)
             sb.Append("note: a part of the window is stored in files that could not be read; traces in it are missing from these results.\n");
         if (found.Skipped)
@@ -573,7 +580,7 @@ internal sealed class TraceTools
         return new ToolResult
         {
             Text   = sb.ToString(),
-            Status = timedOut ? ToolResult.TimedOut : trimmed ? ToolResult.Trimmed : ToolResult.Ok,
+            Status = timedOut ? ToolResult.TimedOut : trimmed || found.Matched is not null ? ToolResult.Trimmed : ToolResult.Ok,
             Events = shown,
             Stats  = stats,
             Filter = asWritten,
@@ -590,11 +597,21 @@ internal sealed class TraceTools
     /// the search could not move past, if it stopped so; the trace whose read the time budget
     /// cut, when the call ran out of time before it moved; and the instants the largest page cut,
     /// each of which the call sent what it met of and went on below, highest first
-    /// (<see cref="Cuts"/>).
+    /// (<see cref="Cuts"/>); and what stopped the filter, when the engine could not run it to its end
+    /// once the call had moved (<see cref="Matched"/>).
     /// </summary>
     private sealed record Found(
         List<Hit> Rows, List<TraceCursor.Mark> Marks, TraceCursor.Mark? Next, bool Skipped, bool Unreadable,
-        List<string> Named, List<string> NamedAbove, Stall? Stalled, string? CutRead, List<long> Cuts);
+        List<string> Named, List<string> NamedAbove, Stall? Stalled, string? CutRead, List<long> Cuts)
+    {
+        /// <summary>
+        /// The engine's stop of the filter — the call's matches past their budget, or one past its
+        /// clock on one value — when it came after the call had moved: the rows sent stand, and the
+        /// cursor goes on from the last of them (<see cref="PageAsync"/>). Null: the filter ran to
+        /// the call's end.
+        /// </summary>
+        public TraceQLException? Matched { get; init; }
+    }
 
     /// <summary>The most trace ids a note names; past them, how many more.</summary>
     private const int NamedIds = 5;
@@ -751,6 +768,14 @@ internal sealed class TraceTools
     /// band was read — a span written between two pages — and is said to be passed over.</item>
     /// <item>Out of time, the call ends where the boundary stands: a trace whose read was cut is not
     /// sent, so no row is ever made of a part of its trace.</item>
+    /// <item>The call's regular expressions match for <see cref="TraceQLMatchBudget.Limit"/> all
+    /// together: its pages — a page asked again included — and its reads of whole traces charge one
+    /// budget, so a slow pattern takes no more of a call than the Traces page gives a query. When the
+    /// engine stops the filter — that budget spent, or one match past its clock — the call ends as it
+    /// does out of time: where the boundary stands, with a cursor and the engine's words
+    /// (<see cref="Found.Matched"/>), when it moved; refused in those words when it did not
+    /// (<see cref="RunAsync"/>), so a place the filter cannot get past is never offered again. A call
+    /// that goes on from the cursor has a budget of its own.</item>
     /// </list>
     /// </summary>
     private async Task<Found> PageAsync(
@@ -795,6 +820,8 @@ internal sealed class TraceTools
         // its band: the read is held to their meetings too, and the row it sends is short unless it
         // returns what they met — left out from the first, or since.
         var metBefore  = new Dictionary<string, List<Meeting>>(StringComparer.Ordinal);
+        // The call's one budget of matches: every page's, and every read's of a whole trace.
+        var matches    = new TraceQLMatchBudget();
         if (boundary.Nano < fromNano) return Done();
 
         while (true)
@@ -806,11 +833,16 @@ internal sealed class TraceTools
             TraceQueryPage page;
             try
             {
-                page = await TraceQLExecutor.ExecuteAsync(_traces!, predicate, fromNano, top, asking.Size, ct).ConfigureAwait(false);
+                page = await TraceQLExecutor.ExecuteAsync(_traces!, predicate, fromNano, top, asking.Size, default, matches, ct)
+                                            .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (call.TimedOut())
             {
                 return OutOfTime();
+            }
+            catch (TraceQLException e) when (boundary != start)
+            {
+                return FilterStopped(e);
             }
             unreadable |= page.Unreadable;
 
@@ -869,13 +901,18 @@ internal sealed class TraceTools
                         // is short (Meeting): the trace stands no higher than where the page met it.
                         var meeting = Meeting.Of(row, fromNano, top, met);
                         metBefore.TryGetValue(id, out var earlier);
-                        hit = await ReadWholeAsync(traceId, predicate, fromNano, toNano, meeting, earlier, ct).ConfigureAwait(false);
+                        hit = await ReadWholeAsync(traceId, predicate, matches, fromNano, toNano, meeting, earlier, ct).ConfigureAwait(false);
                         (earlier ?? (metBefore[id] = [])).Add(meeting);
                     }
                     catch (OperationCanceledException) when (call.TimedOut())
                     {
                         cutRead = id;
                         return OutOfTime();
+                    }
+                    catch (TraceQLException e) when (boundary != start)
+                    {
+                        // Not sent, as a read the time cut: no row is made of a part of a trace.
+                        return FilterStopped(e);
                     }
 
                     // One that returns none of the trace's matches leaves nothing to make a row
@@ -946,6 +983,12 @@ internal sealed class TraceTools
         // not offered for ever; a call that did not move names the trace whose read the time ran
         // out in, if it was one — the profile's own predicate found it, so it is the profile's to see.
         Found OutOfTime() => boundary == start ? Done() with { CutRead = cutRead } : WithCursor();
+
+        // The engine stopped the filter once the call had moved: the rows sent stand, the cursor is
+        // where the boundary stands, and the call that goes on from it has a budget of its own. A
+        // call that had not moved lets the stop through to RunAsync, a refusal: a cursor where it
+        // began would only stop again, offered for ever.
+        Found FilterStopped(TraceQLException e) => WithCursor() with { Matched = e };
 
         // A trace met no higher than `place` whose read left it unsent. The one the cursor the call
         // began from names — the last row an earlier answer sent — is in that answer, whatever its
@@ -1074,7 +1117,10 @@ internal sealed class TraceTools
     /// in every call. That is the cost of a row, one read after another: the engine gathers a
     /// trace's stored spans before it hands over the first, so a trace of very many spans can take
     /// a call's whole budget — a read the budget cuts throws, the trace is not sent, and a call
-    /// that moved nowhere names it. A stored file the read cannot open leaves its spans out without
+    /// that moved nowhere names it. Its matches are charged to the call's one budget of them
+    /// (<paramref name="matches"/>), as its pages' are: a read of many spans by a slow pattern
+    /// spends it as a page would, and the engine's stop ends the read, unsent, and the call
+    /// (<see cref="PageAsync"/>). A stored file the read cannot open leaves its spans out without
     /// a word from the engine, and so does a store that changed between the scan and the read. When
     /// they include a span the page met, the read is held to what the page met
     /// (<paramref name="meeting"/>) and is short (<see cref="Hit.Short"/>) when it lacks the span of
@@ -1088,8 +1134,8 @@ internal sealed class TraceTools
     /// are the engine's to give (its D5).</para>
     /// </summary>
     private async Task<Hit?> ReadWholeAsync(
-        TraceId traceId, SpanPredicate predicate, long fromNano, long toNano, Meeting meeting, List<Meeting>? earlier,
-        CancellationToken ct)
+        TraceId traceId, SpanPredicate predicate, TraceQLMatchBudget matches, long fromNano, long toNano, Meeting meeting,
+        List<Meeting>? earlier, CancellationToken ct)
     {
         SpanRecord? earliest = null, root = null;
         int  count = 0;
@@ -1105,10 +1151,10 @@ internal sealed class TraceTools
             // trace before it hands over the first span and asks nothing after, and a regular
             // expression inside its clock can still take long on each span of a large trace.
             ct.ThrowIfCancellationRequested();
-            // Only a true match, as in the executor: a span that cannot answer is not one. A pattern
-            // past its clock throws (RunAsync refuses the call). The engine's budget of a query's
-            // matches is kept only inside its own evaluator: here the call's time bounds the read.
-            if (predicate.Evaluate(span) != true) continue;
+            // Only a true match, as in the executor: a span that cannot answer is not one. Its
+            // matches are timed against the call's budget, as a page's are; a pattern past its clock,
+            // or the budget spent, throws (PageAsync).
+            if (matches.Evaluate(predicate, span) != true) continue;
             count++;
             if (span.Status == SpanStatusCode.Error) error = true;
             services.Add(span.ServiceName);
@@ -1227,10 +1273,13 @@ internal sealed class TraceTools
     /// <paramref name="ct"/>. <c>Partial</c>: it stopped before the window was read — out of time, at
     /// an instant where the spans a page asks its filter about ran out, or at a file it could not read
     /// just then —, or a part of the window could not be read at all, and "none" is then no answer.
+    /// Its pages are one query: their matches are timed against one <see cref="TraceQLMatchBudget"/>,
+    /// <see cref="TraceQLMatchBudget.Limit"/> for all of them together.
     /// </summary>
     /// <exception cref="TraceQLException">The predicate could not be run to its end: a regular
-    /// expression past its clock on one value, or a page's matches past their budget — the query's
-    /// fault, for the caller to say as it says a query that does not parse.</exception>
+    /// expression past its clock on one value, or the pages' matches past their budget — the query's
+    /// fault, for the caller to say as it says a query that does not parse. A part is no answer here:
+    /// nothing was found to show, and nothing goes on from where it stopped.</exception>
     internal static async Task<(TraceRowDto? Row, bool Partial)> NewestMatchAsync(
         ITraceProvider traces, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
@@ -1238,13 +1287,16 @@ internal sealed class TraceTools
         long cursorNano = to.ToUnixTimeMilliseconds() * 1_000_000L;
         bool unreadable = false;
         var  asking     = new Asking(NewestMatchPage);
+        var  matches    = new TraceQLMatchBudget();
         try
         {
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!TryCeilToMillisecond(cursorNano, out var pageTo)) return (null, true);
-                var page = await TraceQLExecutor.ExecuteAsync(traces, predicate, from, pageTo, asking.Size, ct).ConfigureAwait(false);
+                var page = await TraceQLExecutor.ExecuteAsync(
+                    traces, predicate, fromNano, pageTo.ToUnixTimeMilliseconds() * 1_000_000L, asking.Size, default, matches, ct)
+                    .ConfigureAwait(false);
                 unreadable |= page.Unreadable;
 
                 // Newest first, and every page above this one was read without a match.
