@@ -3499,9 +3499,9 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
     /// the stop still returns only after they are answered. The teardown's await of the drain, or the drain's own await.
     /// </summary>
     [Theory]
-    [InlineData("<DisposeCoreAsync>")]
-    [InlineData("<DrainSendsAsync>")]
-    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications(string failedIn)
+    [InlineData("<DisposeCoreAsync>", "Shutdown could not set up its wait for the drain of the alert notifications")]
+    [InlineData("<DrainSendsAsync>", "Shutdown could not set up its wait for the alert notifications still being sent")]
+    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications(string failedIn, string line)
     {
         var time = new ManualTimeProvider();
         var wire = new GatedWebhook("hooks.invalid");
@@ -3534,6 +3534,62 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
         Assert.False(left, "the stop returned with a notification still on the wire");
         Assert.True(wire.AllAnswered("hooks.invalid"));
+        Assert.Single(_log.Lines, l => l.StartsWith(line, StringComparison.Ordinal));   // said: nothing did before
+        // The drain itself was polled for, and ended: not the fallback for a drain that never began, nor its line.
+        Assert.DoesNotContain(_log.Lines, static l => l.StartsWith("Shutdown could not take the list", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// And when the drain fails before its own wait — its list of the sends, or the wait over them, cannot be made (out of
+    /// memory, at their allocation): the stop still waits for what is on the wire, polled for on the same limit and clock,
+    /// says how it waited, and says what was still unanswered at the limit. It used to return at once, with no line.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stop_whose_list_of_the_sends_cannot_be_made_still_waits_for_them(bool answered)
+    {
+        var time = new ManualTimeProvider();
+        var wire = new GatedWebhook("hooks.invalid");
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire), time: time);
+        _more.Add(ev);
+        Write(_t0, "payments", 5);
+        Save(SplitRule("stop", 3, b => b.Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }]));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await Until(() => wire.Of("hooks.invalid").Count == 1, "the notification on the wire");
+
+        int drains = 0;
+        ev._onSendDrainForTest = () =>
+        {
+            Interlocked.Increment(ref drains);
+            throw new OutOfMemoryException("test: the list of the sends could not be allocated");
+        };
+        // On a thread of its own: the poll that stands in for the wait is made on the caller's.
+        var stop = Task.Run(() => ev.DisposeAsync().AsTask());
+        await Until(() => Volatile.Read(ref drains) > 0, "the drain to begin");
+        time.Advance(ev.SendDrainLimit - TimeSpan.FromTicks(1));
+        await Task.WhenAny(stop, Task.Delay(200));   // a pause that can only give a stop that does not wait the time to return
+        bool left = stop.IsCompleted;
+        if (answered) wire.Let("hooks.invalid", 0);
+        else          time.Advance(TimeSpan.FromMilliseconds(1));   // past the limit: the poll reads it in doubles
+        await stop.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(left, "the stop returned with a notification still on the wire, inside its limit");
+        Assert.Equal(1, Volatile.Read(ref drains));
+        Assert.Single(_log.Lines, l => l.StartsWith(
+            "Shutdown could not take the list of the alert notifications still being sent; it polled for them, up to 5s", StringComparison.Ordinal));
+        if (answered)
+        {
+            Assert.True(wire.AllAnswered("hooks.invalid"));
+            Assert.DoesNotContain(_log.Lines, l => l.Contains("not waited for", StringComparison.Ordinal));
+        }
+        else
+        {
+            Assert.Single(_log.Lines, l => l.Contains(
+                "not waited for past 5s — 1 batch(es), one per check, with a part on the wire or waiting its turn at its receiver, "
+              + "of 1 rule(s): stop. A receiver may not have got them", StringComparison.Ordinal));
+            wire.Free("hooks.invalid");
+        }
     }
 
     /// <summary>

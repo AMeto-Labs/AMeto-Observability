@@ -234,7 +234,10 @@ public sealed class AlertShutdownTests
     /// <summary>
     /// The hosted services that stop the evaluator and the stores hand the host the teardown's own task, and do not await
     /// it themselves: an await of theirs that could not be set up (out of memory) would end the stop with that error while
-    /// the teardown runs, and the host would stop the next service. Read off the methods, as no seam reaches such an await.
+    /// the teardown runs, and the host would stop the next service. Read off the types, as no seam reaches such an await:
+    /// not one async method in them — not StopAsync or DisposeAsync, and not a local function, a lambda or a helper of
+    /// theirs either, whose await is the same await one call down. Each async method leaves a state machine nested in
+    /// the type that declares it (a lambda's, in the closure class nested in it).
     /// </summary>
     [Theory]
     [InlineData(typeof(AlertEvaluator), "Ameto.Alerts.AlertsHostedService")]
@@ -249,6 +252,36 @@ public sealed class AlertShutdownTests
             var method = type.GetMethod(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)!;
             Assert.True(method.GetCustomAttributes(typeof(System.Runtime.CompilerServices.AsyncStateMachineAttribute), false).Length == 0,
                 $"{type.Name}.{name} is an async method");
+        }
+        Assert.Empty(StateMachinesIn(type));
+    }
+
+    /// <summary>
+    /// No finally in the evaluator's teardown, nor in its drain of the notifications, as in the stores'
+    /// (TeardownWaitNotSetUpTests): a lock statement, a using, a foreach over a disposable enumerator and a try/finally each
+    /// compile to one, and each is skipped from a wait that could not be set up until an await suspends and resumes. Such
+    /// a section is a method of its own.
+    /// </summary>
+    [Theory]
+    [InlineData("DisposeCoreAsync")]
+    [InlineData("DrainSendsAsync")]
+    public void The_teardown_holds_no_finally_an_await_could_skip(string method)
+    {
+        var stateMachine = typeof(AlertEvaluator).GetNestedTypes(System.Reflection.BindingFlags.NonPublic)
+                                                 .Single(t => t.Name.Contains($"<{method}>", StringComparison.Ordinal));
+        var moveNext = stateMachine.GetMethod("MoveNext",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+        Assert.DoesNotContain(moveNext.GetMethodBody()!.ExceptionHandlingClauses,
+                              static c => c.Flags == System.Reflection.ExceptionHandlingClauseOptions.Finally);
+    }
+
+    /// <summary>The async state machines nested in <paramref name="type"/>, at any depth, by name.</summary>
+    private static IEnumerable<string> StateMachinesIn(Type type)
+    {
+        foreach (var nested in type.GetNestedTypes(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+        {
+            if (typeof(System.Runtime.CompilerServices.IAsyncStateMachine).IsAssignableFrom(nested)) yield return nested.FullName!;
+            foreach (string deeper in StateMachinesIn(nested)) yield return deeper;
         }
     }
 

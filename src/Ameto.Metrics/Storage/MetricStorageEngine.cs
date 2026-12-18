@@ -293,6 +293,24 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
     internal int RunningThresholdFlushes => Volatile.Read(ref _runningThresholdFlushes);
 
+    /// <summary>Test hook: the count a threshold flush leaves behind when its finallys are skipped (<see cref="WaitThresholdFlushesOutByCount"/>), and its undoing.</summary>
+    internal void CountThresholdFlushForTest(int delta) => System.Threading.Interlocked.Add(ref _thresholdFlushesPastGate, delta);
+
+    /// <summary>
+    /// Threshold flushes past their gate and not yet returned, the ones that turn back at the disposed check included:
+    /// the shutdown's stand-in for its drain, when the list of the flushes to wait for cannot be taken (out of memory),
+    /// counted with nothing allocated (<see cref="WaitThresholdFlushesOutByCount"/>). Counted BEFORE that check, so
+    /// that either the teardown, which reads this after the store is marked disposed, sees a flush, or the flush sees the
+    /// store disposed — the handshake <c>TryBeginHeavyPhase</c> makes in the trace engine.
+    /// </summary>
+    private int _thresholdFlushesPastGate;
+
+    /// <summary>
+    /// Test seam: run as the shutdown's drain of the threshold flushes begins, before it takes their list — where a test
+    /// throws what that list's allocation would throw out of memory. Null in production.
+    /// </summary>
+    internal Action? OnThresholdDrainForTest;
+
     /// <summary>Test hook: hot-tier point count — 0 once a flush has taken its snapshot.</summary>
     internal int HotPointCount => Volatile.Read(ref _hotPointCount);
 
@@ -1276,9 +1294,13 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// </summary>
     internal int SweepStaleSeriesForTest() => SweepStaleSeriesIfIdle();
 
+    // On the owner builder: the finallys below give back the gate's flag and the count shutdown may wait by, and a
+    // registration of the await between that runs out of memory is made again rather than let in to skip them.
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task RunThresholdFlushAsync(Task gate)
     {
         await gate.ConfigureAwait(false);
+        System.Threading.Interlocked.Increment(ref _thresholdFlushesPastGate);   // before the check: see the field
         try
         {
             // Reached only after this task was registered above, and DisposeAsync sets
@@ -1295,7 +1317,11 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             try     { await FlushHotTierAsync().ConfigureAwait(false); }
             finally { System.Threading.Interlocked.Decrement(ref _runningThresholdFlushes); }
         }
-        finally { System.Threading.Interlocked.Exchange(ref _thresholdFlushScheduled, 0); }
+        finally
+        {
+            System.Threading.Interlocked.Decrement(ref _thresholdFlushesPastGate);
+            System.Threading.Interlocked.Exchange(ref _thresholdFlushScheduled, 0);
+        }
     }
 
     /// <summary>
@@ -4015,19 +4041,13 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// The teardown. A wait of it that cannot be set up — out of memory, past the owner builder's tries — ends neither it
     /// nor the waiting: what it waited for is polled for (<see cref="SharedTeardown.Poll"/>), and the log is closed only then.
     /// From there on its finallys are skipped (<see cref="OwnerAsync"/>'s remarks), so the lock sections that
-    /// close the store are in a method of their own (<see cref="CloseAtShutdown"/>).
+    /// close the store are in methods of their own (<see cref="DropShedRegistration"/>, <see cref="CloseAtShutdown"/>), and
+    /// no lock, using or other finally stands in this method's own body (a fact holds it to that).
     /// </summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DisposeCoreAsync()
     {
-        // First, so the pressure loop cannot start a sweep or schedule a flush against an
-        // engine that is on its way down. The registry's weak reference is a backstop for a
-        // registrant that was dropped without this; it is not the mechanism.
-        lock (_shedLock)
-        {
-            _shedRegistration?.Dispose();
-            _shedRegistration = null;
-        }
+        DropShedRegistration();
 
         _cts.Cancel();
         Exception? notSetUp = null;
@@ -4065,13 +4085,64 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         // StorageEngine.DisposeAsync drains twice for a reason that does not carry over:
         // it FLUSHES between its two calls, and that flush can schedule more work. Two
         // back-to-back calls would close only the window between them, which is empty.
-        Task drain = DrainThresholdFlushesAsync();
-        try { await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-        catch (Exception) { SharedTeardown.Poll(drain); }
+        //
+        // How the drain ended is read off its task. Its await throws only when it cannot be set up (out of memory): the
+        // drain is then polled for, and said. A drain that failed before its own wait — the list of the flushes could not
+        // be taken — waited for nothing, and the close went on under a flush still writing, with no line (#178's road):
+        // the flushes under way are waited for by their count instead, and that is said too.
+        Exception? notStarted = null;
+        Task? drain = null;
+        try
+        {
+            drain = DrainThresholdFlushesAsync();
+            await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        catch (Exception ex)
+        {
+            if (drain is null) notStarted = ex;   // the count below stands in for it, and its line says this
+            else
+            {
+                SharedTeardown.Poll(drain);
+                try { _logger.LogError(ex, "Metric shutdown could not set up its wait for the drain of the threshold flushes; it has ended since, and the teardown goes on"); }
+                catch (Exception) { /* the line is lost; the teardown is not */ }
+            }
+        }
+        if (drain is not { IsCompletedSuccessfully: true })
+            WaitThresholdFlushesOutByCount(notStarted ?? drain?.Exception?.InnerException);
 
-        // For threshold flushes this is now exact: one already running was awaited above,
+        // For threshold flushes this is now exact: one already running was waited for above,
         // and one that registers from here on returns without touching anything.
         CloseAtShutdown();
+    }
+
+    /// <summary>
+    /// The teardown's first step, so the pressure loop cannot start a sweep or schedule a flush against an engine that is
+    /// on its way down. The registry's weak reference is a backstop for a registrant that was dropped without this; it is
+    /// not the mechanism. A method of its own, as its lock is a finally (<see cref="DisposeCoreAsync"/>).
+    /// </summary>
+    private void DropShedRegistration()
+    {
+        lock (_shedLock)
+        {
+            _shedRegistration?.Dispose();
+            _shedRegistration = null;
+        }
+    }
+
+    /// <summary>
+    /// The drain's stand-in when it waited for nothing (<see cref="DisposeCoreAsync"/>): every threshold flush past its gate
+    /// is counted with nothing allocated (<see cref="_thresholdFlushesPastGate"/>), and waited for by that count. One that
+    /// passes its gate from now on finds the store disposed and turns back. The count does not fall for a flush whose
+    /// finallys were skipped — out of memory past its builder's tries (<see cref="OwnerTaskMethodBuilder"/>) — but that
+    /// flush's task has ended, and its entry has left the flushes in flight (<see cref="_inFlightFlushes"/>): the wait
+    /// ends on either, and an empty list is read without allocating. It waits for ever only when one flush lost both,
+    /// its count and its entry. No budget of its own, as the drain has none.
+    /// </summary>
+    private void WaitThresholdFlushesOutByCount(Exception? failure)
+    {
+        while (Volatile.Read(ref _thresholdFlushesPastGate) != 0 && !_inFlightFlushes.IsEmpty) Thread.Sleep(10);
+        try { _logger.LogError(failure, "Metric shutdown could not take the list of the threshold flushes to wait for; it waited for the ones under way by their count, and the teardown goes on"); }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
     }
 
     /// <summary>The teardown's last step: ingest, the log and the cold tier, in that order.</summary>
@@ -4118,17 +4189,24 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         // wait handles are finalizable and this engine is a process-lifetime singleton.
     }
 
-    /// <summary>Awaits every threshold flush registered as of this call.</summary>
+    /// <summary>
+    /// Waits for every threshold flush registered as of this call. How each ended is not this wait's to say: a flush's
+    /// failure is said by the flush (<see cref="ScheduleThresholdFlush"/>). Its await throws only when it cannot be set up
+    /// (out of memory), and the flushes are then polled for and that is said — it used to be logged as a flush that had
+    /// failed. A list that cannot be taken fails this drain before any wait (<see cref="DisposeCoreAsync"/>).
+    /// </summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DrainThresholdFlushesAsync()
     {
+        OnThresholdDrainForTest?.Invoke();
         var pending = _inFlightFlushes.Keys.ToArray();
         if (pending.Length == 0) return;
-        try { await Task.WhenAll(pending).ConfigureAwait(false); }
+        try { await Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
         catch (Exception ex)
         {
-            foreach (var flush in pending) SharedTeardown.Poll(flush);   // the wait itself could not be set up: they run on
-            _logger.LogWarning(ex, "Metric threshold flush failed during shutdown");
+            foreach (var flush in pending) SharedTeardown.Poll(flush);
+            try { _logger.LogError(ex, "Metric shutdown could not set up its wait for the threshold flushes; they have ended since, and the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
     }
 

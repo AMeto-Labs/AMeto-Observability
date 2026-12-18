@@ -994,6 +994,50 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         }
     }
 
+    /// <summary>
+    /// A STOP OF THE FILTER WHILE A TRACE READ WHOLE WAITS TO BE SENT LEAVES IT UNDER THE CURSOR. W at the
+    /// top, nine one-span traces a millisecond apart under it; as the page that meets them all reads W, a
+    /// span of W is written 10 ms under it, under the nine: W, read and placed there, waits while they are
+    /// read and sent. Every match costs a millisecond (<see cref="MatchBudgetForTest"/>): the page's ten,
+    /// W's read two, then one a trace — the fifth one's read is the 17th match, past a limit of 16. The
+    /// answer sends four, and its cursor stands under the fourth, above W, which the call that goes on meets
+    /// by its new span, reads and sends last. A cursor handed on under W would lose the five above it; one
+    /// with W sent would send it twice.
+    /// </summary>
+    [Fact]
+    public async Task AStopOfTheFilterWhileATraceReadWholeWaitsToBeSent_LeavesItUnderTheCursor_AndTheNextCallSendsIt()
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string service = McpTesting.NewService();
+        long top = McpTraceTesting.Ago(TimeSpan.FromMinutes(495));
+        var waits   = One(service, "GET /", top);
+        var between = Enumerable.Range(1, 9).Select(k => One(service, "GET /" + k, top - k * Ms)).ToList();
+        McpTraceTesting.Write(host, [waits, .. between]);
+        host.Engine.OnRead(waits.Trace, () => McpTraceTesting.Write(host,
+            new McpTraceTesting.Span(waits.Trace, McpTraceTesting.NewSpanId(), service, "GET /early", top - 10 * Ms) { Parent = waits.Id }));
+        var (profileId, key) = await McpTraceTesting.ProfileAsync(admin, "a trace waits as the filter stops", [service]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        var args = Around(top, ("filter", "{ name =~ \"GET.*\" }"));
+
+        (string Text, bool IsError) first, next;
+        using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(16), TimeSpan.FromMilliseconds(1)))
+        {
+            first = await McpTraceTesting.Call(client, "traces_search", args);
+            next  = await McpTraceTesting.Call(client, "traces_search", [.. args, ("cursor", Regex.Match(first.Text, @"cursor=(\S+)").Groups[1].Value)]);
+        }
+
+        Assert.False(first.IsError, first.Text);
+        Assert.Equal(between.Take(4).Select(static s => s.Trace.ToString()), Refs(first.Text));
+        Assert.Contains(McpTraceMatchBudgetTests.PartNote + "The regular expressions of this query ran longer than 16 ms in all, over 17 matches",
+                        first.Text);
+        Assert.False(next.IsError, next.Text);
+        Assert.Equal([.. between.Skip(4).Select(static s => s.Trace.ToString()), waits.Trace.ToString()], Refs(next.Text));
+        Assert.EndsWith("\nend of results\n", next.Text);
+        var statuses = (await McpStoppedFilter.CallsAsync(admin, profileId)).Select(static c => c.GetProperty("status").GetString());
+        Assert.Equal(["OK", "Trimmed"], statuses.Order(StringComparer.Ordinal));
+    }
+
     /// <summary>The note of a call that went on under an instant the largest page cut at <paramref name="at"/>, and under no other.</summary>
     internal static string CutNote(long at) =>
         $"\nnote: more matching spans start at {McpTraceTesting.Stamp(at)} UTC than the largest page reads — about 20 000 —, so traces with a " +

@@ -1438,6 +1438,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     internal TimeSpan SendDrainLimit { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Test seam: run as the stop's drain of the notifications begins, before it takes their list — where a test throws
+    /// what that list's allocation, or the wait's over it, would throw out of memory. Null in production.
+    /// </summary>
+    internal Action? _onSendDrainForTest;
+
+    /// <summary>
     /// Test seam: what one check of one rule hands to the channels as one (<see cref="Send"/>), on the
     /// evaluating thread. Null in production.
     /// </summary>
@@ -2160,9 +2166,48 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         }
         _cts.Dispose();
 
-        Task drain = DrainSendsAsync();   // has a limit of its own
-        try { await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-        catch (Exception) { SharedTeardown.Poll(drain); }
+        // How the drain ended is read off its task. Its await throws only when it cannot be set up (out of memory): the
+        // drain, which has a limit of its own, is then polled for, and said. A drain that failed before its own wait — the
+        // list of the sends, or the wait over them, could not be made — waited for nothing, and the stop returned with
+        // notifications on the wire and no line: the sends are polled for instead, on the same limit and clock, and that
+        // is said too.
+        long drainBegan = _time.GetTimestamp();
+        Exception? notStarted = null;
+        Task? drain = null;
+        try
+        {
+            drain = DrainSendsAsync();
+            await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        catch (Exception ex)
+        {
+            if (drain is null) notStarted = ex;   // the poll below stands in for it, and its line says this
+            else
+            {
+                SharedTeardown.Poll(drain);
+                try { _logger.LogError(ex, "Shutdown could not set up its wait for the drain of the alert notifications; it has ended since, and the teardown goes on"); }
+                catch (Exception) { /* the line is lost; the teardown is not */ }
+            }
+        }
+        if (drain is not { IsCompletedSuccessfully: true })
+            WaitSendsOutByPolling(drainBegan, notStarted ?? drain?.Exception?.InnerException);
+    }
+
+    /// <summary>
+    /// The drain's stand-in when it waited for nothing (<see cref="DisposeCoreAsync"/>): what is still being sent is polled
+    /// for with nothing allocated, up to the drain's limit on the drain's clock, and what is still unanswered then is said
+    /// as the drain says it.
+    /// </summary>
+    private void WaitSendsOutByPolling(long began, Exception? failure)
+    {
+        while (!_sending.IsEmpty && _time.GetElapsedTime(began) < SendDrainLimit) Thread.Sleep(10);
+        try
+        {
+            _logger.LogError(failure, "Shutdown could not take the list of the alert notifications still being sent; it polled "
+                + "for them, up to {Limit}s, and the teardown goes on", SendDrainLimit.TotalSeconds);
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
+        WarnSendsNotWaitedFor(_sending);
     }
 
     /// <summary>
@@ -2175,25 +2220,35 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DrainSendsAsync()
     {
+        _onSendDrainForTest?.Invoke();
         var sending = _sending.ToArray();
         if (sending.Length == 0) return;
         // How the wait ended is read off its task. The await throws only when it cannot be set up (out of memory), and the
-        // wait is then polled for: before, that was taken for a send's failure, and the stop went on at once.
+        // wait is then polled for, and said: before, that was taken for a send's failure, and the stop went on at once.
         Task wait = Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time);
         try { await wait.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-        catch (Exception) { SharedTeardown.Poll(wait); }
-        if (wait.Exception?.InnerException is TimeoutException)   // a send's own failure it logs itself
+        catch (Exception ex)
         {
-            try
-            {
-                var left  = sending.Where(static s => !s.Key.IsCompleted).ToList();
-                var rules = left.Select(static s => s.Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-                _logger.LogWarning("Alert notifications still being sent at the stop were not waited for past {Limit}s — "
-                    + "{Batches} batch(es), one per check, with a part on the wire or waiting its turn at its receiver, of {RuleCount} "
-                    + "rule(s): {Rules}. A receiver may not have got them", SendDrainLimit.TotalSeconds, left.Count, rules.Count, string.Join(", ", rules));
-            }
+            SharedTeardown.Poll(wait);
+            try { _logger.LogError(ex, "Shutdown could not set up its wait for the alert notifications still being sent; it polled for them, up to its limit, and the teardown goes on"); }
             catch (Exception) { /* the line is lost; the teardown is not */ }
         }
+        if (wait.Exception?.InnerException is TimeoutException) WarnSendsNotWaitedFor(sending);   // a send's own failure it logs itself
+    }
+
+    /// <summary>Says which of <paramref name="sends"/> are still unanswered at the drain's limit, and of which rules; nothing when none is.</summary>
+    private void WarnSendsNotWaitedFor(IEnumerable<KeyValuePair<Task, string>> sends)
+    {
+        try
+        {
+            var left = sends.Where(static s => !s.Key.IsCompleted).ToList();
+            if (left.Count == 0) return;
+            var rules = left.Select(static s => s.Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            _logger.LogWarning("Alert notifications still being sent at the stop were not waited for past {Limit}s — "
+                + "{Batches} batch(es), one per check, with a part on the wire or waiting its turn at its receiver, of {RuleCount} "
+                + "rule(s): {Rules}. A receiver may not have got them", SendDrainLimit.TotalSeconds, left.Count, rules.Count, string.Join(", ", rules));
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
     }
 
     private sealed class MutableState

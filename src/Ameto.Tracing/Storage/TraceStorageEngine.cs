@@ -4566,6 +4566,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     internal Action? _adoptionDraftedForTest;
 
+    /// <summary>
+    /// Test seam: called by adoption under <see cref="_adoptionGate"/> once it has copied its queue, before it writes
+    /// the removals the catalog refused. Null in production.
+    /// </summary>
+    internal Action? _adoptionQueueCopiedForTest;
+
     /// <summary>Test hook: how many times adoption has replaced the cold snapshot to rename what it adopted.</summary>
     internal int AdoptionSnapshotSwapsForTest => Volatile.Read(ref _adoptionSnapshotSwaps);
     private int _adoptionSnapshotSwaps;
@@ -4606,11 +4612,6 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // commits on every tick. AdoptSegments is the load's own answer to exactly that.
         lock (_adoptionGate)
         {
-            // THE REMOVALS THE CATALOG REFUSED, FIRST, under this gate: a merge's output adopted while the catalog
-            // still names its sources is the double count the removal is kept against. One whose removal will not
-            // write yet stays queued, unnamed (waitingSources).
-            var waitingSources = WritePendingRemovals(atStop: false);
-
             // THE QUEUE FIRST, THEN THE SNAPSHOT — in this order (#183 round 4). A segment is queued only
             // after its publish (a flush's, the load's, a retry's, a merge's), so every path in this copy
             // of the queue is in the snapshot read after it, unless something has taken it out since:
@@ -4619,6 +4620,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // merge's — unnamed for the life of the process.
             string[] pending;
             lock (_unnamedSegments) pending = [.. _unnamedSegments];
+            _adoptionQueueCopiedForTest?.Invoke();
+
+            // THE REMOVALS THE CATALOG REFUSED, under this gate and AFTER the copy of the queue: a merge's output
+            // adopted while the catalog still names its sources is the double count the removal is kept against.
+            // A merge keeps its removal before it queues its output, and does neither under this gate, so a copy
+            // that holds the output was made after its removal was kept, and this write sees it. Written before
+            // the copy, a removal kept in between went unseen, and the output it was kept for was adopted beside
+            // its sources. One whose removal will not write yet stays queued, unnamed (waitingSources).
+            var waitingSources = WritePendingRemovals(atStop: false);
 
             var byPath = new Dictionary<string, SpanSegmentInfo>(_coldSegments.Length, StringComparer.Ordinal);
             foreach (var s in _coldSegments) byPath.TryAdd(s.FilePath, s);
@@ -5615,9 +5625,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // THE REMOVAL IS RESOLVED BEFORE THE WRITE, so that a refused write can keep it (KeepRemoval) — after
         // the claim all the same. With it go the removals an earlier merge could not write whose output is one
         // of these sources: this generation writes them too, or the catalog would name this pass's output and,
-        // beside it, a source of a source whose spans it holds.
+        // beside it, a source of a source whose spans it holds. They stay in the list until this pass settles
+        // them — written below, or kept again with its own — so a pass that ends in an exception between loses
+        // none of them (RemovalsMerging).
         var removedIds = CatalogIdsOfSources(processed, processedPaths);
-        var folded     = TakeRemovalsMerging(processedPaths);
+        var folded     = RemovalsMerging(processedPaths);
         if (folded is not null)
             foreach (var p in folded)
             {
@@ -5643,11 +5655,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 new TraceSegmentEntry(mergedId, merged.FilePath,
                                       merged.MinStartNano, merged.MaxStartNano, merged.SpanCount),
                 run, sourceNames);
-            if (folded is not null)
-                lock (_retiredGate)   // deleted, most of them, while the list could not name them: the retry's look takes them off
-                    foreach (var p in folded)
-                        foreach (string n in p.Names)
-                            if (!_retiredRetry.ContainsKey(n)) ScheduleRetired(n, filesGone: false);
+            if (folded is not null) RemovalsWritten(folded);
 
             // The sources' runs close here and their files are deleted below with the rest of
             // the sidecars. After the merged run is open, so a reader never finds the key in
@@ -5692,7 +5700,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // A REFUSED WRITE LEFT THE CATALOG NAMING THE SOURCES, and a source whose delete below is refused as well
         // was read at the next start beside the output, which holds its spans: they counted twice. The removal is
         // kept and written again (WritePendingRemovals) — before the output is adopted, by a merge of the output,
-        // at the stop. Kept BEFORE the output is queued below, so adoption never finds the output without it.
+        // at the stop. Kept BEFORE the output is queued below: adoption copies its queue before it writes the
+        // removals (AdoptUnnamedSegmentsCore), so a copy that holds the output finds this removal waiting.
 
         mergedTraceIndex?.Release();   // the writer's refs: the merged run (if any) holds its own copies now
         _compactionStageForTest?.Invoke(CompactionStage.Catalogued);
@@ -5709,11 +5718,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         if (mergedUnnamed)
         {
-            KeepRemoval(removedIds, sourceNames, merged.FilePath);
+            KeepRemoval(removedIds, sourceNames, merged.FilePath, replacing: folded);
             lock (_unnamedSegments) _unnamedSegments.Add(merged.FilePath);
         }
 
-        DeleteLetGoFiles(processedPaths, "a merge");   // only the segments merged: .trc and every sidecar
+        DeleteLetGoFiles(processedPaths, "a merge", listed: !mergedUnnamed);   // only the segments merged: .trc and every sidecar
         lock (_summaryRows)
             foreach (var seg in processed) _summaryRows.Remove(seg.FilePath);
     }
@@ -7139,13 +7148,18 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// (<see cref="_shutdownBudgetForTest"/>) instead of a disk's fsync latency deciding it.</para>
     ///
     /// <para>A WAIT THAT CANNOT BE SET UP — out of memory, past the owner builder's tries — ends neither the teardown nor
-    /// the waiting: what it waited for is polled for, within the same budget (<see cref="SharedTeardown.Poll"/>). It used
-    /// to throw out of here, and the engine stayed allocated with its log open and no line saying so.</para>
+    /// the waiting: what it waited for is polled for, within the same budget (<see cref="SharedTeardown.Poll"/>), and a
+    /// line says so. It used to throw out of here, and the engine stayed allocated with its log open and no line saying so.</para>
+    ///
+    /// <para>No lock, using or other finally in this method's own body (a fact holds it to that): from such a wait on, every
+    /// finally of the method is skipped until an await suspends and resumes (<see cref="OwnerAsync"/>'s remarks). The
+    /// budget's source is disposed by hand at each way out, and every line is guarded (#137): a line that runs out of
+    /// memory after four seconds of failed registrations may not end the teardown before the log is closed.</para>
     /// </summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DisposeCoreAsync()
     {
-        using var clockBudget = _shutdownBudgetForTest is null
+        var clockBudget = _shutdownBudgetForTest is null
             ? new CancellationTokenSource(_shutdownWaitBudget > TimeSpan.Zero ? _shutdownWaitBudget : TimeSpan.Zero)
             : null;
         CancellationToken budget = (clockBudget ?? _shutdownBudgetForTest!).Token;
@@ -7155,24 +7169,46 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         //    commits the WAL and leaves nothing to replay. A failure leaves every span in the
         //    log (Abandon keeps its generation live). Off this thread and bounded, because the
         //    wait inside it is a blocking Task.Wait on whatever flush is already running.
-        try { await Task.Run(FlushHotTier).WaitAsync(budget).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        //    How it ended is read off its task: the await throws only when it cannot be set up,
+        //    and the flush is then still at work — not failed — and polled for (#178).
+        Task? flush = null;
+        try
         {
-            _logger.LogError(
-                "The final span flush did not finish within {Budget}s — the WAL replays the tier "
-              + "on the next start", _shutdownWaitBudget.TotalSeconds);
+            flush = Task.Run(FlushHotTier);
+            await flush.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Final span flush failed — the WAL replays the tier next start");
+            if (flush is not null)
+            {
+                SharedTeardown.Poll(flush, budget);
+                LogWaitNotSetUp(ex, "the final span flush");
+            }
+            else
+            {
+                try { _logger.LogError(ex, "The final span flush could not be started — the WAL replays the tier next start"); }
+                catch (Exception) { /* the line is lost; the teardown is not */ }
+            }
         }
+        try
+        {
+            if (flush is { IsCompleted: false })
+                _logger.LogError(
+                    "The final span flush did not finish within {Budget}s — the WAL replays the tier "
+                  + "on the next start", _shutdownWaitBudget.TotalSeconds);
+            else if (flush?.Exception?.InnerException is { } failed)
+                _logger.LogError(failed, "Final span flush failed — the WAL replays the tier next start");
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
 
         // ── The removals the catalog refused to a merge or retention, once more: what this writes, the next start
         //    does not read again (WritePendingRemovalsAtStop). After the flush and before the close, an ordinary
         //    heavy phase, out of the same budget — and one that has not begun by the close is skipped. How it ended
         //    is read off its task: the await throws only when it cannot be set up (out of memory), and the write is
         //    then polled for, not left to the close, and that is said. No finally here, and every line guarded, as
-        //    on the teardown's other roads (#178, #137).
+        //    on the teardown's other roads (#178, #137). What this try can see is counted first: a removal kept
+        //    after it is said once the phases have ended (SayRemovalsKeptAfter).
+        long keptBefore = RemovalsKept;
         if (HasPendingRemovals)
         {
             Task? removals = null;
@@ -7188,13 +7224,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 else
                 {
                     SharedTeardown.Poll(removals, budget);
-                    try
-                    {
-                        _logger.LogError(ex, "Trace shutdown could not set up its wait for {What}; it was polled for "
-                            + "within the shutdown budget, and the teardown goes on",
-                            "the catalog's last try at the steps it had refused");
-                    }
-                    catch (Exception) { /* the line is lost; the teardown is not */ }
+                    LogWaitNotSetUp(ex, "the catalog's last try at the steps it had refused");
                 }
             }
             try
@@ -7224,9 +7254,17 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             _onWaitingForHeavyPhases?.Invoke();
             try { await heavyDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-            catch (Exception) { SharedTeardown.Poll(heavyDrained.Task, budget); }
+            catch (Exception ex)
+            {
+                SharedTeardown.Poll(heavyDrained.Task, budget);
+                LogWaitNotSetUp(ex, "the heavy phases");
+            }
             phasesEnded = heavyDrained.Task.IsCompleted;
         }
+
+        // ── A removal the catalog refused AFTER the try above — a merge or retention pass still at work then — is
+        //    not written: the door is closed. Said, as a refusal of that try is.
+        SayRemovalsKeptAfter(keptBefore);
 
         // ── Wait for callers inside the engine: a query still scanning, a span still between
         //    EnterWriteLock and ExitWriteLock.
@@ -7238,22 +7276,45 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             _onWaitingForReaders?.Invoke();
             try { await readersDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-            catch (Exception) { SharedTeardown.Poll(readersDrained.Task, budget); }
+            catch (Exception ex)
+            {
+                SharedTeardown.Poll(readersDrained.Task, budget);
+                LogWaitNotSetUp(ex, "the callers inside the engine");
+            }
             callersEnded = readersDrained.Task.IsCompleted;
         }
 
+        clockBudget?.Dispose();   // by hand, not by a using: see the summary
         if (!phasesEnded || !callersEnded)
         {
-            _logger.LogError(
-                "Shutdown: {Phases} trace heavy phase(s) and {Callers} caller(s) still inside the "
-              + "engine after {Budget}s — the engine lock, the trace-id index and the span WAL are "
-              + "left frozen rather than freed under them",
-                Volatile.Read(ref _heavyPhases), Volatile.Read(ref _activeReaders),
-                _shutdownWaitBudget.TotalSeconds);
+            try
+            {
+                _logger.LogError(
+                    "Shutdown: {Phases} trace heavy phase(s) and {Callers} caller(s) still inside the "
+                  + "engine after {Budget}s — the engine lock, the trace-id index and the span WAL are "
+                  + "left frozen rather than freed under them",
+                    Volatile.Read(ref _heavyPhases), Volatile.Read(ref _activeReaders),
+                    _shutdownWaitBudget.TotalSeconds);
+            }
+            catch (Exception) { /* the line is lost; the engine stays frozen all the same */ }
             return;
         }
 
         FreeAtShutdown();
+    }
+
+    /// <summary>
+    /// The line for a wait of the teardown that could not be set up and was polled for instead (#178): the teardown goes
+    /// on, and without it nothing would say that it went that way. Guarded, as every line on these roads is (#137).
+    /// </summary>
+    private void LogWaitNotSetUp(Exception notSetUp, string what)
+    {
+        try
+        {
+            _logger.LogError(notSetUp, "Trace shutdown could not set up its wait for {What}; it was polled for within the "
+                + "shutdown budget, and the teardown goes on", what);
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
     }
 
     /// <summary>
@@ -7310,6 +7371,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         IReadOnlyList<string> orphanedRuns = [];
         var removedIds   = toDelete.Select(static s => s.SegmentId).Where(static id => id != 0).ToList();
         var removedNames = toDelete.Select(static s => Path.GetFileName(s.FilePath)).ToList();
+        bool listed = true;   // the catalog's write went through, and lists them
         try
         {
             if (toDelete.Count > 0)
@@ -7323,6 +7385,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // Kept and written again (WritePendingRemovals): a file whose delete below is refused as well is then
             // still deleted at the next start rather than read again.
             KeepRemoval(removedIds, removedNames, mergedPath: null);
+            listed = false;
             _logger.LogWarning(ex, "Could not update the trace catalog while pruning — "
                                  + "the background worker writes it again, and the stop once more");
         }
@@ -7332,7 +7395,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         _index.Remove(toDelete.Select(static s => IndexPathFor(s.FilePath)));
         RetireDroppedRuns(orphanedRuns);
 
-        DeleteLetGoFiles(toDelete.Select(static s => s.FilePath), "retention");
+        DeleteLetGoFiles(toDelete.Select(static s => s.FilePath), "retention", listed);
 
         // The copies a start set aside go by the same cutoff: nothing keeps a span past the time it may be kept.
         int setAsideRemoved = PruneRedundantSegments(cutoffNano);

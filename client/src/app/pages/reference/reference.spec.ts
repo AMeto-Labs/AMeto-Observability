@@ -23,6 +23,17 @@ const words = (el: Element) => el.textContent!.replace(/\s+/g, ' ').trim();
 
 afterEach(() => TestBed.resetTestingModule());
 
+/** The property paths of the logs' filter, `[%]` among them in the words of the approved board. */
+describe('the handbook on the logs\' property paths', () => {
+  it('names [%], any element of a list, after the element by index', () => {
+    const paths = [...section('logs').querySelectorAll('.path-list li')].map(words);
+    expect(paths.slice(-2)).toEqual([
+      'Tags[0] — array element by index',
+      "Items[%].Sku — any element of a list: Items[%].Sku = 'A-1' holds when some item has it",
+    ]);
+  });
+});
+
 describe('the handbook on alerts', () => {
   it('says what a silence and a maintenance window let through', () => {
     const silences = [...section('alerts').querySelectorAll('li')].map(words).find(t => t.startsWith('Silences'));

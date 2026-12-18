@@ -440,10 +440,14 @@ internal sealed class TraceTools
         if (timedOut) sb.Append("note: the search ran out of its time budget, so this is a part of the result. Narrow the window or the filter.\n");
         // The filter's matches ran past their budget, or one past its clock, once the call had moved
         // (PageAsync): what it sent stands, and the cursor goes on from there with a budget of its
-        // own. A call that cannot move past the same place is refused in the same words (RunAsync).
+        // own. A call that cannot move past the same place is refused in the same words (RunAsync);
+        // the note says both, so the AI knows what the call it makes next can meet.
         if (found.Matched is { } matched)
             sb.Append("note: the search stopped before the end of the window, so this is a part of the result. ")
-              .Append(Stopped(matched, TraceGuard.ScopeHoldsPattern(call.Profile))).Append('\n');
+              .Append(Stopped(matched, TraceGuard.ScopeHoldsPattern(call.Profile)))
+              .Append(" The call with the cursor below goes on with ")
+              .Append(TraceQLMatchBudget.Limit.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture))
+              .Append(" s of pattern matching of its own and is refused if it stops at the same place.\n");
         if (found.Unreadable)
             sb.Append("note: a part of the window is stored in files that could not be read; traces in it are missing from these results.\n");
         if (found.Skipped)
@@ -607,8 +611,8 @@ internal sealed class TraceTools
         /// <summary>
         /// The engine's stop of the filter — the call's matches past their budget, or one past its
         /// clock on one value — when it came after the call had moved: the rows sent stand, and the
-        /// cursor goes on from the last of them (<see cref="PageAsync"/>). Null: the filter ran to
-        /// the call's end.
+        /// cursor goes on from where the call stopped — under the last row sent, or under a page
+        /// read through without one (<see cref="PageAsync"/>). Null: the filter ran to the call's end.
         /// </summary>
         public TraceQLException? Matched { get; init; }
     }

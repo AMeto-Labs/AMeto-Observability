@@ -48,10 +48,11 @@ const ESCAPES: Readonly<Record<string, string>> = { '"': '\\"', '\\': '\\\\', '\
 /**
  * A text as a TraceQL string that a pattern reads as written: in backticks, where a backslash stands
  * for itself — `\.` is a dot — unless the text holds a backtick, or a carriage return, which a
- * backtick string drops; in double quotes otherwise, escaped as {@link tqlString} escapes them.
+ * backtick string drops, or a line feed, which the editor's one-line filter field drops on its first
+ * edit; in double quotes otherwise, escaped as {@link tqlString} escapes them.
  */
 export function tqlPatternString(pattern: string): string {
-  return pattern.includes('\\') && !/[`\r]/.test(pattern) ? `\`${pattern}\`` : tqlString(pattern);
+  return pattern.includes('\\') && !/[`\r\n]/.test(pattern) ? `\`${pattern}\`` : tqlString(pattern);
 }
 
 /**
