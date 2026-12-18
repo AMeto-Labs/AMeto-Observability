@@ -14,8 +14,9 @@ namespace Ameto.Core;
 ///
 /// <para>The slot comes from one half of a 64-bit hash and what it keeps from the other. Both cut from the runtime's 32
 /// bits, a text was taken for the one before it in its slot once in 2^18 — a place lost to noise for every 262 144 texts
-/// of it, thousands a day — and it is once in 2^32 now. Seeded afresh in every process: what collides here cannot be
-/// worked out from outside.</para>
+/// of it, thousands a day — and it is once in 2^32 now. The seed is another in every process, so a pair that meets here
+/// by chance does not everywhere. It does not part texts made to meet — what differs in one block can be undone in the
+/// next whatever the seed — and they cost what any two do.</para>
 ///
 /// <para>With a time <c>apart</c>, a second sight counts only that long after the first. It is for a name a request asks
 /// for more than once — at its block, at each of its records, in the request sent again after a 503: all of them are

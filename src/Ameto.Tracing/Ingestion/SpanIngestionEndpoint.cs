@@ -75,23 +75,24 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// <summary>Spans refused since the process started.</summary>
     public long RefusedSpans => Interlocked.Read(ref _refusedSpans);
 
-    /// <summary>Span-name strings built outside the (full) name pool since the process started.</summary>
+    /// <summary>Span-name strings the name pool did not take since the process started.</summary>
     public long UnpooledSpanNames => _ring.Pools.UnpooledNames;
 
-    /// <summary>Service strings built outside the (full) service pool — once per run of a block's spans.</summary>
+    /// <summary>Service strings the service pool did not take — once per run of a block's spans.</summary>
     public long UnpooledServiceNames => _ring.Pools.UnpooledServices;
 
-    /// <summary>How many times an intern pool has filled up: the service pool at most once, the name pool at most once per tier.</summary>
+    /// <summary>How many times an intern pool has filled up, or turned away as many as would have filled it: the service pool at most once, the name pool at most once per tier.</summary>
     public long InternPoolSaturations => _ring.Pools.Saturations;
 
-    // ── A FULL INTERN POOL IS SAID OUT LOUD (review F4) ─────────────────────────
+    // ── AN INTERN POOL THAT TURNS NAMES AWAY IS SAID OUT LOUD (review F4) ───────
     //
-    // A full pool drops nothing — every span keeps its own string — but past that point each span
+    // A pool drops nothing — a span whose name it does not take keeps its own string — but each such span
     // (or each block, for services) costs a string the tier used to share, and the pool never says
-    // so: a service.name per pod or a route with an id in it filled it silently. At most one
-    // warning a minute, the 6c614c5 rate limit: the service pool fills once for the life of the
-    // process, the name pool at most once per tier, which under a high-cardinality burst is every
-    // flush.
+    // so: a service.name per pod or a route with an id in it did it silently. Said once what the pool took
+    // and what it turned away would have filled it (SpanStringPools.Saturated): it turns a new name away
+    // from its half on (#138), so it need not be full. At most one warning a minute, the 6c614c5 rate
+    // limit: the service pool comes to it once for the life of the process, the name pool at most once per
+    // tier, which under a high-cardinality burst is every flush.
 
     /// <summary>The shortest gap between two pool warnings.</summary>
     internal static readonly TimeSpan PoolWarningInterval = TimeSpan.FromMinutes(1);
@@ -114,8 +115,9 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     }
 
     [LoggerMessage(Level = LogLevel.Warning,
-        Message = "The trace {Pool} intern pool is full ({Cap} distinct values; {Saturations} pool(s) filled since the last warning): "
-                + "past this, spans keep their own strings — nothing is dropped, but the hot tier holds more. "
+        Message = "The trace {Pool} intern pool turns new values away: those it took and those it turned away come to its {Cap} places "
+                + "({Saturations} pool(s) since the last warning). Spans with a value it does not take keep their own strings — "
+                + "nothing is dropped, but the hot tier holds more. "
                 + "Unpooled so far: {UnpooledNames} span name(s), {UnpooledServices} service string(s). "
                 + "A service.name per pod, or a span name carrying an id instead of a route template, does this")]
     private static partial void LogPoolSaturated(ILogger logger, string pool, int cap, long saturations,

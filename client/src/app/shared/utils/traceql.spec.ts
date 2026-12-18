@@ -35,10 +35,12 @@ describe('a Traces filter as TraceQL', () => {
       + ' && .http.status_code >= 500 && .http.status_code < 600 }');
   });
 
-  it('writes one HTTP code as an equality, a class in either case, and leaves out what is neither', () => {
+  it('writes one HTTP code as an equality, a class in either case, and names what is neither as left out', () => {
     expect(traceqlFromFilters({ ...none, http: '404' }).query).toBe('{ .http.status_code = 404 }');
     expect(traceqlFromFilters({ ...none, http: '2XX' }).query).toBe('{ .http.status_code >= 200 && .http.status_code < 300 }');
-    expect(traceqlFromFilters({ ...none, http: 'teapot' }).query).toBe('');
+    for (const http of ['teapot', '6xx', '5x', ' -1 '])
+      expect(traceqlFromFilters({ ...none, http })).toEqual({ query: '', inexactName: null, dropped: ['http'] });
+    expect(traceqlFromFilters({ ...none, minMs: 0.5, maxMs: 200, http: 'teapot' })).toEqual({ query: '{ duration <= 200ms }', inexactName: null, dropped: ['min', 'http'] });
   });
 
   it('writes a duration in whole milliseconds above 0, and names a bound it cannot write yet: the query is wider by it', () => {

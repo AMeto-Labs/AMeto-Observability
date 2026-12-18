@@ -33,16 +33,19 @@ internal sealed class AlertsHostedService : IHostedService, IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken ct)
+    // Not async, here and in DisposeAsync: an await of the teardown that cannot be set up (out of memory) would end the stop
+    // with that error while the teardown still runs, and the host would go on to stop the next service. The teardown's own
+    // task is handed to the host instead (SharedTeardown).
+    public Task StopAsync(CancellationToken ct)
     {
         _onStopping.Dispose();
-        await _evaluator.DisposeAsync();
+        return _evaluator.DisposeAsync().AsTask();
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         _onStopping.Dispose();
-        await _evaluator.DisposeAsync();
+        return _evaluator.DisposeAsync();
     }
 }
 

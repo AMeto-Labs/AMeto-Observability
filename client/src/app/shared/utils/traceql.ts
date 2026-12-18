@@ -78,9 +78,10 @@ export interface TraceQLFromFilters {
   /**
    * The fields the search had that the query leaves out, so that it is wider than the search by
    * them: a duration bound this spelling does not carry yet — <code>'min'</code>,
-   * <code>'max'</code>; see traceqlFromFilters.
+   * <code>'max'</code>; see traceqlFromFilters — and an HTTP status off the page's address that is
+   * neither a code nor a class, <code>'http'</code>.
    */
-  dropped: ('min' | 'max')[];
+  dropped: ('min' | 'max' | 'http')[];
 }
 
 /**
@@ -123,6 +124,7 @@ export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   const cls = /^([1-5])xx$/i.exec(http);
   if (cls) parts.push(`.http.status_code >= ${cls[1]}00 && .http.status_code < ${+cls[1] + 1}00`);
   else if (/^\d+$/.test(http)) parts.push(`.http.status_code = ${http}`);
+  else if (http) dropped.push('http');
 
   return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', inexactName, dropped };
 }

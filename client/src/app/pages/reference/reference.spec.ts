@@ -6,28 +6,38 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { TRACEQL_TOKENS } from '../../shared/utils/traceql';
 import { ReferenceComponent } from './reference';
 
+function section(id: string): HTMLElement {
+  TestBed.configureTestingModule({
+    providers: [
+      provideZonelessChangeDetection(),
+      { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons }) },
+    ],
+  });
+  const fixture = TestBed.createComponent(ReferenceComponent);
+  fixture.detectChanges();
+  return (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('#' + id)!;
+}
+
+/** The text as a reader sees it: each run of white space one space. */
+const words = (el: Element) => el.textContent!.replace(/\s+/g, ' ').trim();
+
+afterEach(() => TestBed.resetTestingModule());
+
+describe('the handbook on alerts', () => {
+  it('says what a silence and a maintenance window let through', () => {
+    const silences = [...section('alerts').querySelectorAll('li')].map(words).find(t => t.startsWith('Silences'));
+    expect(silences).toBe('Silences & maintenance windows mute dispatch for a day/time range and severity scope. '
+      + 'The resolve of an incident announced before it still goes out.');
+  });
+});
+
 /**
  * The handbook's TraceQL section, as the server's parser reads a query. It used to say that `=~`
  * is `=`, its pattern never evaluated: `=~` and `!~` are regular expressions now, and
  * `nestedSetParent < 0` is the root test.
  */
 describe('the handbook on TraceQL', () => {
-  afterEach(() => TestBed.resetTestingModule());
-
-  function tracesSection(): HTMLElement {
-    TestBed.configureTestingModule({
-      providers: [
-        provideZonelessChangeDetection(),
-        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons }) },
-      ],
-    });
-    const fixture = TestBed.createComponent(ReferenceComponent);
-    fixture.detectChanges();
-    return (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('#traces')!;
-  }
-
-  /** The text as a reader sees it: each run of white space one space. */
-  const words = (el: Element) => el.textContent!.replace(/\s+/g, ' ').trim();
+  const tracesSection = () => section('traces');
 
   it('says =~ and !~ are regular expressions, anchored and blind to case, and no longer that =~ is =', () => {
     const section = tracesSection();

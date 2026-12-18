@@ -299,6 +299,41 @@ public sealed class TraceQLMatchBudgetTests
     }
 
     /// <summary>
+    /// THE WAIT FOR ANOTHER QUERY'S MATCH OF THE SAME PREDICATE IS NOT CHARGED. An alert rule's check and its preview
+    /// share one, and match one at a time. The other match is the lock held here, for ten seconds of the budget's clock,
+    /// while this query stands at it: charged, they would end a query that has matched for no time at all.
+    /// </summary>
+    [Fact]
+    public void The_wait_for_another_querys_match_of_the_same_pattern_is_not_charged()
+    {
+        var clock   = new ManualTimeProvider();
+        var budget  = new TraceQLMatchBudget(TimeSpan.FromSeconds(5), clock);
+        var pattern = new RegexPredicate(RegexTarget.Name, null, "GET.*", negated: false);
+        var walk    = new SpanPredicateEvaluator(pattern, budget);
+
+        bool?      answer = null;
+        Exception? ended  = null;
+        var query = new Thread(() =>
+        {
+            try { answer = walk.Evaluate(Span(1)); }
+            catch (Exception ex) { ended = ex; }
+        }) { IsBackground = true };
+        bool waited;
+        using (pattern.MatchLockForTest.EnterScope())
+        {
+            query.Start();
+            waited = SpinWait.SpinUntil(() => (query.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(30));
+            clock.Advance(TimeSpan.FromSeconds(10));
+        }
+        Assert.True(query.Join(TimeSpan.FromSeconds(30)), "the query did not come back from the lock");
+
+        Assert.True(waited, "setup: the query did not come to the lock");
+        Assert.Null(ended);
+        Assert.Equal(true, answer);
+        Assert.Equal((1L, TimeSpan.Zero), (budget.MatchesForTest, budget.SpentForTest));
+    }
+
+    /// <summary>
     /// THE SCENARIO, ON THE WALL CLOCK: a pattern well inside its 250 ms on each value — a few
     /// milliseconds on 4 KB of a's — over two thousand spans, seconds of matching. The query is ended once
     /// its matches pass the budget, a fraction of a second here, and not after the last span.

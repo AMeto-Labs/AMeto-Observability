@@ -703,6 +703,47 @@ public sealed class FilterEvaluatorTests
             }
     }
 
+    /// <summary>A function that gives the event's own value gives its NaN and its infinities too, and their names find them there.</summary>
+    [Fact]
+    public void A_value_a_function_gives_is_found_by_its_name_as_the_stored_one_is()
+    {
+        foreach (string value in new[] { "coalesce(X, 0)", "elementAt(L, 0)", "elementAt(M, 'k')", "coalesce(Absent, X)" })
+        {
+            static void Is(bool want, string filter, object number)
+            {
+                var ev = MakeEvent(props: new()
+                {
+                    ["X"] = number, ["L"] = new List<object?> { number }, ["M"] = new Dictionary<string, object?> { ["k"] = number },
+                });
+                Assert.True(Eval(filter, ev) == want, $"{filter} of {number}");
+            }
+
+            Is(true,  $"{value} = 'NaN'", double.NaN);
+            Is(false, $"{value} <> 'NaN'", double.NaN);
+            Is(false, $"{value} = 0", double.NaN);
+            Is(false, $"{value} <> 0", double.NaN);
+            Is(false, $"{value} = 'Infinity'", double.NaN);
+            Is(false, $"{value} <> 'Infinity'", double.NaN);
+            Is(false, $"{value} < 'NaN' or {value} > 'NaN'", double.NaN);
+            foreach (object number in new object[] { 5L, 5.5, double.PositiveInfinity, double.NegativeInfinity })
+            {
+                Is(false, $"{value} = 'NaN'", number);
+                Is(true,  $"{value} <> 'NaN'", number);
+                Is(false, $"{value} < 'NaN' or {value} > 'NaN'", number);
+                Is(false, $"{value} <> 'many'", number);        // text that reads as no number compares with none, as before
+            }
+            Is(true,  $"{value} = 'Infinity'", double.PositiveInfinity);
+            Is(false, $"{value} <> 'Infinity'", double.PositiveInfinity);
+            Is(false, $"{value} = 'Infinity'", double.NegativeInfinity);
+            Is(true,  $"{value} <> 'Infinity'", double.NegativeInfinity);
+            Is(true,  $"{value} = '-Infinity'", double.NegativeInfinity);
+            Is(true,  $"{value} <> 'Infinity'", 5L);
+            Is(false, $"{value} = 'Infinity'", 5L);
+            Is(true,  $"{value} = 0.3", 0.1 + 0.2);             // and the tolerance is a computed value's still
+            Is(false, $"{value} <> 0.3", 0.1 + 0.2);
+        }
+    }
+
     /// <summary>An infinity is a number, and the text an event's JSON has for it reads as that number.</summary>
     [Fact]
     public void An_infinity_equals_the_text_that_names_it()

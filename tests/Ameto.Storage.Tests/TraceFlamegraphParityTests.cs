@@ -7,8 +7,9 @@ using Xunit.Abstractions;
 namespace Ameto.Storage.Tests;
 
 /// <summary>
-/// THE FLAME GRAPH WRITER WRITES WHAT THE OLD BUILDER AND SERIALISER WROTE, BYTE FOR BYTE, over
-/// seeded random traces — the fuzz half of the flame graph's parity, beside
+/// THE FLAME GRAPH WRITER WRITES WHAT THE OLD BUILDER AND SERIALISER WROTE, BYTE FOR BYTE, for every
+/// trace with one root and every parent received, and for the rest every top span where the old builder
+/// kept the last, over seeded random traces — the fuzz half of the flame graph's parity, beside
 /// <c>TraceDetailShapeTests</c>' fixed traces through the live endpoint.
 ///
 /// <para>The reference is the builder as it stood before TS#11 (2525d34), copied here verbatim:
@@ -17,6 +18,10 @@ namespace Ameto.Storage.Tests;
 /// issue #91) must produce the same bytes. A trace more than 32 levels deep, which that serialiser
 /// REFUSED (a 500), is held to the same reference serialised with the depth limit lifted: the
 /// bytes the old code would have written had it been allowed to.</para>
+///
+/// <para>The old builder took the LAST top span for the root and dropped the others (small-fixes 22). A
+/// trace with more than one, or with one whose parent was not received, is held to a second reference,
+/// <see cref="EveryTop"/>: the old builder's own nodes, put under one top by hand.</para>
 ///
 /// <para>The generator draws the shapes the provider can actually hand over, which is to say
 /// span ids unique except the EMPTY id (the provider dedupes the rest) — and inside that: several
@@ -81,6 +86,60 @@ public sealed class TraceFlamegraphParityTests(ITestOutputHelper output)
         };
     }
 
+    // ── The second reference: every top span, under the root or under an empty node ──
+
+    /// <summary>A <see cref="FlamegraphNode"/> with the two flags, each absent unless true.</summary>
+    private sealed class TopNode
+    {
+        public string SpanId  { get; init; } = "";
+        public string Name    { get; init; } = "";
+        public string Service { get; init; } = "";
+        public string Kind    { get; init; } = "Unspecified";
+        public string Status  { get; init; } = "Unset";
+        public double TotalMs { get; init; }
+        public double SelfMs  { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool Orphan { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool NoRoot { get; init; }
+        public object[] Children { get; init; } = [];   // object: an old node among them keeps its own shape
+
+        public static TopNode Of(FlamegraphNode n, bool orphan, IEnumerable<object> children) => new()
+        {
+            SpanId = n.SpanId, Name = n.Name, Service = n.Service, Kind = n.Kind, Status = n.Status,
+            TotalMs = n.TotalMs, SelfMs = n.SelfMs, Orphan = orphan, Children = [.. children],
+        };
+    }
+
+    /// <summary>The spans whose parent is empty or not in the trace, in order.</summary>
+    private static List<SpanRecord> Tops(List<SpanRecord> spans)
+    {
+        var ids = spans.Select(s => s.SpanId).ToHashSet();
+        return spans.Where(s => s.ParentSpanId.IsEmpty || !ids.Contains(s.ParentSpanId)).ToList();
+    }
+
+    private static object? EveryTop(List<SpanRecord> spans)
+    {
+        var children = spans.Where(s => !s.ParentSpanId.IsEmpty).GroupBy(s => s.ParentSpanId).ToDictionary(g => g.Key, g => g.ToList());
+        var tops     = Tops(spans);
+        if (tops.Count == 0) return null;
+
+        SpanRecord? root = tops.FirstOrDefault(s => s.ParentSpanId.IsEmpty);
+        var others = tops.Where(s => !ReferenceEquals(s, root)).Select(s =>
+        {
+            var n = ReferenceNode(s, children);
+            return (object)TopNode.Of(n, orphan: !s.ParentSpanId.IsEmpty, n.Children);
+        });
+        if (root is not null)
+        {
+            var n = ReferenceNode(root, children);
+            return TopNode.Of(n, orphan: false, n.Children.Concat(others));
+        }
+
+        long start = spans.Min(s => s.StartTimeUnixNano), end = spans.Max(s => s.StartTimeUnixNano + s.DurationNanos);
+        return new TopNode { NoRoot = true, TotalMs = Math.Max(0, (end - start) / 1_000) / 1_000.0, Children = [.. others] };
+    }
+
     // ── The generator ────────────────────────────────────────────────────────
 
     private static List<SpanRecord> RandomTrace(Random rng)
@@ -131,14 +190,17 @@ public sealed class TraceFlamegraphParityTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// The reference tree, serialised by the host's options with the depth limit LIFTED — what the
+    /// The reference tree — the old builder's for a trace with one root and every parent received, or with
+    /// no top span at all (<paramref name="asBefore"/>), <see cref="EveryTop"/> for the rest — serialised by the host's options with the depth limit LIFTED — what the
     /// old serialiser would have written for a deep tree had it been allowed to, and so what the
     /// writer must write. For every tree the host's own limit admits, the two serialisations are
     /// asserted to be the same bytes: that is the claim "nothing that worked before changed".
     /// </summary>
-    private static string Reference(List<SpanRecord> spans, out bool refusedBefore)
+    private static string Reference(List<SpanRecord> spans, out bool asBefore, out bool refusedBefore)
     {
-        FlamegraphNode? node = ReferenceBuild(spans);
+        var tops = Tops(spans);
+        asBefore = tops.Count == 0 || tops is [{ ParentSpanId.IsEmpty: true }];
+        object? node = asBefore ? ReferenceBuild(spans) : EveryTop(spans);
         string unbounded = Encoding.UTF8.GetString(JsonSerializer.SerializeToUtf8Bytes(node, HostUnbounded));
         try
         {
@@ -174,17 +236,17 @@ public sealed class TraceFlamegraphParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Every_generated_trace_is_written_as_the_old_builder_and_serialiser_wrote_it()
+    public void A_trace_with_one_root_is_written_as_before_and_any_other_with_every_top_span()
     {
         const int Traces = 4_000;
         var rng = new Random(20260923);
-        int nulls = 0, refusedBefore = 0, roundingMattered = 0;
+        int nulls = 0, before = 0, noRoot = 0, refusedBefore = 0, roundingMattered = 0;
         long resumes = 0;
 
         for (int t = 0; t < Traces; t++)
         {
             var spans = RandomTrace(rng);
-            string want = Reference(spans, out bool refused);
+            string want = Reference(spans, out bool asBefore, out bool refused);
             string got  = Written(spans);                                   // one go, and every node
             if (want != got)
                 output.WriteLine($"trace {t}: {spans.Count} spans");
@@ -195,14 +257,17 @@ public sealed class TraceFlamegraphParityTests(ITestOutputHelper output)
             resumes += r;
 
             if (want == "null") nulls++;
+            else if (asBefore) before++;
+            if (want.Contains("\"noRoot\":true")) noRoot++;
             if (refused) refusedBefore++;
             if (RoundingMatters(spans)) roundingMattered++;
         }
 
-        output.WriteLine($"{Traces:N0} traces identical: {nulls:N0} with no root, {refusedBefore:N0} too deep "
+        output.WriteLine($"{Traces:N0} traces identical: {before:N0} with one root and every parent, as the old builder "
+                       + $"wrote them, {nulls:N0} with no top span, {noRoot:N0} under an empty one, {refusedBefore:N0} too deep "
                        + $"for the old serialiser (a 500 before #91, now written), {roundingMattered:N0} where "
                        + $"rounded and raw child sums differ; the uneven-step walks resumed {resumes:N0} times");
-        Assert.True(nulls > 0 && refusedBefore > 0 && roundingMattered > Traces / 4 && resumes > Traces,
+        Assert.True(nulls > 0 && before > Traces / 20 && noRoot > Traces / 100 && refusedBefore > 0 && roundingMattered > Traces / 4 && resumes > Traces,
             "the generator stopped producing one of the shapes this test exists for");
     }
 
@@ -257,6 +322,48 @@ public sealed class TraceFlamegraphParityTests(ITestOutputHelper output)
           + "\"totalMs\":3,\"selfMs\":0,\"children\":[],\"truncated\":true}]}", json);
         Assert.DoesNotContain("\"l" + (Max + 1) + "\"", json);          // nothing below the cut
         Assert.Equal(1, CountOf(json, "\"truncated\""));
+    }
+
+    /// <summary>
+    /// The empty top of a trace without its root is a LEVEL — the JSON writer has room for
+    /// <see cref="TraceFlamegraphJson.MaxLevels"/> and would throw on one more — and not a SPAN: every
+    /// span of a trace as deep as that still fits, but one.
+    /// </summary>
+    [Fact]
+    public void An_empty_top_takes_a_level_and_none_of_the_spans()
+    {
+        const int Max = TraceFlamegraphJson.MaxLevels;
+        List<SpanRecord> Chain(int n) =>
+            [.. Enumerable.Range(1, n).Select(level => Span((ulong)level, level == 1 ? 0xF00DUL : (ulong)(level - 1), level, 3_000_000, "l" + level))];
+
+        string whole = Written(Chain(Max - 1));
+        Assert.Equal(Max, CountOf(whole, "\"spanId\""));                  // the top and every span
+        Assert.DoesNotContain("\"truncated\"", whole);
+        Assert.StartsWith("{\"spanId\":\"\",\"name\":\"\",\"service\":\"\",\"kind\":\"Unspecified\",\"status\":\"Unset\","
+                        + "\"totalMs\":3.004,\"selfMs\":0,\"noRoot\":true,\"children\":[{\"spanId\":\"0000000000000001\"", whole);
+        Assert.Equal(1, CountOf(whole, "\"orphan\":true"));                // l1; the rest have their parents
+
+        string cut = Written(Chain(Max));
+        Assert.Equal(Max, CountOf(cut, "\"spanId\""));
+        Assert.Equal(1, CountOf(cut, "\"truncated\""));
+        Assert.DoesNotContain("\"l" + Max + "\"", cut);
+    }
+
+    /// <summary>
+    /// What the spans cover is taken over all of them, not from the first to the last: a long one that
+    /// starts early ends last, and the spans of a cycle, which are not drawn, are the trace's too. A
+    /// duration no clock gave ends no earlier than the trace began and no later than a long can say.
+    /// </summary>
+    [Fact]
+    public void The_empty_top_lasts_what_every_span_of_the_trace_covers()
+    {
+        static double Total(params SpanRecord[] spans) =>
+            JsonDocument.Parse(Written([.. spans])).RootElement.GetProperty("totalMs").GetDouble();
+
+        Assert.Equal(9.000, Total(Span(1, 0xF00D, 1_000, 9_000_999, "long"), Span(2, 0xF00D, 2_000, 1_000_000, "short")));
+        Assert.Equal(7.001, Total(Span(1, 0xF00D, 1_000, 1_000_000, "top"), Span(2, 2, 2_000, 7_000_000, "its own parent")));
+        Assert.Equal(0,     Total(Span(1, 0xF00D, 1_000, -5_000_000, "backwards")));
+        Assert.Equal(long.MaxValue / 1_000 / 1_000.0, Total(Span(1, 0xF00D, 1_000, 1, "first"), Span(2, 0xF00D, 5_000, long.MaxValue, "endless")));
     }
 
     /// <summary>
