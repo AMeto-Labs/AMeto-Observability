@@ -255,7 +255,15 @@ public static class FilterEvaluator
     }
 
     private static bool Ci(string? haystack, string term) =>
-        haystack is not null && haystack.Contains(term, StringComparison.OrdinalIgnoreCase);
+        haystack is not null && TermIn(haystack, term);
+
+    /// <summary>
+    /// Free text's test of ONE text: the term anywhere in it, by the ordinal comparison that
+    /// ignores case. The one definition, for the event's own strings here and for the texts a
+    /// page's columns hold (<see cref="PageFilter"/>).
+    /// </summary>
+    internal static bool TermIn(ReadOnlySpan<char> text, string term) =>
+        text.Contains(term, StringComparison.OrdinalIgnoreCase);
 
     // ── Property access ───────────────────────────────────────────────────────
 

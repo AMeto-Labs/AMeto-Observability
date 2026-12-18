@@ -17,9 +17,11 @@ namespace Ameto.Query.Filtering;
 /// the page hands out — nothing, a bool, a number, a text — and leaves the others: a list, which
 /// matches by any element; a name the event has twice; an event the page keeps whole. A leaf on
 /// the level, the service, the message template, the timestamp or a trace id answers for every
-/// row. Any other leaf — free text, a function, an exception's field — answers for none. The
-/// three answers combine as three-valued logic does, so a <c>not</c> is exact where its operand
-/// is, and an <c>or</c> rules a row out only where both sides do.</para>
+/// row. Free text says only where it does NOT hold: of the rows none of whose values the
+/// columns show has a term in it (<see cref="FreeTextLeaf"/>). Any other leaf — a function, an
+/// exception's field — answers for none. The three answers combine as three-valued logic does,
+/// so a <c>not</c> is exact where its operand is, and an <c>or</c> rules a row out only where
+/// both sides do.</para>
 ///
 /// <para>Every answer given is the evaluator's own (see <see cref="ValueTest"/> and the
 /// <c>…Holds</c> members of <see cref="FilterEvaluator"/>), given of the value the row is built
@@ -68,7 +70,7 @@ internal sealed class PageFilter : PageRowFilter
     {
         int words = rows.Length;
         ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
-        var scan = new Scan(page, words, arena);
+        var scan = new Scan(page, words, arena, Wanted(rows));
         try
         {
             _root.Judge(ref scan, 0);
@@ -94,7 +96,7 @@ internal sealed class PageFilter : PageRowFilter
 
         int words = rows.Length;
         ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
-        var scan = new Scan(page, words, arena);
+        var scan = new Scan(page, words, arena, Wanted(rows));
         try
         {
             _root.Judge(ref scan, 0);
@@ -112,6 +114,35 @@ internal sealed class PageFilter : PageRowFilter
         }
     }
 
+    private static int Wanted(ReadOnlySpan<ulong> rows)
+    {
+        int n = 0;
+        for (int i = 0; i < rows.Length; i++) n += BitOperations.PopCount(rows[i]);
+        return n;
+    }
+
+    /// <summary>
+    /// Free text reads a page's texts only for a read that wants at least one row in this many of
+    /// the page. Building a row costs about what reading a few hundred bytes of text does, and a
+    /// page's texts are hundreds of kilobytes.
+    /// </summary>
+    internal const int FreeTextWantedShare = 16;
+
+    /// <summary>
+    /// Columns of text that free text read through for its terms, by any filter in this process.
+    /// A DIAGNOSTIC like <see cref="TextsJudgedOneByOne"/>, for the claim that a page was NOT
+    /// read: one of which a few rows were wanted, or none could be turned down.
+    /// </summary>
+    internal static long TextColumnsRead;
+
+    /// <summary>
+    /// Texts of property columns that free text judged one by one, by any filter in this process:
+    /// what it pays for a column whose texts, taken together, do hold a term. A DIAGNOSTIC like
+    /// <c>SegmentReader.RowsMaterialised</c>, for a claim the rows do not show: that a column no
+    /// text of which has the term was turned down whole.
+    /// </summary>
+    internal static long TextsJudgedOneByOne;
+
     // ── One walk of the tree over one page ─────────────────────────────────
 
     /// <summary>
@@ -124,12 +155,16 @@ internal sealed class PageFilter : PageRowFilter
         public readonly PageColumns Page;
         public readonly int Rows, Words;
 
+        /// <summary>The rows the read wants of the page: a leaf that reads much of the page may not be worth it for a few.</summary>
+        public readonly int Wanted;
+
         private readonly ulong[] _arena;
         private char[]? _chars;
         private byte[]? _slots;
 
-        public Scan(PageColumns page, int words, ulong[] arena)
+        public Scan(PageColumns page, int words, ulong[] arena, int wanted)
         {
+            Wanted = wanted;
             Page   = page;
             Rows   = page.RowCount;
             Words  = words;
@@ -511,6 +546,159 @@ internal sealed class PageFilter : PageRowFilter
         }
     }
 
+    /// <summary>
+    /// Bare text: every term somewhere in the event — in its message template, in its
+    /// exception's type or message, or in a text among its properties, in a list or a map of them
+    /// too (<c>FilterEvaluator</c>'s free text).
+    ///
+    /// <para>The columns say where a term is NOT. The template is a column, and a text of the
+    /// properties is in a column of bytes: a column of text, or — a text inside a list, or inside
+    /// a map deeper than a page pulls apart — between the other bytes of a value kept as it
+    /// arrived, where MessagePack has it as the bytes it is. What no column shows — an exception,
+    /// a row kept whole — is on rows the page can name
+    /// (<see cref="PageColumns.MarkRowsWithException"/>, <see cref="PageColumns.MarkRowsKeptWhole"/>).
+    /// So a row that is none of those, whose template does not hold the term and none of whose
+    /// values does, cannot hold it; and a row that lacks ONE term is not a match. Every other row
+    /// is left to the evaluator, and no row is vouched for: a column may hold what the event
+    /// does not show to free text — the value a later one of the same name replaces, a key or a
+    /// number that reads as the term among the bytes of a list.</para>
+    ///
+    /// <para>A column is asked as a whole first: its values taken together, decoded once, do not
+    /// hold the term — then none of them does, and no slot is judged. That is exact for a term
+    /// without U+FFFD: bytes that are not UTF-8 decode to that character, alone or with their
+    /// neighbours, so a term that has none of it matches only inside one text's well-formed
+    /// bytes, which decode alike wherever they stand — after another value, or after the bytes
+    /// MessagePack puts before a text. A term that HAS it is put to every slot of a column of
+    /// text; of a value kept as its bytes nothing can be said for such a term, and every row
+    /// that has one may hold it.</para>
+    ///
+    /// <para>All of that reads every text of the page, which is not worth a few rows: of a page
+    /// the read wants less than one row in <see cref="FreeTextWantedShare"/> of — the rows an
+    /// index named, the edge of a window — nothing is said, and those rows are built as before.
+    /// Nor is a page read whose every row the columns do not answer for — errors, each with its
+    /// exception: there is no row there to turn down.</para>
+    /// </summary>
+    private sealed class FreeTextLeaf : Node
+    {
+        private readonly string[] _terms;
+        private readonly bool[]   _together;   // the term may be looked for in a column's texts taken together
+
+        public FreeTextLeaf(string[] terms)
+        {
+            _terms    = terms;
+            _together = new bool[terms.Length];
+            for (int t = 0; t < terms.Length; t++) _together[t] = !terms[t].Contains('\uFFFD');
+            CanYes = false;
+        }
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            int n = _terms.Length;
+            if (n == 0) return;
+            if ((long)scan.Wanted * FreeTextWantedShare < scan.Rows) return;
+
+            var page  = scan.Page;
+            int rows  = scan.Rows, words = scan.Words;
+
+            // For each term the rows that MAY hold it, and before them the rows the columns do
+            // not answer for, which may hold any.
+            ulong[] sets = ArrayPool<ulong>.Shared.Rent((n + 1) * words);
+            bool[]  hits = ArrayPool<bool>.Shared.Rent(n);
+            try
+            {
+                Span<ulong> unread = sets.AsSpan(n * words, words);
+                unread.Clear();
+                page.MarkRowsWithException(unread);
+                page.MarkRowsKeptWhole(unread);
+                if (Wanted(unread) >= rows) return;
+                for (int t = 0; t < n; t++) unread.CopyTo(sets.AsSpan(t * words, words));
+
+                // The template: a text every row has, judged once for each the page holds.
+                PageText templates = page.Templates;
+                for (int t = 0; t < n; t++)
+                {
+                    Span<ulong> may     = sets.AsSpan(t * words, words);
+                    var         answers = scan.SlotAnswers(templates.Slots);
+                    for (int r = 0; r < rows; r++)
+                    {
+                        int slot = templates.SlotOf(r);
+                        if ((uint)slot >= (uint)answers.Length) throw new InvalidDataException("A page's row names a text its column does not have.");
+
+                        byte answer = answers[slot];
+                        if (answer == NotAsked)
+                            answers[slot] = answer = FilterEvaluator.TermIn(scan.Decode(templates.Utf8(slot)), _terms[t]) ? Holds : HoldsNot;
+                        if (answer == Holds) may[r >> 6] |= 1UL << (r & 63);
+                    }
+                }
+
+                // The values of the properties, a column of bytes at a time.
+                int columns = page.PropertyColumnCount;
+                for (int c = 0; c < columns; c++)
+                {
+                    if (!page.TryGetBytesColumn(c, out PageText text, out bool raw)) continue;
+
+                    Interlocked.Increment(ref TextColumnsRead);
+                    bool any      = false;
+                    var  together = scan.Decode(text.AllUtf8);
+                    for (int t = 0; t < n; t++)
+                        any |= hits[t] = !_together[t] || FilterEvaluator.TermIn(together, _terms[t]);
+                    if (!any) continue;
+
+                    int slots = text.Slots;
+                    for (int t = 0; t < n; t++)
+                    {
+                        if (!hits[t]) continue;
+
+                        var  marks = scan.SlotAnswers(slots);
+                        bool found = false;
+                        if (raw && !_together[t])
+                        {
+                            // Bytes that are not UTF-8 at the end of a text decode with the bytes
+                            // after it: which value has U+FFFD in a text, its bytes do not say.
+                            marks.Fill(Holds);
+                            found = slots > 0;
+                        }
+                        else
+                        {
+                            Interlocked.Add(ref TextsJudgedOneByOne, slots);
+                            for (int s = 0; s < slots; s++)
+                            {
+                                if (!FilterEvaluator.TermIn(scan.Decode(text.Utf8(s)), _terms[t])) continue;
+                                marks[s] = Holds;
+                                found    = true;
+                            }
+                        }
+                        if (found) page.MarkRowsHolding(c, marks, sets.AsSpan(t * words, words));
+                    }
+                }
+
+                // A row is turned down where one term is nowhere it could be.
+                for (int t = 0; t < n; t++)
+                {
+                    Span<ulong> may = sets.AsSpan(t * words, words);
+                    for (int i = 0; i < words; i++) no[i] |= ~may[i];
+                }
+
+                // No bit past the last row.
+                int whole = rows >> 6, rest = rows & 63;
+                if (whole < words)
+                {
+                    no[whole] &= rest == 0 ? 0 : (1UL << rest) - 1;
+                    no[(whole + 1)..].Clear();
+                }
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(sets);
+                ArrayPool<bool>.Shared.Return(hits);
+            }
+        }
+    }
+
     // ── Construction ────────────────────────────────────────────────────────
 
     /// <summary>Longest dotted name read as one key; the evaluator's own ceiling (<c>ReadFlatKey</c>).</summary>
@@ -527,6 +715,7 @@ internal sealed class PageFilter : PageRowFilter
             case LevelNode keyword:         return new LevelLeaf(level => level == keyword.Level);
             case TimeCompareNode time:      return new TimeLeaf(time);
             case TraceIdCompareNode trace:  return new TraceLeaf(trace);
+            case FreeTextNode text:         return new FreeTextLeaf(text.Terms);
         }
 
         if (ValueTest.TryBuild(node, out string property) is not { } test) return Unknown.Instance;

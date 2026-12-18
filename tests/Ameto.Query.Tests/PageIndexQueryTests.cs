@@ -475,6 +475,9 @@ public sealed class PageIndexShallowQueryTests(PageIndexShallowQueryTests.Store 
     [Fact]
     public async Task TheSectionsHoldNothingBelowTheTop_AndTheRowsDo()
     {
+        // A run that indexes every segment by pages puts its own builder, of the usual depth, in this store's place.
+        if (SegmentWriter.SinkFactoryOverride is not null) return;
+
         foreach (var segment in _engine.ListSegments())
         {
             using var reader = SegmentReader.Open(segment.FilePath);

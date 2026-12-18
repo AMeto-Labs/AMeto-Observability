@@ -61,6 +61,13 @@ public readonly struct PageText
                       : _page.Text(_column, slot);
 
     /// <summary>
+    /// Every text of the column, one after another with nothing between them: for a reader that
+    /// can say of all of them at once that none holds what it looks for, and then judges no slot.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public ReadOnlySpan<byte> AllUtf8 => _page is null ? default : _page.TextBytes(_column);
+
+    /// <summary>
     /// The slot of <paramref name="row"/>'s text, for a column that has a text for every row (a
     /// service, a message template). A property's slots come with its values instead
     /// (<see cref="PageColumns.ReadProperty"/>).
@@ -148,6 +155,55 @@ public sealed class PageColumns
         _page.ReadValues(keyUtf8, kinds[..rows], values[..rows], out int textColumn);
         text = textColumn < 0 ? default : new PageText(_page, textColumn);
     }
+
+    // ── Every text of the properties ──────────────────────────────────────────────────
+    //
+    // For a filter that looks for a text wherever an event has one. A text of the properties
+    // is in a column of bytes: a column of text, or — a text inside a list, or inside a map
+    // deeper than a page pulls apart — between the other bytes of a value kept as it arrived.
+    // The rows MarkRowsKeptWhole marks have no value in any column.
+
+    /// <summary>The columns the page's properties are kept in, of every kind, numbered from 0.</summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public int PropertyColumnCount => _page.PropertyColumns;
+
+    /// <summary>
+    /// Property column <paramref name="column"/> as a column of bytes, when it is one and a row of
+    /// the page has a value in it: a column of text, or (<paramref name="raw"/>) one of values
+    /// kept as the MessagePack bytes they arrived as, whose texts lie between other bytes. False
+    /// for a column of numbers or flags. Which rows hold which of its slots is asked of
+    /// <see cref="MarkRowsHolding"/>.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public bool TryGetBytesColumn(int column, out PageText values, out bool raw)
+    {
+        if (!_page.TryLoadBytesColumn(column, out raw))
+        {
+            values = default;
+            return false;
+        }
+        values = new PageText(_page, column);
+        return true;
+    }
+
+    /// <summary>
+    /// Sets in <paramref name="rows"/>, one bit a row, every row that has among its values of the
+    /// column of bytes <paramref name="column"/> one kept at a slot <paramref name="marked"/> is
+    /// not zero at. Bits already set stay set.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public void MarkRowsHolding(int column, ReadOnlySpan<byte> marked, Span<ulong> rows) => _page.MarkRowsOfSlots(column, marked, rows);
+
+    /// <summary>
+    /// Sets in <paramref name="rows"/>, one bit a row, every row the page keeps whole: no column
+    /// has a value of such a row. Bits already set stay set.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public void MarkRowsKeptWhole(Span<ulong> rows) => _page.MarkRowsKeptWhole(rows);
+
+    /// <summary>Sets in <paramref name="rows"/>, one bit a row, every row that has an exception. Bits already set stay set.</summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public void MarkRowsWithException(Span<ulong> rows) => _page.MarkRowsWithException(rows);
 
     /// <summary>Gives the buffers back; they grow again at the next read.</summary>
     internal void Release()

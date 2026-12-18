@@ -736,11 +736,16 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         Assert.Equal(built, SegmentReader.RowsMaterialised - made);
     }
 
-    /// <summary>An or rules a row out only where both of its sides do; one side the columns cannot read, and it rules out none.</summary>
+    /// <summary>
+    /// An or rules a row out only where both of its sides do; one side the columns cannot read,
+    /// and it rules out none. Free text they read only for where it does NOT hold
+    /// (<see cref="FreeTextOnColumnsTests"/>), so under a not it rules out none either.
+    /// </summary>
     [Theory]
-    [InlineData("Elapsed > 5900 or request")]
+    [InlineData("Elapsed > 5900 or has(@x)")]
     [InlineData("Elapsed = Row")]
-    [InlineData("request took")]
+    [InlineData("not request")]
+    [InlineData("not (request took)")]
     [InlineData("@x.type = 'System.Exception'")]
     [InlineData("has(@x)")]
     [InlineData("Tags[0] = 'alpha'")]
@@ -749,8 +754,8 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         Assert.Null(CompiledFilter.Compile(filter).PageFilter);
 
     /// <summary>
-    /// The same parts beside something the columns do read: the page part is there, and reads only
-    /// that. What it rules out is counted of the rows the read wanted — for the last filter the
+    /// Such parts beside something the columns do read: the page part is there, and reads what
+    /// it can. What it rules out is counted of the rows the read wanted — for the last filter the
     /// ones an index named for its word, two templates of the three, and not the whole fixture.
     /// </summary>
     [Theory]

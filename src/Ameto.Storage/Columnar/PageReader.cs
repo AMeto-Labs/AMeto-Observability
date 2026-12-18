@@ -946,6 +946,114 @@ internal sealed class PageReader : IDisposable
     /// <summary>The slot value <paramref name="index"/> of <paramref name="column"/> is kept at.</summary>
     public int TextSlotOf(int column, int index) => TextOf(column).SlotOf(index);
 
+    /// <summary>Every text of <paramref name="column"/>, one after another with nothing between them.</summary>
+    public ReadOnlySpan<byte> TextBytes(int column)
+    {
+        var text    = TextOf(column);
+        var offsets = text.Offsets.Span;
+        return offsets.Length < 2 ? default : text.Bytes.Written.Slice(offsets[0], offsets[^1] - offsets[0]);
+    }
+
+    // ── Every text of the properties, for a reader that looks for a text wherever it is ──
+
+    /// <summary>The columns the page's properties are kept in, of every kind. Only the page's shapes are unpacked.</summary>
+    public int PropertyColumns
+    {
+        get
+        {
+            EnsureShapes();
+            return _columnCount;
+        }
+    }
+
+    /// <summary>
+    /// Unpacks property column <paramref name="column"/> when it is one of bytes — of text, or of
+    /// values kept as the bytes they arrived as (<paramref name="raw"/>): a list, a map deeper
+    /// than a page pulls apart, anything that is neither a number, a flag nor a text — and a row
+    /// of the page has a value in it. Its values are then read by its number
+    /// (<see cref="TextSlots"/>, <see cref="Text"/>, <see cref="TextBytes"/>). False for a column
+    /// of another kind, and for one no shape of the page names.
+    /// </summary>
+    public bool TryLoadBytesColumn(int column, out bool raw)
+    {
+        EnsureShapes();
+        if ((uint)column >= (uint)_columnCount) throw new ArgumentOutOfRangeException(nameof(column));
+        var type = (PropertyType)_columnType[column];
+        raw = type == PropertyType.Raw;
+        if (type is not (PropertyType.String or PropertyType.Raw)) return false;
+        if (_columnShapesStart[column + 1] == _columnShapesStart[column]) return false;
+
+        var data = _columns[column];
+        if (!data.Loaded) LoadProperty(column, type, data);
+        return true;
+    }
+
+    /// <summary>
+    /// Sets in <paramref name="rows"/> the bit of every row that has, among its values of property
+    /// column <paramref name="column"/> — a column of bytes unpacked for this page — one kept at a
+    /// slot <paramref name="marked"/> is not zero at. A row has a column as often as its map, at
+    /// whatever depth, names it; one marked value is enough.
+    /// </summary>
+    public void MarkRowsOfSlots(int column, ReadOnlySpan<byte> marked, Span<ulong> rows)
+    {
+        EnsureShapes();
+        if ((uint)column >= (uint)_columnCount) throw new ArgumentOutOfRangeException(nameof(column));
+        var text = TextOf(column);
+        if (marked.Length < text.Slots) throw new ArgumentException("Fewer marks than the column has slots.", nameof(marked));
+        RequireABitARow(rows);
+
+        var times = _timesByCode.Resize(PageFormat.FirstTableShape + _shapeCount);
+        times.Clear();
+        var pairs = _columnShapes.Span.Slice(_columnShapesStart[column] * 2,
+                                             (_columnShapesStart[column + 1] - _columnShapesStart[column]) * 2);
+        for (int i = 0; i < pairs.Length; i += 2) times[PageFormat.FirstTableShape + pairs[i]] = pairs[i + 1];
+
+        var codes = _shapeCodes.Span;
+        int at = 0;
+        for (int r = 0; r < codes.Length; r++)
+        {
+            int t = times[codes[r]];
+            for (int j = 0; j < t; j++)
+            {
+                if (marked[text.SlotOf(at + j)] == 0) continue;
+                rows[r >> 6] |= 1UL << (r & 63);
+                break;
+            }
+            at += t;
+        }
+    }
+
+    /// <summary>
+    /// Sets in <paramref name="rows"/> the bit of every row the page keeps whole, as the bytes of
+    /// its properties: no column has a value of such a row. Only the page's shapes are unpacked.
+    /// </summary>
+    public void MarkRowsKeptWhole(Span<ulong> rows)
+    {
+        EnsureShapes();
+        RequireABitARow(rows);
+
+        var codes = _shapeCodes.Span;
+        for (int r = 0; r < codes.Length; r++)
+            if (codes[r] == PageFormat.ShapeRaw) rows[r >> 6] |= 1UL << (r & 63);
+    }
+
+    /// <summary>Sets in <paramref name="rows"/> the bit of every row that has an exception.</summary>
+    public void MarkRowsWithException(Span<ulong> rows)
+    {
+        RequireABitARow(rows);
+        if (!TryLoadFlags(ChunkKind.ExceptionPresence, _hasException)) return;
+
+        var has = _hasException.Words.Span;
+        int whole = _rowCount >> 6, rest = _rowCount & 63;
+        for (int i = 0; i < whole; i++) rows[i] |= has[i];
+        if (rest != 0) rows[whole] |= has[whole] & ((1UL << rest) - 1);
+    }
+
+    private void RequireABitARow(Span<ulong> rows)
+    {
+        if ((long)rows.Length * 64 < _rowCount) throw new ArgumentException("Fewer bits than the page has rows.", nameof(rows));
+    }
+
     /// <summary>
     /// What a shape holds under <paramref name="key"/> at the top level of its map: the number of
     /// the column, when the name is there once and its value is one a column hands out;
