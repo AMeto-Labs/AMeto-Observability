@@ -821,9 +821,11 @@ public sealed class FilterParser
         {
             _pos++;
             Consume(TokenKind.LParen);
-            string prop  = ReadProperty();
+            string prop     = ReadProperty();
             Consume(TokenKind.Comma);
-            string xpath = ConsumeString();
+            int    xpathPos = Peek().Pos;
+            string xpath    = ConsumeString();
+            RefuseXPathNoDocumentAnswers(xpath, xpathPos);
             Consume(TokenKind.RParen);
             if (!TryConsumeOp(out var cmpOp))
                 throw new FormatException($"Expected comparison operator after fromXml() at pos {Peek().Pos}");
@@ -1272,6 +1274,29 @@ public sealed class FilterParser
         if (hours is < -14 or > 14)
             throw new FormatException($"Expected an offset of -14 to 14 hours in {function}() at pos {pos}, not {hours}");
         return hours;
+    }
+
+    /// <summary>
+    /// The XPath of <c>fromXml()</c>, refused here when no document can answer it. Each value used to read it, throw, and
+    /// match nothing, the same for every event. Two ways: one that does not read as XPath 1.0 (the compile throws), and
+    /// one that reads but needs a context XSLT would give — a prefix, a variable, a function of its own — which .NET finds
+    /// only when it evaluates. So it is evaluated once, on an empty document: what then depends on the document (not well
+    /// formed, nested too deep) still matches nothing for that value alone.
+    /// </summary>
+    private static void RefuseXPathNoDocumentAnswers(string xpath, int pos)
+    {
+        try { _ = System.Xml.XPath.XPathExpression.Compile(xpath); }
+        catch (System.Xml.XPath.XPathException)
+        {
+            throw new FormatException($"Expected an XPath 1.0 expression in fromXml() at pos {pos}, not '{xpath}'");
+        }
+        try { _ = System.Xml.XPath.Extensions.XPathEvaluate(new System.Xml.Linq.XDocument(), xpath); }
+        catch (System.Xml.XPath.XPathException)
+        {
+            throw new FormatException(
+                $"Expected an XPath 1.0 expression without prefixes, variables or functions of its own in fromXml() at pos {pos}, " +
+                $"not '{xpath}'; a name in a namespace is matched as //*[local-name()='a']");
+        }
     }
 
     /// <summary>

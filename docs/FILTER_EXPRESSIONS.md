@@ -370,7 +370,9 @@ toIsoString(StartedAt, 5) = '2026-06-05T15:00:00.0000000+05:00'
 
 The first node the XPath finds in a property that holds an XML document, or the value the XPath computes. Elements may be
 nested 64 deep. A document nested further matches nothing, as one that is not well formed does. A DOCTYPE is passed over,
-so a document that uses an entity declared there matches nothing either.
+so a document that uses an entity declared there matches nothing either. The XPath is XPath 1.0, and one that does not
+read as that is refused where the filter is read, as is one with a prefix, a variable or a function XPath 1.0 does not
+have: a name in a namespace is matched as `//*[local-name()='a']`.
 
 ```
 fromXml(Soap, '//code') = '200'
