@@ -447,7 +447,7 @@ internal sealed class TraceTools
               .Append(Stopped(matched, TraceGuard.ScopeHoldsPattern(call.Profile)))
               .Append(" The call with the cursor below goes on with ")
               .Append(TraceQLMatchBudget.Limit.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture))
-              .Append(" s of its own and is refused if it stops at the same place.\n");
+              .Append(" s of pattern matching of its own and is refused if it stops at the same place.\n");
         if (found.Unreadable)
             sb.Append("note: a part of the window is stored in files that could not be read; traces in it are missing from these results.\n");
         if (found.Skipped)

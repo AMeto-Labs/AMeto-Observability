@@ -97,7 +97,7 @@ public sealed class McpTraceMatchBudgetTests(McpTraceStoppedFilterTests.Host hos
         Assert.Contains(PartNote + "The regular expressions of this query ran longer than 1200 ms in all, over 1201 matches", answer.Text);
         Assert.Contains("was \"GET.*\" on a value of", answer.Text);
         // What the call that goes on meets, said by the server's own limit, not the one this test turned down.
-        Assert.Contains(" The call with the cursor below goes on with 5 s of its own and is refused if it stops at the same place.\n", answer.Text);
+        Assert.Contains(" The call with the cursor below goes on with 5 s of pattern matching of its own and is refused if it stops at the same place.\n", answer.Text);
         Assert.NotNull(CursorOf(answer.Text));
 
         var call = Assert.Single(await McpStoppedFilter.CallsAsync(admin, profileId));
