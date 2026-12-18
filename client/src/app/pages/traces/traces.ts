@@ -30,7 +30,7 @@ import { SearchHistoryComponent } from '../../shared/components/search-history/s
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
 import {
-  TRACEQL_TOKENS, TraceFilterFields, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters, windowForMinimum,
+  TRACEQL_TOKENS, TraceFilterFields, asTheListReads, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters, windowForMinimum,
 } from '../../shared/utils/traceql';
 
 /**
@@ -1777,7 +1777,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     const min = fields.minMs;
     void this.router.navigate(['/signals/rules/new'], { queryParams: {
       from: 'traces', mode: 'filter', q: tql.query || null, counts: tql.counts,
-      service: fields.service.trim() || null, status: fields.status || null, name: ruleNameFromFilters(fields) || null,
+      service: asTheListReads(fields.service) || null, status: fields.status || null, name: ruleNameFromFilters(fields) || null,
       min: min != null && windowForMinimum(min) != null ? String(min) : null,
     } });
   }

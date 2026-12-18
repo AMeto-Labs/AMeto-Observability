@@ -123,6 +123,15 @@ describe('the rule editor, for trace and metric rules', () => {
     expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_SPANS);
   });
 
+  it('names a service with spaces around it as the filter holds it, as the list reads it', async () => {
+    const q = '{ service = " checkout" && name =~ ".*pay .*" }';
+    const { fixture, el } = setup({}, {
+      from: 'traces', mode: 'filter', q, counts: 'spans', service: ' checkout', name: 'Traces: “pay ”,  checkout' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(text(el.querySelector('.filter-mode'))).toContain('This rule counts the spans of “ checkout” that meet every condition themselves.');
+  });
+
   it('says that a rule of the root\'s fields counts the traces the list shows, while its filter asks for roots', async () => {
     const { fixture, ed, el } = setup({}, {
       from: 'traces', mode: 'filter', q: ROOT_FIELDS, counts: 'traces', name: 'Traces: “pay”, ≥ 200 ms, 5xx' });

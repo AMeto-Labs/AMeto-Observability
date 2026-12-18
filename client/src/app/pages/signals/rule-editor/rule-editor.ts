@@ -21,7 +21,7 @@ import { FilterFieldComponent } from '../../../shared/components/filter-field/fi
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
 import {
-  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, durationCondition, tqlString, windowForMinimum,
+  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, asTheListReads, durationCondition, tqlString, windowForMinimum,
 } from '../../../shared/utils/traceql';
 import { groupByParam, metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
@@ -574,7 +574,8 @@ export class RuleEditorComponent implements MayLeave {
     const filterMode = qp.get('mode') === 'filter';
     this.tracesSearch.set(filterMode ? {
       counts: qp.get('counts') === 'traces' ? 'traces' : 'spans',
-      service: qp.get('service')?.trim() ?? '', status: qp.get('status')?.trim() ?? '',
+      // The service as the rule's query holds it, spaces around it too: the words name what it counts.
+      service: asTheListReads(qp.get('service') ?? ''), status: qp.get('status')?.trim() ?? '',
     } : null);
     const min = filterMode ? Number(qp.get('min') || NaN) : NaN;
     const windowSeconds = Number.isFinite(min) ? windowForMinimum(min) : null;

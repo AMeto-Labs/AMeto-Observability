@@ -41,7 +41,7 @@ describe('a Traces filter as TraceQL', () => {
   });
 
   it('puts the root test first for a root field, in the bar\'s order after it: durations inclusive, an HTTP class as its range', () => {
-    expect(traceqlFromFilters({ ...none, name: ' GET /pay ', status: 'Error', minMs: 200, maxMs: 900, http: '5xx' })).toEqual({
+    expect(traceqlFromFilters({ ...none, name: 'GET /pay', status: 'Error', minMs: 200, maxMs: 900, http: ' 5xx ' })).toEqual({
       query: '{ nestedSetParent < 0 && status = error && name =~ ".*GET /pay.*" && duration >= 200ms && duration <= 900ms'
         + ' && .http.status_code >= 500 && .http.status_code < 600 }',
       counts: 'traces',
@@ -52,8 +52,21 @@ describe('a Traces filter as TraceQL', () => {
   it('leaves the root test out beside a service: a service deep in its traces has no root span', () => {
     for (const f of [{ name: 'pay' }, { minMs: 200 }, { maxMs: 0 }, { http: '500' }, { status: 'Error' }, {}])
       expect(traceqlFromFilters({ ...none, ...f, service: 'checkout' }).query).not.toContain('nestedSetParent');
-    expect(traceqlFromFilters({ ...none, service: ' checkout ', name: 'pay' }))
+    expect(traceqlFromFilters({ ...none, service: 'checkout', name: 'pay' }))
       .toEqual({ query: '{ service = "checkout" && name =~ ".*pay.*" }', counts: 'spans' });
+  });
+
+  // The list trims neither a service nor a name (the server's NullIfEmpty): `pay ` lists the roots whose
+  // name holds "pay ", not GET /pay. A blank one is none; a status and an HTTP status it trims.
+  it('takes a service and a name as the list reads them: spaces around them kept, a blank one none', () => {
+    expect(traceqlFromFilters({ ...none, name: 'pay ' })).toEqual({ query: '{ nestedSetParent < 0 && name =~ ".*pay .*" }', counts: 'traces' });
+    expect(traceqlFromFilters({ ...none, name: ' GET /pay ' }).query).toBe('{ nestedSetParent < 0 && name =~ ".* GET /pay .*" }');
+    expect(traceqlFromFilters({ ...none, service: ' checkout ', name: 'pay' }))
+      .toEqual({ query: '{ service = " checkout " && name =~ ".*pay.*" }', counts: 'spans' });
+    expect(traceqlFromFilters({ ...none, service: '  ', name: '   ', minMs: 200 }))
+      .toEqual({ query: '{ nestedSetParent < 0 && duration >= 200ms }', counts: 'traces' });
+    expect(ruleNameFromFilters({ ...none, service: ' checkout', name: 'pay ' })).toBe('Traces: “pay ”,  checkout');
+    expect(ruleNameFromFilters({ ...none, service: '  ', name: '   ', http: ' 5xx ' })).toBe('Traces: 5xx');
   });
 
   it('writes a status alone as it is, without the root test', () => {

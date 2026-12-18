@@ -71,7 +71,10 @@ export function durationCondition(op: '>=' | '<=', ms: number): string {
 /** The condition that asks for a trace's root span: what makes a count of spans a count of traces. */
 export const ROOT_CONDITION = 'nestedSetParent < 0';
 
-/** The Traces page's Filter mode, field by field, as its bar holds them. */
+/**
+ * The Traces page's Filter mode, field by field, as its bar holds them. The list reads a service and a
+ * name as they are sent, spaces around them too, and a blank one as none ({@link asTheListReads}).
+ */
 export interface TraceFilterFields {
   /** Any of the trace's spans has it. */
   service: string;
@@ -88,6 +91,15 @@ export interface TraceFilterFields {
   maxMs: number | null;
   /** The root span's: a code ('500') or a class ('5xx'); '' for any. */
   http: string;
+}
+
+/**
+ * A service or a name as the list reads it: none when blank, else the text as it is, spaces around it
+ * included — the server trims neither (`NullIfEmpty`), so `pay ` lists the roots whose name holds
+ * "pay " and not `GET /pay`. A status and an HTTP status it does trim.
+ */
+export function asTheListReads(text: string): string {
+  return text.trim() ? text : '';
 }
 
 /** A Filter mode search spelled as TraceQL, and what the rule made of it counts. */
@@ -118,7 +130,7 @@ export interface TraceQLFromFilters {
  */
 export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   const parts: string[] = [];
-  const service = f.service.trim(), name = f.name.trim(), http = f.http.trim();
+  const service = asTheListReads(f.service), name = asTheListReads(f.name), http = f.http.trim();
   const counts = !service && (!!name || f.minMs != null || f.maxMs != null || !!http) ? 'traces' : 'spans';
 
   if (counts === 'traces') parts.push(ROOT_CONDITION);
@@ -183,7 +195,7 @@ export function listRefuses(f: TraceFilterFields): boolean {
  */
 export function ruleNameFromFilters(f: TraceFilterFields): string {
   const parts: string[] = [];
-  const name = f.name.trim(), service = f.service.trim(), http = f.http.trim();
+  const name = asTheListReads(f.name), service = asTheListReads(f.service), http = f.http.trim();
   if (name) parts.push(`“${name}”`);
   if (service) parts.push(service);
   if (f.status) parts.push(STATUS_SHOWN[f.status.toLowerCase()] ?? f.status);

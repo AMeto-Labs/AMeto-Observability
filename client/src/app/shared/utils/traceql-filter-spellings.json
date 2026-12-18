@@ -1,5 +1,5 @@
 {
-  "about": "The Traces page's Filter mode as TraceQL: each row's fields, the query traceqlFromFilters writes for them, and what a rule on it counts. Read by traceql.spec.ts, which checks the client writes this, and by tests/Ameto.Integration.Tests/AlertFromTracesMatchTests.cs, which checks the server reads it as the trace list reads the fields. A field left out is empty; minMs and maxMs are written as String(ms) writes them.",
+  "about": "The Traces page's Filter mode as TraceQL: each row's fields, the query traceqlFromFilters writes for them, and what a rule on it counts. Read by traceql.spec.ts, which checks the client writes this, and by tests/Ameto.Integration.Tests/AlertFromTracesMatchTests.cs, which checks the server reads it as the trace list reads the fields. A field left out is empty; minMs and maxMs are written as String(ms) writes them. A service and a name go as they are, spaces around them too, and a blank one is none, as the list reads them.",
   "rows": [
     { "fields": { "name": "pay" },
       "query": "{ nestedSetParent < 0 && name =~ \".*pay.*\" }", "counts": "traces" },
@@ -35,6 +35,12 @@
       "query": "{ nestedSetParent < 0 && name =~ `.*foo\\(\\).*` }", "counts": "traces" },
     { "fields": { "name": "[v2]*" },
       "query": "{ nestedSetParent < 0 && name =~ `.*\\[v2\\]\\*.*` }", "counts": "traces" },
+    { "fields": { "name": "pay " },
+      "query": "{ nestedSetParent < 0 && name =~ \".*pay .*\" }", "counts": "traces" },
+    { "fields": { "name": " pay" },
+      "query": "{ nestedSetParent < 0 && name =~ \".* pay.*\" }", "counts": "traces" },
+    { "fields": { "service": "  ", "name": "   ", "minMs": 200 },
+      "query": "{ nestedSetParent < 0 && duration >= 200ms }", "counts": "traces" },
     { "fields": { "name": "pay", "status": "Error" },
       "query": "{ nestedSetParent < 0 && status = error && name =~ \".*pay.*\" }", "counts": "traces" },
     { "fields": { "name": "pay", "status": "Ok" },

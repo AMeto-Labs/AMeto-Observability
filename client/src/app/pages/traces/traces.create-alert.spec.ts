@@ -100,6 +100,16 @@ describe('the Traces page\'s Alert button', () => {
       { counts: 'spans', service: 'a"b\'c`d', status: 'Error', name: 'Traces: “pay\\”, a"b\'c`d, Error' })]);
   });
 
+  it('hands over a service and a name as the list reads them: spaces around them kept, a blank one none', () => {
+    let { toEditor } = alertOver({ filterService: ' checkout', filterName: 'pay ' });
+    expect(toEditor()).toEqual([filterMode('{ service = " checkout" && name =~ ".*pay .*" }',
+      { counts: 'spans', service: ' checkout', name: 'Traces: “pay ”,  checkout' })]);
+    TestBed.resetTestingModule();
+    vi.restoreAllMocks();
+    ({ toEditor } = alertOver({ filterService: '  ', filterName: '   ', filterMinDurationMs: 200 }));
+    expect(toEditor()).toEqual([filterMode('{ nestedSetParent < 0 && duration >= 200ms }', { name: 'Traces: ≥ 200 ms' })]);
+  });
+
   it('carries every bound the list applies: a part of a millisecond and 0, and a minimum of 0 as the root test alone', () => {
     for (const [min, max, q, name] of [
       [null, 0.5,  '{ nestedSetParent < 0 && duration <= 0.5ms }', 'Traces: ≤ 0.5 ms'],

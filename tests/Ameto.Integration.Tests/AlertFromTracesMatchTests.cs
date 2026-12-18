@@ -27,7 +27,8 @@ namespace Ameto.Integration.Tests;
 ///
 /// <para>The traces: roots with children, an OK root whose child failed, a trace whose root never
 /// arrived, durations of 0, of 0.5 ms and a nanosecond either side of it, on a bound; names with the
-/// signs a pattern reads, beside the names an unescaped pattern would also find.</para>
+/// signs a pattern reads, beside the names an unescaped pattern would also find; names a space before
+/// or after "pay" tells from <c>GET /pay</c>, as the list, which trims no name, tells them.</para>
 /// </summary>
 public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -106,6 +107,8 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         (Ok("v2", 5), []),                                                                                                // what `[v2]*` unescaped finds
         (Ok("checkout", 10, 200, "checkout"),              [Ok("pay", 2, service: "checkout")]),                           // a child named pay
         (new("GET /fail", "web", 5 * Ms, SpanStatusCode.Error), [new("db fail", "db", Ms, SpanStatusCode.Error)]),
+        (Ok("pay now", 5), []),                                                                                           // "pay ", which GET /pay is not
+        (Ok("send pay", 5), []),                                                                                          // " pay", which GET /pay is not
     ];
 
     /// <summary>Every trace twenty minutes ago, ten milliseconds apart, its spans a millisecond after its root.</summary>
@@ -187,12 +190,12 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     /// <summary>The number of traces each row of the root's fields finds — none of them 0, so no row agrees by finding nothing.</summary>
     public static TheoryData<string, int> RootRows => new()
     {
-        { """{ nestedSetParent < 0 && name =~ ".*pay.*" }""", 3 },                 // the roots of pay, PAYMENT and pay/status, not the child named pay
-        { """{ nestedSetParent < 0 && name =~ ".*PAY.*" }""", 3 },
+        { """{ nestedSetParent < 0 && name =~ ".*pay.*" }""", 5 },                 // the roots of pay, PAYMENT, pay/status, pay now and send pay, not the child named pay
+        { """{ nestedSetParent < 0 && name =~ ".*PAY.*" }""", 5 },
         { """{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }""", 2 },
-        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 15 },                    // all 17 roots but 0 and 0.5 ms less a nanosecond
+        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 17 },                    // all 19 roots but 0 and 0.5 ms less a nanosecond
         { "{ nestedSetParent < 0 && duration <= 0ms }", 1 },
-        { "{ nestedSetParent < 0 }", 17 },                                         // a minimum of 0: every trace whose root arrived
+        { "{ nestedSetParent < 0 }", 19 },                                         // a minimum of 0: every trace whose root arrived
         { "{ nestedSetParent < 0 && duration >= 0.5ms && duration <= 0.5ms }", 1 },
         { "{ nestedSetParent < 0 && duration >= 1ms && duration <= 2.5ms }", 3 },
         { "{ nestedSetParent < 0 && .http.status_code = 404 }", 2 },               // not the children of 404
@@ -204,6 +207,10 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { "{ nestedSetParent < 0 && name =~ `.*a\\\\\"b.*` }", 1 },
         { "{ nestedSetParent < 0 && name =~ `.*foo\\(\\).*` }", 1 },               // not foo
         { "{ nestedSetParent < 0 && name =~ `.*\\[v2\\]\\*.*` }", 1 },             // not v2
+        // The list trims no name: the spaces around one are its own, and a blank one is none.
+        { """{ nestedSetParent < 0 && name =~ ".*pay .*" }""", 1 },                // pay now, not GET /pay or send pay
+        { """{ nestedSetParent < 0 && name =~ ".* pay.*" }""", 1 },                // send pay, not GET /pay or the child SELECT pay
+        { "{ nestedSetParent < 0 && duration >= 200ms }", 2 },                     // a blank service and name: pay and PAYMENT, not the rootless 300 ms
     };
 
     [Theory]
@@ -233,7 +240,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     /// </summary>
     [Theory]
     [InlineData("""{ nestedSetParent < 0 && status = error && name =~ ".*pay.*" }""", 2, 1)]   // the list: PAYMENT and pay/status; the rule: pay/status
-    [InlineData("""{ nestedSetParent < 0 && status = ok && name =~ ".*pay.*" }""",    1, 2)]   // the list: pay; the rule: pay and PAYMENT
+    [InlineData("""{ nestedSetParent < 0 && status = ok && name =~ ".*pay.*" }""",    3, 4)]   // the list: pay, pay now and send pay; the rule: PAYMENT too
     public async Task A_status_beside_the_root_fields_is_the_roots_own(string query, int listed, int counted)
     {
         await Seed();
@@ -251,7 +258,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     [InlineData("""{ service = "checkout" && status = error && name =~ ".*pay.*" }""", 1, 2)]   // pay/status; and the span of the trace with no root
     [InlineData("""{ service = "checkout" }""",                                       3, 5)]   // its traces whose root arrived; each of its spans
     [InlineData("{ status = error }",                                                 4, 5)]   // a trace with an error; each failed span
-    [InlineData("",                                                                    18, 24)] // every trace; every span
+    [InlineData("",                                                                    20, 26)] // every trace; every span
     public async Task A_service_or_a_status_alone_counts_spans(string query, int listed, int counted)
     {
         await Seed();
