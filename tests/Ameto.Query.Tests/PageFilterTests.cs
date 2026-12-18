@@ -643,7 +643,6 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         foreach (var segment in _engine.ListSegments())
         {
             using var reader = SegmentReader.Open(segment.FilePath);
-            Assert.True(reader.IsPaged);
             Assert.True(reader.BlockCount >= 3, $"{reader.BlockCount} pages for {segment.EventCount} rows");
         }
     }

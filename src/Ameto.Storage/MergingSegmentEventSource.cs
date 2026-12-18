@@ -7,54 +7,6 @@ using Ameto.Storage.Columnar;
 namespace Ameto.Storage;
 
 /// <summary>
-/// Column extents of one decompressed block — byte offsets into the decoded buffer, parsed once
-/// per block instead of once per row.
-///
-/// <para>Offsets, not spans: a <c>ref struct</c> of spans cannot live in a field, and the block
-/// cursor must survive between <see cref="ISegmentEventSource.TryReadNext"/> calls.</para>
-/// </summary>
-internal struct BlockColumnLayout
-{
-    public int   EventCount;
-    public long  MinTs;
-    public ulong MinId;
-    public int   TOff, LOff, IOff;
-    public int   TrOff, TrLen, SpOff, SpLen;
-    public int   MtOff, MtLen, ExOff, ExLen, PrOff, PrLen, SvcOff, SvcLen;
-
-    public static BlockColumnLayout Parse(ReadOnlySpan<byte> span)
-    {
-        var l = default(BlockColumnLayout);
-        int pos      = 0;
-        l.EventCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4));  pos += 4;
-        l.MinTs      = BinaryPrimitives.ReadInt64LittleEndian (span.Slice(pos, 8));       pos += 8;
-        l.MinId      = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(pos, 8));       pos += 8;
-        byte colCount = span[pos]; pos += 1;
-
-        for (int c = 0; c < colCount; c++)
-        {
-            byte id      = span[pos]; pos += 1;
-            int  byteLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4)); pos += 4;
-            int  off     = pos; pos += byteLen;
-            switch (id)
-            {
-                case 1: l.TOff   = off; break;
-                case 2: l.LOff   = off; break;
-                case 3: l.IOff   = off; break;
-                case 4: l.MtOff  = off; l.MtLen  = byteLen; break;
-                case 5: l.ExOff  = off; l.ExLen  = byteLen; break;
-                case 6: l.PrOff  = off; l.PrLen  = byteLen; break;
-                case 7: l.TrOff  = off; l.TrLen  = byteLen; break;
-                case 8: l.SpOff  = off; l.SpLen  = byteLen; break;
-                case 9: l.SvcOff = off; l.SvcLen = byteLen; break;
-                default: break;   // unknown columns ignored for forward compat
-            }
-        }
-        return l;
-    }
-}
-
-/// <summary>
 /// A cursor over ONE .seg file's events in file order, decoding a single block at a time.
 ///
 /// <para>Owns its <see cref="SegmentReader"/> and one pooled block buffer. The current row's
@@ -73,12 +25,11 @@ internal sealed class SegmentEventCursor : IDisposable
     private int               _blockIndex = -1;
     private int               _row        = -1;
     private int               _rowCount;
-    private BlockColumnLayout _layout;
 
-    // A v8 source: the block is a page, read through its own reader, and the current row's
-    // properties are rebuilt into a buffer that lives as long as the row does.
-    private readonly PageReader?  _page;
-    private readonly PooledBytes? _props;
+    // The block is a page, read through its own reader, and the current row's properties are
+    // rebuilt into a buffer that lives as long as the row does.
+    private readonly PageReader  _page  = new();
+    private readonly PooledBytes _props = new(4096);
 
     /// <summary>Sort key of the current row — read eagerly so the heap never materialises a row.</summary>
     public long  TsTicks { get; private set; }
@@ -89,11 +40,6 @@ internal sealed class SegmentEventCursor : IDisposable
         _reader      = reader;
         _stringDedup = stringDedup;
         _dedupByUtf8 = stringDedup.GetAlternateLookup<ReadOnlySpan<byte>>();
-        if (reader.IsPaged)
-        {
-            _page  = new PageReader();
-            _props = new PooledBytes(4096);
-        }
     }
 
     public string FilePath => _reader.Info.FilePath;
@@ -106,37 +52,21 @@ internal sealed class SegmentEventCursor : IDisposable
             if (_blockIndex >= 0 && _row + 1 < _rowCount)
             {
                 _row++;
-                if (_page is not null)
+                try
                 {
-                    try
-                    {
-                        TsTicks = _page.Timestamps[_row];
-                        Id      = unchecked((ulong)_page.Ids[_row]);
-                    }
-                    catch (InvalidDataException e) { throw Damaged(e); }
-                    return true;
+                    TsTicks = _page.Timestamps[_row];
+                    Id      = unchecked((ulong)_page.Ids[_row]);
                 }
-
-                var span = _block.AsSpan(0, _blockLen);
-                TsTicks  = _layout.MinTs + BinaryPrimitives.ReadInt64LittleEndian(span.Slice(_layout.TOff + _row * 8, 8));
-                Id       = _layout.MinId + BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(_layout.IOff + _row * 8, 8));
+                catch (InvalidDataException e) { throw Damaged(e); }
                 return true;
             }
             if (_blockIndex + 1 >= _reader.BlockCount) return false;
 
             _blockIndex++;
             _blockLen = _reader.ReadBlockInto(_blockIndex, ref _block);
-            if (_page is not null)
-            {
-                try { _page.Open(_block.AsMemory(0, _blockLen)); }
-                catch (InvalidDataException e) { throw Damaged(e); }
-                _rowCount = _page.RowCount;
-            }
-            else
-            {
-                _layout   = BlockColumnLayout.Parse(_block.AsSpan(0, _blockLen));
-                _rowCount = _layout.EventCount;
-            }
+            try { _page.Open(_block.AsMemory(0, _blockLen)); }
+            catch (InvalidDataException e) { throw Damaged(e); }
+            _rowCount = _page.RowCount;
             _row = -1;
         }
     }
@@ -166,9 +96,9 @@ internal sealed class SegmentEventCursor : IDisposable
 
     /// <summary>
     /// Whether the current row is the first of a page that can be handed over as it is stored:
-    /// the block is a page, and its frame holds the page and nothing after it.
+    /// its frame holds the page and nothing after it.
     /// </summary>
-    public bool AtPageStart => _page is not null && _row == 0 && _page.PageLength == _blockLen;
+    public bool AtPageStart => _row == 0 && _page.PageLength == _blockLen;
 
     /// <summary>Rows of the page the current row is in.</summary>
     public int PageRows => _rowCount;
@@ -184,7 +114,7 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         get
         {
-            try { return _page!.Timestamps[_rowCount - 1]; }
+            try { return _page.Timestamps[_rowCount - 1]; }
             catch (InvalidDataException e) { throw Damaged(e); }
         }
     }
@@ -194,7 +124,7 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         get
         {
-            try { return unchecked((ulong)_page!.Ids[_rowCount - 1]); }
+            try { return unchecked((ulong)_page.Ids[_rowCount - 1]); }
             catch (InvalidDataException e) { throw Damaged(e); }
         }
     }
@@ -247,7 +177,7 @@ internal sealed class SegmentEventCursor : IDisposable
     /// </summary>
     public ReadyPage TakePage(IReadyPageSink? sink, SegmentCountsBuilder? counts)
     {
-        var page = _page!;
+        var page = _page;
         try
         {
             page.CheckStreams();
@@ -286,52 +216,7 @@ internal sealed class SegmentEventCursor : IDisposable
     public void SkipPage() => _row = _rowCount - 1;
 
     /// <summary>Materialises the current row. Valid until the next <see cref="MoveNext"/>.</summary>
-    public SegmentEventRef Current
-    {
-        get
-        {
-            if (_page is not null) return CurrentOfPage(_page, _props!);
-
-            var span = _block.AsSpan(0, _blockLen);
-            int i    = _row;
-            int n    = _layout.EventCount;
-
-            byte level = span[_layout.LOff + i];
-
-            ulong trHi = 0, trLo = 0, spanId = 0;
-            if (_layout.TrLen >= (i + 1) * 16)
-            {
-                trHi = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(_layout.TrOff + i * 16, 8));
-                trLo = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(_layout.TrOff + i * 16 + 8, 8));
-            }
-            if (_layout.SpLen >= (i + 1) * 8)
-                spanId = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(_layout.SpOff + i * 8, 8));
-
-            string  template = Dedup(RawColumn(span, _layout.MtOff,  _layout.MtLen,  i, n)) ?? string.Empty;
-            string? service  = Dedup(RawColumn(span, _layout.SvcOff, _layout.SvcLen, i, n));
-
-            // The exception column travels as BYTES, exactly like properties. Decoding it here
-            // and re-encoding it in the writer, per row, cost this merge 11116 B/event against
-            // 211 B/event for the same events without exceptions — 53×, on the path that
-            // level-split flush sends every Error segment down.
-            var excBytes = RawColumn(span, _layout.ExOff, _layout.ExLen, i, n);
-            var props    = RawColumn(span, _layout.PrOff, _layout.PrLen, i, n);
-
-            return new SegmentEventRef(Id, TsTicks, (LogLevel)level, trHi, trLo, spanId,
-                                       template, service, props, excBytes);
-        }
-    }
-
-    /// <summary>Row <paramref name="i"/> of a string column: (n+1) uint32 offsets, then the payload.</summary>
-    private static ReadOnlySpan<byte> RawColumn(ReadOnlySpan<byte> span, int off, int len, int i, int n)
-    {
-        int offsetsBytes = (n + 1) * 4;
-        if (len < offsetsBytes) return default;
-        uint start = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(off + i * 4, 4));
-        uint end   = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(off + (i + 1) * 4, 4));
-        if (end <= start) return default;
-        return span.Slice(off + offsetsBytes + (int)start, (int)(end - start));
-    }
+    public SegmentEventRef Current => CurrentOfPage(_page, _props);
 
     /// <summary>
     /// Entries the shared dedup table may hold before it is emptied. Matches
@@ -391,8 +276,8 @@ internal sealed class SegmentEventCursor : IDisposable
     public void Dispose()
     {
         if (_block.Length > 0) { ArrayPool<byte>.Shared.Return(_block); _block = []; }
-        _page?.Dispose();
-        _props?.Dispose();
+        _page.Dispose();
+        _props.Dispose();
         _reader.Dispose();
     }
 }

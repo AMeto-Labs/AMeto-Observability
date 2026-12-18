@@ -17,9 +17,6 @@ public sealed partial class SegmentReader
     /// </summary>
     private const long MaxPageStagedBytes = SegmentWriter.MaxPageBytes + 2 * HotTierSegment.ChunkPayloadBytes;
 
-    /// <summary>Whether the blocks of this file are pages (v8) and not LZ4 frames of columns (v4-v7).</summary>
-    internal bool IsPaged => _paged;
-
     private void ValidatePageFrame(string filePath, long blockOffset, int stagedBytes, int pageLength)
     {
         if (stagedBytes <= 0 || pageLength < PageFormat.HeaderSize + 4

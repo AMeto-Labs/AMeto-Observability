@@ -359,6 +359,26 @@ public sealed class LogCatalogScanFaultTests : IDisposable
         Assert.Equal(QueryAvailability.Available, engine.Availability);
     }
 
+    // ── An older format: not read ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A file of a version before the one this build writes is refused by the reader — no code here
+    /// reads the blocks those versions held — and is named for what it is: its version, and that it
+    /// is an older one, not torn bytes and not a newer build's file.
+    /// </summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(7)]
+    public async Task A_segment_in_an_older_format_is_refused_and_its_version_named(int version)
+    {
+        var segs = await WriteSegmentsAsync(1);
+        WriteUInt16At(segs[0], 4, (ushort)version);   // header bytes 4-5: the format version
+
+        var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(segs[0]));
+        Assert.Contains($"version {version}", refused.Message);
+        Assert.Contains("older", refused.Message);
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────────────────────
 
     private static void WriteUInt16At(string path, long at, ushort value)

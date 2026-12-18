@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 using System.Text;
-using K4os.Compression.LZ4;
 using Microsoft.Win32.SafeHandles;
 using Ameto.Core;
 using Ameto.Core.Serialization;
@@ -11,28 +10,20 @@ using Ameto.Storage.Columnar;
 namespace Ameto.Storage;
 
 /// <summary>
-/// Reads events from a cold-tier .seg file (v3, columnar) using memory-mapped I/O.
-/// Older v1/v2 files are rejected — the data directory must be deleted on upgrade.
+/// Reads events from a cold-tier .seg file (v8: columnar pages) using memory-mapped I/O.
+/// A file of an older version is refused: this build has no code that reads one.
 /// </summary>
 public sealed partial class SegmentReader : ISegmentReader
 {
     private const uint   MagicHeader      = 0x52_44_4C_47;
     private const uint   MagicFooter      = 0x52_44_46_54;
-    // v4: TraceId/SpanId/ServiceName columns; block-index entry = (offset, firstId).
-    // v5: block-index entry gains FirstOrdinal (file-order position of the block's first
-    //     event) and index posting lists store file ordinals — enables candidate-driven
-    //     block/row skipping. v4 segments remain readable (full scan, no skipping).
-    // v6: block-index entry carries the block's MinTs (time zone map).
-    // v7: INDEX GROUPS — the three index sections repeat per group of blocks instead of once
-    //     per file, and a group directory names their offsets and time bounds. v4-v6 files
-    //     stay readable as ONE implicit group covering the whole file, so no data is wiped.
-    // v8: a block is a COLUMNAR PAGE (see SegmentReader.Pages.cs); the file around the blocks is
-    //     v7's. Files up to v7 keep their LZ4 blocks and the code that reads them.
-    private const ushort MinSupportedVersion = 4;
-    internal const ushort MaxSupportedVersion = 8;
-
-    /// <summary>Block MinTs for a pre-v6 segment, which has no zone map — never prunes.</summary>
-    private const long UnknownBlockMinTs = long.MinValue;
+    // v8: a block is a COLUMNAR PAGE (see SegmentReader.Pages.cs), named in the block index by its
+    //     offset, the timestamp of its first row (the time zone map) and that row's ordinal in the
+    //     file; the index sections repeat per GROUP of blocks, and a group directory names their
+    //     offsets and time bounds. The versions before it (v4-v7: LZ4 blocks of columns) are not
+    //     read: the engine that wrote them is gone from this build, and so is the code that read them.
+    internal const ushort SupportedVersion = 8;
+    internal const ushort MaxSupportedVersion = SupportedVersion;
 
     /// <summary>Group-directory entry size on disk — one definition, shared with the writer.</summary>
     private const int GroupEntrySize = SegmentWriter.GroupEntrySize;
@@ -59,25 +50,19 @@ public sealed partial class SegmentReader : ISegmentReader
     private readonly long _blockIndexOffset;
 
     /// <summary>
-    /// Index groups in file order. Exactly one synthetic entry for v4-v6, whose section
-    /// offsets are the footer's file-level ones — so every consumer can be written against
-    /// groups alone and old files need no special case beyond this constructor.
+    /// Index groups in file order, as the file's group directory names them.
     /// </summary>
     private readonly SegmentIndexGroup[] _groups;
 
     /// <summary>
-    /// Per-block (byte offset, min timestamp). MinTs is the v6 time zone map and is
+    /// Per-block (byte offset, min timestamp). MinTs is the time zone map and is
     /// non-decreasing, because blocks are written in (ts, id) order — that ordering is
     /// what lets a windowed read skip blocks instead of decompressing them.
-    /// <see cref="UnknownBlockMinTs"/> for pre-v6 files.
     /// </summary>
     private readonly (long FileOffset, long MinTs)[] _blocks;
 
-    /// <summary>Per-block file ordinal of its first event (v5+); null for v4 segments.</summary>
-    private readonly uint[]? _blockOrdinals;
-
-    /// <summary>The blocks are pages (v8), not LZ4 frames of columns.</summary>
-    private readonly bool _paged;
+    /// <summary>Per-block file ordinal of its first event.</summary>
+    private readonly uint[] _blockOrdinals;
 
     private readonly MemoryMappedFile         _mmf;
     private readonly MemoryMappedViewAccessor _view;
@@ -108,7 +93,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// true. Query/merge-read opens keep the default: they never read the field, and
     /// paying a page-fault walk over the whole file on every query open would undo
     /// the header+footer-only open this reader is designed around. With the default,
-    /// UncompressedBytes falls back to the compressed file size (legacy value).
+    /// UncompressedBytes falls back to the compressed file size.
     /// </param>
     public static SegmentReader Open(string filePath, bool computeUncompressedBytes = false)
     {
@@ -220,12 +205,10 @@ public sealed partial class SegmentReader : ISegmentReader
 
         long footerStart = fileSize - FooterSize;
 
-        // The footer is parsed BEFORE the header, so its five int64 slots are read raw and
-        // only interpreted once the version is known. v7 reuses slot 0 for the group
-        // directory offset; v4-v6 spend slots 0-2 on the file-level section offsets.
+        // The footer is parsed BEFORE the header, so its slots are read raw and only interpreted
+        // once the version is known. Slot 0 is the offset of the group directory; slots 1 and 2,
+        // which the formats before groups spent on file-level section offsets, are not read.
         long slot0           = ReadInt64At(footerStart);
-        long slot1           = ReadInt64At(footerStart + 8);
-        long slot2           = ReadInt64At(footerStart + 16);
         _blockIndexOffset    = ReadInt64At(footerStart + 24);
         uint footerMagic     = (uint)ReadInt32At(footerStart + 40);
 
@@ -248,11 +231,12 @@ public sealed partial class SegmentReader : ISegmentReader
         // higher version, the contract the metric and span readers already hold to.
         if (version > MaxSupportedVersion)
             throw new NewerSegmentFormatException(filePath, version);
-        if (version < MinSupportedVersion)
-            throw new InvalidDataException($"Unsupported segment version {version} in {filePath}; expected {MinSupportedVersion}-{MaxSupportedVersion}. Delete the data directory and restart.");
+        if (version < SupportedVersion)
+            throw new InvalidDataException(
+                $"Segment {filePath} is of version {version}, older than the only one this build reads ({SupportedVersion}): " +
+                "it was written before the log store's format changed, and is not read");
         if (footerMagic != MagicFooter)
             throw new InvalidDataException($"Segment footer magic mismatch in {filePath}");
-        _paged = version >= 8;
         PackedHard = (ReadByteAt(39) & SegmentWriter.FlagHighCompression) != 0;
 
         // The index lies between the header and the footer, and its count is read AT it.
@@ -265,14 +249,14 @@ public sealed partial class SegmentReader : ISegmentReader
         if (blockCount == 0 && evCount > 0)
             throw new InvalidDataException(
                 $"Segment {filePath} counts {evCount} events in its header and lists no block — a lost or torn block index");
-        int stride     = version >= 5 ? 20 : 16;
+        const int stride = 20;
         // A count the file cannot hold is a claim about the BYTES, and is named as one (#119
         // review): unchecked, a torn count failed the allocation below with OutOfMemoryException —
         // a word about the machine, not the file — and the catalog scan, which sets a segment aside
         // only for bytes it refuses, would have kept it as unreachable at every start instead.
         FileBounds.RequireCountFits(blockCount, fileSize - _blockIndexOffset - 4, stride, "Block index", filePath);
         _blocks        = new (long, long)[blockCount];
-        _blockOrdinals = version >= 5 ? new uint[blockCount] : null;
+        _blockOrdinals = new uint[blockCount];
 
         // Pull the whole block index in ONE mapped read and parse it from the span. The
         // per-entry shape cost three MemoryMappedViewAccessor calls per block, so opening a
@@ -292,24 +276,13 @@ public sealed partial class SegmentReader : ISegmentReader
                 // Checked once, here, for every read of the block's frame that follows: the walk
                 // below and every block read reads 8 frame bytes AT this offset.
                 RequireOffsetWithin(offset, 0, fileSize - 8, "Block", filePath);
-                // v6 stores the block's min timestamp in the slot v4/v5 spent on
-                // FirstEventId (written, never read). Older files have no zone map.
-                long blockMinTs = version >= 6
-                    ? BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(8, 8))
-                    : UnknownBlockMinTs;
-                if (_blockOrdinals is not null)
-                    _blockOrdinals[i] = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(16, 4));
-                _blocks[i] = (offset, blockMinTs);
+                _blockOrdinals[i] = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(16, 4));
+                _blocks[i] = (offset, BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(8, 8)));
             }
         }
         finally { ArrayPool<byte>.Shared.Return(rented); }
 
-        _groups = version >= 7
-            ? ReadGroupDirectory(slot0, filePath)
-            // v4-v6: ONE implicit group spanning the file, taking its section offsets from
-            // the footer slots v7 repurposes. Everything above the reader then sees a single
-            // uniform shape and no version branch survives past this constructor.
-            : [new SegmentIndexGroup(0, blockCount, 0, evCount, minTs, maxTs, slot0, slot1, slot2)];
+        _groups = ReadGroupDirectory(slot0, filePath);
         GroupsCoverBlocks = CoverBlocks(_groups, blockCount);
 
         // Honest uncompressed size: every block frame starts with a uint32
@@ -352,14 +325,14 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
-    /// Parses the v7 group directory in ONE mapped read, for the same reason the block index
+    /// Parses the group directory in ONE mapped read, for the same reason the block index
     /// is read that way: Open is on the query hot path and must not cost view reads
     /// proportional to segment size.
     /// </summary>
     private SegmentIndexGroup[] ReadGroupDirectory(long directoryOffset, string filePath)
     {
         if (directoryOffset <= 0)
-            throw new InvalidDataException($"v7 segment {filePath} has no group directory");
+            throw new InvalidDataException($"Segment {filePath} has no group directory");
         RequireOffsetWithin(directoryOffset, 1, _fileSize - FooterSize - 4, "Group directory", filePath);
 
         int count = ReadInt32At(directoryOffset);
@@ -395,9 +368,8 @@ public sealed partial class SegmentReader : ISegmentReader
 
     /// <summary>
     /// The segment's index groups, in file order. A prefilter must consult these one at a
-    /// time: the whole reason v7 exists is that ONE bloom over a day prunes nothing, so the
-    /// filter's selectivity now lives per group and a rejected group costs no section read.
-    /// v4-v6 files expose exactly one group, so a caller needs no version branch.
+    /// time: the whole reason groups exist is that ONE bloom over a day prunes nothing, so the
+    /// filter's selectivity lives per group and a rejected group costs no section read.
     /// </summary>
     public ReadOnlySpan<SegmentIndexGroup> Groups => _groups;
 
@@ -412,8 +384,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// True when the group directory accounts for every block exactly once, in order: group 0
     /// starts at block 0, each group starts where the one before it ended, and the last ends at
     /// the last block. Every file this build's writer produces is laid out that way (a group owns
-    /// whole blocks and the next begins on the boundary), and so is the one implicit group of a
-    /// v4-v6 file.
+    /// whole blocks and the next begins on the boundary).
     ///
     /// <para>It is what <see cref="ReadGroupsAsync"/> rests on: a read that walks the file group
     /// by group returns every row only if the groups are the file. A directory that says
@@ -482,7 +453,9 @@ public sealed partial class SegmentReader : ISegmentReader
         long fromTicks = from?.UtcTicks ?? long.MinValue;
         long toTicks   = to?.UtcTicks   ?? long.MaxValue;
 
-        ReadOnlyMemory<uint>? cands = candidateOffsets is { Length: > 0 } ? InWalkOrder(candidateOffsets) : null;
+        // The null is spelled with its type: a bare one would be read as an EMPTY list of candidates (an
+        // array converts to ReadOnlyMemory, and null is an array), and an empty list names no row.
+        ReadOnlyMemory<uint>? cands = candidateOffsets is { Length: > 0 } ? InWalkOrder(candidateOffsets) : (ReadOnlyMemory<uint>?)null;
 
         // One vocabulary table for the whole read — blocks of one segment share their
         // templates and service names, so the table is what makes string allocation
@@ -490,7 +463,7 @@ public sealed partial class SegmentReader : ISegmentReader
         var dedup = new BlockStringDedup();
         // A page reader is not shared between reads as this segment reader is: one for this
         // enumeration, handed back when it ends or is abandoned.
-        var session = _paged ? PageSession.Rent() : null;
+        var session = PageSession.Rent();
         try
         {
             int blockCount = _blocks.Length;
@@ -513,7 +486,7 @@ public sealed partial class SegmentReader : ISegmentReader
         }
         finally
         {
-            if (session is not null) PageSession.Return(session);
+            PageSession.Return(session);
         }
         await Task.CompletedTask;
     }
@@ -540,9 +513,8 @@ public sealed partial class SegmentReader : ISegmentReader
     ///
     /// <para>Requires <see cref="GroupsCoverBlocks"/>, without which walking the groups is not
     /// walking the file. Each group's candidates are ordinals of THAT group, ascending (checked,
-    /// and sorted into a copy when they are not — see <see cref="InWalkOrder"/>); a v4 file,
-    /// which has no ordinals to resolve them by, reads a named group whole, and the caller's own
-    /// per-row checks decide, as they always do.</para>
+    /// and sorted into a copy when they are not — see <see cref="InWalkOrder"/>), and the
+    /// caller's own per-row checks decide, as they always do.</para>
     /// </summary>
     public IAsyncEnumerable<LogEvent> ReadGroupsAsync(
         ISegmentGroupPlan plan,
@@ -593,7 +565,7 @@ public sealed partial class SegmentReader : ISegmentReader
 
         // One table for the whole read, as in ReadEventsAsync: the groups of a file share a vocabulary.
         var dedup   = new BlockStringDedup();
-        var session = _paged ? PageSession.Rent() : null;
+        var session = PageSession.Rent();
         try
         {
             int groupCount = _groups.Length;
@@ -638,21 +610,21 @@ public sealed partial class SegmentReader : ISegmentReader
         }
         finally
         {
-            if (session is not null) PageSession.Return(session);
+            PageSession.Return(session);
         }
         await Task.CompletedTask;
     }
 
     /// <summary>
-    /// The candidate list as the block walk needs it, or null when this file cannot use one.
+    /// The candidate list as the block walk needs it.
     ///
-    /// <para>v5 + index candidates: posting-list offsets are file ordinals, so we can skip
+    /// <para>Posting-list offsets are file ordinals, so we can skip
     /// whole blocks with no candidate and, inside a touched block, materialise ONLY the
     /// candidate rows — the dominant query-path saving (no Dictionary/string per
     /// rejected event). Candidates may arrive unsorted (trigram set → array).</para>
     ///
     /// <para>ASCENDING CANDIDATES ARE REQUIRED, not merely tidy. Everything downstream — the
-    /// LowerBound block window and the single-cursor walk in DecodeColumnarBlock —
+    /// LowerBound block window and the walk of a page's rows in ReadBlock —
     /// assumes them, so one out-of-order pair makes the cursor step past a candidate and
     /// drop a row the caller's index proved matches. The caller still makes no ordering
     /// promise, so the check stays; what is gone is paying a clone and an O(n log n) sort
@@ -666,9 +638,8 @@ public sealed partial class SegmentReader : ISegmentReader
     /// for every later query of the same filter — handed over uncopied, so that a page does not
     /// pay four bytes for each row its group lists. Nothing below can write to it.</para>
     /// </summary>
-    private ReadOnlyMemory<uint>? InWalkOrder(ReadOnlyMemory<uint> candidateOffsets)
+    private static ReadOnlyMemory<uint> InWalkOrder(ReadOnlyMemory<uint> candidateOffsets)
     {
-        if (_blockOrdinals is null) return null;
         if (IsNonDescending(candidateOffsets.Span)) return candidateOffsets;
 
         uint[] sorted = candidateOffsets.ToArray();
@@ -683,13 +654,13 @@ public sealed partial class SegmentReader : ISegmentReader
     /// </summary>
     private IEnumerable<LogEvent>? BlockEvents(
         int idx, ReadOnlyMemory<uint>? cands, long fromTicks, long toTicks, bool reversed, BlockStringDedup dedup,
-        PageSession? session, PageRowFilter? rowFilter, PageRowSink? sink = null)
+        PageSession session, PageRowFilter? rowFilter, PageRowSink? sink = null)
     {
         if (SkipByWindow(idx, fromTicks, toTicks)) return null;
         if (cands is not { } named)
             return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, null, 0, fromTicks, toTicks, rowFilter, sink);
 
-        uint first    = _blockOrdinals![idx];
+        uint first    = _blockOrdinals[idx];
         uint next     = idx + 1 < _blocks.Length ? _blockOrdinals[idx + 1] : Info.EventCount;
         var  all      = named.Span;
         int candStart = LowerBound(all, first);
@@ -703,7 +674,7 @@ public sealed partial class SegmentReader : ISegmentReader
 
     /// <summary>
     /// True when block <paramref name="idx"/> provably holds nothing in [from, to], using
-    /// the v6 zone map alone — no decompression.
+    /// the zone map alone — no decompression.
     ///
     /// <para>Blocks are ordered by (ts, id), so block i's events all fall in
     /// [MinTs(i), MinTs(i+1)]. Two provable cases:</para>
@@ -716,19 +687,12 @@ public sealed partial class SegmentReader : ISegmentReader
     ///
     /// <para>This is an optimisation only: the per-event window check in the caller stays,
     /// so a wrong skip would be a bug rather than merely slower results — hence the
-    /// conservative bounds and the pre-v6 opt-out.</para>
+    /// conservative bounds.</para>
     /// </summary>
     private bool SkipByWindow(int idx, long fromTicks, long toTicks)
     {
-        long minTs = _blocks[idx].MinTs;
-        if (minTs == UnknownBlockMinTs) return false;          // pre-v6: no zone map
-        if (minTs > toTicks) return true;
-        if (idx + 1 < _blocks.Length)
-        {
-            long nextMinTs = _blocks[idx + 1].MinTs;
-            if (nextMinTs != UnknownBlockMinTs && nextMinTs < fromTicks) return true;
-        }
-        return false;
+        if (_blocks[idx].MinTs > toTicks) return true;
+        return idx + 1 < _blocks.Length && _blocks[idx + 1].MinTs < fromTicks;
     }
 
     /// <summary>
@@ -762,9 +726,8 @@ public sealed partial class SegmentReader : ISegmentReader
     /// Counts events into <paramref name="agg"/> by decoding only the timestamp (@t), level (@l)
     /// and service (@service) columns of each block. The message-template, exception and
     /// properties columns are skipped entirely — no UTF-8 template decode, no MessagePack
-    /// deserialisation, no <see cref="LogEvent"/> allocation. The block still has to be
-    /// LZ4-decompressed (all columns share one compressed frame in the v4 format), but that is a
-    /// fraction of the cost of full materialisation.
+    /// deserialisation, no <see cref="LogEvent"/> allocation: of a page, only those three
+    /// columns are unpacked.
     /// </summary>
     public void AggregateHeaders(LogVolumeAggregator agg, long fromTicks, long toTicks)
     {
@@ -773,7 +736,7 @@ public sealed partial class SegmentReader : ISegmentReader
 
         // The same zone map the event scan prunes with: a narrow histogram window over a
         // wide segment used to decompress every block only for the per-event window check
-        // to reject them all. Pre-v6 blocks report no MinTs and are never skipped.
+        // to reject them all.
         var sink = new AggregatorSink(agg);
         ScanHeaders(ref sink, fromTicks, toTicks, prune: true);
     }
@@ -785,7 +748,7 @@ public sealed partial class SegmentReader : ISegmentReader
     private void ScanHeaders<TSink>(ref TSink sink, long fromTicks, long toTicks, bool prune)
         where TSink : struct, IHeaderSink
     {
-        var session = _paged ? PageSession.Rent() : null;
+        var session = PageSession.Rent();
         try
         {
             for (int i = 0; i < _blocks.Length; i++)
@@ -796,7 +759,7 @@ public sealed partial class SegmentReader : ISegmentReader
         }
         finally
         {
-            if (session is not null) PageSession.Return(session);
+            PageSession.Return(session);
         }
     }
 
@@ -858,87 +821,13 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     private void AggregateBlockHeaders<TSink>(
-        long blockOffset, PageSession? session, ref TSink sink, long fromTicks, long toTicks)
+        long blockOffset, PageSession session, ref TSink sink, long fromTicks, long toTicks)
         where TSink : struct, IHeaderSink
     {
-        int uncompressedSize = ReadInt32At(blockOffset);
-        int compressedSize   = ReadInt32At(blockOffset + 4);
-        ValidateBlockFrame(Info.FilePath, blockOffset, uncompressedSize, compressedSize);
-        if (_paged)
-        {
-            AggregatePageHeaders(blockOffset, compressedSize, session!, ref sink, fromTicks, toTicks);
-            return;
-        }
-
-        byte[]? rentedComp   = null;
-        byte[]? rentedUncomp = null;
-        try
-        {
-            rentedComp   = ArrayPool<byte>.Shared.Rent(compressedSize);
-            rentedUncomp = ArrayPool<byte>.Shared.Rent(uncompressedSize);
-
-            _view.ReadArray(blockOffset + 8, rentedComp, 0, compressedSize);
-
-            int decoded = LZ4Codec.Decode(rentedComp, 0, compressedSize, rentedUncomp, 0, uncompressedSize);
-            if (decoded != uncompressedSize) return;
-
-            ScanBlockHeaders(rentedUncomp.AsSpan(0, decoded), ref sink, fromTicks, toTicks);
-        }
-        finally
-        {
-            if (rentedComp   is not null) ArrayPool<byte>.Shared.Return(rentedComp);
-            if (rentedUncomp is not null) ArrayPool<byte>.Shared.Return(rentedUncomp);
-        }
-    }
-
-    /// <summary>Parses a decompressed columnar block, extracting only @t / @l / @service.</summary>
-    private static void ScanBlockHeaders<TSink>(ReadOnlySpan<byte> span, ref TSink sink, long fromTicks, long toTicks)
-        where TSink : struct, IHeaderSink
-    {
-        int   pos        = 0;
-        int   eventCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4)); pos += 4;
-        long  blockMinTs = BinaryPrimitives.ReadInt64LittleEndian (span.Slice(pos, 8));      pos += 8;
-        pos += 8; // skip blockMinId — @i is not needed for counting
-        byte  colCount   = span[pos]; pos += 1;
-
-        ReadOnlySpan<byte> colT = default, colL = default, colSvc = default;
-        for (int c = 0; c < colCount; c++)
-        {
-            byte id      = span[pos]; pos += 1;
-            int  byteLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4)); pos += 4;
-            var  data    = span.Slice(pos, byteLen); pos += byteLen;
-            switch (id)
-            {
-                case 1: colT   = data; break;   // @t  int64 deltas
-                case 2: colL   = data; break;   // @l  byte levels
-                case 9: colSvc = data; break;   // @service string column
-                default: break;                 // @i/@mt/@x/props/@tr/@sp: skipped, never decoded
-            }
-        }
-
-        // @service is a string column: (eventCount+1) uint32 offsets, then the UTF-8 payload.
-        int  offsetsBytes = (eventCount + 1) * 4;
-        bool hasSvc       = colSvc.Length >= offsetsBytes;
-        var  svcOffsets   = hasSvc ? colSvc.Slice(0, offsetsBytes) : default;
-        var  svcPayload   = hasSvc ? colSvc.Slice(offsetsBytes)    : default;
-
-        for (int i = 0; i < eventCount; i++)
-        {
-            long ts = blockMinTs + BinaryPrimitives.ReadInt64LittleEndian(colT.Slice(i * 8, 8));
-            if (ts < fromTicks || ts > toTicks) continue;
-
-            var level = (LogLevel)colL[i];
-
-            ReadOnlySpan<byte> svc = default;
-            if (hasSvc)
-            {
-                uint s = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice(i * 4, 4));
-                uint e = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice((i + 1) * 4, 4));
-                if (e > s) svc = svcPayload.Slice((int)s, (int)(e - s));
-            }
-
-            sink.Add(ts, level, svc);
-        }
+        int stagedBytes = ReadInt32At(blockOffset);
+        int pageLength  = ReadInt32At(blockOffset + 4);
+        ValidateBlockFrame(Info.FilePath, blockOffset, stagedBytes, pageLength);
+        AggregatePageHeaders(blockOffset, pageLength, session, ref sink, fromTicks, toTicks);
     }
 
     // ── Block reading ─────────────────────────────────────────────────────────
@@ -988,258 +877,57 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     private IEnumerable<LogEvent> ReadBlock(
-        long blockOffset, bool reversed, BlockStringDedup? dedup, PageSession? session,
+        long blockOffset, bool reversed, BlockStringDedup? dedup, PageSession session,
         ReadOnlyMemory<uint>? cands = null, uint firstOrdinal = 0,
         long fromTicks = long.MinValue, long toTicks = long.MaxValue, PageRowFilter? rowFilter = null,
         PageRowSink? sink = null)
     {
-        if (_paged)
-        {
-            // A page's rows are built ONE AT A TIME, as the walk asks for them, and only those
-            // inside the window. A page holds some thousand rows where the block before v8 held
-            // a hundred or two, so building all of them for a caller that wants the newest fifty
-            // would cost a page of events for every page of results; and the timestamp column
-            // says which rows a window wants before any other column is unpacked.
-            //
-            // A filter that can read the page's columns goes first of all: the rows it rules out
-            // are skipped like the rows outside the window, at the cost of the columns it asked
-            // for and of nothing else.
-            //
-            // And where the read has a sink, the rows the filter vouches for go to it off the
-            // same columns, and of those only the ones it leaves are built.
-            int rows  = OpenPage(blockOffset, session!);
-            int built = 0;
-            Interlocked.Increment(ref PagesOpened);
-            try
-            {
-                ulong[]? left = rowFilter is null
-                    ? null
-                    : NarrowPage(blockOffset, session!, rowFilter, sink, rows, cands, firstOrdinal, fromTicks, toTicks);
-                if (sink is { Full: true }) yield break;
-                int count = cands is { } listed ? listed.Length : rows;
-                int last  = -1;
-                for (int k = 0; k < count; k++)
-                {
-                    int row = reversed ? count - 1 - k : k;
-                    if (cands is { } named)
-                    {
-                        // The candidates are the block's own, so each is a row of it; one named
-                        // twice is read once.
-                        uint ordinal = named.Span[row] - firstOrdinal;
-                        if (ordinal >= (uint)rows || (int)ordinal == last) continue;
-                        row = last = (int)ordinal;
-                    }
-                    if (left is not null && (left[row >> 6] & (1UL << (row & 63))) == 0) continue;
-
-                    if (PageRow(blockOffset, session!, row, dedup, fromTicks, toTicks) is not { } ev) continue;
-                    built++;
-                    yield return ev;
-                }
-            }
-            finally
-            {
-                Interlocked.Add(ref RowsMaterialised, built);
-                session!.Page.Close();
-            }
-            yield break;
-        }
-
-        // The decode lives in its own method because it reads the compressed bytes straight
-        // out of the mapping, and C# forbids unsafe code inside an iterator (CS1629).
-        var events = DecodeBlockAt(blockOffset, dedup, cands, firstOrdinal);
-        if (events is null) yield break;
-
-        if (reversed) events.Reverse();
-        foreach (var ev in events) yield return ev;
-    }
-
-    /// <summary>
-    /// Decompresses one block and decodes it. Null when the block does not decompress to its
-    /// declared size — the caller's "stop reading this block" answer, unchanged.
-    ///
-    /// <para>LZ4 reads the compressed bytes WHERE THEY LIE, through the mapped pointer. They
-    /// used to be copied into a second pooled buffer by
-    /// <c>MemoryMappedViewAccessor.ReadArray</c> first, which is a memcpy of the whole
-    /// compressed block — per block, per segment, per query — to hand the decoder bytes it
-    /// could already see. The rent for that buffer goes with it.</para>
-    ///
-    /// <para>The pointer is held only across the decode. That is a smaller window than the
-    /// enclosing iterator would have given it: an iterator's consumer decides when the next
-    /// block is read, so acquiring there would keep the view pinned across the caller's
-    /// filtering and delivery.</para>
-    /// </summary>
-    private unsafe List<LogEvent>? DecodeBlockAt(
-        long blockOffset, BlockStringDedup? dedup, ReadOnlyMemory<uint>? cands, uint firstOrdinal)
-    {
-        int uncompressedSize = ReadInt32At(blockOffset);
-        int compressedSize   = ReadInt32At(blockOffset + 4);
-        ValidateBlockFrame(Info.FilePath, blockOffset, uncompressedSize, compressedSize);
-        Interlocked.Increment(ref BlocksDecoded);
-
-        byte[] rentedUncomp = ArrayPool<byte>.Shared.Rent(uncompressedSize);
+        // A page's rows are built ONE AT A TIME, as the walk asks for them, and only those
+        // inside the window. A page holds some thousand rows where the block before v8 held
+        // a hundred or two, so building all of them for a caller that wants the newest fifty
+        // would cost a page of events for every page of results; and the timestamp column
+        // says which rows a window wants before any other column is unpacked.
+        //
+        // A filter that can read the page's columns goes first of all: the rows it rules out
+        // are skipped like the rows outside the window, at the cost of the columns it asked
+        // for and of nothing else.
+        //
+        // And where the read has a sink, the rows the filter vouches for go to it off the
+        // same columns, and of those only the ones it leaves are built.
+        int rows  = OpenPage(blockOffset, session);
+        int built = 0;
+        Interlocked.Increment(ref PagesOpened);
         try
         {
-            byte* basePtr = null;
-            var handle = _view.SafeMemoryMappedViewHandle;
-            handle.AcquirePointer(ref basePtr);
-            try
+            ulong[]? left = rowFilter is null
+                ? null
+                : NarrowPage(blockOffset, session, rowFilter, sink, rows, cands, firstOrdinal, fromTicks, toTicks);
+            if (sink is { Full: true }) yield break;
+            int count = cands is { } listed ? listed.Length : rows;
+            int last  = -1;
+            for (int k = 0; k < count; k++)
             {
-                var src = new ReadOnlySpan<byte>(
-                    basePtr + _view.PointerOffset + blockOffset + 8, compressedSize);
-
-                int decoded = LZ4Codec.Decode(src, rentedUncomp.AsSpan(0, uncompressedSize));
-                if (decoded != uncompressedSize) return null;
-
-                var events = cands is { } named
-                    ? DecodeColumnarBlock(rentedUncomp.AsSpan(0, decoded), dedup, named: true, named.Span, firstOrdinal)
-                    : DecodeColumnarBlock(rentedUncomp.AsSpan(0, decoded), dedup);
-                Interlocked.Add(ref RowsMaterialised, events.Count);
-                return events;
-            }
-            finally { if (basePtr is not null) handle.ReleasePointer(); }
-        }
-        finally { ArrayPool<byte>.Shared.Return(rentedUncomp); }
-    }
-
-    /// <summary>
-    /// Decodes a columnar block into <see cref="LogEvent"/>s. When <paramref name="named"/>,
-    /// only rows whose file ordinal (<paramref name="firstOrdinal"/> + row) is in
-    /// <paramref name="cands"/> — the block's own candidates, ascending — are materialised:
-    /// rejected rows cost a couple of integer comparisons, no Dictionary / string /
-    /// ExceptionInfo allocation.
-    /// </summary>
-    private static List<LogEvent> DecodeColumnarBlock(
-        ReadOnlySpan<byte> span, BlockStringDedup? dedup = null,
-        bool named = false, ReadOnlySpan<uint> cands = default, uint firstOrdinal = 0)
-    {
-        int    pos        = 0;
-        int    eventCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4));   pos += 4;
-        long   blockMinTs = BinaryPrimitives.ReadInt64LittleEndian (span.Slice(pos, 8));        pos += 8;
-        ulong  blockMinId = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(pos, 8));        pos += 8;
-        byte   colCount   = span[pos]; pos += 1;
-
-        ReadOnlySpan<byte> colT  = default, colL = default, colI = default;
-        ReadOnlySpan<byte> colMt = default, colEx = default, colPr = default;
-        ReadOnlySpan<byte> colTr = default, colSp = default, colSvc = default;
-
-        for (int c = 0; c < colCount; c++)
-        {
-            byte id      = span[pos]; pos += 1;
-            int  byteLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4)); pos += 4;
-            var  data    = span.Slice(pos, byteLen); pos += byteLen;
-            switch (id)
-            {
-                case 1: colT   = data; break;
-                case 2: colL   = data; break;
-                case 3: colI   = data; break;
-                case 4: colMt  = data; break;
-                case 5: colEx  = data; break;
-                case 6: colPr  = data; break;
-                case 7: colTr  = data; break;
-                case 8: colSp  = data; break;
-                case 9: colSvc = data; break;
-                default: break; // unknown columns ignored for forward compat
-            }
-        }
-
-        // For string columns: first (n+1)*4 bytes are offsets, rest is payload
-        int offsetsBytes = (eventCount + 1) * 4;
-        var mtOffsets    = colMt.Slice(0, offsetsBytes);
-        var mtPayload    = colMt.Slice(offsetsBytes);
-        var exOffsets    = colEx.Slice(0, offsetsBytes);
-        var exPayload    = colEx.Slice(offsetsBytes);
-        var prOffsets    = colPr.Slice(0, offsetsBytes);
-        var prPayload    = colPr.Slice(offsetsBytes);
-        var svcOffsets   = colSvc.Length >= offsetsBytes ? colSvc.Slice(0, offsetsBytes) : default;
-        var svcPayload   = colSvc.Length >= offsetsBytes ? colSvc.Slice(offsetsBytes) : default;
-
-        var list = new List<LogEvent>(named ? cands.Length : eventCount);
-        int cp = 0;           // two-pointer walk: rows ascend, cands sorted ascending
-        for (int i = 0; i < eventCount; i++)
-        {
-            if (named)
-            {
-                uint ord = firstOrdinal + (uint)i;
-                while (cp < cands.Length && cands[cp] < ord) cp++;
-                if (cp >= cands.Length) break;        // no candidates left in this block
-                if (cands[cp] != ord) continue;       // this row is not a candidate
-            }
-
-            long  tDelta = BinaryPrimitives.ReadInt64LittleEndian (colT.Slice(i * 8, 8));
-            byte  lvl    = colL[i];
-            ulong iDelta = BinaryPrimitives.ReadUInt64LittleEndian(colI.Slice(i * 8, 8));
-
-            ulong trHi = colTr.Length >= (i + 1) * 16
-                ? BinaryPrimitives.ReadUInt64LittleEndian(colTr.Slice(i * 16, 8))
-                : 0;
-            ulong trLo = colTr.Length >= (i + 1) * 16
-                ? BinaryPrimitives.ReadUInt64LittleEndian(colTr.Slice(i * 16 + 8, 8))
-                : 0;
-            ulong spId = colSp.Length >= (i + 1) * 8
-                ? BinaryPrimitives.ReadUInt64LittleEndian(colSp.Slice(i * 8, 8))
-                : 0;
-
-            string? svcName = null;
-            if (svcOffsets.Length > 0)
-            {
-                uint sStart = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice(i * 4, 4));
-                uint sEnd   = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice((i + 1) * 4, 4));
-                if (sEnd > sStart)
+                int row = reversed ? count - 1 - k : k;
+                if (cands is { } named)
                 {
-                    var svcUtf8 = svcPayload.Slice((int)sStart, (int)(sEnd - sStart));
-                    svcName = dedup is null ? Encoding.UTF8.GetString(svcUtf8) : dedup.Get(svcUtf8);
+                    // The candidates are the block's own, so each is a row of it; one named
+                    // twice is read once.
+                    uint ordinal = named.Span[row] - firstOrdinal;
+                    if (ordinal >= (uint)rows || (int)ordinal == last) continue;
+                    row = last = (int)ordinal;
                 }
+                if (left is not null && (left[row >> 6] & (1UL << (row & 63))) == 0) continue;
+
+                if (PageRow(blockOffset, session, row, dedup, fromTicks, toTicks) is not { } ev) continue;
+                built++;
+                yield return ev;
             }
-
-            uint mtStart = BinaryPrimitives.ReadUInt32LittleEndian(mtOffsets.Slice(i * 4, 4));
-            uint mtEnd   = BinaryPrimitives.ReadUInt32LittleEndian(mtOffsets.Slice((i + 1) * 4, 4));
-            string mt    = string.Empty;
-            if (mtEnd > mtStart)
-            {
-                var mtUtf8 = mtPayload.Slice((int)mtStart, (int)(mtEnd - mtStart));
-                mt = (dedup is null ? Encoding.UTF8.GetString(mtUtf8) : dedup.Get(mtUtf8)) ?? string.Empty;
-            }
-
-            uint exStart = BinaryPrimitives.ReadUInt32LittleEndian(exOffsets.Slice(i * 4, 4));
-            uint exEnd   = BinaryPrimitives.ReadUInt32LittleEndian(exOffsets.Slice((i + 1) * 4, 4));
-            // Carried as BYTES, like properties, and for the same reason one level up: an
-            // Error segment is ~100 % exception-bearing, a stack trace is 1-5 KB, and the
-            // candidate set a trigram hint produces is a SUPERSET of the matches — so
-            // decoding here built an object tree and a UTF-16 copy of every frame for rows
-            // the evaluator was about to reject. LogEvent.Exception decodes on first touch.
-            // The copy is required: exPayload points into the pooled block buffer, which is
-            // returned as soon as this block is decoded.
-            ReadOnlyMemory<byte> rawExc = exEnd > exStart
-                ? exPayload.Slice((int)exStart, (int)(exEnd - exStart)).ToArray()
-                : default;
-
-            uint prStart = BinaryPrimitives.ReadUInt32LittleEndian(prOffsets.Slice(i * 4, 4));
-            uint prEnd   = BinaryPrimitives.ReadUInt32LittleEndian(prOffsets.Slice((i + 1) * 4, 4));
-            // Carry the msgpack through instead of decoding it here. Delivery re-serialises
-            // it straight to JSON, and a filter still gets a dictionary on demand via
-            // LogEvent.Properties — so an unfiltered scroll never builds one. The copy is
-            // required: prPayload points into the block buffer, which goes back to the pool
-            // as soon as this block is decoded.
-            ReadOnlyMemory<byte> rawProps = prEnd > prStart
-                ? prPayload.Slice((int)prStart, (int)(prEnd - prStart)).ToArray()
-                : default;
-
-            list.Add(new LogEvent
-            {
-                Id              = new EventId(blockMinId + iDelta),
-                Timestamp       = new DateTimeOffset(blockMinTs + tDelta, TimeSpan.Zero),
-                Level           = (LogLevel)lvl,
-                MessageTemplate = mt,
-                RawException    = rawExc,
-                RawProperties   = rawProps,
-                TraceIdHi       = trHi,
-                TraceIdLo       = trLo,
-                SpanId          = spId,
-                ServiceName     = svcName,
-            });
         }
-
-        return list;
+        finally
+        {
+            Interlocked.Add(ref RowsMaterialised, built);
+            session.Page.Close();
+        }
     }
 
     // ── Raw event access (compaction) ─────────────────────────────────────────
@@ -1257,46 +945,20 @@ public sealed partial class SegmentReader : ISegmentReader
     internal List<RawSegmentEvent> ReadAllRaw(Dictionary<string, string> stringDedup)
     {
         var result = new List<RawSegmentEvent>(checked((int)Info.EventCount));
-        if (_paged)
+        var session = PageSession.Rent();
+        try
         {
-            var session = PageSession.Rent();
-            try
+            foreach (var (blockOffset, _) in _blocks)
             {
-                foreach (var (blockOffset, _) in _blocks)
-                {
-                    int stagedBytes = ReadInt32At(blockOffset);
-                    int pageLength  = ReadInt32At(blockOffset + 4);
-                    ValidateBlockFrame(Info.FilePath, blockOffset, stagedBytes, pageLength);
-                    ReadPageRaw(blockOffset, pageLength, session, result, stringDedup);
-                }
+                int stagedBytes = ReadInt32At(blockOffset);
+                int pageLength  = ReadInt32At(blockOffset + 4);
+                ValidateBlockFrame(Info.FilePath, blockOffset, stagedBytes, pageLength);
+                ReadPageRaw(blockOffset, pageLength, session, result, stringDedup);
             }
-            finally
-            {
-                PageSession.Return(session);
-            }
-            return result;
         }
-
-        foreach (var (blockOffset, _) in _blocks)
+        finally
         {
-            int uncompressedSize = ReadInt32At(blockOffset);
-            int compressedSize   = ReadInt32At(blockOffset + 4);
-            ValidateBlockFrame(Info.FilePath, blockOffset, uncompressedSize, compressedSize);
-
-            byte[] rentedComp   = ArrayPool<byte>.Shared.Rent(compressedSize);
-            byte[] rentedUncomp = ArrayPool<byte>.Shared.Rent(uncompressedSize);
-            try
-            {
-                _view.ReadArray(blockOffset + 8, rentedComp, 0, compressedSize);
-                if (LZ4Codec.Decode(rentedComp, 0, compressedSize, rentedUncomp, 0, uncompressedSize) != uncompressedSize)
-                    throw new InvalidDataException($"Corrupt block at {blockOffset} in {Info.FilePath}");
-                DecodeColumnarBlockRaw(rentedUncomp.AsSpan(0, uncompressedSize), result, stringDedup);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rentedComp);
-                ArrayPool<byte>.Shared.Return(rentedUncomp);
-            }
+            PageSession.Return(session);
         }
         return result;
     }
@@ -1307,16 +969,14 @@ public sealed partial class SegmentReader : ISegmentReader
     internal int BlockCount => _blocks.Length;
 
     /// <summary>
-    /// The file ordinal of block <paramref name="block"/>'s first row (v5 and later), for a test
+    /// The file ordinal of block <paramref name="block"/>'s first row, for a test
     /// that has to know which rows the blocks a read decoded hold.
     /// </summary>
-    internal uint FirstOrdinalOfBlock(int block) =>
-        _blockOrdinals is { } ordinals ? ordinals[block] : throw new NotSupportedException("A v4 file has no block ordinals.");
+    internal uint FirstOrdinalOfBlock(int block) => _blockOrdinals[block];
 
     /// <summary>
     /// What block <paramref name="block"/> stands for in the unit a group's budget is counted in:
-    /// its rows' staged bytes since v8, the block's own unpacked size before. For a probe that
-    /// sets a group's terms against its payload.
+    /// its rows' staged bytes. For a probe that sets a group's terms against its payload.
     /// </summary>
     internal int StagedBytesOfBlock(int block) => ReadInt32At(_blocks[block].FileOffset);
 
@@ -1324,7 +984,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// The stored block sizes are STRUCTURE and are validated as such, before either is
     /// handed to the pool. A torn four-byte field is uniform: about half come out negative
     /// and used to surface as ArgumentOutOfRangeException from Rent, the rest as absurd
-    /// positives that surfaced as OutOfMemoryException -- both BEFORE the LZ4 length check
+    /// positives that surfaced as OutOfMemoryException -- both BEFORE any check of the block
     /// that would have said InvalidDataException, so exactly the corruption the merge
     /// classifier's docstring names ("a block whose stored length does not match its
     /// frame") was classified as circumstance by every caller that quarantines on it.
@@ -1334,37 +994,13 @@ public sealed partial class SegmentReader : ISegmentReader
     /// </summary>
     private void ValidateBlockFrame(string filePath, long blockOffset, int uncompressedSize, int compressedSize)
     {
-        if (_paged)
-        {
-            ValidatePageFrame(filePath, blockOffset, uncompressedSize, compressedSize);
-            return;
-        }
-
-        // BOTH fields are bounded. compressedSize by the file that must contain the block;
-        // uncompressedSize by LZ4's own maximum expansion -- a block cannot decompress to more
-        // than 255x its compressed bytes, so a stored ratio above that is not a large block, it
-        // is a torn field. The first version of this validator bounded only compressedSize, and
-        // an absurd POSITIVE uncompressedSize sailed through to Rent as an
-        // OutOfMemoryException -- classified as circumstance, retried forever.
-        if (uncompressedSize <= 0 || compressedSize <= 0
-            || blockOffset + 8 + compressedSize > _fileSize
-            || uncompressedSize > 255L * compressedSize
-            // The ratio stops binding once 255 * compressedSize outgrows int.MaxValue -- a
-            // block compressed past ~8.4 MB (one near-chunk-sized incompressible event, which
-            // Ingestion:MaxEventPayloadBytes can be configured to admit) lets ANY torn positive
-            // int through the ratio test. The writer cannot produce a block above one hot-tier
-            // chunk of payload plus framing, so twice the chunk is a ceiling no honest block
-            // reaches and no torn word survives.
-            || uncompressedSize > 2 * HotTierSegment.ChunkPayloadBytes)
-            throw new InvalidDataException(
-                $"Block at {blockOffset} in {filePath} stores sizes " +
-                $"{uncompressedSize}/{compressedSize} that do not fit the file -- a torn block frame.");
+        ValidatePageFrame(filePath, blockOffset, uncompressedSize, compressedSize);
     }
 
     /// <summary>
     /// Reads one block into <paramref name="buffer"/>, growing it from
-    /// <see cref="ArrayPool{T}.Shared"/> when needed, and returns its length there: a v8 page as
-    /// it is stored, an older block decompressed.
+    /// <see cref="ArrayPool{T}.Shared"/> when needed, and returns its length there: the page as
+    /// it is stored.
     ///
     /// <para>This is what lets compaction read a segment as a STREAM: <see cref="ReadAllRaw"/>
     /// materialises every event of the file (plus a <c>byte[]</c> per properties payload) before
@@ -1388,9 +1024,8 @@ public sealed partial class SegmentReader : ISegmentReader
         int compressedSize   = ReadInt32At(blockOffset + 4);
         ValidateBlockFrame(Info.FilePath, blockOffset, uncompressedSize, compressedSize);
 
-        // A page is handed over as it is stored, and its reader unpacks the columns it is asked
-        // for; an LZ4 block is handed over decompressed.
-        int needed = _paged ? compressedSize : uncompressedSize;
+        // A page is handed over as it is stored: its reader unpacks the columns it is asked for.
+        int needed = compressedSize;
         if (buffer.Length < needed)
         {
             // RENT BEFORE RETURNING. `buffer` is the caller's own field taken by ref —
@@ -1406,129 +1041,15 @@ public sealed partial class SegmentReader : ISegmentReader
             buffer = grown;
         }
 
-        if (_paged)
-        {
-            _view.ReadArray(blockOffset + 8, buffer, 0, compressedSize);
-            return compressedSize;
-        }
-
-        byte[] comp = ArrayPool<byte>.Shared.Rent(compressedSize);
-        try
-        {
-            _view.ReadArray(blockOffset + 8, comp, 0, compressedSize);
-            if (LZ4Codec.Decode(comp, 0, compressedSize, buffer, 0, uncompressedSize) != uncompressedSize)
-                throw new InvalidDataException($"Corrupt block {index} at {blockOffset} in {Info.FilePath}");
-        }
-        finally { ArrayPool<byte>.Shared.Return(comp); }
-
-        return uncompressedSize;
-    }
-
-    private static void DecodeColumnarBlockRaw(
-        ReadOnlySpan<byte> span, List<RawSegmentEvent> result, Dictionary<string, string> dedup)
-    {
-        int    pos        = 0;
-        int    eventCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4));   pos += 4;
-        long   blockMinTs = BinaryPrimitives.ReadInt64LittleEndian (span.Slice(pos, 8));        pos += 8;
-        ulong  blockMinId = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(pos, 8));        pos += 8;
-        byte   colCount   = span[pos]; pos += 1;
-
-        ReadOnlySpan<byte> colT  = default, colL = default, colI = default;
-        ReadOnlySpan<byte> colMt = default, colEx = default, colPr = default;
-        ReadOnlySpan<byte> colTr = default, colSp = default, colSvc = default;
-
-        for (int c = 0; c < colCount; c++)
-        {
-            byte id      = span[pos]; pos += 1;
-            int  byteLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(pos, 4)); pos += 4;
-            var  data    = span.Slice(pos, byteLen); pos += byteLen;
-            switch (id)
-            {
-                case 1: colT   = data; break;
-                case 2: colL   = data; break;
-                case 3: colI   = data; break;
-                case 4: colMt  = data; break;
-                case 5: colEx  = data; break;
-                case 6: colPr  = data; break;
-                case 7: colTr  = data; break;
-                case 8: colSp  = data; break;
-                case 9: colSvc = data; break;
-                default: break;
-            }
-        }
-
-        int offsetsBytes = (eventCount + 1) * 4;
-        var mtOffsets    = colMt.Slice(0, offsetsBytes);
-        var mtPayload    = colMt.Slice(offsetsBytes);
-        var exOffsets    = colEx.Slice(0, offsetsBytes);
-        var exPayload    = colEx.Slice(offsetsBytes);
-        var prOffsets    = colPr.Slice(0, offsetsBytes);
-        var prPayload    = colPr.Slice(offsetsBytes);
-        var svcOffsets   = colSvc.Length >= offsetsBytes ? colSvc.Slice(0, offsetsBytes) : default;
-        var svcPayload   = colSvc.Length >= offsetsBytes ? colSvc.Slice(offsetsBytes) : default;
-
-        for (int i = 0; i < eventCount; i++)
-        {
-            long  tDelta = BinaryPrimitives.ReadInt64LittleEndian (colT.Slice(i * 8, 8));
-            byte  lvl    = colL[i];
-            ulong iDelta = BinaryPrimitives.ReadUInt64LittleEndian(colI.Slice(i * 8, 8));
-
-            ulong trHi = colTr.Length >= (i + 1) * 16 ? BinaryPrimitives.ReadUInt64LittleEndian(colTr.Slice(i * 16, 8)) : 0;
-            ulong trLo = colTr.Length >= (i + 1) * 16 ? BinaryPrimitives.ReadUInt64LittleEndian(colTr.Slice(i * 16 + 8, 8)) : 0;
-            ulong spId = colSp.Length >= (i + 1) * 8  ? BinaryPrimitives.ReadUInt64LittleEndian(colSp.Slice(i * 8, 8)) : 0;
-
-            uint mtStart = BinaryPrimitives.ReadUInt32LittleEndian(mtOffsets.Slice(i * 4, 4));
-            uint mtEnd   = BinaryPrimitives.ReadUInt32LittleEndian(mtOffsets.Slice((i + 1) * 4, 4));
-            string mt = string.Empty;
-            if (mtEnd > mtStart)
-            {
-                mt = Encoding.UTF8.GetString(mtPayload.Slice((int)mtStart, (int)(mtEnd - mtStart)));
-                if (dedup.TryGetValue(mt, out var pooled)) mt = pooled; else dedup[mt] = mt;
-            }
-
-            string? svc = null;
-            if (svcOffsets.Length > 0)
-            {
-                uint sStart = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice(i * 4, 4));
-                uint sEnd   = BinaryPrimitives.ReadUInt32LittleEndian(svcOffsets.Slice((i + 1) * 4, 4));
-                if (sEnd > sStart)
-                {
-                    svc = Encoding.UTF8.GetString(svcPayload.Slice((int)sStart, (int)(sEnd - sStart)));
-                    if (dedup.TryGetValue(svc, out var pooled)) svc = pooled; else dedup[svc] = svc;
-                }
-            }
-
-            uint exStart = BinaryPrimitives.ReadUInt32LittleEndian(exOffsets.Slice(i * 4, 4));
-            uint exEnd   = BinaryPrimitives.ReadUInt32LittleEndian(exOffsets.Slice((i + 1) * 4, 4));
-            ExceptionInfo? exc = exEnd > exStart
-                ? ExceptionInfo.FromBytes(exPayload.Slice((int)exStart, (int)(exEnd - exStart)))
-                : null;
-
-            uint prStart = BinaryPrimitives.ReadUInt32LittleEndian(prOffsets.Slice(i * 4, 4));
-            uint prEnd   = BinaryPrimitives.ReadUInt32LittleEndian(prOffsets.Slice((i + 1) * 4, 4));
-            byte[]? props = prEnd > prStart ? prPayload.Slice((int)prStart, (int)(prEnd - prStart)).ToArray() : null;
-
-            result.Add(new RawSegmentEvent
-            {
-                Id        = blockMinId + iDelta,
-                TsTicks   = blockMinTs + tDelta,
-                Level     = lvl,
-                TraceIdHi = trHi,
-                TraceIdLo = trLo,
-                SpanId    = spId,
-                Template  = mt,
-                Service   = svc,
-                Props     = props,
-                Exception = exc,
-            });
-        }
+        _view.ReadArray(blockOffset + 8, buffer, 0, compressedSize);
+        return compressedSize;
     }
 
     // ── Raw section access ────────────────────────────────────────────────────
 
     // Sections belong to a GROUP, not to the file. The no-argument overloads name group 0,
-    // which for a v4-v6 file (and for any segment small enough to seal in one group) is the
-    // whole segment — that keeps single-group call sites unchanged.
+    // which for any segment small enough to seal in one group is the whole segment — that
+    // keeps single-group call sites unchanged.
     public byte[] ReadInvertedIndexBytes(int group = 0)  => ReadSection(_groups[group].InvertedOffset);
     public byte[] ReadTrigramIndexBytes(int group = 0)   => ReadSection(_groups[group].TrigramOffset);
     public byte[] ReadBloomFilterBytes(int group = 0)    => ReadSection(_groups[group].BloomOffset);
@@ -1665,7 +1186,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <summary>
     /// Pages an event read opened, by any reader in this process: what a query of a store of
     /// pages pays in, whatever its index named or left out. A DIAGNOSTIC like
-    /// <see cref="BlocksDecoded"/>, which counts the blocks of the formats before pages.
+    /// <see cref="BlocksDecoded"/>.
     /// </summary>
     internal static long PagesOpened;
 
