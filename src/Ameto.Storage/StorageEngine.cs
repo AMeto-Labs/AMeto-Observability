@@ -703,10 +703,11 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// <summary>
     /// The boot catalog scan has ended and shutdown did not stop it: it read the directory to its
     /// end, or failed as a whole — the two endings after which the catalog is all this process will
-    /// ever have of the disk, so a merge may plan over it and a half-written block may be despilled
-    /// against what the scan set aside. A scan shutdown stopped ended early for neither reason
-    /// (<see cref="_catalogLoad"/>), and is never this. Final once true: a task's state does not
-    /// change after it has completed.
+    /// ever have of the disk, so a merge may plan over it. A scan shutdown stopped ended early for
+    /// neither reason (<see cref="_catalogLoad"/>), and is never this. Final once true: a task's state
+    /// does not change after it has completed. (A half-written block asks more of the scan: a word on
+    /// each level an earlier run published, which a scan that failed has not given —
+    /// <see cref="LevelsWithoutTheScansWord"/>.)
     /// </summary>
     private bool CatalogScanRanToItsEnd => _catalogLoad.IsCompleted && !_catalogLoad.IsCanceled;
 

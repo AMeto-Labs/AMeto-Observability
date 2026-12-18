@@ -67,4 +67,18 @@ internal static partial class StorageEngineLog
                 + "segment file: {Registered} segment(s) were in the catalog by then. Nothing was changed on disk for the "
                 + "files it had not reached, and the next start scans the directory whole")]
     internal static partial void CatalogScanStopped(ILogger logger, string segmentDirectory, int registered);
+
+    /// <summary>
+    /// A block an earlier run half-wrote, kept on disk for the next start: the boot scan ended without a
+    /// word on some of the levels that run had published (a scan that failed as a whole — which counts
+    /// every such level, whatever it had read before it failed — or a level it could not open), and the
+    /// despill writes a block only on that word (see <c>StorageEngine.LevelsWithoutTheScansWord</c>). Once
+    /// per such block, after the scan's own Error.
+    /// </summary>
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Spilled block {Block} is kept in {File} until the next start: the boot catalog scan has no word on {Levels} "
+                + "of the levels an earlier run had written of it, and the block is written into segments only once the scan "
+                + "has judged each of them. Until then its events are served only from the segments this start's scan has read. "
+                + "Restart once the cause the scan logged is fixed")]
+    internal static partial void SpilledBlockKeptForTheNextStart(ILogger logger, ulong block, string file, int levels);
 }

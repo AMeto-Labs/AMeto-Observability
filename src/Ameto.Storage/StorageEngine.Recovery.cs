@@ -375,6 +375,11 @@ public sealed partial class StorageEngine
                 // OutOfMemoryException would be kept here, the store Degraded, at every start.
                 if (!FileBounds.DescribesContent(ex))
                 {
+                    // Recorded as UNREAD, before the scan's task completes: a level of a half-flushed block
+                    // among such files has no word from the scan, and the despill keeps its block for the
+                    // next start (LevelsWithoutTheScansWord).
+                    if (TryParseLocalSegmentId(file, out ulong unread))
+                        lock (_bootUnread) _bootUnread.Add(unread);
                     Volatile.Write(ref _catalogScanShort, 1);   // before the scan's task completes
                     StorageEngineLog.CatalogSegmentUnreachable(_logger, ex, file);
                     continue;

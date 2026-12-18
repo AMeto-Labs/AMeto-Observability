@@ -176,7 +176,6 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(file));
         Assert.True(SegmentReader.RefusedAsOlderFormat(refused, out ushort version));
         Assert.Equal(7, version);
-        Assert.True(SegmentReader.HeaderNamesAnOlderFormat(file));
 
         var log = new Entries();
         await using (var engine = await StartAsync(log))
@@ -213,9 +212,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
 
         var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(segs[0]));
         Assert.False(SegmentReader.RefusedAsOlderFormat(refused, out _));
-        Assert.False(SegmentReader.HeaderNamesAnOlderFormat(segs[0]));
         Assert.False(SegmentReader.TryReadExpiryOfHeader(segs[0], out _, out _));
-        Assert.False(SegmentReader.HeaderNamesAnOlderFormat(segs[1]));   // nor is this build's own
 
         var log = new Entries();
         await using (var engine = await StartAsync(log))

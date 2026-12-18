@@ -178,26 +178,6 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
-    /// Whether the file at <paramref name="filePath"/> begins as a segment of an older format does:
-    /// a segment's first bytes and a version an earlier release wrote. Read off its first six bytes;
-    /// false for a file that is not there or cannot be read now.
-    /// </summary>
-    internal static bool HeaderNamesAnOlderFormat(string filePath)
-    {
-        Span<byte> head = stackalloc byte[6];
-        try
-        {
-            using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (RandomAccess.Read(handle, head, 0) != head.Length) return false;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
-
-        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
-        return BinaryPrimitives.ReadUInt32LittleEndian(head) == MagicHeader
-            && version >= OldestKnownVersion && version < SupportedVersion;
-    }
-
-    /// <summary>
     /// When a segment file this build does not read would have expired: the newest timestamp and the
     /// lowest level its header names, the two a served segment expires by
     /// (<see cref="SegmentInfo.IsExpired"/>). Read off the header alone, whose first 39 bytes hold
