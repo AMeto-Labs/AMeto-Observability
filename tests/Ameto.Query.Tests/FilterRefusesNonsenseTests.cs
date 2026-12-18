@@ -354,11 +354,121 @@ public sealed class FilterRefusesNonsenseTests
     [InlineData("fromXml(p, '//a[shout(.)]') = 'x'", NoXslt + "'//a[shout(.)]'" + Hint)]
     [InlineData("fromXml(p, 'id(''x'')') = 'x'",         NoId + "'id('x')'" + IdHint)]
     [InlineData("fromXml(p, 'string(id(''x''))') = 'x'", NoId + "'string(id('x'))'" + IdHint)]
+    [InlineData("fromXml(p, '//a[id(''x'')]') = 'x'",    NoId + "'//a[id('x')]'" + IdHint)]   // a step the empty document never reaches
     public void An_XPath_no_document_answers_is_refused(string filter, string words) =>
         Assert.Equal(words, Rejects(filter).Message);
 
     private const string NoId   = "Expected an XPath 1.0 expression without id() in fromXml() at pos 11, not ";
     private const string IdHint = "; a document read here has no IDs, and an element is found by its attribute as //*[@id='x']";
+
+    /// <summary>
+    /// An id() is found by the text where .NET finds it on a document that reaches every step and every branch: these
+    /// forms refused, and none besides. Read as XPath 1.0 reads a name (3.7): after a number or an operator's name, behind
+    /// an axis, inside a literal of either quote, and as an element's name.
+    /// </summary>
+    [Theory]
+    [InlineData("//a[id('x')]")]
+    [InlineData("//a[ id ('x')]")]
+    [InlineData("//a[\n id\t('x')]/b")]
+    [InlineData("//a[string(id(.))]")]
+    [InlineData("id ('x')")]
+    [InlineData("5-id('x')")]
+    [InlineData("1 div id('x')")]
+    [InlineData("@n mod id('x')")]
+    [InlineData("//a[@n mod id('x')]")]
+    [InlineData("//a[@n and id('x')]")]
+    [InlineData("//a[@n or id('x')]")]
+    [InlineData("//a[1 div id('x')]")]
+    [InlineData("//a[@n div id('x') mod 2]")]
+    [InlineData("//a[b - id('x')]")]
+    [InlineData("//a[not(id('x'))]")]
+    [InlineData("//a[@id][id(@id)]")]
+    [InlineData("//a[.=\"it's id(\"][id('x')]")]
+    [InlineData("sum(//a[id('x')]/@n)")]
+    [InlineData("//id")]
+    [InlineData("//a/id")]
+    [InlineData("//a[id]")]
+    [InlineData("//a[id = 'x']")]
+    [InlineData("//a[(id)]")]
+    [InlineData("//a[.//id]")]
+    [InlineData("count(//id)")]
+    [InlineData("child::id")]
+    [InlineData("//a/child::id")]
+    [InlineData("//a[child::id]")]
+    [InlineData("//a[self::id]")]
+    [InlineData("//a[@id='x']")]
+    [InlineData("//a[b-id='x']")]
+    [InlineData("//my-id")]
+    [InlineData("//a.id")]
+    [InlineData("//*[local-name()='id']")]
+    [InlineData("//a[.='id(']")]
+    [InlineData("//a[.=\"id('x')\"]")]
+    [InlineData("//a[.=\"it's id(\"]")]
+    [InlineData("//a[.='say \"id(\"']")]
+    [InlineData("//a[contains(., 'id(x)')]")]
+    public void An_id_is_found_by_the_text_where_dotnet_finds_it(string xpath)
+    {
+        var doc = System.Xml.Linq.XDocument.Parse("<r><a id='x' n='1'><b>id(x)</b><id/></a><id/><my-id/><a.id/><a/><a>it's id(</a></r>");
+        bool dotnet = false;
+        try
+        {
+            if (System.Xml.XPath.Extensions.XPathEvaluate(doc, xpath) is System.Collections.IEnumerable nodes)
+                foreach (var _ in nodes) { }
+        }
+        catch (NotSupportedException) { dotnet = true; }
+
+        string filter = $"fromXml(p, '{xpath.Replace("'", "''")}') = 'x'";
+        string? refusal = null;
+        try { CompiledFilter.Compile(filter); }
+        catch (FormatException ex) { refusal = ex.Message; }
+
+        Assert.Equal(dotnet ? NoId + "'" + xpath + "'" + IdHint : null, refusal);
+    }
+
+    /// <summary>
+    /// The rule alone, on what the parser refuses before it asks: a function in a namespace, a variable and an attribute
+    /// named id are not a call to id(), and a literal left open hides what follows it.
+    /// </summary>
+    [Theory]
+    [InlineData("id('x')",              true)]
+    [InlineData("'id(' or id('x')",     true)]
+    [InlineData("ns:id('x')",           false)]
+    [InlineData("$id",                  false)]
+    [InlineData("@id",                  false)]
+    [InlineData("x:id ('x')",           false)]
+    [InlineData("'unclosed id('x')",    false)]
+    [InlineData("\"it's\" = id('x')",   true)]
+    [InlineData("_id('x')",             false)]
+    public void A_call_to_id_is_read_by_the_lexical_rules_of_XPath(string xpath, bool callsId) =>
+        Assert.Equal(callsId, FilterParser.CallsId(xpath));
+
+    /// <summary>
+    /// As deep as the parser of .NET takes (199 on .NET 10; one more is "too complex"), an XPath is read as any other and
+    /// answers each value; one deeper is refused where the filter is read.
+    /// </summary>
+    [Fact]
+    public void An_XPath_nested_as_deep_as_dotnet_takes_answers_each_value()
+    {
+        static string Nested(int depth) => new string('(', depth) + "//a" + new string(')', depth);
+        static bool Compiles(string xpath)
+        {
+            try { System.Xml.XPath.XPathExpression.Compile(xpath); return true; }
+            catch (System.Xml.XPath.XPathException) { return false; }
+        }
+        int deepest = 1;
+        while (deepest < 1_000 && Compiles(Nested(deepest + 1))) deepest++;
+        Assert.True(deepest is > 10 and < 1_000, $"setup: .NET took {deepest}");
+
+        var filter = CompiledFilter.Compile($"fromXml(p, '{Nested(deepest)}') = '200'");
+        var found  = Event(LogLevel.Error, ("p", "<r><a>200</a></r>"));
+        var other  = Event(LogLevel.Error, ("p", "<r><a>404</a></r>"));
+        for (int i = 0; i < 100; i++)
+        {
+            Assert.True(filter.Matches(found));
+            Assert.False(filter.Matches(other));
+        }
+        Assert.StartsWith(NoXPath, Rejects($"fromXml(p, '{Nested(deepest + 1)}') = '200'").Message);
+    }
 
     /// <summary>Refused where the filter is read: the parser of .NET has a bound of its own on nesting.</summary>
     [Fact]

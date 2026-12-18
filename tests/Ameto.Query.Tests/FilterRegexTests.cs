@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Query.Filtering;
 
 namespace Ameto.Query.Tests;
@@ -9,6 +11,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class FilterRegexTests
 {
+    // Each group by its number: whether it took part, where, and how long. The name is the number's, from the pattern.
+    private static string Shape(Match m) => !m.Success ? "none" : string.Join(" ", m.Groups.Cast<Group>().Select(static g => g.Success ? $"{g.Index}+{g.Length}" : "-"));
+
     private static string Text(Random random, int length, string letters) =>
         string.Create(length, (random, letters), static (span, s) => { for (int i = 0; i < span.Length; i++) span[i] = s.letters[s.random.Next(s.letters.Length)]; });
 
@@ -96,6 +101,41 @@ public sealed class FilterRegexTests
     }
 
     /// <summary>
+    /// Where the match is and what each group holds, from a seed, against the pattern alone on the same engine: regexExtract
+    /// reads the groups. On values this short the pattern's automaton stays small, so the pattern alone answers them right,
+    /// and the end added after it must change nothing. (Not against the engine that backtracks: the first match of the two
+    /// engines differs now and then, see above.)
+    /// </summary>
+    [Fact]
+    public void Any_pattern_has_the_match_and_the_groups_the_pattern_alone_has()
+    {
+        string[] atoms = ["a", "b", "[ab]", ".", "\\w", "\\d", "\\s", "(a|b)", "(?:a|bc)", "\\b", "^", "$", "\\A", "\\z", "\\Z", "\n", "(b)?", "c", "(?i:B)", "", "(?<n>a+)", "((a)|b)"];
+        string[] times = ["", "", "", "*", "+", "?", "{1,3}", "*?", "{2}"];
+        var random = new Random(11);
+        int asked  = 0, found = 0, grouped = 0;
+        for (int i = 0; i < 2_000; i++)
+        {
+            string pattern = "";
+            for (int n = random.Next(1, 6); n > 0; n--) pattern += atoms[random.Next(atoms.Length)] + times[random.Next(times.Length)] + (random.Next(12) == 0 ? "|" : "");
+            Regex alone;
+            try { alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking); }
+            catch (ArgumentException) { continue; }
+            var regex = FilterRegex.Compile(pattern, ignoreCase: false);
+            Assert.True(regex.Options.HasFlag(RegexOptions.NonBacktracking), $"setup: {Regex.Escape(pattern)} took the other engine");
+            for (int n = 0; n < 6; n++, asked++)
+            {
+                string value = Text(random, random.Next(0, 12), "aabbcABx1 \n\n");
+                var want = alone.Match(value);
+                var got  = regex.Match(value);
+                Assert.True(Shape(got) == Shape(want), $"{Regex.Escape(pattern)} on {Regex.Escape(value)}: {Shape(got)}, alone {Shape(want)}");
+                if (want.Success) found++;
+                if (want.Success && want.Groups.Count > 1) grouped++;
+            }
+        }
+        Assert.True(asked > 5_000 && found > 1_000 && grouped > 500, $"setup: {found} of {asked} found, {grouped} with groups");
+    }
+
+    /// <summary>
     /// The end is added exactly where .NET alone answers wrong past its automaton's cap: where it does not read the pattern
     /// by its general loop. Not by the text: the last two end in a <c>$</c> that .NET drops with a branch matching nothing.
     /// (Built, not compiled, as above: twenty-six automata at their cap would hold some 700 MB for the whole run.)
@@ -114,6 +154,8 @@ public sealed class FilterRegexTests
     [InlineData("(c.{0,100}z)(?#c)$",      false)]
     [InlineData("(c.{0,100}z)|x{0}$",      false)]
     [InlineData("(c.{0,100}z)\\\\?$",      false)]
+    [InlineData("(c.{100}z)$",             false)]   // of fixed length: searched for from the end of the value
+    [InlineData("(?i)(c.{60}z)$",          false)]
     [InlineData("(c.{0,100}z)",            true)]
     [InlineData("(c.{0,100}z)\\z",         true)]
     [InlineData("(c.{0,100}z)$?",          true)]
@@ -132,9 +174,76 @@ public sealed class FilterRegexTests
         var alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
         var built = FilterRegex.Build(pattern, ignoreCase: false);
 
-        Assert.Equal(needsTheEnd, WrongPastTheCap(alone, pattern) > 0);
+        Assert.Equal(needsTheEnd, PastTheCap(alone, pattern).Wrong > 0);
         Assert.Equal(needsTheEnd, built.ToString() != pattern);
-        Assert.Equal(0, WrongPastTheCap(built, pattern));
+        var past = PastTheCap(built, pattern);
+        Assert.True(past.NfaStates > 0, $"setup: the automaton did not go past its cap (states of its NFA: {past.NfaStates})");
+        Assert.Equal((0, 0), (past.Wrong, past.WrongGroups));
+    }
+
+    /// <summary>
+    /// Alone only where .NET is known to say which loop reads a pattern and says the general one: a field that is missing
+    /// (null), or one a later .NET keeps with another meaning, gives the end.
+    /// </summary>
+    [Theory]
+    [InlineData(true,  true,  true)]
+    [InlineData(true,  false, false)]
+    [InlineData(true,  null,  false)]
+    [InlineData(false, true,  false)]
+    [InlineData(false, null,  false)]
+    public void A_pattern_is_kept_alone_only_where_dotnet_is_known_to_read_it_by_the_general_loop(
+        bool loopIsKnown, bool? readsByTheGeneralLoop, bool keptAlone) =>
+        Assert.Equal(keptAlone, FilterRegex.KeptAlone(loopIsKnown, readsByTheGeneralLoop));
+
+    /// <summary>
+    /// On a .NET taken not to say which loop reads a pattern, the query executor writes it down once, and a pattern that
+    /// ends in <c>$</c> gets the end like any other.
+    /// </summary>
+    [Fact]
+    public void A_dotnet_that_does_not_say_is_written_down_by_the_query_executor()
+    {
+        const string Pattern = "took \\d+ ms$";
+        var logger = new CountingLogger();
+        try
+        {
+            FilterRegex.TakeTheLoopAs(false);
+            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            Assert.Equal(1, logger.Warnings);
+            Assert.NotEqual(Pattern, FilterRegex.Build(Pattern, ignoreCase: false).ToString());
+        }
+        finally { FilterRegex.TakeTheLoopAs(null); }
+        Assert.Equal(Pattern, FilterRegex.Build(Pattern, ignoreCase: false).ToString());
+    }
+
+    /// <summary>
+    /// A pattern with neither <c>$</c> nor <c>Z</c> in its text is never read by the general loop alone, so it gets the end
+    /// without being built alone first: over patterns of every kind of atom, the escapes of both among them.
+    /// </summary>
+    [Fact]
+    public void Only_a_pattern_with_a_dollar_or_a_Z_in_it_may_be_read_by_the_general_loop_alone()
+    {
+        string[] atoms = ["a", ".", "\\w", "(a|b)", "\\b", "^", "$", "\\A", "\\z", "\\Z", "(?m)$", "(?-m:$)", "[$]", "\\$", "\\x24",
+                          "\\u005A", "\\p{Zs}", "(?i:z)", "\n", "(?#$)", "(?:x|$)", "\\B", "(?=a)"];
+        string[] times = ["", "", "*", "?", "{2}"];
+        var random = new Random(5);
+        int general = 0, without = 0;
+        for (int i = 0; i < 3_000; i++)
+        {
+            string pattern = "";
+            for (int n = random.Next(1, 5); n > 0; n--) pattern += atoms[random.Next(atoms.Length)] + times[random.Next(times.Length)];
+            Regex alone;
+            try { alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { continue; }
+            bool? readsByTheGeneralLoop = FilterRegex.ReadsByTheGeneralLoop(alone);
+            if (!FilterRegex.MayEndAtTheEnd(pattern))
+            {
+                without++;
+                Assert.True(readsByTheGeneralLoop == false, $"{Regex.Escape(pattern)} is read by the general loop");
+            }
+            else if (readsByTheGeneralLoop == true) general++;
+        }
+        Assert.True(general > 300 && without > 300, $"setup: {general} by the general loop, {without} without $ or Z");
     }
 
     /// <summary>What <see cref="FilterRegex.Build"/> builds is what <see cref="FilterRegex.Compile"/> keeps, built anew each time.</summary>
@@ -179,26 +288,51 @@ public sealed class FilterRegexTests
     }
 
     /// <summary>
-    /// How many of 500 values the regex answers otherwise than the backtracking engine once its automaton is as large as it
-    /// gets: each value is a stretch of the same text with a "z" after it.
+    /// What the regex answers otherwise than the backtracking engine once its automaton is as large as it gets, of 500
+    /// values, each a stretch of the same text with a "z" after it: how many it matches otherwise, and how many it matches
+    /// with other groups (regexExtract reads them). And how many states of its NFA it built growing there, the witness
+    /// that it is past its cap.
     /// </summary>
-    private static int WrongPastTheCap(Regex regex, string pattern)
+    private static (int Wrong, int WrongGroups, int? NfaStates) PastTheCap(Regex regex, string pattern)
     {
         var random = new Random(1);
         string first = Text(random, 1_000, "abcd ");
         regex.IsMatch(first);
         for (int i = 0; i < 60; i++) regex.IsMatch(Text(random, 5_000, "abcd "));
+        int? nfaStates = NfaStates(regex);
 
-        int wrong = 0;
+        int wrong = 0, wrongGroups = 0;
         for (int length = 200; length < 700; length++)
         {
             string value = first[..length] + "z";
             if (regex.IsMatch(value) != Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant)) wrong++;
+            if (Shape(regex.Match(value)) != Shape(Regex.Match(value, pattern, RegexOptions.CultureInvariant))) wrongGroups++;
         }
-        return wrong;
+        return (wrong, wrongGroups, nfaStates);
     }
 
-    private sealed class CountingLogger : Microsoft.Extensions.Logging.ILogger
+    /// <summary>
+    /// How many states of its NFA an automaton has built: none until it is at its cap, where .NET turns from the DFA to
+    /// the NFA. Over the text above <c>(c.{0,100}z)$</c> and <c>(c.{100}z)$</c> build 102 of them, after some 6 500
+    /// states of the DFA, and <c>(?i)(c.{60}z)$</c> 62, after 12 288; <c>(c.{100}z)</c>, which this text does not grow,
+    /// none, with 5 states of the DFA. Read where .NET 10 keeps them, as <see cref="FilterRegex.ReadsByTheGeneralLoop"/>
+    /// reads what it reads; null where this runtime keeps them elsewhere.
+    /// </summary>
+    private static int? NfaStates(Regex regex)
+    {
+        const System.Reflection.BindingFlags Hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        object? factory = typeof(Regex).GetField("factory", Hidden)?.GetValue(regex);
+        object? matcher = factory?.GetType().GetField("_matcher", Hidden)?.GetValue(factory);
+        return (matcher?.GetType().GetField("_nfaIdByCoreId", Hidden)?.GetValue(matcher) as System.Collections.ICollection)?.Count;
+    }
+
+    private sealed class NoSegments : ISegmentProvider
+    {
+        public IReadOnlyList<SegmentInfo> GetSegments(DateTimeOffset? from, DateTimeOffset? to) => [];
+        public IHotTierReader OpenHotTierReader() => throw new NotSupportedException("a test of the constructor reads nothing");
+    }
+
+    private sealed class CountingLogger : Microsoft.Extensions.Logging.ILogger<QueryExecutor>
     {
         public int Warnings;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;

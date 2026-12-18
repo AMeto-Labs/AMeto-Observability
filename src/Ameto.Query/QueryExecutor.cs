@@ -74,8 +74,8 @@ public sealed class QueryExecutor : IQueryExecutor
         _indexCache        = indexCache is { Enabled: true } ? indexCache : null;
         _indexFlattenDepth = options?.Value.Indexing.MaxPropertyFlattenDepth ?? IndexingOptions.DefaultMaxPropertyFlattenDepth;
 
-        // Once per process: a .NET that no longer says which loop reads a pattern makes searches by a pattern ending in
-        // $ slower, and nothing else would say so.
+        // Once per process: a .NET that no longer says which loop reads a pattern makes searches by a pattern of fixed
+        // length ending in $ (ms$) slower, and nothing else would say so.
         Filtering.FilterRegex.WarnIfTheLoopIsUnknown(logger);
     }
 
