@@ -28,7 +28,7 @@ public sealed class McpTraceMatchBudgetTests(McpTraceStoppedFilterTests.Host hos
 
     private static readonly Regex More = new(@"\nmore: call again with the same arguments and cursor=(\S+)\n$");
 
-    private const string PartNote =
+    internal const string PartNote =
         "note: the search stopped before the end of the window, so this is a part of the result. The filter could not be run to its end: ";
 
     /// <summary>
@@ -55,6 +55,11 @@ public sealed class McpTraceMatchBudgetTests(McpTraceStoppedFilterTests.Host hos
     }
 
     private static string? CursorOf(string answer) => More.Match(answer) is { Success: true } m ? m.Groups[1].Value : null;
+
+    /// <summary>The cursor of an answer, the size budget's words before it or not.</summary>
+    private static string? AnyCursorOf(string answer) => AnyMore.Match(answer) is { Success: true } m ? m.Groups[1].Value : null;
+
+    private static readonly Regex AnyMore = new(@"\nmore: [^\n]*cursor=(\S+)\n$");
 
     private async Task<(string Service, List<string> Traces, string ProfileId, HttpClient Admin, string Key, long Top)> WriteAsync(
         string profileName, params int[] sizes)
@@ -91,6 +96,8 @@ public sealed class McpTraceMatchBudgetTests(McpTraceStoppedFilterTests.Host hos
         Assert.Equal(traces.Take(20), Refs(answer.Text));
         Assert.Contains(PartNote + "The regular expressions of this query ran longer than 1200 ms in all, over 1201 matches", answer.Text);
         Assert.Contains("was \"GET.*\" on a value of", answer.Text);
+        // What the call that goes on meets, said by the server's own limit, not the one this test turned down.
+        Assert.Contains(" The call with the cursor below goes on with 5 s of its own and is refused if it stops at the same place.\n", answer.Text);
         Assert.NotNull(CursorOf(answer.Text));
 
         var call = Assert.Single(await McpStoppedFilter.CallsAsync(admin, profileId));
@@ -293,6 +300,57 @@ public sealed class McpTraceMatchBudgetTests(McpTraceStoppedFilterTests.Host hos
         var statuses = (await McpStoppedFilter.CallsAsync(admin, profileId)).Select(static c => c.GetProperty("status").GetString());
         Assert.Equal(["Refused", "Trimmed"], statuses.Order(StringComparer.Ordinal));
         Assert.Empty(host.Errors.OfAStoppedFilter());
+    }
+
+    /// <summary>
+    /// A STOP IN AN ANSWER THE SIZE BUDGET CUTS TOO: the cursor stands under the last row shown, not under
+    /// the last one sent, and the call that goes on sends those the budget left out. Eighty traces of ten
+    /// spans, forty a call, the smallest answer budget, which holds some twenty of these rows: a page keeps
+    /// fifty traces — 501 matches —, and each read is ten more, so a limit of 801 stops the call at its
+    /// 31st read, with thirty rows sent and fewer shown. Both say so: the note of the stop, and the size
+    /// budget's words at the cursor. Every trace comes once, in order, over the calls the cursors make.
+    /// </summary>
+    [Fact]
+    public async Task AStopInAnAnswerTheSizeBudgetCuts_HandsOnTheCursorOfTheLastRowShown_AndTheNextCallSendsTheRest()
+    {
+        var (_, traces, profileId, admin, key, top) = await WriteAsync("stopped and cut", [.. Enumerable.Repeat(10, 80)]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        using (var smallest = await admin.PutAsJsonAsync("/api/mcp/settings", new { responseBudgetTokens = 1_000 }))
+            Assert.Equal(HttpStatusCode.OK, smallest.StatusCode);
+        try
+        {
+            var answers = new List<string>();
+            string? cursor = null;
+            using (new MatchBudgetForTest(TimeSpan.FromMilliseconds(801), Step))
+                for (int i = 0; i < 10; i++)
+                {
+                    var (text, error) = await McpTraceTesting.Call(client, "traces_search", cursor is null
+                        ? Around(top, ("filter", Filter), ("limit", 40))
+                        : Around(top, ("filter", Filter), ("limit", 40), ("cursor", cursor)));
+                    Assert.False(error, text);
+                    answers.Add(text);
+                    if ((cursor = AnyCursorOf(text)) is null) break;
+                }
+
+            int shown = Refs(answers[0]).Count;
+            Assert.InRange(shown, 1, 29);
+            Assert.Equal(traces.Take(shown), Refs(answers[0]));
+            Assert.Contains(PartNote + "The regular expressions of this query ran longer than 801 ms in all, over 802 matches", answers[0]);
+            Assert.Contains("\nmore: the answer reached its size budget. call again with the same arguments and cursor=", answers[0]);
+            Assert.Equal(traces[shown], Refs(answers[1])[0]);
+            Assert.Equal(traces, answers.SelectMany(Refs));
+            Assert.EndsWith("\nend of results\n", answers[^1]);
+
+            var statuses = (await McpStoppedFilter.CallsAsync(admin, profileId)).Select(static c => c.GetProperty("status").GetString()).ToList();
+            Assert.Equal(answers.Count, statuses.Count);
+            Assert.Contains("Trimmed", statuses);
+            Assert.Empty(host.Errors.OfAStoppedFilter());
+        }
+        finally
+        {
+            using var back = await admin.PutAsJsonAsync("/api/mcp/settings", new { responseBudgetTokens = 8_000 });
+            Assert.Equal(HttpStatusCode.OK, back.StatusCode);
+        }
     }
 
     /// <summary>

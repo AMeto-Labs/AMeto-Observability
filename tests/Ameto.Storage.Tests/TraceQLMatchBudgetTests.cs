@@ -296,6 +296,12 @@ public sealed class TraceQLMatchBudgetTests
 
         Assert.Equal(true, budget.Evaluate(TraceQLParser.Parse("""{ name = "GET /orders" }"""), Span(4)));
         Assert.Equal(3, budget.MatchesForTest);
+
+        // No span, no predicate: refused before the budget is made current.
+        Assert.Throws<ArgumentNullException>("span", () => budget.Evaluate(filter, null!));
+        Assert.Throws<ArgumentNullException>("predicate", () => budget.Evaluate(null!, Span(5)));
+        Assert.Null(TraceQLMatchBudget.Current);
+        Assert.Equal(3, budget.MatchesForTest);
     }
 
     /// <summary>

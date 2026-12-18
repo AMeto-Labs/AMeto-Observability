@@ -191,6 +191,7 @@ public static class BuiltInTools
           presence     has(UserId)   not has(UserId)   has(@x) (the event carries an exception)
           text         @mt like '%timed out%'   ci_contains(@x.message, 'refused')   startsWith(Path, '/api')
           nested       Request.User.Id = 42   Headers['X-Forwarded-For'] = '10.0.0.1'
+          elements     Items[0].Sku = 'A-1' (the first)   Items[%].Sku = 'A-1' (any item)   not (Items[%].Sku = 'A-1') (no item; Items[%].Sku != 'A-1' is an item with another or none)
           logic        and  or  not  ( )
           built-in     @t  @l  @mt  @service  @tr  @sp  @x.type  @x.message  @x.stack
           functions    has() isDefined() startsWith() contains() endsWith() and their ci_ forms, length(), regexMatch(); no others here
