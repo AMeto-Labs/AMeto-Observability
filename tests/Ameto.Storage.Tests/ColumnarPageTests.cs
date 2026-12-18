@@ -594,6 +594,200 @@ public sealed class ColumnarPageTests
         }
     }
 
+    // ── A property read as a column ──────────────────────────────────────────
+    //
+    // A filter reads what a property holds off the page for all its rows at once and rules rows
+    // out before they are built (PageRowFilter). What the page says of a row must then be what a
+    // reader of the bytes the row comes back as finds there: a value it reports is the value the
+    // name has, and a row it reports as not having the name does not have it. Other promises
+    // nothing, so the first test below also says which rows may NOT be Other.
+
+    private static (PageValueKind[] Kinds, long[] Values) ReadValues(IReadOnlyList<Ev> events, string key, int maxRows = PageBuilder.DefaultMaxRows)
+    {
+        using var builder = new PageBuilder(maxRows);
+        byte[] page = WritePage(builder, events);
+
+        using var reader  = new PageReader();
+        using var scratch = new PooledBytes();
+        reader.Open(page);
+        var kinds  = new PageValueKind[events.Count];
+        var values = new long[events.Count];
+        reader.ReadValues(Encoding.UTF8.GetBytes(key), kinds, values, out int textColumn);
+
+        for (int row = 0; row < events.Count; row++)
+        {
+            // What the name holds for a reader of the event's own bytes: the last of the entries
+            // that have it, decoded as the filter's evaluator decodes it.
+            byte[] props   = events[row].Props;
+            object? held   = null;
+            bool   present = props.Length > 0 && Ameto.Core.Serialization.LogEventSerializer.TryReadProperty(props, key, out held);
+
+            string where = $"row {row}, '{key}', {Convert.ToHexString(props)}";
+            switch (kinds[row])
+            {
+                case PageValueKind.Absent:
+                    Assert.False(present, $"{where}: the page says the name is not there, and it is");
+                    break;
+                case PageValueKind.Nil:
+                    Assert.True(present && held is null, $"{where}: the page says nil");
+                    break;
+                case PageValueKind.False:
+                case PageValueKind.True:
+                    Assert.True(present && held is bool b && b == (kinds[row] == PageValueKind.True), $"{where}: the page says {kinds[row]}");
+                    break;
+                case PageValueKind.Integer:
+                    Assert.True(present && held is long l && l == values[row], $"{where}: the page says the integer {values[row]}");
+                    break;
+                case PageValueKind.Double:
+                    Assert.True(present && held is double d && BitConverter.DoubleToInt64Bits(d) == values[row],
+                                $"{where}: the page says the double {BitConverter.Int64BitsToDouble(values[row]):R}");
+                    break;
+                case PageValueKind.Text:
+                {
+                    Assert.True(textColumn >= 0, $"{where}: a text and no column of text");
+                    Assert.InRange(values[row], 0, reader.TextSlots(textColumn) - 1);
+                    string text = Encoding.UTF8.GetString(reader.Text(textColumn, (int)values[row]));
+                    Assert.True(present && held is string s && s == text, $"{where}: the page says the text '{text}'");
+                    break;
+                }
+                default:
+                    Assert.Equal(PageValueKind.Other, kinds[row]);
+                    break;
+            }
+        }
+
+        // Reading a column moves nothing a row is built from: every row still comes back as it was.
+        for (int row = events.Count - 1; row >= 0; row--) AssertRow(reader, scratch, events, row);
+        reader.ReadValues(Encoding.UTF8.GetBytes(key), kinds, values, out _);
+        for (int row = 0; row < events.Count; row++) AssertRow(reader, scratch, events, row);
+        return (kinds, values);
+    }
+
+    [Fact]
+    public void A_propertys_values_are_read_off_its_columns_for_every_row()
+    {
+        // One row of each thing a property can be, sixty times over, so that every kind sits at
+        // every place in its column.
+        var events = new List<Ev>();
+        var expect = new List<(PageValueKind Kind, long Value)>();
+        void Row(byte[] props, PageValueKind kind, long value = 0)
+        {
+            events.Add(Event(events.Count, props));
+            expect.Add((kind, value));
+        }
+
+        for (int i = 0; i < 60; i++)
+        {
+            int n = i;
+            Row(Pack(w => { w.Map(2); w.Str("Path"); w.Str("/a"); w.Str("Elapsed"); w.Int(n * 7 - 100); }), PageValueKind.Integer, n * 7 - 100);
+            Row(Pack(w => { w.Map(2); w.Str("Elapsed"); w.Double(n + 0.25); w.Str("Path"); w.Str("/b"); }),
+                PageValueKind.Double, BitConverter.DoubleToInt64Bits(n + 0.25));
+            Row(Pack(w => { w.Map(1); w.Str("Path"); w.Str("/c"); }), PageValueKind.Absent);
+            Row([], PageValueKind.Absent);
+            Row(Pack(w => w.Map(0)), PageValueKind.Absent);
+            // The name one level down is another property.
+            Row(Pack(w => { w.Map(1); w.Str("Order"); w.Map(1); w.Str("Elapsed"); w.Int(n); }), PageValueKind.Absent);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Str("ms" + n % 7); }), PageValueKind.Text);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Bool(n % 2 == 0); }), n % 2 == 0 ? PageValueKind.True : PageValueKind.False);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Nil(); }), PageValueKind.Nil);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Array(2); w.Int(n); w.Int(5000); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Map(1); w.Str("ms"); w.Int(n); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Float(n + 0.5f); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.UInt(ulong.MaxValue - (ulong)n); }), PageValueKind.Other);
+            // The name twice, as two numbers, as a number beside text and as the same text twice:
+            // the last one wins for a reader of the bytes, and the page does not say which that is.
+            Row(Pack(w => { w.Map(2); w.Str("Elapsed"); w.Int(n); w.Str("Elapsed"); w.Int(n + 1); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(2); w.Str("Elapsed"); w.Int(n); w.Str("Elapsed"); w.Double(0.5); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(2); w.Str("Elapsed"); w.Int(n); w.Str("Elapsed"); w.Str("x"); }), PageValueKind.Other);
+            Row(Pack(w => { w.Map(2); w.Str("Elapsed"); w.Str("x"); w.Str("Elapsed"); w.Str("x"); }), PageValueKind.Other);
+            // The integer 5 in five bytes: kept as the bytes it came in.
+            Row(Pack(w => { w.Map(1); w.Str("Elapsed"); w.Raw(0xd2, 0, 0, 0, 5); }), PageValueKind.Other);
+            // Properties the page keeps whole.
+            Row(Pack(w => { w.Map(1); w.Int(7); w.Int(n); }), PageValueKind.Other);
+        }
+
+        var (kinds, values) = ReadValues(events, "Elapsed");
+        for (int row = 0; row < events.Count; row++)
+        {
+            Assert.True(expect[row].Kind == kinds[row], $"row {row}: {kinds[row]} where {expect[row].Kind} belongs");
+            if (kinds[row] is PageValueKind.Integer or PageValueKind.Double) Assert.Equal(expect[row].Value, values[row]);
+        }
+
+        // A name no row has: absent everywhere but in the rows the page keeps whole, the last of
+        // each round above, which it cannot speak for.
+        const int perRound = 19;
+        Assert.Equal(60 * perRound, events.Count);
+        var (none, _) = ReadValues(events, "Missing");
+        for (int row = 0; row < events.Count; row++)
+            Assert.True(none[row] == (row % perRound == perRound - 1 ? PageValueKind.Other : PageValueKind.Absent), $"row {row}: {none[row]}");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void What_a_column_says_of_a_property_is_what_a_reader_of_the_event_finds(int seed)
+    {
+        var rng    = new Random(seed);
+        var events = new List<Ev>();
+        string[] keys = ["Path", "Elapsed", "Status", "User", "Order", "Id", "Total", "Tags", "x", "y", ""];
+
+        for (int i = 0; i < 3000; i++)
+        {
+            var o = new List<byte>();
+            int entries = rng.Next(0, 9);
+            WriteMapHeader(rng, o, entries);
+            for (int e = 0; e < entries; e++)
+            {
+                // A key spelled the long way makes the page keep the whole event as its bytes, which
+                // it then says nothing about. One key in ten is, so that most rows are pulled apart;
+                // and half the values are numbers in their shortest spelling, so that the columns
+                // asked about hold numbers.
+                string name = rng.Next(20) == 0 ? "k" + rng.Next(200) : keys[rng.Next(keys.Length)];
+                if (rng.Next(10) == 0) WriteString(rng, o, name);
+                else
+                {
+                    byte[] utf8 = Encoding.UTF8.GetBytes(name);
+                    o.Add((byte)(0xa0 | utf8.Length));
+                    o.AddRange(utf8);
+                }
+                if (rng.Next(2) == 0) WriteValue(rng, o, depth: 0);
+                else if (rng.Next(2) == 0)
+                {
+                    var buffer = new ArrayBufferWriter<byte>();
+                    var w = new MessagePackWriter(buffer);
+                    w.Write(rng.Next(4) == 0 ? rng.NextInt64() - rng.NextInt64() : rng.Next(-300, 70_000));
+                    w.Flush();
+                    o.AddRange(buffer.WrittenSpan);
+                }
+                else
+                {
+                    Span<byte> wide = stackalloc byte[8];
+                    BinaryPrimitives.WriteDoubleBigEndian(wide, rng.Next(3) == 0 ? double.NaN : Math.Round(rng.NextDouble() * 5000, 1));
+                    o.Add(0xcb);
+                    o.AddRange(wide);
+                }
+            }
+            if (rng.Next(200) == 0) o.Add((byte)rng.Next(256));
+            byte[] props = o.ToArray();
+            if (rng.Next(300) == 0 && props.Length > 1) props = props[..^1];
+            events.Add(Event(i, props, template: "T" + rng.Next(6)));
+        }
+
+        var met = new int[8];
+        foreach (string key in keys.Concat(["k7", "n1", "Elapse", "Elapsed2"]))
+        {
+            var (kinds, _) = ReadValues(events, key, maxRows: 4096);
+            foreach (var kind in kinds) met[(int)kind]++;
+        }
+        // The premise: the columns did answer, with every kind of value and not for a handful of rows.
+        Assert.True(met[(int)PageValueKind.Integer] + met[(int)PageValueKind.Double] > 1500,
+                    $"only {met[(int)PageValueKind.Integer]} integers and {met[(int)PageValueKind.Double]} doubles were read");
+        foreach (var kind in Enum.GetValues<PageValueKind>())
+            Assert.True(met[(int)kind] > 0, $"no row was reported as {kind}");
+    }
+
     // ── Damage ───────────────────────────────────────────────────────────────
 
     [Fact]

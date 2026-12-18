@@ -427,8 +427,24 @@ public sealed partial class SegmentReader : ISegmentReader
         return next == blockCount;
     }
 
+    public IAsyncEnumerable<LogEvent> ReadEventsAsync(
+        uint[]? candidateOffsets,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        bool reversed = false,
+        CancellationToken ct = default)
+        => ReadEventsAsync(candidateOffsets, rowFilter: null, from, to, reversed, ct);
+
+    /// <summary>
+    /// <see cref="ReadEventsAsync(uint[], DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// with a filter's reading of each page put before the building of its rows: a row
+    /// <paramref name="rowFilter"/> rules out is not built. The filter is asked about the pages of a
+    /// v8 file; the blocks of an older one are read as they always were, so the caller still puts
+    /// every row it is handed to the filter itself.
+    /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadEventsAsync(
         uint[]? candidateOffsets,
+        PageRowFilter? rowFilter,
         DateTimeOffset? from,
         DateTimeOffset? to,
         bool reversed = false,
@@ -454,7 +470,7 @@ public sealed partial class SegmentReader : ISegmentReader
                 int idx = reversed ? blockCount - 1 - bi : bi;
                 ct.ThrowIfCancellationRequested();
 
-                if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session) is not { } events) continue;
+                if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session, rowFilter) is not { } events) continue;
                 foreach (var evt in events)
                 {
                     long ts = evt.Timestamp.UtcTicks;
@@ -496,8 +512,23 @@ public sealed partial class SegmentReader : ISegmentReader
     /// which has no ordinals to resolve them by, reads a named group whole, and the caller's own
     /// per-row checks decide, as they always do.</para>
     /// </summary>
+    public IAsyncEnumerable<LogEvent> ReadGroupsAsync(
+        ISegmentGroupPlan plan,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        bool reversed = false,
+        CancellationToken ct = default)
+        => ReadGroupsAsync(plan, rowFilter: null, from, to, reversed, ct);
+
+    /// <summary>
+    /// <see cref="ReadGroupsAsync(ISegmentGroupPlan, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// with <paramref name="rowFilter"/> asked about each page that is read, as
+    /// <see cref="ReadEventsAsync(uint[], PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// asks it: of the rows the plan leaves, those the filter rules out are not built.
+    /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadGroupsAsync(
         ISegmentGroupPlan plan,
+        PageRowFilter? rowFilter,
         DateTimeOffset? from,
         DateTimeOffset? to,
         bool reversed = false,
@@ -540,7 +571,7 @@ public sealed partial class SegmentReader : ISegmentReader
                     int idx = reversed ? firstBlock + blocks - 1 - bi : firstBlock + bi;
                     ct.ThrowIfCancellationRequested();
 
-                    if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session) is not { } events) continue;
+                    if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session, rowFilter) is not { } events) continue;
                     foreach (var evt in events)
                     {
                         long ts = evt.Timestamp.UtcTicks;
@@ -597,10 +628,11 @@ public sealed partial class SegmentReader : ISegmentReader
     /// </summary>
     private IEnumerable<LogEvent>? BlockEvents(
         int idx, ReadOnlyMemory<uint>? cands, long fromTicks, long toTicks, bool reversed, BlockStringDedup dedup,
-        PageSession? session)
+        PageSession? session, PageRowFilter? rowFilter)
     {
         if (SkipByWindow(idx, fromTicks, toTicks)) return null;
-        if (cands is not { } named) return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, null, 0, fromTicks, toTicks);
+        if (cands is not { } named)
+            return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, null, 0, fromTicks, toTicks, rowFilter);
 
         uint first    = _blockOrdinals![idx];
         uint next     = idx + 1 < _blocks.Length ? _blockOrdinals[idx + 1] : Info.EventCount;
@@ -611,7 +643,7 @@ public sealed partial class SegmentReader : ISegmentReader
 
         // The block's own candidates, and none of the rest of the list.
         return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, named.Slice(candStart, candEnd - candStart), first,
-                         fromTicks, toTicks);
+                         fromTicks, toTicks, rowFilter);
     }
 
     /// <summary>
@@ -903,7 +935,7 @@ public sealed partial class SegmentReader : ISegmentReader
     private IEnumerable<LogEvent> ReadBlock(
         long blockOffset, bool reversed, BlockStringDedup? dedup, PageSession? session,
         ReadOnlyMemory<uint>? cands = null, uint firstOrdinal = 0,
-        long fromTicks = long.MinValue, long toTicks = long.MaxValue)
+        long fromTicks = long.MinValue, long toTicks = long.MaxValue, PageRowFilter? rowFilter = null)
     {
         if (_paged)
         {
@@ -912,10 +944,15 @@ public sealed partial class SegmentReader : ISegmentReader
             // a hundred or two, so building all of them for a caller that wants the newest fifty
             // would cost a page of events for every page of results; and the timestamp column
             // says which rows a window wants before any other column is unpacked.
+            //
+            // A filter that can read the page's columns goes first of all: the rows it rules out
+            // are skipped like the rows outside the window, at the cost of the columns it asked
+            // for and of nothing else.
             int rows  = OpenPage(blockOffset, session!);
             int built = 0;
             try
             {
+                ulong[]? left = rowFilter is null ? null : NarrowPage(blockOffset, session!, rowFilter, rows);
                 int count = cands is { } listed ? listed.Length : rows;
                 int last  = -1;
                 for (int k = 0; k < count; k++)
@@ -929,6 +966,7 @@ public sealed partial class SegmentReader : ISegmentReader
                         if (ordinal >= (uint)rows || (int)ordinal == last) continue;
                         row = last = (int)ordinal;
                     }
+                    if (left is not null && (left[row >> 6] & (1UL << (row & 63))) == 0) continue;
 
                     if (PageRow(blockOffset, session!, row, dedup, fromTicks, toTicks) is not { } ev) continue;
                     built++;
@@ -1522,6 +1560,13 @@ public sealed partial class SegmentReader : ISegmentReader
     /// so nothing but this count tells them apart.
     /// </summary>
     internal static long RowsMaterialised;
+
+    /// <summary>
+    /// Rows a <see cref="PageRowFilter"/> ruled out of the pages an event read opened, by any reader
+    /// in this process. The same kind of DIAGNOSTIC as <see cref="RowsMaterialised"/>, which it is
+    /// the other half of: a row counted here was not built.
+    /// </summary>
+    internal static long RowsRuledOut;
 
     /// <summary>
     /// Process-wide count of successful <see cref="Open"/> calls, in the same spirit and with

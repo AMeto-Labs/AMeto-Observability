@@ -61,6 +61,29 @@ public sealed partial class SegmentReader
     }
 
     /// <summary>
+    /// Asks <paramref name="filter"/> which of the open page's rows cannot match, and returns the
+    /// rows it left: one bit a row, in the session's own words.
+    /// </summary>
+    private ulong[] NarrowPage(long blockOffset, PageSession session, PageRowFilter filter, int rows)
+    {
+        ulong[] left = session.RowBits(rows);
+        var words = left.AsSpan(0, (rows + 63) >> 6);
+        try
+        {
+            filter.Narrow(session.Columns, words);
+        }
+        catch (InvalidDataException e)
+        {
+            throw DamagedPage(blockOffset, e);
+        }
+
+        int kept = 0;
+        for (int i = 0; i < words.Length; i++) kept += System.Numerics.BitOperations.PopCount(words[i]);
+        Interlocked.Add(ref RowsRuledOut, rows - kept);
+        return left;
+    }
+
+    /// <summary>
     /// Row <paramref name="i"/> of the open page as a <see cref="LogEvent"/>, or null when its
     /// timestamp is outside the window — which the timestamp column alone decides, so a row that
     /// is not wanted costs one comparison and none of the other columns.

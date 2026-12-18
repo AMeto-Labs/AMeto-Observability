@@ -524,9 +524,12 @@ public static class FilterEvaluator
     /// compile time (see <see cref="TimeCompareNode"/>), replacing a per-event ISO render
     /// plus ordinal string compare.
     /// </summary>
-    private static bool EvalTimeCompare(TimeCompareNode node, LogEvent ev)
+    private static bool EvalTimeCompare(TimeCompareNode node, LogEvent ev) => TimeHolds(node, ev.Timestamp.UtcTicks);
+
+    /// <summary>The verdict of an <c>@t</c> comparison for an event stamped <paramref name="utcTicks"/> — for a reader that has the tick and no event.</summary>
+    internal static bool TimeHolds(TimeCompareNode node, long utcTicks)
     {
-        long a = ev.Timestamp.UtcTicks, b = node.Ticks;
+        long a = utcTicks, b = node.Ticks;
         return node.Op switch
         {
             CompareOp.Eq => a == b,
@@ -545,11 +548,20 @@ public static class FilterEvaluator
     /// string path answered as "not equal" — so <c>=</c> needs presence and <c>!=</c> is its
     /// exact negation.
     /// </summary>
-    private static bool EvalTraceIdCompare(TraceIdCompareNode node, LogEvent ev)
+    private static bool EvalTraceIdCompare(TraceIdCompareNode node, LogEvent ev) =>
+        node.IsSpan ? SpanIdHolds(node, ev.SpanId) : TraceIdHolds(node, ev.TraceIdHi, ev.TraceIdLo);
+
+    /// <summary>The verdict of an <c>@tr</c> comparison for an event with this trace id (zeros when it has none).</summary>
+    internal static bool TraceIdHolds(TraceIdCompareNode node, ulong hi, ulong lo)
     {
-        bool eq = node.IsSpan
-            ? ev.SpanId != 0 && ev.SpanId == node.Lo
-            : (ev.TraceIdHi | ev.TraceIdLo) != 0 && ev.TraceIdHi == node.Hi && ev.TraceIdLo == node.Lo;
+        bool eq = (hi | lo) != 0 && hi == node.Hi && lo == node.Lo;
+        return node.Op == CompareOp.Eq ? eq : !eq;
+    }
+
+    /// <summary>The verdict of an <c>@sp</c> comparison for an event with this span id (0 when it has none).</summary>
+    internal static bool SpanIdHolds(TraceIdCompareNode node, ulong spanId)
+    {
+        bool eq = spanId != 0 && spanId == node.Lo;
         return node.Op == CompareOp.Eq ? eq : !eq;
     }
 
@@ -581,19 +593,15 @@ public static class FilterEvaluator
         // double — and the comparison is the one the general road makes of the same value
         // (IndexValueForms.CompareInteger / CompareDouble are what CompareNumber dispatches to),
         // so an id past 2^53 is compared exactly here too, with no box and no second walk.
-        if (node.RightProperty is null
-            && node.Value is { } literal && IsNumeric(literal)
-            && !BuiltinFields.TryResolve(node.Property, out _)
-            && CanProbeUserValue(ev, node.Property))
+        if (ComparesANumber(node, out object? literal) && CanProbeUserValue(ev, node.Property))
         {
             if (Ameto.Core.Serialization.LogEventSerializer.TryReadPropertyNumber(
                     ev.RawProperties, node.Property, out double number, out Int128 integer, out bool isInteger, out bool present))
-                return Holds(isInteger ? IndexValueForms.CompareInteger(integer, literal)
-                                       : IndexValueForms.CompareDouble(number, literal), node.Op);
+                return isInteger ? IntegerHolds(integer, literal, node.Op) : DoubleHolds(number, literal, node.Op);
 
             // Absent is not "false": Compare(null, <a literal>, op) answers true for Ne and
             // false for everything else, and that is the answer the scan has always given.
-            if (!present) return node.Op is CompareOp.Ne;
+            if (!present) return AbsentHolds(node.Op);
         }
 
         // Inline MatchAny: avoids closure/delegate allocation on every event
@@ -611,6 +619,83 @@ public static class FilterEvaluator
         }
         return CompareProperty(actual, right, node.Op, twoProperties);
     }
+
+    // ── One value ───────────────────────────────────────────────────────────
+    //
+    // The predicates over ONE property — a comparison with a literal, in, like, startsWith,
+    // contains, endsWith, has — read the property and judge what it holds. HoldsFor is that
+    // judgement for a property that holds one value and not a list of them: what each Eval…
+    // above answers once GetValue has handed it <paramref name="value"/>. A reader that knows what
+    // a property holds without an event in hand (a page's column: ValueTest) answers by it.
+
+    /// <summary>Whether <paramref name="node"/> is a predicate <see cref="HoldsFor"/> answers, and the property it reads.</summary>
+    internal static bool IsValueTest(FilterNode node, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? property)
+    {
+        property = node switch
+        {
+            CompareNode { RightProperty: null } cmp => cmp.Property,
+            InNode inNode                           => inNode.Property,
+            LikeNode like                           => like.Property,
+            StartsWithNode sw                       => sw.Property,
+            ContainsNode ct                         => ct.Property,
+            EndsWithNode ew                         => ew.Property,
+            HasNode has                             => has.Property,
+            IsDefinedNode def                       => def.Property,
+            _                                       => null,
+        };
+        return property is not null;
+    }
+
+    /// <summary>
+    /// What <paramref name="test"/> (<see cref="IsValueTest"/>) answers for an event whose property
+    /// reads as <paramref name="value"/>: null for a property that is not there or is nil, else a
+    /// string, a bool or a number. Not for a list or a map — a list matches by any of its elements,
+    /// and that is the caller's loop.
+    /// </summary>
+    internal static bool HoldsFor(FilterNode test, object? value) => test switch
+    {
+        CompareNode cmp   => CompareProperty(value, cmp.Value, cmp.Op),
+        InNode inNode     => InValues(value, inNode.Values),
+        LikeNode like     => LikeAgainst(value, like),
+        StartsWithNode sw => StartsWithAgainst(value, sw, sw.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
+        ContainsNode ct   => ContainsAgainst(value, ct, ct.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
+        EndsWithNode ew   => EndsWithAgainst(value, ew, ew.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
+        HasNode or IsDefinedNode => value is not null,
+        _                 => throw new ArgumentException($"{test.GetType().Name} is not a predicate over one value.", nameof(test)),
+    };
+
+    // ── The numeric road, for a reader that has the number already ────────────
+    //
+    // A page of a segment keeps a property's numbers side by side, and a filter that reads them
+    // there (PageFilter) rules rows out before they are built. It may do that only by the
+    // comparison EvalCompare makes, so that comparison is these four members, and EvalCompare's
+    // unboxed road is written in them: there is no second definition to drift.
+
+    /// <summary>
+    /// Whether <paramref name="node"/> compares a plain top-level property with a numeric literal:
+    /// the comparison <see cref="EvalCompare"/> answers by <see cref="IntegerHolds"/>,
+    /// <see cref="DoubleHolds"/> and <see cref="AbsentHolds"/> for an event whose property is an
+    /// integer, a float or not there. For any other value of the property it says nothing.
+    /// </summary>
+    internal static bool ComparesANumber(CompareNode node, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? literal)
+    {
+        literal = node.Value;
+        return node.RightProperty is null
+            && literal is not null && IsNumeric(literal)
+            && !BuiltinFields.TryResolve(node.Property, out _)
+            && node.Property.IndexOf(PropertyPath.Separator) < 0;
+    }
+
+    /// <summary>The verdict for a property that holds the integer <paramref name="value"/>.</summary>
+    internal static bool IntegerHolds(Int128 value, object literal, CompareOp op)
+        => Holds(IndexValueForms.CompareInteger(value, literal), op);
+
+    /// <summary>The verdict for a property that holds the float <paramref name="value"/>.</summary>
+    internal static bool DoubleHolds(double value, object literal, CompareOp op)
+        => Holds(IndexValueForms.CompareDouble(value, literal), op);
+
+    /// <summary>The verdict for an event that does not have the property: <c>!=</c> holds, and nothing else.</summary>
+    internal static bool AbsentHolds(CompareOp op) => op is CompareOp.Ne;
 
     /// <summary>
     /// Applies <paramref name="predicate"/> to <paramref name="value"/>.
@@ -681,7 +766,7 @@ public static class FilterEvaluator
         return a.Equals(b);
     }
 
-    private static bool IsNumeric(object o) =>
+    internal static bool IsNumeric(object o) =>
         o is byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal;
 
     /// <summary>How the numeric tail of <see cref="Compare(object?, object?, CompareOp, NumberRule)"/> compares.</summary>
@@ -765,31 +850,7 @@ public static class FilterEvaluator
             // No ToString() when the right side is already a string — which it is for every
             // literal a filter carries, and this runs per candidate event. A number reads as
             // its invariant text, the same on every host: `Code = 2.5` is "2.5", never "2,5".
-            string rs = right as string ?? Text(right) ?? string.Empty;
-
-            // EQUALITY IS NOT AN ORDERING QUESTION. `@l = 'Error'` — the commonest predicate
-            // in the product — went through string.Compare, which walks both strings to work
-            // out WHICH is greater; Equals checks the lengths first and gives up on the
-            // overwhelming majority of non-matches without reading a character, and compares
-            // the rest vectorised. The answer is the same by construction: over the SAME
-            // comparison type, string.Compare(a, b, cmp) == 0 is the definition of
-            // string.Equals(a, b, cmp). That comparison type is OrdinalIgnoreCase here, not a
-            // culture-aware one, so there is no linguistic collation being dropped either.
-            if (op is CompareOp.Eq or CompareOp.Ne)
-            {
-                bool eq = string.Equals(ls, rs, StringComparison.OrdinalIgnoreCase);
-                return op is CompareOp.Eq ? eq : !eq;
-            }
-
-            int cmp = string.Compare(ls, rs, StringComparison.OrdinalIgnoreCase);
-            return op switch
-            {
-                CompareOp.Lt => cmp <  0,
-                CompareOp.Le => cmp <= 0,
-                CompareOp.Gt => cmp >  0,
-                CompareOp.Ge => cmp >= 0,
-                _            => false,
-            };
+            return TextHolds(ls, LiteralText(right), op);
         }
 
         // Numeric comparison: a property's exactly, in its own terms or against another property's
@@ -799,6 +860,46 @@ public static class FilterEvaluator
             NumberRule.AgainstValue    => Holds(IndexValueForms.CompareNumber(left, right), op),
             NumberRule.AgainstProperty => Holds(IndexValueForms.CompareProperties(left, right), op),
             _                          => CompareNumbers(ToDouble(left), ToDouble(right), op),
+        };
+    }
+
+    /// <summary>
+    /// The text a value is compared as when the other side of the comparison is a string: itself,
+    /// or what <see cref="Text"/> reads it as.
+    /// </summary>
+    internal static string LiteralText(object? right) => right as string ?? Text(right) ?? string.Empty;
+
+    /// <summary>
+    /// A STRING compared with <paramref name="rs"/>, the text of the other side
+    /// (<see cref="LiteralText"/>): without regard to case, by the ordinal order of the characters.
+    /// The one comparison of text there is — <see cref="Compare(object?, object?, CompareOp, NumberRule)"/>
+    /// makes it for a string it holds, and a reader that has the characters and no string
+    /// (<see cref="ValueTest"/>) makes it here.
+    /// </summary>
+    internal static bool TextHolds(ReadOnlySpan<char> ls, string rs, CompareOp op)
+    {
+        // EQUALITY IS NOT AN ORDERING QUESTION. `@l = 'Error'` — the commonest predicate
+        // in the product — went through string.Compare, which walks both strings to work
+        // out WHICH is greater; Equals checks the lengths first and gives up on the
+        // overwhelming majority of non-matches without reading a character, and compares
+        // the rest vectorised. The answer is the same by construction: over the SAME
+        // comparison type, Compare(a, b, cmp) == 0 is the definition of Equals(a, b, cmp).
+        // That comparison type is OrdinalIgnoreCase here, not a culture-aware one, so there
+        // is no linguistic collation being dropped either.
+        if (op is CompareOp.Eq or CompareOp.Ne)
+        {
+            bool eq = ls.Equals(rs, StringComparison.OrdinalIgnoreCase);
+            return op is CompareOp.Eq ? eq : !eq;
+        }
+
+        int cmp = ls.CompareTo(rs, StringComparison.OrdinalIgnoreCase);
+        return op switch
+        {
+            CompareOp.Lt => cmp <  0,
+            CompareOp.Le => cmp <= 0,
+            CompareOp.Gt => cmp >  0,
+            CompareOp.Ge => cmp >= 0,
+            _            => false,
         };
     }
 
@@ -1525,23 +1626,25 @@ public static class FilterEvaluator
 
     private static bool MatchesInValues(object? element, object?[] values)
     {
-        string elemStr = Text(element) ?? string.Empty;
+        ReadOnlySpan<char> elemStr = Text(element) ?? string.Empty;
         foreach (var item in values)
-        {
-            // Avoid ToString() boxing for the common case where item is already a string
-            string itemStr = item is string si ? si : Text(item) ?? string.Empty;
-            if (string.Equals(elemStr, itemStr, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
+            if (InItemHolds(elemStr, InItemText(item))) return true;
         return false;
     }
+
+    /// <summary>The text an item of an <c>in</c> list is matched as. A string is itself, so the common list costs nothing.</summary>
+    internal static string InItemText(object? item) => item is string si ? si : Text(item) ?? string.Empty;
+
+    /// <summary>Whether a value that reads as <paramref name="text"/> is the list's item <paramref name="itemText"/> (<see cref="InItemText"/>).</summary>
+    internal static bool InItemHolds(ReadOnlySpan<char> text, string itemText) =>
+        text.Equals(itemText, StringComparison.OrdinalIgnoreCase);
 
     // ── LIKE pattern matching ─────────────────────────────────────────────────
     // Supports % (any sequence) and _ (single char), case-insensitive.
 
     // Fast path: pattern already lowercased + flags pre-computed in LikeNode constructor.
     // Avoids two ToLowerInvariant() + two Contains() calls per event.
-    private static bool LikeMatchFast(ReadOnlySpan<char> text, LikeNode node)
+    internal static bool LikeMatchFast(ReadOnlySpan<char> text, LikeNode node)
     {
         if (node.IsMatchAll) return true;
 

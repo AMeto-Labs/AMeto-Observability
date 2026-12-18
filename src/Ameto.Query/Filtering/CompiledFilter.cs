@@ -30,6 +30,7 @@ public sealed class CompiledFilter : IPreparedFilter
     private readonly object? _hintValue;
 
     private readonly HeaderPredicate? _headerPredicate;
+    private readonly PageFilter? _pageFilter;
 
     // How deep an index this filter's hints may rely on (see ForIndexDepth), and the one
     // shallower copy of it a server asks for, made on first use.
@@ -49,6 +50,7 @@ public sealed class CompiledFilter : IPreparedFilter
         _invertedHints = BuildInvertedHints(root, _indexDepth);
         _hasHint       = TryExtract(root, _indexDepth, out _hintProperty, out _hintValue);
         _headerPredicate = Filtering.HeaderPredicate.TryBuild(root);
+        _pageFilter      = PageFilter.TryBuild(root);
 
         long? min = null, max = null;
         CollectTimeBounds(root, ref min, ref max);
@@ -69,6 +71,7 @@ public sealed class CompiledFilter : IPreparedFilter
         _invertedHints = BuildInvertedHints(_root, indexDepth);
         _hasHint       = TryExtract(_root, indexDepth, out _hintProperty, out _hintValue);
         _headerPredicate  = source._headerPredicate;
+        _pageFilter       = source._pageFilter;
         MinTimestampTicks = source.MinTimestampTicks;
         MaxTimestampTicks = source.MaxTimestampTicks;
     }
@@ -140,6 +143,16 @@ public sealed class CompiledFilter : IPreparedFilter
     /// is not the spelling the evaluator compares against).
     /// </summary>
     public HashSet<LogLevel>? DerivedLevels => _headerPredicate?.DerivedLevels;
+
+    // ── Column pushdown ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The part of this filter a cold segment's pages can answer from their columns, before a row
+    /// is built, or null when there is none. Like <see cref="HeaderPredicate"/> it only ever says
+    /// "cannot match": every row it leaves is still put to <see cref="Matches"/>. The type of the
+    /// same name says what it answers for.
+    /// </summary>
+    internal PageFilter? PageFilter => _pageFilter;
 
     // ── @t bounds ─────────────────────────────────────────────────────────────
 

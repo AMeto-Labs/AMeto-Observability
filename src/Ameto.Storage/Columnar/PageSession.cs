@@ -53,9 +53,32 @@ internal sealed class PageSession
     public readonly MappedBytes Mapped  = new();
     public readonly PooledBytes Scratch = new(0);
 
-    private byte[] _stored = [];
+    /// <summary>The open page as a filter may read it, before its rows are built.</summary>
+    public readonly PageColumns Columns;
 
-    private PageSession() { }
+    private byte[]  _stored  = [];
+    private ulong[] _rowBits = [];
+
+    private PageSession() => Columns = new PageColumns(Page);
+
+    /// <summary>
+    /// One bit for each of <paramref name="rows"/> rows, all set, and zero past the last row: what
+    /// a <see cref="PageRowFilter"/> clears from. Whole words, <c>(rows + 63) / 64</c> of them.
+    /// </summary>
+    public ulong[] RowBits(int rows)
+    {
+        int words = (rows + 63) >> 6;
+        if (_rowBits.Length < words)
+        {
+            ulong[] grown = ArrayPool<ulong>.Shared.Rent(words);
+            if (_rowBits.Length > 0) ArrayPool<ulong>.Shared.Return(_rowBits);
+            _rowBits = grown;
+        }
+        var bits = _rowBits.AsSpan(0, words);
+        bits.Fill(ulong.MaxValue);
+        if ((rows & 63) != 0) bits[words - 1] = (1UL << (rows & 63)) - 1;
+        return _rowBits;
+    }
 
     /// <summary>
     /// Room for one page as the file stores it. A read that hands its rows out one at a time keeps
@@ -86,6 +109,12 @@ internal sealed class PageSession
     {
         session.Page.Release();
         session.Scratch.Dispose();      // gives the array back; the buffer grows again on its next use
+        session.Columns.Release();
+        if (session._rowBits.Length > 0)
+        {
+            ArrayPool<ulong>.Shared.Return(session._rowBits);
+            session._rowBits = [];
+        }
         if (session._stored.Length > 0)
         {
             ArrayPool<byte>.Shared.Return(session._stored);

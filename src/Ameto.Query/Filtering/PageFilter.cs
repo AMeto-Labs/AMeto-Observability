@@ -1,0 +1,549 @@
+using System.Buffers;
+using System.Numerics;
+using System.Text;
+using System.Text.Unicode;
+using Ameto.Core;
+using Ameto.Storage;
+
+namespace Ameto.Query.Filtering;
+
+/// <summary>
+/// The part of a filter a page of a cold segment can answer from its columns
+/// (<see cref="PageRowFilter"/>): a row it rules out is never built.
+///
+/// <para>The filter's tree is kept as it is — and, or, not — and every leaf answers for each row
+/// of the page one of three things: it holds, it does not, or the columns do not say. A leaf that
+/// reads one property (<see cref="ValueTest"/>) answers for the rows whose property is one value
+/// the page hands out — nothing, a bool, a number, a text — and leaves the others: a list, which
+/// matches by any element; a name the event has twice; an event the page keeps whole. A leaf on
+/// the level, the service, the message template, the timestamp or a trace id answers for every
+/// row. Any other leaf — free text, a function, an exception's field — answers for none. The
+/// three answers combine as three-valued logic does, so a <c>not</c> is exact where its operand
+/// is, and an <c>or</c> rules a row out only where both sides do.</para>
+///
+/// <para>Every answer given is the evaluator's own (see <see cref="ValueTest"/> and the
+/// <c>…Holds</c> members of <see cref="FilterEvaluator"/>), given of the value the row is built
+/// with (<see cref="PageColumns.ReadProperty"/>), so a row ruled out here is a row
+/// <see cref="CompiledFilter.Matches"/> would have turned down. A row left standing is built and
+/// put to it as before: nothing here is trusted as a match.</para>
+/// </summary>
+internal sealed class PageFilter : PageRowFilter
+{
+    private readonly Node _root;
+
+    private PageFilter(Node root) => _root = root;
+
+    /// <summary>Null when the columns can rule out no row of this filter's.</summary>
+    public static PageFilter? TryBuild(FilterNode root)
+    {
+        // Only "does not hold" is asked of the root, so a part of the tree that can never say it
+        // is not read at all.
+        Node tree = Prune(Build(root), needYes: false, needNo: true);
+        return tree is Unknown ? null : new PageFilter(tree);
+    }
+
+    public override void Narrow(PageColumns page, Span<ulong> rows)
+    {
+        int words = rows.Length;
+        ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
+        var scan = new Scan(page, words, arena);
+        try
+        {
+            _root.Judge(ref scan, 0);
+            var no = scan.No(0);
+            for (int i = 0; i < words; i++) rows[i] &= ~no[i];
+        }
+        finally
+        {
+            scan.Release();
+            ArrayPool<ulong>.Shared.Return(arena);
+        }
+    }
+
+    // ── One walk of the tree over one page ─────────────────────────────────
+
+    /// <summary>
+    /// What a walk works in: for every level of the tree two sets of rows, one bit a row — the
+    /// rows a node says hold and the rows it says do not — and the scratch a leaf judges text in.
+    /// All of it rented for the walk; the filter itself keeps nothing.
+    /// </summary>
+    private ref struct Scan
+    {
+        public readonly PageColumns Page;
+        public readonly int Rows, Words;
+
+        private readonly ulong[] _arena;
+        private char[]? _chars;
+        private byte[]? _slots;
+
+        public Scan(PageColumns page, int words, ulong[] arena)
+        {
+            Page   = page;
+            Rows   = page.RowCount;
+            Words  = words;
+            _arena = arena;
+            if ((long)words * 64 < Rows) throw new ArgumentException("Fewer bits than the page has rows.", nameof(words));
+        }
+
+        public readonly Span<ulong> Yes(int depth) => _arena.AsSpan(2 * depth * Words, Words);
+        public readonly Span<ulong> No(int depth)  => _arena.AsSpan((2 * depth + 1) * Words, Words);
+
+        /// <summary>
+        /// The characters of a text of the page: what a reader of the event gets for these bytes,
+        /// a string decoded with U+FFFD where the bytes are not UTF-8. Good until the next call.
+        /// </summary>
+        public ReadOnlySpan<char> Decode(ReadOnlySpan<byte> utf8)
+        {
+            // Never more characters than bytes, whatever the bytes are.
+            if (_chars is null || _chars.Length < utf8.Length)
+            {
+                if (_chars is not null) ArrayPool<char>.Shared.Return(_chars);
+                _chars = null;
+                _chars = ArrayPool<char>.Shared.Rent(Math.Max(utf8.Length, 256));
+            }
+            var status = Utf8.ToUtf16(utf8, _chars, out _, out int written, replaceInvalidSequences: true);
+            if (status != OperationStatus.Done) throw new InvalidOperationException($"A text of {utf8.Length} bytes did not decode: {status}.");
+            return _chars.AsSpan(0, written);
+        }
+
+        /// <summary>One answer for each slot of a column of text, none given yet. Good until the next call.</summary>
+        public Span<byte> SlotAnswers(int slots)
+        {
+            if (_slots is null || _slots.Length < slots)
+            {
+                if (_slots is not null) ArrayPool<byte>.Shared.Return(_slots);
+                _slots = null;
+                _slots = ArrayPool<byte>.Shared.Rent(Math.Max(slots, 64));
+            }
+            var answers = _slots.AsSpan(0, slots);
+            answers.Clear();
+            return answers;
+        }
+
+        public void Release()
+        {
+            if (_chars is not null) ArrayPool<char>.Shared.Return(_chars);
+            if (_slots is not null) ArrayPool<byte>.Shared.Return(_slots);
+            _chars = null;
+            _slots = null;
+        }
+    }
+
+    private const byte NotAsked = 0, HoldsNot = 1, Holds = 2;
+
+    private abstract class Node
+    {
+        /// <summary>Whether the node can say of any row that it holds, and that it does not.</summary>
+        public bool CanYes = true, CanNo = true;
+
+        /// <summary>The levels of <see cref="Scan"/>'s sets a walk of this node needs.</summary>
+        public int Depth = 1;
+
+        /// <summary>
+        /// Writes the rows this node holds for into <c>scan.Yes(depth)</c> and the rows it does
+        /// not hold for into <c>scan.No(depth)</c>. A row in neither is one the columns do not
+        /// answer for; no row is in both, and no bit past the last row is set.
+        /// </summary>
+        public abstract void Judge(ref Scan scan, int depth);
+    }
+
+    /// <summary>A part of the filter the columns say nothing about.</summary>
+    private sealed class Unknown : Node
+    {
+        public static readonly Unknown Instance = new();
+        private Unknown() => CanYes = CanNo = false;
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            scan.Yes(depth).Clear();
+            scan.No(depth).Clear();
+        }
+    }
+
+    private sealed class Both : Node
+    {
+        public readonly Node Left, Right;
+
+        public Both(Node left, Node right)
+        {
+            Left   = left;
+            Right  = right;
+            CanYes = left.CanYes && right.CanYes;
+            CanNo  = left.CanNo || right.CanNo;
+            Depth  = Math.Max(left.Depth, right.Depth + 1);
+        }
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Left.Judge(ref scan, depth);
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+
+            // Every row turned down already: the other side cannot bring one back.
+            if (Count(no) == scan.Rows) return;
+
+            Right.Judge(ref scan, depth + 1);
+            Span<ulong> yes2 = scan.Yes(depth + 1), no2 = scan.No(depth + 1);
+            for (int i = 0; i < yes.Length; i++)
+            {
+                yes[i] &= yes2[i];
+                no[i]  |= no2[i];
+            }
+        }
+    }
+
+    private sealed class Either : Node
+    {
+        public readonly Node Left, Right;
+
+        public Either(Node left, Node right)
+        {
+            Left   = left;
+            Right  = right;
+            CanYes = left.CanYes || right.CanYes;
+            CanNo  = left.CanNo && right.CanNo;
+            Depth  = Math.Max(left.Depth, right.Depth + 1);
+        }
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Left.Judge(ref scan, depth);
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            if (Count(yes) == scan.Rows) return;
+
+            Right.Judge(ref scan, depth + 1);
+            Span<ulong> yes2 = scan.Yes(depth + 1), no2 = scan.No(depth + 1);
+            for (int i = 0; i < yes.Length; i++)
+            {
+                yes[i] |= yes2[i];
+                no[i]  &= no2[i];
+            }
+        }
+    }
+
+    private sealed class Negation : Node
+    {
+        public readonly Node Inner;
+
+        public Negation(Node inner)
+        {
+            Inner  = inner;
+            CanYes = inner.CanNo;
+            CanNo  = inner.CanYes;
+            Depth  = inner.Depth;
+        }
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Inner.Judge(ref scan, depth);
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            for (int i = 0; i < yes.Length; i++) (yes[i], no[i]) = (no[i], yes[i]);
+        }
+    }
+
+    private static int Count(ReadOnlySpan<ulong> rows)
+    {
+        int n = 0;
+        for (int i = 0; i < rows.Length; i++) n += BitOperations.PopCount(rows[i]);
+        return n;
+    }
+
+    // ── Leaves ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A predicate over the level. One answer for each of the six levels and one for every byte
+    /// past them, which all read alike (see <see cref="HeaderPredicate"/>'s note on that bit):
+    /// as a bare keyword no level equals such a byte, and by name every one is "Information".
+    /// </summary>
+    private sealed class LevelLeaf : Node
+    {
+        private const int Levels = 6, PastLevels = Levels;
+        private readonly bool[] _holds = new bool[PastLevels + 1];
+
+        public LevelLeaf(Func<LogLevel, bool> holds)
+        {
+            for (int l = 0; l <= PastLevels; l++) _holds[l] = holds((LogLevel)l);
+        }
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var levels = scan.Page.Levels;
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                int level = levels[r];
+                if ((uint)level > PastLevels) level = PastLevels;
+                if (_holds[level]) yes[r >> 6] |= 1UL << (r & 63);
+                else               no[r >> 6]  |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    private sealed class TimeLeaf(TimeCompareNode node) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var ticks = scan.Page.Timestamps;
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                if (FilterEvaluator.TimeHolds(node, ticks[r])) yes[r >> 6] |= 1UL << (r & 63);
+                else                                            no[r >> 6]  |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    private sealed class TraceLeaf(TraceIdCompareNode node) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var page = scan.Page;
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                bool holds;
+                if (node.IsSpan) holds = FilterEvaluator.SpanIdHolds(node, page.SpanId(r));
+                else
+                {
+                    // An event with no trace id has zeros for one, which is what the row is built with.
+                    page.TryGetTraceId(r, out ulong hi, out ulong lo);
+                    holds = FilterEvaluator.TraceIdHolds(node, hi, lo);
+                }
+                if (holds) yes[r >> 6] |= 1UL << (r & 63);
+                else       no[r >> 6]  |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A predicate over the service or the message template: a text every row has, judged once
+    /// for each text the page holds. A row with no service is built with none (null), not with an
+    /// empty one; a template is always a string.
+    /// </summary>
+    private sealed class HeaderTextLeaf(ValueTest test, bool service) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            PageText text    = service ? scan.Page.Services : scan.Page.Templates;
+            var      answers = scan.SlotAnswers(text.Slots);
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                int slot = text.SlotOf(r);
+                if ((uint)slot >= (uint)answers.Length) throw new InvalidDataException("A page's row names a text its column does not have.");
+
+                byte answer = answers[slot];
+                if (answer == NotAsked)
+                {
+                    var utf8 = text.Utf8(slot);
+                    bool holds = service && utf8.IsEmpty ? test.ForNothing : test.ForText(scan.Decode(utf8));
+                    answers[slot] = answer = holds ? Holds : HoldsNot;
+                }
+                if (answer == Holds) yes[r >> 6] |= 1UL << (r & 63);
+                else                 no[r >> 6]  |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A predicate over a property of the event's map.
+    ///
+    /// <para>A plain name is the key the evaluator probes. A dotted one, <c>http.status</c>, the
+    /// evaluator reads two ways (<see cref="FilterEvaluator.ReadProperty"/>): as a walk into the
+    /// map under its first segment, and failing that as ONE key spelled with the dots, which is
+    /// how every OTLP attribute arrives. The walk finds something only where the first segment
+    /// holds a map or a list, and the page reports such a value as
+    /// <see cref="PageValueKind.Other"/>; so wherever the first segment is anything else — not
+    /// there, nil, a bool, a number, a text — the property is what the dotted key holds, and the
+    /// rows where it is Other are left to the evaluator.</para>
+    /// </summary>
+    private sealed class PropertyLeaf(ValueTest test, byte[] key, byte[]? firstSegment) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var page = scan.Page;
+            int rows = scan.Rows;
+
+            // The rows a walk could find something in are noted in `yes` for the moment — the
+            // first read's spans do not outlive the second — and taken out again as they are met.
+            if (firstSegment is not null)
+            {
+                page.ReadProperty(firstSegment, out var heads, out _, out _);
+                for (int r = 0; r < rows; r++)
+                    if (heads[r] == PageValueKind.Other) yes[r >> 6] |= 1UL << (r & 63);
+            }
+
+            page.ReadProperty(key, out var kinds, out var values, out PageText text);
+            Span<byte> answers = default;
+            bool       asked   = false;
+
+            for (int r = 0; r < rows; r++)
+            {
+                ulong bit = 1UL << (r & 63);
+                if (firstSegment is not null && (yes[r >> 6] & bit) != 0)
+                {
+                    yes[r >> 6] &= ~bit;
+                    continue;
+                }
+
+                bool holds;
+                switch (kinds[r])
+                {
+                    case PageValueKind.Absent:
+                    case PageValueKind.Nil:     holds = test.ForNothing; break;
+                    case PageValueKind.False:   holds = test.ForFalse; break;
+                    case PageValueKind.True:    holds = test.ForTrue; break;
+                    case PageValueKind.Integer: holds = test.ForInteger(values[r]); break;
+                    case PageValueKind.Double:  holds = test.ForDouble(BitConverter.Int64BitsToDouble(values[r])); break;
+
+                    case PageValueKind.Text:
+                    {
+                        if (!asked)
+                        {
+                            answers = scan.SlotAnswers(text.Slots);
+                            asked   = true;
+                        }
+                        long slot = values[r];
+                        if ((ulong)slot >= (ulong)answers.Length) throw new InvalidDataException("A page's row names a text its column does not have.");
+
+                        byte answer = answers[(int)slot];
+                        if (answer == NotAsked)
+                            answers[(int)slot] = answer = test.ForText(scan.Decode(text.Utf8((int)slot))) ? Holds : HoldsNot;
+                        holds = answer == Holds;
+                        break;
+                    }
+
+                    default: continue;      // Other: the columns do not say
+                }
+
+                if (holds) yes[r >> 6] |= bit;
+                else       no[r >> 6]  |= bit;
+            }
+        }
+    }
+
+    // ── Construction ────────────────────────────────────────────────────────
+
+    /// <summary>Longest dotted name read as one key; the evaluator's own ceiling (<c>ReadFlatKey</c>).</summary>
+    private const int MaxFlatKeyChars = 512;
+
+    private static Node Build(FilterNode node)
+    {
+        switch (node)
+        {
+            case AndNode and:               return new Both(Build(and.Left), Build(and.Right));
+            case OrNode or:                 return new Either(Build(or.Left), Build(or.Right));
+            case NotNode not:               return new Negation(Build(not.Operand));
+            case LevelNode keyword:         return new LevelLeaf(level => level == keyword.Level);
+            case TimeCompareNode time:      return new TimeLeaf(time);
+            case TraceIdCompareNode trace:  return new TraceLeaf(trace);
+        }
+
+        if (ValueTest.TryBuild(node, out string property) is not { } test) return Unknown.Instance;
+
+        if (BuiltinFields.TryResolve(property, out var field))
+        {
+            return field switch
+            {
+                // The level by name: what the evaluator compares is the name ToSeqString gives.
+                BuiltinField.Level           => new LevelLeaf(level => FilterEvaluator.HoldsFor(node, level.ToSeqString())),
+                BuiltinField.ServiceName     => new HeaderTextLeaf(test, service: true),
+                BuiltinField.MessageTemplate => new HeaderTextLeaf(test, service: false),
+                // The exception's fields, the ids as text, the timestamp as text: built with the row.
+                _                            => Unknown.Instance,
+            };
+        }
+
+        // A position in a list, Tags[0], is a walk and nothing else.
+        if (property.Contains(PropertyPath.IndexMarker)) return Unknown.Instance;
+
+        int dot = property.IndexOf(PropertyPath.Separator);
+        if (dot < 0)
+            return TryEncode(property, out byte[]? plain) ? new PropertyLeaf(test, plain, firstSegment: null) : Unknown.Instance;
+
+        if (property.Length > MaxFlatKeyChars || !PropertyPath.MayBeFlatKey(property)) return Unknown.Instance;
+        string flat = property.Replace(PropertyPath.Separator, '.');
+        return TryEncode(flat, out byte[]? flatKey) && TryEncode(property[..dot], out byte[]? head)
+            ? new PropertyLeaf(test, flatKey, head)
+            : Unknown.Instance;
+    }
+
+    /// <summary>
+    /// The name as the bytes a page keeps it in. A name that is not well-formed UTF-16 has no such
+    /// bytes, and is left to the evaluator rather than encoded with a replacement character that a
+    /// stored name could equal.
+    /// </summary>
+    private static bool TryEncode(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out byte[]? utf8)
+    {
+        try
+        {
+            utf8 = Strict.GetBytes(name);
+            return true;
+        }
+        catch (EncoderFallbackException)
+        {
+            utf8 = null;
+            return false;
+        }
+    }
+
+    private static readonly UTF8Encoding Strict = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    /// <summary>
+    /// The tree without the parts that cannot give what is asked of them: of the root only "does
+    /// not hold" is (<paramref name="needNo"/>), under a <c>not</c> the two swap, and a subtree
+    /// that can never give the one asked for is not read at all — so <c>Elapsed &gt; 5 and
+    /// (Path = '/a' or "free text")</c> reads one column of a page and not two.
+    /// </summary>
+    private static Node Prune(Node node, bool needYes, bool needNo)
+    {
+        if (!(needYes && node.CanYes) && !(needNo && node.CanNo)) return Unknown.Instance;
+
+        switch (node)
+        {
+            case Negation not:
+            {
+                Node inner = Prune(not.Inner, needYes: needNo, needNo: needYes);
+                return inner is Unknown ? inner : new Negation(inner);
+            }
+
+            case Both both:
+            {
+                Node left = Prune(both.Left, needYes, needNo), right = Prune(both.Right, needYes, needNo);
+                if (left is Unknown && right is Unknown) return Unknown.Instance;
+                // With one side silent an "and" holds for no row it can name, and fails where the
+                // other side fails: when only failing is asked, the other side is the whole of it.
+                if (!needYes && left is Unknown)  return right;
+                if (!needYes && right is Unknown) return left;
+                return new Both(left, right);
+            }
+
+            case Either either:
+            {
+                Node left = Prune(either.Left, needYes, needNo), right = Prune(either.Right, needYes, needNo);
+                if (left is Unknown && right is Unknown) return Unknown.Instance;
+                if (!needNo && left is Unknown)  return right;
+                if (!needNo && right is Unknown) return left;
+                return new Either(left, right);
+            }
+
+            default:
+                return node;
+        }
+    }
+}

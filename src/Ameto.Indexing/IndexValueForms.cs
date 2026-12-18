@@ -95,6 +95,25 @@ public static class IndexValueForms
         _         => value.ToString() ?? string.Empty,
     };
 
+    /// <summary>The most characters <see cref="WritePlainText(long, Span{char})"/> or its twin for a double writes.</summary>
+    public const int MaxNumberTextChars = 32;
+
+    /// <summary>
+    /// <see cref="PlainText"/> of an integer, written into <paramref name="destination"/> (at least
+    /// <see cref="MaxNumberTextChars"/>) and not allocated: for a reader that compares a number as
+    /// text for every row of a column. Returns the characters written.
+    /// </summary>
+    public static int WritePlainText(long value, Span<char> destination) =>
+        value.TryFormat(destination, out int written, default, CultureInfo.InvariantCulture)
+            ? written
+            : throw new ArgumentException("The destination is shorter than a number's text.", nameof(destination));
+
+    /// <summary><see cref="PlainText"/> of a double, written and not allocated; see the twin for an integer.</summary>
+    public static int WritePlainText(double value, Span<char> destination) =>
+        value.TryFormat(destination, out int written, "R", CultureInfo.InvariantCulture)
+            ? written
+            : throw new ArgumentException("The destination is shorter than a number's text.", nameof(destination));
+
     // ── What number a value is ────────────────────────────────────────────────
     //
     // A property is compared in its OWN terms, which the value it was written with decides:

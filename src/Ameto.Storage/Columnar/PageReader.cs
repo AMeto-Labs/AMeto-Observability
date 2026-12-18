@@ -61,6 +61,23 @@ internal sealed class PageReader : IDisposable
             return Bytes.Written.Slice(offsets[entry], offsets[entry + 1] - offsets[entry]);
         }
 
+        /// <summary>The distinct places a value is kept at: the dictionary's entries, or one for each value.</summary>
+        public int Slots => Offsets.Count - 1;
+
+        /// <summary>The slot value <paramref name="index"/> is kept at.</summary>
+        public int SlotOf(int index)
+        {
+            if ((uint)index >= (uint)Count) throw NoSuchValue(index, Count);
+            return Dictionary ? Codes[index] : index;
+        }
+
+        public ReadOnlySpan<byte> Slot(int slot)
+        {
+            if ((uint)slot >= (uint)Slots) throw NoSuchValue(slot, Slots);
+            var offsets = Offsets.Span;
+            return Bytes.Written.Slice(offsets[slot], offsets[slot + 1] - offsets[slot]);
+        }
+
         public void Dispose()
         {
             Bytes.Dispose();
@@ -155,6 +172,11 @@ internal sealed class PageReader : IDisposable
     private readonly Pooled<int> _usedStamp         = new();
     private readonly Pooled<int> _usedCount         = new();
     private int _seenUpTo, _stamp;
+
+    // What ReadValues works out per shape code: what the shape holds under the name asked for,
+    // and how many values of the column in hand a row of that shape has.
+    private readonly Pooled<int> _useByCode   = new();
+    private readonly Pooled<int> _timesByCode = new();
 
     private readonly List<PropertyValues> _columns = [];
 
@@ -690,20 +712,21 @@ internal sealed class PageReader : IDisposable
     {
         if ((uint)row >= (uint)_rowCount) throw new ArgumentOutOfRangeException(nameof(row));
         EnsureShapes();
-        var seen = _seen.Span;
-        if (row < _seenUpTo)
-        {
-            seen.Clear();
-            _seenUpTo = 0;
-        }
+        // The counts are of the rows BEFORE the cursor, so they follow it either way: a step forward
+        // adds the rows passed, a step back takes them out again. A read from the newest row to
+        // the oldest, which is what a page of results is, then costs one step a row, as a read in
+        // rising order does -- counted again from the page's first row at every step back, it cost
+        // half the page a row.
+        var seen  = _seen.Span;
         var codes = _shapeCodes.Span;
         for (int r = _seenUpTo; r < row; r++) seen[codes[r]]++;
+        for (int r = _seenUpTo - 1; r >= row; r--) seen[codes[r]]--;
         _seenUpTo = row;
     }
 
     /// <summary>
     /// Appends the row's properties to <paramref name="dst"/>, the bytes the event was stored with.
-    /// Rows read in rising order cost what they hold; a step back counts the page's rows again.
+    /// A row costs what it holds and the rows between it and the row read before it, in either direction.
     /// </summary>
     public void WriteProperties(int row, PooledBytes dst)
     {
@@ -823,6 +846,195 @@ internal sealed class PageReader : IDisposable
         into.Loaded = true;
     }
 
+    // ── A property as a column ──────────────────────────────────────────────
+
+    private const int UseAbsent = -1, UseOther = -2;
+
+    /// <summary>
+    /// What every row of the page holds under the property <paramref name="key"/> names at the top
+    /// level of its map, one entry a row: its <see cref="PageValueKind"/>, and in
+    /// <paramref name="values"/> the integer, the bits of the double, or for text the slot of
+    /// <paramref name="textColumn"/> it is kept at (<see cref="TextSlots"/>, <see cref="Text"/>).
+    /// Only the page's shapes and the columns of that one property are unpacked.
+    ///
+    /// <para>It answers for the bytes <see cref="WriteProperties"/> would write for the row: a row
+    /// reported with a value has that name once, with that value; a row reported absent does not
+    /// have the name. Everything else is <see cref="PageValueKind.Other"/>, the rows kept whole
+    /// among it, and a reader that needs to know builds the row.</para>
+    /// </summary>
+    public void ReadValues(ReadOnlySpan<byte> key, Span<PageValueKind> kinds, Span<long> values, out int textColumn)
+    {
+        EnsureShapes();
+        int rows  = _rowCount;
+        var codes = _shapeCodes.Span;
+        kinds  = kinds.Slice(0, rows);
+        values = values.Slice(0, rows);
+        textColumn = -1;
+
+        int codeCount = PageFormat.FirstTableShape + _shapeCount;
+        var use = _useByCode.Resize(codeCount);
+        use[PageFormat.ShapeNone] = UseAbsent;
+        use[PageFormat.ShapeRaw]  = UseOther;
+        for (int s = 0; s < _shapeCount; s++)
+        {
+            var tokens = _shapeTokens.Span.Slice(_shapeStart[s], _shapeStart[s + 1] - _shapeStart[s]);
+            use[PageFormat.FirstTableShape + s] = TopLevelUse(tokens, key);
+        }
+
+        for (int r = 0; r < rows; r++)
+            kinds[r] = use[codes[r]] == UseAbsent ? PageValueKind.Absent : PageValueKind.Other;
+
+        // The values, a column at a time: a property is one column for each type its values come
+        // in, so this is as many passes over the rows as the property has types in this page.
+        _stamp++;
+        for (int s = 0; s < _shapeCount; s++)
+        {
+            int column = use[PageFormat.FirstTableShape + s];
+            if (column < 0 || _usedStamp[column] == _stamp) continue;
+            _usedStamp[column] = _stamp;
+
+            if ((PropertyType)_columnType[column] == PropertyType.String)
+            {
+                // One column of text a name, as a writer makes it. A page that has a second (its
+                // key table lists the name twice) keeps those rows Other: a slot says which text
+                // only within one column.
+                if (textColumn >= 0) continue;
+                textColumn = column;
+            }
+            FillValues(column, use, kinds, values);
+        }
+    }
+
+    // A column of text is named by a number: a property's column by its own, as ReadValues gives
+    // it, and the two every event has by these.
+    private const int ServiceTextColumn = -1, TemplateTextColumn = -2;
+
+    /// <summary>The service names as a column of text, unpacked if they were not.</summary>
+    public int ServiceText()
+    {
+        if (!_services.Loaded) LoadStrings(RequireSystem(ChunkKind.Services, _rowCount), _services);
+        return ServiceTextColumn;
+    }
+
+    /// <summary>The message templates as a column of text, unpacked if they were not.</summary>
+    public int TemplateText()
+    {
+        if (!_templates.Loaded) LoadStrings(RequireSystem(ChunkKind.Templates, _rowCount), _templates);
+        return TemplateTextColumn;
+    }
+
+    private Strings TextOf(int column)
+    {
+        // A column that was not unpacked for THIS page is one nobody was handed: its buffers hold
+        // another page's texts. A property's column says so itself, not its texts, which keep
+        // their own word from the page before.
+        Strings? text = column switch
+        {
+            ServiceTextColumn  => _services.Loaded  ? _services  : null,
+            TemplateTextColumn => _templates.Loaded ? _templates : null,
+            _                  => (uint)column < (uint)_columnCount && _columns[column].Loaded ? _columns[column].Text : null,
+        };
+        return text ?? throw new InvalidDataException("A page was asked for a column of text it has not unpacked.");
+    }
+
+    /// <summary>The slots the text of <paramref name="column"/> is kept at: a dictionary's entries, or one for each value.</summary>
+    public int TextSlots(int column) => TextOf(column).Slots;
+
+    /// <summary>The text at <paramref name="slot"/> of <paramref name="column"/>, UTF-8 as the event had it.</summary>
+    public ReadOnlySpan<byte> Text(int column, int slot) => TextOf(column).Slot(slot);
+
+    /// <summary>The slot value <paramref name="index"/> of <paramref name="column"/> is kept at.</summary>
+    public int TextSlotOf(int column, int index) => TextOf(column).SlotOf(index);
+
+    /// <summary>
+    /// What a shape holds under <paramref name="key"/> at the top level of its map: the number of
+    /// the column, when the name is there once and its value is one a column hands out;
+    /// <see cref="UseAbsent"/> when it is not there; <see cref="UseOther"/> for the rest (a value
+    /// kept as its bytes, a nested map, the name twice).
+    /// </summary>
+    private int TopLevelUse(ReadOnlySpan<int> tokens, ReadOnlySpan<byte> key)
+    {
+        int at = 0, found = 0, column = UseOther;
+        int entries = tokens[at++];
+        for (int i = 0; i < entries; i++)
+        {
+            int token = tokens[at++];
+            if ((token & 1) != 0)
+            {
+                if (KeyOf(_pathKey[token >> 1]).SequenceEqual(key))
+                {
+                    found++;
+                    column = UseOther;
+                }
+                SkipMap(tokens, ref at);
+                continue;
+            }
+
+            int c = token >> 1;
+            if (!KeyOf(_pathKey[_columnPath[c]]).SequenceEqual(key)) continue;
+            found++;
+            column = (PropertyType)_columnType[c] == PropertyType.Raw ? UseOther : c;
+        }
+        return found == 0 ? UseAbsent : found == 1 ? column : UseOther;
+    }
+
+    private static void SkipMap(ReadOnlySpan<int> tokens, ref int at)
+    {
+        int entries = tokens[at++];
+        for (int i = 0; i < entries; i++)
+            if ((tokens[at++] & 1) != 0) SkipMap(tokens, ref at);
+    }
+
+    private void FillValues(int column, ReadOnlySpan<int> use, Span<PageValueKind> kinds, Span<long> values)
+    {
+        var type = (PropertyType)_columnType[column];
+        var data = _columns[column];
+        if (type != PropertyType.Nil && !data.Loaded) LoadProperty(column, type, data);
+
+        var times = _timesByCode.Resize(use.Length);
+        times.Clear();
+        var pairs = _columnShapes.Span.Slice(_columnShapesStart[column] * 2,
+                                             (_columnShapesStart[column + 1] - _columnShapesStart[column]) * 2);
+        for (int i = 0; i < pairs.Length; i += 2) times[PageFormat.FirstTableShape + pairs[i]] = pairs[i + 1];
+
+        var codes   = _shapeCodes.Span;
+        var numbers = type is PropertyType.Int or PropertyType.Double ? data.Numbers.Span : default;
+        int at      = 0;
+        for (int r = 0; r < kinds.Length; r++)
+        {
+            int code = codes[r];
+            int t    = times[code];
+            if (t == 0) continue;
+
+            // The column once in the row, at the top of its map: that value is the property's.
+            // A shape that names the name once names its column once, so the count says nothing
+            // new of a page as it was written; it is asked for a page that was not, whose row
+            // would otherwise be handed the first of several values as the one it has.
+            if (t == 1 && use[code] == column)
+            {
+                switch (type)
+                {
+                    case PropertyType.Nil:
+                        kinds[r] = PageValueKind.Nil;
+                        break;
+                    case PropertyType.Bool:
+                        kinds[r] = data.Bits!.Get(at) ? PageValueKind.True : PageValueKind.False;
+                        break;
+                    case PropertyType.String:
+                        values[r] = data.Text!.SlotOf(at);
+                        kinds[r]  = PageValueKind.Text;
+                        break;
+                    default:
+                        if ((uint)at >= (uint)numbers.Length) throw NoSuchValue(at, numbers.Length);
+                        values[r] = numbers[at];
+                        kinds[r]  = type == PropertyType.Int ? PageValueKind.Integer : PageValueKind.Double;
+                        break;
+                }
+            }
+            at += t;
+        }
+    }
+
     private static InvalidDataException NoSuchValue(int index, int count) =>
         new($"A page asks for value {index} of a column of {count}.");
 
@@ -899,6 +1111,8 @@ internal sealed class PageReader : IDisposable
         _seen.Dispose();
         _usedStamp.Dispose();
         _usedCount.Dispose();
+        _useByCode.Dispose();
+        _timesByCode.Dispose();
         foreach (var column in _columns) column.Dispose();
     }
 

@@ -1749,9 +1749,12 @@ public sealed class QueryExecutor : IQueryExecutor
             // the walk reaches it — which is where a group left for later has its rows named.
             // The plan belongs to the reader the prefilter opened; a scan that opened its own
             // has none, and reads everything.
+            //
+            // Either way the filter reads each page's columns first, where it can
+            // (CompiledFilter.PageFilter), and the rows it rules out there are never built.
             var events = plan is not null && borrowed is not null
-                ? reader.ReadGroupsAsync(plan, from, to, reversed, ct)
-                : reader.ReadEventsAsync(null, from, to, reversed, ct);
+                ? reader.ReadGroupsAsync(plan, filter.PageFilter, from, to, reversed, ct)
+                : reader.ReadEventsAsync(null, filter.PageFilter, from, to, reversed, ct);
             await foreach (var ev in events)
             {
                 if (pace.Due()) await ScanPace.Yield();
