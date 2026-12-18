@@ -17,7 +17,8 @@ namespace Ameto.Storage.Tests;
 ///
 /// <para>Only what <c>main</c> at <c>7a92153f</c> has is used here — the refused catalog write at its seam, the
 /// refused delete as a handle that does not share delete, which Windows refuses — so the same file shows the
-/// double count there: three hundred spans where two hundred were written.</para>
+/// double count there: three hundred spans where two hundred were written. Windows only, for that handle: Linux
+/// removes a file under it.</para>
 /// </summary>
 public sealed class RefusedCatalogWriteTests : IDisposable
 {
@@ -43,6 +44,8 @@ public sealed class RefusedCatalogWriteTests : IDisposable
     [Fact]
     public async Task A_source_held_after_a_refused_catalog_write_is_not_counted_twice_after_a_stop()
     {
+        if (!OperatingSystem.IsWindows()) return;   // see the class remarks
+
         string dir    = Dir("stop");
         var    e      = Open(dir, load: false);
         string held   = MergeWithTheCatalogRefusedAndOneSourceHeld(e, out var holder);
@@ -62,6 +65,8 @@ public sealed class RefusedCatalogWriteTests : IDisposable
     [Fact]
     public async Task A_source_held_after_a_refused_catalog_write_is_not_counted_twice_once_the_output_is_adopted()
     {
+        if (!OperatingSystem.IsWindows()) return;   // see the class remarks
+
         string dir  = Dir("adopted");
         var    e    = Open(dir, load: false);
         string held = MergeWithTheCatalogRefusedAndOneSourceHeld(e, out var holder);
