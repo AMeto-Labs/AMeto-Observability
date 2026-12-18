@@ -318,6 +318,8 @@ The section costs about 180 B per block with three services — 9 KB on a 200 00
 
 **Upgrading.** An install that never set anything keeps its cadence, its compaction pairs and its ring on a host with room. After a restart, segments are priced from their span count and their file size until a pass has read them; a heavy one that turns out larger than the budget is weighed once and left alone rather than read again every hour.
 
+**Files a merge or retention lets go of.** The trace catalog (`traces/traces.manifest`) lists each segment a merge or retention takes out, in the same write, until its `.trc` and every sidecar are gone. A delete another program refuses — an antivirus, a backup agent — is said once as a Warning and tried again in the background, ten seconds later and doubling up to ten minutes; a start deletes a listed file instead of reading it. A segment the catalog does not name whose every span the catalogued segments hold — left by an earlier release, or by a catalog write that failed — is moved by the start into `traces/redundant/`, with a Warning, and counted once; retention removes it with the window it holds, and the folder may be deleted by hand at any time. Rolling back to an earlier release drops the list: it reads the rest of the catalog and handles such a file as it always did.
+
 ---
 
 ## Alert options (`Ameto:Alerts`)
