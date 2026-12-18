@@ -345,10 +345,27 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         "Tags = 'alpha' and Row > 100", "not (Tags = 'beta')", "Elapsed.ms > 5900",
     ];
 
+    /// <summary>
+    /// Any element of a list (<c>[%]</c>). No page vouches for a row under such a filter — what
+    /// an element is, is the evaluator's to read — so these are held to the evaluator's answer
+    /// with the rest, and kept out of the count of what pages vouch for.
+    /// </summary>
+    internal static readonly string[] AnyElementFilters =
+    [
+        "Tags[%] = 'alpha'", "Tags[%] = 'beta'", "Tags[%] != 'alpha'", "not (Tags[%] = 'beta')", "'beta' = Tags[%]",
+        "Tags[%] in ['beta', 'gamma']", "Tags[%] not in ['alpha']", "contains(Tags[%], 'lph')", "not contains(Tags[%], 'et')",
+        "has(Tags[%])", "not has(Tags[%])", "isDefined(Tags[%])",
+        "Path[%] = '/x'", "Path[%] = '/api/a'", "startsWith(Path[%], '/x')", "Path[%] like '/a%'", "Path[%] = 404",
+        "Elapsed[%] = 1000000", "Elapsed[%] > 999999", "Elapsed[%] < 10", "not (Elapsed[%] > 5)",
+        "Missing[%] = 1", "not (Missing[%] = 1)", "Elapsed.ms[%] > 0",
+        "Tags[%] = 'alpha' and Row > 100", "Elapsed[%] > 999999 or Path[%] = '/x'", "Tags[%] = 'beta' and Path = '/api/a'",
+    ];
+
     public static TheoryData<string> Filters()
     {
         var data = new TheoryData<string>();
         foreach (string filter in AllFilters) data.Add(filter);
+        foreach (string filter in AnyElementFilters) data.Add(filter);
         return data;
     }
 

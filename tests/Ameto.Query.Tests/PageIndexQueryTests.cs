@@ -61,6 +61,7 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     {
         var data = new TheoryData<string>();
         foreach (string filter in PageFilterTests.AllFilters) data.Add(filter);
+        foreach (string filter in PageFilterTests.AnyElementFilters) data.Add(filter);
         foreach (string filter in MoreFilters) data.Add(filter);
         return data;
     }
