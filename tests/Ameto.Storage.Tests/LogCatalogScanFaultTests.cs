@@ -433,7 +433,7 @@ public sealed class LogCatalogScanFaultTests : IDisposable
         var opts   = new ServerOptions { DataDirectory = _dir };
         var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         try
         {
             await engine.CatalogLoaded.WaitAsync(Timeout);
@@ -468,7 +468,7 @@ public sealed class LogCatalogScanFaultTests : IDisposable
         var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance), log,
             maintenanceStartDelay: TimeSpan.FromHours(1), bootScanHeldUntil: hold.Task);
-        engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         arm(engine);
         hold.SetResult();
         await engine.CatalogLoaded.WaitAsync(Timeout);

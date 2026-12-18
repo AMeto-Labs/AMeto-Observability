@@ -39,17 +39,12 @@ public sealed class IndexGroupPrefilterAllocProbe : IAsyncLifetime
     }
 
     /// <summary>
-    /// The selectivity claim. A per-file prefilter over a multi-group segment would have to
-    /// read the whole file's inverted+trigram sections; per group, a unique value survives in
-    /// one group and the rest are dropped on their bloom alone. Allocation is the proxy: the
-    /// sections are what get deserialised into dictionaries and int[].
+    /// The selectivity claim. A unique value is in one page of one group: every other group is
+    /// dropped on its page index, unread, and of the group that holds it one page is opened.
+    /// Allocation is the proxy: what is not read is not decoded into rows.
     ///
-    /// <para>"Their bloom alone" is the whole saving, and it is a factor of four to six rather
-    /// than the orders of magnitude it used to be described as — MEASURED by
-    /// <c>BloomSizingProbe</c>, bloom is 15.6 % of a prop-dense group's three index sections and
-    /// 26.6 % of a thin one's. This fixture shrinks the group budget to a test value, so its own
-    /// sections are far smaller than a production file's and the ratio it prints is not that
-    /// number.</para>
+    /// <para>This fixture shrinks the group budget to a test value, so its groups are far
+    /// smaller than a production file's and the ratio it prints is not a production number.</para>
     /// </summary>
     [Fact]
     public async Task AUniqueValueCostsFarLessThanReadingTheSegment()
@@ -102,10 +97,10 @@ public sealed class IndexGroupPrefilterAllocProbe : IAsyncLifetime
 
     /// <summary>
     /// A search for exceptions over a segment that holds none — every Information segment of a
-    /// level-split store. <c>has(@x)</c> asks the index's marker and each group is dropped on its
-    /// catalog, unread. The same question spelled so that the hint does not recognise it
-    /// (<c>not not has(@x)</c>) is answered the way <c>has(@x)</c> used to be: by decoding every
-    /// row to find that none matches.
+    /// level-split store. <c>has(@x)</c> asks the index's marker, which no page of any group
+    /// holds, and each group is dropped unread. The same question spelled so that the hint does
+    /// not recognise it (<c>not not has(@x)</c>) is answered by decoding every row to find that
+    /// none matches.
     /// </summary>
     [Fact]
     public async Task ASearchForExceptionsDoesNotReadTheGroupsThatHoldNone()

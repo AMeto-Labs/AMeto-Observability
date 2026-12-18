@@ -57,11 +57,7 @@ public sealed class MergeExceptionColumnProbe : IAsyncLifetime
         {
             _allowIndexlessMerge = !withSink,
         };
-        if (withSink)
-        {
-            var hints = new Ameto.Indexing.IndexBuildHints();
-            _engine.IndexSinkFactory = (events, terms) => new Ameto.Indexing.SegmentIndexBuilder(events, 5, terms, hints);
-        }
+        if (withSink) _engine.IndexSinkFactory = static (_, _) => new Ameto.Indexing.PageIndexBuilder();
     }
 
     public async Task DisposeAsync()
@@ -175,8 +171,8 @@ public sealed class MergeExceptionColumnProbe : IAsyncLifetime
     /// against 157 B/event without — 4 879 B per exception-carrying row for three short
     /// strings; after: 417 against 174 B/event, the remainder being what the message's
     /// trigrams and the two extra properties cost the (pooled, cold here) accumulators.
-    /// SINCE V8, the page pools warm: 2 000-2 070 against 2 034 B/event over two runs — no
-    /// difference left to measure between the two shapes.
+    /// Those were the index that named rows. WITH THE INDEX OF PAGE GRANULARITY, the page pools
+    /// warm: 259 against 165 B/event, 94 B per exception-carrying row.
     /// </summary>
     [Fact]
     public async Task ExceptionsDoNotDominateMergeAllocation_WithIndexSink()
@@ -195,7 +191,7 @@ public sealed class MergeExceptionColumnProbe : IAsyncLifetime
 
         // The index reads three short strings out of each exception; it must not pay for the
         // stack trace it never indexes. 600 B per row is a ceiling on the terms it files
-        // (measured 243), an order of magnitude under the 4 879 the full decode cost.
+        // (measured 94), an order of magnitude under the 4 879 the full decode cost.
         Assert.True(withExc - noExc < 600,
             $"indexing an exception costs {withExc - noExc} B/event — the index is decoding more of it than it reads");
     }

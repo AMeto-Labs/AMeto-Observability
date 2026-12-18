@@ -90,11 +90,7 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
         await engine.FlushHotTierAsync();
         AssertOneGroupOf(engine, Rows.Length);
 
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
         Assert.Equal(owed, await RowsAsync(query, filter));
-        Assert.Equal(owed, await RowsAsync(cached, filter));
-        Assert.Equal(owed, await RowsAsync(cached, filter));     // from the cache's memo
         string[] back = [.. owed];
         Array.Reverse(back);
         Assert.Equal(back, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: false)).Select(RowOf));
@@ -186,11 +182,7 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
         await engine.FlushHotTierAsync();
         AssertOneGroupOf(engine, rows.Length);
 
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
         Assert.Equal(owed, await RowsAsync(query, filter));
-        Assert.Equal(owed, await RowsAsync(cached, filter));
-        Assert.Equal(owed, await RowsAsync(cached, filter));     // from the cache's memo
     }
 
     /// <summary>
@@ -280,7 +272,7 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
             Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
     }
 

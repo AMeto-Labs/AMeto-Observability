@@ -1,7 +1,6 @@
 using System.Buffers;
 using MessagePack;
 using Ameto.Core;
-using Ameto.Indexing;
 using Ameto.Storage;
 using Xunit;
 using Xunit.Abstractions;
@@ -9,9 +8,9 @@ using Xunit.Abstractions;
 namespace Ameto.Perf;
 
 /// <summary>
-/// Quantifies the allocation win of candidate-driven segment reads (v5): a selective
-/// filter over a segment should allocate proportionally to the MATCHES, not to the
-/// segment size — rejected rows must not materialise a Dictionary/strings.
+/// What a read by a list of rows saves: given the file ordinals of the rows wanted, a read of a
+/// segment should allocate in proportion to the rows NAMED, not to the segment — a row that is
+/// not named must not materialise a dictionary or its strings.
 /// </summary>
 public sealed class SegmentCandidateAllocProbe
 {
@@ -26,29 +25,28 @@ public sealed class SegmentCandidateAllocProbe
         var pool = new StringInternPool();
         using var hot = BuildHotTier(pool);
 
-        var order   = SegmentWriter.ComputeSortOrder(hot);
-        var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool, order);
-
         string path = Path.Combine(Path.GetTempPath(), $"cand-alloc-{Guid.NewGuid():N}.seg");
         try
         {
             using (var w = new SegmentWriter(path))
             {
-                w.WriteEvents(hot, pool, order);
-                w.WriteInvertedIndex(builder.SerialisedInvertedIndex);
-                w.WriteTrigramIndex(builder.SerialisedTrigramIndex);
-                w.WriteBloomFilter(builder.SerialisedBloomFilter);
+                w.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot));
                 w.Finalise(new NodeId(0), new SegmentId(3UL));
             }
 
             using var reader = SegmentReader.Open(path);
-            using var idx = SegmentIndexReader.Load(
-                reader.ReadInvertedIndexBytes(),
-                reader.ReadTrigramIndexBytes(),
-                reader.ReadBloomFilterBytes());
-            var candidates = idx.LookupIntersect(
-                new List<(string property, object? value)> { ("bucket", "needle") })!;
+
+            // The rows of the "needle" bucket, by where each stands in the file: row k is the
+            // k-th of a whole forward read.
+            var  named = new List<uint>();
+            uint row   = 0;
+            await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+            {
+                if (Equals(ev.Properties?["bucket"], "needle")) named.Add(row);
+                row++;
+            }
+            uint[] candidates = [.. named];
+            Assert.InRange(candidates.Length, 1, Events / 50);     // the premise: a row in a hundred or so
 
             // Warm-up (JIT + ArrayPool).
             await DrainAsync(reader, null);

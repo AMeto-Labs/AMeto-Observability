@@ -21,8 +21,8 @@ namespace Ameto.Query.Tests;
 /// source group and not all of them (a list comes along whole). Where nothing is wider, the
 /// whole section is the same bytes.</para>
 ///
-/// <para>A section the builder cannot take as it is — made with other settings, damaged, of the
-/// other kind of index — moves no page: its rows are indexed like any others, and the merged
+/// <para>A section the builder cannot take as it is — made with other settings, damaged, or
+/// not there at all — moves no page: its rows are indexed like any others, and the merged
 /// file's index is again what its rows make.</para>
 /// </summary>
 public sealed class MergeCopiesPageIndexTests : IDisposable
@@ -194,25 +194,31 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
     }
 
     /// <summary>
-    /// The two kinds of index do not pass pages to each other: a source indexed by rows gives a
-    /// page index nothing to take, and a merge that indexes by rows needs the rows.
+    /// A source written with no index has no section to take a page from: its rows are indexed
+    /// as they are read, and the merged file's index is what its rows make. Beside sources that
+    /// do have one, theirs still move — a source without is no reason to index the others again.
     /// </summary>
     [Theory]
-    [InlineData(true)]
     [InlineData(false)]
-    public void TheRowIndexAndThePageIndexPassNoPages(bool sourcesNameRows)
+    [InlineData(true)]
+    public void ASourceWithNoIndexMovesNoPage(bool besideSourcesThatHaveOne)
     {
-        using var rowIndex = TestIndexKind.RowIndex();   // the row index is one side of the question
-        SegmentIndexSinkFactory rows = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        string a = Write("a.seg", Run(0, 330), null);
+        using (var bare = SegmentReader.Open(a))
+            Assert.Equal(0u, bare.IndexSectionLead(0));         // the premise: no section at all
 
-        string a = Write("a.seg", Run(0, 330), sourcesNameRows ? rows : Pages), b = Write("b.seg", Run(1_000, 330), sourcesNameRows ? rows : Pages);
-        var moved = Merge("moved.seg", [a, b], sourcesNameRows ? Pages : rows);
+        string b = Write("b.seg", Run(1_000, 330), besideSourcesThatHaveOne ? Pages : null);
+        var moved = Merge("moved.seg", [a, b], Pages);
 
-        Assert.Equal(0, moved.Copied);
+        // How many of b's pages move is the writer's business; that a's lack of a section did
+        // not stop them is the point.
+        if (besideSourcesThatHaveOne) Assert.True(moved.Copied > 0, "a source with a section moved no page");
+        else                          Assert.Equal(0, moved.Copied);
+
         using var reader = SegmentReader.Open(moved.Path);
         Assert.Equal(660u, reader.Info.EventCount);
-        if (sourcesNameRows) Assert.Equal(IndexAgain(moved.Path, 0), reader.ReadInvertedIndexBytes(0));
-        else Assert.NotEqual(PageIndexSection.Magic, reader.IndexSectionLead(0));
+        Assert.Equal(PageIndexSection.Magic, reader.IndexSectionLead(0));
+        Assert.Equal(IndexAgain(moved.Path, 0), reader.ReadInvertedIndexBytes(0));
     }
 
     /// <summary>
@@ -305,7 +311,7 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
         }
     }
 
-    private string Write(string name, List<Row> rows, SegmentIndexSinkFactory sink)
+    private string Write(string name, List<Row> rows, SegmentIndexSinkFactory? sink)
     {
         string path = Path.Combine(_dir, name);
         using var writer = new SegmentWriter(path, SegmentWriter.DefaultGroupPayloadBudgetBytes, SegmentCompression.High)

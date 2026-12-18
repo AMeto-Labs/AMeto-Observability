@@ -213,18 +213,33 @@ public sealed class ExceptionBytesProbe
         hot.Freeze();
         var order = SegmentWriter.ComputeSortOrder(hot);
 
-        for (int i = 0; i < 2; i++) { using var b = new SegmentIndexBuilder(hot.Count); b.Build(hot, pool, order); }
+        for (int i = 0; i < 2; i++) IndexByPages(hot, pool, order);
 
         long b0 = GC.GetAllocatedBytesForCurrentThread();
         var  sw = Stopwatch.StartNew();
-        using var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool, order);
+        var (section, pages) = IndexByPages(hot, pool, order);
         sw.Stop();
         long buildBytes = GC.GetAllocatedBytesForCurrentThread() - b0;
 
-        _out.WriteLine($"index build, {Events:N0} events each with a 3-deep @x:");
+        _out.WriteLine($"index build, {Events:N0} events each with a 3-deep @x, {pages:N0} page(s), a section of {section.Length:N0} bytes:");
         _out.WriteLine($"  build : {buildBytes / 1048576.0:F1} MB  {buildBytes / (double)Events:F0} B/event  {sw.Elapsed.TotalMicroseconds / Events:F2} us/event");
-        Assert.True(builder.BloomTermsAdded > 0);
+        Assert.True(pages > 0);
+        Assert.True(PageIndexSection.TryOpen(section, pages, out _));
+    }
+
+    /// <summary>The tier's rows indexed as a flush indexes them: in the writer's order, a page ended every so many rows.</summary>
+    private static (byte[] Section, int Pages) IndexByPages(HotTierSegment hot, StringInternPool pool, int[] order)
+    {
+        using var builder = new PageIndexBuilder();
+        var  source = new HotTierEventSource(hot, pool, order);
+        uint row    = 0;
+        while (source.TryReadNext(out var ev))
+        {
+            builder.Add(row++, in ev);
+            if (row % SegmentWriter.DefaultPageRows == 0) builder.EndPage();
+        }
+        builder.EndPage();      // the rows after the last full page; an end with no row adds none
+        return (builder.Serialise(), builder.Pages);
     }
 
     // ── 4. Cold segment: a candidate row untouched, and one delivered as JSON ─

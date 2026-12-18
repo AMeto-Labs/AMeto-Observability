@@ -29,7 +29,7 @@ namespace Ameto.Perf;
 ///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus D:\data\segments --redact --out result.json
 ///   … --against earlier.json     also compares the answers, and exits 1 when one differs
 ///   … --page-rows 2048 --page-bytes 262144     writes pages of another size than the default
-///   … --index pages [--term-bits 12 --trigram-bits 8 --gram-bits 10]     indexes pages, not rows; 0 bits leaves a filter out
+///   … --term-bits 12 --trigram-bits 8 --gram-bits 10     the bits a page's filters spend on an entry; 0 leaves a filter out
 ///   … --no-copy     a merge builds every page from its rows, and moves none as it is
 ///   … --merge-every 1     merges after every flush, as a running server does, not once at the end
 ///   … --pin 2 --warm-ms 30     for telling the machine from the engine: see <see cref="Pin"/> and <see cref="s_warmMs"/>
@@ -87,28 +87,22 @@ internal static partial class LogEngineBaseline
         if (Arg("--pin") is { } pin) Pin(int.Parse(pin, CultureInfo.InvariantCulture));
         s_warmMs = int.Parse(Arg("--warm-ms") ?? "0", CultureInfo.InvariantCulture);
 
-        // The index a segment gets: the one that names rows (what is shipped, and the default) or
-        // the one that names pages, with the bits each of its filters spends on an entry — a
-        // filter given no bits is not written.
-        PageIndexOptions? pageIndex = null;
-        switch (Arg("--index") ?? "rows")
+        // The index a segment gets names pages; these are the bits each of its filters spends on
+        // an entry — a filter given no bits is not written. ("--index pages" is still taken from
+        // a command line written when there was another index to choose.)
+        if (Arg("--index") is { } kind && kind != "pages")
+            throw new ArgumentException($"--index {kind}: the index that named rows is gone; a segment's index names pages");
+        int Number(string name, int otherwise) =>
+            Arg(name) is { } text ? int.Parse(text, CultureInfo.InvariantCulture) : otherwise;
+        var d = PageIndexOptions.Default;
+        var pageIndex = d with
         {
-            case "rows": break;
-            case "pages":
-                int Number(string name, int otherwise) =>
-                    Arg(name) is { } text ? int.Parse(text, CultureInfo.InvariantCulture) : otherwise;
-                var d = PageIndexOptions.Default;
-                pageIndex = d with
-                {
-                    TermBits    = Number("--term-bits", d.TermBits),
-                    TrigramBits = Number("--trigram-bits", d.TrigramBits),
-                    GramBits    = Number("--gram-bits", d.GramBits),
-                    GramLength  = Number("--gram-length", d.GramLength),
-                    GramWindow  = Number("--gram-window", d.GramWindow),
-                };
-                break;
-            default: throw new ArgumentException("--index is 'rows' or 'pages'");
-        }
+            TermBits    = Number("--term-bits", d.TermBits),
+            TrigramBits = Number("--trigram-bits", d.TrigramBits),
+            GramBits    = Number("--gram-bits", d.GramBits),
+            GramLength  = Number("--gram-length", d.GramLength),
+            GramWindow  = Number("--gram-window", d.GramWindow),
+        };
 
         CultureInfo.CurrentCulture = CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
         Console.OutputEncoding = Encoding.UTF8;
@@ -132,10 +126,8 @@ internal static partial class LogEngineBaseline
                               $"{new FileInfo(bodies).Length / MB:F1} MB of CLEF msgpack, flush every {flushEvery:N0}");
             Console.WriteLine($"pages of up to {SegmentWriter.DefaultPageRows:N0} rows or " +
                               $"{SegmentWriter.DefaultPageBytesCut:N0} staged bytes");
-            Console.WriteLine(pageIndex is null
-                ? "index: names rows"
-                : $"index: names pages — bits an entry: terms {pageIndex.TermBits}, trigrams {pageIndex.TrigramBits}, " +
-                  $"grams {pageIndex.GramBits} (of {pageIndex.GramLength}, one kept in {pageIndex.GramWindow})");
+            Console.WriteLine($"index: names pages — bits an entry: terms {pageIndex.TermBits}, trigrams {pageIndex.TrigramBits}, " +
+                              $"grams {pageIndex.GramBits} (of {pageIndex.GramLength}, one kept in {pageIndex.GramWindow})");
 
             // The bodies alone, for a prototype that wants the same events without the engine.
             if (Arg("--export") is { } export)
@@ -312,7 +304,7 @@ internal static partial class LogEngineBaseline
 
     private static async Task<Result> MeasureAsync(
         string data, string bodies, int count, int flushEvery, int rounds, DateTimeOffset newest, bool redact,
-        PageIndexOptions? pageIndex, int mergeEvery = 0)
+        PageIndexOptions pageIndex, int mergeEvery = 0)
     {
         Directory.CreateDirectory(data);
         var opts = new ServerOptions { DataDirectory = data };
@@ -321,10 +313,8 @@ internal static partial class LogEngineBaseline
         await using var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromDays(1));
-        var hints = new IndexBuildHints();
         int depth = opts.Indexing.MaxPropertyFlattenDepth;
-        if (pageIndex is null) engine.IndexSinkFactory = (c, t) => new SegmentIndexBuilder(c, depth, t, hints, null);
-        else                   engine.IndexSinkFactory = (_, _) => new PageIndexBuilder(depth, pageIndex);
+        engine.IndexSinkFactory = (_, _) => new PageIndexBuilder(depth, pageIndex);
         var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
 
         Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");
@@ -509,14 +499,10 @@ internal static partial class LogEngineBaseline
     private static async Task<QueryResult[]> QueriesAsync(
         StorageEngine engine, ServerOptions opts, int rounds, DateTimeOffset newest, bool redact)
     {
-        SegmentIndexCache NewCache() => new(
-            opts.Query.EffectiveIndexCacheBytes, opts.Query.EffectiveIndexCacheNativeBytes, opts.Query.IndexCacheIdleEvict);
-        QueryExecutor NewExecutor(SegmentIndexCache cache) => new(
-            engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache, Options.Create(opts));
+        QueryExecutor NewExecutor() => new(
+            engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, null, Options.Create(opts));
 
-        Question[] questions;
-        using (var cache = NewCache())
-            questions = (await Facts.ReadAsync(NewExecutor(cache))).Questions();
+        Question[] questions = (await Facts.ReadAsync(NewExecutor())).Questions();
 
         Console.WriteLine();
         Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10} {"pages",6} {"ruled",6} {"built",8}  filter");
@@ -524,15 +510,13 @@ internal static partial class LogEngineBaseline
         foreach (var q in questions)
         {
             // The answer first, outside every window: it also warms the JIT and the page cache, so
-            // "first" below means a cold INDEX cache and nothing else.
-            int rows; string sha;
-            using (var cache = NewCache()) (rows, sha) = await AnswerAsync(NewExecutor(cache), engine, q, newest);
+            // "first" below means an executor that has not run the query, and nothing else.
+            var (rows, sha) = await AnswerAsync(NewExecutor(), engine, q, newest);
 
             var first = new double[rounds];
             for (int i = 0; i < rounds; i++)
             {
-                using var cache = NewCache();
-                var exec = NewExecutor(cache);
+                var exec = NewExecutor();
                 long t0 = Stopwatch.GetTimestamp();
                 await DrainAsync(exec, engine, q);
                 first[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
@@ -542,9 +526,8 @@ internal static partial class LogEngineBaseline
             // and a query of one millisecond would read as nothing or as a step.
             var again = new List<double>();
             double cpu; long alloc; int pages, ruled; long built;
-            using (var cache = NewCache())
             {
-                var exec = NewExecutor(cache);
+                var exec = NewExecutor();
                 await DrainAsync(exec, engine, q);
                 GC.Collect();
                 GC.WaitForPendingFinalizers();

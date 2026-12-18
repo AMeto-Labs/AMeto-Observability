@@ -22,10 +22,11 @@ namespace Ameto.Perf;
 /// what does the extra encode cost against everything else a merge does, and is the level the
 /// right rung of the ladder.</para>
 ///
-/// <para>THE LEVEL IS PROVISIONAL. How much it is worth depends on how much of a file its events
-/// are, and today that is a tenth or less
-/// (<see cref="TheBlockPayloadIsAMinorityOfAMergedFile"/>); the index sections are next to be
-/// rebuilt, and the level is decided again on the file that comes out of that.</para>
+/// <para>How much the level is worth depends on how much of a file its events are. Under the index
+/// that named rows that was a tenth or less, and the level was provisional for it; under the index
+/// of page granularity the events are most of the file
+/// (<see cref="TheEventsAreMostOfAMergedFile"/>), so what the level takes off the events it very
+/// nearly takes off the file.</para>
 /// </summary>
 public sealed class MergeCompressionProbe : IDisposable
 {
@@ -54,11 +55,11 @@ public sealed class MergeCompressionProbe : IDisposable
     /// pass that does it, and what it returns.
     ///
     /// <para>MEASURED, 48 000 trace-carrying prop-dense events, on a machine that was not idle:
-    /// the merged file's EVENTS go from 1.95 MB to 1.85 MB (-5.0 %) and the file from 17.25 MB to
-    /// 17.16 MB (-0.6 %), for about a third more wall clock on the merge. This is the shape the
-    /// level does least for — every event carries four identifiers no two events share, and no
-    /// level packs those — and the gap between the two percentages is
-    /// <see cref="TheBlockPayloadIsAMinorityOfAMergedFile"/>'s subject.</para>
+    /// the merged file's EVENTS go from 1.95 MB to 1.85 MB (-5.0 %) and the file from 2.61 MB to
+    /// 2.51 MB (-3.7 %), for about a third to a half more wall clock on the merge. This is the
+    /// shape the level does least for — every event carries four identifiers no two events share,
+    /// and no level packs those — and the gap between the two percentages is
+    /// <see cref="TheEventsAreMostOfAMergedFile"/>'s subject.</para>
     /// </summary>
     [Fact]
     public void TheMergeLevelCostsAMinorityOfAMergeAndTheFileKeepsIt()
@@ -247,23 +248,23 @@ public sealed class MergeCompressionProbe : IDisposable
     }
 
     /// <summary>
-    /// Where a merged file's bytes actually are — and therefore why events a twentieth to a sixth
-    /// smaller are a file half a percent smaller. The level packs the PAGES; the inverted, trigram
-    /// and bloom sections go to disk exactly as the index builder serialised them, and they are
-    /// nearly all of a segment.
+    /// Where a merged file's bytes are — and therefore how much of what the level takes off the
+    /// events it takes off the file. The level packs the PAGES; the index section goes to disk as
+    /// its builder wrote it.
     ///
     /// <para>MEASURED, 48 000 events, one index group:</para>
     /// <code>
-    ///   IdDense    18.23 MB  events 10.7 %  inverted 35.2 %  trigram 34.0 %  bloom 20.1 %
-    ///   TextDense  37.26 MB  events  2.9 %  inverted 46.0 %  trigram 41.2 %  bloom  9.8 %
+    ///   IdDense    2.61 MB  events 74.7 %  index 25.2 %   merge level: events -5.0 %, file -3.7 %
+    ///   TextDense  1.42 MB  events 75.9 %  index 24.1 %   merge level: events -17.6 %, file -13.3 %
     /// </code>
-    /// <para>With LZ4 blocks the events were 21.7 % and 9.2 % of the same two files: the pages
-    /// halved and quartered them, and the sections did not move. That names where the bytes are
-    /// to be attacked next — the index sections are not compressed at all, and they are 89-97 %
-    /// of the file.</para>
+    /// <para>Under the index that named rows the same two files were 18.23 MB and 37.26 MB, the
+    /// events 10.7 % and 2.9 % of them, and the rest three sections of postings, trigrams and a
+    /// bloom filter that no level touched: events a twentieth smaller were a file half a percent
+    /// smaller. That balance is the other way round now, and this test is the one that said it
+    /// would be: it held the events under half the file, to fail on the day they were not.</para>
     /// </summary>
     [Fact]
-    public void TheBlockPayloadIsAMinorityOfAMergedFile()
+    public void TheEventsAreMostOfAMergedFile()
     {
         const double MB = 1048576.0;
 
@@ -276,27 +277,25 @@ public sealed class MergeCompressionProbe : IDisposable
             _out.WriteLine(
                 $"  {shape}, {b.Groups} group(s), {b.Total / MB:F2} MB file:");
             _out.WriteLine(
-                $"    blocks {b.Blocks / MB,6:F2} MB ({b.Blocks * 100.0 / b.Total,4:F1}%) | " +
-                $"inverted {b.Inverted / MB,6:F2} MB ({b.Inverted * 100.0 / b.Total,4:F1}%) | " +
-                $"trigram {b.Trigram / MB,6:F2} MB ({b.Trigram * 100.0 / b.Total,4:F1}%) | " +
-                $"bloom {b.Bloom / MB,5:F2} MB ({b.Bloom * 100.0 / b.Total,4:F1}%)");
+                $"    events {b.Blocks / MB,6:F2} MB ({b.Blocks * 100.0 / b.Total,4:F1}%) | " +
+                $"index {b.Index / MB,6:F2} MB ({b.Index * 100.0 / b.Total,4:F1}%)");
             _out.WriteLine(
                 $"    merge level: blocks {h.Blocks / MB,6:F2} MB (-{(1 - h.Blocks / (double)b.Blocks) * 100:F1}% of the payload) " +
                 $"=> file {h.Total / MB:F2} MB (-{(1 - h.Total / (double)b.Total) * 100:F1}% of the file)");
 
             // The claim that decides how much the level is worth, asserted rather than printed:
-            // whatever the event shape, most of a merged file is index. Set at half the file
-            // against a measured 3-11 %, so it only fires when the balance genuinely inverts —
-            // which is what rebuilding the index sections is for, and the day the merge level is
-            // to be decided again.
-            Assert.True(b.Blocks * 2 < b.Total,
-                $"{shape}: blocks are {b.Blocks * 100.0 / b.Total:F1}% of the file — the payload is now the majority " +
-                "and the merge level is worth deciding again");
+            // whatever the event shape, most of a merged file is its events. Set at half the file
+            // against the measured share above, so it fires only if an index grows back over the
+            // events it serves.
+            Assert.True(b.Blocks * 2 > b.Total,
+                $"{shape}: the events are {b.Blocks * 100.0 / b.Total:F1}% of the file — the index is the majority again");
+            Assert.True(b.Index > 0, $"{shape}: the merged file carries no index, and the balance says nothing");
             Assert.True(h.Blocks < b.Blocks, $"{shape}: the merge level did not shrink the payload");
         }
     }
 
-    private readonly record struct Sections(int Groups, long Total, long Blocks, long Inverted, long Trigram, long Bloom);
+    /// <summary><paramref name="Index"/>: the group's index sections together — the directory has three places for them, and a page index is in the first.</summary>
+    private readonly record struct Sections(int Groups, long Total, long Blocks, long Index);
 
     private Sections Breakdown(List<string> paths, string name, SegmentCompression c, long budget)
     {
@@ -304,7 +303,7 @@ public sealed class MergeCompressionProbe : IDisposable
         using (var source = MergingSegmentEventSource.Open(paths))
         using (var writer = new SegmentWriter(p, budget, c))
         {
-            writer.WriteEvents(source, static (count, termsPerEvent) => new SegmentIndexBuilder(count, 5, termsPerEvent), CancellationToken.None);
+            writer.WriteEvents(source, static (_, _) => new PageIndexBuilder(), CancellationToken.None);
             writer.Finalise(new NodeId(0), new SegmentId(3UL));
         }
 
@@ -330,7 +329,7 @@ public sealed class MergeCompressionProbe : IDisposable
 
         long total  = fs.Length;
         long blocks = blockIdxOff - 46 - inv - tri - blo;   // everything before the block index that is not a section
-        return new Sections((int)groups, total, blocks, inv, tri, blo);
+        return new Sections((int)groups, total, blocks, inv + tri + blo);
 
         static long SectionLength(FileStream fs, BinaryReader br, long off)
         {
@@ -362,7 +361,7 @@ public sealed class MergeCompressionProbe : IDisposable
         using (var source = MergingSegmentEventSource.Open(paths))
         using (var writer = new SegmentWriter(merged, GroupBudget, compression))
         {
-            writer.WriteEvents(source, static (count, termsPerEvent) => new SegmentIndexBuilder(count, 5, termsPerEvent), CancellationToken.None);
+            writer.WriteEvents(source, static (_, _) => new PageIndexBuilder(), CancellationToken.None);
             info = writer.Finalise(new NodeId(0), new SegmentId(1UL));
         }
         sw.Stop();

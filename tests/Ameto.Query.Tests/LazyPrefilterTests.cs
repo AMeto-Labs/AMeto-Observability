@@ -11,7 +11,7 @@ namespace Ameto.Query.Tests;
 /// exactly what reading everything and filtering it would.
 ///
 /// <para>The index prefilter used to run over every segment of the window before the first row:
-/// open the file, read each group's bloom, copy its inverted section. Priming was already lazy, so
+/// open the file, read each group's index section and ask it. Priming was already lazy, so
 /// a 50-row page went on to scan only the newest handful of those segments, and the rest of the
 /// prefilter bought nothing. A filtered page cost the window, not the page: on a copy of the
 /// sandbox stand <c>['service.name'] = 'Axiom.API'</c> took 0.10 s over a day and 0.95 s over 90

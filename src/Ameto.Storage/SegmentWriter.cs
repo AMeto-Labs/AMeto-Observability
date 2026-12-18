@@ -121,15 +121,6 @@ public sealed class SegmentWriter : IDisposable
     internal static int DefaultPageRows = PageBuilder.DefaultMaxRows, DefaultPageBytesCut = PageBuilder.DefaultMaxBytes;
 
     /// <summary>
-    /// Test seam: what every writer of the process makes of the index its caller asked for — it
-    /// is handed the caller's factory and gives the one the writer uses. A caller that asked for
-    /// NO index still gets none — what such a file stands for is a group without sections. It
-    /// lets a test assembly whose fixtures ask for one kind of index run as it is against another
-    /// (see <c>tests/Shared/TestIndexKind.cs</c>); nothing in the server sets it.
-    /// </summary>
-    internal static Func<SegmentIndexSinkFactory, SegmentIndexSinkFactory>? SinkFactoryOverride;
-
-    /// <summary>
     /// Whether a merge moves a source's page into this file AS IT IS STORED where it can, in place
     /// of building its rows and packing them again. On unless a caller turns it off.
     ///
@@ -542,7 +533,7 @@ public sealed class SegmentWriter : IDisposable
                             CancellationToken ct = default)
     {
         _fs.Seek(SegmentFileHeader.Size, SeekOrigin.Begin);
-        _sinkFactory = indexSink is null ? null : SinkFactoryOverride is { } over ? over(indexSink) : indexSink;
+        _sinkFactory = indexSink;
         if (WritesCountsSummary) _counts ??= new SegmentCountsBuilder();
 
         var pages = CopiesReadyPages ? source as IReadyPageSource : null;

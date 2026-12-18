@@ -26,14 +26,13 @@
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
     <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
-    <Compile Include="..\Shared\TestIndexKind.cs" Link="Shared\TestIndexKind.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Ameto.Core\Ameto.Core.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Query\Ameto.Query.csproj" />
     <!-- Both arrive transitively through Ameto.Query; named here because this suite now writes
-         real segments (StorageEngine) and builds real indexes over them (SegmentIndexBuilder)
+         real segments (StorageEngine) and builds real indexes over them (PageIndexBuilder)
          to test the prefilter against, rather than only parsing and evaluating filters. -->
     <ProjectReference Include="..\..\src\Ameto.Storage\Ameto.Storage.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Indexing\Ameto.Indexing.csproj" />

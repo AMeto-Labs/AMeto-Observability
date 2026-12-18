@@ -15,22 +15,22 @@ namespace Ameto.Query.Tests;
 /// tier, which consults no index, returned the row; the moment the row was flushed the index
 /// answered "not here" and the row was gone. Three ways in:
 /// <list type="bullet">
-///   <item>THE EMPTY VALUE OF A HEADER FIELD. <c>SegmentIndexBuilder</c> files the template, the
+///   <item>THE EMPTY VALUE OF A HEADER FIELD. The index builder files the template, the
 ///   service and the exception types only when they are not empty, while the scan matches
 ///   <c>@mt = ''</c> against an event that has no template — the filter the client's "find all
 ///   like this" builds for such an event.</item>
-///   <item>THE TEMPLATE UNDER ITS OWN SPELLING. It has no inverted bucket, and its hint went out
-///   keyed by the filter's spelling (<c>Message</c>, <c>@mt</c>, …): in a group where a client
-///   property of that name exists, that property's bucket answered for the template.</item>
+///   <item>THE TEMPLATE UNDER ITS OWN SPELLING. Its bucket has no name a property could have, and
+///   its hint went out keyed by the filter's spelling (<c>Message</c>, <c>@mt</c>, …): in a group
+///   where a client property of that name exists, that property's bucket answered for the
+///   template.</item>
 ///   <item>FLATTEN DEPTH. The builder flattens nested properties to a depth; a substring hint
 ///   on a deeper path, and — with <c>Indexing.MaxPropertyFlattenDepth</c> set lower — any hint on
 ///   a nested path or free text, asked the index for values it never held.</item>
 /// </list>
 ///
 /// <para>Each engine-level test writes rows into a real <see cref="StorageEngine"/>, asks the hot
-/// tier, flushes, and asks again through <see cref="QueryExecutor"/> — without a cache, and twice
-/// through a <see cref="SegmentIndexCache"/> (the miss that fills the memo, then the memo). The
-/// invariant: the flushed store returns exactly what the hot tier did.</para>
+/// tier, flushes, and asks again through <see cref="QueryExecutor"/>. The invariant: the flushed
+/// store returns exactly what the hot tier did.</para>
 /// </summary>
 public sealed class UnfiledValueHintTests : IAsyncLifetime
 {
@@ -119,8 +119,8 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     ]);
 
     /// <summary>
-    /// The case that always worked, and why it did: a nil property gives the bloom the empty
-    /// text, so the group passed the gate for an empty template by luck.
+    /// An empty template beside a nil property value: the one empty text an index could take
+    /// for the other.
     /// </summary>
     [Fact]
     public Task EmptyTemplate_BesideANilPropertyValue() => AssertTiersAgreeAsync("@mt = ''", ["blank"],
@@ -218,26 +218,24 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         ]);
 
     /// <summary>
-    /// The template's hint is the bloom's alone — no bucket to ask — and the bloom still drops a
-    /// group that never logged the template: what the fix takes away is the wrong question, not
-    /// the acceleration.
+    /// The template's hint names no property — it is keyed by the empty name, which no bucket of
+    /// a client's can be — and the index still drops a group that never logged the template:
+    /// what the fix takes away is the wrong question, not the acceleration.
     /// </summary>
     [Theory]
     [InlineData("Message")]
     [InlineData("MessageTemplate")]
     [InlineData("@mt")]
     [InlineData("@m")]
-    public async Task TemplateHint_IsTheBloomsAlone_AndStillDropsAGroupWithoutIt(string alias)
+    public async Task TemplateHint_NamesNoProperty_AndStillDropsAGroupWithoutIt(string alias)
     {
-        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();   // a test of the row index itself
-
         var compiled = CompiledFilter.Compile($"{alias} = 'Connection refused'");
         Assert.True(compiled.TryGetIndexHint(out string key, out object? value));
         Assert.Equal("", key);
         Assert.Equal("Connection refused", value);
         Assert.Empty(compiled.GetInvertedHints());
 
-        var (engine, _) = Store("bloom-" + alias.TrimStart('@'));
+        var (engine, _) = Store("template-" + alias.TrimStart('@'));
         Write(engine,
         [
             new Row("tmpl", Template: "Connection refused"),
@@ -245,14 +243,16 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         ]);
         await engine.FlushHotTierAsync();
 
-        string path = Assert.Single(engine.ListSegments()).FilePath;
-        using var reader = SegmentReader.Open(path);
-        using var index  = SegmentIndexView.Open(null, path, 0, reader);   // what the prefilter opens per group
+        using var reader = SegmentReader.Open(Assert.Single(engine.ListSegments()).FilePath);
+        Assert.Equal(1, reader.Groups.Length);
+        Assert.Equal(1, reader.Groups[0].BlockCount);
 
-        Assert.True(QueryExecutor.PassesBloomGate(compiled, index));
-        Assert.True(QueryExecutor.TryNarrowWithIndex(compiled, index, out _));
-        Assert.False(QueryExecutor.PassesBloomGate(CompiledFilter.Compile($"{alias} = 'never logged here'"), index),
-            "the bloom must still drop a group that never logged the template");
+        // One page, so the section has two answers to give: the page, or no row at all.
+        var logged = new QueryExecutor.PageQuestions(compiled, null);
+        var never  = new QueryExecutor.PageQuestions(CompiledFilter.Compile($"{alias} = 'never logged here'"), null);
+        Assert.Equal(QueryExecutor.GroupVerdict.EveryRow, QueryExecutor.NarrowPages(reader, 0, logged, out _));
+        Assert.True(QueryExecutor.NarrowPages(reader, 0, never, out _) == QueryExecutor.GroupVerdict.Dropped,
+            "the index must still drop a group that never logged the template");
     }
 
     // ── 3a. A substring on a path deeper than the index flattens ──────────────
@@ -363,38 +363,35 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The two other roads a filter takes to the index, below the default depth: a PREPARED
-    /// filter — the live tail compiles one, for the default depth, and carries it on every
-    /// request — and a group whose rows the prefilter leaves for the scan to name (late naming).
-    /// <c>Region = 'eu'</c> names 400 rows of 600: more than the prefilter names up front, fewer
-    /// than "nearly all", so the group is named late. Half the tenants are a nested map and half
-    /// a flat dotted key; an index flattened to 0 holds only the flat half, and a hint on
-    /// <c>Ctx.Tenant</c> would name those alone.
+    /// The other road a filter takes to the index, below the default depth: a PREPARED filter —
+    /// the live tail compiles one, for the default depth, and carries it on every request — which
+    /// has to be asked no deeper than the sections were built, exactly as a filter compiled for
+    /// the request is.
+    ///
+    /// <para>The store is cut so that an uncut question loses rows, and says so before anything
+    /// is asked of it. Its sections are flattened to 0: of a tenant in a nested map they hold
+    /// nothing, and of the flat key <c>Ctx.Tenant</c> they hold the value. The first rows are
+    /// all nested and fill whole pages; the flat ones come after, in pages of their own, and
+    /// make the dotted bucket one the group knows. Asked <c>Ctx.Tenant = 'acmecorp'</c> as the
+    /// default depth hints it, the section rules out the nested pages — the very rows the first
+    /// page of the answer is made of.</para>
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PreparedFilterAndLateNaming_BelowTheDefaultDepth(bool prepared)
+    public async Task APreparedFilter_BelowTheDefaultDepth_IsAskedNoDeeperThanTheSections(bool prepared)
     {
-        // A test of the row index itself: late naming is its way of reading a group. The store is
-        // wired as a server is, so the option asks for that index, and the run leaves it in place.
-        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
-
-        const string filter = "Region = 'eu' and Ctx.Tenant = 'acmecorp'";
-        var (engine, hosted, uncached) = await WiredStoreAsync("late-" + prepared, depth: 0, pageIndex: false);
+        const string filter = "Ctx.Tenant = 'acmecorp'";
+        const int    nested = 300;
+        var (engine, hosted, uncached) = await WiredStoreAsync("prepared-" + prepared, depth: 0);
         var compiled = prepared ? CompiledFilter.Compile(filter) : null;
 
         var rows = new Row[600];
         for (int i = 0; i < rows.Length; i++)
-        {
-            bool eu = i < 400, nested = i % 2 == 0;
-            rows[i] = new Row($"r{i:D3}", Props: nested
-                ? (eu ? static (ref MessagePackWriter w) => RegionAndTenant(ref w, "eu", nested: true)
-                      : static (ref MessagePackWriter w) => RegionAndTenant(ref w, "us", nested: true))
-                : (eu ? static (ref MessagePackWriter w) => RegionAndTenant(ref w, "eu", nested: false)
-                      : static (ref MessagePackWriter w) => RegionAndTenant(ref w, "us", nested: false)),
+            rows[i] = new Row($"r{i:D3}", Props: i < nested
+                ? static (ref MessagePackWriter w) => TenantAndPad(ref w, nested: true)
+                : static (ref MessagePackWriter w) => TenantAndPad(ref w, nested: false),
                 PropCount: 2);
-        }
         Write(engine, rows);
 
         string[] hot = await PageAsync(hosted, filter, compiled);
@@ -402,22 +399,50 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
 
         await engine.FlushHotTierAsync();
         AssertOneGroup(engine, rows.Length);
+        AssertAnUncutQuestionLosesTheFirstPage(engine, filter);
 
-        long namedLate = QueryExecutor.GroupsNamedLate;
         string[] cold   = await PageAsync(hosted, filter, compiled);
-        Assert.True(QueryExecutor.GroupsNamedLate > namedLate, "the group was meant to be left for the scan to name");
         string[] direct = await PageAsync(uncached, filter, compiled);
 
         Assert.Equal(hot, cold);
         Assert.Equal(hot, direct);
     }
 
-    private static void RegionAndTenant(ref MessagePackWriter w, string region, bool nested)
+    /// <summary>
+    /// The premise of the test above, read off the flushed group: sections flattened to 0, more
+    /// than one page, and a question built from the filter's hints AS THE DEFAULT DEPTH GIVES
+    /// THEM that leaves some pages and not the first.
+    /// </summary>
+    private static void AssertAnUncutQuestionLosesTheFirstPage(StorageEngine engine, string filter)
     {
-        w.Write("Region"); w.Write(region);
+        using var reader  = SegmentReader.Open(Assert.Single(engine.ListSegments()).FilePath);
+        using var section = reader.RentInvertedIndexBytes(0);
+        int pages = reader.Groups[0].BlockCount;
+        Assert.True(pages >= 2, $"the group is {pages} page(s): nothing in it can be ruled out apart from the rest");
+        Assert.True(PageIndexSection.TryOpen(section.Span, pages, out var index));
+        Assert.Equal(0, index.Shape.Depth);
+
+        var hints = CompiledFilter.Compile(filter).GetInvertedHints();
+        var hint  = Assert.Single(hints);
+        var uncut = PageIndexQuestion.Build(
+            index.Shape, hints, false, null, null, [], [QueryExecutor.PageQuestions.TopLevelKeys(hint.property)]);
+
+        var bits = new ulong[(pages + 63) >> 6];
+        int left = index.Narrow(uncut, bits);
+        Assert.True(left > 0 && left < pages && (bits[0] & 1UL) == 0,
+            $"an uncut question leaves {left} of {pages} pages, the first {((bits[0] & 1UL) == 0 ? "not " : "")}among them: "
+          + "the test would pass without the cut");
+    }
+
+    /// <summary>The tenant as a nested map or as one dotted key, and enough beside it for a hundred rows to fill a page.</summary>
+    private static void TenantAndPad(ref MessagePackWriter w, bool nested)
+    {
         if (nested) { w.Write("Ctx"); w.WriteMapHeader(1); w.Write("Tenant"); w.Write("acmecorp"); }
         else        { w.Write("Ctx.Tenant"); w.Write("acmecorp"); }
+        w.Write("Pad"); w.Write(Pad);
     }
+
+    private static readonly string Pad = new('p', 600);
 
     private static async Task<string[]> PageAsync(QueryExecutor query, string filter, CompiledFilter? prepared)
     {
@@ -432,16 +457,16 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
 
     /// <summary>
     /// A store in the production wiring: one <see cref="ServerOptions"/>, the builder wired by
-    /// <see cref="IndexingWiring"/> and the executor resolved from <c>AddAmetoQuery</c> (with its
-    /// index cache), both reading the option — and an uncached executor given the same options.
+    /// <see cref="IndexingWiring"/> and the executor resolved from <c>AddAmetoQuery</c>, both
+    /// reading the option — and an executor made by hand, given the same options.
     /// </summary>
     private async Task<(StorageEngine Engine, QueryExecutor Hosted, QueryExecutor Uncached)> WiredStoreAsync(
-        string name, int depth, bool pageIndex = true)
+        string name, int depth)
     {
         var options = new ServerOptions
         {
             DataDirectory = Path.Combine(_dir, name),
-            Indexing      = new IndexingOptions { MaxPropertyFlattenDepth = depth, PageIndex = pageIndex },
+            Indexing      = new IndexingOptions { MaxPropertyFlattenDepth = depth },
         };
         Directory.CreateDirectory(options.DataDirectory);
         var engine = new StorageEngine(
@@ -569,13 +594,13 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, IndexingOptions.DefaultMaxPropertyFlattenDepth, terms);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
     }
 
     /// <summary>
     /// Writes <paramref name="rows"/>, asks the hot tier, flushes them into one index group and asks
-    /// again: uncached, then twice through an index cache.
+    /// again.
     /// </summary>
     private async Task AssertTiersAgreeAsync(string filter, string[] expected, Row[] rows)
     {
@@ -590,14 +615,8 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         AssertOneGroup(engine, rows.Length);
 
         string[] cold = await RowsAsync(query, filter);
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-        string[] filled = await RowsAsync(cached, filter);
-        string[] memo   = await RowsAsync(cached, filter);
 
         Assert.Equal(hot, cold);
-        Assert.Equal(hot, filled);
-        Assert.Equal(hot, memo);
         Assert.Equal(rows.Length, (await RowsAsync(query, null)).Length);
     }
 

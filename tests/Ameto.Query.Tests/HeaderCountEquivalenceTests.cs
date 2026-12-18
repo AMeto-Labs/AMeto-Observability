@@ -37,7 +37,7 @@ public sealed class HeaderCountEquivalenceTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         _query   = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
 
         var buf = new ArrayBufferWriter<byte>(128);

@@ -9,34 +9,29 @@ using Ameto.Storage;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// The inverted index files a typed scalar under a TYPE-TAGGED form — the long 5 as <c>\0l5</c>,
-/// the double 2.5 as <c>\0d2.5</c>, a bool as <c>\0true</c> / <c>\0false</c>, a nil as
+/// The index files a typed scalar under a TYPE-TAGGED form — the long 5 as <c>\0l5</c>, the
+/// double 2.5 as <c>\0d2.5</c>, a bool as <c>\0true</c> / <c>\0false</c>, a nil as
 /// <c>\0null</c> (<see cref="IndexValueForms.Serialise"/>) — and a string under its own bytes. So
 /// a string that begins with NUL can spell a typed value's form exactly, and under one property
-/// the two are then ONE term, for which the bloom filter is given two different texts: the
-/// string's own bytes, and the value's plain text (<c>5</c>).
+/// the two are then ONE term.
 ///
-/// <para>That used to cost rows. The builder gives a value's text to the bloom only on its term's
-/// first sight, so whichever of the two was filed second never reached the bloom, and the bloom
-/// gate dropped the group for a filter on it: beside the string <c>"\0l5"</c>, <c>P = 5</c>
+/// <para>That has cost rows before. An index that took a term's text on its first sight kept
+/// one of the two and never heard of the other: beside the string <c>"\0l5"</c>, <c>P = 5</c>
 /// returned the long's row from the hot tier and nothing once the tier was flushed; the other
 /// way round <c>P = '\0l5'</c> lost the string's row. The header files three strings a client
 /// controls as well — the service, and the exception's type and inner type — so a NUL-led one
 /// meets a typed value of a client property named like its bucket in the same way.</para>
 ///
 /// <para>Each test names the row it is about and asserts that the hot tier returns it; flushes
-/// (or merges); checks that the two really did meet in one term of one index group; and asks
-/// again, through the real <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>, without
-/// the index cache and through it. The flushed answer must be the hot one: the index may cost a
-/// query its acceleration, never its rows. (The hot answer is the reference rather than a list
-/// written here because one of these filters also matches a stored <c>false</c>, by the scan's
-/// rule that a stored <c>false</c> equals any literal but <c>'true'</c>.)</para>
+/// (or merges) the rows into ONE index group, where the two meet; and asks again, through the
+/// real <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>. The flushed answer must be
+/// the hot one: the index may cost a query its acceleration, never its rows. (The hot answer
+/// is the reference rather than a list written here because one of these filters also matches
+/// a stored <c>false</c>, by the scan's rule that a stored <c>false</c> equals any literal but
+/// <c>'true'</c>.)</para>
 /// </summary>
 public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 {
-    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
-    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
-
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-taggedterm-" + Guid.NewGuid().ToString("N"));
     private readonly List<StorageEngine> _engines = [];
 
@@ -44,7 +39,6 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        _rowIndex.Dispose();
         foreach (var engine in _engines) { try { await engine.DisposeAsync(); } catch { } }
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }
@@ -101,7 +95,6 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
         var hot = await AskTheHotTierAsync(store, asks);
         await store.Engine.FlushHotTierAsync();
         AssertOneGroupOf(store.Engine, rows);
-        AssertTheyShareATerm(store.Engine, "P", k.Value, k.Spelling, oneRow ? [0u] : [0u, 1u]);
         await AssertFlushedAsync(store, hot, rows);
     }
 
@@ -144,17 +137,14 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
         var hot = await AskTheHotTierAsync(store, asks);
         await store.Engine.FlushHotTierAsync();
         AssertOneGroupOf(store.Engine, rows.Length);
-        AssertTheyShareATerm(store.Engine, bucket, 5L, HeaderSpelling, oneRow ? [0u] : [0u, 1u]);
         await AssertFlushedAsync(store, hot, rows.Length);
     }
 
     // ── A merge ───────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// A merge indexes with the same builder, so it is the other moment the two can meet: flushed
-    /// apart they are in two segments that each answer correctly, and the merge files them into
-    /// one group. It is also what repairs a group written before this: its index is rebuilt
-    /// from its rows.
+    /// A merge is the other moment the two can meet: flushed apart they are in two segments that
+    /// each answer correctly, and the merge puts them into one group.
     /// </summary>
     [Fact]
     public async Task AStringAndATypedValueFlushedApart_AreBothFoundAfterTheMergeThatPutsThemInOneGroup()
@@ -181,7 +171,6 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 
         while (await store.Engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None)) { }
         AssertOneGroupOf(store.Engine, 4);       // or nothing was merged, and the test proves nothing
-        AssertTheyShareATerm(store.Engine, "P", 5L, k.Spelling, [0u, 2u]);
 
         await AssertFlushedAsync(store, asks, rows: 4, "one segment, after the merge");
     }
@@ -209,22 +198,12 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
         return answers;
     }
 
-    /// <summary>
-    /// Asks every filter of the flushed store: uncached, then twice through the index cache,
-    /// whose second answer comes from each group's memo.
-    /// </summary>
+    /// <summary>Asks every filter of the flushed store.</summary>
     private static async Task AssertFlushedAsync(
         TestStore store, List<(string Filter, string[] Rows)> asks, int rows, string state = "flushed")
     {
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(store.Engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-
         foreach (var (filter, expected) in asks)
-        {
             await AssertRowsAsync(store.Query, filter, expected, state);
-            await AssertRowsAsync(cached, filter, expected, state + ", through the index cache");
-            await AssertRowsAsync(cached, filter, expected, state + ", from the cache's memo");
-        }
 
         // And the store is all there for a query that asks the index nothing.
         Assert.Equal(rows, (await RowsAsync(store.Query, null)).Length);
@@ -246,28 +225,6 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
         Assert.Equal((uint)rows, reader.Groups[0].EventCount);
     }
 
-    /// <summary>
-    /// The other premise, read off the flushed group's index: the typed value and the string were
-    /// filed as ONE term — asked for either, the bucket names the same rows, both filers' among
-    /// them. Without it a passing test would be passing for want of a meeting.
-    /// </summary>
-    private static void AssertTheyShareATerm(StorageEngine engine, string bucket, object? typed, string spelling, uint[] rows)
-    {
-        var segment = Assert.Single(engine.ListSegments());
-        using var reader   = SegmentReader.Open(segment.FilePath);
-        using var inverted = reader.RentInvertedIndexBytes(0);
-        using var trigram  = reader.RentTrigramIndexBytes(0);
-        using var bloom    = reader.RentBloomFilterBytes(0);
-        using var index    = SegmentIndexReader.Load(inverted.Span, trigram.Span, bloom.Span);
-
-        uint[]? byValue    = index.Lookup(bucket, typed);
-        uint[]? bySpelling = index.Lookup(bucket, spelling);
-        Assert.True(byValue is not null && bySpelling is not null
-                    && byValue.AsSpan().SequenceEqual(rows) && bySpelling.AsSpan().SequenceEqual(rows),
-            $"({bucket}, {typed ?? "null"}) names [{string.Join(", ", byValue ?? [])}] and ({bucket}, `{Show(spelling)}`) " +
-            $"names [{string.Join(", ", bySpelling ?? [])}]; one term would name [{string.Join(", ", rows)}] for both");
-    }
-
     /// <summary>The <c>Row</c> of every event a filter returns, oldest first — the order written.</summary>
     private static async Task<string[]> RowsAsync(QueryExecutor query, string? filter)
     {
@@ -284,18 +241,17 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 
     /// <summary>
     /// A typed value the walk files, the string that spells its term, and the filters that find
-    /// the typed value at a path — each one a filter the bloom gate is asked about.
+    /// the typed value at a path — each one a filter the index is asked about.
     /// </summary>
     private sealed record Kind(string Spelling, object? Value, PackValue Typed, Func<string, string[]> TypedFilters);
 
     /// <summary>
     /// Every typed form the property walk files. A nil is asked for by no filter the index sees
-    /// (<c>P = null</c> is never hinted), so its own text is never probed; its term is still
-    /// shared, and the string beside it is what can go missing. That holds for a nil MAP value,
-    /// in rows apart. A nil ELEMENT of an array is filed as the string <c>"&lt;null&gt;"</c>, as
-    /// the reader reads it, so in the two array arrangements the nil meets nothing: the string
-    /// alone files the term the share-a-term check finds, and those cases only show that the
-    /// string is found.
+    /// (<c>P = null</c> is never hinted); its term is still shared, and the string beside it is
+    /// what can go missing. That holds for a nil MAP value, in rows apart. A nil ELEMENT of an
+    /// array is filed as the string <c>"&lt;null&gt;"</c>, as the reader reads it, so in the two
+    /// array arrangements the nil meets nothing, and those cases only show that the string is
+    /// found.
     /// </summary>
     private static readonly Dictionary<string, Kind> Kinds = new()
     {
@@ -313,7 +269,7 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 
     private static long BaseTicks => new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;
 
-    /// <summary>An engine wired to the production index builder, and an executor with no index cache.</summary>
+    /// <summary>An engine wired to the production index builder, and an executor over it.</summary>
     private TestStore Store(string name)
     {
         string dir = Path.Combine(_dir, name);
@@ -324,7 +280,7 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         return new TestStore(engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
     }
 

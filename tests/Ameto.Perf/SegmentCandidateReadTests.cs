@@ -1,21 +1,20 @@
 using System.Buffers;
 using MessagePack;
 using Ameto.Core;
-using Ameto.Indexing;
 using Ameto.Storage;
 using Xunit;
 
 namespace Ameto.Perf;
 
 /// <summary>
-/// v5 candidate-driven segment reads: index posting lists store FILE ordinals (the
-/// sort order shared by <see cref="SegmentWriter.ComputeSortOrder"/>, the index build
-/// and the block writer), and <see cref="SegmentReader.ReadEventsAsync"/> uses them to
-/// skip blocks and materialise only candidate rows.
+/// A read by a list of rows: <see cref="SegmentReader.ReadEventsAsync"/>, given the file
+/// ordinals of the rows wanted, skips the pages that hold none of them and materialises only
+/// those rows. A row's ordinal is its place in the file: row k is the k-th of a whole forward
+/// read.
 ///
-/// The hot tier is written with SHUFFLED timestamps so the file order differs from the
-/// insertion order — any ordinal-mapping mistake (indexing in hot order, off-by-one
-/// block boundaries, broken two-pointer row walk) surfaces as a mismatch here.
+/// The hot tier is written with SHUFFLED timestamps, so the file order differs from the
+/// insertion order — a mistake in the mapping (rows counted in hot order, an off-by-one at a
+/// page boundary, a broken two-pointer walk) surfaces as a mismatch here.
 /// </summary>
 public sealed class SegmentCandidateReadTests
 {
@@ -27,38 +26,36 @@ public sealed class SegmentCandidateReadTests
         var pool = new StringInternPool();
         using var hot = BuildShuffledHotTier(pool);
 
-        var order   = SegmentWriter.ComputeSortOrder(hot);
-        var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool, order);
-
         string path = Path.Combine(Path.GetTempPath(), $"cand-{Guid.NewGuid():N}.seg");
         try
         {
             using (var w = new SegmentWriter(path))
             {
-                w.WriteEvents(hot, pool, order);
-                w.WriteInvertedIndex(builder.SerialisedInvertedIndex);
-                w.WriteTrigramIndex(builder.SerialisedTrigramIndex);
-                w.WriteBloomFilter(builder.SerialisedBloomFilter);
+                w.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot));
                 w.Finalise(new NodeId(0), new SegmentId(1UL));
             }
 
             using var reader = SegmentReader.Open(path);
-            using var idx = SegmentIndexReader.Load(
-                reader.ReadInvertedIndexBytes(),
-                reader.ReadTrigramIndexBytes(),
-                reader.ReadBloomFilterBytes());
 
-            var candidates = idx.LookupIntersect(
-                new List<(string property, object? value)> { ("bucket", "needle") });
-            Assert.NotNull(candidates);
-
-            // Oracle: full scan + manual predicate.
-            var expected = new List<ulong>();
+            // Oracle: a whole read and a manual predicate, which also says where each row it
+            // keeps stands in the file.
+            var  expected = new List<ulong>();
+            var  ordinals = new List<uint>();
+            var  inserted = new List<uint>();
+            uint row      = 0;
             await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+            {
                 if (Equals(ev.Properties?["bucket"], "needle"))
+                {
                     expected.Add(ev.Id.RawValue);
+                    ordinals.Add(row);
+                    inserted.Add((uint)(long)ev.Properties!["orderId"]!);      // the insertion index
+                }
+                row++;
+            }
             Assert.Equal(Events / 97 + 1, expected.Count); // i % 97 == 0 within [0, Events)
+            Assert.NotEqual(inserted, ordinals);           // the premise: the file is not in insertion order
+            uint[] candidates = [.. ordinals];
 
             // Candidate-driven scan must return exactly the same events, same order.
             var got = new List<ulong>();
@@ -86,19 +83,12 @@ public sealed class SegmentCandidateReadTests
         var pool = new StringInternPool();
         using var hot = BuildShuffledHotTier(pool);
 
-        var order   = SegmentWriter.ComputeSortOrder(hot);
-        var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool, order);
-
         string path = Path.Combine(Path.GetTempPath(), $"cand-{Guid.NewGuid():N}.seg");
         try
         {
             using (var w = new SegmentWriter(path))
             {
-                w.WriteEvents(hot, pool, order);
-                w.WriteInvertedIndex(builder.SerialisedInvertedIndex);
-                w.WriteTrigramIndex(builder.SerialisedTrigramIndex);
-                w.WriteBloomFilter(builder.SerialisedBloomFilter);
+                w.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot));
                 w.Finalise(new NodeId(0), new SegmentId(2UL));
             }
 

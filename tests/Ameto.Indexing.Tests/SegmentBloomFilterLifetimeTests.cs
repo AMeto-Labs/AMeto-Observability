@@ -122,26 +122,4 @@ public sealed class SegmentBloomFilterLifetimeTests
         Assert.Equal(capacity, filter.Capacity);
         Assert.Equal(2,        filter.AddedTermCount);
     }
-
-    /// <summary>
-    /// The accessor the review named. It reaches the same bits through
-    /// <c>SegmentIndexBuilder</c>, whose <c>Dispose</c> is what frees them.
-    /// </summary>
-    [Fact]
-    public void Builder_bloom_accessor_after_dispose_throws()
-    {
-        var builder = new SegmentIndexBuilder(expectedEventCount: 16);
-        _ = builder.SerialisedBloomFilter;
-        builder.Dispose();
-
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedBloomFilter; });
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.Serialise(); });
-
-        // The two accumulators are pooled state now (slot tables, entries, term slabs and
-        // posting slabs are ArrayPool rentals returned by Dispose), so reading either after
-        // disposal is the same freed-memory hazard as the bloom's and is guarded the same way.
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedTrigramIndex; });
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedInvertedIndex; });
-        Assert.Equal(0, builder.BloomTermsAdded);
-    }
 }

@@ -84,7 +84,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         /// the same rows and filters to another kind says otherwise (<c>PageIndexQueryTests</c>).
         /// </summary>
         private protected virtual SegmentIndexSinkFactory Sink =>
-            static (estimatedEventCount, termsPerEvent) => new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+            static (_, _) => new PageIndexBuilder();
 
         private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-pagefilter-" + Guid.NewGuid().ToString("N"));
 

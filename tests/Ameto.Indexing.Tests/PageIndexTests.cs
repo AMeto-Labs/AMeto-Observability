@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Indexing;
 using Ameto.Storage;
 using Ameto.Testing;
@@ -174,6 +175,125 @@ public sealed class PageIndexTests
         // The scan accepts the number and the string "5"; the string "\0l5" shares the number's
         // term, which costs a page read and never a row.
         Assert.Equal([0, 1, 2], Pages(section, 4, equal: [("P", 5L)]));
+    }
+
+    /// <summary>
+    /// The same meeting inside ONE page, where a builder that kept a term the first time it saw
+    /// it and not again could take one of the two for a repeat of the other. For every typed
+    /// form the walk files — a long, a double, both bools, a nil — beside the string that spells
+    /// its term: in rows apart either way round, as the two elements of one array either way
+    /// round, and repeated. Asked for by the typed value and by the string, the page is read;
+    /// a page that holds neither is not.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(TypedKindsAndOrders))]
+    public void A_string_spelling_a_typed_term_and_the_typed_value_are_both_found_in_one_page(string kind, string order)
+    {
+        var (spelling, typed, literal) = TypedKinds[kind];
+        string[][] rows = order.StartsWith('[') ? [order.Trim('[', ']').Split(',')] : [.. order.Split(',').Select(static v => new[] { v })];
+
+        Row[] mixed =
+        [
+            .. rows.Select(values => new Row(ExceptionShapes.Pack((ref MessagePackWriter w) =>
+            {
+                w.WriteMapHeader(1);
+                w.Write("P");
+                if (values.Length > 1) w.WriteArrayHeader(values.Length);
+                foreach (string value in values)
+                {
+                    if (value == "string") w.Write(spelling);
+                    else                   typed(ref w);
+                }
+            }))),
+        ];
+        byte[] section = Build([mixed, [new(Props(("P", "neither")))]]);
+
+        Assert.Equal([0], Pages(section, 2, equal: [("P", literal)], through: [["P"]]));
+        Assert.Equal([0], Pages(section, 2, equal: [("P", spelling)], through: [["P"]]));
+        Assert.Equal([1], Pages(section, 2, equal: [("P", "neither")], through: [["P"]]));
+    }
+
+    private delegate void PackValue(ref MessagePackWriter writer);
+
+    private static readonly Dictionary<string, (string Spelling, PackValue Typed, object? Literal)> TypedKinds = new()
+    {
+        ["long"]   = ("\0l5",    static (ref MessagePackWriter w) => w.Write(5L),    5L),
+        ["double"] = ("\0d2.5",  static (ref MessagePackWriter w) => w.Write(2.5d),  2.5d),
+        ["true"]   = ("\0true",  static (ref MessagePackWriter w) => w.Write(true),  true),
+        ["false"]  = ("\0false", static (ref MessagePackWriter w) => w.Write(false), false),
+        ["nil"]    = ("\0null",  static (ref MessagePackWriter w) => w.WriteNil(),   null),
+    };
+
+    public static TheoryData<string, string> TypedKindsAndOrders
+    {
+        get
+        {
+            var data = new TheoryData<string, string>();
+            foreach (string kind in TypedKinds.Keys)
+            foreach (string order in (string[])["string,typed", "typed,string", "[string,typed]", "[typed,string]", "typed,typed,string,typed,string"])
+            {
+                // A nil INSIDE an array is no typed value there: the reader reads the element as
+                // the string "<null>" (LogEventSerializer.ReadArray) and the walk files it so. A
+                // nil and the string "\0null" meet as a map's values, in the orders rows apart.
+                if (kind == "nil" && order.StartsWith('[')) continue;
+                data.Add(kind, order);
+            }
+            return data;
+        }
+    }
+
+    /// <summary>
+    /// An array or a map nested past <see cref="LogEventSerializer.MaxValueNesting"/> is null to
+    /// the reader — a nil, or the string <c>"&lt;null&gt;"</c> as an element — and that is what
+    /// the walk files of it, with nothing of what lies below. Arrays add nothing to the flatten
+    /// depth, so they need this bound too. What stands beside the deep value, and every property
+    /// after it, is filed as ever: the walk does not give the row up.
+    /// </summary>
+    [Fact]
+    public void A_value_nested_past_the_readers_limit_is_filed_as_the_null_the_reader_makes_of_it()
+    {
+        const int Max = LogEventSerializer.MaxValueNesting;
+        static void Arrays(ref MessagePackWriter w, int levels) { for (int i = 0; i < levels; i++) w.WriteArrayHeader(1); }
+        static void After(ref MessagePackWriter w) { w.Write("P"); w.Write("after-deep"); }
+        static Row Of(ExceptionShapes.PackAction pairs) => new(ExceptionShapes.Pack((ref MessagePackWriter w) => { w.WriteMapHeader(2); pairs(ref w); }));
+
+        Row[][] deep =
+        [
+            // 0: as deep as the reader goes, and read whole.
+            [Of(static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, Max); w.Write(7); After(ref w); })],
+            // 1: the last array the reader opens holds a string and the one array too many.
+            [Of(static (ref MessagePackWriter w) =>
+            {
+                w.Write("Deep"); Arrays(ref w, Max - 1);
+                w.WriteArrayHeader(2); w.Write("beside"); w.WriteArrayHeader(1); w.Write("hidden");
+                After(ref w);
+            })],
+            // 2: arrays to the bottom.
+            [Of(static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, 10 * Max); w.Write("hidden"); After(ref w); })],
+            // 3: maps to the bottom — past the flatten depth long before the reader's bound.
+            [Of(static (ref MessagePackWriter w) =>
+            {
+                w.Write("Maps");
+                for (int i = 0; i < 10 * Max; i++) { w.WriteMapHeader(1); w.Write("m"); }
+                w.Write("hidden"); After(ref w);
+            })],
+            // 4: within the flatten depth by its maps, past the reader's bound by its arrays.
+            [Of(static (ref MessagePackWriter w) => { w.Write("Deep"); Arrays(ref w, Max); w.WriteMapHeader(1); w.Write("m"); w.Write("hidden"); After(ref w); })],
+            // 5: the map around the arrays is a level too.
+            [Of(static (ref MessagePackWriter w) => { w.Write("Ctx"); w.WriteMapHeader(1); w.Write("Deep"); Arrays(ref w, Max); w.Write("hidden"); After(ref w); })],
+            [new(Props(("P", "other")))],
+        ];
+        byte[] section = Build(deep);
+
+        Assert.Equal([0], Pages(section, 7, equal: [("Deep", 7L)]));
+        Assert.Equal([1, 2, 4], Pages(section, 7, equal: [("Deep", "<null>")]));
+        Assert.Equal([1], Pages(section, 7, equal: [("Deep", "beside")]));
+        Assert.Equal([5], Pages(section, 7, equal: [("Ctx" + Sep + "Deep", "<null>")]));
+        Assert.Equal([0, 1, 2, 3, 4, 5], Pages(section, 7, equal: [("P", "after-deep")]));
+
+        // The text of the null is cut where the null is filed, and nothing of what it hides is.
+        Assert.Equal([1, 2, 4, 5], Pages(section, 7, texts: ["<null>"]));
+        Assert.Equal([], Pages(section, 7, texts: ["hidden"]));
     }
 
     // ── The header fields ────────────────────────────────────────────────────
@@ -590,6 +710,35 @@ public sealed class PageIndexTests
         Assert.False(empty.Has(0));
         Assert.Equal([], Pages(Build(bare), 1, equal: [("User", "alice")], through: [["User"]]));
         Assert.Equal([0], Pages(Build(bare), 1, equal: [("User", "alice")]));
+    }
+
+    /// <summary>
+    /// A property's name is hashed from the bytes the row holds, and a filter names it by the
+    /// string those bytes decode to. Two names that are not valid UTF-8 decode alike — each bad
+    /// byte to U+FFFD — so they are ONE property to a filter, and the rows of both have to be
+    /// found under it: a second name that took the first's place would leave a value of the
+    /// first's "known to be absent", and drop a row the scan returns.
+    /// </summary>
+    [Fact]
+    public void Property_names_that_decode_alike_are_one_property()
+    {
+        Row[][] alike =
+        [
+            [new([0x81, 0xA2, (byte)'a', 0xFF, 0xA1, (byte)'x'])],      // { "a\xFF": "x" }
+            [new([0x81, 0xA2, (byte)'a', 0xFE, 0xA1, (byte)'y'])],      // { "a\xFE": "y" }
+            [new([0x81, 0xA2, (byte)'a', 0xFE, 0xA1, (byte)'x'])],      // { "a\xFE": "x" }
+            [new(Props(("b", "x")))],
+        ];
+        byte[] section = Build(alike);
+        const string decoded = "a\uFFFD";
+
+        Assert.Equal([0, 2], Pages(section, 4, equal: [(decoded, "x")], through: [[decoded]]));
+        Assert.Equal([1],    Pages(section, 4, equal: [(decoded, "y")], through: [[decoded]]));
+        Assert.Equal([],     Pages(section, 4, equal: [(decoded, "z")], through: [[decoded]]));
+
+        // One name between them, and the other row's beside it.
+        Assert.True(PageIndexSection.TryOpen(section, 4, out var index));
+        Assert.Equal(2, index.Names);
     }
 
     /// <summary>

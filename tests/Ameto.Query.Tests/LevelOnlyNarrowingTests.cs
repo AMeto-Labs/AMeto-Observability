@@ -11,27 +11,19 @@ using Xunit;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// A LEVEL-ONLY FILTER, which is a query shape no single work package could see arriving here.
-/// Q1 made the compiled filter derive a level set from the filter's own AND-chain, so
-/// <c>@l != 'Error'</c> with no <c>levels=</c> parameter now builds level hints; Q2 wrote the
-/// candidate road those hints then take. Against a level-split store the level union IS the
-/// group, so a group that contributes every one of its rows answered with a group-sized uint[]
-/// naming all of them — unioned out of the posting lists, copied into a List, copied out again,
-/// and then resolved by the reader with two binary searches per block and a cursor step per row,
-/// to select 100 % of them.
+/// A LEVEL-ONLY FILTER. The compiled filter derives a level set from its own AND-chain, so
+/// <c>@l != 'Error'</c> with no <c>levels=</c> parameter asks the index about levels as a query
+/// that names them does. Against a level-split store the level set IS the group: every page of
+/// a group holds rows of an admitted level, or none does.
 ///
-/// <para>The narrowing now has a third state for that: "every row", carried as a flag rather
-/// than as ordinals, and a segment whose every group is in it hands the scan no candidate list —
-/// the plain block walk, over the same rows. What these tests pin is that the state is reached,
-/// that it names nothing, and — the part that matters most — that the rows do not change,
-/// including in the mixed shape where one group contributes everything and another genuinely
-/// narrows, which is where an out-of-order candidate list would silently lose rows.</para>
+/// <para>So the index has two things to say, and both are whole groups: "every row" — no list
+/// of pages, the plain read of the group — and "dropped". What these tests pin is that both are
+/// reached and that neither is "no information"; and, the part that matters most, that the rows
+/// do not change — where files of the admitted levels stand beside a file of the one the filter
+/// excludes, and where the filter narrows within the level as well.</para>
 /// </summary>
 public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
 {
-    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
-    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
-
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-levelonly-" + Guid.NewGuid().ToString("N"));
     private readonly List<StorageEngine> _extra = [];
 
@@ -44,7 +36,6 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        _rowIndex.Dispose();
         foreach (var e in _extra) { try { await e.DisposeAsync(); } catch { } }
         await _engine.DisposeAsync();
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
@@ -59,38 +50,34 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
         return hints;
     }
 
-    // ── The third state ───────────────────────────────────────────────────────
+    // ── What the index says ───────────────────────────────────────────────────
 
     /// <summary>
-    /// The fixture writes Information events only, so every group is level-pure and the union of
-    /// the five levels <c>@l != 'Error'</c> admits is exactly the group. That must come back as
-    /// "every row" with nothing materialised — not as an array naming all of them, and not as
-    /// null, which means "no information" and would send the whole segment to a full scan.
+    /// The fixture writes Information events only, so every group is level-pure. The five levels
+    /// <c>@l != 'Error'</c> admits are then in every page of every group: "every row", and no
+    /// list of pages — not "no information", which reads the same rows and says nothing was
+    /// proved. The one level the filter excludes is in no page: the group is dropped.
     /// </summary>
     [Fact]
-    public void ALevelPureGroupContributesEveryRow_WithoutNamingItsOrdinals()
+    public void ALevelPureGroupIsReadWhole_AndOneOfAnotherLevelIsDropped()
     {
         using var reader = SegmentReader.Open(_segPath);
         Assert.True(reader.Groups.Length >= 2, $"fixture produced {reader.Groups.Length} group(s)");
-        uint groupEvents = reader.Groups[0].EventCount;
 
-        using var invSec = reader.RentInvertedIndexBytes(0);
-        using var triSec = reader.RentTrigramIndexBytes(0);
-        using var bloSec = reader.RentBloomFilterBytes(0);
-        using var idx    = SegmentIndexReader.Load(invSec.Span, triSec.Span, bloSec.Span);
+        var admitting = CompiledFilter.Compile("@l != 'Error'");
+        Assert.NotNull(admitting.DerivedLevels);       // the step that routes this query to the index at all
+        Assert.Equal(5, admitting.DerivedLevels!.Count);
+        var excluding = CompiledFilter.Compile("@l = 'Error'");
 
-        var filter = CompiledFilter.Compile("@l != 'Error'");
-        Assert.NotNull(filter.DerivedLevels);          // the step that routes this query here at all
-        var hints = HintsFor(filter.DerivedLevels!);
+        var admits   = new QueryExecutor.PageQuestions(admitting, HintsFor(admitting.DerivedLevels!));
+        var excludes = new QueryExecutor.PageQuestions(excluding, HintsFor(excluding.DerivedLevels!));
 
-        Assert.True(QueryExecutor.TryNarrowWithIndex(filter, idx, hints, groupEvents, out var candidates));
-        Assert.Null(candidates);
-
-        // With the group's size unknown the shortcut cannot fire, and the SAME rows arrive as an
-        // explicit union — the state is about how the answer is carried, not which rows it names.
-        Assert.True(QueryExecutor.TryNarrowWithIndex(filter, idx, hints, 0, out var named));
-        Assert.NotNull(named);
-        Assert.Equal(groupEvents, (uint)named!.Length);
+        for (int g = 0; g < reader.Groups.Length; g++)
+        {
+            Assert.Equal(QueryExecutor.GroupVerdict.EveryRow, QueryExecutor.NarrowPages(reader, g, admits, out ulong[]? pages));
+            Assert.Null(pages);
+            Assert.Equal(QueryExecutor.GroupVerdict.Dropped, QueryExecutor.NarrowPages(reader, g, excludes, out _));
+        }
     }
 
     // ── The rows do not change ────────────────────────────────────────────────
@@ -117,13 +104,10 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// THE MIXED SHAPE, and the reason the whole-group ranges are generated where they are. One
-    /// segment, one group level-pure (every row contributes) and later groups carrying both
-    /// Information and Error (the level union is a genuine subset, so they name ordinals). The
-    /// segment therefore has to name ordinals after all, and the whole-group range has to be
-    /// spliced in at its own position — groups are visited in ordinal order, so an appended or
-    /// out-of-order range would leave the candidate list unsorted and the reader would silently
-    /// return the wrong rows.
+    /// THE MIXED STORE. The first run of events is one level and the rest alternate with Error.
+    /// The flush splits by level, so the admitted level's file has several groups and the Error
+    /// file stands beside it: a derived level set has to keep every group of the one, drop the
+    /// other whole, and leave the rows in their order.
     /// </summary>
     [Fact]
     public async Task AMixedLevelSegmentReturnsExactlyTheEventsTheFilterAdmits()
@@ -139,14 +123,13 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _extra.Add(engine);
         engine._groupPayloadBudgetBytes = QuerySegmentFixtures.GroupBudget;   // several groups, one small file
-        engine.IndexSinkFactory = static (events, termsPerEvent) => new SegmentIndexBuilder(events, 5, termsPerEvent);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
 
         var query     = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
         long baseTicks = new DateTimeOffset(2026, 8, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         int  tmplIdx   = engine.TemplatePool.Intern("order {OrderId} processed");
 
-        // The first run is one level, so its groups are pure; the rest alternate, so theirs are
-        // not. Both kinds end up in the same file.
+        // The first run is one level; the rest alternate with Error.
         var buf      = new ArrayBufferWriter<byte>(512);
         int expected = 0;
         for (int i = 0; i < Pure + Mixed; i++)
@@ -171,14 +154,14 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
         }
         await engine.FlushHotTierAsync();
 
-        // The flush splits by level, so the two levels are separate files; what this exercises is
-        // a query whose surviving groups are a mix of whole-group and genuinely narrowed ones.
+        // The flush splits by level, so the two levels are separate files: this is a query that
+        // reads every group of the one and none of the other.
         var got = await QuerySegmentFixtures.RunAsync(query, "@l != 'Error'", Pure + Mixed + 10, forward: true);
 
         Assert.Equal(expected, got.Count);
         Assert.All(got, ev => Assert.NotEqual(LogLevel.Error, ev.Level));
 
-        // …and the ordering the candidate list has to preserve.
+        // …in the order they were written.
         for (int i = 1; i < got.Count; i++)
             Assert.True(got[i].Timestamp >= got[i - 1].Timestamp, "results left ascending order");
     }

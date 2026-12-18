@@ -10,13 +10,12 @@ using Ameto.Storage;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// The property walk that builds a flushed group's index (<c>SegmentIndexBuilder.WalkMap</c> /
+/// The property walk that builds a flushed group's index (<c>IndexWalk.WalkMap</c> /
 /// <c>WalkValue</c> / <c>AddScalar</c>) has to file every value the way the per-event scan READS
 /// it. The scan is what a filter is matched against, in the hot tier and after the index has let
-/// a group through; the two gates in front of it — the bloom filter and the inverted and trigram
-/// indexes — read "not filed" as "not there" and drop the group unread. So a value filed under
-/// anything but the text the scan reads is a row the hot tier returns and the flushed segment
-/// does not. Four shapes were filed otherwise:
+/// a page through; the index in front of it reads "not filed" as "not there" and leaves the
+/// page unread. So a value filed under anything but the text the scan reads is a row the hot
+/// tier returns and the flushed segment does not. Four shapes were filed otherwise:
 ///
 /// <list type="number">
 /// <item>A map key that is not a string ENDED the walk of its row: the walk read every key as a
@@ -38,9 +37,9 @@ namespace Ameto.Query.Tests;
 ///
 /// <para>Each test writes rows to the hot tier, asks it every filter (asserting the row the filter
 /// is about is among what it returns), flushes, checks that all the rows share ONE index group,
-/// and asks again through the real <see cref="StorageEngine"/> and <see cref="QueryExecutor"/> —
-/// without the index cache, and twice through it. The flushed answer must be the hot one: the
-/// index may cost a query its acceleration, never its rows.</para>
+/// and asks again through the real <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>.
+/// The flushed answer must be the hot one: the index may cost a query its acceleration, never
+/// its rows.</para>
 /// </summary>
 public sealed class WalkIndexesWhatTheScanReadsTests : IAsyncLifetime
 {
@@ -395,23 +394,15 @@ public sealed class WalkIndexesWhatTheScanReadsTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Asks every filter of the flushed store: uncached, then twice through the index cache,
-    /// whose second answer comes from each group's memo. Every disagreement is reported at once,
-    /// after the hot tier's broken premises (<paramref name="hotWrong"/>).
+    /// Asks every filter of the flushed store. Every disagreement is reported at once, after the
+    /// hot tier's broken premises (<paramref name="hotWrong"/>).
     /// </summary>
     private static async Task AssertFlushedAsync(
         TestStore store, List<(string Filter, string[] Rows)> asks, int rows, List<string> hotWrong, string state = "flushed")
     {
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(store.Engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-
         var wrong = new List<string>(hotWrong);
         foreach (var (filter, expected) in asks)
-        {
             await CompareAsync(store.Query, filter, expected, state, wrong);
-            await CompareAsync(cached, filter, expected, state + ", through the index cache", wrong);
-            await CompareAsync(cached, filter, expected, state + ", from the cache's memo", wrong);
-        }
         Assert.True(wrong.Count == 0, string.Join(Environment.NewLine, wrong));
 
         // And the store is all there for a query that asks the index nothing.
@@ -461,7 +452,7 @@ public sealed class WalkIndexesWhatTheScanReadsTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
         return new TestStore(engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
     }
 

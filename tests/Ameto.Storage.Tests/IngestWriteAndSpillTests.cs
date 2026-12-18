@@ -830,10 +830,10 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             Assert.Equal(1, engine.SpillFilesPending);
 
             int sinks = 0;
-            engine.IndexSinkFactory = (events, terms) =>
+            engine.IndexSinkFactory = (_, _) =>
             {
                 Interlocked.Increment(ref sinks);
-                return new Ameto.Indexing.SegmentIndexBuilder(events, 5, terms);
+                return new Ameto.Indexing.PageIndexBuilder();
             };
             WaitFor(() => engine.SpillFilesPending == 0 && engine.DespilledEvents == Spilled,
                     "the block to be despilled once the sink is wired", ShortGuard);
