@@ -1345,8 +1345,9 @@ public sealed class FilterParser
     /// The XPath of <c>fromXml()</c>, refused here when no document can answer it. Each value used to read it, throw, and
     /// match nothing, the same for every event. Two ways: one that does not read as XPath 1.0 (the compile throws), and
     /// one that reads but needs a context XSLT would give — a prefix, a variable, a function of its own — which .NET finds
-    /// only when it evaluates. So it is evaluated once, on an empty document: what then depends on the document (not well
-    /// formed, nested too deep) still matches nothing for that value alone.
+    /// only when it evaluates, as it finds an id() no document read here answers. So it is evaluated once, on an empty
+    /// document: what then depends on the document (not well formed, nested too deep, an id() inside a step that the empty
+    /// document never reaches) still matches nothing for that value alone.
     /// </summary>
     private static void RefuseXPathNoDocumentAnswers(string xpath, int pos)
     {
@@ -1361,6 +1362,14 @@ public sealed class FilterParser
             throw new FormatException(
                 $"Expected an XPath 1.0 expression without prefixes, variables or functions of its own in fromXml() at pos {pos}, " +
                 $"not '{xpath}'; a name in a namespace is matched as //*[local-name()='a']");
+        }
+        // id() is XPath 1.0, and the document read from a value declares no IDs: .NET's navigator over it says so by
+        // throwing, not with an empty set.
+        catch (NotSupportedException)
+        {
+            throw new FormatException(
+                $"Expected an XPath 1.0 expression without id() in fromXml() at pos {pos}, not '{xpath}'; " +
+                "a document read here has no IDs, and an element is found by its attribute as //*[@id='x']");
         }
     }
 

@@ -352,10 +352,15 @@ public sealed class FilterRefusesNonsenseTests
     [InlineData("fromXml(p, '//ns:a') = 'x'",        NoXslt + "'//ns:a'" + Hint)]
     [InlineData("fromXml(p, '$total') = 'x'",        NoXslt + "'$total'" + Hint)]
     [InlineData("fromXml(p, '//a[shout(.)]') = 'x'", NoXslt + "'//a[shout(.)]'" + Hint)]
+    [InlineData("fromXml(p, 'id(''x'')') = 'x'",         NoId + "'id('x')'" + IdHint)]
+    [InlineData("fromXml(p, 'string(id(''x''))') = 'x'", NoId + "'string(id('x'))'" + IdHint)]
     public void An_XPath_no_document_answers_is_refused(string filter, string words) =>
         Assert.Equal(words, Rejects(filter).Message);
 
-    /// <summary>A refusal, not the end of the process: the parser of .NET has its own bound on nesting.</summary>
+    private const string NoId   = "Expected an XPath 1.0 expression without id() in fromXml() at pos 11, not ";
+    private const string IdHint = "; a document read here has no IDs, and an element is found by its attribute as //*[@id='x']";
+
+    /// <summary>Refused where the filter is read: the parser of .NET has a bound of its own on nesting.</summary>
     [Fact]
     public void An_XPath_nested_past_any_use_is_refused()
     {
