@@ -230,6 +230,167 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
         }
     }
 
+    // ── The checksum: read through once, then taken on that word ─────────────────────
+
+    private static (long Computed, long Remembered) ChecksSince((long Computed, long Remembered) then) =>
+        (PageIndexChecks.Computed - then.Computed, PageIndexChecks.Remembered - then.Remembered);
+
+    private static (long, long) ChecksNow() => (PageIndexChecks.Computed, PageIndexChecks.Remembered);
+
+    /// <summary>Where the middle of group 0's section lies in the file: past its length and header, inside a page's filters.</summary>
+    private static long MiddleOfTheSection(SegmentReader reader)
+    {
+        using var section = reader.RentInvertedIndexBytes(0);
+        return reader.Groups[0].InvertedOffset + 4 + section.Span.Length / 2;
+    }
+
+    private static void FlipABit(string path, long at)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite);
+        file.Position = at;
+        int was = file.ReadByte();
+        file.Position = at;
+        file.WriteByte((byte)(was ^ 0x04));
+    }
+
+    /// <summary>A clock that stands until it is moved; its timestamps are ticks.</summary>
+    private sealed class StandingClock : TimeProvider
+    {
+        private long _now = 1;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _now;
+        public void Advance(TimeSpan by) => _now += by.Ticks;
+    }
+
+    /// <summary>
+    /// A section's checksum is over all of it, megabytes for a group, and a question reads a few
+    /// bits a page: the second query of a group takes the section on the word of the first. Not
+    /// so once the file under the name is another — here the same file with one bit of the
+    /// section changed and a later time: it is read through, found wrong, and never taken as
+    /// sound.
+    /// </summary>
+    [Fact]
+    public void ASectionFoundSoundIsTakenOnThatWord_UntilTheFileIsAnother()
+    {
+        var asked  = new QueryExecutor.PageQuestions(CompiledFilter.Compile("RequestId = 'req-ffffffff'"), null);
+        var checks = new PageIndexChecks();
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-pageindex-word-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string source = _engine.ListSegments()[0].FilePath, copy = Path.Combine(dir, Path.GetFileName(source));
+            File.Copy(source, copy);
+
+            long at;
+            var then = ChecksNow();
+            using (var sound = SegmentReader.Open(copy))
+            {
+                Assert.Equal(QueryExecutor.GroupVerdict.Dropped, QueryExecutor.NarrowPages(sound, 0, asked, out _, checks));
+                Assert.Equal((1L, 0L), ChecksSince(then));
+                Assert.Equal(QueryExecutor.GroupVerdict.Dropped, QueryExecutor.NarrowPages(sound, 0, asked, out _, checks));
+                Assert.Equal((1L, 1L), ChecksSince(then));
+                at = MiddleOfTheSection(sound);
+            }
+
+            // Opened again, the same file is the same bytes.
+            using (var again = SegmentReader.Open(copy))
+            {
+                Assert.Equal(QueryExecutor.GroupVerdict.Dropped, QueryExecutor.NarrowPages(again, 0, asked, out _, checks));
+                Assert.Equal((1L, 2L), ChecksSince(then));
+            }
+
+            DateTime written = File.GetLastWriteTimeUtc(copy);
+            FlipABit(copy, at);
+            File.SetLastWriteTimeUtc(copy, written.AddSeconds(2));
+
+            using var damaged = SegmentReader.Open(copy);
+            Assert.Equal(QueryExecutor.GroupVerdict.NoInformation, QueryExecutor.NarrowPages(damaged, 0, asked, out ulong[]? pages, checks));
+            Assert.Null(pages);
+            Assert.Equal(QueryExecutor.GroupVerdict.NoInformation, QueryExecutor.NarrowPages(damaged, 0, asked, out _, checks));
+            // Read through both times, and found wrong both times.
+            Assert.Equal((3L, 2L), ChecksSince(then));
+        }
+        finally
+        {
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>
+    /// What the word of an earlier pass costs, and for how long: bytes that change under the
+    /// file's own name, length and time are believed while the proof holds
+    /// (<see cref="PageIndexChecks.Holds"/>), and are read through — and found wrong — by the
+    /// first query after it.
+    /// </summary>
+    [Fact]
+    public void ASectionChangedUnderItsOwnNameAndTime_IsFoundWrongOnceTheProofIsOld()
+    {
+        var asked  = new QueryExecutor.PageQuestions(CompiledFilter.Compile("RequestId = 'req-ffffffff'"), null);
+        var clock  = new StandingClock();
+        var checks = new PageIndexChecks(clock);
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-pageindex-old-word-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string source = _engine.ListSegments()[0].FilePath, copy = Path.Combine(dir, Path.GetFileName(source));
+            File.Copy(source, copy);
+
+            long at;
+            using (var sound = SegmentReader.Open(copy))
+            {
+                Assert.Equal(QueryExecutor.GroupVerdict.Dropped, QueryExecutor.NarrowPages(sound, 0, asked, out _, checks));
+                at = MiddleOfTheSection(sound);
+            }
+
+            DateTime written = File.GetLastWriteTimeUtc(copy);
+            FlipABit(copy, at);
+            File.SetLastWriteTimeUtc(copy, written);
+
+            using var damaged = SegmentReader.Open(copy);
+            var then = ChecksNow();
+            clock.Advance(PageIndexChecks.Holds - TimeSpan.FromTicks(1));
+            QueryExecutor.NarrowPages(damaged, 0, asked, out _, checks);
+            Assert.Equal((0L, 1L), ChecksSince(then));
+
+            clock.Advance(TimeSpan.FromTicks(1));
+            Assert.Equal(QueryExecutor.GroupVerdict.NoInformation, QueryExecutor.NarrowPages(damaged, 0, asked, out ulong[]? pages, checks));
+            Assert.Null(pages);
+            Assert.Equal((1L, 1L), ChecksSince(then));
+        }
+        finally
+        {
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>The executor keeps the word between its queries: the second reads no section through.</summary>
+    [Fact]
+    public async Task ASecondQueryReadsNoSectionThrough()
+    {
+        int groups = 0;
+        foreach (var segment in _engine.ListSegments())
+        {
+            using var reader = SegmentReader.Open(segment.FilePath);
+            groups += reader.Groups.Length;
+        }
+
+        // Whatever this class's queries have not proved yet, or proved too long ago, is proved now.
+        Assert.Single(await RunAsync("RequestId = 'req-00000a01'", forward: true));
+
+        var then = ChecksNow();
+        Assert.Single(await RunAsync("RequestId = 'req-00000a01'", forward: false));
+        Assert.Equal((0L, (long)groups), ChecksSince(then));
+    }
+
+    /// <summary>A filter with nothing to ask reads no section through, on a first query or a later one: there is no answer to protect.</summary>
+    [Fact]
+    public async Task AQueryWithNothingToAskReadsNoSectionThrough()
+    {
+        var then = ChecksNow();
+        await RunAsync("Elapsed > 4500", forward: true);
+        Assert.Equal((0L, 0L), ChecksSince(then));
+    }
+
     /// <summary>A level set alone drops the files of the other levels: each file here holds one level.</summary>
     [Fact]
     public void ALevelSetDropsTheGroupsOfOtherLevels()
@@ -252,5 +413,83 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
             }
         }
         Assert.True(whole >= 1 && dropped >= 3, $"{whole} whole, {dropped} dropped");
+    }
+}
+
+/// <summary>
+/// The same rows and filters over segments indexed by a builder that flattened NOTHING: a server
+/// whose <c>Indexing:MaxPropertyFlattenDepth</c> was zero when it wrote them, read by one whose
+/// depth is the default.
+///
+/// <para>Such a section holds no bucket of a nested property and not a character of a nested
+/// value. Of the buckets that is plain — the group does not know them, so nothing is asked. Of
+/// the text it is not: a filter of text is under no bucket, and the absence of what the builder
+/// never walked down to would read as proof that no row holds it. So a section is asked only
+/// what a filter cut to the section's own depth would ask
+/// (<see cref="CompiledFilter.ForIndexDepth"/>), and the rows a nested value matches are read.</para>
+/// </summary>
+public sealed class PageIndexShallowQueryTests(PageIndexShallowQueryTests.Store store) : IClassFixture<PageIndexShallowQueryTests.Store>
+{
+    private readonly StorageEngine _engine = store.Engine;
+    private readonly QueryExecutor _query  = store.Query;
+
+    /// <summary><see cref="PageFilterTests.Store"/>, its segments indexed by pages and flattened to no depth.</summary>
+    public sealed class Store : PageFilterTests.Store
+    {
+        private protected override SegmentIndexSinkFactory Sink => static (_, _) => new PageIndexBuilder(maxFlattenDepth: 0);
+    }
+
+    // Values the fixture holds one map level down, and nowhere at the top: http → method, Elapsed → ms.
+    private static readonly string[] BelowTheTop =
+    [
+        "GET", "'PUT'", "'get'", "http.method = 'GET'", "http.method = 'put'", "contains(http.method, 'GET')",
+        "http.method like 'P%T'", "http.status = 201 and GET", "GET and @l = 'Warning'", "Elapsed.ms = 4007", "Elapsed.ms = 4007 and Row = 4007",
+    ];
+
+    public static TheoryData<string> Filters()
+    {
+        var data = PageIndexQueryTests.Filters();
+        foreach (string filter in BelowTheTop) data.Add(filter);
+        return data;
+    }
+
+    private async Task<ulong[]> IdsAsync(string? filter, bool forward) =>
+        [.. (await QuerySegmentFixtures.RunAsync(_query, filter, int.MaxValue, forward: forward)).Select(static e => e.Id.RawValue)];
+
+    [Theory]
+    [MemberData(nameof(Filters))]
+    public async Task TheRowsAreTheOnesTheEvaluatorMatches_InBothDirections(string filter)
+    {
+        var everything = await QuerySegmentFixtures.RunAsync(_query, null, int.MaxValue, forward: true);
+        Assert.Equal(PageFilterTests.Rows, everything.Count);
+
+        var compiled = CompiledFilter.Compile(filter);
+        ulong[] owed = [.. everything.Where(compiled.Matches).Select(static e => e.Id.RawValue)];
+
+        Assert.Equal(owed, await IdsAsync(filter, forward: true));
+        Array.Reverse(owed);
+        Assert.Equal(owed, await IdsAsync(filter, forward: false));
+    }
+
+    /// <summary>The premise: the sections say they hold nothing below the top, and the text asked for is in the rows.</summary>
+    [Fact]
+    public async Task TheSectionsHoldNothingBelowTheTop_AndTheRowsDo()
+    {
+        foreach (var segment in _engine.ListSegments())
+        {
+            using var reader = SegmentReader.Open(segment.FilePath);
+            for (int g = 0; g < reader.Groups.Length; g++)
+            {
+                using var section = reader.RentInvertedIndexBytes(g);
+                Assert.True(PageIndexSection.TryOpen(section.Span, reader.Groups[g].BlockCount, out var index));
+                Assert.Equal(0, index.Shape.Depth);
+                Assert.False(index.Knows(PageIndexFormat.Bucket("http\u0001method"u8)));
+                Assert.True(index.Knows(PageIndexFormat.Bucket("RequestId"u8)));
+            }
+        }
+
+        Assert.NotEmpty(await IdsAsync("GET", forward: true));
+        Assert.NotEmpty(await IdsAsync("'PUT'", forward: true));
+        Assert.NotEmpty(await IdsAsync("Elapsed.ms = 4007", forward: true));
     }
 }

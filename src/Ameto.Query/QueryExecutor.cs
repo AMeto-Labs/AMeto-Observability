@@ -43,6 +43,7 @@ public sealed class QueryExecutor : IQueryExecutor
     private readonly SegmentIndexReaderFactory _indexFactory;
     private readonly ILogger<QueryExecutor>   _logger;
     private readonly SegmentIndexCache?       _indexCache;
+    private readonly PageIndexChecks          _pageIndexChecks = new();
 
     /// <summary>
     /// How deep this server's index builder flattens nested properties —
@@ -1147,7 +1148,7 @@ public sealed class QueryExecutor : IQueryExecutor
                             // begins, before anything of either kind is read.
                             if (reader.IndexSectionLead(g) == PageIndexSection.Magic)
                             {
-                                switch (NarrowPages(reader, g, asked, out ulong[]? pages))
+                                switch (NarrowPages(reader, g, asked, out ulong[]? pages, _pageIndexChecks))
                                 {
                                     case GroupVerdict.Dropped:
                                         narrowed = true;
@@ -1357,37 +1358,81 @@ public sealed class QueryExecutor : IQueryExecutor
     /// section this build cannot use (<see cref="PageIndexSection.TryOpen"/>), or a filter it has
     /// nothing to ask about. The last two read the group whole.
     ///
-    /// <para>The section is read off the file for the question and given back: a few megabytes a
-    /// group, of which a question touches a few bits a page.</para>
+    /// <para>The section is asked WHERE IT LIES in the mapped file
+    /// (<see cref="SegmentReader.ReadIndexSection"/>): megabytes a group, of which a question
+    /// touches a few bits a page. Its checksum is over all of it, so it is computed only for a
+    /// section that has a question to answer, and — with <paramref name="checks"/> — only when
+    /// these bytes were not found sound a little while ago (<see cref="PageIndexChecks"/>).
+    /// Without it, as a test asks, every call computes it.</para>
     /// </summary>
-    internal static GroupVerdict NarrowPages(SegmentReader reader, int group, PageQuestions asked, out ulong[]? pages)
+    internal static GroupVerdict NarrowPages(
+        SegmentReader reader, int group, PageQuestions asked, out ulong[]? pages, PageIndexChecks? checks = null)
     {
-        pages = null;
-        int blocks = reader.Groups[group].BlockCount;
+        var narrowing = new PageNarrowing(reader, group, asked, checks);
+        var verdict   = reader.ReadIndexSection(group, ref narrowing,
+            static (ReadOnlySpan<byte> section, ref PageNarrowing n) => n.Ask(section));
+        pages = narrowing.Pages;
+        return verdict;
+    }
 
-        using var section = reader.RentInvertedIndexBytes(group);
-        if (!PageIndexSection.TryOpen(section.Span, blocks, out var index)) return GroupVerdict.NoInformation;
+    /// <summary>One group's question to its page index, and the pages it left.</summary>
+    private struct PageNarrowing(SegmentReader reader, int group, PageQuestions asked, PageIndexChecks? checks)
+    {
+        public ulong[]? Pages;
 
-        var question = asked.For(index.Shape);
-        if (question.AsksNothing) return GroupVerdict.NoInformation;
+        public GroupVerdict Ask(ReadOnlySpan<byte> section)
+        {
+            int blocks = reader.Groups[group].BlockCount;
+            if (!PageIndexSection.TryOpen(section, blocks, out var index, checksum: false)) return GroupVerdict.NoInformation;
 
-        var bits = new ulong[(blocks + 63) >> 6];
-        int left = index.Narrow(question, bits);
-        Interlocked.Add(ref PagesRuledOut, blocks - left);
-        Interlocked.Add(ref PagesLeftToRead, left);
+            var question = asked.For(index.Shape);
+            if (question.AsksNothing) return GroupVerdict.NoInformation;
 
-        if (left == 0)      return GroupVerdict.Dropped;
-        if (left == blocks) return GroupVerdict.EveryRow;
-        pages = bits;
-        return GroupVerdict.Named;
+            if (checks is null)
+            {
+                if (!index.ChecksumHolds()) return GroupVerdict.NoInformation;
+            }
+            else
+            {
+                var bytes = IndexGroupFingerprint.Of(reader, group);
+                if (!checks.IsSound(reader.Info.FilePath, group, in bytes))
+                {
+                    if (!index.ChecksumHolds()) return GroupVerdict.NoInformation;
+                    checks.FoundSound(reader.Info.FilePath, group, in bytes);
+                }
+            }
+
+            var bits = new ulong[(blocks + 63) >> 6];
+            int left = index.Narrow(question, bits);
+            Interlocked.Add(ref PagesRuledOut, blocks - left);
+            Interlocked.Add(ref PagesLeftToRead, left);
+
+            if (left == 0)      return GroupVerdict.Dropped;
+            if (left == blocks) return GroupVerdict.EveryRow;
+            Pages = bits;
+            return GroupVerdict.Named;
+        }
     }
 
     /// <summary>
     /// One filter's question to the page indexes of a query (<see cref="PageIndexQuestion"/>). A
-    /// question depends on how a section was built — its fold table, the shape of its grams — and
-    /// every section a build writes is built alike, so the last one made is kept and nearly always
-    /// the one asked for. Shared by the prefilter's parallel bodies: what is kept is immutable, and
-    /// two bodies that both make it make the same thing.
+    /// question depends on how a section was built — its fold table, the shape of its grams, the
+    /// depth its properties were flattened to — and every section a build writes is built alike,
+    /// so the last one made is kept and nearly always the one asked for. Shared by the prefilter's
+    /// parallel bodies: what is kept is immutable, and two bodies that both make it make the same
+    /// thing.
+    ///
+    /// <para>A section is asked through the hints of the filter AS ITS OWN DEPTH ALLOWS
+    /// (<see cref="CompiledFilter.ForIndexDepth"/>): a section written when the server flattened
+    /// less holds nothing of a deeper value, and its filters of text are keyless — the absence of
+    /// what the builder never walked down to would read as proof that no row holds it.</para>
+    ///
+    /// <para>And an equality on a path one of whose keys reads as a position in a list is not
+    /// asked at all. <c>Items['0']</c> and <c>Items.0</c> reach a list's first element as
+    /// <c>Items[0]</c> does (<see cref="PropertyPath.TryReadPosition"/>), and the walk files a
+    /// list's elements under the list's own name — so the bucket such a path spells,
+    /// <c>Items.0</c>, is the one a MAP with that key is filed in, and a page of lists would be
+    /// ruled out by it.</para>
     /// </summary>
     internal sealed class PageQuestions(CompiledFilter filter, (string, object?)[][]? levelHints)
     {
@@ -1398,16 +1443,53 @@ public sealed class QueryExecutor : IQueryExecutor
             var last = Volatile.Read(ref _last);
             if (last is not null && last.Shape == shape) return last;
 
+            var atDepth = filter.ForIndexDepth(shape.Depth);
+
             // The hint with no bucket is the message template's (CompiledFilter.TryGetIndexHint).
             object? template    = null;
-            bool    hasTemplate = !filter.IsMatchAll
-                && filter.TryGetIndexHint(out string property, out template)
+            bool    hasTemplate = !atDepth.IsMatchAll
+                && atDepth.TryGetIndexHint(out string property, out template)
                 && property.Length == 0;
 
             var made = PageIndexQuestion.Build(
-                shape, filter.GetInvertedHints(), hasTemplate, template, levelHints, filter.GetTrigramHints());
+                shape, WithoutPositions(atDepth.GetInvertedHints()), hasTemplate, template, levelHints, atDepth.GetTrigramHints());
             Volatile.Write(ref _last, made);
             return made;
+        }
+
+        /// <summary>The equalities whose path has no key that could be a position in a list; the list itself when all are.</summary>
+        private static IReadOnlyList<(string property, object? value)> WithoutPositions(
+            IReadOnlyList<(string property, object? value)> equalities)
+        {
+            List<(string, object?)>? kept = null;
+            for (int i = 0; i < equalities.Count; i++)
+            {
+                if (!ReadsAPosition(equalities[i].property))
+                {
+                    kept?.Add(equalities[i]);
+                    continue;
+                }
+                if (kept is null)
+                {
+                    kept = new List<(string, object?)>(equalities.Count);
+                    for (int j = 0; j < i; j++) kept.Add(equalities[j]);
+                }
+            }
+            return kept ?? equalities;
+        }
+
+        /// <summary>True when a key after the first reads as a position: the first is a property's name, and meets no list.</summary>
+        private static bool ReadsAPosition(string property)
+        {
+            var rest = property.AsSpan();
+            int sep  = rest.IndexOf(PropertyPath.Separator);
+            while (sep >= 0)
+            {
+                rest = rest[(sep + 1)..];
+                sep  = rest.IndexOf(PropertyPath.Separator);
+                if (PropertyPath.TryReadPosition(sep < 0 ? rest : rest[..sep], out _)) return true;
+            }
+            return false;
         }
     }
 

@@ -29,9 +29,9 @@ public sealed class PageIndexTests
 
     private static byte[] Props(params (string Key, object? Value)[] fields) => ExceptionShapes.MapBytes(fields);
 
-    private static byte[] Build(Row[][] pages, PageIndexOptions? options = null)
+    private static byte[] Build(Row[][] pages, PageIndexOptions? options = null, int depth = IndexingOptions.DefaultMaxPropertyFlattenDepth)
     {
-        using var builder = new PageIndexBuilder(options: options);
+        using var builder = new PageIndexBuilder(depth, options);
         uint ordinal = 0;
         foreach (var page in pages)
         {
@@ -437,6 +437,103 @@ public sealed class PageIndexTests
         Assert.Equal([0, 2], Pages(section, 3, texts: ["disk is full"]));
     }
 
+    // ── What the group knows ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A value absent from every page proves it absent only under a bucket the group filed
+    /// something in. Of a bucket it never filed the index says nothing — the filter may reach its
+    /// value by a path the walk files otherwise — and the rest of the question still stands.
+    /// </summary>
+    [Fact]
+    public void A_bucket_no_row_of_the_group_filed_says_nothing()
+    {
+        byte[] section = Build(Three);
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Tenant", "acme")]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Order" + Sep + "Region", "kz")]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("User" + Sep + "0", "alice")]));
+        Assert.Equal([], Pages(section, 3, equal: [("User", "acme")]));
+
+        Assert.Equal([1], Pages(section, 3, equal: [("Tenant", "acme"), ("User", "bob")]));
+        Assert.Equal([], Pages(section, 3, equal: [("Tenant", "acme"), ("User", "erin")]));
+        Assert.Equal([2], Pages(section, 3, equal: [("Tenant", "acme")], texts: ["settlement failed"]));
+        Assert.Equal([1], Pages(section, 3, equal: [("Tenant", "acme")], levels: [LogLevel.Warning]));
+    }
+
+    /// <summary>One row is enough for the whole group to know a bucket: the pages without it are then ruled out.</summary>
+    [Fact]
+    public void A_bucket_filed_in_one_page_is_known_to_all_of_them()
+    {
+        byte[] section = Build(Three);
+        // Order → Currency is in the last page alone, Path in the first two.
+        Assert.Equal([2], Pages(section, 3, equal: [("Order" + Sep + "Currency", "KZT")]));
+        Assert.Equal([], Pages(section, 3, equal: [("Order" + Sep + "Currency", "USD")]));
+        Assert.Equal([1], Pages(section, 3, equal: [("Path", "/health")]));
+        Assert.Equal([], Pages(section, 3, equal: [("Path", "/nowhere")]));
+
+        Assert.True(PageIndexSection.TryOpen(section, 3, out var index));
+        // The header's eight, and the fixture's: User, Status, Path, Cached, Note, Order → Total,
+        // Order → Currency, and the key spelled "Order.Total".
+        Assert.Equal(16, index.Buckets);
+        Assert.True(index.Knows(PageIndexFormat.Bucket("User"u8)));
+        Assert.True(index.Knows(PageIndexFormat.Bucket("Order\u0001Currency"u8)));
+        Assert.True(index.Knows(PageIndexFormat.Bucket("Order.Total"u8)));
+        Assert.False(index.Knows(PageIndexFormat.Bucket("Tenant"u8)));
+        Assert.False(index.Knows(PageIndexFormat.Bucket("user"u8)));
+        Assert.False(index.Knows(PageIndexFormat.Bucket("Order"u8)));
+    }
+
+    /// <summary>
+    /// The header's buckets are known where no row filed anything in them. A row that has a
+    /// service, a trace or an exception files it, whatever else it carries, so a group with none
+    /// answers "no page" — it does not send a search for exceptions through every page of a
+    /// group that has none.
+    /// </summary>
+    [Fact]
+    public void The_headers_buckets_are_known_to_a_group_that_filed_nothing_in_them()
+    {
+        Row[][] plain = [[new(Props(("User", "alice")))], [new(Props(("User", "bob")))]];
+        byte[] section = Build(plain);
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.ServiceName, "billing")]));
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.TraceId, "0123456789abcdeffedcba9876543210")]));
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.SpanId, "00000000000050aa")]));
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.ExceptionExists, "true")]));
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.ExceptionType, "system.timeoutexception")]));
+        Assert.Equal([], Pages(section, 2, equal: [(ClefFields.ExceptionInnerType, "system.io.ioexception")]));
+        Assert.Equal([], Pages(section, 2, levels: [LogLevel.Fatal]));
+
+        Row[][] bare = [[new(Props(("User", "alice")), Template: "")]];
+        Assert.Equal([], Pages(Build(bare), 1, template: "request handled"));
+    }
+
+    /// <summary>
+    /// A section says how deep its properties were flattened, and holds nothing below that: not a
+    /// bucket, not a character of text. What a question may ask of it is the caller's to cut to
+    /// that depth (<c>CompiledFilter.ForIndexDepth</c>).
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void A_section_says_how_deep_it_was_flattened_and_holds_nothing_below(int depth)
+    {
+        // A → { B → { C }, Flat }: Flat is one map level below the top, C two.
+        byte[] inner = Props(("C", "deepvalue"));
+        byte[] outer = Props(("B", inner), ("Flat", "shallowvalue"));
+        Row[][] nested = [[new(Props(("A", outer)))]];
+        byte[] section = Build(nested, depth: depth);
+        Assert.True(PageIndexSection.TryOpen(section, 1, out var index));
+        Assert.Equal(depth, index.Shape.Depth);
+
+        Assert.Equal(depth >= 1, index.Knows(PageIndexFormat.Bucket("A\u0001Flat"u8)));
+        Assert.Equal(depth >= 2, index.Knows(PageIndexFormat.Bucket("A\u0001B\u0001C"u8)));
+        // Below its depth the section holds no text either: asked all the same, it would deny the row.
+        Assert.Equal(depth >= 1 ? [0] : [], Pages(section, 1, texts: ["shallowvalue"]));
+        Assert.Equal(depth >= 2 ? [0] : [], Pages(section, 1, texts: ["deepvalue"]));
+        // And an equality below it meets a bucket the group does not know.
+        Assert.Equal([0], Pages(section, 1, equal: [("A" + Sep + "B" + Sep + "C", "deepvalue")]));
+        Assert.Equal(depth >= 2 ? [] : [0], Pages(section, 1, equal: [("A" + Sep + "B" + Sep + "C", "other")]));
+    }
+
     // ── Pages ───────────────────────────────────────────────────────────────
 
     [Fact]
@@ -510,6 +607,9 @@ public sealed class PageIndexTests
         Assert.False(PageIndexSection.TryOpen(section, 4, out _));
         Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, section.Length - 1), 3, out _));
         Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 20), 3, out _));
+        // Cut inside the directory, and inside the list of buckets after it.
+        Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 - 2), 3, out _));
+        Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 + 4 + 5 * 8), 3, out _));
         Assert.False(PageIndexSection.TryOpen(default, 0, out _));
         Assert.False(PageIndexSection.TryOpen([.. section, 0], 3, out _));
 
@@ -521,6 +621,41 @@ public sealed class PageIndexTests
 
         // The row index's sections begin otherwise.
         Assert.False(PageIndexSection.TryOpen([0xFF, 0xFF, 0xFF, 0xFF, .. new byte[60]], 3, out _));
+    }
+
+    /// <summary>
+    /// A caller that means to ask the checksum itself — once it knows it has a question, or not
+    /// at all for bytes found sound a moment ago — opens the section without it. What the bytes
+    /// say of their own shape is checked either way; whether they are the builder's is what
+    /// <see cref="PageIndexSection.ChecksumHolds()"/> answers.
+    /// </summary>
+    [Fact]
+    public void A_section_opened_without_its_checksum_still_says_whether_it_holds()
+    {
+        byte[] section = Build(Three);
+        Assert.True(PageIndexSection.TryOpen(section, 3, out var sound, checksum: false));
+        Assert.True(sound.ChecksumHolds());
+
+        // One bit of the last page's filters, five bytes before the checksum.
+        byte[] damaged = (byte[])section.Clone();
+        damaged[^9] ^= 0x10;
+        Assert.False(PageIndexSection.TryOpen(damaged, 3, out _));
+        Assert.True(PageIndexSection.TryOpen(damaged, 3, out var opened, checksum: false));
+        Assert.False(opened.ChecksumHolds());
+        Assert.Equal(sound.Shape, opened.Shape);
+
+        // One bit of the checksum itself.
+        byte[] other = (byte[])section.Clone();
+        other[^1] ^= 0x80;
+        Assert.False(PageIndexSection.TryOpen(other, 3, out _));
+        Assert.True(PageIndexSection.TryOpen(other, 3, out opened, checksum: false));
+        Assert.False(opened.ChecksumHolds());
+
+        // The shape is not taken on trust.
+        Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, section.Length - 1), 3, out _, checksum: false));
+        Assert.False(PageIndexSection.TryOpen([.. section, 0], 3, out _, checksum: false));
+        Assert.False(PageIndexSection.TryOpen(section, 4, out _, checksum: false));
+        Assert.False(PageIndexSection.TryOpen(default, 0, out _, checksum: false));
     }
 
     // ── Filters switched off, and questions that cannot be believed ──────────────────
@@ -614,6 +749,62 @@ public sealed class PageIndexTests
         Assert.Equal([0], Pages(section, 2, equal: [("Code", "ala")]));
         Assert.Equal([0, 1], Pages(section, 2, equal: [("City", "алматы")]));
         Assert.Equal([0, 1], Pages(section, 2, texts: ["алматы"]));
+    }
+
+    // ── A filter's bits ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Every entry sets as many DIFFERENT bits as it has probes, in a filter of any size — also
+    /// an entry whose hash has a small upper half, which a step taken before the scaling left
+    /// with all its bits in one place (and then one question in a filter's size was answered by
+    /// two bits of it).
+    /// </summary>
+    [Theory]
+    [InlineData(8)]
+    [InlineData(16)]
+    [InlineData(24)]
+    [InlineData(1_000)]
+    [InlineData(65_536)]
+    public void An_entry_sets_as_many_different_bits_as_it_has_probes(int bytes)
+    {
+        ulong[] hashes =
+        [
+            0, 1, 0x0000_0000_FFFF_FFFFUL, 0x0000_0001_0000_0000UL, 0x0000_00FF_1234_5678UL, 0xFFFF_FFFF_0000_0000UL,
+            0xFFFF_FFFF_FFFF_FFFFUL, 0x8000_0000_8000_0000UL, 0x7FFF_FFFF_7FFF_FFFFUL, 0x0123_4567_89AB_CDEFUL,
+        ];
+        var bits = new byte[bytes];
+        foreach (ulong hash in hashes)
+        foreach (int probes in (int[])[1, 6, 8, 16])
+        {
+            Array.Clear(bits);
+            Assert.False(PageIndexFormat.MayHold(bits, hash, probes));
+            PageIndexFormat.Set(bits, hash, probes);
+            Assert.True(PageIndexFormat.MayHold(bits, hash, probes));
+
+            int set = 0;
+            foreach (byte b in bits) set += System.Numerics.BitOperations.PopCount(b);
+            Assert.True(set == probes, $"hash {hash:x16}, {probes} probes in {bytes} bytes: {set} bits");
+        }
+    }
+
+    /// <summary>A filter holds what it was given and, sized at twelve bits an entry, little else.</summary>
+    [Fact]
+    public void A_filter_is_seldom_wrong_about_what_it_was_not_given()
+    {
+        const int Entries = 4_000, Asked = 200_000;
+        var bits = new byte[PageIndexFormat.FilterBytes(Entries, 12)];
+        int probes = PageIndexFormat.Probes(12);
+        for (int i = 0; i < Entries; i++)
+            PageIndexFormat.Set(bits, PageIndexFormat.Value(BitConverter.GetBytes(i)), probes);
+
+        int wrong = 0;
+        for (int i = 0; i < Entries; i++)
+            Assert.True(PageIndexFormat.MayHold(bits, PageIndexFormat.Value(BitConverter.GetBytes(i)), probes));
+        for (int i = Entries; i < Entries + Asked; i++)
+            if (PageIndexFormat.MayHold(bits, PageIndexFormat.Value(BitConverter.GetBytes(i)), probes)) wrong++;
+
+        // Twelve bits and eight probes: three in a thousand by the textbook.
+        Assert.InRange(wrong, 1, Asked * 6 / 1000);
     }
 
     // ── Size ────────────────────────────────────────────────────────────────

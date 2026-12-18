@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Text;
 using Ameto.Core;
 
@@ -7,10 +8,12 @@ namespace Ameto.Indexing;
 
 /// <summary>
 /// What a page index was built with that a question to it depends on: the table its text was
-/// folded with, the shape of its grams, and which filters it has at all.
+/// folded with, the shape of its grams, which filters it has at all, and how many map levels
+/// below the top its properties were flattened (<c>Indexing.MaxPropertyFlattenDepth</c> as it was
+/// when the section was written — a deeper value was not walked, and nothing of it is here).
 /// </summary>
 public readonly record struct PageIndexShape(
-    ulong FoldFingerprint, int GramLength, int GramWindow, bool HasTrigrams, bool HasGrams);
+    ulong FoldFingerprint, int GramLength, int GramWindow, bool HasTrigrams, bool HasGrams, int Depth);
 
 /// <summary>
 /// What one filter asks of every page: the hashes a page must hold to be worth opening, worked
@@ -28,22 +31,35 @@ public readonly record struct PageIndexShape(
 /// <para>A demand is made only where its answer can be believed. A spelling this host compares
 /// otherwise than the section's table folds it is not asked about, nor anything at all on a host
 /// whose comparer equates a non-ASCII character with an ASCII one — the rule
-/// <c>SegmentBloomFilter.MightContain</c> keeps for the row index's bloom. A question that asks
-/// nothing leaves every page to be read.</para>
+/// <c>SegmentBloomFilter.MightContain</c> keeps for the row index's bloom. And an equality is put
+/// to a section only when the section knows one of the buckets it names
+/// (<see cref="PageIndexSection.Knows"/>). A question that asks nothing leaves every page to be
+/// read.</para>
 /// </summary>
 public sealed class PageIndexQuestion
 {
-    private readonly ulong[][] _anyOf;
+    private readonly ulong[][] _anyOf;       // an equality's terms: one of them in the page
+    private readonly ulong[][] _buckets;     // the buckets those terms are under, equality by equality
     private readonly ulong[]   _trigrams;
     private readonly ulong[]   _grams;
 
-    private PageIndexQuestion(PageIndexShape shape, ulong[][] anyOf, ulong[] trigrams, ulong[] grams)
+    private PageIndexQuestion(PageIndexShape shape, ulong[][] anyOf, ulong[][] buckets, ulong[] trigrams, ulong[] grams)
     {
         Shape     = shape;
         _anyOf    = anyOf;
+        _buckets  = buckets;
         _trigrams = trigrams;
         _grams    = grams;
     }
+
+    /// <summary>The equalities asked about.</summary>
+    internal int Equalities => _anyOf.Length;
+
+    /// <summary>The buckets equality <paramref name="equality"/> may be filed in.</summary>
+    internal ReadOnlySpan<ulong> BucketsOf(int equality) => _buckets[equality];
+
+    /// <summary>True when a text is asked for: text is under no bucket, and is asked of every section.</summary>
+    internal bool AsksText => _trigrams.Length != 0 || _grams.Length != 0;
 
     public PageIndexShape Shape { get; }
 
@@ -69,10 +85,12 @@ public sealed class PageIndexQuestion
         (string, object?)[][]? levels,
         IReadOnlyList<(string property, string text)> texts)
     {
-        if (CaseFold.HostDisagreesOnAscii) return new PageIndexQuestion(shape, [], [], []);
+        if (CaseFold.HostDisagreesOnAscii) return new PageIndexQuestion(shape, [], [], [], []);
 
-        var anyOf = new List<ulong[]>(equalities.Count + 2);
-        var terms = new List<ulong>(16);
+        var anyOf   = new List<ulong[]>(equalities.Count + 2);
+        var under   = new List<ulong[]>(equalities.Count + 2);
+        var terms   = new List<ulong>(16);
+        var buckets = new List<ulong>(4);
         IndexValueForms.Buffer buffer = default;
         Span<string?> forms = buffer;
 
@@ -80,8 +98,12 @@ public sealed class PageIndexQuestion
         {
             var (property, value) = equalities[i];
             terms.Clear();
-            if (AddTerms(terms, shape, property, forms[..IndexValueForms.Serialised(value, forms)]))
+            buckets.Clear();
+            if (AddTerms(terms, buckets, shape, property, forms[..IndexValueForms.Serialised(value, forms)]))
+            {
                 anyOf.Add(terms.ToArray());
+                under.Add(buckets.ToArray());
+            }
         }
 
         // The template is a value of no bucket a filter can name: it is asked for by its text, as
@@ -89,22 +111,31 @@ public sealed class PageIndexQuestion
         if (hasTemplate)
         {
             terms.Clear();
-            if (AddTerms(terms, shape, PageIndexFormat.Bucket(PageIndexFormat.TemplateBucket),
+            buckets.Clear();
+            if (AddTerms(terms, buckets, shape, PageIndexFormat.Bucket(PageIndexFormat.TemplateBucket),
                          forms[..IndexValueForms.Plain(template, forms)]))
+            {
                 anyOf.Add(terms.ToArray());
+                under.Add(buckets.ToArray());
+            }
         }
 
         // A level set is one demand: a page must hold one of its levels.
         if (levels is { Length: > 0 })
         {
             terms.Clear();
+            buckets.Clear();
             bool believed = true;
             for (int i = 0; i < levels.Length && believed; i++)
             {
                 var (property, value) = levels[i][0];
-                believed = AddTerms(terms, shape, property, forms[..IndexValueForms.Serialised(value, forms)]);
+                believed = AddTerms(terms, buckets, shape, property, forms[..IndexValueForms.Serialised(value, forms)]);
             }
-            if (believed) anyOf.Add(terms.ToArray());
+            if (believed)
+            {
+                anyOf.Add(terms.ToArray());
+                under.Add(buckets.ToArray());
+            }
         }
 
         var trigrams = new HashSet<ulong>();
@@ -113,7 +144,7 @@ public sealed class PageIndexQuestion
             AddText(trigrams, grams, shape, texts[i].text);
 
         ulong[] t = [.. trigrams], g = [.. grams];
-        return new PageIndexQuestion(shape, anyOf.ToArray(), t, g);
+        return new PageIndexQuestion(shape, anyOf.ToArray(), under.ToArray(), t, g);
     }
 
     /// <summary>
@@ -121,20 +152,20 @@ public sealed class PageIndexQuestion
     /// own, its dotted spelling when the path has one, and the name an earlier build gave it —
     /// the three the row index's reader unions (<c>SegmentIndexReader.BucketsFor</c>).
     /// </summary>
-    private static bool AddTerms(List<ulong> terms, PageIndexShape shape, string property, ReadOnlySpan<string?> forms)
+    private static bool AddTerms(List<ulong> terms, List<ulong> buckets, PageIndexShape shape, string property, ReadOnlySpan<string?> forms)
     {
-        if (!AddTerms(terms, shape, BucketOf(property), forms)) return false;
+        if (!AddTerms(terms, buckets, shape, BucketOf(property), forms)) return false;
 
         Span<char> spelling = stackalloc char[SegmentInvertedIndex.MaxFlatKeyChars];
         if (SegmentInvertedIndex.TryFlatSpelling(property, spelling))
-            AddTerms(terms, shape, BucketOf(spelling[..property.Length]), forms);
+            AddTerms(terms, buckets, shape, BucketOf(spelling[..property.Length]), forms);
         if (SegmentInvertedIndex.LegacyBucket(property) is { } renamedFrom)
-            AddTerms(terms, shape, BucketOf(renamedFrom), forms);
+            AddTerms(terms, buckets, shape, BucketOf(renamedFrom), forms);
         return true;
     }
 
     /// <summary>False when a spelling cannot be believed, and then nothing is to be asked of the value at all.</summary>
-    private static bool AddTerms(List<ulong> terms, PageIndexShape shape, ulong bucket, ReadOnlySpan<string?> forms)
+    private static bool AddTerms(List<ulong> terms, List<ulong> buckets, PageIndexShape shape, ulong bucket, ReadOnlySpan<string?> forms)
     {
         bool sameTable = shape.FoldFingerprint == CaseFold.Fingerprint;
         for (int i = 0; i < forms.Length; i++)
@@ -144,6 +175,7 @@ public sealed class PageIndexQuestion
         }
         for (int i = 0; i < forms.Length; i++)
             terms.Add(PageIndexFormat.Term(bucket, ValueOf(forms[i]!)));
+        buckets.Add(bucket);
         return true;
     }
 
@@ -214,13 +246,19 @@ public sealed class PageIndexQuestion
         }
     }
 
-    /// <summary>Whether a page with these three filters may hold a row for the filter.</summary>
-    internal bool MayMatch(ReadOnlySpan<byte> terms, int termProbes,
+    /// <summary>
+    /// Whether a page with these three filters may hold a row for the filter.
+    /// <paramref name="asked"/> says, equality by equality, whether the page's section knows a
+    /// bucket of it: one it does not is not put to the page.
+    /// </summary>
+    internal bool MayMatch(ReadOnlySpan<bool> asked,
+                           ReadOnlySpan<byte> terms, int termProbes,
                            ReadOnlySpan<byte> trigrams, int trigramProbes,
                            ReadOnlySpan<byte> grams, int gramProbes)
     {
         for (int i = 0; i < _anyOf.Length; i++)
         {
+            if (!asked[i]) continue;
             ulong[] any  = _anyOf[i];
             bool    held = false;
             for (int j = 0; j < any.Length && !held; j++)
@@ -242,11 +280,16 @@ public readonly ref struct PageIndexSection
 {
     private readonly ReadOnlySpan<byte> _bytes;
     private readonly int _termProbes, _trigramProbes, _gramProbes;
+    private readonly int _bucketsAt, _buckets, _filtersAt;
 
     private PageIndexSection(ReadOnlySpan<byte> bytes, PageIndexShape shape, int pages,
-                             int termProbes, int trigramProbes, int gramProbes)
+                             int termProbes, int trigramProbes, int gramProbes,
+                             int bucketsAt, int buckets, int filtersAt)
     {
         _bytes         = bytes;
+        _bucketsAt     = bucketsAt;
+        _buckets       = buckets;
+        _filtersAt     = filtersAt;
         Shape          = shape;
         Pages          = pages;
         _termProbes    = termProbes;
@@ -267,10 +310,12 @@ public readonly ref struct PageIndexSection
     /// own directory says, or with a checksum that does not match. A section that cannot be used
     /// says nothing about its pages, and all of them are read.
     ///
-    /// <para>The checksum is over every byte, and is checked here every time. A filter with one
-    /// bit lost would deny a page its row, and nothing downstream could tell.</para>
+    /// <para>The checksum is over every byte: a filter with one bit lost would deny a page its
+    /// row, and nothing downstream could tell. It is checked here unless the caller says these
+    /// very bytes were found sound a moment ago (<see cref="PageIndexChecks"/>) — or means to ask
+    /// <see cref="ChecksumHolds()"/> itself, once it knows it has a question at all.</para>
     /// </summary>
-    public static bool TryOpen(ReadOnlySpan<byte> section, int expectedPages, out PageIndexSection opened)
+    public static bool TryOpen(ReadOnlySpan<byte> section, int expectedPages, out PageIndexSection opened, bool checksum = true)
     {
         opened = default;
         if (section.Length < PageIndexFormat.HeaderSize + 4) return false;
@@ -289,7 +334,11 @@ public readonly ref struct PageIndexSection
         if (pages != (uint)expectedPages) return false;
 
         long directory = (long)pages * PageIndexFormat.DirectoryEntry;
-        long filters   = section.Length - PageIndexFormat.HeaderSize - directory - 4;
+        long bucketsAt = PageIndexFormat.HeaderSize + directory;
+        if (section.Length - 4 < bucketsAt + 4) return false;
+        uint buckets   = BinaryPrimitives.ReadUInt32LittleEndian(section[(int)bucketsAt..]);
+        long filtersAt = bucketsAt + 4 + (long)buckets * PageIndexFormat.BucketEntry;
+        long filters   = section.Length - filtersAt - 4;
         if (filters < 0) return false;
 
         long held = 0;
@@ -297,15 +346,48 @@ public readonly ref struct PageIndexSection
         for (int i = 0; i < d.Length; i += 4) held += BinaryPrimitives.ReadUInt32LittleEndian(d[i..]);
         if (held != filters) return false;
 
-        int covered = section.Length - 4;
-        if (Crc32c.Append(0, section[..covered]) != BinaryPrimitives.ReadUInt32LittleEndian(section[covered..])) return false;
+        if (checksum && !ChecksumHolds(section)) return false;
 
         var shape = new PageIndexShape(
             BinaryPrimitives.ReadUInt64LittleEndian(section[16..]), gramLength, gramWindow,
-            HasTrigrams: trigramProbes != 0, HasGrams: gramProbes != 0);
-        opened = new PageIndexSection(section, shape, (int)pages, termProbes, trigramProbes, gramProbes);
+            HasTrigrams: trigramProbes != 0, HasGrams: gramProbes != 0, Depth: section[10]);
+        opened = new PageIndexSection(section, shape, (int)pages, termProbes, trigramProbes, gramProbes,
+                                      (int)bucketsAt + 4, (int)buckets, (int)filtersAt);
         return true;
     }
+
+    /// <summary>Whether the section's bytes are the ones its builder wrote: every byte of it is read.</summary>
+    public bool ChecksumHolds() => ChecksumHolds(_bytes);
+
+    private static bool ChecksumHolds(ReadOnlySpan<byte> section)
+    {
+        Interlocked.Increment(ref PageIndexChecks.Computed);
+        int covered = section.Length - 4;
+        return Crc32c.Append(0, section[..covered]) == BinaryPrimitives.ReadUInt32LittleEndian(section[covered..]);
+    }
+
+    /// <summary>
+    /// Whether a row of the group filed a value under <paramref name="bucket"/>
+    /// (<c>PageIndexFormat.Bucket</c> of its name). Exact: the section lists its buckets. A bucket
+    /// it does not know is one the section can say nothing about — not one whose values are
+    /// absent.
+    /// </summary>
+    public bool Knows(ulong bucket)
+    {
+        var list = _bytes.Slice(_bucketsAt, _buckets * PageIndexFormat.BucketEntry);
+        int lo = 0, hi = _buckets - 1;
+        while (lo <= hi)
+        {
+            int   mid = (int)(((uint)lo + (uint)hi) >> 1);
+            ulong at  = BinaryPrimitives.ReadUInt64LittleEndian(list[(mid * PageIndexFormat.BucketEntry)..]);
+            if (at == bucket) return true;
+            if (at < bucket) lo = mid + 1; else hi = mid - 1;
+        }
+        return false;
+    }
+
+    /// <summary>The buckets the section lists — what a probe weighs.</summary>
+    public int Buckets => _buckets;
 
     /// <summary>
     /// Sets in <paramref name="pages"/> — zeroed, one bit a page, in the group's block order — the
@@ -317,8 +399,20 @@ public readonly ref struct PageIndexSection
         if (question.Shape != Shape)
             throw new ArgumentException("The question was built for sections of another shape.", nameof(question));
 
+        // An equality is put to the pages only when the group knows a bucket it may be filed in.
+        int equalities = question.Equalities;
+        Span<bool> asked = equalities <= 64 ? stackalloc bool[64] : new bool[equalities];
+        asked = asked[..equalities];
+        for (int i = 0; i < equalities; i++)
+        {
+            var  buckets = question.BucketsOf(i);
+            bool known   = false;
+            for (int b = 0; b < buckets.Length && !known; b++) known = Knows(buckets[b]);
+            asked[i] = known;
+        }
+
         var directory = _bytes.Slice(PageIndexFormat.HeaderSize, Pages * PageIndexFormat.DirectoryEntry);
-        int at   = PageIndexFormat.HeaderSize + directory.Length;
+        int at   = _filtersAt;
         int left = 0;
         for (int p = 0; p < Pages; p++)
         {
@@ -327,7 +421,7 @@ public readonly ref struct PageIndexSection
             int trigrams = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]);
             int grams    = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
 
-            if (question.MayMatch(_bytes.Slice(at, terms), _termProbes,
+            if (question.MayMatch(asked, _bytes.Slice(at, terms), _termProbes,
                                   _bytes.Slice(at + terms, trigrams), _trigramProbes,
                                   _bytes.Slice(at + terms + trigrams, grams), _gramProbes))
             {
@@ -346,5 +440,64 @@ public readonly ref struct PageIndexSection
         return ((int)BinaryPrimitives.ReadUInt32LittleEndian(entry),
                 (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]),
                 (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]));
+    }
+}
+
+/// <summary>
+/// WHICH PAGE INDEX SECTIONS WERE FOUND SOUND, AND WHEN — so that a query does not read a whole
+/// section to answer a question that touches a few bits of it.
+///
+/// <para>A section's checksum is over every byte, megabytes for a group; the question a query
+/// puts to it reads a few cache lines a page. Checked on every query, the checksum WAS the cost
+/// of the query: a lookup that opens one page of a million events spent nine tenths of its time
+/// proving again what the query before it had proved. So the proof is remembered: by the file's
+/// path and the group, for the very bytes it was made of (<see cref="IndexGroupFingerprint"/> —
+/// a file replaced under its name is another file), and for a while only. After
+/// <see cref="Holds"/> the section is read through again by the next query that asks it, so a
+/// file that rots on disk under a long-lived server is still noticed, at the cost of one pass a
+/// group in that time.</para>
+///
+/// <para>What is kept is a fingerprint and a time a group. The table is emptied when it reaches
+/// <see cref="MaxEntries"/> — files are merged away and their entries with them are never asked
+/// for again — and an emptied table costs one more pass a group.</para>
+/// </summary>
+public sealed class PageIndexChecks
+{
+    /// <summary>How long a section found sound is taken to be.</summary>
+    public static readonly TimeSpan Holds = TimeSpan.FromMinutes(10);
+
+    public const int MaxEntries = 1 << 16;
+
+    private readonly ConcurrentDictionary<(string Path, int Group), (IndexGroupFingerprint Bytes, long At)> _sound = new();
+    private readonly TimeProvider _time;
+
+    public PageIndexChecks() : this(TimeProvider.System) { }
+
+    internal PageIndexChecks(TimeProvider time) => _time = time;
+
+    /// <summary>
+    /// Checksums computed over a section — every one, whoever asked (<see cref="PageIndexSection"/>)
+    /// — and sections taken on the word of an earlier pass, over the process: what a test counts,
+    /// and the only sign that a query read megabytes it had no need of.
+    /// </summary>
+    internal static long Computed, Remembered;
+
+    /// <summary>True when these bytes of this group were found sound within <see cref="Holds"/>.</summary>
+    public bool IsSound(string path, int group, in IndexGroupFingerprint bytes)
+    {
+        if (_sound.TryGetValue((path, group), out var known) && known.Bytes == bytes &&
+            _time.GetElapsedTime(known.At) < Holds)
+        {
+            Interlocked.Increment(ref Remembered);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Records that the checksum of these bytes of this group has just been found to hold.</summary>
+    public void FoundSound(string path, int group, in IndexGroupFingerprint bytes)
+    {
+        if (_sound.Count >= MaxEntries) _sound.Clear();
+        _sound[(path, group)] = (bytes, _time.GetTimestamp());
     }
 }

@@ -1001,6 +1001,7 @@ public sealed partial class SegmentReader : ISegmentReader
             // same columns, and of those only the ones it leaves are built.
             int rows  = OpenPage(blockOffset, session!);
             int built = 0;
+            Interlocked.Increment(ref PagesOpened);
             try
             {
                 ulong[]? left = rowFilter is null
@@ -1530,6 +1531,34 @@ public sealed partial class SegmentReader : ISegmentReader
     // prefiltering hundreds of segments in parallel.
     public PooledSection RentInvertedIndexBytes(int group = 0) => RentSection(_groups[group].InvertedOffset);
 
+    /// <summary>What <see cref="ReadIndexSection"/> hands a section's bytes to.</summary>
+    public delegate TResult SectionReader<TState, TResult>(ReadOnlySpan<byte> section, ref TState state);
+
+    /// <summary>
+    /// Runs <paramref name="read"/> over the group's first index section WHERE IT LIES in the
+    /// mapped file, and returns what it returns. Nothing is copied: a reader that looks at a few
+    /// bits of a section touches those pages of the file and no more, where
+    /// <see cref="RentInvertedIndexBytes(int)"/> reads megabytes to answer the same question. A
+    /// group with no such section, and one whose section says it runs past the file, hand over
+    /// no bytes. The span must not outlive the call: the mapping is held only for its length.
+    /// </summary>
+    public unsafe TResult ReadIndexSection<TState, TResult>(int group, ref TState state, SectionReader<TState, TResult> read)
+    {
+        long at = _groups[group].InvertedOffset;
+        if (at <= 0 || at > _fileSize - 4) return read(default, ref state);
+        uint length = (uint)ReadInt32At(at);
+        if (length > int.MaxValue || length > _fileSize - at - 4) return read(default, ref state);
+
+        byte* basePtr = null;
+        var handle = _view.SafeMemoryMappedViewHandle;
+        handle.AcquirePointer(ref basePtr);
+        try
+        {
+            return read(new ReadOnlySpan<byte>(basePtr + _view.PointerOffset + at + 4, (int)length), ref state);
+        }
+        finally { if (basePtr is not null) handle.ReleasePointer(); }
+    }
+
     /// <summary>
     /// The first four bytes of the group's first index section as a little-endian number, or 0
     /// when the group has no such section. They say what KIND of index the group has — a section
@@ -1624,6 +1653,13 @@ public sealed partial class SegmentReader : ISegmentReader
     /// rows cannot tell an index that prunes from one that merely agrees.
     /// </summary>
     internal static long BlocksDecoded;
+
+    /// <summary>
+    /// Pages an event read opened, by any reader in this process: what a query of a store of
+    /// pages pays in, whatever its index named or left out. A DIAGNOSTIC like
+    /// <see cref="BlocksDecoded"/>, which counts the blocks of the formats before pages.
+    /// </summary>
+    internal static long PagesOpened;
 
     /// <summary>
     /// Rows an event read made into <see cref="LogEvent"/>s, by any reader in this process: every

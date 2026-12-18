@@ -72,10 +72,11 @@ public sealed record PageIndexOptions
 ///   header, 24 bytes, little-endian
 ///     u32 magic "APIX"   u8 version
 ///     u8 term probes     u8 trigram probes (0: no such filter)   u8 gram probes (0: no such filter)
-///     u8 gram length     u8 gram window    u16 0
+///     u8 gram length     u8 gram window    u8 depth the properties were flattened to   u8 0
 ///     u32 page count     u64 fingerprint of the case-fold table the text was folded with
 ///   directory, 12 bytes a page
 ///     u32 bytes of its term filter   u32 of its trigram filter   u32 of its gram filter
+///   buckets: u32 count, then u64 a bucket, ascending
 ///   the filters, page after page, in that order
 ///   u32 CRC-32C of everything before it
 /// </code>
@@ -97,6 +98,15 @@ public sealed record PageIndexOptions
 /// rules out holds no row for the question; what it lets through is read and judged by the
 /// filter itself. The pages of a section are the blocks of its group, in order: a section whose
 /// page count is not its group's block count describes something else and is not used.</para>
+///
+/// <para>A BUCKET THE GROUP DOES NOT KNOW SAYS NOTHING. The buckets are the exact list of every
+/// bucket a row of the group filed a value in (the header's own always among them). A term that
+/// no page holds proves the VALUE absent only where its bucket is in that list; a question about
+/// a bucket outside it is a question the index cannot answer, and it is not asked. That is the
+/// row index's rule ("property unknown to this group"), and it is what stands between a query
+/// and every way a filter can name a value otherwise than the walk files it — a path the group
+/// was not flattened down to, a list read through a key. The list is exact, not a filter: a
+/// bucket taken for known by mistake would turn "cannot say" into "no".</para>
 /// </summary>
 internal static class PageIndexFormat
 {
@@ -104,6 +114,7 @@ internal static class PageIndexFormat
     public const byte Version        = 1;
     public const int  HeaderSize     = 24;
     public const int  DirectoryEntry = 12;
+    public const int  BucketEntry    = 8;
 
     public const int MinGramLength = 4;
     public const int MaxGramLength = 8;
@@ -127,21 +138,27 @@ internal static class PageIndexFormat
 
     // ── A filter's bits ────────────────────────────────────────────────────────
     //
-    // The i-th of an entry's bits is at (h1 + i·h2) scaled into the filter, h1 and h2 the two
-    // halves of its hash and h2 made odd: two independent hashes are as good as k for a Bloom
-    // filter (Kirsch and Mitzenmacher), and one multiply puts a 32-bit number into a range that
-    // is not a power of two.
+    // The i-th of an entry's bits is at (a + i·b) mod m: a and b the two halves of its hash, each
+    // scaled into the filter's m bits by one multiply, and b made odd. Two independent hashes are
+    // as good as k for a Bloom filter (Kirsch and Mitzenmacher). The step is taken INSIDE the
+    // filter: a filter is whole 64-bit words, so m is a multiple of 64, and an odd step under
+    // sixteen probes never comes back to a bit it has set — every entry sets, and is asked
+    // through, as many different bits as it has probes. (Stepping the hash and scaling after
+    // gave an entry whose upper half is small all its bits in one place: one entry in m, and in
+    // a filter of a page with three terms that is one question in sixty-four answered by two
+    // bits.)
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Set(Span<byte> bits, ulong hash, int probes)
     {
-        ulong m  = (ulong)bits.Length << 3;
-        uint  h1 = (uint)hash, h2 = (uint)(hash >> 32) | 1;
+        uint m  = (uint)bits.Length << 3;
+        uint at = (uint)(((ulong)(uint)hash * m) >> 32);
+        uint by = (uint)(((hash >> 32) * m) >> 32) | 1;
         for (int i = 0; i < probes; i++)
         {
-            uint at = (uint)((h1 * m) >> 32);
             bits[(int)(at >> 3)] |= (byte)(1 << (int)(at & 7));
-            h1 += h2;
+            at += by;
+            if (at >= m) at -= m;
         }
     }
 
@@ -149,13 +166,14 @@ internal static class PageIndexFormat
     public static bool MayHold(ReadOnlySpan<byte> bits, ulong hash, int probes)
     {
         if (bits.IsEmpty) return false;
-        ulong m  = (ulong)bits.Length << 3;
-        uint  h1 = (uint)hash, h2 = (uint)(hash >> 32) | 1;
+        uint m  = (uint)bits.Length << 3;
+        uint at = (uint)(((ulong)(uint)hash * m) >> 32);
+        uint by = (uint)(((hash >> 32) * m) >> 32) | 1;
         for (int i = 0; i < probes; i++)
         {
-            uint at = (uint)((h1 * m) >> 32);
             if ((bits[(int)(at >> 3)] & (1 << (int)(at & 7))) == 0) return false;
-            h1 += h2;
+            at += by;
+            if (at >= m) at -= m;
         }
         return true;
     }

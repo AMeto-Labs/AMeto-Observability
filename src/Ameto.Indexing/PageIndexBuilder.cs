@@ -17,7 +17,8 @@ namespace Ameto.Indexing;
 /// page's distinct terms, trigrams and kept grams — and the filters of the pages already ended.
 /// A page that ends turns its sets into three Bloom filters sized for exactly what they hold,
 /// and the sets are emptied. So build memory does not grow with the group, and a filter is never
-/// asked to hold more than it was sized for: there is no forecast to get wrong.</para>
+/// asked to hold more than it was sized for: there is no forecast to get wrong. Beside them it
+/// keeps the group's buckets — one hash for every distinct property name, not for every row.</para>
 ///
 /// <para>The terms are <see cref="IndexWalk"/>'s, the same the row index is built from. This class
 /// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
@@ -31,6 +32,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
 
     // The page being filled.
     private Set64 _terms, _trigrams, _grams;
+    private Set64 _buckets;                    // of the whole group: every bucket a value was filed in
     private int   _rows;
     private int   _once;                       // what this page has been given already: see the Once* bits
     private const int OnceException = 1, OnceTrue = 2, OnceFalse = 4;
@@ -86,6 +88,19 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         _terms    = new Set64(16 * 1024);
         _trigrams = new Set64(_trigramProbes == 0 ? 16 : 16 * 1024);
         _grams    = new Set64(_gramProbes == 0 ? 16 : 4 * 1024);
+
+        // The header's buckets are known to every group, filed in or not: of them the walk's rule
+        // is whole — a row that has the field files it — so "no page holds it" is an answer even
+        // where no row of the group had the field at all.
+        _buckets = new Set64(256);
+        _buckets.Add(LevelBucket);
+        _buckets.Add(TemplateBucket);
+        _buckets.Add(PageIndexFormat.Bucket("@x.exists"u8));
+        _buckets.Add(PageIndexFormat.Bucket("@x.type"u8));
+        _buckets.Add(PageIndexFormat.Bucket("@x.inner.type"u8));
+        _buckets.Add(PageIndexFormat.Bucket("@tr"u8));
+        _buckets.Add(PageIndexFormat.Bucket("@sp"u8));
+        _buckets.Add(PageIndexFormat.Bucket("@service"u8));
     }
 
     /// <summary>Pages ended so far.</summary>
@@ -169,12 +184,15 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         invertedOffset = destination.Position;
 
         int directory = _pages * PageIndexFormat.DirectoryEntry;
-        int length    = checked(PageIndexFormat.HeaderSize + directory + _filtersLength + 4);
+        int known     = _buckets.Count;
+        int buckets   = checked(4 + known * PageIndexFormat.BucketEntry);
+        int length    = checked(PageIndexFormat.HeaderSize + directory + buckets + _filtersLength + 4);
 
-        byte[] head = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory);
+        byte[]  head   = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory + buckets);
+        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(known);
         try
         {
-            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory);
+            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory + buckets);
             BinaryPrimitives.WriteUInt32LittleEndian(span, (uint)length);
 
             var h = span.Slice(4, PageIndexFormat.HeaderSize);
@@ -185,7 +203,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
             h[7] = (byte)_gramProbes;
             h[8] = (byte)_options.GramLength;
             h[9] = (byte)_options.GramWindow;
-            h[10] = 0;
+            h[10] = (byte)Math.Min(MaxFlattenDepth, byte.MaxValue);
             h[11] = 0;
             BinaryPrimitives.WriteUInt32LittleEndian(h[12..], (uint)_pages);
             BinaryPrimitives.WriteUInt64LittleEndian(h[16..], CaseFold.Fingerprint);
@@ -193,6 +211,14 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
             var d = span[(4 + PageIndexFormat.HeaderSize)..];
             for (int i = 0; i < _pages * 3; i++)
                 BinaryPrimitives.WriteUInt32LittleEndian(d[(i * 4)..], (uint)_sizes[i]);
+
+            // Ascending, for the reader's search.
+            _buckets.CopyTo(sorted);
+            Array.Sort(sorted, 0, known);
+            var b = d[directory..];
+            BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)known);
+            for (int i = 0; i < known; i++)
+                BinaryPrimitives.WriteUInt64LittleEndian(b[(4 + i * PageIndexFormat.BucketEntry)..], sorted[i]);
 
             uint crc = Crc32c.Append(0, span[4..]);
             crc = Crc32c.Append(crc, _filters.AsSpan(0, _filtersLength));
@@ -206,6 +232,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         finally
         {
             ArrayPool<byte>.Shared.Return(head);
+            ArrayPool<ulong>.Shared.Return(sorted);
         }
 
         if (_malformedExceptions > 0 && _log is { } log && log.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Warning))
@@ -253,14 +280,22 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         Cut(units);
     }
 
+    /// <summary>A value filed under a bucket: a term of the page, and a bucket the group knows.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Keyed(ulong bucket, ulong value)
+    {
+        _terms.Add(PageIndexFormat.Term(bucket, value));
+        _buckets.Add(bucket);
+    }
+
     protected override void FileId(uint offset, ReadOnlySpan<byte> bucket, Span<byte> hex)
     {
         Ascii.ToUpperInPlace(hex, out _);
-        _terms.Add(PageIndexFormat.Term(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(hex)));
+        Keyed(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(hex));
     }
 
     protected override void FileHeaderString(uint offset, ReadOnlySpan<byte> bucket, ReadOnlySpan<byte> value) =>
-        _terms.Add(PageIndexFormat.Term(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(Fold(value, out _))));
+        Keyed(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(Fold(value, out _)));
 
     protected override void FileExceptionPresent(uint offset)
     {
@@ -286,7 +321,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
 
     protected override void FileBool(uint offset, ReadOnlySpan<byte> flatKey, bool value)
     {
-        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), value ? TrueValue : FalseValue));
+        Keyed(BucketOf(flatKey), value ? TrueValue : FalseValue);
 
         // A text predicate reads a bool as "True" or "False": two texts a page is given once each.
         int bit = value ? OnceTrue : OnceFalse;
@@ -299,12 +334,12 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
     {
         var   folded = Fold(value, out int units);
         ulong hash   = PageIndexFormat.Value(folded);
-        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), hash));
+        Keyed(BucketOf(flatKey), hash);
         Text(folded, hash, units);
     }
 
     protected override void FileNil(uint offset, ReadOnlySpan<byte> flatKey) =>
-        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), NullValue));
+        Keyed(BucketOf(flatKey), NullValue);
 
     /// <summary>
     /// A number is asked for by its typed spelling (<c>P = 5</c>) and searched in by its digits
@@ -312,7 +347,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
     /// </summary>
     protected override void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised)
     {
-        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), PageIndexFormat.Value(Fold(serialised, out _))));
+        Keyed(BucketOf(flatKey), PageIndexFormat.Value(Fold(serialised, out _)));
 
         var digits = Fold(plain, out int units);
         Text(digits, PageIndexFormat.Value(digits), units);
@@ -408,6 +443,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         if (_disposed) return;
         _disposed = true;
         _terms.Release();
+        _buckets.Release();
         _trigrams.Release();
         _grams.Release();
         ArrayPool<byte>.Shared.Return(_filters);
@@ -486,6 +522,16 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
             ulong[] slots = _slots;
             for (int s = 0; s <= _mask; s++)
                 if (slots[s] != 0) PageIndexFormat.Set(bits, slots[s], probes);
+        }
+
+        /// <summary>Copies every held hash into <paramref name="destination"/>, which has room for <see cref="Count"/>, in no order.</summary>
+        public readonly void CopyTo(Span<ulong> destination)
+        {
+            int n = 0;
+            if (_zero) destination[n++] = 0;
+            ulong[] slots = _slots;
+            for (int s = 0; s <= _mask; s++)
+                if (slots[s] != 0) destination[n++] = slots[s];
         }
 
         public void Clear()

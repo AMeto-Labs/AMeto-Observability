@@ -326,7 +326,8 @@ public sealed class SegmentIndexGroupTests : IDisposable
     /// reference the indexing layer.
     /// </summary>
     private (string Path, List<Row> Rows, int Groups) BuildSegment(
-        long groupBudget, string name = "0-1-0-0.seg", int? pageRows = null, int? pageBytes = null)
+        long groupBudget, string name = "0-1-0-0.seg", int? pageRows = null, int? pageBytes = null,
+        SegmentIndexSinkFactory? sink = null)
     {
         var pool = new StringInternPool();
         using var hot = new HotTierSegment(Events + 1, (long)Events * 640 + (8L << 20));
@@ -370,7 +371,7 @@ public sealed class SegmentIndexGroupTests : IDisposable
                    PageBytesCut = pageBytes ?? SegmentWriter.DefaultPageBytesCut,
                })
         {
-            sw.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot), (_, _) => new StubSink(() => ++groups));
+            sw.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot), sink ?? ((_, _) => new StubSink(() => ++groups)));
             sw.Finalise(new NodeId(0), new SegmentId(1UL));
         }
         return (path, rows, groups);
@@ -424,6 +425,127 @@ public sealed class SegmentIndexGroupTests : IDisposable
         Assert.Single(estimates);
         Assert.True(estimates[0] >= Events,
             $"forecast {estimates[0]} for a {Events + 1}-event group — the fat first row shrank it");
+    }
+
+    // ── A section read where it lies ──────────────────────────────────────────────────
+
+    /// <summary>
+    /// A section read in the mapped file is the section a rent copies out of it, byte for byte,
+    /// and each group's own: the stub's sections differ from group to group.
+    /// </summary>
+    [Fact]
+    public void ASectionReadWhereItLiesIsTheSectionARentCopies()
+    {
+        var (path, _, _) = BuildSegment(GroupBudget);
+        using var reader = SegmentReader.Open(path);
+        Assert.True(reader.Groups.Length > 2, $"{reader.Groups.Length} groups");
+
+        var seenBefore = new HashSet<string>();
+        for (int g = 0; g < reader.Groups.Length; g++)
+        {
+            byte[]? seen = null;
+            int length = reader.ReadIndexSection(g, ref seen, static (ReadOnlySpan<byte> section, ref byte[]? copy) =>
+            {
+                copy = section.ToArray();
+                return section.Length;
+            });
+
+            using var rented = reader.RentInvertedIndexBytes(g);
+            Assert.True(length > 0);
+            Assert.Equal(rented.Span.Length, length);
+            Assert.Equal(rented.Span.ToArray(), seen);
+            Assert.Equal(reader.IndexSectionLead(g), BinaryPrimitives.ReadUInt32LittleEndian(seen));
+            Assert.True(seenBefore.Add(Convert.ToHexString(seen!)), $"group {g} was handed another group's section");
+        }
+    }
+
+    /// <summary>A group with no first section hands over no bytes, once, and its lead reads as none.</summary>
+    [Fact]
+    public void AGroupWithoutAFirstSectionHandsOverNoBytes()
+    {
+        var (path, _, _) = BuildSegment(GroupBudget, sink: static (_, _) => new LastSectionOnlySink());
+        using var reader = SegmentReader.Open(path);
+        Assert.True(reader.Groups.Length > 2, $"{reader.Groups.Length} groups");
+
+        // A run that puts its own index under every segment (AMETO_TEST_INDEX) replaces the sink:
+        // there the premise is gone and the case says nothing.
+        if (SegmentWriter.SinkFactoryOverride is not null) return;
+
+        for (int g = 0; g < reader.Groups.Length; g++)
+        {
+            Assert.Equal(0L, reader.Groups[g].InvertedOffset);
+            Assert.True(reader.Groups[g].BloomOffset > 0);
+
+            int calls  = 0;
+            int length = reader.ReadIndexSection(g, ref calls, static (ReadOnlySpan<byte> section, ref int n) =>
+            {
+                n++;
+                return section.Length;
+            });
+            Assert.Equal(0, length);
+            Assert.Equal(1, calls);
+            Assert.Equal(0u, reader.IndexSectionLead(g));
+        }
+    }
+
+    /// <summary>
+    /// A section whose length says it runs past the end of the file hands over no bytes: the
+    /// span it would be is not one the mapping has.
+    /// </summary>
+    [Theory]
+    [InlineData(0x7FFFFFF0u)]
+    [InlineData(0xFFFFFFFFu)]
+    [InlineData(0x80000000u)]
+    public void ASectionThatSaysItRunsPastTheFileHandsOverNoBytes(uint length)
+    {
+        var (path, _, _) = BuildSegment(GroupBudget);
+        long at;
+        int  last;
+        using (var reader = SegmentReader.Open(path))
+        {
+            last = reader.Groups.Length - 1;
+            at   = reader.Groups[last].InvertedOffset;
+            Assert.True(at > 0);
+        }
+
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+        {
+            Span<byte> said = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(said, length);
+            file.Position = at;
+            file.Write(said);
+        }
+
+        using var damaged = SegmentReader.Open(path);
+        int calls = 0;
+        int handed = damaged.ReadIndexSection(last, ref calls, static (ReadOnlySpan<byte> section, ref int n) =>
+        {
+            n++;
+            return section.Length;
+        });
+        Assert.Equal(0, handed);
+        Assert.Equal(1, calls);
+
+        // The group before it is read as it was.
+        Assert.True(damaged.ReadIndexSection(last - 1, ref calls, static (ReadOnlySpan<byte> section, ref int n) => section.Length) > 0);
+    }
+
+    /// <summary>A sink that writes the last of the three sections and neither of the first two.</summary>
+    private sealed class LastSectionOnlySink : ISegmentIndexSink
+    {
+        public void Add(uint fileOrdinal, in SegmentEventRef ev) { }
+
+        public long BloomTermsAdded   => 0;
+        public long BloomTermCapacity => 0;
+
+        public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset)
+        {
+            invertedOffset = 0;
+            trigramOffset  = 0;
+            bloomOffset    = ISegmentIndexSink.WriteFramed(destination, "the last one"u8.ToArray());
+        }
+
+        public void Dispose() { }
     }
 
     /// <summary>
