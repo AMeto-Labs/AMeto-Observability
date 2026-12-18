@@ -116,6 +116,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         (Ok("GET /odd", 5, 600), []),                                                                                     // just past 5xx
         (Ok("x^y$z+w?{1}|q", 5), []),                                                                                     // the signs a pattern reads; with | unescaped, nothing matches
         (Ok("a.\nb", 5), []),                                                                                             // a line feed in the name
+        (Ok("a.\nb!", 5), []),                                                                                            // and another, so the row tells from a.b
     ];
 
     /// <summary>Every trace twenty minutes ago, ten milliseconds apart, its spans a millisecond after its root.</summary>
@@ -202,12 +203,12 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { """{ nestedSetParent < 0 && name =~ ".*pay.*" }""", 5 },                 // the roots of pay, PAYMENT, pay/status, pay now and send pay, not the child named pay
         { """{ nestedSetParent < 0 && name =~ ".*PAY.*" }""", 5 },
         { """{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }""", 2 },
-        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 22 },                    // all 24 roots but 0 and 0.5 ms less a nanosecond
+        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 23 },                    // all 25 roots but 0 and 0.5 ms less a nanosecond
         { "{ nestedSetParent < 0 && duration <= 0ms }", 1 },
-        { "{ nestedSetParent < 0 }", 24 },                                         // a minimum of 0: every trace whose root arrived
+        { "{ nestedSetParent < 0 }", 25 },                                         // a minimum of 0: every trace whose root arrived
         { "{ nestedSetParent < 0 && duration >= 0.5ms && duration <= 0.5ms }", 1 },
         { "{ nestedSetParent < 0 && duration >= 1ms && duration <= 2.5ms }", 3 },
-        { "{ nestedSetParent < 0 && duration >= 1e-7ms }", 23 },                   // an exponent, as String(ms) writes it: all but 0
+        { "{ nestedSetParent < 0 && duration >= 1e-7ms }", 24 },                   // an exponent, as String(ms) writes it: all but 0
         { "{ nestedSetParent < 0 && .http.status_code = 404 }", 2 },               // not the children of 404
         { "{ nestedSetParent < 0 && .http.status_code >= 200 && .http.status_code < 300 }", 5 },   // not 300
         { "{ nestedSetParent < 0 && .http.status_code >= 500 && .http.status_code < 600 }", 2 },   // not 600, nor the rootless 500
@@ -223,7 +224,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { """{ nestedSetParent < 0 && name =~ ".* pay.*" }""", 1 },                // send pay, not GET /pay or the child SELECT pay
         { "{ nestedSetParent < 0 && duration >= 200ms }", 2 },                     // a blank service and name: pay and PAYMENT, not the rootless 300 ms
         { "{ nestedSetParent < 0 && name =~ `.*x\\^y\\$z\\+w\\?\\{1\\}\\|q.*` }", 1 },   // | is a sign, not a choice
-        { """{ nestedSetParent < 0 && name =~ ".*a\\.\nb.*" }""", 1 },             // not a.b
+        { """{ nestedSetParent < 0 && name =~ ".*a\\.\nb.*" }""", 2 },             // both, not a.b
     };
 
     [Theory]
@@ -272,7 +273,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     [InlineData("""{ service = "checkout" && status = error && name =~ ".*pay.*" }""", 1, 2)]   // pay/status; and the span of the trace with no root
     [InlineData("""{ service = "checkout" }""",                                       3, 5)]   // its traces whose root arrived; each of its spans
     [InlineData("{ status = error }",                                                 5, 6)]   // a trace with an error; each failed span
-    [InlineData("",                                                                    25, 32)] // every trace; every span
+    [InlineData("",                                                                    26, 33)] // every trace; every span
     public async Task A_service_or_a_status_alone_counts_spans(string query, int listed, int counted)
     {
         await Seed();
