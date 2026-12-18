@@ -705,6 +705,9 @@ public sealed class RegexPredicate : SpanPredicate
     /// <summary>Test hook: the expression the pattern became.</summary>
     internal Regex RegexForTest => _regex;
 
+    /// <summary>Test hook: the lock a match is made under, for a test to stand in for another query's match.</summary>
+    internal Lock MatchLockForTest => _counted;
+
     /// <summary>Test hook: whether an answer was asked of the second engine.</summary>
     internal bool AskedAgainForTest => _backtracking is not null;
 
@@ -751,13 +754,13 @@ public sealed class RegexPredicate : SpanPredicate
     /// </summary>
     private bool Answer(ReadOnlySpan<char> text)
     {
-        var  budget  = TraceQLMatchBudget.Current;
-        long started = budget?.Started() ?? 0;
-        bool answer;
-        try { answer = IsMatch(text) != Negated; }
+        var  budget = TraceQLMatchBudget.Current;
+        long started;
+        bool matches;
+        try { matches = IsMatch(text, budget, out started); }
         catch (RegexMatchTimeoutException) { throw TooSlow(text.Length); }
         budget?.Charge(started, this, text.Length);
-        return answer;
+        return matches != Negated;
     }
 
     /// <summary>
@@ -770,11 +773,16 @@ public sealed class RegexPredicate : SpanPredicate
     /// <para>THE SECOND ENGINE IS THE BACKTRACKING ONE, which reads the same patterns to the same
     /// answers, needs no automaton, and looks at its clock however long the value. What it can be is
     /// slow, and then the query ends as it does for any match past its clock.</para>
+    ///
+    /// <para><paramref name="started"/> IS READ INSIDE THE LOCK. An alert rule's check and preview match one
+    /// predicate, and the wait for the other's match is not this query's matching: charged, it could end a check
+    /// that had matched for a moment.</para>
     /// </summary>
-    private bool IsMatch(ReadOnlySpan<char> text)
+    private bool IsMatch(ReadOnlySpan<char> text, TraceQLMatchBudget? budget, out long started)
     {
         lock (_counted)
         {
+            started = budget?.Started() ?? 0;
             long before = GC.GetAllocatedBytesForCurrentThread();
             try
             {

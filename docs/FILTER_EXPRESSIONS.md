@@ -100,12 +100,14 @@ A property is compared in the terms of the value it holds, whatever the literal 
 | `true` / `false` | with `true` / `false`, or the text `'true'` / `'false'` in any case | `Enabled = 'TRUE'` matches; `Enabled = 0`, `= 1` or `= 'no'` match no bool, so `!=` holds |
 
 A number that does not compare — text that is not numeric, `NaN` — satisfies neither `=` nor `!=`. A stored NaN is
-found by the text that names it, `Ratio = 'NaN'`, and `Ratio != 'NaN'` leaves every other number.
+found by the text that names it, `Ratio = 'NaN'`, and `Ratio != 'NaN'` leaves every other number. `Ratio >= 'NaN'` and
+`Ratio <= 'NaN'` are true of a NaN too, and of nothing else.
 Two properties compared with each other (`A = B`) compare by the numbers they hold, so `A = B` and
 `B = A` agree whatever their types: an integer equals a floating-point value only where that value
 is exactly the integer.
 The results of functions (`round`, `bucket`, `toNumber`, …) are compared as doubles that are equal
-within 1e-15, since their own arithmetic can land a hair off the value meant.
+within 1e-15, since their own arithmetic can land a hair off the value meant. A NaN or an infinity among them is found by
+its name, as a stored one is: `coalesce(Ratio, 0) = 'NaN'`.
 
 `contains`, `startsWith`, `endsWith`, `like`, `in`, the regex functions and the text functions
 read a number as its invariant digits — `12.5`, never `12,5`, and `-` as the minus sign —
@@ -323,7 +325,7 @@ lastIndexOf(Path, '/') >= 0
 
 ### `replace(Property, 'from', 'to')` (in comparisons)
 
-Replaces all literal occurrences.
+Replaces all literal occurrences. The text to replace cannot be empty.
 
 ```
 replace(Path, '/api', '/v1') = '/v1/users'
@@ -340,7 +342,8 @@ concat(FirstName, ' ', LastName) = 'John Smith'
 ### `datePart(Property, 'part', offsetHours?)` (in comparisons)
 
 Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`. A value that is no instant, or one whose
-clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`.
+clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`. The offset
+is in whole hours, -14 to 14, in all three.
 
 ```
 datePart(StartedAt, 'hour', 0) = 10

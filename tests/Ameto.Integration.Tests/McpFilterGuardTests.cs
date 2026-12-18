@@ -1191,6 +1191,15 @@ public sealed class McpFilterGuardTests
         Assert.False(narrowed.Matches(Event("Payment declined", new() { ["A"] = 1, ["B"] = 2, ["C"] = 3 }, service: "ameto-mcp")));
     }
 
+    /// <summary>A chain is described as it is written: its members side by side, and a group in it as a group of its own.</summary>
+    [Theory]
+    [InlineData("has(a) and has(b) and has(c)",   "and(has(1:a;),has(1:b;),has(1:c;))")]
+    [InlineData("has(a) and (has(b) and has(c))", "and(has(1:a;),and(has(1:b;),has(1:c;)))")]
+    [InlineData("has(a) and has(b) or has(c)",    "or(and(has(1:a;),has(1:b;)),has(1:c;))")]
+    [InlineData("has(a) or has(b) or has(c)",     "or(has(1:a;),has(1:b;),has(1:c;))")]
+    public void AChain_IsDescribedFlat(string filter, string line) =>
+        Assert.Equal(line, FilterGuard.Describe(FilterParser.Parse(filter)));
+
     [Fact]
     public void ALongFilter_IsWrittenLong_NotDeep()
     {

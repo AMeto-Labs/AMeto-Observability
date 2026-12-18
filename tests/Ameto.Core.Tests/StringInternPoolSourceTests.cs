@@ -85,7 +85,12 @@ public sealed class StringInternPoolSourceTests
     [Fact]
     public void Fifty_such_services_leave_room_for_the_next()
     {
+        // Pooled at a second sight, a minute on: the names take AtOnce of the pool at once, and the rest of them were one
+        // service of none — sixteen such services, and not fifty.
+        for (int sight = 0; sight < 3; sight++, _clock.Advance(StringInternPool.NameSightsApart))
+            for (int s = 0; s < 50; s++) Name("noisy-" + s);
         int[] noisy = [.. Enumerable.Range(0, 50).Select(s => Name("noisy-" + s))];
+        Assert.DoesNotContain(StringInternPool.NoService, noisy);
         for (int i = 0; i < Size; i++)
             foreach (int s in noisy) { Take($"user {i} of {s}", s); Take($"user {i} of {s}", s); }
 

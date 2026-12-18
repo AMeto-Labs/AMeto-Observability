@@ -439,9 +439,12 @@ internal sealed class TraceStorageHostedService : IHostedService, IAsyncDisposab
 
     public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
 
-    public async Task StopAsync(CancellationToken ct) => await _engine.DisposeAsync();
+    // Not async, here and in DisposeAsync: an await of the teardown that cannot be set up (out of memory) would end the stop
+    // with that error while the teardown still runs, and the host would go on to stop the next service. The teardown's own
+    // task is handed to the host instead (SharedTeardown).
+    public Task StopAsync(CancellationToken ct) => _engine.DisposeAsync().AsTask();
 
-    public async ValueTask DisposeAsync() => await _engine.DisposeAsync();
+    public ValueTask DisposeAsync() => _engine.DisposeAsync();
 }
 
 internal sealed class SpanDrainerService : IHostedService, IAsyncDisposable
@@ -449,8 +452,9 @@ internal sealed class SpanDrainerService : IHostedService, IAsyncDisposable
     private readonly SpanDrainer _drainer;
     public SpanDrainerService(SpanDrainer d) => _drainer = d;
     public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
-    public async Task StopAsync(CancellationToken ct) => await _drainer.DisposeAsync();
-    public async ValueTask DisposeAsync() => await _drainer.DisposeAsync();
+    // Not async: see TraceStorageHostedService.
+    public Task StopAsync(CancellationToken ct) => _drainer.DisposeAsync().AsTask();
+    public ValueTask DisposeAsync() => _drainer.DisposeAsync();
 }
 
 internal sealed class TraceCompactionWorker(TraceStorageEngine engine, ILogger<TraceCompactionWorker> logger)

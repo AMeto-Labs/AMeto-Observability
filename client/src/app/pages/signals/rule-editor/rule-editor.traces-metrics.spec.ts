@@ -143,6 +143,20 @@ describe('the rule editor, for trace and metric rules', () => {
       + 'leaves them out: the rule reads more than the page searched for.');
   });
 
+  it('says an HTTP status off the page\'s address was left out, alone and beside a bound', async () => {
+    const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q: '{ service = "checkout" }', dropped: 'http' });
+    fixture.detectChanges();
+    expect(text(el.querySelector('.dropped'))).toBe("The Traces filter's HTTP status is neither a code (500) nor a class (5xx), so this filter "
+      + 'leaves it out: the rule reads more than the page searched for.');
+
+    TestBed.resetTestingModule();
+    const both = setup({}, { from: 'traces', mode: 'filter', q: '{ status = error }', dropped: 'max,http' });
+    both.fixture.detectChanges();
+    expect(text(both.el.querySelector('.dropped'))).toBe("The Traces filter's maximum duration is not carried over to a rule yet (only a whole "
+      + 'number of milliseconds above 0 is), and its HTTP status is neither a code (500) nor a class (5xx), so this filter leaves them out: '
+      + 'the rule reads more than the page searched for.');
+  });
+
   it('starts from every span when the Traces page had no search', async () => {
     const { fixture, ed, el } = setup({}, { from: 'traces' });
     await wait(400);   // past the check: no word on an empty filter while it is being checked

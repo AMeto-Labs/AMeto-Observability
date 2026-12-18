@@ -2,6 +2,7 @@ using System.Text;
 using Ameto.Core;
 using Ameto.Ingestion;
 using Ameto.Storage;
+using Ameto.Testing;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ameto.Integration.Tests;
@@ -55,31 +56,17 @@ public sealed class IngestInternShareTests : IDisposable
         Assert.True(texts.Count(t => pool.TryGet(t.AsSpan(), out _, out _)) > pooled, "a later request could add nothing to the pool");
     }
 
-    /// <summary>One request of three hundred distinct short templates: past a request's share of the pool's count.</summary>
-    [Fact]
-    public async Task A_request_of_many_distinct_texts_adds_no_more_of_them_to_the_pool_than_its_share()
-    {
-        var (storage, endpoint) = Endpoint();
-        await using var owned = storage;
-        var pool = storage.TemplatePool;
-
-        var texts = Enumerable.Range(0, 300).Select(i => "template " + i + " {n}").ToArray();
-        using (var batch = endpoint.BeginBatch())
-        {
-            foreach (var t in texts) Assert.True(Stage(batch, t));
-            await batch.CommitAsync();
-        }
-
-        int pooled = texts.Count(t => pool.TryGet(t.AsSpan(), out _, out _));
-        Assert.True(pooled <= StringInternPool.DefaultMaxPoolSize / 256, $"one request added {pooled} new texts to the pool, past a request's share of {StringInternPool.DefaultMaxPoolSize / 256}");
-    }
-
     /// <summary>
     /// Round-6 review (F4): only StageRaw's template intern was pinned to the share — a mutant that dropped it at every
     /// other site passed 450 tests. Each site a request's texts reach the pool through takes them under its share: three
     /// hundred distinct texts through one site, and no more of them are pooled than a request's share of the count.
+    ///
+    /// <para>A service, and the names of services together, take as many texts AT ONCE as that share is (#138), so a request
+    /// of new texts alone is held by that rule with no share at all. Here the texts were seen before, a minute ago, under a
+    /// service that had its first 256 already: the pool would take every one of them, and only the share stops it.</para>
     /// </summary>
     [Theory]
+    [InlineData("raw template")]
     [InlineData("raw service")]
     [InlineData("oversized service")]
     [InlineData("clef template")]
@@ -90,20 +77,39 @@ public sealed class IngestInternShareTests : IDisposable
     {
         var (storage, endpoint) = Endpoint(maxEventPayloadBytes: 1024);
         await using var owned = storage;
-        var pool = storage.TemplatePool;
+        var pool  = storage.TemplatePool;
+        var clock = new ManualTimeProvider();
+        pool.SightsClockForTest = clock;                    // before the pool's first text that comes with a service
 
-        var  texts = Enumerable.Range(0, 300).Select(i => site.Replace(' ', '.') + "." + i).ToArray();
+        const int Share = StringInternPool.DefaultMaxPoolSize / StringInternPool.RequestShareDivisorTexts;
+        string prefix = site.Replace(' ', '.').Replace("'", "");
+        var  texts = Enumerable.Range(0, 300).Select(i => prefix + "." + i).ToArray();
         long ts    = DateTimeOffset.UtcNow.UtcTicks;
         byte info  = (byte)Ameto.Core.LogLevel.Information;
         byte[] props = [0x80], tooLong = new byte[2048];
         tooLong[0] = 0x80;
-        using (var batch = endpoint.BeginBatch())
+        await Send([.. Enumerable.Range(0, Share).Select(i => prefix + ".first." + i)]);   // what is taken at once
+        await Send(texts);
+        int before = Pooled();
+        Assert.InRange(before, 0, 3);                       // setup: the pool takes none at its first sight (but a last one at once, a pair of one hash)
+        clock.Advance(StringInternPool.NameSightsApart);
+        await Send(texts);
+        int added = Pooled() - before;
+
+        Assert.True(added <= Share, $"{site}: one request added {added} of its 300 texts to the pool, past a request's share of {Share}");
+        Assert.True(added >= Share - 20, $"setup: {site}: the pool took only {added} of the texts at their second sight");
+
+        int Pooled() => texts.Count(t => pool.TryGet(t.AsSpan(), out _, out _));
+
+        async Task Send(string[] request)
         {
-            foreach (var t in texts)
+            using var batch = endpoint.BeginBatch();
+            foreach (var t in request)
             {
                 byte[] text = Encoding.UTF8.GetBytes(t);
                 switch (site)
                 {
+                    case "raw template":                Assert.True(batch.TryIngestRaw(ts, info, text, props, 0, 0, 0, "svc"u8)); break;
                     case "raw service":                 Assert.True(batch.TryIngestRaw(ts, info, "t"u8, props, 0, 0, 0, text)); break;
                     case "oversized service":           Assert.False(batch.TryIngestOversized(ts, info, "t"u8, 1L << 20, 0, 0, 0, text, serviceIdx: -1)); break;
                     case "clef template":               Assert.True(batch.TryIngestClef(ts, info, text, null, props, 0, 0, 0, "svc"u8)); break;
@@ -115,10 +121,6 @@ public sealed class IngestInternShareTests : IDisposable
             }
             await batch.CommitAsync();
         }
-
-        int pooled = texts.Count(t => pool.TryGet(t.AsSpan(), out _, out _));
-        Assert.True(pooled <= StringInternPool.DefaultMaxPoolSize / 256,
-                    $"{site}: one request added {pooled} of its 300 new texts to the pool, past a request's share of {StringInternPool.DefaultMaxPoolSize / 256}");
     }
 
     private (StorageEngine, IngestionEndpoint) Endpoint(int? maxEventPayloadBytes = null)

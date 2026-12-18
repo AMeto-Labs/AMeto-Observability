@@ -117,6 +117,19 @@ describe('the alert rules list', () => {
     expect(manager.button('Edit')).toBeNull();
   });
 
+  it('says what a silence and a maintenance window let through, to every role, with nothing muted yet', () => {
+    for (const role of ['admin', 'viewer'] as const) {
+      const { fixture, page, el } = setup({ role, api: { getAlertSilences: () => of([]), getMaintenance: () => of([]) } });
+      page.setTab('silences');
+      fixture.detectChanges();
+      expect([...el.querySelectorAll('.mute-hint')].map(p => [p.previousElementSibling?.classList.contains('sub-hdr'), p.textContent])).toEqual([
+        [true, 'A silence mutes a rule\'s notifications. The resolve of an incident announced before it still goes out.'],
+        [role === 'viewer', 'Times are UTC. While a window is active, matching rules\' notifications are muted. The resolve of an incident announced before it still goes out.'],
+      ]);
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('tells a viewer with no rules who creates them, rather than to press buttons it does not have', () => {
     const { el } = setup({ role: 'viewer', rules: [] });
     expect(el.querySelector('.panel-empty')?.textContent).toContain('Rules are created by an admin');
@@ -207,10 +220,12 @@ describe('the alert rules list', () => {
   describe('a rule its own filter stops', () => {
     const words = 'The regular expression "(.{0,30}){30}timeout" ran longer than 250 ms on one value of 4812 characters, and the query was stopped. '
       + 'A counted repetition inside another one makes a pattern slow; write it without them';
-    const since = new Date(Date.now() - 25 * 60_000).toISOString();
     const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ .m =~ "(.{0,30}){30}timeout" }', measure: { kind: 'Count', property: null } };
-    const state = (error: string | null): AlertStateSnapshot =>
-      ({ ruleId: 't', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since, error } });
+    // The time is the test's own: taken once for all of them, it would be 26 minutes ago by the time a slow run gets to the last.
+    const state = (error: string | null): AlertStateSnapshot => {
+      const since = new Date(Date.now() - 25 * 60_000).toISOString();
+      return { ruleId: 't', state: 'Firing', lastValue: 9, evaluatedAt: since, skipped: { reason: 'failed', since, error } };
+    };
     const line = (el: HTMLElement) => el.querySelector('.rule-error')?.textContent?.replace(/\s+/g, ' ').trim();
 
     it('says why in the filter\'s words, whole, and opens the rule to fix it', () => {

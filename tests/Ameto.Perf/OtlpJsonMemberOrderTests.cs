@@ -330,6 +330,16 @@ public sealed class OtlpJsonMemberOrderTests
         Assert.Equal([("unknown", "")], Spans(Scopes(), "\"resource\":null"));
     }
 
+    /// <summary>A null resource is one that is not set: the look-ahead goes past it, and it is not taken for the one read ahead.</summary>
+    [Fact]
+    public void A_null_resource_hides_no_other()
+    {
+        (string, string) orders = ("orders", "deployment.environment");
+        Assert.Equal([orders],         Spans(Scopes(), "\"resource\":null", OrdersResource));
+        Assert.Equal([orders, orders], Spans(Scopes(), "\"resource\":null", OrdersResource, Scopes()));
+        Assert.Equal([orders, orders], Spans(Scopes(), OrdersResource, "\"resource\":null", Scopes()));
+    }
+
     // ── The bodies ────────────────────────────────────────────────────────────
 
     private static readonly JsonSerializerOptions Dom = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

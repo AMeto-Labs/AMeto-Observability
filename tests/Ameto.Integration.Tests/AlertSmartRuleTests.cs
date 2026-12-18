@@ -144,13 +144,14 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         public TimeSpan        For        = TimeSpan.Zero;
         public TimeSpan        Cooldown   = TimeSpan.Zero;
         public TimeSpan        Escalate   = TimeSpan.Zero;
+        public AlertSeverity   Severity   = AlertSeverity.Warning;
         public IReadOnlyList<AlertChannel> Channels = [Hook(Main)];
 
         public AlertRule Build() => new()
         {
             Id = Id, Name = Id, Enabled = Enabled, Source = AlertSource.Log, Filter = Filter, Measure = Measure, GroupBy = GroupBy,
             PerGroup = PerGroup, MaxGroups = MaxGroups, NoData = NoData, Comparator = Comparator, Threshold = Threshold,
-            Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate, Channels = Channels,
+            Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate, Severity = Severity, Channels = Channels,
         };
     }
 
@@ -1942,7 +1943,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
         Assert.Empty(_sent);
-        Assert.Equal(row, StoredState(rule));
+        AssertSameRow(row, StoredState(rule));
         Assert.Single(_log.Lines, l => l.StartsWith(
             "Alert rule unread has a state on disk, and is not among the rules this server could read", StringComparison.Ordinal));
         Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Alert rule unread is deleted", StringComparison.Ordinal));
@@ -2023,7 +2024,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Null(StoredState(gone));
         Assert.Single(_log.Lines, l => l.Contains("Alert rule gone-beside is deleted, and 1 incident(s) of it were firing", StringComparison.Ordinal));
-        Assert.Equal(kept, StoredState(unread));
+        AssertSameRow(kept, StoredState(unread));
         Assert.Single(_log.Lines, l => l.Contains("Alert rule unread-beside has a state on disk", StringComparison.Ordinal));
     }
 
@@ -2534,6 +2535,15 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
     /// <summary>A rule's own row in <c>alert_state</c>; null when it has none.</summary>
     private AlertStateRow? StoredState(AlertRule rule) => _persist.LoadStates().SingleOrDefault(s => s.RuleId == rule.Id);
+
+    /// <summary>The same row, its sets of receivers by what they hold: a record compares them as references.</summary>
+    private static void AssertSameRow(AlertStateRow? expected, AlertStateRow? actual)
+    {
+        Assert.NotNull(expected);
+        Assert.Equal(expected with { Missed = null, Reached = null }, actual! with { Missed = null, Reached = null });
+        Assert.Equal(expected.Missed?.Order(), actual.Missed?.Order());
+        Assert.Equal(expected.Reached?.Order(), actual.Reached?.Order());
+    }
 
     // ── Search slots ─────────────────────────────────────────────────────────────
 
@@ -3482,6 +3492,48 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
         Assert.True(wire.AllAnswered("hooks.invalid"));
         Assert.DoesNotContain(_log.Lines, l => l.Contains("not waited for", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// And when that wait cannot be set up — out of memory at the await (AlertShutdownTests has the wait for the loop):
+    /// the stop still returns only after they are answered. The teardown's await of the drain, or the drain's own await.
+    /// </summary>
+    [Theory]
+    [InlineData("<DisposeCoreAsync>")]
+    [InlineData("<DrainSendsAsync>")]
+    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications(string failedIn)
+    {
+        var time = new ManualTimeProvider();
+        var wire = new GatedWebhook("hooks.invalid");
+        var ev = NewEvaluator(dispatcher: new AlertDispatcher(NullLogger<AlertDispatcher>.Instance, wire), time: time);
+        _more.Add(ev);
+        Write(_t0, "payments", 5);
+        Save(SplitRule("stop", 3, b => b.Channels = [new WebhookChannel { Url = "https://hooks.invalid/x" }]));
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(1));
+        await Until(() => wire.Of("hooks.invalid").Count == 1, "the notification on the wire");
+        await Until(() => ev.LoopEndedForTest, "the loop, which this evaluator never runs, to end");   // so the wait failed is the second
+
+        int failed = 0;
+        bool Fails(Type stateMachine)
+        {
+            if (stateMachine.DeclaringType != typeof(AlertEvaluator) || !stateMachine.Name.Contains(failedIn, StringComparison.Ordinal)) return false;
+            Interlocked.Increment(ref failed);
+            return true;
+        }
+
+        var stop = Task.Run(() =>
+        {
+            Ameto.Core.OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+            Ameto.Core.OwnerAsync.LaterSuspensionFailsForTest.Value = (t, _) => Fails(t);
+            return ev.DisposeAsync().AsTask();
+        });
+        await Until(() => Volatile.Read(ref failed) > 0, "the wait for the notifications to fail");
+        bool left = stop.Wait(200);   // a pause that can only give a stop that does not wait the time to return
+        wire.Let("hooks.invalid", 0);
+        await stop.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(left, "the stop returned with a notification still on the wire");
+        Assert.True(wire.AllAnswered("hooks.invalid"));
     }
 
     /// <summary>

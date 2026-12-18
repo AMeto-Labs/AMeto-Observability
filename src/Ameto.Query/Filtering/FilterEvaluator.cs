@@ -859,7 +859,7 @@ public static class FilterEvaluator
         {
             NumberRule.AgainstValue    => Holds(IndexValueForms.CompareNumber(left, right), op),
             NumberRule.AgainstProperty => Holds(IndexValueForms.CompareProperties(left, right), op),
-            _                          => CompareNumbers(ToDouble(left), ToDouble(right), op),
+            _                          => CompareComputed(left, right, op),
         };
     }
 
@@ -923,12 +923,21 @@ public static class FilterEvaluator
 
     /// <summary>
     /// The numeric tail of <see cref="Compare(object?, object?, CompareOp)"/> — a computed value
-    /// against a literal, through doubles, with equality inside 1e-15.
+    /// against a literal, through doubles, with equality inside 1e-15. Text that reads as no number, and text that
+    /// names NaN, compare as they do with a property (<see cref="IndexValueForms.CompareDouble"/>): the value
+    /// <c>coalesce(P, 0)</c> and <c>elementAt(P, 0)</c> give is the event's own.
     /// </summary>
+    private static bool CompareComputed(object left, object right, CompareOp op)
+    {
+        double r = ToDouble(right);
+        return double.IsNaN(r) ? Holds(IndexValueForms.CompareNumber(left, right), op) : CompareNumbers(ToDouble(left), r, op);
+    }
+
+    /// <summary>Two infinities of one sign are equal, and have no difference to hold to the tolerance.</summary>
     private static bool CompareNumbers(double left, double right, CompareOp op) => op switch
     {
-        CompareOp.Eq => Math.Abs(left - right) < 1e-15,
-        CompareOp.Ne => Math.Abs(left - right) >= 1e-15,
+        CompareOp.Eq => left == right || Math.Abs(left - right) < 1e-15,
+        CompareOp.Ne => left != right && Math.Abs(left - right) >= 1e-15,
         CompareOp.Lt => left <  right,
         CompareOp.Le => left <= right,
         CompareOp.Gt => left >  right,
@@ -1992,8 +2001,8 @@ public static class FilterEvaluator
 
     /// <summary>
     /// An instant as a clock <paramref name="hours"/> from UTC has it; false where that clock is past the calendar's first
-    /// day or its last, which is one event's value and no reason to end a search. An offset no clock has (past 14 hours)
-    /// is the filter's mistake, and throws as it did.
+    /// day or its last, which is one event's value and no reason to end a search. (An offset no clock has is the filter's
+    /// mistake, and the parser refuses it.)
     /// </summary>
     private static bool TryShift(ref DateTimeOffset instant, int hours)
     {

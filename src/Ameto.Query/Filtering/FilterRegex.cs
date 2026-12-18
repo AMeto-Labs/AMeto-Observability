@@ -18,6 +18,10 @@ namespace Ameto.Query.Filtering;
 /// fall back to the backtracking engine, where a match timeout bounds the damage instead.
 /// Only the fallback carries that timeout: the linear engine checks the clock too, and a
 /// budget there would turn a big value on a loaded box into a silently missing row.</para>
+///
+/// <para><b>The linear engine's patterns have an end that matches nothing</b>
+/// (<see cref="ReadByTheGeneralLoop"/>): without it .NET 10 answers some values without their last
+/// character.</para>
 /// </summary>
 internal static class FilterRegex
 {
@@ -52,12 +56,20 @@ internal static class FilterRegex
         var options = RegexOptions.CultureInvariant
                     | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
 
+        // The pattern ALONE first, by the interpreter, which builds no automaton: "a)|(b" is not a pattern, and is one
+        // inside a group.
+        try { _ = new Regex(pattern, options); }
+        catch (ArgumentException ex)   // RegexParseException derives from this
+        {
+            throw new FormatException($"Invalid regular expression '{pattern}': {ex.Message}", ex);
+        }
+
         Regex built;
         try
         {
             // No timeout: this engine is linear, so there is nothing to bound, and a clock
             // here would drop rows on a slow box rather than protect anything.
-            built = new Regex(pattern, options | RegexOptions.NonBacktracking);
+            built = ReadByTheGeneralLoop(pattern, options | RegexOptions.NonBacktracking);
         }
         catch (NotSupportedException)
         {
@@ -65,13 +77,32 @@ internal static class FilterRegex
             // refuses them at construction. The timeout is what stands in for it.
             built = new Regex(pattern, options, MatchTimeout);
         }
-        catch (ArgumentException ex)   // RegexParseException derives from this
-        {
-            throw new FormatException($"Invalid regular expression '{pattern}': {ex.Message}", ex);
-        }
 
         if (Cache.Count >= MaxCached) Cache.Clear();
         Cache[key] = built;
         return built;
+    }
+
+    /// <summary>
+    /// The pattern with <c>(?:|\Z[^\n])</c> after it: nothing, or a character past the end, which no value has. It matches
+    /// what the pattern alone does, its groups the same — AND IT IS NOT REDUNDANT. .NET 10 reads a pattern with a
+    /// <c>\Z</c> in it by its general loop, and one without by a faster one, which is wrong where the automaton has grown to
+    /// its cap: a value whose last character needs a state the automaton does not have is answered without that character.
+    /// Measured, <c>a.{0,100}z</c> after 300 KB of text answered 500 values of 500 wrong, and the pattern stays in
+    /// <see cref="Cache"/> until a restart.
+    ///
+    /// <para>After the pattern and not beside it: the engine still finds where a match may start by the pattern's own first
+    /// characters. Measured over values of 80 B to 100 KB, ordinary patterns take what they took.</para>
+    /// </summary>
+    private static Regex ReadByTheGeneralLoop(string pattern, RegexOptions options)
+    {
+        const string End = @")(?:|\Z[^\n])";
+        try { return new Regex("(?:" + pattern + End, options); }
+        catch (ArgumentException)
+        {
+            // Alone it was read, so a '#' comment under (?x) runs to its end and takes the group's close along. A line
+            // break ends the comment, and is nothing else to a pattern under (?x).
+            return new Regex("(?:" + pattern + "\n" + End, options);
+        }
     }
 }

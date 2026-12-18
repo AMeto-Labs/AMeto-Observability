@@ -54,11 +54,13 @@ public sealed class OtlpJsonResourceOrderTests
         "{\"body\":{\"stringValue\":\"second\"}}]}]";
 
     /// <summary>The map the sink got, as its keys.</summary>
-    private static HashSet<string> Keys(byte[] map)
+    private static HashSet<string> Keys(byte[] map) => [.. KeyList(map)];
+
+    private static List<string> KeyList(byte[] map)
     {
         var r = new MessagePackReader(map);
         int n = r.ReadMapHeader();
-        var keys = new HashSet<string>();
+        var keys = new List<string>();
         for (int i = 0; i < n; i++)
         {
             keys.Add(r.ReadString()!);
@@ -131,6 +133,26 @@ public sealed class OtlpJsonResourceOrderTests
         Assert.All(sink.Services, s => Assert.Equal("orders", Encoding.UTF8.GetString(s)));
         Assert.All(sink.Maps, m => Assert.Contains("deployment.environment", Keys(m)));
         Assert.All(sink.Maps, m => Assert.DoesNotContain("host.name", Keys(m)));
+    }
+
+    /// <summary>
+    /// <c>null</c> is proto3 JSON's word for a field that is not set: the look-ahead goes on past one, and the real reader does
+    /// not take it for the resource it has read ahead, whose attributes the scopes after it would then have twice.
+    /// </summary>
+    [Theory]
+    [InlineData("\"resource\":null,{S},{R}")]
+    [InlineData("{S},\"resource\":null,{R}")]
+    [InlineData("{S},\"resource\":null,{R},{S}")]
+    [InlineData("{S},{R},\"resource\":null,{S}")]
+    [InlineData("\"resource\":null,{R},{S}")]
+    public void A_null_resource_hides_no_other(string block)
+    {
+        var sink = new Sink();
+        OtlpLogStreamParser.Parse(Utf8("{\"resourceLogs\":[{" + block.Replace("{S}", Scopes).Replace("{R}", Resource) + "}]}"), sink);
+
+        Assert.Equal(block.Split("{S}").Length * 2 - 2, sink.Maps.Count);
+        Assert.All(sink.Services, s => Assert.Equal("orders", Encoding.UTF8.GetString(s)));
+        Assert.All(sink.Maps, m => Assert.Equal(1, KeyList(m).Count(static k => k == "deployment.environment")));
     }
 
     /// <summary>

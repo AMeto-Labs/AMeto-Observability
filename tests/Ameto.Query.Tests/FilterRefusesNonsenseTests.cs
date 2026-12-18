@@ -318,6 +318,35 @@ public sealed class FilterRefusesNonsenseTests
     public void A_filter_that_was_always_valid_still_compiles(string filter)
         => CompiledFilter.Compile(filter);
 
+    // ── An argument no value can be read with ─────────────────────────────────
+
+    /// <summary>These were read, and the search ended at the first event that has the property. The parser says what is wrong, and where.</summary>
+    [Theory]
+    [InlineData("round(p, 16) = 1",                     "Expected 0 to 15 decimal places in round() at pos 9, not 16")]
+    [InlineData("round(p, -1) = 1",                     "Expected 0 to 15 decimal places in round() at pos 9, not -1")]
+    [InlineData("replace(p, '', 'x') = 'x'",            "Expected the text to replace in replace() at pos 11, not an empty string")]
+    [InlineData("timeOfDay(p, 15) > 0",                 "Expected an offset of -14 to 14 hours in timeOfDay() at pos 13, not 15")]
+    [InlineData("toIsoString(p, -15) = 'x'",            "Expected an offset of -14 to 14 hours in toIsoString() at pos 15, not -15")]
+    [InlineData("@l = 'Error' and datePart(p, 'hour', 2147483647) = 1", "Expected an offset of -14 to 14 hours in datePart() at pos 37, not 2147483647")]
+    public void An_argument_no_value_can_be_read_with_is_refused(string filter, string words) =>
+        Assert.Equal(words, Rejects(filter).Message);
+
+    [Theory]
+    [InlineData("round(p, 0) >= 0")]
+    [InlineData("round(p, 15) >= 0")]
+    [InlineData("replace(p, ' ', '') <> 'x'")]
+    [InlineData("timeOfDay(p, 14) >= 0")]
+    [InlineData("timeOfDay(p, -14) >= 0")]
+    [InlineData("toIsoString(p, 14) <> 'x'")]
+    [InlineData("toIsoString(p, -14) <> 'x'")]
+    [InlineData("datePart(p, 'hour', 14) >= 0")]
+    [InlineData("datePart(p, 'hour', -14) >= 0")]
+    public void And_the_last_one_that_can_is_read(string filter)
+    {
+        var f = CompiledFilter.Compile(filter);
+        Assert.True(f.Matches(Event(LogLevel.Error, ("p", 0.25))) || f.Matches(Event(LogLevel.Error, ("p", "2026-08-23T12:00:00Z"))));
+    }
+
     // ── Corpus ────────────────────────────────────────────────────────────────
 
     private static LogEvent Event(LogLevel level, params (string Key, object Value)[] props)

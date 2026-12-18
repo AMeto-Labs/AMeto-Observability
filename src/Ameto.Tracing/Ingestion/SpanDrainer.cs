@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Ameto.Core;
 using Ameto.Tracing.Storage;
 
 namespace Ameto.Tracing.Ingestion;
@@ -36,8 +37,8 @@ internal sealed class SpanDrainer : IAsyncDisposable
     // host shutdown (see DisposeAsync).
     private int _disposed;
 
-    // Completed when the one teardown has ended; every later DisposeAsync awaits it (see DisposeAsync).
-    private readonly TaskCompletionSource _disposeCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // The one teardown; every later DisposeAsync waits for it (see DisposeAsync).
+    private readonly SharedTeardown _teardown = new();
 
     private DateTime _lastFlush = DateTime.UtcNow;
 
@@ -421,46 +422,51 @@ internal sealed class SpanDrainer : IAsyncDisposable
     /// tore the engine down under the drain it was still feeding. The engine's DisposeAsync hands
     /// its later callers the same teardown for the same reason.</para>
     /// </summary>
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => _teardown.Run(ref _disposed, DisposeCoreAsync);
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private async Task DisposeCoreAsync()
     {
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        _cts.Cancel();
+
+        // The wait does not throw for how the loop ended. What it can throw is its own setup running out of memory,
+        // and the loop is then still inside the ring: going on would hand the ring to whoever disposes it next (the
+        // paragraph above), so the loop is polled for instead. No budget of its own, as the wait has none.
+        Exception? notSetUp = null;
+        try { await _drainTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception ex) { notSetUp = ex; }
+        if (notSetUp is not null)
         {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
+            SharedTeardown.Poll(_drainTask);
+            try { _logger.LogError(notSetUp, "SpanDrainer: shutdown could not set up its wait for the drain loop; the loop has ended since, and the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the flush is not */ }
         }
 
-        try
+        if (_drainTask.IsFaulted)
         {
-            _cts.Cancel();
-            try { await _drainTask.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                // A DRAIN TASK THAT ENDED IN A FAULT. Both drains now catch per batch, so a write
-                // that throws no longer gets here; what still can is a fault outside them — the park
-                // throwing something other than a cancellation, a logger that throws. Letting it out
-                // of here skipped the flush below — the spans already in the tier were then left to
-                // the engine's own teardown, which the host timeout may cut short — and threw out of
-                // a disposal the host runs on two chains at once. Logged, then the tier is flushed
-                // all the same — and the line itself may not throw past the flush (#137).
-                try { _logger.LogError(ex, "SpanDrainer: the drain loop ended in a fault; flushing what reached the hot tier"); }
-                catch (Exception) { /* the line is lost; the flush is not */ }
-            }
-
-            // Final flush so spans drained from the ring buffer at shutdown reach disk
-            // even if the engine's own Dispose flush is cut short by the host timeout.
-            try { _storage.FlushHotTier(); }
-            catch (Exception ex)
-            {
-                // Guarded (#137): a throw here skipped _cts.Dispose() and left DisposeAsync, which the
-                // paragraph above says this disposal must not do.
-                try { _logger.LogWarning(ex, "SpanDrainer: shutdown hot-tier flush failed"); }
-                catch (Exception) { /* the line is lost; the disposal ends normally */ }
-            }
-
-            // Cancelling/disposing the CTS twice throws ObjectDisposedException — one caller only.
-            _cts.Dispose();
+            // A DRAIN TASK THAT ENDED IN A FAULT. Both drains now catch per batch, so a write
+            // that throws no longer gets here; what still can is a fault outside them — the park
+            // throwing something other than a cancellation, a logger that throws. Letting it out
+            // of here skipped the flush below — the spans already in the tier were then left to
+            // the engine's own teardown, which the host timeout may cut short — and threw out of
+            // a disposal the host runs on two chains at once. Logged, then the tier is flushed
+            // all the same — and the line itself may not throw past the flush (#137).
+            try { _logger.LogError(_drainTask.Exception.InnerException, "SpanDrainer: the drain loop ended in a fault; flushing what reached the hot tier"); }
+            catch (Exception) { /* the line is lost; the flush is not */ }
         }
-        finally { _disposeCompleted.TrySetResult(); }
+
+        // Final flush so spans drained from the ring buffer at shutdown reach disk
+        // even if the engine's own Dispose flush is cut short by the host timeout.
+        try { _storage.FlushHotTier(); }
+        catch (Exception ex)
+        {
+            // Guarded (#137): a throw here skipped _cts.Dispose() and left DisposeAsync, which the
+            // paragraph above says this disposal must not do.
+            try { _logger.LogWarning(ex, "SpanDrainer: shutdown hot-tier flush failed"); }
+            catch (Exception) { /* the line is lost; the disposal ends normally */ }
+        }
+
+        // Cancelling/disposing the CTS twice throws ObjectDisposedException — one caller only.
+        _cts.Dispose();
     }
 }

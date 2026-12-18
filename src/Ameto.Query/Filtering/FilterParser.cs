@@ -537,7 +537,10 @@ public sealed class FilterParser
             Consume(TokenKind.LParen);
             string prop = ReadProperty();
             Consume(TokenKind.Comma);
-            string find = ConsumeString();
+            int    findPos = Peek().Pos;
+            string find    = ConsumeString();
+            if (find.Length == 0)
+                throw new FormatException($"Expected the text to replace in replace() at pos {findPos}, not an empty string");
             Consume(TokenKind.Comma);
             string repl = ConsumeString();
             Consume(TokenKind.RParen);
@@ -625,7 +628,10 @@ public sealed class FilterParser
             Consume(TokenKind.LParen);
             string prop = ReadProperty();
             Consume(TokenKind.Comma);
-            int places = ConsumeInt();
+            int placesPos = Peek().Pos;
+            int places    = ConsumeInt();
+            if (places is < 0 or > 15)   // the decimal places a double has, and Math.Round takes
+                throw new FormatException($"Expected 0 to 15 decimal places in round() at pos {placesPos}, not {places}");
             Consume(TokenKind.RParen);
             if (!TryConsumeOp(out var cmpOp))
                 throw new FormatException($"Expected comparison operator after round() at pos {Peek().Pos}");
@@ -665,7 +671,7 @@ public sealed class FilterParser
             if (PeekKind() == TokenKind.Comma)
             {
                 Consume(TokenKind.Comma);
-                offset = ConsumeInt();
+                offset = ConsumeOffsetHours("toIsoString");
             }
             Consume(TokenKind.RParen);
             if (!TryConsumeOp(out var cmpOp))
@@ -685,7 +691,7 @@ public sealed class FilterParser
             if (PeekKind() == TokenKind.Comma)
             {
                 Consume(TokenKind.Comma);
-                offset = ConsumeInt();
+                offset = ConsumeOffsetHours("datePart");
             }
             Consume(TokenKind.RParen);
             if (!TryConsumeOp(out var cmpOp))
@@ -700,7 +706,7 @@ public sealed class FilterParser
             Consume(TokenKind.LParen);
             string prop = ReadProperty();
             Consume(TokenKind.Comma);
-            int offset = ConsumeInt();
+            int offset = ConsumeOffsetHours("timeOfDay");
             Consume(TokenKind.RParen);
             if (!TryConsumeOp(out var cmpOp))
                 throw new FormatException($"Expected comparison operator after timeOfDay() at pos {Peek().Pos}");
@@ -1237,6 +1243,20 @@ public sealed class FilterParser
         if (!int.TryParse(t.Raw, out int value))
             throw new FormatException($"Expected integer literal at pos {t.Pos}");
         return value;
+    }
+
+    /// <summary>
+    /// The hours of a function's offset from UTC: 14 either way, which is as far as a clock goes and as far as
+    /// <see cref="DateTimeOffset"/> takes one. Refused here, where the filter is read, and not at the first event with the
+    /// property.
+    /// </summary>
+    private int ConsumeOffsetHours(string function)
+    {
+        int pos   = Peek().Pos;
+        int hours = ConsumeInt();
+        if (hours is < -14 or > 14)
+            throw new FormatException($"Expected an offset of -14 to 14 hours in {function}() at pos {pos}, not {hours}");
+        return hours;
     }
 
     /// <summary>
