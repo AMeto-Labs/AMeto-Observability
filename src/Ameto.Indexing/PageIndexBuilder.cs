@@ -24,7 +24,7 @@ namespace Ameto.Indexing;
 /// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
 /// filter may search in — the text's trigrams and kept grams.</para>
 /// </summary>
-public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
+public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageSink
 {
     private readonly PageIndexOptions _options;
     private readonly Microsoft.Extensions.Logging.ILogger? _log;
@@ -141,27 +141,11 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         int trigrams = PageIndexFormat.FilterBytes(_trigrams.Count, _options.TrigramBits);
         int grams    = PageIndexFormat.FilterBytes(_grams.Count, _options.GramBits);
 
-        int need = checked(_filtersLength + terms + trigrams + grams);
-        if (need > _filters.Length)
-        {
-            byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, _filters.Length * 2));
-            _filters.AsSpan(0, _filtersLength).CopyTo(grown);
-            ArrayPool<byte>.Shared.Return(_filters);
-            _filters = grown;
-        }
-
-        var page = _filters.AsSpan(_filtersLength, terms + trigrams + grams);
+        var page = NextPage(terms, trigrams, grams);
         page.Clear();
         _terms.WriteTo(page[..terms], _termProbes);
         _trigrams.WriteTo(page.Slice(terms, trigrams), _trigramProbes);
         _grams.WriteTo(page.Slice(terms + trigrams, grams), _gramProbes);
-        _filtersLength = need;
-
-        if ((_pages + 1) * 3 > _sizes.Length) Array.Resize(ref _sizes, _sizes.Length * 2);
-        _sizes[_pages * 3]     = terms;
-        _sizes[_pages * 3 + 1] = trigrams;
-        _sizes[_pages * 3 + 2] = grams;
-        _pages++;
 
         _terms.Clear();
         _trigrams.Clear();
@@ -170,6 +154,79 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         _once = 0;
         if (_memoUsed)      { _memoLength.AsSpan().Clear(); _memoUsed = false; }
         if (_templatesUsed) { _templates.AsSpan().Clear();  _templatesUsed = false; }
+    }
+
+    /// <summary>Room for the three filters of the group's next page, which it becomes: their sizes are filed here.</summary>
+    private Span<byte> NextPage(int terms, int trigrams, int grams)
+    {
+        int length = checked(terms + trigrams + grams);
+        int need   = checked(_filtersLength + length);
+        if (need > _filters.Length)
+        {
+            byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, _filters.Length * 2));
+            _filters.AsSpan(0, _filtersLength).CopyTo(grown);
+            ArrayPool<byte>.Shared.Return(_filters);
+            _filters = grown;
+        }
+
+        var page = _filters.AsSpan(_filtersLength, length);
+        _filtersLength = need;
+
+        if ((_pages + 1) * 3 > _sizes.Length) Array.Resize(ref _sizes, _sizes.Length * 2);
+        _sizes[_pages * 3]     = terms;
+        _sizes[_pages * 3 + 1] = trigrams;
+        _sizes[_pages * 3 + 2] = grams;
+        _pages++;
+        return page;
+    }
+
+    private bool MadeAsMine(in PageIndexSection section) =>
+        section.MadeAs(_termProbes, _trigramProbes, _gramProbes, _options.GramLength, _options.GramWindow,
+                       Math.Min(MaxFlattenDepth, byte.MaxValue));
+
+    /// <summary>
+    /// Whether the pages of <paramref name="section"/> — another group's page index, of
+    /// <paramref name="pages"/> pages — can become pages of this one as they are: it opens, its
+    /// checksum holds, and its filters were made as this builder makes its own.
+    /// </summary>
+    public bool Accepts(ReadOnlySpan<byte> section, int pages)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return PageIndexSection.TryOpen(section, pages, out var from) && MadeAsMine(in from);
+    }
+
+    /// <summary>
+    /// Takes page <paramref name="page"/> of a section <see cref="Accepts"/> said yes to as this
+    /// group's next page: its three filters as they are, which is what this builder would make
+    /// of the page's rows again.
+    ///
+    /// <para>WITH THE PAGE COME THE LISTS OF THE GROUP IT WAS IN, whole: the buckets that group
+    /// knew and the properties its rows had, some of them for the sake of pages that did not come
+    /// along. That is more than the rows here account for, and it is safe both ways. A property
+    /// listed with no row to show for it only keeps a group from being dropped. A bucket listed
+    /// so makes a question of it one the pages are asked — and every answer they give is one they
+    /// would give in the group that had all those rows, the page's old neighbours with the rows
+    /// here: an index that is right for that group rules out none of its pages wrongly, and the
+    /// pages here are some of them, with the same filters.</para>
+    /// </summary>
+    public void AddPage(ReadOnlySpan<byte> section, int pages, int page)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_written) throw new InvalidOperationException("The section of this group has been written.");
+        if (_rows != 0) throw new InvalidOperationException("Rows wait for the end of their page: a page is taken whole between two pages, not inside one.");
+        if ((uint)page >= (uint)pages ||
+            !PageIndexSection.TryOpen(section, pages, out var from, checksum: false) || !MadeAsMine(in from))
+            throw new InvalidDataException("An index section does not describe the page taken from its group.");
+
+        var filters = from.FiltersOf(page, out int terms, out int trigrams, out int grams);
+        filters.CopyTo(NextPage(terms, trigrams, grams));
+
+        var buckets = from.BucketList;
+        for (int i = 0; i < buckets.Length; i += PageIndexFormat.BucketEntry)
+            _buckets.Add(BinaryPrimitives.ReadUInt64LittleEndian(buckets[i..]));
+        var names = from.NameList;
+        for (int i = 0; i < names.Length; i += PageIndexFormat.NameEntry)
+            _names.Add(BinaryPrimitives.ReadUInt64LittleEndian(names[i..]));
     }
 
     /// <summary>

@@ -121,6 +121,13 @@ public sealed record PageIndexOptions
 internal static class PageIndexFormat
 {
     public const uint Magic          = 0x58495041;   // "APIX"
+
+    // A MERGE MOVES A PAGE'S FILTERS FROM ONE SECTION INTO ANOTHER AS THEY ARE
+    // (PageIndexBuilder.AddPage), so a section is no longer made again from its rows every time
+    // its file is merged. Whatever changes what a page's filters hold for the same rows — what
+    // the walk files, how a value is spelled, how an entry is hashed or probed — has to change
+    // this number with it: sections of another version are not taken, and their pages are
+    // indexed from their rows again.
     public const byte Version        = 2;
     public const int  HeaderSize     = 24;
     public const int  DirectoryEntry = 12;

@@ -30,6 +30,8 @@ namespace Ameto.Perf;
 ///   … --against earlier.json     also compares the answers, and exits 1 when one differs
 ///   … --page-rows 2048 --page-bytes 262144     writes pages of another size than the default
 ///   … --index pages [--term-bits 12 --trigram-bits 8 --gram-bits 10]     indexes pages, not rows; 0 bits leaves a filter out
+///   … --no-copy     a merge builds every page from its rows, and moves none as it is
+///   … --merge-every 1     merges after every flush, as a running server does, not once at the end
 /// </code>
 ///
 /// <para>The corpus is either the seeded generator of tools/loggen or a folder of existing
@@ -70,6 +72,17 @@ internal static partial class LogEngineBaseline
             SegmentWriter.DefaultPageRows = int.Parse(pageRows, CultureInfo.InvariantCulture);
         if (Arg("--page-bytes") is { } pageBytes)
             SegmentWriter.DefaultPageBytesCut = int.Parse(pageBytes, CultureInfo.InvariantCulture);
+
+        // Whether a merge moves the pages it can (the default) or builds every page again: the
+        // two runs side by side are what moving saves. Process-wide, like the page size.
+        if (args.Contains("--no-copy")) SegmentWriter.DefaultCopiesReadyPages = false;
+
+        // When the merges run. By default once, after the last flush: every file merged is then a
+        // flushed one, and each byte is merged once. A server merges as it goes — what it merged
+        // is merged again with what came after, a byte several times on its way up — and that is
+        // what a count of flushes here stands for: after every so many, the merges run until
+        // nothing is left for them.
+        int mergeEvery = int.Parse(Arg("--merge-every") ?? "0", CultureInfo.InvariantCulture);
 
         // The index a segment gets: the one that names rows (what is shipped, and the default) or
         // the one that names pages, with the bits each of its filters spends on an entry — a
@@ -128,7 +141,7 @@ internal static partial class LogEngineBaseline
                 return 0;
             }
 
-            var result = await MeasureAsync(Path.Combine(dir, "data"), bodies, count, flushEvery, rounds, newest, redact, pageIndex);
+            var result = await MeasureAsync(Path.Combine(dir, "data"), bodies, count, flushEvery, rounds, newest, redact, pageIndex, mergeEvery);
             if (outFile is not null)
                 await File.WriteAllTextAsync(outFile, JsonSerializer.Serialize(
                     result with { Corpus = redact ? "segments" : corpus, Seed = seed },
@@ -267,7 +280,7 @@ internal static partial class LogEngineBaseline
 
     private static async Task<Result> MeasureAsync(
         string data, string bodies, int count, int flushEvery, int rounds, DateTimeOffset newest, bool redact,
-        PageIndexOptions? pageIndex)
+        PageIndexOptions? pageIndex, int mergeEvery = 0)
     {
         Directory.CreateDirectory(data);
         var opts = new ServerOptions { DataDirectory = data };
@@ -283,8 +296,37 @@ internal static partial class LogEngineBaseline
         var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
 
         Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");
-        long mergedBytes = 0;
-        int  merges = 0;
+        long flushedBytes = 0, mergedBytes = 0, mergedPages = 0;
+        int  merges = 0, flushes = 0;
+        long copied0 = SegmentWriter.PagesCopied, stretched0 = SegmentWriter.PagesStretched;
+        var  known = new HashSet<string>();
+
+        // The files that appeared since the last look: their bytes, and — of a merge's — their pages.
+        void Count(ref long bytes, bool pages)
+        {
+            foreach (var s in engine.ListSegments())
+            {
+                if (!known.Add(s.FilePath)) continue;
+                bytes += new FileInfo(s.FilePath).Length;
+                if (!pages) continue;
+                using var written = SegmentReader.Open(s.FilePath);
+                mergedPages += written.BlockCount;
+            }
+        }
+
+        async Task MergeToAFixpointAsync()
+        {
+            while (true)
+            {
+                merge.Start();
+                var outcome = await engine.MergeSmallSegmentsOnceAsync(CancellationToken.None);
+                merge.Stop();
+                if (outcome == MergeOutcome.NothingToMerge) break;
+                if (outcome == MergeOutcome.Busy) { await Task.Delay(50); continue; }
+                merges++;
+                Count(ref mergedBytes, pages: true);
+            }
+        }
 
         // ── ingest and flush, alternating ────────────────────────────────────
         using (var file = new BinaryReader(File.OpenRead(bodies)))
@@ -316,27 +358,19 @@ internal static partial class LogEngineBaseline
                     await engine.FlushHotTierAsync();
                     await Task.WhenAll(engine.InFlightFlushTasks());
                     flush.Stop();
+                    Count(ref flushedBytes, pages: false);
+                    if (mergeEvery > 0 && ++flushes % mergeEvery == 0) await MergeToAFixpointAsync();
                 }
             }
         }
         long stored = engine.ListSegments().Sum(static s => (long)s.EventCount);
         if (stored != count) throw new InvalidOperationException($"{count} events sent, {stored} stored");
-        long flushedBytes = engine.ListSegments().Sum(static s => new FileInfo(s.FilePath).Length);
+        // With merges between the flushes this is the store as the last flush left it, part of it merged already.
         var afterFlush = Weigh(engine);
 
         // ── merge to a fixpoint ──────────────────────────────────────────────
-        var known = engine.ListSegments().Select(static s => s.FilePath).ToHashSet();
-        while (true)
-        {
-            merge.Start();
-            var outcome = await engine.MergeSmallSegmentsOnceAsync(CancellationToken.None);
-            merge.Stop();
-            if (outcome == MergeOutcome.NothingToMerge) break;
-            if (outcome == MergeOutcome.Busy) { await Task.Delay(50); continue; }
-            merges++;
-            foreach (var s in engine.ListSegments())
-                if (known.Add(s.FilePath)) mergedBytes += new FileInfo(s.FilePath).Length;
-        }
+        await MergeToAFixpointAsync();
+        long pagesCopied = SegmentWriter.PagesCopied - copied0, pagesStretched = SegmentWriter.PagesStretched - stretched0;
         if (engine.ColdMaintenancePassesStarted != 0) throw new InvalidOperationException("the maintenance loop ran inside the measurement");
         var afterMerge = Weigh(engine);
 
@@ -345,6 +379,8 @@ internal static partial class LogEngineBaseline
         var phases = new[] { ingest, flush, merge }.Select(m => m.Report(count)).ToArray();
         Console.WriteLine($"merges {merges}; written to disk: flush {flushedBytes / MB:F1} MB + merge {mergedBytes / MB:F1} MB = " +
                           $"{(flushedBytes + mergedBytes) / (double)afterMerge.Total:F2}x of the final size");
+        Console.WriteLine($"pages the merges wrote: {mergedPages:N0}, of them moved as they were {pagesCopied:N0}" +
+                          $" ({(mergedPages == 0 ? 0 : 100.0 * pagesCopied / mergedPages):F0} %), built long to take a short tail {pagesStretched:N0}");
         Console.WriteLine();
         Console.WriteLine($"{"size, B/event",-14} {"files",6} {"total",8} {"events",8} {"inverted",9} {"trigram",8} {"bloom",7} {"index %",8}");
         afterFlush.Print("after flush");
@@ -353,7 +389,8 @@ internal static partial class LogEngineBaseline
         var queries = await QueriesAsync(engine, opts, rounds, newest, redact);
         return new Result(
             RuntimeInformation.FrameworkDescription, Environment.ProcessorCount,
-            "", 0, count, flushEvery, phases, merges, flushedBytes, mergedBytes, afterFlush, afterMerge, queries);
+            "", 0, count, flushEvery, phases, merges, flushedBytes, mergedBytes, afterFlush, afterMerge, queries,
+            mergedPages, pagesCopied, pagesStretched);
     }
 
     /// <summary>The files as they lie, split into the index sections and the rest (blocks, block index, directories).</summary>
@@ -737,5 +774,6 @@ internal static partial class LogEngineBaseline
 
     private sealed record Result(
         string Runtime, int Cores, string Corpus, int Seed, int EventCount, int FlushEvery, Phase[] Phases, int Merges,
-        long FlushedBytes, long MergedBytes, Weight AfterFlush, Weight AfterMerge, QueryResult[] Queries);
+        long FlushedBytes, long MergedBytes, Weight AfterFlush, Weight AfterMerge, QueryResult[] Queries,
+        long MergedPages = 0, long PagesCopied = 0, long PagesStretched = 0);
 }

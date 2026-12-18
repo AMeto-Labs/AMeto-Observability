@@ -130,6 +130,47 @@ public sealed class SegmentWriter : IDisposable
     internal static Func<SegmentIndexSinkFactory, SegmentIndexSinkFactory>? SinkFactoryOverride;
 
     /// <summary>
+    /// Whether a merge moves a source's page into this file AS IT IS STORED where it can, in place
+    /// of building its rows and packing them again. On unless a caller turns it off.
+    ///
+    /// <para>WHY. A byte is merged several times on its way up the size ladder, and from the
+    /// second time on its page already is what this writer would make of it: the same rows, cut
+    /// the same way, packed at the same level. Files of one level that follow one another in time
+    /// do not interleave, so a merge of them is their pages one after another — and a page that
+    /// is moved costs a checksum and a write, where one that is built again costs unpacking every
+    /// column, rebuilding every row's properties, pulling them apart again, indexing them and
+    /// packing at the merge's level.</para>
+    ///
+    /// <para>WHICH PAGE IS MOVED. One whose rows all come before the next row of every other
+    /// source (the source says so: <see cref="IReadyPageSource.TryPeekPage"/>); from a file packed
+    /// at a merge's level when this writer packs at it (<see cref="FlagHighCompression"/>) — a
+    /// flushed page is packed again, since this is where it gets its lasting form; at least half
+    /// full by rows or by bytes (<see cref="FullEnough"/>) — the short pages of small files are
+    /// what a merge is there to make full ones of; and described by an index section this
+    /// writer's sink can take as it is (<see cref="IReadyPageSink"/>), where an index is written.
+    /// Any other page comes through row by row, as every page did.</para>
+    ///
+    /// <para>THE ROWS WAITING IN THE OPEN PAGE go out first, and what happens to them is the one
+    /// choice here. Enough of them to be a page (half full, as above) end their page early. Fewer
+    /// are not left as a stub in the middle of the file: the page ahead is built again WITH them,
+    /// as one page up to half as large again as a page is cut at, which ends where the source's
+    /// page ended — so the page after it can be moved (<see cref="PagesStretched"/>). Without
+    /// that, a few leftover rows would stay ahead of every following page, each one cut again a
+    /// few rows off its source's cut, and nothing would be moved for the rest of the file.</para>
+    /// </summary>
+    internal bool CopiesReadyPages { get; init; } = DefaultCopiesReadyPages;
+
+    /// <summary>What <see cref="CopiesReadyPages"/> starts as: for the measuring harness, which merges both ways.</summary>
+    internal static bool DefaultCopiesReadyPages = true;
+
+    /// <summary>
+    /// Pages this process's writers moved from a source as they were stored, and pages they built
+    /// larger than their cut to end where a source's page ended. For a test and a measurement to
+    /// say what a merge did.
+    /// </summary>
+    internal static long PagesCopied, PagesStretched;
+
+    /// <summary>
     /// Test seam: the streams of every page stored as they are, with no zstd over them (see
     /// <see cref="ZstdCodec.StoredOnly"/>) — the file the golden format test hashes.
     /// </summary>
@@ -213,10 +254,11 @@ public sealed class SegmentWriter : IDisposable
     ///
     /// <para>Same bit the deleted background re-compressor set, and deliberately so: on disk
     /// 0x02 has always meant "these blocks are HC", and a v4/v5 file that sweep already
-    /// rewrote on an older build keeps saying exactly that. Nothing in the read path consults
-    /// it — a block reads the same whatever level packed it, LZ4 or zstd — it is a diagnostic, so
-    /// "is my cold data actually compressed hard?" is answerable from the file rather than from a
-    /// log line.</para>
+    /// rewrote on an older build keeps saying exactly that. No read consults it — a block reads
+    /// the same whatever level packed it, LZ4 or zstd — so "is my cold data actually compressed
+    /// hard?" is answerable from the file rather than from a log line. A merge does consult it:
+    /// a page of a file that carries the flag has its lasting form already, and may be moved
+    /// into the merge's output as it is stored (<see cref="CopiesReadyPages"/>).</para>
     /// </summary>
     public  const byte   FlagHighCompression = 0x02;
 
@@ -250,6 +292,7 @@ public sealed class SegmentWriter : IDisposable
     private readonly BinaryWriter _bw;
     private readonly long         _groupBudget;
     private readonly byte         _compressionFlag;
+    private readonly bool         _packsHard;
 
     // v6 block-index entry: byte offset of the block, the block's MIN timestamp, and the
     // ordinal (file-order position, 0-based) of the block's first event. Index posting
@@ -330,6 +373,7 @@ public sealed class SegmentWriter : IDisposable
         _filePath    = filePath;
         _groupBudget = Math.Max(1, groupPayloadBudgetBytes);
         bool hard    = compression == SegmentCompression.High;
+        _packsHard   = hard;
         _page        = new PageBuilder(PageFormat.MaxRows, long.MaxValue, hard ? MergeQuality : FlushQuality);
         _compressionFlag = hard ? (byte)(FlagCompressed | FlagHighCompression) : FlagCompressed;
         _fs          = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.SequentialScan);
@@ -501,8 +545,16 @@ public sealed class SegmentWriter : IDisposable
         _sinkFactory = indexSink is null ? null : SinkFactoryOverride is { } over ? over(indexSink) : indexSink;
         if (WritesCountsSummary) _counts ??= new SegmentCountsBuilder();
 
-        while (source.TryReadNext(out var ev))
+        var pages = CopiesReadyPages ? source as IReadyPageSource : null;
+        while (true)
         {
+            // A whole page ahead is taken as it is where it can be; where it cannot, its rows
+            // come one at a time below, and the question is not asked again until the next page.
+            if (pages is not null && pages.TryPeekPage(out PageAhead ahead) &&
+                TryCopyPage(pages, in ahead, source.RemainingEventHint, ct))
+                continue;
+            if (!source.TryReadNext(out var ev)) break;
+
             // ENCODED ONCE, not counted and then encoded. Both of these are low-cardinality by
             // construction — the tier hands out an interned instance per distinct template and
             // service, and the merge's dedup table does the same across source files — so the
@@ -558,7 +610,92 @@ public sealed class SegmentWriter : IDisposable
     /// to every page, not a page to every row.
     /// </summary>
     private bool PageIsFull(int rowCost) =>
-        _stagedCount >= _pageRows || _stagedBytes + rowCost > _pageBytesCut;
+        _cutAtRows > 0
+            ? _stagedCount >= _cutAtRows || _stagedBytes + rowCost > MaxPageBytes
+            : _stagedCount >= _pageRows || _stagedBytes + rowCost > _pageBytesCut;
+
+    /// <summary>
+    /// Where the open page ends when it is being built to end with a source's page: its row count
+    /// then, in place of the two cuts. Zero for a page cut the usual way. See <see cref="CopiesReadyPages"/>.
+    /// </summary>
+    private int _cutAtRows;
+
+    /// <summary>Whether so many rows, of so many staged bytes, are a page worth keeping as it is: half of either cut.</summary>
+    private bool FullEnough(int rows, long stagedBytes) =>
+        rows >= _pageRows / 2 || stagedBytes >= _pageBytesCut / 2;
+
+    /// <summary>
+    /// Moves the page <paramref name="ahead"/> into the file as it is stored, if it is one to move
+    /// (<see cref="CopiesReadyPages"/>). False leaves the source where it was: the page's rows are
+    /// then pulled like any others.
+    /// </summary>
+    private bool TryCopyPage(IReadyPageSource pages, in PageAhead ahead, long remainingHint, CancellationToken ct)
+    {
+        if (_packsHard && !ahead.PackedHard) return false;
+        if (!FullEnough(ahead.Rows, ahead.StagedBytes)) return false;
+
+        IReadyPageSink? ready = null;
+        if (_sinkFactory is not null)
+        {
+            ready = EnsureSink(ahead.StagedBytes / ahead.Rows, remainingHint) as IReadyPageSink;
+            if (ready is null || !pages.IndexGoesTo(ready)) return false;
+        }
+
+        if (_stagedCount > 0)
+        {
+            if (!FullEnough(_stagedCount, _stagedBytes))
+            {
+                // Too few rows wait to be a page of their own. This page is built with them and
+                // ends where it ended in its source, so that the page after it finds none waiting.
+                long rows  = (long)_stagedCount + ahead.Rows;
+                long bytes = (long)_stagedBytes + ahead.StagedBytes;
+                // A page and a half of either cut, and never past what a page can hold at all.
+                if (_cutAtRows == 0 &&
+                    rows  <= Math.Min((long)_pageRows + _pageRows / 2, PageFormat.MaxRows) &&
+                    bytes <= Math.Min((long)_pageBytesCut + _pageBytesCut / 2, MaxPageBytes))
+                {
+                    _cutAtRows = (int)rows;
+                    Interlocked.Increment(ref PagesStretched);
+                }
+                return false;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            EmitBlock();
+            if (_sinkFactory is not null && GroupIsFull())
+            {
+                SealGroup();
+                ready = EnsureSink(ahead.StagedBytes / ahead.Rows, remainingHint) as IReadyPageSink;
+                if (ready is null) return false;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        ReadyPage page = pages.TakePage(ready, _counts);
+
+        if (page.MinTimestamp < _minTimestamp) _minTimestamp = page.MinTimestamp;
+        if (page.MaxTimestamp > _maxTimestamp) _maxTimestamp = page.MaxTimestamp;
+        if (page.MinLevel < _minLevel) _minLevel = page.MinLevel;
+
+        // What EmitBlock records of a page it packed, of one it did not.
+        _blockIndex.Add((_fs.Position, page.MinTimestamp, (uint)_eventsFlushed));
+        _eventsFlushed     += page.Rows;
+        _eventsWritten     += page.Rows;
+        _uncompressedBytes += page.StagedBytes;
+
+        _groupEventCount   += (uint)page.Rows;
+        _groupPayloadBytes += page.StagedBytes;
+        if (page.MinTimestamp < _groupMinTs) _groupMinTs = page.MinTimestamp;
+        if (page.MaxTimestamp > _groupMaxTs) _groupMaxTs = page.MaxTimestamp;
+
+        _bw.Write((uint)page.StagedBytes);
+        _bw.Write((uint)page.Stored.Length);
+        _bw.Write(page.Stored);
+        Interlocked.Increment(ref PagesCopied);
+
+        if (_sinkFactory is not null && GroupIsFull()) SealGroup();
+        return true;
+    }
 
     // ── Test seam ─────────────────────────────────────────────────────────────
     // The three section writers below are how tests and probes write sections they built by
@@ -964,6 +1101,7 @@ public sealed class SegmentWriter : IDisposable
 
         _stagedCount = 0;
         _stagedBytes = 0;
+        _cutAtRows   = 0;
         _blockMinTs  = long.MaxValue;
         _blockMaxTs  = long.MinValue;
     }

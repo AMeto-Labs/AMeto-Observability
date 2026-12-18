@@ -214,6 +214,36 @@ public interface ISegmentIndexSink : IDisposable
 }
 
 /// <summary>
+/// An index sink that can take A PAGE AS ANOTHER FILE HOLDS IT: what that file's index says of
+/// the page, in place of the page's rows.
+///
+/// <para>A merge whose sources do not run into each other in time moves whole pages from a
+/// source to its output as they are stored (<see cref="SegmentWriter"/>). The rows of such a
+/// page are never built, so the sink cannot be given them. What it can be given is the index
+/// section of the group the page came from, which says of that very page everything the sink
+/// would work out again. A sink that is not one of these is always given rows, and a merge
+/// into it moves no page.</para>
+/// </summary>
+public interface IReadyPageSink
+{
+    /// <summary>
+    /// Whether this sink can take pages described by <paramref name="section"/>: the first index
+    /// section of a source group of <paramref name="pages"/> pages, as it lies in its file. False
+    /// for a section of another kind or version, for one made otherwise than this sink makes its
+    /// own, and for one whose bytes do not match their checksum. Every byte of the section is
+    /// read to say so, which is why it is asked once a group and not once a page.
+    /// </summary>
+    bool Accepts(ReadOnlySpan<byte> section, int pages);
+
+    /// <summary>
+    /// Takes page <paramref name="page"/> of a section <see cref="Accepts"/> said yes to as the
+    /// next page of this sink's group. No row may be waiting for its
+    /// <see cref="ISegmentIndexSink.EndPage"/>: a page is taken between two, never inside one.
+    /// </summary>
+    void AddPage(ReadOnlySpan<byte> section, int pages, int page);
+}
+
+/// <summary>
 /// Creates the sink for one index group. Both arguments are the writer's forecast for the group
 /// (see <see cref="SegmentWriter"/>) — the bloom filter is sized up front and cannot be resized,
 /// so they are hints the sink should respect but must not trust.

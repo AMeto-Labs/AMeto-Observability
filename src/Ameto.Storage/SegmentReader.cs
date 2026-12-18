@@ -253,6 +253,7 @@ public sealed partial class SegmentReader : ISegmentReader
         if (footerMagic != MagicFooter)
             throw new InvalidDataException($"Segment footer magic mismatch in {filePath}");
         _paged = version >= 8;
+        PackedHard = (ReadByteAt(39) & SegmentWriter.FlagHighCompression) != 0;
 
         // The index lies between the header and the footer, and its count is read AT it.
         RequireOffsetWithin(_blockIndexOffset, HeaderSize, footerStart - 4, "Block index", filePath);
@@ -399,6 +400,13 @@ public sealed partial class SegmentReader : ISegmentReader
     /// v4-v6 files expose exactly one group, so a caller needs no version branch.
     /// </summary>
     public ReadOnlySpan<SegmentIndexGroup> Groups => _groups;
+
+    /// <summary>
+    /// Whether the file's blocks were packed at a merge's level and not at a flush's
+    /// (<see cref="SegmentWriter.FlagHighCompression"/>). No read depends on it; a merge asks it
+    /// before it takes a page of this file as it is stored.
+    /// </summary>
+    internal bool PackedHard { get; }
 
     /// <summary>
     /// True when the group directory accounts for every block exactly once, in order: group 0

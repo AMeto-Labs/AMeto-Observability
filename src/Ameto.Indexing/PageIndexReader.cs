@@ -396,6 +396,38 @@ public readonly ref struct PageIndexSection
     /// <summary>Whether the section's bytes are the ones its builder wrote: every byte of it is read.</summary>
     public bool ChecksumHolds() => ChecksumHolds(_bytes);
 
+    /// <summary>
+    /// Whether a builder set this way makes its filters as this section's were made: the same
+    /// count of bits set for an entry, the same grams, the same depth of walk, the same folding
+    /// table. It is what has to hold before a page's filters are moved from here into that
+    /// builder's own section. How many bits a filter was GIVEN for an entry may differ: a filter
+    /// carries its size, and a reader asks it by that.
+    /// </summary>
+    internal bool MadeAs(int termProbes, int trigramProbes, int gramProbes, int gramLength, int gramWindow, int depth) =>
+        _termProbes == termProbes && _trigramProbes == trigramProbes && _gramProbes == gramProbes &&
+        (gramProbes == 0 || (Shape.GramLength == gramLength && Shape.GramWindow == gramWindow)) &&
+        Shape.Depth == depth && Shape.FoldFingerprint == CaseFold.Fingerprint;
+
+    /// <summary>The three filters of page <paramref name="page"/>, end to end as they lie here, and the bytes of each.</summary>
+    internal ReadOnlySpan<byte> FiltersOf(int page, out int terms, out int trigrams, out int grams)
+    {
+        var  directory = _bytes.Slice(PageIndexFormat.HeaderSize, Pages * PageIndexFormat.DirectoryEntry);
+        long at        = _filtersAt;
+        for (int i = 0; i < page * 3; i++) at += BinaryPrimitives.ReadUInt32LittleEndian(directory[(i * 4)..]);
+
+        var entry = directory.Slice(page * PageIndexFormat.DirectoryEntry, PageIndexFormat.DirectoryEntry);
+        terms     = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry);
+        trigrams  = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]);
+        grams     = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
+        return _bytes.Slice((int)at, terms + trigrams + grams);
+    }
+
+    /// <summary>The buckets the section knows, as it lists them: eight bytes each.</summary>
+    internal ReadOnlySpan<byte> BucketList => _bytes.Slice(_bucketsAt, _buckets * PageIndexFormat.BucketEntry);
+
+    /// <summary>The names of the properties its rows have, as it lists them: eight bytes each.</summary>
+    internal ReadOnlySpan<byte> NameList => _bytes.Slice(_namesAt, _names * PageIndexFormat.NameEntry);
+
     private static bool ChecksumHolds(ReadOnlySpan<byte> section)
     {
         Interlocked.Increment(ref PageIndexChecks.Computed);

@@ -162,6 +162,129 @@ internal sealed class SegmentEventCursor : IDisposable
         catch (InvalidDataException e) { throw Damaged(e); }
     }
 
+    // ── A page taken whole ────────────────────────────────────────────────
+
+    /// <summary>
+    /// Whether the current row is the first of a page that can be handed over as it is stored:
+    /// the block is a page, and its frame holds the page and nothing after it.
+    /// </summary>
+    public bool AtPageStart => _page is not null && _row == 0 && _page.PageLength == _blockLen;
+
+    /// <summary>Rows of the page the current row is in.</summary>
+    public int PageRows => _rowCount;
+
+    /// <summary>What the page stands for in a group's budget: its rows as their writer staged them.</summary>
+    public int PageStagedBytes => _reader.StagedBytesOfBlock(_blockIndex);
+
+    /// <summary>Whether the file was packed at a merge's level.</summary>
+    public bool PackedHard => _reader.PackedHard;
+
+    /// <summary>Sort key of the page's last row, which is its largest.</summary>
+    public long PageLastTs
+    {
+        get
+        {
+            try { return _page!.Timestamps[_rowCount - 1]; }
+            catch (InvalidDataException e) { throw Damaged(e); }
+        }
+    }
+
+    /// <inheritdoc cref="PageLastTs"/>
+    public ulong PageLastId
+    {
+        get
+        {
+            try { return unchecked((ulong)_page!.Ids[_rowCount - 1]); }
+            catch (InvalidDataException e) { throw Damaged(e); }
+        }
+    }
+
+    // The index group the open block lies in: this one or a later one, since blocks are read in
+    // order. And the group a sink was last asked about, with what it said.
+    private int  _groupAt;
+    private int  _askedGroup = -1;
+    private bool _askedGoes;
+
+    private int GroupOfPage()
+    {
+        if (!_reader.GroupsCoverBlocks) return -1;
+        var groups = _reader.Groups;
+        while (_groupAt < groups.Length && _blockIndex >= groups[_groupAt].FirstBlock + groups[_groupAt].BlockCount)
+            _groupAt++;
+        return _groupAt < groups.Length && _blockIndex >= groups[_groupAt].FirstBlock ? _groupAt : -1;
+    }
+
+    private struct SectionAsk(IReadyPageSink sink, int pages, int page)
+    {
+        public readonly IReadyPageSink Sink  = sink;
+        public readonly int            Pages = pages, Page = page;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="sink"/> can take the index of the current page as its file has it.
+    /// The section is read through once a group: the answer is kept for the group's other pages,
+    /// and holds for every sink of one writer, which makes them alike.
+    /// </summary>
+    public bool IndexGoesTo(IReadyPageSink sink)
+    {
+        int group = GroupOfPage();
+        if (group < 0) return false;
+        if (group != _askedGroup)
+        {
+            var ask = new SectionAsk(sink, _reader.Groups[group].BlockCount, 0);
+            _askedGoes = _reader.ReadIndexSection(group, ref ask,
+                static (ReadOnlySpan<byte> section, ref SectionAsk a) => !section.IsEmpty && a.Sink.Accepts(section, a.Pages));
+            _askedGroup = group;
+        }
+        return _askedGoes;
+    }
+
+    /// <summary>
+    /// Hands the current page over as it is stored, checked against its checksums first; its
+    /// index goes to <paramref name="sink"/> and its rows are counted into
+    /// <paramref name="counts"/>, where there is one. The bytes are this cursor's block buffer:
+    /// valid until the cursor moves.
+    /// </summary>
+    public ReadyPage TakePage(IReadyPageSink? sink, SegmentCountsBuilder? counts)
+    {
+        var page = _page!;
+        try
+        {
+            page.CheckStreams();
+
+            // The two things a file says of its rows beside holding them: its lowest level, and
+            // how many rows each service logged at each level in each stretch of time.
+            var levels     = page.Levels;
+            var timestamps = page.Timestamps;
+            int minLevel   = int.MaxValue;
+            for (int i = 0; i < levels.Length; i++)
+            {
+                int level = levels[i];
+                if (level < minLevel) minLevel = level;
+                counts?.Add(timestamps[i], (byte)level, page.Service(i));
+            }
+
+            if (sink is not null)
+            {
+                int group = GroupOfPage();
+                var g     = _reader.Groups[group];
+                var ask   = new SectionAsk(sink, g.BlockCount, _blockIndex - g.FirstBlock);
+                _reader.ReadIndexSection(group, ref ask, static (ReadOnlySpan<byte> section, ref SectionAsk a) =>
+                {
+                    a.Sink.AddPage(section, a.Pages, a.Page);
+                    return true;
+                });
+            }
+
+            return new ReadyPage(_block.AsSpan(0, _blockLen), _rowCount, PageStagedBytes,
+                                 page.MinTimestamp, page.MaxTimestamp, (LogLevel)minLevel);
+        }
+        catch (InvalidDataException e) { throw Damaged(e); }
+    }
+
+    /// <summary>Leaves the current page: the next <see cref="MoveNext"/> opens the block after it.</summary>
+    public void SkipPage() => _row = _rowCount - 1;
+
     /// <summary>Materialises the current row. Valid until the next <see cref="MoveNext"/>.</summary>
     public SegmentEventRef Current
     {
@@ -348,6 +471,52 @@ internal sealed class Utf8StringComparer : IEqualityComparer<string>,
     }
 }
 
+/// <summary>What a merge has ahead of it when the rows to come are one whole page of one source.</summary>
+/// <param name="Rows">Rows of the page.</param>
+/// <param name="StagedBytes">The page's rows as their writer staged them: the unit of a page's cut and of a group's budget.</param>
+/// <param name="PackedHard">Whether the page's file was packed at a merge's level.</param>
+internal readonly record struct PageAhead(int Rows, int StagedBytes, bool PackedHard);
+
+/// <summary>
+/// A page handed over as its file stores it, with what a writer records of a page it did not
+/// build. Valid until the source it came from is asked for anything else.
+/// </summary>
+internal readonly ref struct ReadyPage(
+    ReadOnlySpan<byte> stored, int rows, int stagedBytes, long minTimestamp, long maxTimestamp, LogLevel minLevel)
+{
+    public readonly ReadOnlySpan<byte> Stored       = stored;
+    public readonly int                Rows         = rows;
+    public readonly int                StagedBytes  = stagedBytes;
+    public readonly long               MinTimestamp = minTimestamp;
+    public readonly long               MaxTimestamp = maxTimestamp;
+    public readonly LogLevel           MinLevel     = minLevel;
+}
+
+/// <summary>
+/// An event source that can hand over A WHOLE PAGE where the rows to come are one: a merge, at
+/// the places where its sources do not run into each other. A writer asks before each row
+/// (<see cref="TryPeekPage"/>), and either takes the page as it is stored or goes on pulling
+/// rows — the page's rows then come one at a time like any others.
+/// </summary>
+internal interface IReadyPageSource
+{
+    /// <summary>
+    /// Whether the rows to come next are exactly one page of one source, none of them read yet
+    /// and all of them before the next row of every other source. Nothing is consumed.
+    /// </summary>
+    bool TryPeekPage(out PageAhead page);
+
+    /// <summary>Whether <paramref name="sink"/> can take the index of the page <see cref="TryPeekPage"/> saw, as its file has it.</summary>
+    bool IndexGoesTo(IReadyPageSink sink);
+
+    /// <summary>
+    /// Takes the page <see cref="TryPeekPage"/> saw: the source moves past it. Its index goes to
+    /// <paramref name="sink"/> and its rows are counted into <paramref name="counts"/>, where
+    /// there is one of either.
+    /// </summary>
+    ReadyPage TakePage(IReadyPageSink? sink, SegmentCountsBuilder? counts);
+}
+
 /// <summary>
 /// A k-way merge of several .seg files, presented as one <see cref="ISegmentEventSource"/> in
 /// (timestamp, id) order.
@@ -367,12 +536,13 @@ internal sealed class Utf8StringComparer : IEqualityComparer<string>,
 /// <para>Takes ownership of the readers: <see cref="Dispose"/> closes them, which on Windows is
 /// what finally allows the source files to be deleted.</para>
 /// </summary>
-public sealed class MergingSegmentEventSource : ISegmentEventSource, IDisposable
+public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageSource, IDisposable
 {
     private readonly SegmentEventCursor[] _cursors;
     private readonly int[]                _heap;      // cursor indices, min-heap on (ts, id, index)
     private          int                  _heapCount;
     private          bool                 _advancePending;
+    private          bool                 _pageTaken;   // what is pending is a whole page of the top cursor, not one row
     private          long                 _remaining;
 
     internal MergingSegmentEventSource(IReadOnlyList<SegmentReader> readers)
@@ -429,20 +599,75 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IDisposable
     /// <summary>Exact, not an estimate: every source's event count is in its file header.</summary>
     public long RemainingEventHint => Math.Max(0, _remaining);
 
+    /// <summary>
+    /// Moves the top cursor past what was handed out last, a row or a whole page. The previous
+    /// event's properties pointed into that cursor's block buffer, and so do a page's bytes, so
+    /// the cursor may only advance once the caller has come back for more.
+    /// </summary>
+    private void Advance()
+    {
+        if (!_advancePending) return;
+        _advancePending = false;
+
+        var top = _cursors[_heap[0]];
+        if (_pageTaken)
+        {
+            _pageTaken = false;
+            top.SkipPage();
+        }
+        if (top.MoveNext()) SiftDown(0);
+        else
+        {
+            _heap[0] = _heap[--_heapCount];
+            if (_heapCount > 0) SiftDown(0);
+        }
+    }
+
+    bool IReadyPageSource.TryPeekPage(out PageAhead page)
+    {
+        Advance();
+        page = default;
+        if (_heapCount == 0) return false;
+
+        int top = _heap[0];
+        var c   = _cursors[top];
+        if (!c.AtPageStart) return false;
+
+        // Every row of the page before the next row of every other source. Of a heap, the two
+        // under its top are the smallest of the rest.
+        if (_heapCount > 1 && !PageEndsBefore(top, _heap[1])) return false;
+        if (_heapCount > 2 && !PageEndsBefore(top, _heap[2])) return false;
+
+        page = new PageAhead(c.PageRows, c.PageStagedBytes, c.PackedHard);
+        return true;
+    }
+
+    /// <summary>Whether the last row of cursor <paramref name="a"/>'s page sorts before cursor <paramref name="b"/>'s current row, in the order of <see cref="Less"/>.</summary>
+    private bool PageEndsBefore(int a, int b)
+    {
+        var ca = _cursors[a];
+        var cb = _cursors[b];
+        long ts = ca.PageLastTs;
+        if (ts != cb.TsTicks) return ts < cb.TsTicks;
+        ulong id = ca.PageLastId;
+        if (id != cb.Id) return id < cb.Id;
+        return a < b;
+    }
+
+    bool IReadyPageSource.IndexGoesTo(IReadyPageSink sink) => _cursors[_heap[0]].IndexGoesTo(sink);
+
+    ReadyPage IReadyPageSource.TakePage(IReadyPageSink? sink, SegmentCountsBuilder? counts)
+    {
+        var page = _cursors[_heap[0]].TakePage(sink, counts);
+        _advancePending = true;
+        _pageTaken      = true;
+        _remaining     -= page.Rows;
+        return page;
+    }
+
     public bool TryReadNext(out SegmentEventRef ev)
     {
-        // The previous event's properties pointed into the winning cursor's block buffer, so the
-        // cursor may only advance once the caller has come back for the next event.
-        if (_advancePending)
-        {
-            _advancePending = false;
-            if (_cursors[_heap[0]].MoveNext()) SiftDown(0);
-            else
-            {
-                _heap[0] = _heap[--_heapCount];
-                if (_heapCount > 0) SiftDown(0);
-            }
-        }
+        Advance();
 
         if (_heapCount == 0) { ev = default; return false; }
 

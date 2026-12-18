@@ -332,6 +332,23 @@ internal sealed class PageReader : IDisposable
         return default;
     }
 
+    /// <summary>
+    /// Checks every stream of the open page against its checksum, those no column has asked for
+    /// included. A page moved whole into another file is checked by this, since nothing of it is
+    /// unpacked on the way: what is moved is then what its writer wrote.
+    /// </summary>
+    public void CheckStreams()
+    {
+        var page    = _page.Span;
+        var streams = _streams.Span;
+        for (int i = 0; i < streams.Length; i++)
+        {
+            ref StreamRef s = ref streams[i];
+            if (Crc32c.Append(0, page.Slice(s.Offset, s.StoredLength)) != s.Crc)
+                throw new InvalidDataException("A stream of a page does not match its checksum.");
+        }
+    }
+
     // ── The columns every event has ──────────────────────────────────────────
 
     public ReadOnlySpan<long> Timestamps

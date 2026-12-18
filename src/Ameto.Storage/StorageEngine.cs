@@ -5354,6 +5354,13 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// pulls one event at a time, copies it into the open block and pushes it into the open
     /// index group's sink. Peak is one decompressed block per source plus one index group —
     /// flat in the merged segment's size, which is the whole point.</para>
+    ///
+    /// <para>A page that needs no merging is not pulled apart at all
+    /// (<see cref="SegmentWriter.CopiesReadyPages"/>): one that a merge packed before, full
+    /// enough, with no row of another source before its end, goes into the new file as the bytes
+    /// it is, and its part of the page index goes with it. The first merge of flushed files still
+    /// builds every page — that is where a page is packed for keeps; the merges after it, whose
+    /// sources follow one another in time, mostly move.</para>
     /// </summary>
     /// <param name="expectEvents">
     /// Sum of the sources' header event counts. Verified while the merged file is still at
@@ -5393,11 +5400,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
             SegmentInfo info;
             source = new MergingSegmentEventSource(readers);
-            // HC HAPPENS HERE, and only here. A merge already rewrites every block it reads,
-            // it is off the ingest path, and its output is the long-lived file — so the extra
-            // encode is paid once, on a background pass, against a file that is read and kept
-            // until retention deletes it. The flush path stays on the fast level: its output
-            // is short-lived and this merge is what rewrites it.
+            // HC HAPPENS HERE, and only here. A merge is off the ingest path, and its output is
+            // the long-lived file — so the extra encode is paid once, on a background pass,
+            // against a file that is read and kept until retention deletes it. ONCE: a page an
+            // earlier merge packed this way is moved as it is by the next, not packed again
+            // (SegmentWriter.CopiesReadyPages). The flush path stays on the fast level: its
+            // output is short-lived and this merge is what rewrites it.
             //
             // MEASURED (MergeCompressionProbe, 48k trace-carrying prop-dense events): the
             // blocks shrink 12.8 % (26.5 % on body-logging events), the FILE shrinks 2.8 %
