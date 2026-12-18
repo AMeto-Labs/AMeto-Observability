@@ -71,11 +71,12 @@ describe('traces filter bar — what a search records in the history', () => {
     });
   }
 
+  // The root's code, as the list reads it: with the root test, as the Alert button spells it.
   it('records a single status code as its TraceQL predicate', () => {
     const c = boot();
     c.filterHttpStatus = '500';
     c.applyFilters();
-    expect(recorded).toEqual([{ query: '{ .http.status_code = 500 }', scope: 'traces' }]);
+    expect(recorded).toEqual([{ query: '{ nestedSetParent < 0 && .http.status_code = 500 }', scope: 'traces' }]);
   });
 
   it('records it beside the other fields, in the bar\'s order', () => {
@@ -105,28 +106,34 @@ describe('traces filter bar — what a search records in the history', () => {
     expect(recorded).toEqual([]);
   });
 
-  // The list applies every duration bound it is sent (D7), while the history's TraceQL spells one
-  // only as a whole number of milliseconds above 0. A search with a bound it leaves out would be
-  // recorded wider than it ran: it is not recorded. A minimum of 0 bounds nothing, so leaving it
-  // out is exact, and a whole number above 0 is spelled as before.
-  it('records nothing for a duration bound the query cannot spell yet', () => {
-    for (const [min, max] of [[null, 0.5], [0.5, null], [null, 0], [-5, null], [null, -5]] as const) {
+  // The list applies every duration bound it is sent (D7), and the history spells each as the Alert
+  // button does, as the page sends it: a part of a millisecond, and 0. A negative one the list
+  // refuses: recorded, it would replay as an empty list, not as the refusal.
+  it('records every duration bound the list applies, and none it refuses', () => {
+    for (const [min, max, query] of [
+      [null, 0.5, '{ service = "checkout" && duration <= 0.5ms }'],
+      [0.5, null, '{ service = "checkout" && duration >= 0.5ms }'],
+      [null, 0,   '{ service = "checkout" && duration <= 0ms }'],
+      [-5, null,  null],
+      [null, -5,  null],
+    ] as const) {
       const c = boot();
       c.filterService       = 'checkout';
       c.filterMinDurationMs = min;
       c.filterMaxDurationMs = max;
       c.applyFilters();
-      expect({ min, max, recorded }).toEqual({ min, max, recorded: [] });
+      expect({ min, max, recorded: recorded.map(r => r.query) }).toEqual({ min, max, recorded: query ? [query] : [] });
       TestBed.resetTestingModule();
     }
   });
 
-  // The list refuses a minimum above the maximum, and a bound above the longest a span can last —
+  // The list refuses a minimum above the maximum — as it rounds them, to whole nanoseconds, so two
+  // bounds inside one nanosecond too — and a bound above the longest a span can last —
   // 9223372036854.775807 ms, long.MaxValue nanoseconds (D7). Recorded, such a search would replay as
   // an empty list, not as the refusal. A minimum equal to the maximum, or a bound at the longest, is
   // a search like any other.
   it('records nothing for a search the list refuses: a minimum above the maximum, a bound above the longest', () => {
-    for (const [min, max] of [[5, 2], [1e20, null], [null, 9_223_372_036_855]] as const) {
+    for (const [min, max] of [[5, 2], [1.0000001, 1.0000002], [1e20, null], [null, 9_223_372_036_855]] as const) {
       const c = boot();
       c.filterService       = 'checkout';
       c.filterMinDurationMs = min;
@@ -140,13 +147,13 @@ describe('traces filter bar — what a search records in the history', () => {
     c.filterMinDurationMs = 5;
     c.filterMaxDurationMs = 5;
     c.applyFilters();
-    expect(recorded.map(r => r.query)).toEqual(['{ duration >= 5ms && duration <= 5ms }']);
+    expect(recorded.map(r => r.query)).toEqual(['{ nestedSetParent < 0 && duration >= 5ms && duration <= 5ms }']);
     TestBed.resetTestingModule();
 
     c = boot();
     c.filterMaxDurationMs = 9_223_372_036_854;
     c.applyFilters();
-    expect(recorded.map(r => r.query)).toEqual(['{ duration <= 9223372036854ms }']);
+    expect(recorded.map(r => r.query)).toEqual(['{ nestedSetParent < 0 && duration <= 9223372036854ms }']);
   });
 
   // The address hands the page a status as it stands, and the list reads three names, in any case. A
