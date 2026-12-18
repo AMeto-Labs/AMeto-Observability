@@ -3535,6 +3535,8 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Assert.False(left, "the stop returned with a notification still on the wire");
         Assert.True(wire.AllAnswered("hooks.invalid"));
         Assert.Single(_log.Lines, l => l.StartsWith(line, StringComparison.Ordinal));   // said: nothing did before
+        // The drain itself was polled for, and ended: not the fallback for a drain that never began, nor its line.
+        Assert.DoesNotContain(_log.Lines, static l => l.StartsWith("Shutdown could not take the list", StringComparison.Ordinal));
     }
 
     /// <summary>
