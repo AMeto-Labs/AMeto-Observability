@@ -325,18 +325,16 @@ public static class ClefFields
     public const string EventId         = "@i";
     /// <summary>
     /// The service/application name, a header field like <c>@tr</c> and <c>@sp</c>: the key
-    /// every event JSON carries it under, the key CLEF ingest reads it from, the inverted-index
-    /// bucket it is filed in, and the canonical filter spelling.
+    /// every event JSON carries it under, the key CLEF ingest reads it from, the index bucket
+    /// it is filed in, and the canonical filter spelling.
     /// </summary>
     public const string ServiceName     = "@service";
 
     /// <summary>
     /// The service's spelling before <see cref="ServiceName"/>, and still OpenTelemetry's: the
     /// OTLP resource attribute the service is READ from, a key CLEF ingest still accepts (the
-    /// Serilog sink writes it), a filter alias, and the inverted-index bucket segments built
-    /// before <c>@service</c> filed the service in. Those segments are never rewritten, so the
-    /// index readers fall back to this bucket when a group has no <see cref="ServiceName"/>
-    /// one. Metric labels and span attributes keep this name — it is the semantic convention
+    /// Serilog sink writes it), and a filter alias. Metric labels and span attributes keep this
+    /// name — it is the semantic convention
     /// there, and only the log event's header field was renamed.
     /// </summary>
     public const string LegacyServiceName = "service.name";

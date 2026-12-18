@@ -112,7 +112,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     /// <summary>The fixture: the rows above in one segment, read by an executor that has nothing else.</summary>
     public class Store : IAsyncLifetime
     {
-        /// <summary>No index: nothing names a row or leaves a page out, and the page filter judges every row.</summary>
+        /// <summary>No index: nothing leaves a page out, and the page filter judges every row.</summary>
         private protected virtual SegmentIndexSinkFactory Sink => static () => new NoIndex();
 
         /// <summary>Row 0's time; a row a second after the one before it.</summary>

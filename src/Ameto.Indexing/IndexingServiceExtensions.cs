@@ -51,8 +51,8 @@ public sealed class IndexingWiring : Microsoft.Extensions.Hosting.IHostedService
         var counters = Counters;
         var log      = _log;
         // A FRESH builder per index group. It sizes each page's filters from what the page held,
-        // and holds one page's worth of terms while it works (PageIndexBuilder), so the writer's
-        // forecast of the group — both arguments — is of no use to it.
+        // and holds one page's worth of terms while it works (PageIndexBuilder): nothing about
+        // the group has to be forecast for it.
         _storage.IndexSinkFactory = () => new PageIndexBuilder(maxDepth, PageIndexOptions.Default, log, counters);
         return Task.CompletedTask;
     }

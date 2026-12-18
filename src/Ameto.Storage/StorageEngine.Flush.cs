@@ -338,8 +338,8 @@ public sealed partial class StorageEngine
 
         if (oldHot is null) return; // hot tier was empty — nothing swapped (no slot taken)
 
-        // ── HEAVY PHASE — parallel, bounded by _flushConcurrency. Builds the inverted/
-        //    trigram/bloom indexes, compresses and writes the cold segment. Runs off the
+        // ── HEAVY PHASE — parallel, bounded by _flushConcurrency. Builds the page index,
+        //    compresses and writes the cold segment. Runs off the
         //    swap lock so several segments persist at once on otherwise idle cores. The
         //    back-pressure slot (taken at swap) is held until the tier is fully persisted,
         //    and so is the heavy-phase count; a retry that takes the slot over takes both.

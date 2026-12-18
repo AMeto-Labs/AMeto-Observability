@@ -38,6 +38,8 @@ public sealed partial class SegmentReader : ISegmentReader
 
     /// <summary>The fixed header (magic … min level) every supported version starts with, and the footer every one ends with.</summary>
     private const int HeaderSize = 39, FooterSize = 44;
+    /// <summary>One entry of the block index: file offset 8, least timestamp 8, first ordinal 4.</summary>
+    private const int BlockIndexStride = 20;
 
     /// <summary>
     /// An offset the file's own bytes give, checked before anything is read AT it (#119 review F1):
@@ -68,9 +70,6 @@ public sealed partial class SegmentReader : ISegmentReader
     /// what lets a windowed read skip blocks instead of decompressing them.
     /// </summary>
     private readonly (long FileOffset, long MinTs)[] _blocks;
-
-    /// <summary>Per-block file ordinal of its first event.</summary>
-    private readonly uint[] _blockOrdinals;
 
     private readonly MemoryMappedFile         _mmf;
     private readonly MemoryMappedViewAccessor _view;
@@ -338,20 +337,18 @@ public sealed partial class SegmentReader : ISegmentReader
         if (blockCount == 0 && evCount > 0)
             throw new InvalidDataException(
                 $"Segment {filePath} counts {evCount} events in its header and lists no block — a lost or torn block index");
-        const int stride = 20;
         // A count the file cannot hold is a claim about the BYTES, and is named as one (#119
         // review): unchecked, a torn count failed the allocation below with OutOfMemoryException —
         // a word about the machine, not the file — and the catalog scan, which sets a segment aside
         // only for bytes it refuses, would have kept it as unreachable at every start instead.
-        FileBounds.RequireCountFits(blockCount, fileSize - _blockIndexOffset - 4, stride, "Block index", filePath);
-        _blocks        = new (long, long)[blockCount];
-        _blockOrdinals = new uint[blockCount];
+        FileBounds.RequireCountFits(blockCount, fileSize - _blockIndexOffset - 4, BlockIndexStride, "Block index", filePath);
+        _blocks = new (long, long)[blockCount];
 
         // Pull the whole block index in ONE mapped read and parse it from the span. The
         // per-entry shape cost three MemoryMappedViewAccessor calls per block, so opening a
         // segment was O(segment size) in view reads — the cost that decides whether large
         // segments are cheap to open, and Open is on the query hot path.
-        int idxBytes = blockCount * stride;
+        int idxBytes = blockCount * BlockIndexStride;
         byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Max(idxBytes, 1));
         try
         {
@@ -360,12 +357,11 @@ public sealed partial class SegmentReader : ISegmentReader
             BlockIndexCrc = Crc32c.Append(0, raw);
             for (int i = 0; i < blockCount; i++)
             {
-                var entry   = raw.Slice(i * stride, stride);
+                var entry   = raw.Slice(i * BlockIndexStride, BlockIndexStride);
                 long offset = BinaryPrimitives.ReadInt64LittleEndian(entry);
                 // Checked once, here, for every read of the block's frame that follows: the walk
                 // below and every block read reads 8 frame bytes AT this offset.
                 RequireOffsetWithin(offset, 0, fileSize - 8, "Block", filePath);
-                _blockOrdinals[i] = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(16, 4));
                 _blocks[i] = (offset, BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(8, 8)));
             }
         }
@@ -456,9 +452,9 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
-    /// The segment's index groups, in file order. A prefilter must consult these one at a
-    /// time: the whole reason groups exist is that ONE bloom over a day prunes nothing, so the
-    /// filter's selectivity lives per group and a rejected group costs no section read.
+    /// The segment's index groups, in file order. A prefilter consults these one at a time:
+    /// each carries the index of its own pages, so a group its time bounds rule out costs no
+    /// section read, and no section grows with the file.
     /// </summary>
     public ReadOnlySpan<SegmentIndexGroup> Groups => _groups;
 
@@ -505,9 +501,8 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <summary>
     /// <see cref="ReadEventsAsync(DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// with a filter's reading of each page put before the building of its rows: a row
-    /// <paramref name="rowFilter"/> rules out is not built. The filter is asked about the pages of a
-    /// v8 file; the blocks of an older one are read as they always were, so the caller still puts
-    /// every row it is handed to the filter itself.
+    /// <paramref name="rowFilter"/> rules out is not built. It rules out only what a page's columns
+    /// can answer for, so the caller still puts every row it is handed to the filter itself.
     /// </summary>
     public IAsyncEnumerable<LogEvent> ReadEventsAsync(
         PageRowFilter? rowFilter,
@@ -522,9 +517,9 @@ public sealed partial class SegmentReader : ISegmentReader
     /// for a reader that wants something of the matching rows and not the rows: the rows of a
     /// page that <paramref name="rowFilter"/> vouches for (<see cref="PageRowFilter.Judge"/>) are
     /// offered to <paramref name="sink"/> a page at a time, and those it takes are not built and
-    /// do not come out of this enumeration. Every other row does, as it always did — a row the
-    /// filter could not vouch for, a row the sink left, and every row of a file older than v8 —
-    /// so the caller still puts each row it is handed to the filter itself. The read stops once
+    /// do not come out of this enumeration. Every other row does — a row the filter could not
+    /// vouch for, and a row the sink left — so the caller still puts each row it is handed to
+    /// the filter itself. The read stops once
     /// the sink is <see cref="PageRowSink.Full"/>. A sink without a filter to vouch is never asked.
     /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadEventsAsync(
@@ -950,14 +945,21 @@ public sealed partial class SegmentReader : ISegmentReader
     internal int BlockCount => _blocks.Length;
 
     /// <summary>
-    /// The file ordinal of block <paramref name="block"/>'s first row, for a test
-    /// that has to know which rows the blocks a read decoded hold.
+    /// The file ordinal of block <paramref name="block"/>'s first row, read from the block index
+    /// where it lies in the file. No read needs it — a group's first ordinal is in its own
+    /// directory entry — so it is not kept at Open. For a test that has to know which rows the
+    /// blocks a read decoded hold.
     /// </summary>
-    internal uint FirstOrdinalOfBlock(int block) => _blockOrdinals[block];
+    internal uint FirstOrdinalOfBlock(int block)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)block, (uint)_blocks.Length, nameof(block));
+        return (uint)ReadInt32At(_blockIndexOffset + 4 + (long)block * BlockIndexStride + 16);
+    }
 
     /// <summary>
     /// What block <paramref name="block"/> stands for in the unit a group's budget is counted in:
-    /// its rows' staged bytes. For a probe that sets a group's terms against its payload.
+    /// its rows' staged bytes. What a merge counts a page as when it moves it as it is stored,
+    /// and what a probe sets a group's terms against.
     /// </summary>
     internal int StagedBytesOfBlock(int block) => ReadInt32At(_blocks[block].FileOffset);
 
@@ -1028,18 +1030,20 @@ public sealed partial class SegmentReader : ISegmentReader
 
     // ── Raw section access ────────────────────────────────────────────────────
 
-    // Sections belong to a GROUP, not to the file. The no-argument overloads name group 0,
-    // which for any segment small enough to seal in one group is the whole segment — that
-    // keeps single-group call sites unchanged.
-    public byte[] ReadInvertedIndexBytes(int group = 0)  => ReadSection(_groups[group].InvertedOffset);
-    public byte[] ReadTrigramIndexBytes(int group = 0)   => ReadSection(_groups[group].TrigramOffset);
-    public byte[] ReadBloomFilterBytes(int group = 0)    => ReadSection(_groups[group].BloomOffset);
+    // A group's index section COPIED OUT, whole — for a test or a probe that takes it apart.
+    // A query does not come this way: it reads the section where it lies (ReadIndexSection).
+    // The section is the first of a group's three slots, which the directory still calls by the
+    // name of what the slot once held; group 0 is the whole of a segment sealed in one group.
+    public byte[] ReadInvertedIndexBytes(int group = 0) => ReadSection(_groups[group].InvertedOffset);
 
-    // Pooled variants for the query prefilter: index sections run to several MB per
-    // segment and are only needed transiently (every deserialiser copies out of the
-    // span), so renting kills what used to be gigabytes of short-lived arrays when
-    // prefiltering hundreds of segments in parallel.
+    /// <summary><see cref="ReadInvertedIndexBytes"/> into a pooled buffer, given back at Dispose.</summary>
     public PooledSection RentInvertedIndexBytes(int group = 0) => RentSection(_groups[group].InvertedOffset);
+
+    /// <summary>
+    /// The length of the framed section at <paramref name="offset"/> — one of a group's three
+    /// slots — and 0 for a slot that is empty. For a probe that weighs a file's parts.
+    /// </summary>
+    internal int SectionLength(long offset) => offset <= 0 ? 0 : ReadInt32At(offset);
 
     /// <summary>What <see cref="ReadIndexSection"/> hands a section's bytes to.</summary>
     public delegate TResult SectionReader<TState, TResult>(ReadOnlySpan<byte> section, ref TState state);
@@ -1082,15 +1086,6 @@ public sealed partial class SegmentReader : ISegmentReader
         return (uint)ReadInt32At(section + 4);
     }
 
-    /// <summary>
-    /// Blocks a group read did not open because its plan named pages and left them out
-    /// (<see cref="GroupRead.OnlyPages"/>), by any reader in this process. What a test states
-    /// "the index kept this page closed" with.
-    /// </summary>
-    internal static long PagesLeftOut;
-    public PooledSection RentTrigramIndexBytes(int group = 0)  => RentSection(_groups[group].TrigramOffset);
-    public PooledSection RentBloomFilterBytes(int group = 0)   => RentSection(_groups[group].BloomOffset);
-
     private byte[] ReadSection(long offset)
     {
         if (offset <= 0) return [];
@@ -1101,29 +1096,22 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
-    /// Pooled sections rented by any reader in this process since it started.
-    ///
-    /// <para>A DIAGNOSTIC, and the only way from outside to tell how many times a query read a
-    /// group's sections — which is a question worth being able to ask, because renting the same
-    /// section twice is invisible in every other instrument. Below 1 MB the pool absorbs the
-    /// second rent and the cost hides in noise; above it <see cref="ArrayPool{T}.Shared"/> stops
-    /// pooling altogether and serves each rent from a fresh LOH allocation that Return then drops,
-    /// so the same redundant call goes from free to the most expensive thing on the prefilter
-    /// path — once per group, per segment, in parallel across the whole catalog. The counter
-    /// costs one interlocked increment against a read of the section's whole length out of a
-    /// mapped view.</para>
-    /// </summary>
-    internal static long PooledSectionRents;
-
-    /// <summary>
     /// Blocks decompressed and decoded for an event read (<see cref="ReadEventsAsync"/>,
     /// <see cref="ReadGroupsAsync"/>) by any reader in this process — what a scan pays in. A
-    /// DIAGNOSTIC in the spirit of <see cref="PooledSectionRents"/>, with its caveats, and for a
-    /// claim no other instrument can state: that rows the index ruled out were NOT READ. A scan
+    /// DIAGNOSTIC: process-wide, so a test that reads it needs the assembly's parallelisation
+    /// switched off, and counted at one interlocked increment a block. It is for a claim no
+    /// other instrument can state: that rows the index ruled out were NOT READ. A scan
     /// that read them and rejected each returns the same rows, so a test that only compares
     /// rows cannot tell an index that prunes from one that merely agrees.
     /// </summary>
     internal static long BlocksDecoded;
+
+    /// <summary>
+    /// Blocks a group read did not open because its plan named pages and left them out
+    /// (<see cref="GroupRead.OnlyPages"/>), by any reader in this process. What a test states
+    /// "the index kept this page closed" with. A DIAGNOSTIC like <see cref="BlocksDecoded"/>.
+    /// </summary>
+    internal static long PagesLeftOut;
 
     /// <summary>
     /// Pages an event read opened, by any reader in this process: what a query of a store of
@@ -1158,9 +1146,9 @@ public sealed partial class SegmentReader : ISegmentReader
     internal static long RowsTakenOffColumns;
 
     /// <summary>
-    /// Process-wide count of successful <see cref="Open"/> calls, in the same spirit and with
-    /// the same caveats as <see cref="PooledSectionRents"/> — a test that reads it needs the
-    /// assembly's parallelisation switched off.
+    /// Process-wide count of successful <see cref="Open"/> calls, a DIAGNOSTIC like
+    /// <see cref="BlocksDecoded"/> — a test that reads it needs the assembly's parallelisation
+    /// switched off.
     ///
     /// <para>Opening a segment is a file open, a <c>CreateFromFile</c>, a
     /// <c>CreateViewAccessor</c> over the whole file and a block-index read and parse. A query
@@ -1192,7 +1180,6 @@ public sealed partial class SegmentReader : ISegmentReader
         uint len  = (uint)ReadInt32At(offset);
         var  data = ArrayPool<byte>.Shared.Rent((int)len);
         _view.ReadArray(offset + 4, data, 0, (int)len);
-        Interlocked.Increment(ref PooledSectionRents);
         return new PooledSection(data, (int)len);
     }
 
@@ -1257,8 +1244,8 @@ internal struct RawSegmentEvent
 
 /// <summary>
 /// A segment section backed by a pooled buffer. Dispose returns the buffer to
-/// <see cref="ArrayPool{T}.Shared"/> — consume the <see cref="Span"/> first (every
-/// index deserialiser copies out of it, so disposal right after deserialise is safe).
+/// <see cref="ArrayPool{T}.Shared"/> — nothing may keep a view of the <see cref="Span"/>
+/// past it.
 /// </summary>
 public readonly struct PooledSection : IDisposable
 {

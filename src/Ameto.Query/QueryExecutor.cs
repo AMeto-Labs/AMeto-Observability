@@ -37,30 +37,15 @@ public sealed class QueryExecutor : IQueryExecutor
     private readonly ILogger<QueryExecutor> _logger;
     private readonly PageIndexChecks        _pageIndexChecks = new();
 
-    /// <summary>
-    /// How deep this server's index builder flattens nested properties —
-    /// <c>Indexing.MaxPropertyFlattenDepth</c>, the option <c>IndexingWiring</c> hands the builder.
-    /// Every filter is compiled as one asked of an index flattened this deep
-    /// (<see cref="CompiledFilter.ForIndexDepth"/>): a hint on a deeper path, and free text below
-    /// the default, is not given, and those rows are read rather than looked up in an index that
-    /// never held their values. At the default and above, the filter is asked as it was compiled.
-    ///
-    /// <para>It is the deepest any group is asked. A group's page index records the depth it was
-    /// built with, and one built shallower — under another setting of the option — is asked at
-    /// its own (<see cref="PageQuestions"/>).</para>
-    /// </summary>
-    private readonly int _indexFlattenDepth;
-
-    /// <param name="options">The server's options, for <c>Indexing.MaxPropertyFlattenDepth</c>;
-    /// null means the default depth, which is what a builder made without options flattens to.</param>
+    /// <param name="options">The server's options, for the budget of the filters' regex cache
+    /// (<c>Query.RegexCacheBytes</c>); null leaves the cache at the budget it has.</param>
     public QueryExecutor(
         ISegmentProvider         segments,
         ILogger<QueryExecutor>   logger,
         IOptions<ServerOptions>? options = null)
     {
-        _segments          = segments;
-        _logger            = logger;
-        _indexFlattenDepth = options?.Value.Indexing.MaxPropertyFlattenDepth ?? IndexingOptions.DefaultMaxPropertyFlattenDepth;
+        _segments = segments;
+        _logger   = logger;
 
         // Once per process: a .NET that no longer says which loop reads a pattern makes searches by a pattern of fixed
         // length ending in $ (ms$) slower, and nothing else would say so.
@@ -108,12 +93,12 @@ public sealed class QueryExecutor : IQueryExecutor
         // A caller that runs the same request shape over and over (the live tail, once per
         // poll) compiles the filter once and carries it on the request; it is trusted only
         // when it was compiled from this request's own text, so a mismatched pair costs a
-        // compile, never a wrong filter. Either way it is asked of the index this server
-        // builds, which may flatten less deeply than a prepared filter was compiled for.
+        // compile, never a wrong filter. How deep an index was flattened is the index's own to
+        // say: each group's section is asked no deeper than it records (PageQuestions).
         var filter = request.Prepared is CompiledFilter prepared
                      && string.Equals(prepared.Expression, request.Filter, StringComparison.Ordinal)
-            ? prepared.ForIndexDepth(_indexFlattenDepth)
-            : CompiledFilter.Compile(request.Filter, _indexFlattenDepth);
+            ? prepared
+            : CompiledFilter.Compile(request.Filter);
         int limit  = request.Count;
         int count  = 0;
 
@@ -646,8 +631,7 @@ public sealed class QueryExecutor : IQueryExecutor
         // finally closes every one of them, primed or not. A filter with nothing to ask an index
         // has every segment survive without opening any, so it skips the prefilter outright.
         bool prefilter   = NeedsPrefilter(filter, levels);
-        // Once for the query: every prefilter batch asks with them, and so does a group whose
-        // rows are named only when the scan reaches it.
+        // Once for the query: every prefilter batch asks with them.
         var  levelHints  = LevelHints(levels);
         var  survivors   = new List<PrefilterResult>(prefilter ? Math.Min(order.Length, PrefilterParallelism) : order.Length);
         int  checkedUpTo = 0;                    // order[..checkedUpTo] has been through the prefilter
@@ -993,6 +977,18 @@ public sealed class QueryExecutor : IQueryExecutor
                         // has done to the path since (#114).
                         reader = OpenSegment(info, seg.Pin);
 
+                        // A plan is walked group by group, which reads every row only where
+                        // the groups ARE the file (SegmentReader.GroupsCoverBlocks). Every file
+                        // this build writes is such a file. Of one that is not, the directory
+                        // says nothing about the blocks it leaves out — so nothing is asked of
+                        // its index and no group of it is ruled out: every row of it is read.
+                        if (!reader.GroupsCoverBlocks)
+                        {
+                            results[i] = new PrefilterResult(info, null, reader, seg.Pin);
+                            keep = true;
+                            return ValueTask.CompletedTask;
+                        }
+
                         // What the index says about each group of this segment, kept PER GROUP:
                         // the plan the scan reads the segment by (see SegmentPlan). Made at the
                         // first group that survives — so a null plan below is a segment with no
@@ -1051,12 +1047,7 @@ public sealed class QueryExecutor : IQueryExecutor
                         // the plan would say "whole" for each. Saying so with no plan is the
                         // same scan over the same rows — the plain block walk — and it is the
                         // level-only filter's normal shape against a level-split store.
-                        //
-                        // And a plan is walked group by group, which reads every row only where
-                        // the groups ARE the file (SegmentReader.GroupsCoverBlocks). Every file
-                        // this build writes is such a file; for one that is not, nothing is
-                        // assumed, and every row of it is read.
-                        var scanPlan = narrowed && reader.GroupsCoverBlocks ? plan : null;
+                        var scanPlan = narrowed ? plan : null;
                         results[i] = new PrefilterResult(info, scanPlan, reader, seg.Pin);
                         keep = true;
                     }

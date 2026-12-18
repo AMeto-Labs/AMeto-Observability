@@ -13,7 +13,7 @@ namespace Ameto.Query.Tests;
 /// A filter is answered from a page's columns where they can answer it, and the rows it rules out
 /// there are not built (<c>PageFilter</c>) — through the real executor, over a real flushed segment.
 ///
-/// <para>Two kinds of claim, kept apart as in <see cref="LateNamingTests"/>. ANSWERS: whatever the
+/// <para>Two kinds of claim, kept apart. ANSWERS: whatever the
 /// filter and the direction, the rows are the ones a read of everything, filtered in memory by the
 /// evaluator, gives. The fixture holds its properties as everything a property can be — an
 /// integer, a float, text, a bool, nil, a list, a nested map, the name twice, not there, no
@@ -80,8 +80,9 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     public class Store : IAsyncLifetime
     {
         /// <summary>
-        /// The index the fixture's segments get: the one that names rows, unless a class that puts
-        /// the same rows and filters to another kind says otherwise (<c>PageIndexQueryTests</c>).
+        /// The index the fixture's segments get: the page index as a server builds it, unless a
+        /// class that puts the same rows and filters to another says otherwise
+        /// (<c>PageIndexShallowQueryTests</c>, whose builder flattens nothing).
         /// </summary>
         private protected virtual SegmentIndexSinkFactory Sink =>
             static () => new PageIndexBuilder();
@@ -772,7 +773,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     /// <summary>
     /// Such parts beside something the columns do read: the page part is there, and reads what
     /// it can. What it rules out is counted of the rows the read wanted — for the last filter the
-    /// ones an index named for its word, two templates of the three, and not the whole fixture.
+    /// rows of the pages the index left for its word, and not the whole fixture.
     /// </summary>
     [Theory]
     [InlineData("Elapsed > 5900 and (Path = '/health' or request)", Rows / 2)]

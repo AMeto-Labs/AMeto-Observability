@@ -454,8 +454,8 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
 
     /// <summary>
     /// A store in the production wiring: one <see cref="ServerOptions"/>, the builder wired by
-    /// <see cref="IndexingWiring"/> and the executor resolved from <c>AddAmetoQuery</c>, both
-    /// reading the option.
+    /// <see cref="IndexingWiring"/>, which reads the option, and the executor resolved from
+    /// <c>AddAmetoQuery</c>, which learns the depth from each section it asks.
     /// </summary>
     private async Task<(StorageEngine Engine, QueryExecutor Hosted)> WiredStoreAsync(
         string name, int depth)
@@ -493,33 +493,6 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     {
         var compiled = CompiledFilter.Compile("Ctx.Tenant = 'acmecorp' and acmecorp and contains(a.b.c.d.e.f, 'x')");
         Assert.Same(compiled, compiled.ForIndexDepth(depth));
-    }
-
-    /// <summary>
-    /// A request's filter is compiled at the server's depth in one go; a prepared one is copied
-    /// to it. Both give the same hints, and the copy shares what does not depend on the depth.
-    /// </summary>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(-1)]
-    [InlineData(5)]
-    [InlineData(9)]
-    public void CompiledAtADepth_IsTheSameFilterAsACopyAtIt(int depth)
-    {
-        const string text = "Ctx.Tenant = 'acmecorp' and Region = 'eu' and @l = 'Warning' "
-                          + "and @t >= '2026-08-30T00:00:00Z' and contains(Ctx.Org.Unit, 'ops') and acmecorp";
-        var once   = CompiledFilter.Compile(text, depth);
-        var copied = CompiledFilter.Compile(text).ForIndexDepth(depth);
-
-        Assert.Equal(copied.GetInvertedHints(), once.GetInvertedHints());
-        Assert.Equal(copied.GetTrigramHints(), once.GetTrigramHints());
-        Assert.Equal(copied.TryGetIndexHint(out string copiedKey, out object? copiedValue),
-                     once.TryGetIndexHint(out string onceKey, out object? onceValue));
-        Assert.Equal((copiedKey, copiedValue), (onceKey, onceValue));
-        Assert.Equal(copied.MinTimestampTicks, once.MinTimestampTicks);
-        Assert.Equal(copied.DerivedLevels, once.DerivedLevels);
-        Assert.Same(once, once.ForIndexDepth(depth));
     }
 
     [Fact]

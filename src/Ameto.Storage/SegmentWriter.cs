@@ -193,7 +193,7 @@ public sealed class SegmentWriter : IDisposable
     /// Bytes ONE row is counted as before a single byte of that row's CONTENT: what the v7 block
     /// spent on it uncompressed — the fixed-width columns (@t 8, @l 1, @i 8, trace 16, span 8) plus
     /// one uint32 offset in each of the four string columns (@mt, @x, props, @svc). A page stores
-    /// a row in far less, but the count is kept: it is the unit budgets and forecasts were tuned in.
+    /// a row in far less, but the count is kept: it is the unit budgets were tuned in.
     ///
     /// <para>It is the base of a row's counted cost: a page is cut, and a group's budget spent, in
     /// these bytes plus the row's content. <c>SegmentBlockGeometryTests</c> holds the writer's
@@ -261,10 +261,9 @@ public sealed class SegmentWriter : IDisposable
     private int _eventsFlushed;
 
     // ── Index groups ──────────────────────────────────────────────────────────
-    // A group is a run of consecutive blocks plus the three index sections built over
-    // exactly those blocks' events. Posting offsets stay FILE ordinals (see the ordinal
-    // contract on WriteEvents), so the reader needs no translation and the block index —
-    // which already maps file ordinal → block — keeps working unchanged.
+    // A group is a run of consecutive blocks plus the index sections built over exactly
+    // those blocks' events. The ordinals a sink is handed stay FILE ordinals (see the ordinal
+    // contract on WriteEvents).
     private readonly List<GroupEntry> _groups = new();
     private int  _groupFirstBlock;
     private uint _groupFirstOrdinal;
@@ -963,8 +962,8 @@ public sealed class SegmentWriter : IDisposable
 
     public void Dispose()
     {
-        // An abandoned write (source threw mid-stream) still owns the open group's
-        // accumulators — the bloom filter is NativeMemory, so leaking it leaks off-heap.
+        // An abandoned write (source threw mid-stream) still owns the open group's sink, and
+        // what it rented goes back only through its Dispose.
         _sink?.Dispose();
         _sink = null;
         _page.Dispose();

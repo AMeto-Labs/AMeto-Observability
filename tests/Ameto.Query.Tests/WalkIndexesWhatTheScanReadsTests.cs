@@ -441,7 +441,7 @@ public sealed class WalkIndexesWhatTheScanReadsTests : IAsyncLifetime
 
     private static long BaseTicks => new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;
 
-    /// <summary>An engine wired to the production index builder, and an executor with no index cache.</summary>
+    /// <summary>An engine wired to the production index builder, and an executor over it.</summary>
     private TestStore Store(string name)
     {
         string dir = Path.Combine(_dir, name);

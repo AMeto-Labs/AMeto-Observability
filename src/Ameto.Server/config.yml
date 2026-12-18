@@ -251,6 +251,8 @@ Ameto:
     # limit a request is refused quickly (503 + Retry-After) rather than everything crawling.
     MaxConcurrent: 0
     QueueWait: "00:00:05"
+    # Budget of the regex cache, bytes. Unset = min(64 MB, 12% of the managed-heap limit).
+    # RegexCacheBytes: 67108864
 
   # Per-level default retention (days).
   # These are only used the very first time — after that the values live in SQLite.

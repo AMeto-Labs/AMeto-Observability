@@ -451,8 +451,8 @@ public sealed class MergeCompressionProbe : IDisposable
     {
         /// <summary>
         /// Trace-carrying, high-cardinality ids: a trace id, a span id, a wallet id and a
-        /// request id per event, every one distinct. Each is an inverted-index term and a bloom
-        /// entry of its own, so the index sections outweigh the payload.
+        /// request id per event, every one distinct. Each is an index term of its own: the shape
+        /// on which an index weighs most against the payload.
         /// </summary>
         IdDense,
 

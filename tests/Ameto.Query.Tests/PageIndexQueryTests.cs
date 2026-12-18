@@ -25,11 +25,8 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     private readonly StorageEngine _engine = store.Engine;
     private readonly QueryExecutor _query  = store.Query;
 
-    /// <summary><see cref="PageFilterTests.Store"/>, its segments indexed by pages.</summary>
-    public sealed class Store : PageFilterTests.Store
-    {
-        private protected override SegmentIndexSinkFactory Sink => static () => new PageIndexBuilder();
-    }
+    /// <summary><see cref="PageFilterTests.Store"/> as it is, one of this class's own.</summary>
+    public sealed class Store : PageFilterTests.Store;
 
     private Task<List<LogEvent>> RunAsync(string? filter, bool forward) =>
         QuerySegmentFixtures.RunAsync(_query, filter, int.MaxValue, forward: forward);

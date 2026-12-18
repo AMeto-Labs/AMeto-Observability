@@ -768,12 +768,22 @@ public sealed class PageIndexTests
     /// A section says how deep its properties were flattened, and holds nothing below that: not a
     /// bucket, not a character of text. What a question may ask of it is the caller's to cut to
     /// that depth (<c>CompiledFilter.ForIndexDepth</c>).
+    ///
+    /// <para>A negative setting walks no property, and its section says that and not a depth: the
+    /// header's byte for it, taken for a depth, was the deepest there is, and a question cut to
+    /// that was asked of a section that holds nothing. A setting past what the byte holds is
+    /// recorded as the last depth below that mark.</para>
     /// </summary>
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(5)]
-    public void A_section_says_how_deep_it_was_flattened_and_holds_nothing_below(int depth)
+    [InlineData(-1,   -1)]
+    [InlineData(-7,   -1)]
+    [InlineData(0,     0)]
+    [InlineData(1,     1)]
+    [InlineData(5,     5)]
+    [InlineData(254, 254)]
+    [InlineData(255, 254)]
+    [InlineData(1000, 254)]
+    public void A_section_says_how_deep_it_was_flattened_and_holds_nothing_below(int depth, int recorded)
     {
         // A → { B → { C }, Flat }: Flat is one map level below the top, C two.
         byte[] inner = Props(("C", "deepvalue"));
@@ -781,7 +791,7 @@ public sealed class PageIndexTests
         Row[][] nested = [[new(Props(("A", outer)))]];
         byte[] section = Build(nested, depth: depth);
         Assert.True(PageIndexSection.TryOpen(section, 1, out var index));
-        Assert.Equal(depth, index.Shape.Depth);
+        Assert.Equal(recorded, index.Shape.Depth);
 
         Assert.Equal(depth >= 1, index.Knows(PageIndexFormat.Bucket("A\u0001Flat"u8)));
         Assert.Equal(depth >= 2, index.Knows(PageIndexFormat.Bucket("A\u0001B\u0001C"u8)));
@@ -878,7 +888,7 @@ public sealed class PageIndexTests
         BinaryPrimitives.WriteUInt32LittleEndian(later.AsSpan(later.Length - 4), Crc32c.Append(0, later.AsSpan(0, later.Length - 4)));
         Assert.False(PageIndexSection.TryOpen(later, 3, out _));
 
-        // The row index's sections begin otherwise.
+        // A section of another kind begins otherwise.
         Assert.False(PageIndexSection.TryOpen([0xFF, 0xFF, 0xFF, 0xFF, .. new byte[60]], 3, out _));
     }
 

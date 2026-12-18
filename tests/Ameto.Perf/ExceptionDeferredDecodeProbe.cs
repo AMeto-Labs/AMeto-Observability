@@ -18,15 +18,15 @@ public sealed class ExceptionDeferredDecodeProbe
 
     /// <summary>
     /// An Error segment, where every row carries a stack trace and a template drawn from a small
-    /// vocabulary, read by a filter that rejects most of what it is handed. What a REJECTED row
-    /// costs is the whole question — so the measurement reads the rows without ever touching
-    /// <c>Exception</c>, which is what an evaluator does for any predicate that is not about the
-    /// exception.
+    /// vocabulary. What a row costs a reader that never looks at its exception is the whole
+    /// question — a filter that is not about the exception, a row it then rejects — so the
+    /// measurement reads the rows without ever touching <c>Exception</c>, and then again touching
+    /// it on every one.
     /// </summary>
     [Fact]
     public async Task ARowNotAskedForItsException_DoesNotPayForItsTree()
     {
-        string path = Path.Combine(Path.GetTempPath(), $"cand-exc-{Guid.NewGuid():N}.seg");
+        string path = Path.Combine(Path.GetTempPath(), $"deferred-exc-{Guid.NewGuid():N}.seg");
         try
         {
             BuildExceptionSegment(path);
@@ -43,7 +43,7 @@ public sealed class ExceptionDeferredDecodeProbe
             _out.WriteLine($"scan + decode every one   : {decoded / 1024.0:F1} KB  ({decoded / (double)ExcEvents:F0} B/row)");
             _out.WriteLine($"deferred                  : {(decoded - scanned) / 1024.0:F1} KB  ({(double)decoded / scanned:F1}x)");
 
-            // A row the filter will reject must not pay for the tree it never reads.
+            // A row nobody asks for its exception must not pay for the tree.
             Assert.True(scanned * 2 < decoded,
                 $"the exception tree is not being deferred: untouched={scanned} B, decoded={decoded} B");
         }

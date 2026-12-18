@@ -60,8 +60,8 @@ public sealed record PageIndexOptions
 /// The PAGE INDEX of one index group: for every page of the group, three small filters that say
 /// what the page cannot hold.
 ///
-/// <para>The index it replaces names ROWS — a posting for every (term, row) and every
-/// (trigram, row) — and was nine tenths of a segment file. A reader no longer needs rows named:
+/// <para>The index it replaced named ROWS — a posting for every (term, row) and every
+/// (trigram, row) — and was nine tenths of a segment file. A reader does not need rows named:
 /// a page is columns, and a filter over the columns of one page rules its rows out without
 /// building them (<c>PageRowFilter</c>). What is left for an index to do is to say which pages
 /// are worth opening, and that takes one entry per distinct thing a page holds, not one per
@@ -72,7 +72,7 @@ public sealed record PageIndexOptions
 ///   header, 24 bytes, little-endian
 ///     u32 magic "APIX"   u8 version
 ///     u8 term probes     u8 trigram probes (0: no such filter)   u8 gram probes (0: no such filter)
-///     u8 gram length     u8 gram window    u8 depth the properties were flattened to   u8 0
+///     u8 gram length     u8 gram window    u8 depth the properties were flattened to (255: none was walked)   u8 0
 ///     u32 page count     u64 fingerprint of the case-fold table the text was folded with
 ///   directory, 12 bytes a page
 ///     u32 bytes of its term filter   u32 of its trigram filter   u32 of its gram filter
@@ -103,8 +103,8 @@ public sealed record PageIndexOptions
 /// <para>A BUCKET THE GROUP DOES NOT KNOW SAYS NOTHING. The buckets are the exact list of every
 /// bucket a row of the group filed a value in (the header's own always among them). A term that
 /// no page holds proves the VALUE absent only where its bucket is in that list; a question about
-/// a bucket outside it is a question the index cannot answer, and it is not asked. That is the
-/// row index's rule ("property unknown to this group"), and it is what stands between a query
+/// a bucket outside it is a question the index cannot answer, and it is not asked. That rule
+/// ("property unknown to this group") is what stands between a query
 /// and every way a filter can name a value otherwise than the walk files it — a path the group
 /// was not flattened down to, a list read through a key. The list is exact, not a filter: a
 /// bucket taken for known by mistake would turn "cannot say" into "no".</para>
@@ -121,6 +121,21 @@ public sealed record PageIndexOptions
 internal static class PageIndexFormat
 {
     public const uint Magic          = 0x58495041;   // "APIX"
+
+    /// <summary>The header's depth byte of a section whose builder walked no property at all.</summary>
+    public const byte NoPropertyDepth = byte.MaxValue;
+
+    /// <summary>
+    /// The header's depth byte for a builder set to <paramref name="maxFlattenDepth"/>
+    /// (<c>Indexing.MaxPropertyFlattenDepth</c>): the setting itself, <see cref="NoPropertyDepth"/> for
+    /// a negative one — which walks no property, and is not a depth of 255 — and the last value
+    /// below that for a setting the byte cannot hold, which is deeper than any question goes.
+    /// </summary>
+    public static byte DepthByte(int maxFlattenDepth) =>
+        maxFlattenDepth < 0 ? NoPropertyDepth : (byte)Math.Min(maxFlattenDepth, NoPropertyDepth - 1);
+
+    /// <summary>The depth a header's byte stands for: -1 for a section that holds nothing of any property.</summary>
+    public static int DepthOf(byte recorded) => recorded == NoPropertyDepth ? -1 : recorded;
 
     // A MERGE MOVES A PAGE'S FILTERS FROM ONE SECTION INTO ANOTHER AS THEY ARE
     // (PageIndexBuilder.AddPage), so a section is no longer made again from its rows every time

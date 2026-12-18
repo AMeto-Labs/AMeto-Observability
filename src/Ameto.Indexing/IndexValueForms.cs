@@ -26,17 +26,16 @@ namespace Ameto.Indexing;
 /// them. Probing only the exact encoding let the index answer "absent" for a value the scan
 /// matches, and both gates read absence as proof, so the segment was dropped unread.</para>
 ///
-/// <para>Every rule the scan has here must be one the forms can follow with a short list, and
-/// one the KEYLESS bloom can follow without passing everything. An index that covers more than
-/// the scan costs a re-check, never a row; but "every double within 1e-15" and "every integer
-/// that rounds to this double" cannot be listed at all, and "a stored false equals every literal
-/// but 'true'" could only be followed by asking the bloom for <c>false</c> on behalf of every
-/// literal — which every group holding a false anywhere answers yes to. The scan no longer has
-/// those three rules.</para>
+/// <para>Every rule the scan has here must be one the forms can follow with a short list. An
+/// index that covers more than the scan costs a re-check, never a row; but "every double within
+/// 1e-15" and "every integer that rounds to this double" cannot be listed at all, and "a stored
+/// false equals every literal but 'true'" could only be followed by asking for <c>false</c> on
+/// behalf of every literal — which every page holding a false answers yes to. The scan no
+/// longer has those three rules.</para>
 ///
 /// <para>Numbers are formatted INVARIANTLY. The grammar parses <c>2.5</c> with
 /// <c>CultureInfo.InvariantCulture</c> (<c>FilterParser.ParseValue</c>, <see cref="TryReadDouble"/>)
-/// while the index used to write it with <c>CurrentCulture</c>: on a <c>ru-KZ</c> host the bloom
+/// while the index used to write it with <c>CurrentCulture</c>: on a <c>ru-KZ</c> host the index
 /// held <c>2,5</c> and every quoted decimal literal missed it. Worse, the on-disk index silently
 /// depended on the host locale, so changing a container's <c>LANG</c> would have orphaned every
 /// numeric bucket already written. Segments written by an earlier build under such a locale are
@@ -335,8 +334,8 @@ public static class IndexValueForms
         int n = 0;
         Append(forms, ref n, Serialise(value));
 
-        // A stored STRING is compared against the literal's text (OrdinalIgnoreCase, which the
-        // posting dictionary itself uses), so the untagged, invariant spelling always qualifies.
+        // A stored STRING is compared against the literal's text, case ignored, so the untagged,
+        // invariant spelling always qualifies.
         string text = PlainText(value);
         Append(forms, ref n, text);
 
@@ -397,10 +396,8 @@ public static class IndexValueForms
     }
 
     /// <summary>
-    /// Every PLAIN text the bloom filter could be holding for a value the scan would accept.
-    /// The bloom is keyless, so this is the only question it can be asked correctly — and it
-    /// has to be asked for every bucket <see cref="Serialised"/> names, or the cheap gate drops
-    /// a group the inverted index would have kept.
+    /// Every PLAIN text an index could be holding for a value the scan would accept, where the
+    /// value is filed under no bucket and asked for by its text alone — the message template.
     /// </summary>
     public static int Plain(object? value, Span<string?> forms)
     {
@@ -421,11 +418,11 @@ public static class IndexValueForms
             if (d == 0) AppendDoubleText(forms, ref n, -d);
         }
 
-        // A stored bool reaches the bloom as "true"/"false" (folded). The only non-bool literals
-        // that equal one are those texts, which the filter finds through the literal's own text
-        // above, since it folds case. Nothing else is asked for here, and that is deliberate: the
-        // bloom is keyless, and a "false" asked on behalf of every literal would pass every group
-        // holding a false anywhere — see the bool rule in FilterEvaluator.Compare.
+        // A stored bool is filed as "true"/"false" (folded). The only non-bool literals that
+        // equal one are those texts, which the filter finds through the literal's own text above,
+        // since it folds case. Nothing else is asked for here, and that is deliberate: a "false"
+        // asked on behalf of every literal would pass every page holding a false — see the bool
+        // rule in FilterEvaluator.Compare.
         return n;
     }
 

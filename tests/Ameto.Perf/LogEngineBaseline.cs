@@ -486,8 +486,9 @@ internal static partial class LogEngineBaseline
                         }
                     }
                 }
-                using (var x = r.RentTrigramIndexBytes(g))  trigram  += x.Span.Length;
-                using (var x = r.RentBloomFilterBytes(g))   bloom    += x.Span.Length;
+                // A group's other two slots, which no builder of this build fills.
+                trigram += r.SectionLength(r.Groups[g].TrigramOffset);
+                bloom   += r.SectionLength(r.Groups[g].BloomOffset);
             }
         }
         return new Weight(files, groups, events, total, total - inverted - trigram - bloom, inverted, trigram, bloom,

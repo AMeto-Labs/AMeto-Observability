@@ -15,7 +15,7 @@ namespace Ameto.Indexing;
 /// would read off the same event, spelled the same way — and that is one definition, not one per
 /// index. This class is it: the header fields, the exception's type and message, and every scalar of
 /// the property map under its flattened key, each handed to a <c>File…</c> member. What a kind of
-/// index DOES with a term (a posting per row, a bit in a page's filter) is the derived class's
+/// index DOES with a term (a bit in a page's filter) is the derived class's
 /// business; which terms there are is not.</para>
 ///
 /// <para>The walk reads each event's msgpack payload with a streaming <see cref="MessagePackReader"/>
@@ -40,8 +40,8 @@ public abstract unsafe class IndexWalk
     /// <summary>
     /// Hands every term of one event to the <c>File…</c> members, in a fixed order: the level, the
     /// template, the exception, the trace and span ids, the service, then the properties as the
-    /// map lists them. <paramref name="offset"/> is passed through untouched: the row's ordinal, to
-    /// an index that names rows.
+    /// map lists them. <paramref name="offset"/> is passed through untouched: the row's ordinal in
+    /// the file, for a derived class that wants it.
     /// </summary>
     protected void Walk(uint offset, in SegmentEventRef ev)
     {
@@ -179,9 +179,9 @@ public abstract unsafe class IndexWalk
         // THE MARKER FIRST, and on IsPresent's answer alone — before anything tries to read the
         // payload. LogEvent.HasException is this same probe over these same bytes (the writer
         // stores the column untouched), so the bucket names exactly the rows `has(@x)` is true
-        // for, the ones whose map cannot be read below included. That is what
-        // VouchForExceptionMarker promises a reader, and what lets the marker stand in for a
-        // scan. It used to be filed after the read, so an unreadable map was a row the scan
+        // for, the ones whose map cannot be read below included. That is what lets the marker
+        // stand in for a scan: a page without it holds no row `has(@x)` is true for. It used
+        // to be filed after the read, so an unreadable map was a row the scan
         // counted and the bucket did not.
         FileExceptionPresent(offset);
 
@@ -203,7 +203,7 @@ public abstract unsafe class IndexWalk
                     // is a producer writing exception maps this reader cannot read (a non-string
                     // type, a truncated map), which is worth knowing about and not worth losing a
                     // compaction over. It is reported at Warning ONCE, when the group seals (see
-                    // RecordHints), with the group's count — not per row, and not at Debug, which
+                    // PageIndexBuilder.WriteSections), with the group's count — not per row, and not at Debug, which
                     // the production level never prints.
                     NoteMalformedException(offset, ev.ExceptionPayload.Length);
                     return;
@@ -214,10 +214,9 @@ public abstract unsafe class IndexWalk
                     FileHeaderString(offset, "@x.type"u8, type);
                     FileText(offset, type);
                 }
-                // ExceptionInfo.Read keeps an empty message as "" and the object path indexes
-                // only a message of 3+ chars; a UTF-8 length of 3+ can be a 1-char non-ASCII
-                // message, which the trigram then ignores itself — same outcome. The trigram
-                // decodes the bytes itself, so an ill-formed message needs no WellFormed.
+                // An empty message files nothing. A message too short for a trigram is left out
+                // by the trigrams themselves, and they decode the bytes themselves, so an
+                // ill-formed message needs no WellFormed.
                 if (!message.IsEmpty) FileText(offset, message);
                 if (!innerType.IsEmpty)
                 {

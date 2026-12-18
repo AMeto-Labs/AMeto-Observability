@@ -7,7 +7,7 @@ namespace Ameto.Core.Tests;
 /// An option an operator cannot find is an option they do not have. README points at
 /// <c>docs/CONFIGURATION.md</c> and nothing else, so a setting absent from that file is absent
 /// full stop — and two of them were: <c>Ameto:Query</c> had no section at all, which is where the
-/// search budgets and the regex cache live.
+/// search budgets live (and where, then, the settings of an index cache since removed did).
 ///
 /// <para>This is a drift guard, not a style check. It asks only that every settable option of the
 /// two groups this round changed appears BY NAME in the reference, and that the shipped
@@ -65,16 +65,16 @@ public sealed class ConfigurationDocsTests
     {
         string doc = Read("docs", "CONFIGURATION.md");
 
-        int note = doc.IndexOf("**Upgrading — three settings are no longer read.**", StringComparison.Ordinal);
+        int note = doc.IndexOf("**Upgrading — two settings are no longer read.**", StringComparison.Ordinal);
         Assert.True(note >= 0, "docs/CONFIGURATION.md does not say which settings are no longer read");
         int end = doc.IndexOf('\n', note);
         string said = doc[note..(end < 0 ? doc.Length : end)];
 
-        foreach (string key in new[] { "Query:IndexCacheBytes", "Query:IndexCacheIdleEvict", "Indexing:PageIndex" })
+        foreach (string key in new[] { "Query:IndexCacheBytes", "Query:IndexCacheIdleEvict" })
             Assert.Contains("`" + key + "`", said, StringComparison.Ordinal);
         Assert.Contains("ignored", said, StringComparison.Ordinal);
 
-        foreach (string row in new[] { "| `IndexCacheBytes`", "| `IndexCacheIdleEvict`", "| `PageIndex`", "IndexCacheBytes:", "IndexCacheIdleEvict:", "PageIndex:" })
+        foreach (string row in new[] { "| `IndexCacheBytes`", "| `IndexCacheIdleEvict`", "IndexCacheBytes:", "IndexCacheIdleEvict:" })
             Assert.DoesNotContain(row, doc, StringComparison.Ordinal);
     }
 
@@ -91,7 +91,6 @@ public sealed class ConfigurationDocsTests
         foreach (string file in new[] { compose, Read("src", "Ameto.Server", "config.yml") })
         {
             Assert.DoesNotContain("IndexCache", file, StringComparison.Ordinal);
-            Assert.DoesNotContain("PageIndex", file, StringComparison.Ordinal);
         }
     }
 }

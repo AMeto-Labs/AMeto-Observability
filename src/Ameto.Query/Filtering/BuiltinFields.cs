@@ -89,7 +89,7 @@ public static class BuiltinFields
         new(BuiltinField.Level, ClefFields.Level, BloomIndexed: true, TrigramIndexed: false,
             [ClefFields.Level, "Level"]),
 
-        // Template reaches the trigram index and the bloom, but no inverted bucket.
+        // The template's text is searchable and its value is filed, but under no bucket.
         new(BuiltinField.MessageTemplate, null, BloomIndexed: true, TrigramIndexed: true,
             [ClefFields.MessageTemplate, "MessageTemplate", ClefFields.Message, "Message"]),
 
@@ -98,12 +98,12 @@ public static class BuiltinFields
              "@x" + Sep + "type", "Exception" + Sep + "Type",
              ClefFields.ExceptionType]),
 
-        // Trigram-indexed only — and not even bloomed, so an equality hint here is doubly fatal.
+        // Its text is searchable and its value is not filed: an equality hint here would rule
+        // out pages that hold the row.
         new(BuiltinField.ExceptionMessage, null, BloomIndexed: false, TrigramIndexed: true,
             ["@x" + Sep + "message", "Exception" + Sep + "Message", "@x.message"]),
 
-        // Persisted but touched by no index structure at all — not even the trigram index,
-        // so `contains(@x.stack, …)` must scan.
+        // Persisted but given to no index at all, so `contains(@x.stack, …)` must scan.
         new(BuiltinField.ExceptionStack, null, BloomIndexed: false, TrigramIndexed: false,
             ["@x" + Sep + "stack", "Exception" + Sep + "StackTrace", "@x.stack"]),
 
@@ -137,7 +137,7 @@ public static class BuiltinFields
         new(BuiltinField.Timestamp, null, BloomIndexed: false, TrigramIndexed: false,
             [ClefFields.Timestamp, "Timestamp"]),
 
-        // Hex ids are bloomed and bucketed but never trigrammed: `contains(@tr, '0123')` —
+        // Hex ids are filed by value and never trigrammed: `contains(@tr, '0123')` —
         // the natural way to paste half a trace id — must scan, not prune.
         new(BuiltinField.TraceId, ClefFields.TraceId, BloomIndexed: true, TrigramIndexed: false,
             [ClefFields.TraceId, "TraceId"]),
@@ -222,7 +222,7 @@ public static class BuiltinFields
     /// </summary>
     public static bool IsIndexBucket(string hintKey) => IndexBuckets.Contains(hintKey);
 
-    /// <summary>True when the field's VALUE is filed in the index at all (the name is the row index's).</summary>
+    /// <summary>True when the field's VALUE is filed in the index at all.</summary>
     public static bool IsBloomIndexed(BuiltinField field) => BloomFlags[(int)field];
 
     /// <summary>

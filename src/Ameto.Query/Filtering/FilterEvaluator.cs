@@ -912,9 +912,9 @@ public static class FilterEvaluator
         // 'banana' — is not a bool and equals none, so `!=` holds for it.
         //
         // It used to read every text but "true" as false, so a stored false equalled 'banana',
-        // 0 and 1 alike. No index can follow that: the bloom gate is keyless, and asking it for
-        // "false" on behalf of every string and number literal would pass every group that holds
-        // a false anywhere — the cheap gate would stop pruning plain string equality. It held only
+        // 0 and 1 alike. No index can follow that without asking for "false" on behalf of every
+        // string and number literal, which would pass every page that holds a false — an index
+        // would stop pruning plain string equality. It held only
         // while the events were hot; the flushed group was dropped.
         if (left is bool lb)
         {

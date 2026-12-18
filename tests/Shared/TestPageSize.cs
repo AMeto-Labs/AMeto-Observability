@@ -11,7 +11,7 @@ namespace Ameto.Testing;
 ///
 /// <para>WHY. The suite's fixtures were sized against that block: "enough events for many
 /// blocks" is a few thousand rows all over it, and what those tests are after happens at a
-/// block's edge — a window that ends inside a block, a candidate in the last row of one, a group
+/// block's edge — a window that ends inside a block, a match in the last row of one, a group
 /// sealed between two, a merge cursor moving from one to the next. A production page holds half a
 /// megabyte of staged rows, a thousand events or more, so the same fixtures would fill one or two
 /// pages and those tests would pass having crossed no edge at all. The cut is the rule every

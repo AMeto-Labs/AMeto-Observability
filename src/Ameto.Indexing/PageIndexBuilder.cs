@@ -20,7 +20,7 @@ namespace Ameto.Indexing;
 /// asked to hold more than it was sized for: there is no forecast to get wrong. Beside them it
 /// keeps the group's buckets — one hash for every distinct property name, not for every row.</para>
 ///
-/// <para>The terms are <see cref="IndexWalk"/>'s, the same the row index is built from. This class
+/// <para>The terms are <see cref="IndexWalk"/>'s. This class
 /// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
 /// filter may search in — the text's trigrams and kept grams.</para>
 /// </summary>
@@ -181,7 +181,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     private bool MadeAsMine(in PageIndexSection section) =>
         section.MadeAs(_termProbes, _trigramProbes, _gramProbes, _options.GramLength, _options.GramWindow,
-                       Math.Min(MaxFlattenDepth, byte.MaxValue));
+                       PageIndexFormat.DepthOf(PageIndexFormat.DepthByte(MaxFlattenDepth)));
 
     /// <summary>
     /// Whether the pages of <paramref name="section"/> — another group's page index, of
@@ -266,7 +266,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             h[7] = (byte)_gramProbes;
             h[8] = (byte)_options.GramLength;
             h[9] = (byte)_options.GramWindow;
-            h[10] = (byte)Math.Min(MaxFlattenDepth, byte.MaxValue);
+            h[10] = PageIndexFormat.DepthByte(MaxFlattenDepth);
             h[11] = 0;
             BinaryPrimitives.WriteUInt32LittleEndian(h[12..], (uint)_pages);
             BinaryPrimitives.WriteUInt64LittleEndian(h[16..], CaseFold.Fingerprint);

@@ -18,8 +18,7 @@ namespace Ameto.Query.Tests;
 /// index files the two apart: a list's elements under the list's own name, <c>P</c>, a map's value
 /// under <c>P.0</c>. So such a path names no one bucket, and a filter on it is answered by reading
 /// the group (<see cref="CompiledFilter"/>'s <c>TryIndexKey</c>). Each filter here is put to the hot
-/// tier, then to the flushed segment — uncached, through the index cache and from its memo — and
-/// every answer must be the rows the evaluator matches.</para>
+/// tier, then to the flushed segment, and every answer must be the rows the evaluator matches.</para>
 /// </summary>
 public sealed class ListByDigitKeyTests : IAsyncLifetime
 {
@@ -262,7 +261,7 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
 
     // ── Fixture ───────────────────────────────────────────────────────────────
 
-    /// <summary>An engine wired to the production index builder, and an executor with no index cache.</summary>
+    /// <summary>An engine wired to the production index builder, and an executor over it.</summary>
     private (StorageEngine Engine, QueryExecutor Query) Store(string name)
     {
         string dir = Path.Combine(_dir, name);

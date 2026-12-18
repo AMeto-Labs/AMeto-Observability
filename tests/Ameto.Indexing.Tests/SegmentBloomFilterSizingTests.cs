@@ -53,7 +53,7 @@ public sealed class SegmentBloomFilterSizingTests
     /// an event. That writer no longer keeps a filter; the ceiling is held for the callers left.)
     /// </summary>
     [Fact]
-    public void TheWritersWorstCaseForecastCannotAllocateAnUnboundedFilter()
+    public void ACountFarPastTheCeilingCannotAllocateAnUnboundedFilter()
     {
         const long Events = 64L * 1024 * 1024 / 57;
         const long Terms  = Events * 64;
@@ -64,7 +64,7 @@ public sealed class SegmentBloomFilterSizingTests
         long bytes = FilterBytes(filter);
 
         Assert.True(bytes <= MaxFilterBytes,
-            $"the forecast allocated {bytes / 1048576.0:F1} MB for one group — the filter ceiling is not holding");
+            $"{bytes / 1048576.0:F1} MB allocated for one filter — the ceiling is not holding");
 
         // Capped, not merely clamped to something arbitrary: it should still be AT the ceiling,
         // because spending the whole allowance is the best a capped filter can do for its terms.

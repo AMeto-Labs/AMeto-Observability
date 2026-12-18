@@ -10,7 +10,8 @@ namespace Ameto.Indexing;
 /// What a page index was built with that a question to it depends on: the table its text was
 /// folded with, the shape of its grams, which filters it has at all, and how many map levels
 /// below the top its properties were flattened (<c>Indexing.MaxPropertyFlattenDepth</c> as it was
-/// when the section was written — a deeper value was not walked, and nothing of it is here).
+/// when the section was written — a deeper value was not walked, and nothing of it is here; -1
+/// when no property was walked at all, and nothing of any property is here).
 /// </summary>
 public readonly record struct PageIndexShape(
     ulong FoldFingerprint, int GramLength, int GramWindow, bool HasTrigrams, bool HasGrams, int Depth);
@@ -31,7 +32,7 @@ public readonly record struct PageIndexShape(
 /// <para>A demand is made only where its answer can be believed. A spelling this host compares
 /// otherwise than the section's table folds it is not asked about, nor anything at all on a host
 /// whose comparer equates a non-ASCII character with an ASCII one — the rule
-/// <c>SegmentBloomFilter.MightContain</c> keeps for the row index's bloom. And an equality is put
+/// <c>SegmentBloomFilter.MightContain</c> keeps too. And an equality is put
 /// to a section only when the section knows one of the buckets it names
 /// (<see cref="PageIndexSection.Knows"/>). Where it knows none, the property itself is asked for
 /// (<see cref="PageIndexSection.Has"/>): a section none of whose rows has the property holds no
@@ -80,7 +81,7 @@ public sealed class PageIndexQuestion
     /// <summary>Equalities asked about, trigrams and kept grams: what a test or a probe reports.</summary>
     public (int Equalities, int Trigrams, int Grams) Size => (_anyOf.Length, _trigrams.Length, _grams.Length);
 
-    /// <summary>The most trigrams one text is asked through, as the row index's <c>MaxStackKeys</c>.</summary>
+    /// <summary>The most trigrams one text is asked through.</summary>
     private const int MaxTrigramsPerText = 256;
 
     /// <param name="shape">The sections the question is for.</param>
@@ -126,8 +127,8 @@ public sealed class PageIndexQuestion
             }
         }
 
-        // The template is a value of no bucket a filter can name: it is asked for by its text, as
-        // the row index's bloom is (IndexValueForms.Plain).
+        // The template is a value of no bucket a filter can name: it is asked for by its text
+        // (IndexValueForms.Plain).
         if (hasTemplate)
         {
             terms.Clear();
@@ -410,7 +411,7 @@ public readonly ref struct PageIndexSection
 
         var shape = new PageIndexShape(
             BinaryPrimitives.ReadUInt64LittleEndian(section[16..]), gramLength, gramWindow,
-            HasTrigrams: trigramProbes != 0, HasGrams: gramProbes != 0, Depth: section[10]);
+            HasTrigrams: trigramProbes != 0, HasGrams: gramProbes != 0, Depth: PageIndexFormat.DepthOf(section[10]));
         opened = new PageIndexSection(section, shape, (int)pages, termProbes, trigramProbes, gramProbes,
                                       (int)bucketsAt + 4, (int)buckets, (int)namesAt + 4, (int)names, (int)filtersAt);
         return true;

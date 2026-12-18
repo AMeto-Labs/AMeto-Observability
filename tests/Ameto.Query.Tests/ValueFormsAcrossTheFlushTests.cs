@@ -106,7 +106,7 @@ public sealed class ValueFormsAcrossTheFlushTests : IAsyncLifetime
 
     /// <summary>
     /// The rows <paramref name="filter"/> returns from the hot tier, then from the one index group
-    /// the flush makes of them — read uncached and through the index cache — each equal to
+    /// the flush makes of them, each equal to
     /// <paramref name="expected"/>, in write order.
     /// </summary>
     private Task AssertRowsAsync(string filter, Row[] rows, params string[] expected)

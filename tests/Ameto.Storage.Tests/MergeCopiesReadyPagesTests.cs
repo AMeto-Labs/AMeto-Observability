@@ -503,9 +503,9 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         Assert.Equal(0, journal.Asked);
     }
 
-    /// <summary>A sink that names rows cannot be given a page it has not seen the rows of: every row goes to it.</summary>
+    /// <summary>A sink that takes no ready page cannot be given a page it has not seen the rows of: every row goes to it.</summary>
     [Fact]
-    public void ASinkThatNamesRowsIsGivenEveryRow()
+    public void ASinkThatTakesNoReadyPageIsGivenEveryRow()
     {
         var writing = new Journal();
         string a = Write("a.seg", Run(0, 300), sink: writing.Factory), b = Write("b.seg", Run(1_000, 300), sink: writing.Factory);

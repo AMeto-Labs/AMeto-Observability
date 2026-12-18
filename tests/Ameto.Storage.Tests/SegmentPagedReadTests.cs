@@ -101,6 +101,8 @@ public sealed class SegmentPagedReadTests : IDisposable
         Assert.Equal(reversed ? Enumerable.Range(0, Rows).Reverse() : Enumerable.Range(0, Rows), all);
     }
 
+    // ── A page's edges, as a file has them ──────────────────────────────────
+
     /// <summary>
     /// What a reader holds a page's frame to is the FORMAT's limit, not the size this build writes
     /// by default: a file cut at the limit reads back, every property byte for byte, and a frame

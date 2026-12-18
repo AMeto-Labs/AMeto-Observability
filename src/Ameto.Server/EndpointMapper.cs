@@ -873,7 +873,7 @@ public static class EndpointMapper
                 return;
             }
 
-            // Build filter that hits the inverted index on @sp
+            // A filter a segment's page index answers for: an equality on @sp
             string spanFilter = $"@sp = '{spanId}'";
 
             var request = new QueryRequest
@@ -920,7 +920,7 @@ public static class EndpointMapper
                 return;
             }
 
-            // Build filter that hits the inverted index on @tr
+            // A filter a segment's page index answers for: an equality on @tr
             string traceFilter = $"@tr = '{traceId}'";
 
             var request = new QueryRequest

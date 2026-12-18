@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Ameto.Core;
 using Ameto.Storage;
 
@@ -21,11 +22,12 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-groupread-" + Guid.NewGuid().ToString("N"));
     private StorageEngine _engine  = null!;
+    private QueryExecutor _query   = null!;
     private string        _segPath = null!;
     private long          _baseTicks;
 
     public async Task InitializeAsync() =>
-        (_engine, _, _segPath, _baseTicks) = await QuerySegmentFixtures.GroupedSegmentAsync(_dir);
+        (_engine, _query, _segPath, _baseTicks) = await QuerySegmentFixtures.GroupedSegmentAsync(_dir);
 
     public async Task DisposeAsync()
     {
@@ -219,5 +221,57 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
         Assert.False(SegmentReader.CoverBlocks([G(0, 3), G(3, 6)], 10));         // stops short
         Assert.False(SegmentReader.CoverBlocks([G(0, 3), G(3, 8)], 10));         // runs past the end
         Assert.False(SegmentReader.CoverBlocks([G(0, -1), G(-1, 11)], 10));      // a torn count
+    }
+
+    /// <summary>
+    /// And a query asks nothing of the index of a file whose groups are not the file. The last
+    /// group's entry is cut off the directory here, and the row asked for lies in that group's
+    /// blocks: every group that is left rules the value out, each rightly of its own rows, and
+    /// a query that took their word for the file would pass it over with the row in it.
+    /// </summary>
+    [Fact]
+    public async Task AFileWhoseDirectoryLeavesBlocksOut_IsReadByItsBlocks()
+    {
+        string filter = $"OrderId = 'order-{Events - 1}'";
+        Assert.Equal([Events - 1], (await QuerySegmentFixtures.RunAsync(_query, filter, int.MaxValue)).ConvertAll(OrdinalOf));
+
+        int groups;
+        using (var whole = SegmentReader.Open(_segPath))
+        {
+            groups = whole.Groups.Length;
+            Assert.True(groups >= 4, $"fixture produced {groups} group(s)");
+            Assert.True(whole.GroupsCoverBlocks);
+        }
+
+        CutTheLastGroupOffTheDirectory(_segPath, groups);
+
+        using (var cut = SegmentReader.Open(_segPath))
+        {
+            Assert.Equal(groups - 1, cut.Groups.Length);
+            Assert.False(cut.GroupsCoverBlocks);
+        }
+
+        Assert.Equal([Events - 1], (await QuerySegmentFixtures.RunAsync(_query, filter, int.MaxValue)).ConvertAll(OrdinalOf));
+    }
+
+    /// <summary>
+    /// Writes one less into the directory's count. The footer's first slot says where the
+    /// directory lies (the footer is 44 bytes), and the directory begins with its count.
+    /// </summary>
+    private static void CutTheLastGroupOffTheDirectory(string path, int groups)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite);
+        Span<byte> word = stackalloc byte[8];
+        file.Position = file.Length - 44;
+        file.ReadExactly(word);
+        long directory = BinaryPrimitives.ReadInt64LittleEndian(word);
+
+        file.Position = directory;
+        file.ReadExactly(word[..4]);
+        Assert.Equal(groups, BinaryPrimitives.ReadInt32LittleEndian(word));
+
+        BinaryPrimitives.WriteInt32LittleEndian(word, groups - 1);
+        file.Position = directory;
+        file.Write(word[..4]);
     }
 }

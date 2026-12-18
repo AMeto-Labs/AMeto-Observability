@@ -3,11 +3,12 @@ using Ameto.Core;
 namespace Ameto.Query.Filtering;
 
 /// <summary>
-/// A parsed, reusable filter with helper methods for index acceleration.
+/// A parsed, reusable filter, and what it lets an index be asked.
 ///
-/// Index hints: the query executor uses <see cref="TryGetIndexHint"/> to skip entire
-/// segments without decompressing blocks when the segment index says there are no
-/// matching events.
+/// Index hints: the equalities and the runs of text no matching row is without
+/// (<see cref="GetInvertedHints"/>, <see cref="GetTrigramHints"/>, <see cref="TryGetIndexHint"/>).
+/// The query executor puts them to a group's page index, which says which pages of the group
+/// cannot hold a matching row; those are not opened.
 /// </summary>
 public sealed class CompiledFilter : IPreparedFilter
 {
@@ -28,7 +29,7 @@ public sealed class CompiledFilter : IPreparedFilter
     private readonly PageFilter? _pageVouch;
 
     // How deep an index this filter's hints may rely on (see ForIndexDepth), and the one
-    // shallower copy of it a server asks for, made on first use.
+    // shallower copy of it a section built shallower is asked through, made on first use.
     private readonly int     _indexDepth;
     private CompiledFilter?  _atShallowerDepth;
 
@@ -79,14 +80,6 @@ public sealed class CompiledFilter : IPreparedFilter
         new(expression, FilterParser.Parse(expression), FullIndexDepth);
 
     /// <summary>
-    /// <see cref="Compile(string?)"/> for an index flattened <paramref name="indexDepth"/> deep —
-    /// the same filter <see cref="ForIndexDepth"/> would give, compiled once instead of twice.
-    /// What a server whose depth is not the default compiles a request's filter with.
-    /// </summary>
-    internal static CompiledFilter Compile(string? expression, int indexDepth) =>
-        new(expression, FilterParser.Parse(expression), indexDepth);
-
-    /// <summary>
     /// This filter as asked of an index that flattened nested properties only
     /// <paramref name="depth"/> map levels below the top (<c>Indexing.MaxPropertyFlattenDepth</c>,
     /// which <c>IndexWalk</c> stops at): the same predicate — <see cref="Matches"/> and
@@ -103,8 +96,7 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <para>At <see cref="FullIndexDepth"/> or deeper this is the filter itself — every hint it
     /// gives asks for no more than that. Below it, a copy is made the first time and kept on this
     /// filter, so a filter that is asked again (the live tail's prepared filter, once per poll)
-    /// pays for it once; a request's own filter is compiled at the server's depth to begin with
-    /// (<see cref="Compile(string?, int)"/>). Never adds a hint this filter does not give.</para>
+    /// pays for it once. Never adds a hint this filter does not give.</para>
     /// </summary>
     internal CompiledFilter ForIndexDepth(int depth)
     {
@@ -136,7 +128,7 @@ public sealed class CompiledFilter : IPreparedFilter
     /// The set of levels the filter's AND-chain admits, or null when it does not constrain
     /// the level. Exact — computed by running the evaluator's own comparison per level — so
     /// it can stand in for a <c>levels</c> parameter the caller did not pass: the cold
-    /// prefilter then prunes level-split segments through their posting lists for
+    /// prefilter then prunes level-split segments through their page indexes for
     /// <c>@l in ('Error', 'Fatal')</c> or <c>not @l = 'Debug'</c> the way it already does for
     /// an explicit level list. May be empty (<c>@l = 'Info'</c> matches nothing: the alias
     /// is not the spelling the evaluator compares against).
@@ -309,23 +301,24 @@ public sealed class CompiledFilter : IPreparedFilter
     // ── Index hints ───────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The first equality constraint whose VALUE the segment bloom filter actually holds,
-    /// used for the cheap phase-1 segment skip. Resolved once in the constructor; this is
-    /// a field read.
+    /// The first equality constraint whose VALUE an index holds. Resolved once in the
+    /// constructor; this is a field read. The executor asks it two things: whether the filter
+    /// has anything to put to an index at all, and — where the hint is the message template's —
+    /// the template to ask a page for.
     ///
-    /// <para>A predicate on a field the bloom never saw (the exception message or stack,
-    /// <c>@t</c>, <c>@id</c>) must not be offered here: the bloom would answer "no" for a
-    /// value it was never given and the whole segment would be dropped. Nor may a value the
-    /// bloom was never given for that field: the empty string of a header field
+    /// <para>A predicate on a field whose value no index is given (the exception message or
+    /// stack, <c>@t</c>, <c>@id</c>) must not be offered here: an index would answer "no" for a
+    /// value it was never given, and pages would be passed over with the row in them. Nor may a
+    /// value an index is never given for that field: the empty string of a header field
     /// (<see cref="IsUnfiledHeaderValue"/>).</para>
     ///
-    /// <para><paramref name="propertyName"/> is the inverted bucket the phase-2
-    /// <c>MightContain</c> asks for the value — or EMPTY for a field the bloom holds and no
-    /// bucket does, the message template: its hint is the bloom's alone to answer. A bucket
-    /// named after the filter's own spelling of it (<c>Message</c>, <c>@mt</c>) is a CLIENT
-    /// property's wherever one goes by that name, and it answered for the template: known
-    /// bucket, no such value, the group dropped with the row in it. No hint key is ever empty
-    /// otherwise — <see cref="TryIndexKey"/> refuses an empty property name.</para>
+    /// <para><paramref name="propertyName"/> is the bucket the value is filed under — or EMPTY
+    /// for the field whose value is filed under no bucket, the message template: it is asked
+    /// for by its text alone. A bucket named after the filter's own spelling of it
+    /// (<c>Message</c>, <c>@mt</c>) is a CLIENT property's wherever one goes by that name, and
+    /// it answered for the template: known bucket, no such value, the group dropped with the
+    /// row in it. No hint key is ever empty otherwise — <see cref="TryIndexKey"/> refuses an
+    /// empty property name.</para>
     /// </summary>
     public bool TryGetIndexHint(out string propertyName, out object? value)
     {
@@ -515,14 +508,14 @@ public sealed class CompiledFilter : IPreparedFilter
     /// depth, five map levels below the top. A user property path is hinted only while it has at
     /// most that many levels below its first segment (six segments, array subscripts not
     /// counted), and free text — which <see cref="FilterEvaluator"/> searches exactly this deep —
-    /// relies on all of them. Filters are compiled for an index this deep; a server configured to
-    /// flatten less asks through <see cref="ForIndexDepth"/>, and one configured to flatten more
-    /// holds more than any hint asks for.
+    /// relies on all of them. Filters are compiled for an index this deep; a section built
+    /// shallower is asked through <see cref="ForIndexDepth"/>, and one built deeper holds more
+    /// than any hint asks for.
     /// </summary>
     internal const int FullIndexDepth = IndexingOptions.DefaultMaxPropertyFlattenDepth;
 
     /// <summary>
-    /// Translates a filter-side property name into the inverted-index bucket that holds it,
+    /// Translates a filter-side property name into the index bucket that holds it,
     /// or returns false when the index holds nothing for it.
     ///
     /// <para>This is the one place a hint key is decided. Built-ins go through
@@ -568,7 +561,7 @@ public sealed class CompiledFilter : IPreparedFilter
     ///
     /// <para>A subscript (<c>[0]</c>, <c>[%]</c>) reaches only a list and is stripped to the list's
     /// bucket (<see cref="TryFlattenedKey"/>); the first segment is a key of the event's own map.
-    /// The trigram index holds text under no bucket, so a substring hint is not asked this.</para>
+    /// A page's filters of text hold it under no bucket, so a substring hint is not asked this.</para>
     /// </summary>
     internal static bool MayReachAListByAKey(string property)
     {
@@ -586,10 +579,9 @@ public sealed class CompiledFilter : IPreparedFilter
     }
 
     /// <summary>
-    /// Same mapping for the bloom gate, which is keyless: what matters is whether the
-    /// field's VALUE was ever handed to the filter. The returned key is only used for the
-    /// inverted <c>MightContain</c> that follows, and is EMPTY for the field the bloom holds and
-    /// no bucket does — the message template (see <see cref="TryGetIndexHint"/>).
+    /// Same mapping for the single hint (<see cref="TryGetIndexHint"/>): what matters is whether
+    /// the field's VALUE is ever handed to an index. The key is EMPTY for the field whose value
+    /// is filed under no bucket — the message template.
     /// </summary>
     private static bool TryBloomHintKey(string property, int indexDepth, out string key)
     {
@@ -600,7 +592,7 @@ public sealed class CompiledFilter : IPreparedFilter
             return true;
         }
 
-        // A user property's value is bloomed exactly when the property is indexed at all.
+        // A user property's value is filed exactly when the property is indexed at all.
         return TryIndexKey(property, indexDepth, out key);
     }
 
@@ -645,7 +637,8 @@ public sealed class CompiledFilter : IPreparedFilter
         value is string { Length: 0 } && BuiltinFields.TryResolve(property, out _);
 
     /// <summary>
-    /// Returns text tokens suitable for trigram index lookup (from Contains / Like nodes).
+    /// Returns the runs of text a page's trigram filter can be asked for (from Contains / Like
+    /// nodes and free text).
     /// Pre-computed once at <see cref="Compile"/> time — zero allocation per query.
     /// </summary>
     public IReadOnlyList<(string property, string text)> GetTrigramHints() => _trigramHints;
@@ -679,7 +672,7 @@ public sealed class CompiledFilter : IPreparedFilter
         {
             // `X = null` is deliberately not hinted: the evaluator treats a missing property
             // as null and matches, but the index only files events that carried an explicit
-            // nil, so the posting list is a subset of the matches. `A = B` is not hinted
+            // nil, so what it holds is a subset of the matches. `A = B` is not hinted
             // either — its right side is read off the event, so there is no value to look up.
             // Nor is a header field's empty string, which no bucket holds (IsUnfiledHeaderValue).
             case CompareNode { Op: CompareOp.Eq, RightProperty: null } cmp when cmp.Value is not null:
@@ -815,8 +808,8 @@ public sealed class CompiledFilter : IPreparedFilter
                     if (p.Length >= 3) out_.Add((like.Property, p));
                 break;
 
-            // Each 3+ char term narrows candidate blocks via the trigram index (property is
-            // ignored by LookupTrigram — the index is global text). Only from an index that
+            // Each 3+ char term is put to a page's trigram filter, which holds text under no
+            // property. Only from an index that
             // trigrammed every level free text searches: FilterEvaluator matches a term in a
             // string FullIndexDepth levels down, and an index flattened less never held it.
             case FreeTextNode ft when indexDepth >= FilterEvaluator.MaxFlattenDepth:
@@ -830,7 +823,7 @@ public sealed class CompiledFilter : IPreparedFilter
                 break;
 
             // Deliberately skip OrNode — the consumer intersects every hint as a
-            // conjunct (TryNarrowWithIndex), so hints gathered across OR branches
+            // conjunct (PageIndexQuestion), so hints gathered across OR branches
             // narrowed `contains(a) or contains(b)` to rows containing BOTH, and an
             // OR branch whose term was absent from a group dropped the whole group.
             // Same rule, same reason as CollectInvertedHints above.
