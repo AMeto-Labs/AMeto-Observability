@@ -94,4 +94,101 @@ public sealed class FilterRegexTests
         }
         Assert.True(asked > 5_000 && found > 1_000 && found < asked - 1_000, $"setup: {found} of {asked} found");
     }
+
+    /// <summary>
+    /// The end is added exactly where .NET alone answers wrong past its automaton's cap: where it does not read the pattern
+    /// by its general loop. Not by the text: the last two end in a <c>$</c> that .NET drops with a branch matching nothing.
+    /// (Each pattern here and nowhere else: the expression lives in a cache the whole process shares.)
+    /// </summary>
+    [Theory]
+    [InlineData("(c.{0,100}z)$",           false)]
+    [InlineData("(c.{0,100}z)\\Z",         false)]
+    [InlineData("((c.{0,100}z)$)",         false)]
+    [InlineData("(?i)(c.{0,100}z)$",       false)]
+    [InlineData("(?s)(c.{0,100}z)$",       false)]
+    [InlineData("(?-m)(c.{0,100}z)$",      false)]
+    [InlineData("(?x)(c.{0,100}z) $",      false)]
+    [InlineData("x$|(c.{0,100}z)",         false)]
+    [InlineData("(c.{0,100}z)|$",          false)]
+    [InlineData("(c.{0,100}z)(?:x|$)",     false)]
+    [InlineData("(c.{0,100}z)(?#c)$",      false)]
+    [InlineData("(c.{0,100}z)|x{0}$",      false)]
+    [InlineData("(c.{0,100}z)\\\\?$",      false)]
+    [InlineData("(c.{0,100}z)",            true)]
+    [InlineData("(c.{0,100}z)\\z",         true)]
+    [InlineData("(c.{0,100}z)$?",          true)]
+    [InlineData("(c.{0,100}z)(?:$)?",      true)]
+    [InlineData("(?m)(c.{0,100}z)$",       true)]
+    [InlineData("(?m:(c.{0,100}z)$)",      true)]
+    [InlineData("(c.{0,100}z)(?#c$)",      true)]
+    [InlineData("(?x)(c.{0,100}z) #$",     true)]
+    [InlineData("(c.{0,100}z)[$]?",        true)]
+    [InlineData("(c.{0,100}z)\\$?",        true)]
+    [InlineData("(c.{0,100}z)\\b",         true)]
+    [InlineData("(c.{0,100}z)|[^\\s\\S]$", true)]
+    [InlineData("(c.{0,100}z)|(?!)$",      true)]
+    public void The_end_is_added_where_dotnet_alone_answers_wrong(string pattern, bool needsTheEnd)
+    {
+        var alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        var built = FilterRegex.Compile(pattern, ignoreCase: false);
+
+        Assert.Equal(needsTheEnd, WrongPastTheCap(alone, pattern) > 0);
+        Assert.Equal(needsTheEnd, built.ToString() != pattern);
+        Assert.Equal(0, WrongPastTheCap(built, pattern));
+    }
+
+    /// <summary>
+    /// This .NET says which loop reads a pattern, and a pattern that ends in <c>$</c> is read as it is. When another .NET
+    /// stops saying, every pattern gets the end, that one is slower, and the server writes it down once; this test says so
+    /// first.
+    /// </summary>
+    [Fact]
+    public void This_dotnet_says_which_loop_reads_a_pattern()
+    {
+        Assert.True(FilterRegex.TheLoopIsKnown, $".NET {Environment.Version} keeps it elsewhere: see FilterRegex.ReadsByTheGeneralLoop");
+        Assert.Equal("took \\d+ ms$", FilterRegex.Compile("took \\d+ ms$", ignoreCase: false).ToString());
+    }
+
+    [Fact]
+    public void A_dotnet_that_does_not_say_is_written_down_once()
+    {
+        var logger = new CountingLogger();
+        int warned = 0;
+        Assert.False(FilterRegex.WarnOnce(logger, loopIsKnown: true, ref warned));
+        Assert.True(FilterRegex.WarnOnce(logger, loopIsKnown: false, ref warned));
+        Assert.False(FilterRegex.WarnOnce(logger, loopIsKnown: false, ref warned));
+        Assert.Equal(1, logger.Warnings);
+    }
+
+    /// <summary>
+    /// How many of 500 values the regex answers otherwise than the backtracking engine once its automaton is as large as it
+    /// gets: each value is a stretch of the same text with a "z" after it.
+    /// </summary>
+    private static int WrongPastTheCap(Regex regex, string pattern)
+    {
+        var random = new Random(1);
+        string first = Text(random, 1_000, "abcd ");
+        regex.IsMatch(first);
+        for (int i = 0; i < 60; i++) regex.IsMatch(Text(random, 5_000, "abcd "));
+
+        int wrong = 0;
+        for (int length = 200; length < 700; length++)
+        {
+            string value = first[..length] + "z";
+            if (regex.IsMatch(value) != Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant)) wrong++;
+        }
+        return wrong;
+    }
+
+    private sealed class CountingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        public int Warnings;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+                                Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == Microsoft.Extensions.Logging.LogLevel.Warning) Warnings++;
+        }
+    }
 }
