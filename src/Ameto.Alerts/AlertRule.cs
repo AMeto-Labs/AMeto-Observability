@@ -445,6 +445,7 @@ public sealed class AlertStateSnapshot
 /// and say what to change. Null for any other failure: a store's or the server's own may carry a path
 /// or an internal of the server, so those stay in its log. The words are about the rule's filter and
 /// the length of a value it met — data of the rule's source, for a reader who may view that source.
+/// A rule saved with another filter, or over another source, shows no skip with words until its next check.
 /// </param>
 public sealed record AlertSkip(string Reason, DateTimeOffset Since, int? Groups = null, string? Error = null);
 
@@ -593,15 +594,32 @@ public sealed record AlertFiredEvent
     internal IReadOnlySet<string>? Missed { get; init; }
 
     /// <summary>
+    /// The receivers known to have been handed something of a rule's own incident, null when none is known:
+    /// they get its resolve whatever the rule's severity is by then (<see cref="ForReached"/>) — a trigger,
+    /// a re-send and an escalation go by the severity alone. A group's are its own (<see cref="AlertGroupNotice.Reached"/>).
+    /// </summary>
+    internal IReadOnlySet<string>? Reached { get; init; }
+
+    /// <summary>
     /// What of this notification one receiver is to get: all of it, but for the resolves of incidents
     /// it was handed nothing of (<see cref="Missed"/>). Null when that leaves nothing.
     /// </summary>
-    internal AlertFiredEvent? For(string receiverId)
+    internal AlertFiredEvent? For(string receiverId) =>
+        Missed?.Contains(receiverId) == true ? null : Only(g => g.Missed?.Contains(receiverId) != true);
+
+    /// <summary>
+    /// What of this resolve a receiver is to get that no severity lets it reach: the resolves of the
+    /// incidents it was handed something of (<see cref="Reached"/>). Null when there are none.
+    /// </summary>
+    internal AlertFiredEvent? ForReached(string receiverId) =>
+        Groups.Count == 0 ? (Reached?.Contains(receiverId) == true ? this : null) : Only(g => g.Reached?.Contains(receiverId) == true);
+
+    /// <summary>This notification with those of its groups <paramref name="its"/> picks; null when it has groups and none is picked.</summary>
+    private AlertFiredEvent? Only(Func<AlertGroupNotice, bool> its)
     {
-        if (Missed?.Contains(receiverId) == true) return null;
-        if (!Groups.Any(g => g.Missed?.Contains(receiverId) == true)) return this;
-        var its = Groups.Where(g => g.Missed?.Contains(receiverId) != true).ToList();
-        return its.Count == 0 ? null : this with { Groups = its, Value = its[0].Value };
+        var picked = Groups.Where(its).ToList();
+        if (picked.Count == Groups.Count) return this;
+        return picked.Count == 0 ? null : this with { Groups = picked, Value = picked[0].Value };
     }
 }
 
@@ -619,6 +637,8 @@ public sealed record AlertGroupNotice
     internal bool                          Open   { get; init; }
     /// <summary>For a resolve: the rule's receivers known to have been handed nothing of that incident; null when there are none.</summary>
     internal IReadOnlySet<string>?         Missed { get; init; }
+    /// <summary>For a resolve: the receivers known to have been handed something of that incident; null when none is known.</summary>
+    internal IReadOnlySet<string>?         Reached { get; init; }
     /// <summary>
     /// For a resolve: whether the group was firing, so the history records it. One of a group that is
     /// not — pending, its incident still open at a receiver from before a silence — is only sent: the

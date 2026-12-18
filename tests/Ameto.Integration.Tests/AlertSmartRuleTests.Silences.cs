@@ -252,6 +252,40 @@ public sealed partial class AlertSmartRuleTests
     }
 
     /// <summary>
+    /// The rule changed again, its keys kept or not, and the server restarted before a check saw the edit: the
+    /// pending group's row no longer stands for a group of the rule, and the first check closes the incident it
+    /// has open, under the silence, once.
+    /// </summary>
+    [Theory]
+    [InlineData("filter")]
+    [InlineData("keys")]
+    public async Task A_pending_groups_open_incident_is_closed_by_an_edit_no_check_saw_before_a_restart(string edit)
+    {
+        string id = IdBefore("payments");
+        Write(_t0, "payments", 5);
+        var rule = Save(SplitRule("pending-stale", 3));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+        Mute(rule, "rule");
+        Save(SplitRule("pending-stale", 3, b => { b.Filter = null; b.For = TimeSpan.FromMinutes(25); }));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(2));
+        Assert.Equal((AlertState.Pending, true), (RowOf(rule, id)!.State, RowOf(rule, id)!.Open));
+        Save(SplitRule("pending-stale", 3, b =>
+        {
+            b.For = TimeSpan.FromMinutes(25);
+            if (edit == "filter") b.Filter = Elsewhere; else (b.Filter, b.GroupBy) = (null, ["Region"]);
+        }));
+        Heard();
+
+        var ev = Restart();
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(3));
+        Assert.Equal([Closed("rule changed")], Heard());
+        Assert.Null(RowOf(rule, id));
+
+        await ev.EvaluateOnceAsync(_t0.AddMinutes(8));
+        Assert.Empty(Heard());
+    }
+
+    /// <summary>
     /// A rule deleted while the server was down, a group of it pending with an incident open: its
     /// channels are not known, so nothing is sent, and the log counts the incident.
     /// </summary>
@@ -328,6 +362,26 @@ public sealed partial class AlertSmartRuleTests
         using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>
+    /// A silence is one rule's, or one group's of one rule: another rule over the same events, whose group has
+    /// the same id, is announced.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "rule")]
+    [InlineData(true, "rule")]
+    [InlineData(true, "group")]
+    public async Task A_silence_of_one_rule_mutes_no_other(bool split, string mute)
+    {
+        Write(_t0, "payments", 5);
+        var muted = Save(CountRule(split, "muted", b => b.Channels = [Hook(Main)]));
+        var loud  = Save(CountRule(split, "loud", b => b.Channels = [Hook(Main)]));
+        Mute(muted, mute, IdBefore("payments"));
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        Assert.Equal(loud.Id, Assert.Single(_sent).Rule.Id);
+        Assert.Equal((false, true), (OpenOnDisk(muted, split), OpenOnDisk(loud, split)));
     }
 
     /// <summary>

@@ -250,14 +250,17 @@ public sealed class AlertPersistence
             cmd.CommandText = """
                 INSERT INTO alert_state (rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
                                          firing_since_ticks, acked_ticks, acked_by, escalated,
-                                         receiver_open, receivers_missed, receiver_open_at_ticks)
-                VALUES (@id, @state, @val, @pend, @fired, @eval, @since, @acked, @by, @esc, @open, @missed, @eval)
+                                         receiver_open, receivers_missed, receiver_open_at_ticks,
+                                         receivers_reached, receivers_reached_at_ticks)
+                VALUES (@id, @state, @val, @pend, @fired, @eval, @since, @acked, @by, @esc, @open, @missed, @eval, @reached, @eval)
                 ON CONFLICT(rule_id) DO UPDATE SET state=excluded.state, last_value=excluded.last_value,
                     pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
                     evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
                     acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by, escalated=excluded.escalated,
                     receiver_open=excluded.receiver_open, receivers_missed=excluded.receivers_missed,
-                    receiver_open_at_ticks=excluded.receiver_open_at_ticks
+                    receiver_open_at_ticks=excluded.receiver_open_at_ticks,
+                    receivers_reached=excluded.receivers_reached,
+                    receivers_reached_at_ticks=excluded.receivers_reached_at_ticks
                 """;
             cmd.Parameters.AddWithValue("@id",    row.RuleId);
             cmd.Parameters.AddWithValue("@state", (int)row.State);
@@ -269,8 +272,9 @@ public sealed class AlertPersistence
             cmd.Parameters.AddWithValue("@acked", (object?)row.AckedAt?.UtcTicks ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@by",    (object?)row.AckedBy ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@esc",   row.Escalated ? 1 : 0);
-            cmd.Parameters.AddWithValue("@open",   OpenColumn(row.Open));
-            cmd.Parameters.AddWithValue("@missed", MissedColumn(row.Missed));
+            cmd.Parameters.AddWithValue("@open",    OpenColumn(row.Open));
+            cmd.Parameters.AddWithValue("@missed",  ReceiversColumn(row.Missed));
+            cmd.Parameters.AddWithValue("@reached", ReceiversColumn(row.Reached));
             cmd.ExecuteNonQuery();
             return true;
         }
@@ -313,19 +317,19 @@ public sealed class AlertPersistence
             cmd.CommandText = """
                 SELECT rule_id, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
                        firing_since_ticks, acked_ticks, acked_by, escalated,
-                       receiver_open, receivers_missed, receiver_open_at_ticks
+                       receiver_open, receivers_missed, receiver_open_at_ticks, receivers_reached, receivers_reached_at_ticks
                 FROM alert_state
                 """;
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
-                var (open, missed) = OpenOf(r, at: 10, evaluated: 5);
+                var (open, missed, reached) = OpenOf(r, at: 10, evaluated: 5);
                 list.Add(new AlertStateRow(
                     r.GetString(0), (AlertState)r.GetInt32(1), r.GetDouble(2),
                     TimeAt(r, 3), TimeAt(r, 4), TimeAt(r, 5),
                     FiringSince: TimeAt(r, 6), AckedAt: TimeAt(r, 7),
                     AckedBy: r.IsDBNull(8) ? null : r.GetString(8), Escalated: r.GetInt64(9) != 0,
-                    Open: open, Missed: missed));
+                    Open: open, Missed: missed, Reached: reached));
             }
         }
         catch (Exception ex) { _logger.LogError(ex, "Failed to load alert states"); }
@@ -338,8 +342,8 @@ public sealed class AlertPersistence
 
     private static object OpenColumn(bool? open) => open is { } o ? (o ? 1 : 0) : DBNull.Value;
 
-    private static object MissedColumn(IReadOnlySet<string>? missed) =>
-        missed is { Count: > 0 } ? string.Join(',', missed.Order(StringComparer.Ordinal)) : DBNull.Value;
+    private static object ReceiversColumn(IReadOnlySet<string>? receivers) =>
+        receivers is { Count: > 0 } ? string.Join(',', receivers.Order(StringComparer.Ordinal)) : DBNull.Value;
 
     /// <summary>
     /// A row's <c>receiver_open</c> and <c>receivers_missed</c>, the first of three columns at
@@ -351,11 +355,18 @@ public sealed class AlertPersistence
     /// and at its escalation, not for a re-send: an incident muted whole here, whose re-send an earlier
     /// build sent after a rollback, reads as one nothing went out of, and its close keeps to a silence.
     /// Nothing in the row tells it.</para>
+    ///
+    /// <para>The two columns after them are <c>receivers_reached</c> and its own stamp: the release that
+    /// brought the three before knows nothing of these, and its write renews the other stamp only.</para>
     /// </summary>
-    private static (bool? Open, IReadOnlySet<string>? Missed) OpenOf(SqliteDataReader r, int at, int evaluated)
+    private static (bool? Open, IReadOnlySet<string>? Missed, IReadOnlySet<string>? Reached) OpenOf(SqliteDataReader r, int at, int evaluated)
     {
-        if (r.IsDBNull(at) || r.IsDBNull(at + 2) || r.IsDBNull(evaluated) || r.GetInt64(at + 2) != r.GetInt64(evaluated)) return (null, null);
-        return (r.GetInt64(at) != 0, r.IsDBNull(at + 1) ? null : new HashSet<string>(r.GetString(at + 1).Split(','), StringComparer.Ordinal));
+        if (r.IsDBNull(at) || !Stamped(at + 2)) return (null, null, null);
+        return (r.GetInt64(at) != 0, Receivers(at + 1), Stamped(at + 4) ? Receivers(at + 3) : null);
+
+        bool Stamped(int i) => !r.IsDBNull(i) && !r.IsDBNull(evaluated) && r.GetInt64(i) == r.GetInt64(evaluated);
+        IReadOnlySet<string>? Receivers(int i) =>
+            r.IsDBNull(i) ? null : new HashSet<string>(r.GetString(i).Split(','), StringComparer.Ordinal);
     }
 
     // ── Per-group state (rules split by groups) ─────────────────────────────────
@@ -441,16 +452,19 @@ public sealed class AlertPersistence
             cmd.CommandText = """
                 INSERT INTO alert_group_state (rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks,
                                                evaluated_ticks, firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated,
-                                               definition_hash, forgotten_by, receiver_open, receivers_missed, receiver_open_at_ticks)
+                                               definition_hash, forgotten_by, receiver_open, receivers_missed, receiver_open_at_ticks,
+                                               receivers_reached, receivers_reached_at_ticks)
                 VALUES (@rid, @gid, @key, @state, @val, @pend, @fired, @eval, @since, @seen, @acked, @ackedBy, @esc, @def, @fby,
-                        @open, @missed, @eval)
+                        @open, @missed, @eval, @reached, @eval)
                 ON CONFLICT(rule_id, group_id) DO UPDATE SET state=excluded.state,
                     last_value=excluded.last_value, pending_ticks=excluded.pending_ticks, fired_ticks=excluded.fired_ticks,
                     evaluated_ticks=excluded.evaluated_ticks, firing_since_ticks=excluded.firing_since_ticks,
                     seen_ticks=excluded.seen_ticks, acked_ticks=excluded.acked_ticks, acked_by=excluded.acked_by,
                     escalated=excluded.escalated, definition_hash=excluded.definition_hash,
                     forgotten_by=excluded.forgotten_by, receiver_open=excluded.receiver_open,
-                    receivers_missed=excluded.receivers_missed, receiver_open_at_ticks=excluded.receiver_open_at_ticks
+                    receivers_missed=excluded.receivers_missed, receiver_open_at_ticks=excluded.receiver_open_at_ticks,
+                    receivers_reached=excluded.receivers_reached,
+                    receivers_reached_at_ticks=excluded.receivers_reached_at_ticks
                 """;
             var pRid = cmd.Parameters.Add("@rid", SqliteType.Text);
             var pGid = cmd.Parameters.Add("@gid", SqliteType.Text);
@@ -469,6 +483,7 @@ public sealed class AlertPersistence
             var pFby = cmd.Parameters.Add("@fby", SqliteType.Text);
             var pOpn = cmd.Parameters.Add("@open", SqliteType.Integer);
             var pMis = cmd.Parameters.Add("@missed", SqliteType.Text);
+            var pRea = cmd.Parameters.Add("@reached", SqliteType.Text);
             foreach (var r in rows)
             {
                 pAck.Value = Ticks(r.AckedAt);
@@ -477,7 +492,8 @@ public sealed class AlertPersistence
                 pDef.Value = (object?)r.Definition ?? DBNull.Value;
                 pFby.Value = (object?)r.ForgottenBy ?? DBNull.Value;
                 pOpn.Value = OpenColumn(r.Open);
-                pMis.Value = MissedColumn(r.Missed);
+                pMis.Value = ReceiversColumn(r.Missed);
+                pRea.Value = ReceiversColumn(r.Reached);
                 pRid.Value = ruleId;
                 pGid.Value = r.GroupId;
                 pKey.Value = System.Text.Json.JsonSerializer.Serialize(r.Key);
@@ -552,7 +568,7 @@ public sealed class AlertPersistence
             cmd.CommandText = """
                 SELECT rule_id, group_id, key_json, state, last_value, pending_ticks, fired_ticks, evaluated_ticks,
                        firing_since_ticks, seen_ticks, acked_ticks, acked_by, escalated, definition_hash, forgotten_by,
-                       receiver_open, receivers_missed, receiver_open_at_ticks
+                       receiver_open, receivers_missed, receiver_open_at_ticks, receivers_reached, receivers_reached_at_ticks
                 FROM alert_group_state
                 """;
             using var r = cmd.ExecuteReader();
@@ -561,12 +577,12 @@ public sealed class AlertPersistence
                 try
                 {
                     var key = System.Text.Json.JsonSerializer.Deserialize<string?[]>(r.GetString(2)) ?? [];
-                    var (open, missed) = OpenOf(r, at: 15, evaluated: 7);
+                    var (open, missed, reached) = OpenOf(r, at: 15, evaluated: 7);
                     list.Add((r.GetString(0), new AlertGroupStateRow(
                         r.GetString(1), key, (AlertState)r.GetInt32(3), r.GetDouble(4),
                         At(r, 5), At(r, 6), At(r, 7), At(r, 8), At(r, 9),
                         At(r, 10), r.IsDBNull(11) ? null : r.GetString(11), !r.IsDBNull(12) && r.GetInt32(12) != 0,
-                        r.IsDBNull(13) ? null : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14), open, missed)));
+                        r.IsDBNull(13) ? null : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14), open, missed, reached)));
                 }
                 catch (Exception ex)
                 {
@@ -679,6 +695,10 @@ public sealed class AlertPersistence
             AddColumn(conn, table, "receiver_open INTEGER");
             AddColumn(conn, table, "receivers_missed TEXT");
             AddColumn(conn, table, "receiver_open_at_ticks INTEGER");
+            // The receivers known to have been handed something of it, by hash, with a stamp of their
+            // own: the release that brought the three columns above writes those without these.
+            AddColumn(conn, table, "receivers_reached TEXT");
+            AddColumn(conn, table, "receivers_reached_at_ticks INTEGER");
         }
 
         PruneHistory();
@@ -717,6 +737,7 @@ public sealed class AlertPersistence
 /// <param name="Open">Whether a receiver has the incident open: a notice of it was handed to a channel, and no close since
 /// (#204). Null when not known — a row an earlier build wrote.</param>
 /// <param name="Missed">The rule's receivers known to have been handed nothing of it, by hash; null when there are none.</param>
+/// <param name="Reached">The receivers known to have been handed something of it, by hash; null when none is known.</param>
 public sealed record AlertStateRow(
     string          RuleId,
     AlertState      State,
@@ -729,7 +750,8 @@ public sealed record AlertStateRow(
     string?         AckedBy     = null,
     bool            Escalated   = false,
     bool?           Open        = null,
-    IReadOnlySet<string>? Missed = null);
+    IReadOnlySet<string>? Missed = null,
+    IReadOnlySet<string>? Reached = null);
 
 /// <summary>One group's state of a rule split by groups, as <c>alert_group_state</c> holds it.</summary>
 /// <param name="AckedAt">When the group's firing incident was acknowledged — kept across a restart,
@@ -742,6 +764,7 @@ public sealed record AlertStateRow(
 /// closes it and deletes the row. Null for a group the rule tracks.</param>
 /// <param name="Open">Whether a receiver has the group's incident open, as <see cref="AlertStateRow.Open"/>.</param>
 /// <param name="Missed">The rule's receivers known to have been handed nothing of it, as <see cref="AlertStateRow.Missed"/>.</param>
+/// <param name="Reached">The receivers known to have been handed something of it, as <see cref="AlertStateRow.Reached"/>.</param>
 public sealed record AlertGroupStateRow(
     string                 GroupId,
     IReadOnlyList<string?> Key,
@@ -758,4 +781,5 @@ public sealed record AlertGroupStateRow(
     string?                Definition = null,
     string?                ForgottenBy = null,
     bool?                  Open       = null,
-    IReadOnlySet<string>?  Missed     = null);
+    IReadOnlySet<string>?  Missed     = null,
+    IReadOnlySet<string>?  Reached    = null);

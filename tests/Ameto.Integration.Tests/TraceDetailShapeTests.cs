@@ -55,10 +55,13 @@ namespace Ameto.Integration.Tests;
 /// bodies are identical, and asserting that is part of the pin.</para>
 ///
 /// <para>The flame graph's shape is its own set of rules and all of them are pinned: the root is
-/// the LAST span, in start order, whose parent is empty or not in the trace — so a later orphan
-/// hides the real root, and an earlier one does not; children in start order; <c>selfMs</c> is
-/// the span's rounded total minus the sum of its children's ROUNDED totals, floored at zero; a
-/// trace with no root at all is the JSON literal <c>null</c>.</para>
+/// the FIRST span, in start order, with no parent; children in start order, and after the root's own
+/// every other top span, <c>"orphan":true</c> on the ones whose parent is not in the trace; an empty
+/// node with <c>"noRoot":true</c> on top when no span is without a parent; <c>selfMs</c> is the span's
+/// rounded total minus the sum of its children's ROUNDED totals, floored at zero; a trace with no top
+/// span at all is the JSON literal <c>null</c>. The 32-level body is the old endpoint's own, so a trace
+/// with one root and every parent is held to the bytes it had; the bodies with more than one top span
+/// are new with small-fixes 22 (the last of them used to be the whole graph).</para>
 ///
 /// <para>Timestamps sit in the year 2100 so the retention pass this host starts after a minute
 /// can never prune the cold segment out from under the second half of a test.</para>
@@ -267,12 +270,16 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
 
     // ── Fixture: the flame graph traces ──────────────────────────────────────
 
-    /// <summary>A later orphan is the root: the real root and its children are not drawn.</summary>
+    /// <summary>A later orphan does not take the root's place: it follows the root's own children, flagged.</summary>
     private static readonly TraceId FlameLateOrphan  = new(0xF1A3E00000000001UL, 0x00000000000000AAUL);
-    /// <summary>An earlier orphan is not: the real root, which comes after it, wins.</summary>
+    /// <summary>Nor does an earlier one, and it is written in the same place.</summary>
     private static readonly TraceId FlameEarlyOrphan = new(0xF1A3E00000000002UL, 0x00000000000000BBUL);
-    /// <summary>No span qualifies as a root at all.</summary>
+    /// <summary>No top span at all: a cycle.</summary>
     private static readonly TraceId FlameNoRoot      = new(0xF1A3E00000000003UL, 0x00000000000000CCUL);
+    /// <summary>The root was not received, and two spans were its children.</summary>
+    private static readonly TraceId FlameLostRoot    = new(0xF1A3E00000000005UL, 0x00000000000000EEUL);
+    /// <summary>Two spans with no parent, the second of them with a child, and a cycle beside them.</summary>
+    private static readonly TraceId FlameTwoRoots    = new(0xF1A3E00000000006UL, 0x00000000000000FFUL);
 
     private void WriteFlameTraces()
     {
@@ -298,6 +305,19 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
 
         t = FlameNoRoot;
         Write(t, 0x40, 0x40,   a + 13 * Ms, 1 * Ms,    "self-parent", "x", SpanKind.Internal, SpanStatusCode.Ok,  0, none);
+
+        // Covers 262 ms + 150.0069 ms: 412.0069, said as 412.006, since "at least" may not round up.
+        t = FlameLostRoot;
+        Write(t, 0x50, 0xF00D, a + 14 * Ms,  240 * Ms,    "CapturePayment", "payments", SpanKind.Server, SpanStatusCode.Ok,    0, none);
+        Write(t, 0x51, 0x50,   a + 34 * Ms,  180 * Ms,    "POST /capture",  "halyk",    SpanKind.Client, SpanStatusCode.Error, 0, none);
+        Write(t, 0x52, 0xF00D, a + 276 * Ms, 150_006_900, "SendReceipt",    "notifier", SpanKind.Server, SpanStatusCode.Ok,    0, none);
+
+        t = FlameTwoRoots;
+        Write(t, 0x60, 0,      a + 15 * Ms, 10 * Ms, "first",        "x", SpanKind.Server,   SpanStatusCode.Ok, 0, none);
+        Write(t, 0x61, 0,      a + 16 * Ms, 4 * Ms,  "second",       "x", SpanKind.Server,   SpanStatusCode.Ok, 0, none);
+        Write(t, 0x62, 0x61,   a + 17 * Ms, 1 * Ms,  "second.child", "x", SpanKind.Internal, SpanStatusCode.Ok, 0, none);
+        Write(t, 0x63, 0x64,   a + 18 * Ms, 1 * Ms,  "cycle.a",      "x", SpanKind.Internal, SpanStatusCode.Ok, 0, none);
+        Write(t, 0x64, 0x63,   a + 19 * Ms, 1 * Ms,  "cycle.b",      "x", SpanKind.Internal, SpanStatusCode.Ok, 0, none);
     }
 
     /// <summary>
@@ -316,8 +336,6 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         var  t = FlameDeep32;
         byte[] none = [];
 
-        // A root candidate EARLIER than the real root in start order: the later one wins.
-        Write(t, 0x0301, 0xDEAD, a, 5 * Ms, "early orphan", "x", SpanKind.Internal, SpanStatusCode.Ok, 0, none);
         Write(t, 0x0101, 0, a + 1 * Ms, 123_456_789_012_345, "root <&> 'q' +p", "фронт", SpanKind.Server, SpanStatusCode.Ok, 0, none);
 
         // The chain: level L is span 0x100 + L, child of level L - 1.
@@ -483,11 +501,11 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
     // ── The flame graph ──────────────────────────────────────────────────────
 
     [Fact]
-    public async Task The_flamegraph_is_byte_for_byte_what_it_was_hot_and_cold()
+    public async Task The_flamegraph_draws_every_top_span_byte_for_byte_hot_and_cold()
     {
         WriteFlameTraces();
 
-        async Task AllThree(string tier)
+        async Task All(string tier)
         {
             // No culture-dependent text in a flame graph: its numbers are JSON numbers. Both
             // cultures anyway, so a future change that routes one through ToString() is caught.
@@ -495,14 +513,16 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
             {
                 await AssertBodyAsync($"/api/traces/{Id(FlameLateOrphan)}/flamegraph",  c, Joined(FlameLateOrphanBody),  $"{tier}, late orphan, {Label(c)}");
                 await AssertBodyAsync($"/api/traces/{Id(FlameEarlyOrphan)}/flamegraph", c, Joined(FlameEarlyOrphanBody), $"{tier}, early orphan, {Label(c)}");
-                await AssertBodyAsync($"/api/traces/{Id(FlameNoRoot)}/flamegraph",      c, "null",                       $"{tier}, no root, {Label(c)}");
+                await AssertBodyAsync($"/api/traces/{Id(FlameNoRoot)}/flamegraph",      c, "null",                       $"{tier}, no top span, {Label(c)}");
+                await AssertBodyAsync($"/api/traces/{Id(FlameLostRoot)}/flamegraph",    c, Joined(FlameLostRootBody),    $"{tier}, lost root, {Label(c)}");
+                await AssertBodyAsync($"/api/traces/{Id(FlameTwoRoots)}/flamegraph",    c, Joined(FlameTwoRootsBody),    $"{tier}, two roots, {Label(c)}");
             }
         }
 
-        await AllThree("hot");
+        await All("hot");
         _traces.FlushHotTier();
         Assert.True(_traces.ColdSegmentCountForTest > 0, "the flush wrote no segment");
-        await AllThree("cold");
+        await All("cold");
     }
 
     [Fact]
@@ -639,18 +659,35 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         """;
 
     private const string FlameLateOrphanBody = """
-        {"spanId":"0000000000000020","name":"orphan","service":"back","kind":"Server","status":"Error","totalMs":50,"selfMs":0,"children":[
+        {"spanId":"0000000000000010","name":"root","service":"front","kind":"Server","status":"Ok","totalMs":100,"selfMs":96.764,"children":[
+        {"spanId":"0000000000000011","name":"c1","service":"front","kind":"Internal","status":"Ok","totalMs":1.235,"selfMs":1.235,"children":[]},
+        {"spanId":"0000000000000012","name":"c2","service":"front","kind":"Client","status":"Unset","totalMs":2.001,"selfMs":2.001,"children":[]},
+        {"spanId":"0000000000000020","name":"orphan","service":"back","kind":"Server","status":"Error","totalMs":50,"selfMs":0,"orphan":true,"children":[
         {"spanId":"0000000000000021","name":"o1","service":"back","kind":"Internal","status":"Ok","totalMs":30,"selfMs":26.222,"children":[
         {"spanId":"0000000000000023","name":"o1.zero","service":"back","kind":"Internal","status":"Ok","totalMs":0,"selfMs":0,"children":[]},
         {"spanId":"0000000000000024","name":"o1.neg","service":"back","kind":"9","status":"7","totalMs":-5,"selfMs":0,"children":[]},
         {"spanId":"0000000000000000","name":"o1.noid.a","service":"back","kind":"Producer","status":"Ok","totalMs":7.778,"selfMs":7.778,"children":[]},
         {"spanId":"0000000000000000","name":"o1.noid.b","service":"back","kind":"Consumer","status":"Ok","totalMs":1,"selfMs":1,"children":[]}]},
-        {"spanId":"0000000000000022","name":"o2","service":"db","kind":"Client","status":"Ok","totalMs":333.333,"selfMs":333.333,"children":[]}]}
+        {"spanId":"0000000000000022","name":"o2","service":"db","kind":"Client","status":"Ok","totalMs":333.333,"selfMs":333.333,"children":[]}]}]}
         """;
 
     private const string FlameEarlyOrphanBody = """
         {"spanId":"0000000000000031","name":"real root <&>","service":"сервис","kind":"Server","status":"Ok","totalMs":20,"selfMs":7.654,"children":[
-        {"spanId":"0000000000000032","name":"only child","service":"x","kind":"Client","status":"Error","totalMs":12.346,"selfMs":12.346,"children":[]}]}
+        {"spanId":"0000000000000032","name":"only child","service":"x","kind":"Client","status":"Error","totalMs":12.346,"selfMs":12.346,"children":[]},
+        {"spanId":"0000000000000030","name":"early orphan","service":"x","kind":"Server","status":"Ok","totalMs":5,"selfMs":5,"orphan":true,"children":[]}]}
+        """;
+
+    private const string FlameLostRootBody = """
+        {"spanId":"","name":"","service":"","kind":"Unspecified","status":"Unset","totalMs":412.006,"selfMs":0,"noRoot":true,"children":[
+        {"spanId":"0000000000000050","name":"CapturePayment","service":"payments","kind":"Server","status":"Ok","totalMs":240,"selfMs":60,"orphan":true,"children":[
+        {"spanId":"0000000000000051","name":"POST /capture","service":"halyk","kind":"Client","status":"Error","totalMs":180,"selfMs":180,"children":[]}]},
+        {"spanId":"0000000000000052","name":"SendReceipt","service":"notifier","kind":"Server","status":"Ok","totalMs":150.007,"selfMs":150.007,"orphan":true,"children":[]}]}
+        """;
+
+    private const string FlameTwoRootsBody = """
+        {"spanId":"0000000000000060","name":"first","service":"x","kind":"Server","status":"Ok","totalMs":10,"selfMs":10,"children":[
+        {"spanId":"0000000000000061","name":"second","service":"x","kind":"Server","status":"Ok","totalMs":4,"selfMs":3,"children":[
+        {"spanId":"0000000000000062","name":"second.child","service":"x","kind":"Internal","status":"Ok","totalMs":1,"selfMs":1,"children":[]}]}]}
         """;
 
     private const string FlameDeep32Body = """

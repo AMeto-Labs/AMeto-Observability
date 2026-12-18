@@ -4,8 +4,12 @@ import {
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
+import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
 import { SpanDto, rootSpanOf } from '../../../core/models/span.model';
+
+/** What the server reads as a trace ID, in either case. */
+const TRACE_ID = /^[0-9a-f]{32}$/i;
 
 interface AlignedRow {
   name:     string;
@@ -29,6 +33,9 @@ interface AlignedRow {
         <div class="cmp-input-group">
           <label class="cmp-label">Trace A</label>
           <input class="cmp-id-input" [(ngModel)]="traceAInput"
+                 [class.bad]="notIds().includes('A')" [attr.aria-invalid]="notIds().includes('A') || null"
+                 [attr.aria-describedby]="notIds().includes('A') ? 'cmp-not-id-A' : null"
+                 (input)="retyped('A')"
                  placeholder="32-char hex trace ID"
                  spellcheck="false"
                  (keyup.enter)="compare()" />
@@ -37,6 +44,9 @@ interface AlignedRow {
         <div class="cmp-input-group">
           <label class="cmp-label">Trace B</label>
           <input class="cmp-id-input" [(ngModel)]="traceBInput"
+                 [class.bad]="notIds().includes('B')" [attr.aria-invalid]="notIds().includes('B') || null"
+                 [attr.aria-describedby]="notIds().includes('B') ? 'cmp-not-id-B' : null"
+                 (input)="retyped('B')"
                  placeholder="32-char hex trace ID"
                  spellcheck="false"
                  (keyup.enter)="compare()" />
@@ -48,9 +58,15 @@ interface AlignedRow {
       </div>
 
       @if (error()) {
-        <div class="cmp-error">
+        <div class="cmp-error" role="alert">
           <lucide-icon name="alert-circle" [size]="12" />
           {{ error() }}
+        </div>
+      }
+      @for (which of notIds(); track which) {
+        <div class="cmp-error" role="alert" [id]="'cmp-not-id-' + which">
+          <lucide-icon name="alert-circle" [size]="12" />
+          <span>Trace {{ which }} is not a trace ID: it takes 32 characters, 0-9 and a-f</span>
         </div>
       }
 
@@ -65,12 +81,12 @@ interface AlignedRow {
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace A total</span>
             <span class="cmp-sum-val" [class.none]="totalA() === null">{{ totalLabel(totalA()) }}</span>
-            @if (totalA() === null) { <span class="cmp-sum-why">no root span</span> }
+            @if (totalA() === null) { <span class="cmp-sum-why">{{ whyNone(spansA()) }}</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace B total</span>
             <span class="cmp-sum-val" [class.none]="totalB() === null">{{ totalLabel(totalB()) }}</span>
-            @if (totalB() === null) { <span class="cmp-sum-why">no root span</span> }
+            @if (totalB() === null) { <span class="cmp-sum-why">{{ whyNone(spansB()) }}</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Δ total</span>
@@ -154,7 +170,7 @@ interface AlignedRow {
         </div>
 
       } @else if (!loading()) {
-        <div class="cmp-empty">Enter two trace IDs above and click Compare</div>
+        <div class="cmp-empty">{{ compared() ? 'No spans found for either trace' : 'Enter two trace IDs above and click Compare' }}</div>
       }
     </div>
   `,
@@ -213,6 +229,7 @@ interface AlignedRow {
 
       &::placeholder { color: var(--text-muted); }
       &:focus { border-color: var(--info); }
+      &.bad   { border-color: var(--error); }
     }
 
     .cmp-vs {
@@ -251,6 +268,8 @@ interface AlignedRow {
       font-size: var(--fs-sm);
       color: var(--error);
       flex-shrink: 0;
+
+      lucide-icon { flex-shrink: 0; }
     }
 
     .cmp-summary {
@@ -506,6 +525,11 @@ export class CompareTraceComponent {
 
   loading = signal(false);
   error   = signal('');
+  /** The fields whose text is no trace ID. Each is red until it is typed in again. */
+  notIds  = signal<('A' | 'B')[]>([]);
+  /** The spans are the answer for the two IDs asked about, so none of them is an answer too. */
+  compared = signal(false);
+  private sub: Subscription | null = null;
   spansA  = signal<SpanDto[]>([]);
   spansB  = signal<SpanDto[]>([]);
 
@@ -556,12 +580,18 @@ export class CompareTraceComponent {
     const a = this.traceAInput.trim();
     const b = this.traceBInput.trim();
     if (!a || !b) return;
-    this.loading.set(true);
+    this.sub?.unsubscribe();
+    this.loading.set(false);
+    this.compared.set(false);
     this.error.set('');
     this.spansA.set([]);
     this.spansB.set([]);
-    this.api.compareTraces(a, b).subscribe({
+    this.notIds.set((['A', 'B'] as const).filter(which => !TRACE_ID.test(which === 'A' ? a : b)));
+    if (this.notIds().length) return;
+    this.loading.set(true);
+    this.sub = this.api.compareTraces(a, b).subscribe({
       next: result => {
+        this.compared.set(true);
         this.spansA.set(result.traceA);
         this.spansB.set(result.traceB);
         this.loading.set(false);
@@ -575,9 +605,18 @@ export class CompareTraceComponent {
     });
   }
 
+  retyped(which: 'A' | 'B') {
+    this.notIds.update(list => list.filter(w => w !== which));
+  }
+
+  /** Why a trace has no total: there is nothing of it, or its spans came without the root. */
+  whyNone(spans: SpanDto[]): string {
+    return spans.length ? 'no root span' : 'no spans found';
+  }
+
   diffLabel(ms: number): string {
     if (Math.abs(ms) < 0.01) return '±0';
-    const sign = ms > 0 ? '+' : '';
+    const sign = ms > 0 ? '+' : '−';
     return sign + this.fmtMs(Math.abs(ms));
   }
 
@@ -592,10 +631,9 @@ export class CompareTraceComponent {
     return ms === null ? '—' : this.fmtMs(ms);
   }
 
-  /** A trace's duration is its root span's, and null when its spans came without one: it was the first
-   *  span's, whichever that was, and the Δ was taken from it (#210). */
+  /** A trace's duration is its root span's, and null when its spans came without one or did not come at
+   *  all: it was the first span's, whichever that was, or 0, and the Δ was taken from it (#210). */
   private rootDurMs(spans: SpanDto[]): number | null {
-    if (!spans.length) return 0;
     const root = rootSpanOf(spans);
     return root ? root.durationNanos / 1_000_000 : null;
   }

@@ -201,14 +201,16 @@ public static class OtlpLogStreamParser
 
             if (JsonStringText.NameIs(ref reader, "resource"u8))
             {
-                if (resourceReadAhead)
+                if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                    reader.Skip();
+                else if (resourceReadAhead)
                 {
                     // Already in resBuf, from the look-ahead: skipped, once. A further "resource" key
                     // still merges, as the twice-given case below always did.
                     resourceReadAhead = false;
                     reader.Skip();
                 }
-                else if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                else
                 {
                     // Counted as they are written, ONE budget for every resource of the block: past the
                     // limit they stop being written, and every record under them is refused unassembled. A
@@ -220,8 +222,6 @@ public static class OtlpLogStreamParser
                     ParseResource(ref reader, sink, resBuf, ref resKeyCount, ref svc, ref map, ref svcIdx);
                     resourceSeen = true;
                 }
-                else
-                    reader.Skip();
             }
             else if (JsonStringText.NameIs(ref reader, "scopeLogs"u8))
             {
@@ -296,7 +296,7 @@ public static class OtlpLogStreamParser
         {
             if (peek.TokenType != JsonTokenType.PropertyName) { peek.Skip(); continue; }
             if (!JsonStringText.NameIs(ref peek, "resource"u8)) { peek.Skip(); continue; }
-            if (!peek.Read() || peek.TokenType != JsonTokenType.StartObject) { peek.Skip(); return false; }
+            if (!peek.Read() || peek.TokenType != JsonTokenType.StartObject) { peek.Skip(); continue; }   // null: not this one
             ParseResource(ref peek, sink, resBuf, ref resKeyCount, ref svc, ref map, ref svcIdx);
             return true;
         }
@@ -692,8 +692,9 @@ public static class OtlpLogStreamParser
     // ── AnyValue { stringValue | intValue | boolValue | doubleValue | array | kvlist } ──
 
     /// <summary>
-    /// One AnyValue → one msgpack value, counted first. The first case of the oneof decides; a second
-    /// (not OTLP) is skipped — two were written, and the map then had a value too many.
+    /// One AnyValue → one msgpack value, counted first. The first case of the oneof that is set decides; a second
+    /// (not OTLP) is skipped — two were written, and the map then had a value too many. A member that is not what its
+    /// name says is nil, as it is in a trace: it used to be 0, <c>"1.5"</c> in an <c>intValue</c> 1.
     /// </summary>
     private static void WriteAnyValue(ref Utf8JsonReader reader, ref MessagePackWriter w, ref MapBudget map)
     {
@@ -705,66 +706,61 @@ public static class OtlpLogStreamParser
 
             if (JsonStringText.NameIs(ref reader, "stringValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 WriteString(ref reader, ref w, ref map);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "intValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 // OTLP encodes int64 as a JSON string; tolerate a raw number too.
-                long v = 0;
-                if (reader.TokenType == JsonTokenType.String)      Utf8Parser.TryParse(reader.ValueSpan, out v, out _);
-                else if (reader.TokenType == JsonTokenType.Number) reader.TryGetInt64(out v);
-                else reader.Skip();
-                if (Room(ref map, OtlpLogProtoParser.IntBytes(v))) w.Write(v);
+                long v    = 0;
+                bool read = reader.TokenType == JsonTokenType.String ? JsonStringText.TryReadInt64(ref reader, out v)
+                          : reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out v);
+                if (!read)                                                WriteNil(ref w, ref map);
+                else if (Room(ref map, OtlpLogProtoParser.IntBytes(v)))   w.Write(v);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "boolValue"u8))
             {
-                reader.Read();
-                bool b = reader.TokenType == JsonTokenType.True;
-                reader.Skip();
-                if (Room(ref map, 1)) w.Write(b);
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                if (reader.TokenType is not (JsonTokenType.True or JsonTokenType.False)) WriteNil(ref w, ref map);
+                else if (Room(ref map, 1))                                               w.Write(reader.TokenType == JsonTokenType.True);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "doubleValue"u8))
             {
-                reader.Read();
-                double d = 0;
-                if (reader.TokenType == JsonTokenType.Number) reader.TryGetDouble(out d);
-                else reader.Skip();
-                if (Room(ref map, 9)) w.Write(d);
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                // A number, or the text of one: "NaN" and the infinities are written so, JSON having no number for them.
+                double d    = 0;
+                bool   read = reader.TokenType == JsonTokenType.String ? JsonStringText.TryReadDouble(ref reader, out d)
+                            : reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out d);
+                if (!read)                  WriteNil(ref w, ref map);
+                else if (Room(ref map, 9))  w.Write(d);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "arrayValue"u8))
             {
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
-                    WriteArrayValue(ref reader, ref w, ref map);
-                else
-                {
-                    reader.Skip();
-                    if (Room(ref map, 1)) w.WriteArrayHeader(0);
-                }
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                if (reader.TokenType == JsonTokenType.StartObject) WriteArrayValue(ref reader, ref w, ref map);
+                else if (Room(ref map, 1))                         w.WriteArrayHeader(0);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "kvlistValue"u8))
             {
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
-                    WriteKvlistValue(ref reader, ref w, ref map);
-                else
-                {
-                    reader.Skip();
-                    if (Room(ref map, 1)) w.WriteMapHeader(0);
-                }
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                if (reader.TokenType == JsonTokenType.StartObject) WriteKvlistValue(ref reader, ref w, ref map);
+                else if (Room(ref map, 1))                         w.WriteMapHeader(0);
                 wrote = true;
             }
-            else
-            {
-                reader.Skip();
-            }
+            reader.Skip();   // what an unknown member holds, or an object or an array where another kind belongs, whole
         }
-        if (!wrote && Room(ref map, 1)) w.WriteNil();
+        if (!wrote) WriteNil(ref w, ref map);
+    }
+
+    private static void WriteNil(ref MessagePackWriter w, ref MapBudget map)
+    {
+        if (Room(ref map, 1)) w.WriteNil();
     }
 
     /// <summary>
@@ -1064,6 +1060,59 @@ internal static class JsonStringText
         if (raw.Length <= text.Length || raw.Length > 6 * text.Length || UnescapedLength(raw) != text.Length) return false;
         Span<byte> unescaped = stackalloc byte[text.Length];
         return Unescape(raw, unescaped) == text.Length && unescaped.SequenceEqual(text);
+    }
+
+    /// <summary>
+    /// With the reader on a member's name: moves it to the value, and says whether there is one. A <c>null</c> is proto3
+    /// JSON's word for a field that is not set, so the next member of the oneof is read in its place.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool MoveToValue(scoped ref Utf8JsonReader reader) => reader.Read() && reader.TokenType != JsonTokenType.Null;
+
+    /// <summary>
+    /// The current string token as an <c>int64</c>, whole or not at all.
+    ///
+    /// <para>An escaped text is unescaped first, as a tree parse does. The buffer for it needs no pooled
+    /// fallback: an <c>int64</c> is at most 20 characters of text and no character escapes to more than
+    /// the six bytes of <c>\uXXXX</c>, so an escaped form past this buffer cannot unescape to one.</para>
+    /// </summary>
+    public static bool TryReadInt64(scoped ref Utf8JsonReader reader, out long value)
+    {
+        if (reader.ValueIsEscaped) return TryReadEscapedInt64(ref reader, out value);
+
+        ReadOnlySpan<byte> raw = reader.ValueSpan;
+        return Utf8Parser.TryParse(raw, out value, out int consumed) && consumed == raw.Length;
+    }
+
+    /// <summary>Its own frame, so the stack buffer is not in every attribute's.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryReadEscapedInt64(scoped ref Utf8JsonReader reader, out long value)
+    {
+        const int MaxEscapedInt64Bytes = 20 * 6;   // 20 characters, \uXXXX each
+
+        if (reader.ValueSpan.Length > MaxEscapedInt64Bytes) { value = 0; return false; }
+
+        Span<byte> tmp = stackalloc byte[MaxEscapedInt64Bytes];
+        if (!TryUnescape(reader.ValueSpan, tmp, out int len)) { value = 0; return false; }   // outgrew the buffer: no int64
+        return Utf8Parser.TryParse(tmp[..len], out value, out int used) && used == len;
+    }
+
+    /// <summary>The current string token as a double, whole or not at all, as <see cref="TryReadInt64"/> reads an int64.</summary>
+    public static bool TryReadDouble(scoped ref Utf8JsonReader reader, out double value)
+    {
+        if (reader.ValueIsEscaped) return TryReadEscapedDouble(ref reader, out value);
+
+        ReadOnlySpan<byte> raw = reader.ValueSpan;
+        return Utf8Parser.TryParse(raw, out value, out int consumed) && consumed == raw.Length;
+    }
+
+    /// <summary>Its own frame, as <see cref="TryReadEscapedInt64"/>. An exact double is 17 digits; a text past the buffer is none.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryReadEscapedDouble(scoped ref Utf8JsonReader reader, out double value)
+    {
+        Span<byte> tmp = stackalloc byte[64];
+        if (!TryUnescape(reader.ValueSpan, tmp, out int len)) { value = 0; return false; }   // outgrew the buffer
+        return Utf8Parser.TryParse(tmp[..len], out value, out int used) && used == len;
     }
 
     /// <summary>

@@ -81,7 +81,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, string> _ruleErrors = new();
 
     /// <summary>The rules the checks have been passing by, why and since when, by rule id (see <see cref="AlertStateSnapshot.Skipped"/>).</summary>
-    private readonly ConcurrentDictionary<string, AlertSkip> _skipped = new();
+    private readonly ConcurrentDictionary<string, (AlertSkip Skip, AlertSource Source, string? Filter)> _skipped = new();
     private readonly ConcurrentDictionary<string, AlertSilence> _silences = new();
     private readonly ConcurrentDictionary<string, MaintenanceWindow> _maintenance = new();
     private readonly AlertHistoryEntry[]   _history = new AlertHistoryEntry[HistoryCapacity];
@@ -95,9 +95,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     // host shutdown (see DisposeAsync).
     private int _disposed;
 
-    /// <summary>Completed when the first DisposeAsync has finished; every later caller awaits it.</summary>
-    private readonly TaskCompletionSource _disposeCompleted =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>The one teardown; every later DisposeAsync waits for it.</summary>
+    private readonly SharedTeardown _teardown = new();
 
     /// <summary>
     /// 1 once the host has begun stopping (<see cref="StopEvaluating"/>) or this evaluator is being
@@ -182,6 +181,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 Escalated   = itsIncident && row.Escalated,
                 Open        = row.Open ?? row.State == AlertState.Firing,
                 Missed      = row.Missed,
+                Reached     = row.Reached,
                 Unsaved     = carried,
             };
         }
@@ -256,7 +256,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     rg.ForgottenCloses[row.GroupId] = new AlertGroupNotice
                     {
                         Id = row.GroupId, Key = lastKey.Parts, Label = lastKey.Label, Value = row.LastValue, Note = ForgetNote(forgottenBy),
-                        Open = open, Missed = row.Missed, WasFiring = row.State == AlertState.Firing,
+                        Open = open, Missed = row.Missed, Reached = row.Reached, WasFiring = row.State == AlertState.Firing,
                     };
                 }
                 rg.Undeleted.Add(row.GroupId);
@@ -287,7 +287,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                     // Kept with the row: an acknowledged group is not re-sent after a restart, and an
                     // escalated one is not escalated again by the first check (its FiringSince is kept too).
                     AckedAt = row.AckedAt, AckedBy = row.AckedBy, Escalated = row.Escalated,
-                    Open = open, Missed = row.Missed,
+                    Open = open, Missed = row.Missed, Reached = row.Reached,
                 },
                 LastSeen      = row.LastSeen,
                 PersistedSeen = row.LastSeen,
@@ -327,10 +327,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         foreach (var r in rules)
         {
             string? error = _ruleErrors.GetValueOrDefault(r.Id);
-            var skipped = _skipped.GetValueOrDefault(r.Id);
-            // The words of a TraceQL filter's fault go with the rule's source: a rule saved since over
-            // another one is not shown them, until its next check, to who may view that other source.
-            if (skipped?.Error is not null && r.Source != AlertSource.Trace) skipped = skipped with { Error = null };
+            var (skipped, source, filter) = _skipped.GetValueOrDefault(r.Id);
+            // A filter's own fault goes with that filter and its source: a rule saved since with another is
+            // not said to be stopped by it, until its next check — nor are its words, data of that source,
+            // shown to who may view the other one.
+            if (skipped?.Error is not null && (r.Source != source || r.Filter != filter)) skipped = null;
             if (r.IsPerGroup)
             {
                 list.Add(GroupSummary(r, _groups.GetValueOrDefault(r.Id), error, skipped));
@@ -1125,7 +1126,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     {
         DateTimeOffset? evaluated = st.EvaluatedAt == default ? null : st.EvaluatedAt;
         var row = new AlertStateRow(ruleId, st.State, st.LastValue, st.PendingSince, st.LastFiredAt, evaluated,
-            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated, st.Open, st.Missed);
+            st.FiringSince, st.AckedAt, st.AckedBy, st.Escalated, st.Open, st.Missed, st.Reached);
         _onStateRowTakenForTest?.Invoke(ruleId);
         if (!_persist.SaveState(row, out error))
         {
@@ -1157,8 +1158,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para><see cref="Dispatch"/> and <see cref="Audible"/> ask it of every notice a silence mutes, the
     /// rule's and each group's, and nothing else decides. To whom a close that goes through is sent: every
     /// receiver but those known to have been handed nothing of the incident
-    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>) — of the channels that take a
-    /// resolve at the rule's severity as it is then, with a silence or without.</para>
+    /// (<see cref="MutableState.Missed"/>, <see cref="AlertFiredEvent.For"/>). Which of those the rule's
+    /// severity leaves is the dispatcher's, with a silence or without (<see cref="AlertDispatcher.PartsOf"/>).</para>
     /// </summary>
     /// <param name="state">What the notice says: <see cref="AlertState.Ok"/> for a close.</param>
     /// <param name="goesOn">Whether the incident it closes goes on under the same id: the same check
@@ -1208,7 +1209,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         var fired = new AlertFiredEvent
         {
             Rule = rule, State = state, Value = value, At = now, IsEscalation = escalation, Note = note, ReadNote = readNote,
-            Missed = muted ? st.Missed : null,
+            Missed = muted ? st.Missed : null, Reached = st.Reached,
         };
         _onDispatchForTest?.Invoke(fired);
         outbox.Add(fired);
@@ -2121,7 +2122,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         _                              => false,
     };
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         // Idempotent: AlertsHostedService disposes this from both StopAsync and
         // its own DisposeAsync, and the DI container disposes the singleton too.
@@ -2130,28 +2131,38 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // The later callers WAIT for the first rather than returning on the exchange. Returning
         // let a second stopper (app.Run()'s chain beside the host's own, say) walk on to the
         // engines' teardown while the first was still awaiting a cycle in flight here.
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        return _teardown.Run(ref _disposed, DisposeCoreAsync);
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
+    private async Task DisposeCoreAsync()
+    {
+        StopEvaluating();
+
+        // The wait does not throw for how the loop ended. What it can throw is its own setup running out of memory, and
+        // a check is then still reading the stores the host tears down next: it is polled for instead.
+        Exception? notSetUp = null;
+        try { await _loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception ex) { notSetUp = ex; }
+        if (notSetUp is not null)
         {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
+            SharedTeardown.Poll(_loop);
+            try { _logger.LogError(notSetUp, "Shutdown could not set up its wait for the alert evaluation loop; the loop has ended since, and the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
 
-        try
+        if (_loop.Exception?.InnerException is { } fault)
         {
-            StopEvaluating();
-            try { await _loop.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                // A loop that had ended in a fault before shutdown: said, and the teardown goes on —
-                // it used to rethrow out of here and skip the source's disposal (#137).
-                try { _logger.LogError(ex, "The alert evaluation loop had failed before shutdown — the teardown goes on"); }
-                catch (Exception) { /* the line is lost; the teardown is not */ }
-            }
-            _cts.Dispose();
-            await DrainSendsAsync().ConfigureAwait(false);
+            // A loop that had ended in a fault before shutdown: said, and the teardown goes on —
+            // it used to rethrow out of here and skip the source's disposal (#137).
+            try { _logger.LogError(fault, "The alert evaluation loop had failed before shutdown — the teardown goes on"); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
-        finally { _disposeCompleted.TrySetResult(); }
+        _cts.Dispose();
+
+        Task drain = DrainSendsAsync();   // has a limit of its own
+        try { await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { SharedTeardown.Poll(drain); }
     }
 
     /// <summary>
@@ -2161,12 +2172,17 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// that does not answer, it does not go in that time, and the receivers that answer are not held
     /// by it. What is still unanswered then is said in the log, and left — each send logs its own failure.
     /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DrainSendsAsync()
     {
         var sending = _sending.ToArray();
         if (sending.Length == 0) return;
-        try { await Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time).ConfigureAwait(false); }
-        catch (TimeoutException)
+        // How the wait ended is read off its task. The await throws only when it cannot be set up (out of memory), and the
+        // wait is then polled for: before, that was taken for a send's failure, and the stop went on at once.
+        Task wait = Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time);
+        try { await wait.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { SharedTeardown.Poll(wait); }
+        if (wait.Exception?.InnerException is TimeoutException)   // a send's own failure it logs itself
         {
             try
             {
@@ -2178,7 +2194,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
             catch (Exception) { /* the line is lost; the teardown is not */ }
         }
-        catch (Exception) { /* a send logs its own failure */ }
     }
 
     private sealed class MutableState
@@ -2210,6 +2225,15 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         /// never changed: a notice holds it.
         /// </summary>
         public IReadOnlySet<string>? Missed;
+        /// <summary>
+        /// While <see cref="Open"/>: the receivers known to have been handed something of the incident, which
+        /// get its close whatever the rule's severity, or their channels' least one, is by then
+        /// (<see cref="AlertDispatcher.PartsOf"/>). Null when none is known: a row an earlier build wrote says
+        /// nothing of them, and the severity decides. One the rule has no longer is forgotten when another is
+        /// told, so the channels of an incident of months, changed over and over, leave no more receivers here
+        /// than the rule had at once. Replaced, never changed, as <see cref="Missed"/>.
+        /// </summary>
+        public IReadOnlySet<string>? Reached;
 
         /// <summary>Whether there is something to close: the state fires, or a receiver has its incident open.</summary>
         public bool ToClose => State == AlertState.Firing || Open;
@@ -2220,23 +2244,36 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (to.Handed.Count == 0) return false;
             if (!Open)
             {
-                Open   = true;
-                Missed = to.Missed.Count > 0 ? to.Missed : null;
+                Open    = true;
+                Missed  = to.Missed.Count > 0 ? to.Missed : null;
+                Reached = to.Handed;
                 return true;
             }
-            if (Missed is null || !Missed.Overlaps(to.Handed)) return false;
-            var left = new HashSet<string>(Missed, StringComparer.Ordinal);
-            left.ExceptWith(to.Handed);
-            Missed = left.Count > 0 ? left : null;
-            return true;
+            bool changed = false;
+            if (Missed is not null && Missed.Overlaps(to.Handed))
+            {
+                var left = new HashSet<string>(Missed, StringComparer.Ordinal);
+                left.ExceptWith(to.Handed);
+                Missed  = left.Count > 0 ? left : null;
+                changed = true;
+            }
+            if (Reached is null || !Reached.IsSupersetOf(to.Handed))
+            {
+                var all = new HashSet<string>(to.Handed, StringComparer.Ordinal);
+                if (Reached is not null) all.UnionWith(Reached.Where(to.Missed.Contains));   // those the rule still has
+                Reached = all;
+                changed = true;
+            }
+            return changed;
         }
 
         /// <summary>The incident's close went out. True when a receiver had it open.</summary>
         public bool Closed()
         {
             if (!Open) return false;
-            Open   = false;
-            Missed = null;
+            Open    = false;
+            Missed  = null;
+            Reached = null;
             return true;
         }
 
@@ -2247,8 +2284,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         public bool GoesOnFrom(AlertGroupNotice closed)
         {
             if (!closed.Open) return false;
-            Open   = true;
-            Missed = closed.Missed;
+            Open    = true;
+            Missed  = closed.Missed;
+            Reached = closed.Reached;
             return true;
         }
 

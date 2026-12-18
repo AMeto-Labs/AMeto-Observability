@@ -12,8 +12,8 @@
          it lands in the runtimeconfig.json of every console tool that links Core (tools/loggen),
          which then refuses to start on a host that has only the .NET runtime installed.
          SseJsonWriter lives here and takes a Stream for exactly that reason. -->
-    <PackageReference Include="MessagePack" Version="3.1.7" />
-    <PackageReference Include="MessagePack.Annotations" Version="3.1.7" />
+    <PackageReference Include="MessagePack" Version="3.1.9" />
+    <PackageReference Include="MessagePack.Annotations" Version="3.1.9" />
   </ItemGroup>
 
   <ItemGroup>
@@ -39,6 +39,8 @@
     <InternalsVisibleTo Include="Ameto.Otel" />
     <!-- And the metric engine's flush, which holds the flush gate across an await (round-5 L-16). -->
     <InternalsVisibleTo Include="Ameto.Metrics" />
+    <!-- SharedTeardown: the alert evaluator's DisposeAsync, as the stores' above. -->
+    <InternalsVisibleTo Include="Ameto.Alerts" />
     <InternalsVisibleTo Include="Ameto.Storage.Tests" />
     <!-- PinnedSpanMemoryManager: the index builder reads an event's payload and exception where they
          sit through it (the WAL's replay does too, under the grant above). -->

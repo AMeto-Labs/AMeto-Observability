@@ -79,12 +79,12 @@ public sealed class TraceInternPoolSaturationTests : IDisposable
     }
 
     /// <summary>
-    /// A service.name per pod fills the service pool for good. Past that point a resource block's
-    /// spans used to get a fresh string EACH; the drainer now builds it for the block's first span
+    /// A service.name per pod makes the service pool turn names away. A resource block's
+    /// spans then used to get a fresh string EACH; the drainer now builds it for the block's first span
     /// and hands it to the rest of the run — one string, charged to the tier once.
     /// </summary>
     [Fact]
-    public void A_full_service_pool_costs_one_string_per_block_not_per_span()
+    public void A_service_the_pool_does_not_take_costs_one_string_per_block_not_per_span()
     {
         var pools = new SpanStringPools(maxNames: 1_024, maxServices: 1);
         using var ring   = new SpanRingBuffer(capacity: 256, maxBytes: 4 * 1024 * 1024, pools);
@@ -92,10 +92,10 @@ public sealed class TraceInternPoolSaturationTests : IDisposable
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 
-        sink.InternService("pod-0"u8);                                      // takes the only place
+        sink.InternService("pod-0"u8);                                      // a pool of one place takes no name at its first sight
         byte[] svc = Encoding.UTF8.GetBytes("billing");
         int idx = sink.InternService(svc);
-        Assert.Equal(-1, idx);                                             // the pool is full
+        Assert.Equal(-1, idx);                                             // nor this one
 
         for (int i = 0; i < 100; i++)
             Assert.True(sink.TryIngestRaw(new TraceId(5, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,

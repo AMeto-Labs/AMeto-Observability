@@ -32,14 +32,12 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
     {
         // An array or a kvlist with nothing in it, as it may be written.
         { """{"arrayValue":{}}""",               "[]" },
-        { """{"arrayValue":null}""",             "[]" },
         { """{"arrayValue":[1,{"values":[]}]}""", "[]" },
         { """{"arrayValue":{"values":null}}""",  "[]" },
         { """{"arrayValue":{"values":{"a":1}}}""", "[]" },
         { """{"arrayValue":{"values":[]}}""",    "[]" },
         { """{"arrayValue":{"other":[1]}}""",    "[]" },
         { """{"kvlistValue":{}}""",              "{}" },
-        { """{"kvlistValue":null}""",            "{}" },
         { """{"kvlistValue":[1]}""",             "{}" },
         { """{"kvlistValue":{"values":null}}""", "{}" },
         { """{"kvlistValue":{"values":[]}}""",   "{}" },
@@ -69,7 +67,6 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
         { """{"doubleValue":"\u0030.25x"}""", "nil" },
         // Past the buffer an escaped one is unescaped into: nil, and not an exception.
         { "{\"doubleValue\":\"" + string.Concat(Enumerable.Repeat("\\u0030", 200)) + "\"}", "nil" },
-        { """{"doubleValue":"0.25x"}""", "nil" },
         { """{"doubleValue":"0.25x"}""",      "nil" },
         { """{"doubleValue":"abc"}""",        "nil" },
         { """{"doubleValue":""}""",           "nil" },
@@ -98,6 +95,19 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
         { """{"boolValue":"true"}""",         "nil" },
         { """{"boolValue":{"a":[1]}}""",      "nil" },
         { """{"bytesValue":"AAE="}""",        "nil" },
+        // The same inside a list and a map, where the next one is read from where this one ends.
+        { """{"arrayValue":{"values":[{"intValue":{"a":[1]}},{"boolValue":[{}]},{"stringValue":"x"}]}}""", "[nil,nil,'x']" },
+        { """{"arrayValue":{"values":[{"doubleValue":{"a":1},"stringValue":"y"},{"intValue":"2"}]}}""", "[nil,2]" },
+        { """{"kvlistValue":{"values":[{"key":"k","value":{"intValue":{"a":{"b":1}}}},{"key":"l","value":{"boolValue":true}}]}}""", "{'k':nil,'l':true}" },
+        // null is proto3 JSON's word for a member that is not set: the next one is read, and with none there is no value.
+        { """{"arrayValue":null}""",                                  "nil" },
+        { """{"kvlistValue":null}""",                                 "nil" },
+        { """{"stringValue":null,"intValue":"5"}""",                  "5" },
+        { """{"intValue":null,"doubleValue":null,"stringValue":"x"}""", "'x'" },
+        { """{"boolValue":null,"arrayValue":{"values":[{"doubleValue":null,"boolValue":true}]}}""", "[true]" },
+        { """{"arrayValue":null,"kvlistValue":{}}""",                 "{}" },
+        { """{"kvlistValue":null,"boolValue":false}""",               "false" },
+        { """{"doubleValue":null,"doubleValue":0.5}""",               "0.5" },
         { "{}",                               "nil" },
     };
 
@@ -180,7 +190,7 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
         Assert.True(spans > Seeds && empty > Seeds / 4, $"setup: {spans} spans, {empty} of them with an empty list");
     }
 
-    private sealed class Generator(Random rng)
+    internal sealed class Generator(Random rng)
     {
         private static readonly (string Json, string Text)[] Strings =
             [("", ""), ("plain", "plain"), ("\\u00e9\\n", "é\n"), ("\\ud83d\\ude00", "\U0001F600"), ("€", "€"), ("a\\\"b\\\\", "a\"b\\")];
@@ -193,7 +203,7 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
             return "\"" + json + n.ToString(CultureInfo.InvariantCulture) + "\"";
         }
 
-        /// <summary>One member of the oneof and what it stores; an unknown one stores nothing, and the next is read.</summary>
+        /// <summary>One member of the oneof and what it stores; an unknown one, or a null, stores nothing, and the next is read.</summary>
         private string Member(int depth, out string? stored)
         {
             switch (rng.Next(depth < 4 ? 12 : 8))
@@ -203,8 +213,8 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
                 case 2: { bool b = rng.Next(2) == 0; stored = b ? "true" : "false"; return "\"boolValue\":" + stored; }
                 case 3: { double d = rng.NextDouble() * 1e6; stored = Number(d); string n = d.ToString("R", CultureInfo.InvariantCulture); return rng.Next(2) == 0 ? $"\"doubleValue\":{n}" : $"\"doubleValue\":\"{n}\""; }
                 case 4: { stored = rng.Next(3) switch { 0 => "NaN", 1 => "Infinity", _ => "-Infinity" }; return $"\"doubleValue\":\"{stored}\""; }
-                case 5: { stored = "nil"; string name = rng.Next(4) switch { 0 => "intValue", 1 => "doubleValue", 2 => "boolValue", _ => "stringValue" }; return "\"" + name + "\":" + Wrong(); }
-                case 6: { bool list = rng.Next(2) == 0; stored = list ? "[]" : "{}"; return (list ? "\"arrayValue\":" : "\"kvlistValue\":") + (rng.Next(4) switch { 0 => "{}", 1 => "null", 2 => "{\"values\":null}", _ => "{\"values\":[]}" }); }
+                case 5: { string name = rng.Next(4) switch { 0 => "intValue", 1 => "doubleValue", 2 => "boolValue", _ => "stringValue" }, held = Wrong(); stored = held == "null" ? null : "nil"; return "\"" + name + "\":" + held; }
+                case 6: { bool list = rng.Next(2) == 0; string held = rng.Next(4) switch { 0 => "{}", 1 => "null", 2 => "{\"values\":null}", _ => "{\"values\":[]}" }; stored = held == "null" ? null : list ? "[]" : "{}"; return (list ? "\"arrayValue\":" : "\"kvlistValue\":") + held; }
                 case 7: stored = null; return "\"bytesValue\":\"AAE=\"";
                 case 8: case 9: { string v = Elements(depth, out stored); string again = rng.Next(5) == 0 ? ",\"values\":" + Elements(depth, out _) : ""; return "\"arrayValue\":{\"values\":" + v + again + "}"; }
                 default: { string v = Pairs(depth, rng.Next(0, 4), out stored); string again = rng.Next(5) == 0 ? ",\"values\":" + Pairs(depth, rng.Next(0, 3), out _) : ""; stored = "{" + stored + "}"; return "\"kvlistValue\":{\"values\":" + v + again + "}"; }
@@ -258,6 +268,19 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
             return "[" + string.Join(",", json) + "]";
         }
 
+        /// <summary>The same of a log body: the resource's attributes, then each record's own.</summary>
+        public (string Body, List<string> Maps) LogRequest()
+        {
+            string resource = Pairs(0, rng.Next(0, 4), out string shared);
+            var records = new List<string>(); var maps = new List<string>();
+            for (int n = rng.Next(1, 4); n > 0; n--)
+            {
+                records.Add("{\"body\":{\"stringValue\":\"b\"},\"attributes\":" + Pairs(0, rng.Next(0, 6), out string own) + "}");
+                maps.Add("{" + string.Join(",", new[] { shared, own }.Where(static s => s.Length > 0)) + "}");
+            }
+            return ("{\"resourceLogs\":[{\"resource\":{\"attributes\":" + resource + "},\"scopeLogs\":[{\"logRecords\":[" + string.Join(",", records) + "]}]}]}", maps);
+        }
+
         public (string Body, List<string> Maps) Request()
         {
             string resource = Pairs(0, rng.Next(0, 4), out string shared);
@@ -273,7 +296,7 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
 
     // ── Bodies, and the maps they give ──────────────────────────────────────
 
-    private static string Attr(string key, string value) => "{\"key\":\"" + key + "\",\"value\":{\"stringValue\":\"" + value + "\"}}";
+    internal static string Attr(string key, string value) => "{\"key\":\"" + key + "\",\"value\":{\"stringValue\":\"" + value + "\"}}";
 
     private static string Span(string attributes) =>
         "{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"b7ad6b7169203331\",\"name\":\"n\",\"kind\":2," +
@@ -316,7 +339,7 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
     /// A map as text, its pairs in order — <c>{'a':1,'b':[nil,0.5]}</c> — with whatever is left after the last one its header
     /// counts, or the exception it ends in.
     /// </summary>
-    private static string Text(ReadOnlyMemory<byte> map)
+    internal static string Text(ReadOnlyMemory<byte> map)
     {
         if (map.IsEmpty) return "{}";   // a span of no attributes is handed no map
         var text = new StringBuilder();

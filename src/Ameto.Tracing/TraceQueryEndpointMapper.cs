@@ -2123,12 +2123,14 @@ internal static class TraceDetailJson
 
 /// <summary>
 /// One node of the flame graph — the shape the Angular client reads from
-/// <c>GET /api/traces/{id}/flamegraph</c>, plus a <c>truncated</c> flag this type does not carry
-/// (it appears only on a node cut at <see cref="TraceFlamegraphJson.MaxLevels"/>). NO ENDPOINT
+/// <c>GET /api/traces/{id}/flamegraph</c>, plus three flags this type does not carry, each written
+/// only where it is true: <c>truncated</c>, on a node whose subtree was cut (at
+/// <see cref="TraceFlamegraphJson.MaxLevels"/> or at the node budget); <c>orphan</c>, on a span whose
+/// parent was not received; <c>noRoot</c>, on the empty top of a trace with no root span. NO ENDPOINT
 /// SERIALISES IT ANY MORE: the tree is written by <see cref="TraceFlamegraphJson"/> straight from
 /// the span index (issue #91). It stays as the definition of that shape and as the REFERENCE the
-/// writer is held to byte for byte: <c>TraceFlamegraphParityTests</c> serialises the old builder's
-/// tree of these next to the writer's output.
+/// writer is held to byte for byte where no flag is due: <c>TraceFlamegraphParityTests</c> serialises
+/// the old builder's tree of these next to the writer's output.
 /// </summary>
 public sealed class FlamegraphNode
 {

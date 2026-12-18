@@ -5,6 +5,7 @@ using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Ameto.Core;
+using Ameto.Testing;
 
 namespace Ameto.Storage.Tests;
 
@@ -36,10 +37,7 @@ public sealed class StorageEngineShutdownTests : IDisposable
     /// </summary>
     private static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(30);
 
-    public void Dispose()
-    {
-        try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
-    }
+    public void Dispose() => TestDataDirectory.Delete(_root);
 
     private StorageEngine NewEngine(Microsoft.Extensions.Logging.ILogger<StorageEngine>? logger = null) => NewEngine(out _, logger);
 
@@ -383,25 +381,15 @@ public sealed class StorageEngineShutdownTests : IDisposable
 
     /// <summary>
     /// A teardown that fails is the first caller's to hear; a later caller is told only that it has ended. Failed here at
-    /// the await of its <c>CancelAsync</c>, the first one it makes, which no catch takes: a callback on the shutdown token
-    /// keeps that await from completing at once.
+    /// the seam before the tiers are freed: its waits take their own failures (<see cref="ShutdownWaitThatFailsTests"/>).
     /// </summary>
     [Fact]
     public async Task A_second_dispose_returns_when_the_teardown_failed_and_does_not_hear_why()
     {
         var engine = NewEngine();
         await engine.CatalogLoaded;
-        using var suspended = new ManualResetEventSlim();
-        engine.ShutdownTokenForTest.Register(() => suspended.Wait(HangGuard));
-        Task first;
-        OwnerAsync.FirstSuspensionFailsForTest.Value = t =>
-        {
-            if (!t.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)) return false;
-            suspended.Set();
-            return true;
-        };
-        try { first = engine.DisposeAsync().AsTask(); }
-        finally { OwnerAsync.FirstSuspensionFailsForTest.Value = null; }
+        engine._beforeTiersFreed = static () => throw new OutOfMemoryException("test: the teardown");
+        Task first = engine.DisposeAsync().AsTask();
         try
         {
             await Assert.ThrowsAsync<OutOfMemoryException>(() => first.WaitAsync(HangGuard));
