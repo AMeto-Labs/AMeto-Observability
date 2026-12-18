@@ -84,7 +84,7 @@ public sealed class ApiDocsTests
                      "indexCacheBudgetBytes", "indexCacheIdleEvicted", "indexCacheNativeBytes",
                      "indexCacheNativeEvicted", "indexCacheStaleReplaced",
                      "indexBuildPooledBytes",
-                     "ingestBufferPooledBytes", "logsQuarantinedBytes",
+                     "ingestBufferPooledBytes", "logsQuarantinedBytes", "logsOldFormatBytes",
                      // The log ingest path's own: what it gave up on, and the spill backlog on disk.
                      "ingestNotWritten", "ingestNotWrittenCancelled", "logsSpillFilesPending",
                  })

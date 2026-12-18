@@ -1108,7 +1108,18 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             _logger.LogWarning(
                 "Quarantined segments present: {Count} file(s), {Bytes:N0} bytes in {Dir} — " +
                 "unreadable at some earlier start, kept for an operator to inspect or remove.",
-                corrupt.Length, corrupt.Sum(static f => new FileInfo(f).Length), _segDir);
+                corrupt.Length, BytesStillOnDisk(corrupt), _segDir);
+        // Files of an older format, set aside by an earlier start's catalog scan, wait here for
+        // retention (DeleteExpiredOldFormatFiles). Said once per start too, at Information: nothing
+        // is wrong with them and nothing is asked of the operator, but they hold disk that no
+        // catalog figure counts, and this line is the answer to where it went.
+        var old = Directory.GetFiles(_segDir, "*.seg" + OldFormatMark);
+        if (old.Length > 0)
+            _logger.LogInformation(
+                "Segments of an older format present: {Count} file(s), {Bytes:N0} bytes in {Dir} — not read by this " +
+                "build, set aside as .seg.old at an earlier start, and removed by retention when the period of " +
+                "each file's own events has passed.",
+                old.Length, BytesStillOnDisk(old), _segDir);
         // Two seams, one hold: #97's constructor parameter for a test that builds the engine itself,
         // and #95's AsyncLocal for one that gets it from the container (the host's DI).
         //
@@ -1594,6 +1605,23 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                 count, path);
         }
         catch (Exception) { /* the line is lost; the loop is not */ }
+    }
+
+    /// <summary>
+    /// The bytes of the files a listing named, for a line of the log. One that has gone since the
+    /// listing — an operator removing set-aside files while the server starts — counts as none: the
+    /// sum used to ask each file's length unguarded, and a file gone in between was a
+    /// FileNotFoundException out of the constructor, a server that did not start over a log line.
+    /// </summary>
+    internal static long BytesStillOnDisk(string[] files)
+    {
+        long total = 0;
+        foreach (var file in files)
+        {
+            try { total += new FileInfo(file).Length; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* gone, or not to be looked at */ }
+        }
+        return total;
     }
 
     /// <summary>

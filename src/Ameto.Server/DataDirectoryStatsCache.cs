@@ -24,7 +24,10 @@ namespace Ameto.Server;
 /// for an operator to inspect or remove. That is permanent storage an operator has to act on, and
 /// StorageEngine warns about it at every start precisely so disk usage does not silently disagree
 /// with retention — so it is counted, from a top-level, pattern-filtered enumeration of
-/// <c>segments</c> that usually matches nothing (see <see cref="Snapshot.QuarantinedSegmentBytes"/>).</para>
+/// <c>segments</c> that usually matches nothing (see <see cref="Snapshot.QuarantinedSegmentBytes"/>).
+/// The other is a segment of an OLDER FORMAT, <c>*.seg.old</c>: set aside unread at the first start
+/// after an upgrade and removed by retention when its own period has passed — storage that goes by
+/// itself, and until then is on the disk (<see cref="Snapshot.OldFormatSegmentBytes"/>).</para>
 ///
 /// <para>What is knowingly left out: transient <c>*.seg.tmp</c> and <c>*.mergemanifest</c> files in
 /// <c>segments</c>, which exist only during a flush, merge or replication transfer and are not
@@ -54,6 +57,11 @@ public sealed class DataDirectoryStatsCache
         /// storage, and not in any other figure here.
         /// </summary>
         public long QuarantinedSegmentBytes;
+        /// <summary>
+        /// <c>segments/*.seg.old</c>: segments of an older format, which this build does not read and
+        /// the catalog does not list. Logs storage, and not in any other figure here.
+        /// </summary>
+        public long OldFormatSegmentBytes;
         public int  MetricsSegments;
         public int  TracesSegments;
         /// <summary>The data root this snapshot describes.</summary>
@@ -170,7 +178,8 @@ public sealed class DataDirectoryStatsCache
                 {
                     // Live segments: from the catalog. Quarantined ones: here, because nothing
                     // else lists them and they stay on disk until an operator acts.
-                    s.QuarantinedSegmentBytes = QuarantinedBytes(d);
+                    s.QuarantinedSegmentBytes = BytesOf(d, "*.seg.corrupt");
+                    s.OldFormatSegmentBytes   = BytesOf(d, "*.seg.old");
                     continue;
                 }
 
@@ -205,12 +214,12 @@ public sealed class DataDirectoryStatsCache
     /// around them cost a name comparison each and no <see cref="FileInfo"/>; there is usually
     /// nothing to match.
     /// </summary>
-    private static long QuarantinedBytes(DirectoryInfo segments)
+    private static long BytesOf(DirectoryInfo segments, string pattern)
     {
         try
         {
             long total = 0;
-            foreach (var f in segments.EnumerateFiles("*.seg.corrupt", SearchOption.TopDirectoryOnly))
+            foreach (var f in segments.EnumerateFiles(pattern, SearchOption.TopDirectoryOnly))
                 total += Length(f);
             return total;
         }

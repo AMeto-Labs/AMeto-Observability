@@ -235,7 +235,17 @@ public sealed partial class StorageEngine
     /// </summary>
     internal Action<string>? _whileScanHoldsSegmentOpen;
 
-    /// <summary>Test seam: runs as the boot scan moves a torn segment aside; throwing from it is a move that failed (the file held by another process). Null in production.</summary>
+    /// <summary>
+    /// Deletes a file of an older format for retention: File.Delete, except in a test that swaps in
+    /// the refusal a holder or a permission gives, which no test can stage alike on every platform.
+    /// Costs production one field read.
+    /// </summary>
+    internal Action<string> _deleteOldFormatFile = File.Delete;
+
+    /// <summary>Whether this process has said that such a file could not be removed (0 or 1; see <see cref="DeleteExpiredOldFormatFiles"/>).</summary>
+    private int _oldFormatDeleteFailureSaid;
+
+    /// <summary>Test seam: runs as the boot scan moves a torn segment, or one of an older format, aside; throwing from it is a move that failed (the file held by another process). Null in production.</summary>
     internal Action<string>? _beforeQuarantineMoveForTest;
 
     /// <summary>
@@ -605,6 +615,91 @@ public sealed partial class StorageEngine
             _logger.LogInformation("Retention: deleted segment {Id} (expires {Max})", seg.Id, seg.MaxTimestamp);
         }
 
-        return new RetentionRunResult(expired.Count, expired.Sum(s => s.CompressedBytes), 0, 0, now);
+        // And the files no catalog names: those of an older format, set aside at a start.
+        var (oldFiles, oldBytes) = DeleteExpiredOldFormatFiles(policy, now);
+
+        return new RetentionRunResult(expired.Count + oldFiles, expired.Sum(s => s.CompressedBytes) + oldBytes, 0, 0, now);
+    }
+
+    /// <summary>
+    /// Removes the files of an older format (<c>.seg.old</c>: set aside, unread, by the catalog scan
+    /// of a start after an upgrade) whose time has come — the time each would have expired at had it
+    /// been served: by the newest timestamp and the lowest level its header names, the rule of
+    /// <see cref="SegmentInfo.IsExpired"/>. So an upgrade neither frees the disk at once, which a
+    /// return to the build before could not undo, nor holds it for good.
+    ///
+    /// <para>A file whose header cannot be read just now, or does not begin as a segment does, goes
+    /// by its last write and the longest period of the policy: late rather than early. One that
+    /// cannot be deleted — held open, or by its permissions — is met again by every pass; the first
+    /// pass of a process that meets any says so in one Warning, the rest at Debug.</para>
+    /// </summary>
+    private (int Files, long Bytes) DeleteExpiredOldFormatFiles(RetentionPolicy policy, DateTimeOffset now)
+    {
+        int        files = 0, stuck = 0;
+        long       bytes = 0;
+        Exception? why   = null;
+        try
+        {
+            foreach (var path in Directory.EnumerateFiles(_segDir, "*.seg" + OldFormatMark))
+            {
+                try
+                {
+                    long     newest;
+                    TimeSpan period;
+                    if (SegmentReader.TryReadExpiryOfHeader(path, out long maxTicks, out var minLevel))
+                    {
+                        newest = maxTicks;
+                        period = policy.GetTtl(minLevel);
+                    }
+                    else
+                    {
+                        newest = File.GetLastWriteTimeUtc(path).Ticks;
+                        period = LongestPeriod(policy);
+                    }
+                    if (now.UtcTicks - newest <= period.Ticks) continue;
+
+                    long length = new FileInfo(path).Length;
+                    _deleteOldFormatFile(path);
+                    files++;
+                    bytes += length;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Past its period, and still here.
+                    stuck++;
+                    why ??= ex;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Retention: {Dir} could not be listed for old-format segment files", _segDir);
+        }
+
+        if (files > 0)
+            _logger.LogInformation(
+                "Retention: deleted {Count} segment file(s) of an older format ({Bytes:N0} bytes), whose own period had passed",
+                files, bytes);
+        if (stuck > 0)
+        {
+            // A file a scanner holds goes at the next pass; one whose permissions refuse the delete
+            // never does, and held its disk with a Debug line an hour for good. Said once a process,
+            // with the first reason: every pass meets the same files.
+            bool first = Interlocked.Exchange(ref _oldFormatDeleteFailureSaid, 1) == 0;
+            _logger.Log(first ? Microsoft.Extensions.Logging.LogLevel.Warning : Microsoft.Extensions.Logging.LogLevel.Debug, why,
+                "Retention: {Count} segment file(s) of an older format in {Dir} are past their period and could not be " +
+                "removed; every retention pass tries again. If this is said at every start, remove the *.seg.old files " +
+                "that are left, or let the server delete them",
+                stuck, _segDir);
+        }
+        return (files, bytes);
+
+        static TimeSpan LongestPeriod(RetentionPolicy policy)
+        {
+            var longest = TimeSpan.Zero;
+            for (var level = Ameto.Core.LogLevel.Verbose; level <= Ameto.Core.LogLevel.Fatal; level++)
+                if (policy.GetTtl(level) > longest) longest = policy.GetTtl(level);
+            return longest;
+        }
     }
 }

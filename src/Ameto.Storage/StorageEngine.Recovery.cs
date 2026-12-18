@@ -20,10 +20,18 @@ public sealed partial class StorageEngine
     /// </summary>
     private void InitNextSegmentIdFromFileNames()
     {
-        foreach (var file in Directory.EnumerateFiles(_segDir, "*.seg"))
+        // And the files of an older format a start set aside (*.seg.old): their ids stay taken. A
+        // return to the build that wrote them renames them back, beside whatever this build wrote
+        // meanwhile, and the catalog knows a segment by its node and id: two files of one id are
+        // one entry there, and the other's events are served by nobody. Left out, their ids were
+        // held only by the write-ahead log's name, and a start with no log left to name them
+        // handed them out again.
+        foreach (var file in Directory.EnumerateFiles(_segDir, "*.seg").Concat(Directory.EnumerateFiles(_segDir, "*.seg" + OldFormatMark)))
         {
             // {nodeId}-{segId}-{minTs}-{maxTs}.seg, or {nodeId}-{segId}.seg for a replica
-            var parts = Path.GetFileNameWithoutExtension(file).Split('-');
+            string name = Path.GetFileName(file);
+            if (name.EndsWith(OldFormatMark, StringComparison.Ordinal)) name = name[..^OldFormatMark.Length];
+            var parts = Path.GetFileNameWithoutExtension(name).Split('-');
             // An id near the end of the id space is no file this store wrote, and would wrap the floor
             // (see ReserveWalBlock): the catalog scan decides what the file is; the allocator ignores it.
             if (parts.Length >= 2 && ulong.TryParse(parts[1], out var segId) && IsUsableBlockId(segId))
@@ -96,10 +104,12 @@ public sealed partial class StorageEngine
             _catalogScansRunning++;
             _deletedDuringCatalogScan ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
+        // The files of an older format this scan meets (see its catch): said once, when it ends.
+        var oldFormat = new OldFormatTally();
         try
         {
             _beforeCatalogScanForTest?.Invoke();
-            LoadSegmentCatalogCore(_shutdown);
+            LoadSegmentCatalogCore(_shutdown, ref oldFormat);
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
         {
@@ -119,6 +129,11 @@ public sealed partial class StorageEngine
         }
         finally
         {
+            // Whatever ended the scan — its end, a stop, a failure: what it renamed is renamed, and is
+            // said. Guarded like the line above: a throw from here would replace what ended the scan.
+            try { SayOldFormatSetAside(in oldFormat); }
+            catch (Exception) { /* the line is lost; what ended the scan is not */ }
+
             // Recording stops with the last scan, and what it recorded goes with it.
             lock (_scanDeleteGate)
             {
@@ -147,7 +162,7 @@ public sealed partial class StorageEngine
     /// whose host believed storage was down, and beside the scan of a new engine opened on the same
     /// directory.</para>
     /// </summary>
-    private void LoadSegmentCatalogCore(CancellationToken stop)
+    private void LoadSegmentCatalogCore(CancellationToken stop, ref OldFormatTally oldFormat)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -323,6 +338,25 @@ public sealed partial class StorageEngine
                     continue;
                 }
 
+                // AN OLDER FORMAT IS NOT TORN BYTES EITHER. The file is whole, and this build reads
+                // none of it by decision: logs written before the format changed are not migrated. Set
+                // aside under a name of its own, .seg.old, and counted, to be said ONCE when the scan
+                // ends: an upgraded store holds hundreds of them, and the branch below gave each an
+                // Error calling it unreadable and a name, .seg.corrupt, that nothing ever removes.
+                // Retention removes a .seg.old when the period of the file's own events has passed
+                // (DeleteExpiredOldFormatFiles), and until then the build that wrote it reads it again
+                // once it is renamed back. The store is not Degraded: nothing that should be served
+                // is missing. Recorded as REJECTED like a torn file, and before the rename, for the
+                // reason given below: events of it that a spill file or a WAL still holds are written
+                // again by the despill, in the format this build reads.
+                if (SegmentReader.RefusedAsOlderFormat(ex, out ushort oldVersion))
+                {
+                    if (TryParseLocalSegmentId(file, out ulong old))
+                        lock (_bootQuarantined) _bootQuarantined.Add(old);
+                    SetAsideOldFormat(file, oldVersion, ref oldFormat);
+                    continue;
+                }
+
                 // NOT ABOUT THE BYTES: LEFT WHERE IT IS (#119 review — #108's rule for metrics and
                 // traces). This branch set aside whatever the open threw: a segment an antivirus or
                 // a backup agent held for a moment, one on a share that blinked, one a process out
@@ -373,6 +407,72 @@ public sealed partial class StorageEngine
             }
         }
         _logger.LogInformation("Loaded {Count} segments from {Dir} in {Ms} ms", _segments.Count, _segDir, sw.ElapsedMilliseconds);
+    }
+
+    /// <summary>
+    /// What a file of an older format is renamed with: <c>{name}.seg.old</c>. Not <c>*.seg</c>, so
+    /// the scan, the merge planner and retention's walk of the catalog do not meet it again; and not
+    /// <c>.seg.corrupt</c>, which means bytes an operator has to judge and which nothing removes.
+    /// </summary>
+    internal const string OldFormatMark = ".old";
+
+    /// <summary>The files of an older format one catalog scan met: those it set aside, those it could not, their bytes and their versions.</summary>
+    private struct OldFormatTally
+    {
+        public int        SetAside, Kept;
+        public long       Bytes;
+        public ushort     Lowest, Highest;
+        public Exception? WhyKept;
+    }
+
+    /// <summary>
+    /// One line for all the files of an older format a scan met, and a Warning: nothing is wrong with
+    /// them, but an operator who upgraded must be told once that the logs of before are not served,
+    /// where they are and what will happen to them. Said by whatever ends the scan (see
+    /// <see cref="LoadSegmentCatalog"/>): a scan that shutdown stopped has renamed what it has renamed.
+    /// </summary>
+    private void SayOldFormatSetAside(in OldFormatTally met)
+    {
+        if (met.SetAside + met.Kept == 0) return;
+        _logger.Log(
+            Microsoft.Extensions.Logging.LogLevel.Warning, met.WhyKept,
+            "{Count} log segment file(s) in {Dir} were written in an older segment format (v{Lowest} to v{Highest}) " +
+            "than this build reads (v{Supported}): their events are not served — logs written before the format " +
+            "changed are not migrated. {SetAside} file(s), {Bytes:N0} bytes, are set aside as .seg.old: retention " +
+            "removes each when the period of its own events has passed, as it would have, and until then the " +
+            "build that wrote them reads them again once they are renamed back to .seg. {Kept} could not be " +
+            "renamed and stay under their names, unread: the next start sets them aside.",
+            met.SetAside + met.Kept, _segDir, met.Lowest, met.Highest,
+            SegmentReader.SupportedVersion, met.SetAside, met.Bytes, met.Kept);
+    }
+
+    /// <summary>
+    /// Renames one file of an older format aside and counts it. One that cannot be renamed — held by
+    /// another process — stays under its name, out of the catalog, and the next start meets it again.
+    /// The one exception is a level of a block still to be despilled: the despill writes that level
+    /// again under the same name, and removes the file in its way as it does a torn one's.
+    /// </summary>
+    private void SetAsideOldFormat(string file, ushort version, ref OldFormatTally tally)
+    {
+        if (tally.SetAside + tally.Kept == 0) tally.Lowest = tally.Highest = version;
+        else
+        {
+            if (version < tally.Lowest)  tally.Lowest  = version;
+            if (version > tally.Highest) tally.Highest = version;
+        }
+        try
+        {
+            long length = new FileInfo(file).Length;
+            _beforeQuarantineMoveForTest?.Invoke(file);
+            File.Move(file, file + OldFormatMark, overwrite: true);
+            tally.SetAside++;
+            tally.Bytes += length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            tally.Kept++;
+            tally.WhyKept ??= ex;
+        }
     }
 
     /// <summary>

@@ -470,6 +470,7 @@ Server health snapshot.
 
   "logsStorageBytes": 134217728,
   "logsQuarantinedBytes": 0,
+  "logsOldFormatBytes": 0,
 
   "logsAvailability": "available",
   "metricsAvailability": "available",

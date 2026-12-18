@@ -762,17 +762,19 @@ public sealed partial class StorageEngine
     }
 
     /// <summary>
-    /// This node's segment ids whose file the boot catalog scan set aside as torn (<c>.seg.corrupt</c>).
-    /// Written by the scan, read once it has completed (<see cref="_catalogLoad"/>). Under its own lock.
+    /// This node's segment ids whose file the boot catalog scan REJECTED: set aside as torn
+    /// (<c>.seg.corrupt</c>) or as written in an older format (<c>.seg.old</c>), whether or not the
+    /// rename worked. Written by the scan, read once it has completed (<see cref="_catalogLoad"/>).
+    /// Under its own lock.
     /// </summary>
     private readonly HashSet<ulong> _bootQuarantined = [];
 
     /// <summary>
     /// The levels of a block an earlier run published that the despill keeps — the ones the boot
     /// scan ACCEPTED. The mask is taken before the scan has run (see <see cref="DiscoverSpillFiles"/>),
-    /// and the scan may find one of those files torn and set it aside: kept in the mask, that level
-    /// was skipped, and its events were left in a <c>.seg.corrupt</c> file, served by nobody. Called
-    /// once the scan has completed.
+    /// and the scan may find one of those files torn, or of a format this build does not read, and set
+    /// it aside: kept in the mask, that level was skipped, and its events were left in a file served by
+    /// nobody. Called once the scan has completed.
     /// </summary>
     private byte LevelsTheScanKept(ulong segId, byte published)
     {

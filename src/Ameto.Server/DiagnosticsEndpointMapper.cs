@@ -70,7 +70,8 @@ public static class DiagnosticsEndpointMapper
             var  dir          = DirCache.Get(dataRoot);
             // Quarantined segments are logs storage the catalog no longer lists; they stay on disk
             // until an operator removes them, so leaving them out would put the total under `du`.
-            long logsBytes    = logsSegmentBytes + dir.WalBytes + dir.QuarantinedSegmentBytes;
+            // So are the segments of an older format, until retention removes them.
+            long logsBytes    = logsSegmentBytes + dir.WalBytes + dir.QuarantinedSegmentBytes + dir.OldFormatSegmentBytes;
             long metricsBytes = dir.MetricsBytes;
             long tracesBytes  = dir.TracesBytes;
             long dbBytes      = dir.DatabaseBytes;
@@ -184,6 +185,9 @@ public static class DiagnosticsEndpointMapper
                 // Already inside logsStorageBytes; broken out because it is the one part of it
                 // that retention will never free — an operator has to inspect or remove it.
                 logsQuarantinedBytes = dir.QuarantinedSegmentBytes,
+                // Inside logsStorageBytes too: logs written before an upgrade changed the segment
+                // format, not read by this build; retention frees it as each file's period passes.
+                logsOldFormatBytes   = dir.OldFormatSegmentBytes,
 
                 // Segment counts per signal. Logs come from the engine rather than the
                 // directory walk so this figure and the one on the Stats page cannot

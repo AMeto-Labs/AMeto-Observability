@@ -133,6 +133,14 @@ public sealed partial class StorageEngine
     private void RecoverInterruptedMerge(string manifest)
     {
         string output = manifest[..^".mergemanifest".Length];
+
+        // A MERGE OF THE BUILD BEFORE, whose output a start has set aside as .seg.old (see the Older
+        // case below): the manifest waits with it, for that build. Not pinned and not read. It goes
+        // when its output does — only a .seg.old the file system says is GONE lets the sweep on, to
+        // find the output absent and delete the manifest; one it could not look at leaves the
+        // manifest for a later sweep, like any look that failed.
+        if (Look(output) == Presence.Gone && Look(output + OldFormatMark) != Presence.Gone) return;
+
         _undecidedMergeOutputs.TryAdd(output, SpanOfMergeOutputName(output));
 
         // A verdict not to serve the output holds. The manifest RecoverTornMerge emptied when it could
@@ -163,6 +171,26 @@ public sealed partial class StorageEngine
                 return;
             case MergeOutputState.Unknown:
                 DeferMergeVerdict(manifest, output, unreadable!, newer: false);
+                return;
+            case MergeOutputState.Older:
+                // A MERGE OF THE BUILD BEFORE — the upgrade's case: a manifest stays behind a merge
+                // whenever a source could not be unlinked at once, not only after a crash. Its output
+                // is in a format this build does not read, so nothing of the merge is served here, by
+                // the output or by a source, and nothing here can judge the output whole. All of it is
+                // left exactly as it is, the manifest included: the catalog scan sets the files aside
+                // as .seg.old, and a return to the build that wrote them, with the files renamed back,
+                // meets this manifest and finishes the merge as it would have. Called torn — which is
+                // what the refusal's type says — the output went to .seg.corrupt, which a rollback
+                // does not bring back and retention never removes, and the manifest was deleted:
+                // renamed back by hand, the output was then served beside the sources still on disk.
+                // No pin: nothing in its span is this build's to merge.
+                LetGoOfMergeOutput(output);
+                if (FirstMergeOutputWarning("older", output))
+                    _logger.LogInformation(
+                        "Merge recovery: the output {File} of a merge the earlier release left unfinished is in an " +
+                        "older segment format, which this build does not read — the merge is left as it is, manifest " +
+                        "included, for that release; the manifest goes when the output does",
+                        Path.GetFileName(output));
                 return;
             case MergeOutputState.Newer:
                 // A file in a format this release cannot read (#119): written by a newer release and met
@@ -379,7 +407,7 @@ public sealed partial class StorageEngine
     }
 
     /// <summary>What a sweep finds at a manifest's output name (<see cref="ReadMergeOutput"/>).</summary>
-    private enum MergeOutputState : byte { Absent, Whole, Torn, Unknown, Newer }
+    private enum MergeOutputState : byte { Absent, Whole, Torn, Unknown, Newer, Older }
 
     /// <summary>
     /// Whether a manifest's merge committed (see <see cref="RecoverInterruptedMerges"/>): its output
@@ -404,6 +432,11 @@ public sealed partial class StorageEngine
     /// pushed past the newest. It went down the same "taken as committed" road.
     /// <see cref="RecoverInterruptedMerge"/> rolls such a merge back while every source is on disk,
     /// and otherwise keeps the output waiting for a release that reads it.</para>
+    ///
+    /// <para>One in a segment format OLDER than this build reads is
+    /// <see cref="MergeOutputState.Older"/>: a merge the release before the upgrade had not
+    /// finished. Its refusal is of the type torn bytes give, and it was called torn.
+    /// <see cref="RecoverInterruptedMerge"/> leaves such a merge as it is, manifest included.</para>
     /// </summary>
     private MergeOutputState ReadMergeOutput(string output, out SegmentInfo? proved, out Exception? unreadable)
     {
@@ -429,6 +462,13 @@ public sealed partial class StorageEngine
         {
             proved = _proveMergeOutput(output);
             return MergeOutputState.Whole;
+        }
+        catch (Exception ex) when (SegmentReader.RefusedAsOlderFormat(ex, out _))
+        {
+            // Before the arm below, which this refusal's type would take: whole or not, it is not
+            // this build's to say (see RecoverInterruptedMerge).
+            unreadable = ex;
+            return MergeOutputState.Older;
         }
         catch (Exception ex) when (FileBounds.DescribesContent(ex))
         {
@@ -595,6 +635,7 @@ public sealed partial class StorageEngine
         _mergeOutputWarnings.TryRemove("wait|" + output, out _);
         _mergeOutputWarnings.TryRemove("torn|" + output, out _);
         _mergeOutputWarnings.TryRemove("foreign|" + output, out _);
+        _mergeOutputWarnings.TryRemove("older|" + output, out _);
     }
 
     /// <summary>

@@ -207,6 +207,69 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     }
 
     /// <summary>
+    /// THE UPGRADE'S CASE. The level the earlier run published is of an OLDER FORMAT: the run that
+    /// died was the build before, and this one does not read its segments. The boot scan sets such a
+    /// file aside as <c>.seg.old</c>, and it is a rejected level like a torn one — whether the rename
+    /// worked or not — so the despill writes it again from the spill file, in the format this build
+    /// reads. Taken as a level the scan kept, its 100 events were in no segment anyone serves, and the
+    /// spill file that held them was deleted.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_level_of_an_older_format_is_written_again_by_the_despill(bool renamed)
+    {
+        var opts = Options();
+        var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+        using (var header = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+        {
+            header.Seek(4, SeekOrigin.Begin);   // header bytes 4-5: the format version
+            header.Write([7, 0]);
+        }
+
+        var scan = new TaskCompletionSource();
+        StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+        StorageEngine run2;
+        try { run2 = Engine(opts); }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+        run2._flushRetryDelay = TimeSpan.FromMilliseconds(50);
+        if (!renamed)
+            run2._beforeQuarantineMoveForTest = _ => throw new IOException("test: the old level is held by another process");
+        try
+        {
+            scan.SetResult();
+            await run2.CatalogLoaded;
+            Assert.Equal(renamed, File.Exists(infoLevel + ".old"));
+            Assert.False(File.Exists(infoLevel + ".corrupt"), "an old-format level was quarantined as torn");
+
+            WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+            AssertEveryEventOnce(run2, 150);
+
+            // The level is there again under the name it had, in this build's format. Where the old
+            // file was set aside it is still there beside it, with the same events, for the build
+            // that wrote it. Where it could not be, it was in the way of the level being written,
+            // and the despill removed it as it removes any file in the way of one: its first attempt
+            // fails on the name, and the retry clears the block's unpublished levels first.
+            Assert.Equal(SegmentReader.SupportedVersion, FormatVersionOf(infoLevel));
+            Assert.Equal(renamed, File.Exists(infoLevel + ".old"));
+        }
+        finally
+        {
+            scan.TrySetResult();
+            await run2.DisposeAsync();
+        }
+    }
+
+    /// <summary>The format version a segment file's header names (bytes 4-5), read past whoever has the file open.</summary>
+    private static ushort FormatVersionOf(string segment)
+    {
+        using var fs = new FileStream(segment, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        Span<byte> head = stackalloc byte[6];
+        fs.ReadExactly(head);
+        return System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
+    }
+
+    /// <summary>
     /// R4-2, the replay. A WAL whose flush a crash cut short — one level moved into place — has the
     /// same race: the replay runs in the constructor while the boot scan runs in the background, and
     /// it skipped every level whose file was there. A torn one, which the scan then set aside, was

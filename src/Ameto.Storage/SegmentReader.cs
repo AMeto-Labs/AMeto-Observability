@@ -156,6 +156,48 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
+    /// Whether <paramref name="refusal"/> is this reader refusing a file for its FORMAT — an older
+    /// one than this build reads — and which. The one place that knows how the refusal carries it.
+    /// </summary>
+    internal static bool RefusedAsOlderFormat(Exception refusal, out ushort version)
+    {
+        if (refusal is InvalidDataException { InnerException: OlderSegmentFormat older })
+        {
+            version = older.Version;
+            return true;
+        }
+        version = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// When a segment file this build does not read would have expired: the newest timestamp and the
+    /// lowest level its header names, the two a served segment expires by
+    /// (<see cref="SegmentInfo.IsExpired"/>). Read off the header alone, whose first 39 bytes hold
+    /// the same fields at the same offsets in every format since v4 — which is why the open reads
+    /// them before it looks at the version. False for a file that is not there, cannot be read now,
+    /// or does not begin as a segment does.
+    /// </summary>
+    internal static bool TryReadExpiryOfHeader(string filePath, out long maxTimestampTicks, out Ameto.Core.LogLevel minLevel)
+    {
+        maxTimestampTicks = 0;
+        minLevel          = default;
+        Span<byte> header = stackalloc byte[HeaderSize];
+        try
+        {
+            using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (RandomAccess.Read(handle, header, 0) != HeaderSize) return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(header) != MagicHeader
+            || header[38] > (byte)Ameto.Core.LogLevel.Fatal) return false;
+        maxTimestampTicks = BinaryPrimitives.ReadInt64LittleEndian(header[26..]);
+        minLevel          = (Ameto.Core.LogLevel)header[38];
+        return true;
+    }
+
+    /// <summary>
     /// A file too short to hold even a footer is not a segment in any version this reader
     /// knows -- it is the torn write a power cut leaves behind. Named as corruption
     /// (InvalidDataException) so callers that quarantine on it can tell bytes from
@@ -231,10 +273,16 @@ public sealed partial class SegmentReader : ISegmentReader
         // higher version, the contract the metric and span readers already hold to.
         if (version > MaxSupportedVersion)
             throw new NewerSegmentFormatException(filePath, version);
+        // Nor is the PAST: a file written before the format changed is whole, and this build reads none
+        // of it by decision — old logs are not migrated. Refused as content, which is what every caller
+        // that cannot read a file has to hear (an import refuses it, merge recovery does not take it
+        // for a whole output), and the refusal carries the version (RefusedAsOlderFormat): the catalog
+        // scan gives such a file a name of its own, .seg.old, where torn bytes go to .seg.corrupt.
         if (version < SupportedVersion)
             throw new InvalidDataException(
                 $"Segment {filePath} is of version {version}, older than the only one this build reads ({SupportedVersion}): " +
-                "it was written before the log store's format changed, and is not read");
+                "it was written before the log store's format changed, and is not read",
+                new OlderSegmentFormat(version));
         if (footerMagic != MagicFooter)
             throw new InvalidDataException($"Segment footer magic mismatch in {filePath}");
         PackedHard = (ReadByteAt(39) & SegmentWriter.FlagHighCompression) != 0;
@@ -1353,6 +1401,21 @@ public readonly struct PooledSection : IDisposable
 internal sealed class NewerSegmentFormatException(string filePath, ushort version)
     : NotSupportedException(
         $"{filePath} is segment format v{version}, newer than this build reads (v{SegmentReader.MaxSupportedVersion} at most)")
+{
+    /// <summary>The format version the file's header declares.</summary>
+    public ushort Version { get; } = version;
+}
+
+/// <summary>
+/// What the reader's refusal of a <c>.seg</c> in an OLDER format carries, as its inner exception.
+/// The refusal itself is an <see cref="InvalidDataException"/> and has to stay one — a sealed type,
+/// on which every classifier of read failures here decides "this file cannot be read for what is in
+/// it", and that is true of this file: nothing may take it for a segment it can serve. What is not
+/// true of it is the rest of what that verdict used to mean at a start — torn bytes, an Error, a
+/// name nothing ever removes — and the catalog scan tells the two apart by this. Asked for through
+/// <see cref="SegmentReader.RefusedAsOlderFormat"/>; never thrown by itself and never caught.
+/// </summary>
+internal sealed class OlderSegmentFormat(ushort version) : Exception($"segment format v{version}")
 {
     /// <summary>The format version the file's header declares.</summary>
     public ushort Version { get; } = version;

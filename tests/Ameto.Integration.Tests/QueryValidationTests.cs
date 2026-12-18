@@ -233,6 +233,8 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
                      "indexCacheStaleReplaced",
                      // Inside logsStorageBytes, and the one part of it retention will never free.
                      "logsQuarantinedBytes",
+                     // Inside it too: logs of an older segment format, which retention frees by itself.
+                     "logsOldFormatBytes",
                  })
         {
             Assert.True(json.TryGetProperty(field, out var value), $"missing '{field}'");

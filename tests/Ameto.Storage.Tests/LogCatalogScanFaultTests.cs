@@ -377,6 +377,12 @@ public sealed class LogCatalogScanFaultTests : IDisposable
         var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(segs[0]));
         Assert.Contains($"version {version}", refused.Message);
         Assert.Contains("older", refused.Message);
+        // Content to every classifier — nothing takes the file for one it can serve — and the
+        // refusal says which version, for the catalog scan to give the file a name of its own
+        // (OldFormatSegmentsAtUpgradeTests).
+        Assert.True(FileBounds.DescribesContent(refused));
+        Assert.True(SegmentReader.RefusedAsOlderFormat(refused, out ushort named));
+        Assert.Equal(version, named);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────────────────────
