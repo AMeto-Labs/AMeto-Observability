@@ -123,7 +123,6 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
     [InlineData("P['0a'] = 'v'",             true)]
     [InlineData("Q.Items[0].Name = 'v'",     true)]
     [InlineData("Items[%].Sku = 'v'",        true)]
-    [InlineData("P['0'] = 'v' and R = 'w'",  true)]
     public void A_path_that_may_reach_a_list_through_a_digit_key_gives_no_hint_to_the_index(string filter, bool hinted)
     {
         var compiled = CompiledFilter.Compile(filter);
@@ -137,6 +136,62 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
     [InlineData("startsWith(P.1, 'abc')")]
     public void A_substring_on_such_a_path_keeps_its_trigram_hint(string filter) =>
         Assert.Single(CompiledFilter.Compile(filter).GetTrigramHints());
+
+    /// <summary>
+    /// Beside such a path, another condition keeps its own hint, and only that one: the filter's rows are narrowed by
+    /// <c>R</c>, and nothing is asked of a bucket for <c>P['0']</c>.
+    /// </summary>
+    [Fact]
+    public void Beside_such_a_path_another_condition_keeps_its_own_hint_and_no_other()
+    {
+        var compiled = CompiledFilter.Compile("P['0'] = 'v' and R = 'w'");
+        var (property, value) = Assert.Single(compiled.GetInvertedHints());
+        Assert.Equal(("R", "w"), (property, value as string));
+        Assert.True(compiled.TryGetIndexHint(out string bloomProperty, out object? bloomValue));
+        Assert.Equal(("R", "w"), (bloomProperty, bloomValue as string));
+    }
+
+    /// <summary>
+    /// A substring on such a path is answered from the trigram index, which holds a list's elements and a map's values
+    /// as text under no bucket: put to the flushed segment, each filter gives the rows the evaluator matches, a list's
+    /// and a map's alike.
+    /// </summary>
+    [Theory]
+    [InlineData("contains(P['0'], 'bcd')",          new[] { "list" })]
+    [InlineData("contains(P.0, 'yzz')",             new[] { "map" })]
+    [InlineData("startsWith(P['0'], 'abc')",        new[] { "list" })]
+    [InlineData("P['0'] like 'abc%'",               new[] { "list" })]
+    [InlineData("contains(P['1'], 'qrs')",          new[] { "list", "map" })]
+    [InlineData("contains(Q.Items.0.Name, 'nop')",  new[] { "named", "namedmap" })]
+    [InlineData("contains(P['0'], 'none of them')", new string[0])]
+    public async Task A_substring_on_an_element_read_through_a_digit_key_is_returned_from_the_segment(string filter, string[] owed)
+    {
+        (string Row, string Property, object Value)[] rows =
+        [
+            ("list",     "P", new List<object?> { "abcdef", "pqrst" }),
+            ("map",      "P", new Dictionary<string, object?> { ["0"] = "xyzzy", ["1"] = "qrstu" }),
+            ("text",     "P", "abcdef"),
+            ("named",    "Q", new Dictionary<string, object?> { ["Items"] = new List<object?> { new Dictionary<string, object?> { ["Name"] = "lmnop" } } }),
+            ("namedmap", "Q", new Dictionary<string, object?> { ["Items"] = new Dictionary<string, object?> { ["0"] = new Dictionary<string, object?> { ["Name"] = "nopqr" } } }),
+        ];
+        var (engine, query) = Store("text");
+        for (int i = 0; i < rows.Length; i++) Write(engine, i, rows[i].Row, rows[i].Property, rows[i].Value);
+
+        // The premise: the filter asks the trigram index, and the evaluator says which rows hold the text.
+        var compiled = CompiledFilter.Compile(filter);
+        Assert.Single(compiled.GetTrigramHints());
+        var hot = await QuerySegmentFixtures.RunAsync(query, null, int.MaxValue, forward: true);
+        Assert.Equal(owed, hot.Where(compiled.Matches).Select(RowOf));
+
+        await engine.FlushHotTierAsync();
+        AssertOneGroupOf(engine, rows.Length);
+
+        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
+        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
+        Assert.Equal(owed, await RowsAsync(query, filter));
+        Assert.Equal(owed, await RowsAsync(cached, filter));
+        Assert.Equal(owed, await RowsAsync(cached, filter));     // from the cache's memo
+    }
 
     /// <summary>
     /// Random trees under one name — lists, maps with keys of digits and of letters, text — and random paths through

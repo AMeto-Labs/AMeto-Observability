@@ -205,9 +205,10 @@ has(Items[%].Discount)
 > such as the OTLP attribute `http.request.method`, counts a level per dot when
 > written bare (it may also name a nested map of that shape) and is one level in
 > brackets: `['http.request.method']`.
-> A key of digits, as in `Items.0` or `Items['0']`, reads a list's element by its position as
-> `Items[0]` does and a map's value by its key; a condition on such a path reads the group whole,
-> list or map: the same result, more slowly. For a list, write `Items[0]`.
+> A key that reads as a whole number, as in `Items.0` or `Items['0']` (and `' 0'`, `'+1'` or `'-1'`), reads a
+> list as `Items[0]` does, by position, and a map by its key. On such a path `=` and `in` are answered by
+> reading the rows rather than from the index, list or map: the same result, more slowly. `contains`,
+> `startsWith` and `like` still use the index. For a list, write `Items[0]`.
 
 ### Values that do not read as themselves
 
