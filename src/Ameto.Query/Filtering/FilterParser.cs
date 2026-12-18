@@ -227,7 +227,7 @@ public sealed class FilterParser
         or TokenKind.And or TokenKind.Or or TokenKind.Not or TokenKind.In or TokenKind.Like
         or TokenKind.Eq or TokenKind.Ne or TokenKind.Lt or TokenKind.Le or TokenKind.Gt or TokenKind.Ge
         or TokenKind.LParen or TokenKind.RParen or TokenKind.LBracket or TokenKind.RBracket
-        or TokenKind.Comma or TokenKind.Dot or TokenKind.Eof);
+        or TokenKind.Comma or TokenKind.Dot or TokenKind.AnyElement or TokenKind.Eof);
 
     /// <summary>
     /// Every token as a search term, keywords included — reached only when the input holds
@@ -237,7 +237,8 @@ public sealed class FilterParser
     {
         var terms = new List<string>(tokens.Count);
         foreach (var t in tokens)
-            if (t.Kind != TokenKind.Eof && t.Raw.Length > 0)
+            // The % of [%] is a token for the grammar only: as words it is still the punctuation the lexer skips.
+            if (t.Kind is not (TokenKind.Eof or TokenKind.AnyElement) && t.Raw.Length > 0)
                 terms.Add(t.Raw);
 
         return terms.Count == 0 ? new MatchAllNode() : new FreeTextNode(terms.ToArray());
@@ -361,7 +362,7 @@ public sealed class FilterParser
                     ? new FromJsonPathHasNode(fh.prop, fh.path)
                     : new HasNode(fh.prop);
             }
-            string prop = ReadProperty();
+            string prop = ReadTestedProperty();
             Consume(TokenKind.RParen);
             return kind == TokenKind.Has ? new HasNode(prop) : new IsDefinedNode(prop);
         }
@@ -379,7 +380,7 @@ public sealed class FilterParser
                 Consume(TokenKind.RParen);
                 return new FromJsonPathStringPredicateNode(fj1.prop, fj1.path, pfx, ci, FromJsonPathPredicateKind.StartsWith);
             }
-            string prop   = fjSw is { } fj1b ? fj1b.prop : ReadProperty();
+            string prop   = fjSw is { } fj1b ? fj1b.prop : ReadTestedProperty();
             Consume(TokenKind.Comma);
             string prefix = ConsumeString();
             Consume(TokenKind.RParen);
@@ -399,7 +400,7 @@ public sealed class FilterParser
                 Consume(TokenKind.RParen);
                 return new FromJsonPathStringPredicateNode(fj2.prop, fj2.path, txt, ci, FromJsonPathPredicateKind.Contains);
             }
-            string prop = fjCt is { } fj2b ? fj2b.prop : ReadProperty();
+            string prop = fjCt is { } fj2b ? fj2b.prop : ReadTestedProperty();
             Consume(TokenKind.Comma);
             string text = ConsumeString();
             Consume(TokenKind.RParen);
@@ -419,7 +420,7 @@ public sealed class FilterParser
                 Consume(TokenKind.RParen);
                 return new FromJsonPathStringPredicateNode(fj3.prop, fj3.path, sfx, ci, FromJsonPathPredicateKind.EndsWith);
             }
-            string prop   = fjEw is { } fj3b ? fj3b.prop : ReadProperty();
+            string prop   = fjEw is { } fj3b ? fj3b.prop : ReadTestedProperty();
             Consume(TokenKind.Comma);
             string suffix = ConsumeString();
             Consume(TokenKind.RParen);
@@ -852,7 +853,7 @@ public sealed class FilterParser
         {
             _pos++;
             Consume(TokenKind.LParen);
-            string prop    = ReadProperty();
+            string prop    = ReadTestedProperty();
             Consume(TokenKind.Comma);
             string pattern = ConsumeRegexOrString(out bool ignoreCase);
             Consume(TokenKind.RParen);
@@ -909,8 +910,10 @@ public sealed class FilterParser
         }
 
         // Comparison or 'in' expression
-        // Parse the left-hand value first
-        object? lhv = ParseValue(out string? lhProp);
+        // Parse the left-hand value first. Its [%] is any element when a condition follows (in, like, a comparison);
+        // a path with one and nothing after it is refused below.
+        object? lhv   = ParseValue(out string? lhProp, anyElement: true);
+        int     lhAny = _anyElementAt;
 
         // `not in` / `not like`: the infix negation. Only 'not (X in [...])' existed, and the
         // form everyone reaches for first fell through to the free-text branch — `@l not in
@@ -966,7 +969,13 @@ public sealed class FilterParser
         // Comparison operator
         if (TryConsumeOp(out var op))
         {
-            object? rhv = ParseValue(out string? rhProp);
+            // A [%] on the right is the tested property when the left is a literal (`5 = items[%].id` is
+            // `items[%].id = 5`); against another property it is refused: the condition tests the left one.
+            object? rhv = ParseValue(out string? rhProp, anyElement: true);
+            if (lhProp is not null && _anyElementAt >= 0)
+                throw new FormatException(
+                    $"Expected a property without [%] on the right of the comparison at pos {_anyElementAt}: [%] is any " +
+                    "element of the property the condition tests, on the left");
 
             // Property on the left. If the right side is also a property, keep its NAME —
             // dropping it turned `Region = Fallback` into `Region = null`, an is-absent test
@@ -998,6 +1007,11 @@ public sealed class FilterParser
                 $"Comparison at pos {t.Pos} has a value on both sides and no property to test. " +
                 "Did you mean to leave one of them unquoted?");
         }
+
+        // `items[%].id` with no condition after it: no word to search for, and no question about the elements asked.
+        if (lhAny >= 0)
+            throw new FormatException(
+                $"Expected a condition after the property with [%] at pos {Peek().Pos}, as in items[%].id = 5");
 
         // Bare level keyword: Error, Fatal, etc. → level filter — but only when the word
         // stands alone as the whole clause. It used to win over the free-text run on sight,
@@ -1074,16 +1088,22 @@ public sealed class FilterParser
     /// <paramref name="propertyName"/> is set if the token is an identifier (property path).
     /// Returns the literal object for non-identifier tokens.
     /// </summary>
-    private object? ParseValue(out string? propertyName)
+    /// <param name="anyElement">
+    /// A property read may have <c>[%]</c>: the caller sees where in <see cref="_anyElementAt"/> and decides. Otherwise a
+    /// <c>[%]</c> is refused here, for a function's argument and the value a function's answer is compared with.
+    /// </param>
+    private object? ParseValue(out string? propertyName, bool anyElement = false)
     {
         var t = Peek();
-        propertyName = null;
+        propertyName  = null;
+        _anyElementAt = -1;
 
         switch (t.Kind)
         {
             case TokenKind.Ident:
             case TokenKind.LBracket:
                 propertyName = ReadPropertyPath();
+                if (!anyElement) RefuseAnyElement();
                 return null;
 
             case TokenKind.String:
@@ -1163,11 +1183,42 @@ public sealed class FilterParser
     {
         var p = new FilterParser(tokens) { _pos = pos };
         string path = p.ReadPropertyPath();
+        if (p._anyElementAt >= 0)
+            throw new FormatException(
+                $"Expected a property without [%] at pos {p._anyElementAt}: [%] is any element in a filter's condition, " +
+                "not in what is counted or grouped by");
         pos = p._pos;
         return path;
     }
 
-    private string ReadProperty() => ReadPropertyPath();
+    /// <summary>
+    /// Where the last path read put its first <c>[%]</c> (the bracket's pos), or -1. Read right after the path: the next
+    /// path read sets it again.
+    /// </summary>
+    private int _anyElementAt = -1;
+
+    /// <summary>
+    /// A property a function takes whole: no <c>[%]</c>. <c>length(items[%].name)</c> reads two ways — the length of a
+    /// name or the number of names — so it is refused until one is chosen; refused, it can be given either meaning later
+    /// without changing an answer.
+    /// </summary>
+    private string ReadProperty()
+    {
+        string path = ReadPropertyPath();
+        RefuseAnyElement();
+        return path;
+    }
+
+    /// <summary>The property a condition tests: <c>[%]</c> is any element (see <c>AnyElement</c> in the evaluator).</summary>
+    private string ReadTestedProperty() => ReadPropertyPath();
+
+    private void RefuseAnyElement()
+    {
+        if (_anyElementAt >= 0)
+            throw new FormatException(
+                $"Expected a property without [%] at pos {_anyElementAt}: [%] is any element only in the property a condition " +
+                "tests, as in items[%].id = 5 or has(items[%].id)");
+    }
 
     /// <summary>
     /// Parses <c>(ident | '[' string ']') ('.' ident | '[' string ']')*</c> and
@@ -1182,6 +1233,7 @@ public sealed class FilterParser
     {
         var t    = Peek();
         var segs = new List<string>(4);
+        _anyElementAt = -1;
 
         if (t.Kind == TokenKind.Ident)
         {
@@ -1190,6 +1242,11 @@ public sealed class FilterParser
         }
         else if (t.Kind == TokenKind.LBracket)
         {
+            // An event is a map, not a list: before the first name there is no element to be any of.
+            if (PeekKind(1) == TokenKind.AnyElement)
+                throw new FormatException(
+                    $"Expected a property name before [%] at pos {t.Pos}: [%] is any element of the list a property holds, " +
+                    "as in items[%].id");
             _pos++;
             segs.Add(ReadBracketSegment());
             Consume(TokenKind.RBracket);
@@ -1203,8 +1260,11 @@ public sealed class FilterParser
         {
             if (PeekKind() == TokenKind.LBracket)
             {
+                int bracketPos = Peek().Pos;
                 _pos++;
-                segs.Add(ReadBracketSegment());
+                string seg = ReadBracketSegment();
+                if (_anyElementAt < 0 && seg == PropertyPath.AnyElement) _anyElementAt = bracketPos;
+                segs.Add(seg);
                 Consume(TokenKind.RBracket);
             }
             else if (PeekKind() == TokenKind.Dot)
@@ -1240,6 +1300,11 @@ public sealed class FilterParser
         {
             _pos++;
             return PropertyPath.IndexMarker + t.Raw;
+        }
+        if (t.Kind == TokenKind.AnyElement)
+        {
+            _pos++;
+            return PropertyPath.AnyElement;
         }
         throw new FormatException($"Expected quoted segment or numeric index at pos {t.Pos}");
     }

@@ -45,8 +45,8 @@ public static class FilterEvaluator
                                        return Matches(or.Left, ev)  || Matches(or.Right, ev);
             case NodeKind.Not:         return !Matches(((NotNode)filter).Operand, ev);
             case NodeKind.Level:       return ev.Level == ((LevelNode)filter).Level;
-            case NodeKind.Has:         return HasProperty(ev, ((HasNode)filter).Property);
-            case NodeKind.IsDefined:   return HasProperty(ev, ((IsDefinedNode)filter).Property);
+            case NodeKind.Has:         { var n = (HasNode)filter;       return HasProperty(ev, n.Property, n.AnyElement); }
+            case NodeKind.IsDefined:   { var n = (IsDefinedNode)filter; return HasProperty(ev, n.Property, n.AnyElement); }
             case NodeKind.Compare:     return EvalCompare((CompareNode)filter, ev);
             case NodeKind.TimeCompare: return EvalTimeCompare((TimeCompareNode)filter, ev);
             case NodeKind.TraceIdCompare:
@@ -76,8 +76,8 @@ public static class FilterEvaluator
             OrNode or                     => Matches(or.Left, ev)   || Matches(or.Right, ev),
             NotNode not                   => !Matches(not.Operand, ev),
             LevelNode lvl                 => ev.Level == lvl.Level,
-            HasNode has                   => HasProperty(ev, has.Property),
-            IsDefinedNode def             => HasProperty(ev, def.Property),
+            HasNode has                   => HasProperty(ev, has.Property, has.AnyElement),
+            IsDefinedNode def             => HasProperty(ev, def.Property, def.AnyElement),
             CompareNode cmp               => EvalCompare(cmp, ev),
             TimeCompareNode tc            => EvalTimeCompare(tc, ev),
             TraceIdCompareNode tid        => EvalTraceIdCompare(tid, ev),
@@ -259,8 +259,11 @@ public static class FilterEvaluator
 
     // ── Property access ───────────────────────────────────────────────────────
 
-    private static bool HasProperty(LogEvent ev, string prop)
+    private static bool HasProperty(LogEvent ev, string prop, bool anyElement)
     {
+        // has(items[%].id): some element has it.
+        if (anyElement) return AnyElement(ev, prop, 0, static (value, _) => value is not null);
+
         // `has(@x)` / `isDefined(@x)` is a question about PRESENCE, and LogEvent answers it
         // from the payload's type byte. Going through GetValue reads ev.Exception?.Type, which
         // builds the whole tree — stack trace included — to decide a boolean, for every row
@@ -491,30 +494,86 @@ public static class FilterEvaluator
             int sep   = path.IndexOf(PropertyPath.Separator);
             var seg   = sep < 0 ? path : path[..sep];
             path      = sep < 0 ? default : path[(sep + 1)..];
-
-            bool isIndex = PropertyPath.IsIndexSegment(seg);
-            var rawSeg   = PropertyPath.SegmentValue(seg);
-
-            if (current is IList list && current is not byte[])
-            {
-                // One definition of "this segment is a position", shared with everything that
-                // has to know which paths reach a list's elements (see TryReadPosition).
-                if (!PropertyPath.TryReadPosition(rawSeg, out int idx))
-                    return null;
-                if (idx < 0 || idx >= list.Count) return null;
-                current = list[idx];
-                continue;
-            }
-
-            if (isIndex) return null; // numeric index against non-list
-
-            if (current is not Dictionary<string, object?> dict) return null;
-            // Use span-based alternate lookup (available in .NET 9+) to avoid
-            // allocating a string for rawSeg on every nested-path segment.
-            var lookup = dict.GetAlternateLookup<ReadOnlySpan<char>>();
-            if (!lookup.TryGetValue(rawSeg, out current)) return null;
+            if (!TryStep(ref current, seg)) return null;
         }
         return current;
+    }
+
+    /// <summary>One segment of <see cref="WalkPath"/>: false when it leads nowhere.</summary>
+    private static bool TryStep(ref object? current, ReadOnlySpan<char> seg)
+    {
+        bool isIndex = PropertyPath.IsIndexSegment(seg);
+        var rawSeg   = PropertyPath.SegmentValue(seg);
+
+        if (current is IList list && current is not byte[])
+        {
+            // One definition of "this segment is a position", shared with everything that
+            // has to know which paths reach a list's elements (see TryReadPosition). [%] reads
+            // as none: only AnyElementFrom walks it.
+            if (!PropertyPath.TryReadPosition(rawSeg, out int idx)) return false;
+            if (idx < 0 || idx >= list.Count) return false;
+            current = list[idx];
+            return true;
+        }
+
+        if (isIndex) return false; // numeric index against non-list
+
+        if (current is not Dictionary<string, object?> dict) return false;
+        // Use span-based alternate lookup (available in .NET 9+) to avoid
+        // allocating a string for rawSeg on every nested-path segment.
+        var lookup = dict.GetAlternateLookup<ReadOnlySpan<char>>();
+        return lookup.TryGetValue(rawSeg, out current);
+    }
+
+    // ── Any element: [%] ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A predicate on a path with <c>[%]</c>, which stands for any element of the list there: true when
+    /// <paramref name="test"/> holds of the value at some element, as it would hold of the same path with that element's
+    /// position written in place of the <c>[%]</c> — <c>items[%].id &lt;&gt; 5</c> is <c>items[N].id &lt;&gt; 5</c> for some N
+    /// the list has, and an element with no <c>id</c> is read as <c>items[N].id</c> reads it: absent. With no such N — the
+    /// list empty, absent, or no list — nothing holds, <c>&lt;&gt;</c> neither. Several <c>[%]</c> are each any element.
+    ///
+    /// <para>The test is the predicate's own reading of one value, the one its plain road makes of what
+    /// <see cref="GetValue"/> gives, so a position and any element cannot come to disagree. A static lambda with the node
+    /// as its state: nothing is allocated per event beyond the property map a nested path already builds. The recursion
+    /// goes one level per <c>[%]</c> that meets a list, so no deeper than the event's own nesting.</para>
+    /// </summary>
+    private static bool AnyElement<TState>(LogEvent ev, string prop, TState state, Func<object?, TState, bool> test)
+    {
+        // The parser puts no [%] first, so the path is nested and its first segment a name — the empty one too, ['']. Absent,
+        // no element is there: probed off the payload when the map is not built yet, as GetValue does.
+        int sep = prop.IndexOf(PropertyPath.Separator);
+        if (sep < 0) return false;
+        if (!ev.PropertiesMaterialised)
+        {
+            var head = prop.AsSpan(0, sep);
+            if (PropertyPath.IsIndexSegment(head) || !ev.HasNonNullProperty(PropertyPath.SegmentValue(head))) return false;
+        }
+        return ev.Properties is { } root && AnyElementFrom(root, prop.AsSpan(), state, test);
+    }
+
+    private static bool AnyElementFrom<TState>(object? current, ReadOnlySpan<char> path, TState state, Func<object?, TState, bool> test)
+    {
+        while (path.Length > 0)
+        {
+            int sep = path.IndexOf(PropertyPath.Separator);
+            var seg = sep < 0 ? path : path[..sep];
+            path    = sep < 0 ? default : path[(sep + 1)..];
+
+            if (PropertyPath.IsAnyElement(seg))
+            {
+                if (current is not IList list || current is byte[]) return false;   // no list, no element
+                for (int i = 0; i < list.Count; i++)
+                    if (AnyElementFrom(list[i], path, state, test)) return true;
+                return false;
+            }
+            // Not there. Before a [%] that is still to come, no element is reached; past the last one, the element's
+            // value is absent, as the path with its position reads it.
+            if (!TryStep(ref current, seg))
+                return !PropertyPath.HasAnyElement(path) && test(null, state);
+        }
+        return test(current, state);
     }
 
     // ── Comparison ────────────────────────────────────────────────────────────
@@ -568,6 +627,14 @@ public static class FilterEvaluator
 
     private static bool EvalCompare(CompareNode node, LogEvent ev)
     {
+        if (node.AnyElement)
+        {
+            bool    twoProps = node.RightProperty is not null;   // a right side has no [%]: the parser refuses one there
+            object? rightV   = twoProps ? GetValue(ev, node.RightProperty!) : node.Value;
+            return AnyElement(ev, node.Property, (rightV, node.Op, twoProps),
+                              static (value, s) => CompareAgainst(value, s.rightV, s.Op, s.twoProps));
+        }
+
         // THE UNBOXED NUMERIC ROAD, and it is narrow on purpose. It engages only when the
         // right operand is a numeric LITERAL — not another property, not a string, not a bool —
         // and the left is a plain top-level key whose msgpack value is genuinely a number.
@@ -603,13 +670,19 @@ public static class FilterEvaluator
         bool   twoProperties = node.RightProperty is not null;
         object? right        = twoProperties ? GetValue(ev, node.RightProperty!) : node.Value;
 
+        return CompareAgainst(actual, right, node.Op, twoProperties);
+    }
+
+    /// <summary>A comparison against one value read: any element of a list, the value itself otherwise.</summary>
+    private static bool CompareAgainst(object? actual, object? right, CompareOp op, bool twoProperties)
+    {
         if (actual is IList list && actual is not byte[] && actual is not string)
         {
             for (int i = 0; i < list.Count; i++)
-                if (CompareProperty(list[i], right, node.Op, twoProperties)) return true;
+                if (CompareProperty(list[i], right, op, twoProperties)) return true;
             return false;
         }
-        return CompareProperty(actual, right, node.Op, twoProperties);
+        return CompareProperty(actual, right, op, twoProperties);
     }
 
     /// <summary>
@@ -848,6 +921,8 @@ public static class FilterEvaluator
 
     private static bool EvalLike(LikeNode node, LogEvent ev)
     {
+        if (node.AnyElement) return AnyElement(ev, node.Property, node, static (value, n) => LikeAgainst(value, n));
+
         // Built-ins are resolved here rather than inside GetValue so the name is looked up ONCE
         // per event however the value is eventually read — the probe below needs to know it is
         // not a built-in, and asking twice cost more than the probe saves.
@@ -889,6 +964,9 @@ public static class FilterEvaluator
     {
         var cmp = node.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+        if (node.AnyElement)
+            return AnyElement(ev, node.Property, (node, cmp), static (value, s) => StartsWithAgainst(value, s.node, s.cmp));
+
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return StartsWithAgainst(ReadBuiltin(ev, field), node, cmp);
 
@@ -921,6 +999,9 @@ public static class FilterEvaluator
     {
         var cmp = node.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+        if (node.AnyElement)
+            return AnyElement(ev, node.Property, (node, cmp), static (value, s) => ContainsAgainst(value, s.node, s.cmp));
+
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return ContainsAgainst(ReadBuiltin(ev, field), node, cmp);
 
@@ -952,6 +1033,9 @@ public static class FilterEvaluator
     private static bool EvalEndsWith(EndsWithNode node, LogEvent ev)
     {
         var cmp = node.CaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        if (node.AnyElement)
+            return AnyElement(ev, node.Property, (node, cmp), static (value, s) => EndsWithAgainst(value, s.node, s.cmp));
 
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return EndsWithAgainst(ReadBuiltin(ev, field), node, cmp);
@@ -1517,18 +1601,22 @@ public static class FilterEvaluator
         return Compare(ToDouble(val), node.Value, node.Op);
     }
 
-    private static bool EvalIn(InNode node, LogEvent ev)
+    private static bool EvalIn(InNode node, LogEvent ev) =>
+        node.AnyElement
+            ? AnyElement(ev, node.Property, node, static (value, n) => InAgainst(value, n.Values))
+            : InAgainst(GetValue(ev, node.Property), node.Values);
+
+    /// <summary>Inline MatchAny: no closure; string items in Values avoid ToString() call.</summary>
+    private static bool InAgainst(object? val, object?[] values)
     {
-        // Inline MatchAny: no closure; string items in Values avoid ToString() call
-        object? val = GetValue(ev, node.Property);
         if (val is null) return false;
         if (val is IList list && val is not byte[] && val is not string)
         {
             for (int i = 0; i < list.Count; i++)
-                if (MatchesInValues(list[i], node.Values)) return true;
+                if (MatchesInValues(list[i], values)) return true;
             return false;
         }
-        return MatchesInValues(val, node.Values);
+        return MatchesInValues(val, values);
     }
 
     private static bool MatchesInValues(object? element, object?[] values)
@@ -1842,16 +1930,20 @@ public static class FilterEvaluator
         });
     }
 
-    private static bool EvalRegexMatch(RegexMatchNode node, LogEvent ev)
+    private static bool EvalRegexMatch(RegexMatchNode node, LogEvent ev) =>
+        node.AnyElement
+            ? AnyElement(ev, node.Property, node, static (value, n) => RegexAgainst(value, n.Compiled))
+            : RegexAgainst(GetValue(ev, node.Property), node.Compiled);
+
+    private static bool RegexAgainst(object? val, Regex compiled)
     {
-        object? val = GetValue(ev, node.Property);
         if (val is IList list && val is not byte[] && val is not string)
         {
             for (int i = 0; i < list.Count; i++)
-                if (Text(list[i]) is { } s && IsMatch(node.Compiled, s)) return true;
+                if (Text(list[i]) is { } s && IsMatch(compiled, s)) return true;
             return false;
         }
-        return Text(val) is { } sv && IsMatch(node.Compiled, sv);
+        return Text(val) is { } sv && IsMatch(compiled, sv);
     }
 
     /// <summary>
