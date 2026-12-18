@@ -95,6 +95,21 @@ public sealed class AnyElementTests
     private static string? Negated(string filter) =>
         filter.Contains(" in [") ? filter.Replace(" in [", " not in [") : filter.Contains(" like '") ? filter.Replace(" like '", " not like '") : null;
 
+    /// <summary>
+    /// A name with dots in it, as an OTLP attribute has, as the help says: found by its dotted spelling without a position,
+    /// and with one only in brackets. Spelled with dots, a position reads five names and finds nothing, [%] as [0].
+    /// </summary>
+    [Fact]
+    public void A_name_with_dots_takes_a_position_in_brackets()
+    {
+        var accepts = Props(("http.request.header.accept", ListOf("text/html", "json")), ("http.request.method", "GET"));
+        Assert.True(Holds("http.request.method = 'GET'", accepts));
+        Assert.True(Holds("['http.request.header.accept'][%] = 'json'", accepts));
+        Assert.True(Holds("['http.request.header.accept'][1] = 'json'", accepts));
+        Assert.False(Holds("http.request.header.accept[%] = 'json'", accepts));
+        Assert.False(Holds("http.request.header.accept[1] = 'json'", accepts));
+    }
+
     [Fact]
     public void An_element_is_read_as_its_position_reads_it()
     {

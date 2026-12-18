@@ -664,7 +664,7 @@ A rule names a property and what happens to its value.
 - The elements of a list are named by the list's own path: `Items.Sku` is the `Sku` of every
   item, whichever way a filter spells the position — `Items[0].Sku`, `Items.0.Sku`,
   `Items[' 0'].Sku` — and `Items[%].Sku`, any item, is judged as a position is: a rule that hides
-  `Items.Sku` refuses all four. What counts as a position is asked of the query engine itself, so
+  `Items.Sku` judges all four alike, and refuses `Items[%].Sku` wherever it refuses `Items[0].Sku`. What counts as a position is asked of the query engine itself, so
   the rules and the engine cannot read one spelling two ways.
 - A rule may be limited to some services. An event of another service is then answered as if the
   rule were not there. A filter or a table is not about one service but about every service its

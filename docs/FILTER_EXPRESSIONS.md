@@ -183,9 +183,15 @@ has(Items[%].Discount)
   position: before the first name (`[%].Sku`), in the right-hand property of a comparison of two,
   in the argument of a function that reads the whole value (`length`, `elementAt`, `keys`,
   `toJson`, `coalesce`, `round` and the others) and in the value a function is compared with, in
-  a `fromJson()` path, in what a query counts or groups by, and with no condition after it.
+  a `fromJson()` path, in what a query counts or groups by, and with no condition after it in a
+  filter of more than that (`Items[%].Sku and A = 1`). A filter of `Items[%].Sku` and nothing
+  else is a search for its words, as `Items[0].Sku` alone is.
 - It is answered from the index as `Items[0].Sku` is: the index files every element under
   `Items.Sku`.
+- A name with dots in it, as an OTLP attribute has (`http.request.header.accept`), is found by
+  its dotted spelling only without a position. With `[%]` or `[0]`, write the name in brackets:
+  `['http.request.header.accept'][%] = 'json'`. Spelled with dots,
+  `http.request.header.accept[%]` is read as five names, one inside the other, and finds nothing.
 - A filter or an alert rule with `[%]` does not read on a version before it; to go back, take
   the `[%]` out first.
 
