@@ -305,6 +305,46 @@ public sealed class McpFilterGuardTests
     }
 
     /// <summary>
+    /// <c>[%]</c>, any element, is a position to the rules: <c>Items[%].Sku</c> is refused, and let through, where
+    /// <c>Items[0].Sku</c> is, in every form of condition that takes it — and what runs reads back as what was judged.
+    /// </summary>
+    [Fact]
+    public void AnyElement_IsJudgedAsAPositionIs()
+    {
+        var vault  = new TokenVault();
+        var policy = Policy(McpMaskingMode.Standard, vault, Rule("Items.Sku", MaskAction.Hash));
+        string[] forms =
+        [
+            "{0} = 'A-1'", "{0} <> 'A-1'", "{0} > 'A'", "{0} in ['A-1', 'B-2']", "{0} not in ['A-1']", "{0} like 'A%'",
+            "{0} not like 'A%'", "contains({0}, 'A')", "ci_startsWith({0}, 'a')", "endsWith({0}, '1')", "regexMatch({0}, '^A')",
+            "has({0})", "isDefined({0})", "{0} = Other", "'A-1' = {0}", "not ({0} = 'A-1')",
+        ];
+
+        int refused = 0, allowed = 0;
+        foreach (string field in (string[])["Sku", "Qty"])
+            foreach (string form in forms)
+            {
+                var byPosition = FilterGuard.Prepare(string.Format(form, $"Items[0].{field}"), policy, vault);
+                var byAny      = FilterGuard.Prepare(string.Format(form, $"Items[%].{field}"), policy, vault);
+                Assert.Equal(byPosition.Error?.Replace("[0]", "[%]"), byAny.Error);
+                Assert.Equal(byPosition.Kind, byAny.Kind);
+                if (byAny.Error is null)
+                {
+                    allowed++;
+                    string text = FilterGuard.Write(byAny.Node!);
+                    Assert.Contains("[%]", text);
+                    Assert.Equal(FilterGuard.Describe(byAny.Node!), FilterGuard.Describe(FilterParser.Parse(text)));
+                }
+                else refused++;
+            }
+        Assert.True(refused >= 5 && allowed >= 15, $"refused {refused}, allowed {allowed}");
+
+        Assert.Equal("Items.Sku", FilterGuard.RulePath(((CompareNode)FilterParser.Parse("Items[%].Sku = 'x'")).Property));
+        // A [%] in the second property of a comparison is the grammar's to refuse, before any rule is asked.
+        Assert.Contains("[%] on the right of the comparison", FilterGuard.Prepare("Other = Items[%].Sku", policy, vault).Error);
+    }
+
+    /// <summary>
     /// What the test above samples, held as a property: whatever segment the ENGINE reads an
     /// element of a list by, the guard judges as a path to that element. The second review
     /// found the spelling the first fix had not thought of — <c>Items[' 0']</c>, because the
@@ -1112,6 +1152,7 @@ public sealed class McpFilterGuardTests
     [InlineData("startsWith(Path, '/api') or ci_startsWith(Path, '/API') or contains(@mt, 'x') or ci_contains(@x.message, 'refused')")]
     [InlineData("endsWith(Path, '.png') or ci_endsWith(Path, '.PNG') or regexMatch(Path, '^/v[0-9]+/') or length(Path) > 20")]
     [InlineData("Request.User.Id = 42 and Headers['X-Forwarded-For'] = '10.0.0.1' and Items[0].Sku = 'a' and Items[12].Tags[3] = 'b'")]
+    [InlineData("Items[%].Sku = 'a' and Orders[%].Lines[%].Qty > 1 and has(Items[%].Tag) and Items[%].Sku not in ['b'] and ['%'] = 'c'")]
     [InlineData("['length'] = 1 and ['and'] = 2 and ['true'].x = 3 and ['we''ird name'] = 4 and ['a.b'] = 5")]
     [InlineData("http.request.method = 'GET' and @service = 'payments-api' and @tr = '0123456789abcdef0123456789abcdef'")]
     [InlineData("A = B and Left.Side != Right.Side and Elapsed > Budget")]

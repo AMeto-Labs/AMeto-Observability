@@ -154,6 +154,41 @@ Bracket and dot segments may be freely mixed:
 
 Inside the brackets, escape a literal single quote with `\'`.
 
+### Lists: `[0]` and `[%]`
+
+A position in brackets reads one element of a list: `Items[0].Sku = 'A-1'` tests the first
+item. `[%]` stands for any element: `Items[%].Sku = 'A-1'` holds when `Items[N].Sku = 'A-1'`
+holds for some position N the list has.
+
+```
+Items[%].Sku = 'A-1'
+Orders[%].Lines[%].Qty > 10
+Items[%].Sku in ['A-1', 'B-2']
+startsWith(Items[%].Sku, 'A-')
+has(Items[%].Discount)
+```
+
+- An element is read as its position reads it. `Items[%].Sku <> 'A-1'` holds when some item has
+  another `Sku` or none, as `Items[1].Sku <> 'A-1'` holds for an item without one.
+- A negation is about every element. `not (Items[%].Sku = 'A-1')` is "no item has the `Sku`
+  `'A-1'`", and so are `Items[%].Sku not in ['A-1']` and `not like`, as `Tags not in ['A-1']` is
+  about every tag of a list. They hold where there are no `Items` at all.
+- With no element — the list empty, no list there, or no property — nothing holds, `<>` neither.
+- Each condition finds its own element: `Items[%].Sku = 'A-1' and Items[%].Qty > 1` holds when one
+  item has the `Sku` and another the `Qty`.
+- `[%]` is accepted in the property a condition tests: in a comparison with a value, either side
+  (`'A-1' = Items[%].Sku`), or with another property on the right (`Items[%].Sku = PrimarySku`), in
+  `in` and `not in`, `like` and `not like`, `contains`, `startsWith`, `endsWith` and their `ci_`
+  forms, `regexMatch`, `has` and `isDefined`. It is refused where the filter is read, with its
+  position: before the first name (`[%].Sku`), in the right-hand property of a comparison of two,
+  in the argument of a function that reads the whole value (`length`, `elementAt`, `keys`,
+  `toJson`, `coalesce`, `round` and the others) and in the value a function is compared with, in
+  a `fromJson()` path, in what a query counts or groups by, and with no condition after it.
+- It is answered from the index as `Items[0].Sku` is: the index files every element under
+  `Items.Sku`.
+- A filter or an alert rule with `[%]` does not read on a version before it; to go back, take
+  the `[%]` out first.
+
 > The segment index files nested properties down to five levels below the first
 > segment (`Indexing.MaxPropertyFlattenDepth` in
 > [CONFIGURATION.md](CONFIGURATION.md#indexing-options-ametoindexing)), so
@@ -344,7 +379,8 @@ concat(FirstName, ' ', LastName) = 'John Smith'
 
 ### `datePart(Property, 'part', offsetHours?)` (in comparisons)
 
-Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`. A value that is no instant, or one whose
+Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, in any case; another part is refused where
+the filter is read. `weekday` is 1 for Monday to 7 for Sunday. A value that is no instant, or one whose
 clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`. The offset
 is in whole hours, -14 to 14, in all three.
 
@@ -372,7 +408,9 @@ toIsoString(StartedAt, 5) = '2026-06-05T15:00:00.0000000+05:00'
 
 The first node the XPath finds in a property that holds an XML document, or the value the XPath computes. Elements may be
 nested 64 deep. A document nested further matches nothing, as one that is not well formed does. A DOCTYPE is passed over,
-so a document that uses an entity declared there matches nothing either.
+so a document that uses an entity declared there matches nothing either. The XPath is XPath 1.0, and one that does not
+read as that is refused where the filter is read, as is one with a prefix, a variable or a function XPath 1.0 does not
+have: a name in a namespace is matched as `//*[local-name()='a']`.
 
 ```
 fromXml(Soap, '//code') = '200'

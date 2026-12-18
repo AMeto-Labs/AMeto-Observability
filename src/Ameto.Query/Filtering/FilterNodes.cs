@@ -71,12 +71,16 @@ public sealed class CompareNode : FilterNode
     /// </summary>
     public string?    RightProperty { get; }
 
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool     AnyElement { get; }
+
     public CompareNode(string property, CompareOp op, object? value, string? rightProperty = null)
     {
         Property      = property;
         Op            = op;
         Value         = value;
         RightProperty = rightProperty;
+        AnyElement    = PropertyPath.HasAnyElement(property);
     }
 }
 
@@ -171,9 +175,13 @@ public sealed class LikeNode : FilterNode
     /// </summary>
     internal readonly bool AffixAscii;
 
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
+
     public LikeNode(string property, string pattern)
     {
         Property     = property;
+        AnyElement   = PropertyPath.HasAnyElement(property);
         Pattern      = pattern;
         PatternLower = pattern.ToLowerInvariant();
         IsMatchAll   = PatternLower == "%";
@@ -233,9 +241,12 @@ public sealed class StartsWithNode : FilterNode
     public string  Property        { get; }
     public string  Prefix          { get; }
     public bool    CaseInsensitive { get; }
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
     public StartsWithNode(string property, string prefix, bool ci = true)
     {
         Property        = property;
+        AnyElement      = PropertyPath.HasAnyElement(property);
         Prefix          = prefix;
         CaseInsensitive = ci;
     }
@@ -247,9 +258,12 @@ public sealed class ContainsNode : FilterNode
     public string Property        { get; }
     public string Text            { get; }
     public bool   CaseInsensitive { get; }
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
     public ContainsNode(string property, string text, bool ci = true)
     {
         Property        = property;
+        AnyElement      = PropertyPath.HasAnyElement(property);
         Text            = text;
         CaseInsensitive = ci;
     }
@@ -261,9 +275,12 @@ public sealed class EndsWithNode : FilterNode
     public string Property        { get; }
     public string Suffix          { get; }
     public bool   CaseInsensitive { get; }
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
     public EndsWithNode(string property, string suffix, bool ci = false)
     {
         Property        = property;
+        AnyElement      = PropertyPath.HasAnyElement(property);
         Suffix          = suffix;
         CaseInsensitive = ci;
     }
@@ -638,17 +655,24 @@ public sealed class ToIsoStringCompareNode : FilterNode
     }
 }
 
+/// <summary>The parts <c>datePart()</c> reads; any other is refused where the filter is read.</summary>
+public enum DatePart : byte { Year, Month, Day, Hour, Minute, Second, Weekday }
+
 public sealed class DatePartCompareNode : FilterNode
 {
     public string Property { get; }
+    /// <summary>The part as the filter writes it.</summary>
     public string Part     { get; }
+    /// <summary>The part read once, by the parser: no text is compared per event.</summary>
+    public DatePart Kind   { get; }
     public int? OffsetHours { get; }
     public CompareOp Op    { get; }
     public object? Value   { get; }
-    public DatePartCompareNode(string property, string part, int? offsetHours, CompareOp op, object? value)
+    public DatePartCompareNode(string property, string part, DatePart kind, int? offsetHours, CompareOp op, object? value)
     {
         Property = property;
         Part = part;
+        Kind = kind;
         OffsetHours = offsetHours;
         Op = op;
         Value = value;
@@ -780,14 +804,18 @@ public sealed class LevelNode : FilterNode
 public sealed class IsDefinedNode : FilterNode
 {
     public string Property { get; }
-    public IsDefinedNode(string property) => Property = property;
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
+    public IsDefinedNode(string property) { Property = property; AnyElement = PropertyPath.HasAnyElement(property); }
 }
 
 /// <summary>Has(PropName)  — alias for IsDefined</summary>
 public sealed class HasNode : FilterNode
 {
     public string Property { get; }
-    public HasNode(string property) => Property = property;
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
+    public HasNode(string property) { Property = property; AnyElement = PropertyPath.HasAnyElement(property); }
 }
 
 // ── In list ───────────────────────────────────────────────────────────────────
@@ -797,7 +825,9 @@ public sealed class InNode : FilterNode
 {
     public string    Property { get; }
     public object?[] Values   { get; }
-    public InNode(string property, object?[] values) { Property = property; Values = values; }
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
+    public InNode(string property, object?[] values) { Property = property; Values = values; AnyElement = PropertyPath.HasAnyElement(property); }
 }
 
 // ── Wildcard ──────────────────────────────────────────────────────────────────
@@ -885,9 +915,12 @@ public sealed class RegexMatchNode : FilterNode
     /// <summary>Compiled once here rather than per event — see <see cref="FilterRegex"/>.</summary>
     public System.Text.RegularExpressions.Regex Compiled { get; }
 
+    /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
+    internal bool AnyElement { get; }
     public RegexMatchNode(string property, string pattern, bool ignoreCase = false)
     {
         Property   = property;
+        AnyElement = PropertyPath.HasAnyElement(property);
         Pattern    = pattern;
         IgnoreCase = ignoreCase;
         Compiled   = FilterRegex.Compile(pattern, ignoreCase);
