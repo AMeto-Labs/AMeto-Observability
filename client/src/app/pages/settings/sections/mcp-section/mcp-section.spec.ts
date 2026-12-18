@@ -1734,6 +1734,8 @@ describe('Settings → AI / MCP', () => {
     await vi.advanceTimersByTimeAsync(DONE_PAUSE_MS);
     await settle(f);
     const tab = el(f, '.m-tab');
+    const pressed = (): boolean =>
+      !el(f, '.m-key-shield').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
     const kept = (): boolean =>
       !tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
 
@@ -1743,6 +1745,9 @@ describe('Settings → AI / MCP', () => {
     const taken = Date.now();
     button(f, 'Done', '.modal').click();
     await settle(f);
+    // The second click of a double click is the shield's, and not the focus's: a press on nothing
+    // that can be focused takes the focus off what has just got it back.
+    expect(pressed()).toBe(true);
     const seen: { at: number; shield: boolean; key: boolean }[] = [];
     while (Date.now() - taken <= 2 * DOUBLE_CLICK_MS) {
       seen.push({ at: Date.now() - taken, shield: all(f, '.m-key-shield').length === 1, key: kept() });

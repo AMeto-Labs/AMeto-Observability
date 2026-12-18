@@ -157,6 +157,89 @@ async function render(tree: FlamegraphNode) {
   return fixture;
 }
 
+/**
+ * A TRACE WITH A LOST PARENT (small-fixes 22). The server sent one of the spans whose parent was missing
+ * as the whole graph; it sends them all now, under the root or under an empty top, and the graph tells
+ * which is which: the empty top is no span, and a dashed bar is not a call of the one above it.
+ */
+describe('flame graph of a trace with a lost parent', () => {
+  const top = (totalMs: number, children: FlamegraphNode[]) =>
+    node(totalMs, children, { name: '', service: '', spanId: '', status: 'Unset', kind: 'Unspecified', noRoot: true });
+  const orphan = (totalMs: number, name: string, children: FlamegraphNode[] = []) => node(totalMs, children, { name, orphan: true });
+  const places = (nodes: FlamegraphNode[]) => nodes.map(n => [n._depth, n._x, n._w]);
+
+  const says = (el: HTMLElement) => ({
+    stat:   el.querySelector('.fg-stat')?.textContent,
+    bars:   Array.from(el.querySelectorAll<HTMLElement>('.fg-bar')).map(b => [
+      b.title, b.querySelector('.fg-label')?.textContent ?? null,
+      ['none', 'orphan'].filter(k => b.classList.contains('fg-bar--' + k)).join(' ')]),
+    legend: el.querySelector('.fg-legend')!.textContent!.includes('Parent not received'),
+  });
+  const hover = (fixture: Awaited<ReturnType<typeof render>>, at: number) => {
+    const el: HTMLElement = fixture.nativeElement;
+    el.querySelectorAll('.fg-bar')[at].dispatchEvent(new MouseEvent('mouseenter'));
+    fixture.detectChanges();
+    return Array.from(el.querySelector('.fg-tooltip')!.children).map(c => c.textContent!.trim()).join(' ');
+  };
+
+  it('without its root: every span under a top that is none, which counts as none and lasted at least', async () => {
+    const fixture = await render(top(412.006, [orphan(240, 'CapturePayment', [node(180, [], { name: 'POST' })]), orphan(150, 'SendReceipt')]));
+    const el: HTMLElement = fixture.nativeElement;
+    const rest = [['CapturePayment · 240.00ms', 'CapturePayment', 'orphan'], ['POST · 180.00ms', 'POST', ''], ['SendReceipt · 150.00ms', 'SendReceipt', 'orphan']];
+    expect(says(el)).toEqual({ stat: '3 spans · ≥ 412.01ms', bars: [['No root span · ≥ 412.01ms', 'No root span', 'none'], ...rest], legend: true });
+    // The card's figure, cut down, takes the place of the graph's own.
+    fixture.componentRef.setInput('extent', '412.00ms');
+    fixture.detectChanges();
+    expect(says(el)).toEqual({ stat: '3 spans · ≥ 412.00ms', bars: [['No root span · ≥ 412.00ms', 'No root span', 'none'], ...rest], legend: true });
+    expect(Array.from(el.querySelectorAll<HTMLElement>('.fg-bar')).map(b => b.style.background.startsWith('var('))).toEqual([true, false, false, false]);
+    expect([hover(fixture, 0), hover(fixture, 3)]).toEqual(['No root span ≥ 412.00ms', 'SendReceipt svc 150.00ms total · 0ns self 36.4%']);
+  });
+
+  it('with its root: the span stands under it, dashed, and the legend names the mark while one is in view', async () => {
+    const fixture = await render(node(184, [node(90, [], { name: 'LoadOrder' }), orphan(40, 'SELECT')], { name: 'GET' }));
+    fixture.componentRef.setInput('extent', '999.00ms');   // of no use to a root, which has its own
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(says(el)).toEqual({ stat: '3 spans · 184.00ms', legend: true, bars: [
+      ['GET · 184.00ms', 'GET', ''], ['LoadOrder · 90.00ms', 'LoadOrder', ''], ['SELECT · 40.00ms', 'SELECT', 'orphan']] });
+    (el.querySelectorAll('.fg-bar')[1] as HTMLElement).click();
+    fixture.detectChanges();
+    expect(says(el)).toEqual({ stat: '3 spans · 184.00ms', bars: [['LoadOrder · 90.00ms', 'LoadOrder', '']], legend: false });
+  });
+
+  it('with every parent: no mark and no word of one', async () => {
+    const el: HTMLElement = (await render(node(10, [node(7)]))).nativeElement;
+    expect(says(el)).toEqual({ stat: '2 spans · 10.00ms', bars: [['op · 10.00ms', 'op', ''], ['op · 7.00ms', 'op', '']], legend: false });
+  });
+
+  it('fits a span longer than the top, which is cut down where a span is rounded', async () => {
+    expect(places(layoutFlamegraph(top(150, [orphan(150.001, 'a')])))).toEqual([[0, 0, 1], [1, 0, 1]]);
+    expect(places(layoutFlamegraph(top(0, [orphan(0.001, 'a'), orphan(0.0005, 'b')])))).toEqual([[0, 0, 1], [1, 0, 1], [1, 1, 0.5]]);
+    const fixture = await render(top(0, [orphan(0.001, 'a')]));
+    expect(hover(fixture, 1)).toBe('a svc 1µs total · 0ns self 100.0%');
+  });
+
+  it('gives spans that lasted nothing equal shares of a top that lasted nothing', async () => {
+    const tree = top(0, [orphan(0, 'a'), orphan(0, 'b')]);
+    expect(places(layoutFlamegraph(tree))).toEqual([[0, 0, 1], [1, 0, 0.5], [1, 0.5, 0.5]]);
+    expect(hover(await render(tree), 1)).toBe('a svc 0ns total · 0ns self');   // a share of nothing was NaN%
+  });
+
+  it('measures a node that lasted something by its own time, and one that lasted nothing by its longest child', async () => {
+    expect(places(layoutFlamegraph(node(10, [node(20)])))).toEqual([[0, 0, 1], [1, 0, 2]]);
+    // A root of 0 ms beside two spans whose parents were not received: their bars were Infinity% wide.
+    const tree = node(0, [orphan(40, 'a'), orphan(20, 'b')]);
+    expect(places(layoutFlamegraph(tree))).toEqual([[0, 0, 1], [1, 0, 1], [1, 1, 0.5]]);
+    const fixture = await render(tree);
+    expect(Array.from(fixture.nativeElement.querySelectorAll('.fg-bar') as NodeListOf<HTMLElement>).map(b => b.style.width)).toEqual(['100%', '100%', '50%']);
+    expect(hover(fixture, 2)).toBe('b svc 20.00ms total · 0ns self 50.0%');
+    // Inside a longer trace such a node has no width, and neither has what is under it.
+    expect(places(layoutFlamegraph(node(10, [node(0, [node(4), node(0)])])))).toEqual([[0, 0, 1], [1, 0, 0], [2, 0, 0], [2, 0, 0]]);
+    // Nothing lasted: equal shares, under a root as under the empty top.
+    expect(places(layoutFlamegraph(node(0, [node(0), node(0)])))).toEqual([[0, 0, 1], [1, 0, 0.5], [1, 0.5, 0.5]]);
+  });
+});
+
 describe('flame graph cut node', () => {
   it('is marked: its bar, its title, the hover tooltip, a toolbar note and the legend — and nothing else is', async () => {
     const cut  = node(6, [], { name: 'deepest-sent', truncated: true });
@@ -339,17 +422,15 @@ describe('flame graph zoom', () => {
     expect(el.querySelector('.fg-btn')).toBeNull();
   });
 
-  it('does not zoom into a bar of infinite width: a child longer than a 0 ms root (#118 review N1)', async () => {
-    // The root is laid out at width 1 whatever its duration, so its child gets 1 × 5 / 0 = ∞.
-    const tree = node(0, [node(5, [node(2, [], { name: 'g' })], { name: 'c' })], { name: 'root' });
+  it('zooms into a child longer than a 0 ms root: its width was infinite, and the click did nothing (#118 review N1)', async () => {
+    const tree = node(0, [node(5, [node(2.5, [], { name: 'g' })], { name: 'c' })], { name: 'root' });
     const fixture = await render(tree);
     const el: HTMLElement = fixture.nativeElement;
-    const whole = geometry(el);
+    expect(geometry(el)).toEqual({ root: [0, 100, 0], c: [0, 100, 20], g: [0, 50, 40] });
 
     bar(el, 'c').click();
     fixture.detectChanges();
-    expect(geometry(el)).toEqual(whole);
-    expect(el.querySelector('.fg-btn')).toBeNull();
+    expect(geometry(el)).toEqual({ c: [0, 100, 0], g: [0, 50, 20] });
   });
 
   it('zooms by the node itself: an id-less span elsewhere in the trace stays out (#118 ultrareview)', async () => {

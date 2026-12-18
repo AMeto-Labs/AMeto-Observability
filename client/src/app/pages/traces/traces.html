@@ -33,7 +33,7 @@
   <!-- Phone only: the one search field that stays on the page, plus the button that opens the
        sheet with everything else. It binds the SAME fields as the bar inside the sheet, so a
        word typed here is the word the sheet shows. -->
-  <div class="phone-search">
+  <div #phoneSearch class="phone-search">
     <div class="phone-search-field">
       <lucide-icon name="search" [size]="13" class="fi-icon" />
       @if (traceqlMode()) {
@@ -142,38 +142,48 @@
             <select class="filter-select" [(ngModel)]="filterService">
               <option value="">All services</option>
               @for (sv of serviceOptions(); track sv) { <option [value]="sv">{{ sv }}</option> }
+              @if (filterService && !serviceOptions().includes(filterService)) {
+                <option [value]="filterService">{{ filterService }}</option>
+              }
             </select>
 
-            <select class="filter-select" [(ngModel)]="filterStatus">
+            <!-- A field shows what the list is searched by. The page's address may name a service, a
+                 status or a code the menu has no entry for, and the menu loses the service picked from
+                 it when a search finds no trace: such a value stands in the field as its own entry,
+                 for as long as it is the one searched by. -->
+            <select class="filter-select" [class.bad]="statusUnknown()" [attr.aria-invalid]="statusUnknown() || null"
+                    [(ngModel)]="filterStatus">
               <option value="">All statuses</option>
               <option value="Ok">OK</option>
               <option value="Error">Error</option>
+              @if (filterStatus && filterStatus !== 'Ok' && filterStatus !== 'Error') {
+                <option [value]="filterStatus">{{ filterStatus }}</option>
+              }
             </select>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms"
+              <input #minMs class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMinDurationMs" placeholder="Min ms"
+                     [class.bad]="boundBad('Min ms')" [attr.aria-invalid]="boundBad('Min ms') || null"
+                     [attr.aria-describedby]="refusal()?.bound === 'Min ms' ? 'bound-refusal' : null"
                      (keyup.enter)="applyFilters()" />
             </div>
 
             <div class="dur-wrap">
               <lucide-icon name="clock" [size]="12" class="fi-icon" />
-              <input class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms"
+              <input #maxMs class="dur-input" type="number" min="0" step="any" [(ngModel)]="filterMaxDurationMs" placeholder="Max ms"
+                     [class.bad]="boundBad('Max ms')" [attr.aria-invalid]="boundBad('Max ms') || null"
+                     [attr.aria-describedby]="refusal()?.bound === 'Max ms' ? 'bound-refusal' : null"
                      (keyup.enter)="applyFilters()" />
             </div>
 
-            <select class="filter-select filter-select--http" [(ngModel)]="filterHttpStatus">
+            <select class="filter-select filter-select--http" [class.bad]="httpUnknown()"
+                    [attr.aria-invalid]="httpUnknown() || null" [(ngModel)]="filterHttpStatus">
               <option value="">All HTTP</option>
-              <option value="2xx">2xx</option>
-              <option value="4xx">4xx</option>
-              <option value="5xx">5xx</option>
-              <option value="400">400</option>
-              <option value="401">401</option>
-              <option value="403">403</option>
-              <option value="404">404</option>
-              <option value="500">500</option>
-              <option value="502">502</option>
-              <option value="503">503</option>
+              @for (code of httpStatuses; track code) { <option [value]="code">{{ code }}</option> }
+              @if (filterHttpStatus && !httpStatuses.includes(filterHttpStatus)) {
+                <option [value]="filterHttpStatus">{{ filterHttpStatus }}</option>
+              }
             </select>
 
             <button class="btn-apply" (click)="applyFilters()">Apply</button>
@@ -226,6 +236,15 @@
           </div>
         }
 
+        <!-- Not a line of listBanner(): that one speaks of the rows on screen, and these are
+             whole — they are the last search's, and no search has run since. -->
+        @if (refusal(); as refused) {
+          <div class="tql-error" id="bound-refusal" role="alert">
+            <lucide-icon name="alert-circle" [size]="12" />
+            {{ refused.bound }} is not a number, so the search did not run: write it as 250, 0.5 or 1e-3
+          </div>
+        }
+
         <!-- Outside the mode branch: a stream can die halfway in EITHER mode (spent time budget,
              unreadable segment), and inside the @else the filter bar's failures had nowhere to
              appear — the rows it managed to load sat there looking complete.
@@ -238,7 +257,7 @@
              by how many rows happened to fit. The banner now follows the LOSS; the frame that
              carried it decides nothing. -->
         @if (listBanner(); as banner) {
-          <div class="tql-error">
+          <div class="tql-error" role="alert">
             <lucide-icon name="alert-circle" [size]="12" />
             {{ banner }}
           </div>
@@ -456,7 +475,10 @@
 
                     <div class="trace-row-body">
                       <div class="trace-ts-line">
-                        <span class="trace-ts">{{ fmtTraceTime(trace.startTimeUnixNano) }}</span>
+                        <!-- The year, and the place of the span count, go with the list's width
+                             (traces.scss, the narrow list). -->
+                        @let when = fmtTraceTime(trace.startTimeUnixNano);
+                        <span class="trace-ts" [title]="when">{{ when.slice(0, 5) }}<span class="ts-year">{{ when.slice(5, 10) }}</span>{{ when.slice(10) }}</span>
                         <!-- hasRoot is false only where the list read the trace and found no root;
                              null (a TraceQL row) and undefined (an older server) are not that. -->
                         @if (trace.hasRoot === false) {
@@ -493,6 +515,9 @@
                                 [style.border-color]="svcColor(svc) + '44'">
                             {{ svc }}
                           </span>
+                        }
+                        @if (trace.spanCount > 1) {
+                          <span class="span-count low">{{ trace.spanCount }} spans</span>
                         }
                       </div>
                     </div>
@@ -534,7 +559,7 @@
             </div>
             <div class="detail-meta">
               <span class="meta-chip">{{ totalDurLabel() }}</span>
-              <span class="meta-chip">{{ traceSpans().length }} spans</span>
+              @if (!traceUnread()) { <span class="meta-chip">{{ traceSpans().length }} spans</span> }
             </div>
             <button class="icon-btn detail-close" (click)="closeTrace()" title="Close">
               <lucide-icon name="x" [size]="14" />
@@ -559,8 +584,12 @@
                     (click)="setTraceTab('details')">Details</button>
           </div>
 
+          <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
+          @if (!traceSpans().length) {
+            <div class="panel-empty">{{ traceUnread() ? 'The trace could not be read' : 'No spans found for this trace' }}</div>
+
           <!-- ── Timeline ─────────────────────────────────────────────────── -->
-          @if (activeTraceTab === 'timeline') {
+          } @else if (activeTraceTab === 'timeline') {
 
             <div class="waterfall">
 
@@ -786,7 +815,8 @@
 
           <!-- ── Flamegraph ───────────────────────────────────────────────── -->
           } @else if (activeTraceTab === 'flamegraph') {
-            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" />
+            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()"
+                             [extent]="extentLabel()" />
 
           <!-- ── Details tab ──────────────────────────────────────────────── -->
           } @else {

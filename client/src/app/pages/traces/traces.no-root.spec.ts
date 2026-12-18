@@ -36,7 +36,7 @@ Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
 
 const T0 = 1_700_000_000_000_000_000;
 const MS = 1_000_000;
-const HINT = 'The root span is not in this time range, so the duration is not known';
+const HINT = 'The list found no root span of this trace, so its duration is not known';
 
 function row(id: string, over: Partial<TraceRowDto>): TraceRowDto {
   return {
