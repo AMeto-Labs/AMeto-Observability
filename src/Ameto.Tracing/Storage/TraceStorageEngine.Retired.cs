@@ -184,7 +184,8 @@ public sealed partial class TraceStorageEngine
                 if (DeleteSegmentFilesOf(Path.Combine(_dataDir, f.Name), out var refused))
                 {
                     (gone ??= []).Add(f.Name);
-                    if (f.Refused)   // a name on for a look only: its files were deleted by its merge or retention
+                    // Refused before: counted. A name on for a look only is not — its files went with its merge or retention.
+                    if (f.Refused)
                     {
                         deleted++;
                         firstDeleted ??= f.Name;
@@ -308,11 +309,13 @@ public sealed partial class TraceStorageEngine
     /// </summary>
     private void ListLeftBehind(List<string> names)
     {
-        try { RetireDroppedRuns(_manifest.RemoveSegments([], names)); }
+        IReadOnlyList<string> dropped = [];
+        try { dropped = _manifest.RemoveSegments([], names); }
         catch (Exception ex) { LogLeftBehindNotListed(_logger, ex, names.Count, names[0]); }
         lock (_retiredGate)
             foreach (string n in names) ScheduleRetired(n, filesGone: false);
         WakeStatsRebuild();   // the index worker's wake: its idle wait was reckoned without these
+        RetireDroppedRuns(dropped);   // after the write's try: a refusal to close them is not one to list
     }
 
     // ── A removal the catalog would not write ────────────────────────────────────
@@ -339,6 +342,12 @@ public sealed partial class TraceStorageEngine
     private long _removalsKept;
 
     private long RemovalsKept => Interlocked.Read(ref _removalsKept);
+
+    /// <summary>
+    /// <see cref="_removalsKept"/> as the stop's try took its list (<see cref="WritePendingRemovals"/> at the stop), under the
+    /// same lock: every removal up to it the try wrote or said. Zero until it runs. Under <see cref="_retiredGate"/>.
+    /// </summary>
+    private long _keptSeenAtStop;
 
     /// <summary>
     /// Test seam: called right before retention's catalog write and before a removal the catalog refused is
@@ -376,7 +385,7 @@ public sealed partial class TraceStorageEngine
     /// in its own generation, so the catalog never names both the output's successor and a source whose spans it
     /// holds. LEFT IN THE LIST until that merge settles them — written (<see cref="RemovalsWritten"/>) or kept again
     /// with its own (<see cref="KeepRemoval"/>) — so a pass that ends in an exception between loses none of them
-    /// (#239's read, М4). One the index worker or the stop writes meanwhile is written twice, which takes out
+    /// (#239). One the index worker or the stop writes meanwhile is written twice, which takes out
     /// nothing more: the catalog passes over ids it no longer holds. Null when there is none.
     /// </summary>
     private List<PendingRemoval>? RemovalsMerging(HashSet<string> sourcePaths)
@@ -416,6 +425,7 @@ public sealed partial class TraceStorageEngine
         PendingRemoval[] pending;
         lock (_retiredGate)
         {
+            if (atStop) _keptSeenAtStop = _removalsKept;   // what this try writes or says: the stop says only what comes after
             if (_pendingRemovals.Count == 0) return null;
             pending = [.. _pendingRemovals];
         }
@@ -463,9 +473,10 @@ public sealed partial class TraceStorageEngine
     /// <summary>
     /// The stop's word on the removals the catalog refused after its try at them (<see cref="WritePendingRemovalsAtStop"/>):
     /// a merge or retention pass still at work while the stop waited for it. The door is closed, so they are not
-    /// written, and the next start reads again a file of them still in the data directory (#239's read, М3). Those
-    /// numbered after <paramref name="keptBefore"/> only: an earlier one still waiting was said by the try. Guarded,
-    /// as every line on the teardown's roads is (#137).
+    /// written, and the next start reads again a file of them still in the data directory (#239). Those numbered after
+    /// what the try saw only — <paramref name="keptBefore"/>, read before it, or later, as the try took its list
+    /// (<see cref="_keptSeenAtStop"/>): an earlier one still waiting was said by the try. Guarded, as every line on the
+    /// teardown's roads is (#137).
     /// </summary>
     private void SayRemovalsKeptAfter(long keptBefore)
     {
@@ -475,12 +486,15 @@ public sealed partial class TraceStorageEngine
             int     count = 0;
             string? first = null;
             lock (_retiredGate)
+            {
+                long seen = Math.Max(keptBefore, _keptSeenAtStop);
                 foreach (var p in _pendingRemovals)
-                    if (p.Kept > keptBefore)
+                    if (p.Kept > seen)
                     {
                         count++;
                         first ??= p.Names.FirstOrDefault();
                     }
+            }
             if (count > 0) LogRemovalNotWrittenAtStop(_logger, null, count, first ?? "");
         }
         catch (Exception) { /* the line is lost; the teardown is not */ }

@@ -293,6 +293,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
     internal int RunningThresholdFlushes => Volatile.Read(ref _runningThresholdFlushes);
 
+    /// <summary>Test hook: the count a threshold flush leaves behind when its finallys are skipped (<see cref="WaitThresholdFlushesOutByCount"/>), and its undoing.</summary>
+    internal void CountThresholdFlushForTest(int delta) => System.Threading.Interlocked.Add(ref _thresholdFlushesPastGate, delta);
+
     /// <summary>
     /// Threshold flushes past their gate and not yet returned, the ones that turn back at the disposed check included:
     /// the shutdown's stand-in for its drain, when the list of the flushes to wait for cannot be taken (out of memory),
@@ -4129,12 +4132,15 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// <summary>
     /// The drain's stand-in when it waited for nothing (<see cref="DisposeCoreAsync"/>): every threshold flush past its gate
     /// is counted with nothing allocated (<see cref="_thresholdFlushesPastGate"/>), and waited for by that count. One that
-    /// passes its gate from now on finds the store disposed and turns back, so the count only falls to zero. No budget of
-    /// its own, as the drain has none.
+    /// passes its gate from now on finds the store disposed and turns back. The count does not fall for a flush whose
+    /// finallys were skipped — out of memory past its builder's tries (<see cref="OwnerTaskMethodBuilder"/>) — but that
+    /// flush's task has ended, and its entry has left the flushes in flight (<see cref="_inFlightFlushes"/>): the wait
+    /// ends on either, and an empty list is read without allocating. It waits for ever only when one flush lost both,
+    /// its count and its entry. No budget of its own, as the drain has none.
     /// </summary>
     private void WaitThresholdFlushesOutByCount(Exception? failure)
     {
-        while (Volatile.Read(ref _thresholdFlushesPastGate) != 0) Thread.Sleep(10);
+        while (Volatile.Read(ref _thresholdFlushesPastGate) != 0 && !_inFlightFlushes.IsEmpty) Thread.Sleep(10);
         try { _logger.LogError(failure, "Metric shutdown could not take the list of the threshold flushes to wait for; it waited for the ones under way by their count, and the teardown goes on"); }
         catch (Exception) { /* the line is lost; the teardown is not */ }
     }

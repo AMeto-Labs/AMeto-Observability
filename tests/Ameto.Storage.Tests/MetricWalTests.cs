@@ -1554,6 +1554,30 @@ public sealed class MetricWalTests : IAsyncLifetime
     /// past their gate, or polled for — and the log says which way it waited. The list used to fail the drain before
     /// any wait, and the close went on under the flush, with no line (#178's road).
     /// </summary>
+    /// <summary>
+    /// A THRESHOLD FLUSH WHOSE FINALLYS WERE SKIPPED DOES NOT HOLD THE STOP FOR EVER. Out of memory past its builder's tries,
+    /// a flush ends without giving back its count; at the stop the list of the flushes to wait for cannot be taken either.
+    /// The wait by the count ends all the same: no flush is in flight. It waited for ever.
+    /// </summary>
+    [Fact]
+    public async Task Shutdown_does_not_wait_for_ever_on_a_count_a_flush_left_behind()
+    {
+        var log    = new RecordingLogger();
+        var engine = NewEngine(logger: log);
+        engine.CountThresholdFlushForTest(+1);
+        engine.OnThresholdDrainForTest = static () =>
+            throw new OutOfMemoryException("test: the list of the threshold flushes could not be allocated");
+
+        // Off this thread: a wait for ever fails the test at the guard. The count is given back after, so that such a wait
+        // ends and the class's teardown, which closes the engine again, does not hang the run.
+        try     { await Task.Run(() => engine.DisposeAsync().AsTask()).WaitAsync(HangGuard); }
+        finally { engine.CountThresholdFlushForTest(-1); }
+
+        Assert.True(log.Saw(Microsoft.Extensions.Logging.LogLevel.Error,
+                            "Metric shutdown could not take the list of the threshold flushes to wait for", out _), "no line said how the shutdown waited");
+        Ameto.Testing.TestDataDirectory.Delete(_dir);
+    }
+
     [Theory]
     [InlineData("the list", "Metric shutdown could not take the list of the threshold flushes to wait for")]
     [InlineData("<DrainThresholdFlushesAsync>", "Metric shutdown could not set up its wait for the threshold flushes")]
@@ -1611,6 +1635,7 @@ public sealed class MetricWalTests : IAsyncLifetime
         Assert.IsType<OutOfMemoryException>(error);
         Assert.Equal(failedAt == "the list" ? 1 : 0, log.Count(Microsoft.Extensions.Logging.LogLevel.Error,
             "Metric shutdown could not take the list"));   // the count stands in only for a drain that waited for nothing
+        Ameto.Testing.TestDataDirectory.Delete(_dir);   // the engine is closed: nothing holds a file of it
     }
 
     /// <summary>

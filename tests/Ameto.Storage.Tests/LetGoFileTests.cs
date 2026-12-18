@@ -760,6 +760,32 @@ public sealed class LetGoFileTests : IDisposable
     }
 
     /// <summary>
+    /// A REMOVAL KEPT AS THE STOP BEGINS ITS TRY IS SAID ONCE. One merge's removal waits when the stop begins; another merge
+    /// is refused as the stop's try begins, and keeps its own in that one's place. The try takes it in its list, is refused,
+    /// and says it; the stop does not say it a second time once the phases have ended.
+    /// </summary>
+    [Fact]
+    public void A_removal_kept_as_the_stops_try_begins_is_said_once()
+    {
+        string dir = Dir("kept-as-stop-begins");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        WriteTwoSources(e);
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        Assert.Equal(1, e.PendingRemovalsForTest);
+        for (int k = 0; k < 100; k++) Write(e, 201 + (ulong)k, BaseNano + (400 + k) * Ms);
+        Flush(e);
+
+        e._beforeStopRemovalsForTest   = e.CompactSmallSegments;   // refused too: its removal, kept as the try begins
+        e._beforeCatalogRemovalForTest = static () => throw new IOException("injected: still refused");
+        e.Dispose();
+
+        Assert.Equal(1, e.PendingRemovalsForTest);
+        Assert.Single(log.All, static l => l.Level == MsLogLevel.Warning && l.Message.Contains("before the stop", StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// A NAME LEAVES THE LIST ONLY WHEN THE FILE SYSTEM SAYS ITS FILES ARE GONE — not when it could not look. The tick
     /// deletes a held source once it is let go, but the look at its <c>.trc</c> fails: the name stays listed and on the
     /// retry, and goes on the next try, when the look answers.
