@@ -442,6 +442,34 @@ public sealed class FilterRefusesNonsenseTests
     public void A_call_to_id_is_read_by_the_lexical_rules_of_XPath(string xpath, bool callsId) =>
         Assert.Equal(callsId, FilterParser.CallsId(xpath));
 
+    /// <summary>
+    /// As deep as the parser of .NET takes (199 on .NET 10; one more is "too complex"), an XPath is read as any other and
+    /// answers each value; one deeper is refused where the filter is read.
+    /// </summary>
+    [Fact]
+    public void An_XPath_nested_as_deep_as_dotnet_takes_answers_each_value()
+    {
+        static string Nested(int depth) => new string('(', depth) + "//a" + new string(')', depth);
+        static bool Compiles(string xpath)
+        {
+            try { System.Xml.XPath.XPathExpression.Compile(xpath); return true; }
+            catch (System.Xml.XPath.XPathException) { return false; }
+        }
+        int deepest = 1;
+        while (deepest < 1_000 && Compiles(Nested(deepest + 1))) deepest++;
+        Assert.True(deepest is > 10 and < 1_000, $"setup: .NET took {deepest}");
+
+        var filter = CompiledFilter.Compile($"fromXml(p, '{Nested(deepest)}') = '200'");
+        var found  = Event(LogLevel.Error, ("p", "<r><a>200</a></r>"));
+        var other  = Event(LogLevel.Error, ("p", "<r><a>404</a></r>"));
+        for (int i = 0; i < 100; i++)
+        {
+            Assert.True(filter.Matches(found));
+            Assert.False(filter.Matches(other));
+        }
+        Assert.StartsWith(NoXPath, Rejects($"fromXml(p, '{Nested(deepest + 1)}') = '200'").Message);
+    }
+
     /// <summary>Refused where the filter is read: the parser of .NET has a bound of its own on nesting.</summary>
     [Fact]
     public void An_XPath_nested_past_any_use_is_refused()

@@ -272,9 +272,12 @@ public sealed class AnyElementTests
                      "Items[%].Tags = 'x'", "contains(Items[%].Sku, '-1')", "Items[%].Sku like '%2'",
                      "Orders[%].Lines[%].Sku = 'B-2'", "Codes[%] = 404", "Items[%].Sku <> 'A-1'",
                      "not (Items[%].Sku = 'A-1')", "Deep.A.B.C.D.E.F[%].G = 'A-1'", "Deep.A.B[%].C = 'A-1'",
+                     .. Trigrammed, "Deep.A.B.C.D.E.F[%].G like 'A-1%'",
                  ])
         {
             var filter = CompiledFilter.Compile(text);
+            // Text of three characters or more, on a path the index walks: the trigram index is asked, as for [0].
+            Assert.True(Trigrammed.Contains(text) == filter.GetTrigramHints().Count > 0, $"`{text}`: trigram hints {filter.GetTrigramHints().Count}");
             var scan   = new List<ulong>();
             var seen   = new List<ulong>();
             for (int i = 0; i < events.Count; i++)
@@ -295,8 +298,11 @@ public sealed class AnyElementTests
 
             Assert.True(scan.SequenceEqual(seen), $"`{text}`: scan [{string.Join(",", scan)}], index [{string.Join(",", seen)}]");
         }
-        Assert.True(narrowed >= 3, $"the index narrowed {narrowed} of the filters");   // it was asked, not only bypassed
+        Assert.True(narrowed >= 3 + Trigrammed.Length, $"the index narrowed {narrowed} of the filters");   // it was asked, not only bypassed
     }
+
+    private static readonly string[] Trigrammed =
+        ["contains(Items[%].Sku, 'A-1')", "Items[%].Sku like 'B-2%'", "startsWith(Items[%].Sku, 'C-3')", "Orders[%].Lines[%].Sku like '%a-2'"];
 
     // ── What it costs ─────────────────────────────────────────────────────────
 
