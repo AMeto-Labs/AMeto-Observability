@@ -3475,7 +3475,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "[{MinNano}, {MaxNano}] it covered is recorded as unreadable, so queries over "
               + "that range will report truncation rather than claim to be complete",
                 file, minNano, maxNano);
-            DeleteSegmentFiles(file);
+            DeleteOrList(file, "the start, as unreadable");
         }
         else
         {
@@ -4591,8 +4591,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     private void AdoptUnnamedSegmentsCore()
     {
-        lock (_unnamedSegments)
-            if (_unnamedSegments.Count == 0) return;
+        if (!HasPendingRemovals)
+            lock (_unnamedSegments)
+                if (_unnamedSegments.Count == 0) return;
 
         // THE WHOLE QUEUE IN ONE GENERATION, AND ONE SNAPSHOT REPLACEMENT. The queue used to be the
         // tail of a flush whose registration failed — a path or two — and adopting it one path at a
@@ -4604,6 +4605,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // commits on every tick. AdoptSegments is the load's own answer to exactly that.
         lock (_adoptionGate)
         {
+            // THE REMOVALS THE CATALOG REFUSED, FIRST, under this gate: a merge's output adopted while the catalog
+            // still names its sources is the double count the removal is kept against. One whose removal will not
+            // write yet stays queued, unnamed (waitingSources).
+            var waitingSources = WritePendingRemovals(atStop: false);
+
             // THE QUEUE FIRST, THEN THE SNAPSHOT — in this order (#183 round 4). A segment is queued only
             // after its publish (a flush's, the load's, a retry's, a merge's), so every path in this copy
             // of the queue is in the snapshot read after it, unless something has taken it out since:
@@ -4630,6 +4636,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 // A merge has claimed it: it is leaving the catalog and the disk. Left queued; the
                 // next pass finds it gone from the snapshot (or its file gone) and drops it.
                 if (_mergingPaths.Contains(path)) continue;
+
+                // A merge's output whose sources the catalog still names: left queued until their removal writes.
+                if (waitingSources is not null && waitingSources.Contains(path)) continue;
 
                 // OFF THE QUEUE, UNNAMED, when there is nothing to name: not in the snapshot — a merge or
                 // retention took it out; named already — which nothing does today: a path is queued only at
@@ -5601,6 +5610,20 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // never see a segment the catalog has not heard of — and it takes the sources' coverage
         // with them, because an index vouching for a file that is about to be unlinked is the
         // silent-loss shape this whole design exists to prevent.
+        //
+        // THE REMOVAL IS RESOLVED BEFORE THE WRITE, so that a refused write can keep it (KeepRemoval) — after
+        // the claim all the same. With it go the removals an earlier merge could not write whose output is one
+        // of these sources: this generation writes them too, or the catalog would name this pass's output and,
+        // beside it, a source of a source whose spans it holds.
+        var removedIds = CatalogIdsOfSources(processed, processedPaths);
+        var folded     = TakeRemovalsMerging(processedPaths);
+        if (folded is not null)
+            foreach (var p in folded)
+            {
+                removedIds.AddRange(p.Ids);
+                sourceNames.AddRange(p.Names);
+            }
+
         TraceIndexRun? run = null;
         bool mergedUnnamed = false;
         try
@@ -5615,10 +5638,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             if (run is { } fresh && !_index.Add(fresh)) run = null;
 
             var orphaned = _manifest.ReplaceSegments(
-                CatalogIdsOfSources(processed, processedPaths),
+                removedIds,
                 new TraceSegmentEntry(mergedId, merged.FilePath,
                                       merged.MinStartNano, merged.MaxStartNano, merged.SpanCount),
                 run, sourceNames);
+            if (folded is not null)
+                lock (_retiredGate)   // deleted, most of them, while the list could not name them: the retry's look takes them off
+                    foreach (var p in folded)
+                        foreach (string n in p.Names)
+                            if (!_retiredRetry.ContainsKey(n)) ScheduleRetired(n, filesGone: false);
 
             // The sources' runs close here and their files are deleted below with the rest of
             // the sidecars. After the merged run is open, so a reader never finds the key in
@@ -5641,6 +5669,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // is spans-*.tix, which the startup sweep does not touch (it takes tix-L* only),
             // so nothing would ever collect it either.
             if (run is { } stranded) _index.Remove([stranded.FilePath], deleteFiles: true);
+            // The sources' own runs close as they do when the write succeeds: nothing in the snapshot is theirs
+            // from the swap below, and DeleteLetGoFiles deletes their .tix.
+            _index.Remove(processed.Select(static s => IndexPathFor(s.FilePath)));
 
             // And the queue, because the log line below used to be a promise this engine had
             // stopped keeping. "Adopted on the next start" was literal: BackfillNextSegment
@@ -5657,6 +5688,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
               + "published and queryable, and is queued for adoption by the background worker",
                 merged.FilePath);
         }
+        // A REFUSED WRITE LEFT THE CATALOG NAMING THE SOURCES, and a source whose delete below is refused as well
+        // was read at the next start beside the output, which holds its spans: they counted twice. The removal is
+        // kept and written again (WritePendingRemovals) — before the output is adopted, by a merge of the output,
+        // at the stop. Kept BEFORE the output is queued below, so adoption never finds the output without it.
 
         mergedTraceIndex?.Release();   // the writer's refs: the merged run (if any) holds its own copies now
         _compactionStageForTest?.Invoke(CompactionStage.Catalogued);
@@ -5671,7 +5706,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         }
         finally { _lock.ExitWriteLock(); }
 
-        if (mergedUnnamed) lock (_unnamedSegments) _unnamedSegments.Add(merged.FilePath);
+        if (mergedUnnamed)
+        {
+            KeepRemoval(removedIds, sourceNames, merged.FilePath);
+            lock (_unnamedSegments) _unnamedSegments.Add(merged.FilePath);
+        }
 
         DeleteLetGoFiles(processedPaths, "a merge");   // only the segments merged: .trc and every sidecar
         lock (_summaryRows)
@@ -7127,6 +7166,20 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             _logger.LogError(ex, "Final span flush failed — the WAL replays the tier next start");
         }
 
+        // ── The removals the catalog refused to a merge or retention, once more: what this writes, the next start
+        //    does not read again (WritePendingRemovalsAtStop). After the flush and before the close, an ordinary
+        //    heavy phase, out of the same budget.
+        if (HasPendingRemovals)
+        {
+            try { await Task.Run(WritePendingRemovalsAtStop).WaitAsync(budget).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "The trace catalog's last try at the merge or retention steps it had refused did not end within "
+                  + "{Budget}s or failed — the next start may read their files again", _shutdownWaitBudget.TotalSeconds);
+            }
+        }
+
         // ── Close the door. A full fence: the other half of each handshake (WriteSpan,
         //    TryBeginHeavyPhase, TryEnterEngine) is a lock-free read, and a store sinking below
         //    those loads would let a phase start after shutdown had stopped counting.
@@ -7228,16 +7281,23 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // index vouching for data that is gone; a file outliving its entry is one the catalog lists
         // as let go of, in the same write, which the next load deletes instead of reading it.
         IReadOnlyList<string> orphanedRuns = [];
+        var removedIds   = toDelete.Select(static s => s.SegmentId).Where(static id => id != 0).ToList();
+        var removedNames = toDelete.Select(static s => Path.GetFileName(s.FilePath)).ToList();
         try
         {
-            orphanedRuns = _manifest.RemoveSegments(
-                toDelete.Select(static s => s.SegmentId).Where(static id => id != 0).ToList(),
-                toDelete.Select(static s => Path.GetFileName(s.FilePath)).ToList());
+            if (toDelete.Count > 0)
+            {
+                _beforeCatalogRemovalForTest?.Invoke();   // test seam: a manifest write that fails
+                orphanedRuns = _manifest.RemoveSegments(removedIds, removedNames);
+            }
         }
         catch (Exception ex)
         {
+            // Kept and written again (WritePendingRemovals): a file whose delete below is refused as well is then
+            // still deleted at the next start rather than read again.
+            KeepRemoval(removedIds, removedNames, mergedPath: null);
             _logger.LogWarning(ex, "Could not update the trace catalog while pruning — "
-                                 + "the stale entries are dropped on the next start");
+                                 + "the background worker writes it again, and the stop once more");
         }
 
         // Close the runs before their files go: a reader holding an open handle to a deleted .tix

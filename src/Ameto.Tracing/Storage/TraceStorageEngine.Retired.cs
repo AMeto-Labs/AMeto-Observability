@@ -20,6 +20,15 @@ namespace Ameto.Tracing.Storage;
 // start deletes a listed file instead of reading it: no comparison, no adoption, nothing in redundant/. What
 // the list does not hold — the name of a manifest write that failed, a leftover of an earlier build — is the
 // set-aside's, as before.
+//
+// A WRITE THE CATALOG REFUSES is the other half. A merge whose catalog write failed published its output
+// unnamed and deleted its sources, while the catalog went on naming them: a source whose delete was refused
+// as well was catalogued at the next start, the output beside it was adopted — the set-aside compares only
+// what the catalog does not name — and the source's spans counted twice; so too once the index worker had
+// adopted the output. Now the removal the write refused is kept (PendingRemoval) and written again: on the
+// index worker's tick, before anything is adopted — the output only once its sources are out — by the next
+// merge that takes that output as a source, in its own generation, and once more at the stop. What is left
+// is a stop that cannot write it either, or no stop at all: said at the stop, and in the release note.
 public sealed partial class TraceStorageEngine
 {
     /// <summary>A file let go of whose delete is to be tried again, and when. Under <see cref="_retiredGate"/>.</summary>
@@ -247,6 +256,144 @@ public sealed partial class TraceStorageEngine
         return FileLook.Of(path) == FilePresence.Gone;
     }
 
+    /// <summary>
+    /// Deletes a segment the start let go of itself — one it found damaged (<see cref="MeetDamagedColdSegment"/>)
+    /// — with every sidecar. What a refusal leaves is listed, as a merge's is, and tried again: a <c>.stats</c>
+    /// beside a deleted <c>.trc</c> was otherwise there for good, since the start lists <c>.trc</c> files only.
+    /// </summary>
+    private void DeleteOrList(string trcPath, string what)
+    {
+        if (DeleteSegmentFilesOf(trcPath, out var refused)) return;
+        ListLeftBehind([Path.GetFileName(trcPath)]);
+        LogLetGoNotDeleted(_logger, refused, 1, what, Path.GetFileName(trcPath), DeferredRetryDelayMs(0) / 1_000);
+    }
+
+    /// <summary>
+    /// Puts <paramref name="names"/> on the manifest's list — files a delete or a move left in the data directory
+    /// that nothing will read again — and their delete on the retry. A write that is refused leaves the retry
+    /// alone to do it, for the life of the process.
+    /// </summary>
+    private void ListLeftBehind(List<string> names)
+    {
+        try { _manifest.RemoveSegments([], names); }
+        catch (Exception ex) { LogLeftBehindNotListed(_logger, ex, names.Count, names[0]); }
+        lock (_retiredGate)
+            foreach (string n in names) ScheduleRetired(n, filesGone: false);
+        WakeStatsRebuild();   // the index worker's wake: its idle wait was reckoned without these
+    }
+
+    // ── A removal the catalog would not write ────────────────────────────────────
+
+    /// <summary>
+    /// What a merge or retention took out of the snapshot and the catalog would not write: the ids that leave
+    /// it, the file names that go on its list, and — a merge's — the output that holds their spans, published
+    /// unnamed and queued for adoption. Under <see cref="_retiredGate"/>.
+    /// </summary>
+    private sealed class PendingRemoval(ulong[] ids, string[] names, string? mergedPath)
+    {
+        public readonly ulong[]  Ids        = ids;
+        public readonly string[] Names      = names;
+        public readonly string?  MergedPath = mergedPath;
+    }
+
+    /// <summary>The removals waiting to be written, oldest first. Under <see cref="_retiredGate"/>.</summary>
+    private readonly List<PendingRemoval> _pendingRemovals = [];
+
+    /// <summary>
+    /// Test seam: called right before retention's catalog write and before a removal the catalog refused is
+    /// written again — what it throws, that write threw. Null in production.
+    /// </summary>
+    internal Action? _beforeCatalogRemovalForTest;
+
+    /// <summary>Test hook: how many removals wait to be written.</summary>
+    internal int PendingRemovalsForTest { get { lock (_retiredGate) return _pendingRemovals.Count; } }
+
+    private bool HasPendingRemovals { get { lock (_retiredGate) return _pendingRemovals.Count > 0; } }
+
+    /// <summary>Keeps a removal the catalog refused, to be written again (<see cref="WritePendingRemovals"/>).</summary>
+    private void KeepRemoval(List<ulong> ids, List<string> names, string? mergedPath)
+    {
+        lock (_retiredGate) _pendingRemovals.Add(new PendingRemoval([.. ids], [.. names], mergedPath));
+    }
+
+    /// <summary>
+    /// Takes out the removals whose merged output is one of <paramref name="sourcePaths"/> — a merge of that
+    /// output writes them in its own generation, so the catalog never names both the output's successor and a
+    /// source whose spans it holds. Null when there is none.
+    /// </summary>
+    private List<PendingRemoval>? TakeRemovalsMerging(HashSet<string> sourcePaths)
+    {
+        lock (_retiredGate)
+        {
+            List<PendingRemoval>? taken = null;
+            for (int i = 0; i < _pendingRemovals.Count; i++)
+                if (_pendingRemovals[i].MergedPath is { } m && sourcePaths.Contains(m)) (taken ??= []).Add(_pendingRemovals[i]);
+            if (taken is not null)
+                foreach (var p in taken) _pendingRemovals.Remove(p);
+            return taken;
+        }
+    }
+
+    /// <summary>
+    /// Writes every removal the catalog refused, in one generation, and closes the runs it drops. Under
+    /// <see cref="_adoptionGate"/>: adoption asks first, and leaves unnamed each output whose sources the
+    /// catalog still names — what this returns, null when none. The names written are put on the retry as
+    /// well: their files may be gone already, deleted while the list could not name them, and the retry's
+    /// look takes such a name off again.
+    /// </summary>
+    private HashSet<string>? WritePendingRemovals(bool atStop)
+    {
+        PendingRemoval[] pending;
+        lock (_retiredGate)
+        {
+            if (_pendingRemovals.Count == 0) return null;
+            pending = [.. _pendingRemovals];
+        }
+        var ids   = new List<ulong>();
+        var names = new List<string>();
+        foreach (var p in pending)
+        {
+            ids.AddRange(p.Ids);
+            names.AddRange(p.Names);
+        }
+        try
+        {
+            _beforeCatalogRemovalForTest?.Invoke();
+            RetireDroppedRuns(_manifest.RemoveSegments(ids, names));
+        }
+        catch (Exception ex)
+        {
+            if (atStop) LogRemovalNotWrittenAtStop(_logger, ex, pending.Length, pending[0].Names.FirstOrDefault() ?? "");
+            else        LogRemovalNotWritten(_logger, ex, pending.Length);
+            HashSet<string>? waiting = null;
+            foreach (var p in pending)
+                if (p.MergedPath is { } m) (waiting ??= new HashSet<string>(StringComparer.Ordinal)).Add(m);
+            return waiting;
+        }
+        lock (_retiredGate)
+        {
+            foreach (var p in pending) _pendingRemovals.Remove(p);
+            foreach (string n in names)
+                if (!_retiredRetry.ContainsKey(n)) ScheduleRetired(n, filesGone: false);
+        }
+        LogRemovalWritten(_logger, pending.Length);
+        return null;
+    }
+
+    /// <summary>
+    /// The stop's try at the removals the catalog refused, after the final flush: what it writes, the next start
+    /// does not read again. One that still will not write is said — the stop is the last chance this process has.
+    /// </summary>
+    private void WritePendingRemovalsAtStop()
+    {
+        if (!HasPendingRemovals || !TryBeginHeavyPhase()) return;
+        try
+        {
+            lock (_adoptionGate) WritePendingRemovals(atStop: true);
+        }
+        finally { EndHeavyPhase(); }
+    }
+
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "{Count} trace segment(s) let go of by {What} could not be deleted, {First} the first — another "
                 + "program holds a file of it, or the file system did not answer. They are not read again: the catalog "
@@ -265,4 +412,25 @@ public sealed partial class TraceStorageEngine
     [LoggerMessage(Level = LogLevel.Debug,
         Message = "The trace catalog could not take {Count} deleted segment(s) off its list of files let go of; tried again")]
     private static partial void LogRetiredNotForgotten(ILogger logger, Exception exception, int count);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The trace catalog could not list {Count} trace segment(s) whose files are left in the data directory, "
+                + "{First} the first: they are deleted from the background for as long as the server runs, and a start "
+                + "that finds them reads them again")]
+    private static partial void LogLeftBehindNotListed(ILogger logger, Exception exception, int count, string first);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "The trace catalog took out {Count} merge or retention step(s) whose write it had refused")]
+    private static partial void LogRemovalWritten(ILogger logger, int count);
+
+    [LoggerMessage(Level = LogLevel.Debug,
+        Message = "The trace catalog still refuses to take out {Count} merge or retention step(s); tried again")]
+    private static partial void LogRemovalNotWritten(ILogger logger, Exception exception, int count);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The trace catalog could not take out {Count} merge or retention step(s) before the stop, {First} the "
+                + "first file: it still names segments whose files were deleted or are going. A file of them still in "
+                + "the data directory is read again by the next start, and where a merge's output holds its spans they "
+                + "count twice in the window statistics, the trace volume and the trace list until retention removes them")]
+    private static partial void LogRemovalNotWrittenAtStop(ILogger logger, Exception exception, int count, string first);
 }

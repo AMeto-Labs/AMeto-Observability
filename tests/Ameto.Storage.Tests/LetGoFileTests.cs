@@ -18,6 +18,11 @@ namespace Ameto.Storage.Tests;
 /// list of files let go of, the delete is tried again on the index worker's tick until the file system says the
 /// <c>.trc</c> and every sidecar are gone, and a start deletes a listed file instead of reading it. A refusal is
 /// made here by a seam that throws for chosen paths, on every system: Linux removes a file under an open handle.</para>
+///
+/// <para>A removal the catalog refused to write is kept and written again — by the index worker before it adopts
+/// anything, by a merge of the unnamed output, at the stop — and what a start lets go of itself (a damaged
+/// segment, a sidecar the set-aside could not move) is listed the same way. The double count the kept removal
+/// closes is shown on <c>main</c>'s own seams in <see cref="RefusedCatalogWriteTests"/>.</para>
 /// </summary>
 public sealed class LetGoFileTests : IDisposable
 {
@@ -366,6 +371,259 @@ public sealed class LetGoFileTests : IDisposable
             Assert.True(SpinWait.SpinUntil(() => e.RetiredListedForTest.Length == 0, TimeSpan.FromSeconds(5)), "the name stayed on the list");
         }
         finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    // ── A removal the catalog refused ──────────────────────────────────────────
+
+    /// <summary>
+    /// A REMOVAL THE CATALOG STILL REFUSES AT THE STOP IS SAID. A merge's catalog write is refused, and so is the
+    /// delete of a source; the stop tries the removal once more and is refused too. A Warning says what the next
+    /// start does — reads the source again, beside the output — and the catalog on disk still names both sources:
+    /// what is left of the double count, said in the release note.
+    /// </summary>
+    [Fact]
+    public void A_removal_the_catalog_still_refuses_at_the_stop_is_said()
+    {
+        string dir = Dir("stop-refused");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        WriteTwoSources(e);
+        string[] sources = Sources(e);
+        e._beforeRetiredDeleteForTest       = p => { if (p == sources[0]) throw new IOException("held by another program"); };
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        e._beforeCatalogRemovalForTest = static () => throw new IOException("injected: still refused");
+        e.Dispose();
+
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains("before the stop", StringComparison.Ordinal)
+                                 && sources.Any(s => l.Message.Contains(Path.GetFileName(s), StringComparison.Ordinal)));
+        var onDisk = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(2, onDisk.Segments.Count);
+        Assert.Empty(onDisk.Retired);
+        Assert.True(File.Exists(sources[0]));
+    }
+
+    /// <summary>
+    /// WHAT RETENTION COULD NOT WRITE, THE TICK WRITES. Retention's catalog write is refused and so is the delete
+    /// of the segment it expired: the catalog on disk still names it, and the removal waits. A tick still refused
+    /// leaves it waiting; the next writes it — the segment out, its name on the list — and the retry deletes the
+    /// file and takes the name off.
+    /// </summary>
+    [Fact]
+    public async Task What_retention_could_not_write_the_tick_writes()
+    {
+        string dir = Dir("retention-refused");
+        var    e   = Open(dir, load: false);
+        long   now = 0;
+        e._clockMsForTest = () => now;
+        for (int k = 0; k < 10; k++) Write(e, 1 + (ulong)k, BaseNano + k * Ms);
+        Flush(e);
+        string old = Assert.Single(e.ColdSegmentsForTest).FilePath, name = Path.GetFileName(old);
+        e._beforeRetiredDeleteForTest  = p => { if (p == old) throw new IOException("held by another program"); };
+        e._beforeCatalogRemovalForTest = static () => throw new IOException("injected: the manifest write failed");
+
+        Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));
+        Assert.Equal(1, e.PendingRemovalsForTest);
+        Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments);    // still named on disk
+        e.AdoptUnnamedSegments();                                                 // the tick, still refused
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        e._beforeCatalogRemovalForTest = null;
+        e.AdoptUnnamedSegments();                                                 // the next tick
+        Assert.Equal(0, e.PendingRemovalsForTest);
+        var onDisk = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Empty(onDisk.Segments);
+        Assert.Equal(new[] { name }, onDisk.Retired);
+
+        e._beforeRetiredDeleteForTest = null;
+        now += 10_000;
+        e.RetryRetiredDeletes();
+        Assert.All(AllFilesOf(old), f => Assert.False(File.Exists(f), $"{Path.GetFileName(f)} is still in the data directory"));
+        Assert.Empty(TraceManifest.Load(dir, NullLogger.Instance).Retired);
+    }
+
+    /// <summary>
+    /// AN OUTPUT WHOSE SOURCES THE CATALOG STILL NAMES IS NOT ADOPTED. The tick finds the removal still refused:
+    /// the output stays unnamed and queued, and the catalog never names it beside its sources. The next tick
+    /// writes the removal, then adopts it.
+    /// </summary>
+    [Fact]
+    public void An_output_whose_sources_the_catalog_still_names_is_not_adopted()
+    {
+        string dir = Dir("adoption-waits");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        string output = Assert.Single(e.ColdSegmentsForTest).FilePath;
+
+        e._beforeCatalogRemovalForTest = static () => throw new IOException("injected: still refused");
+        e.AdoptUnnamedSegments();
+        Assert.Equal(0UL, Assert.Single(e.ColdSegmentsForTest).SegmentId);
+        Assert.Contains(output, e.UnnamedSegmentsForTest);
+        var onDisk = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(2, onDisk.Segments.Count);
+        Assert.DoesNotContain(output, onDisk.Segments.Values.Select(static s => s.FilePath));
+
+        e._beforeCatalogRemovalForTest = null;
+        e.AdoptUnnamedSegments();
+        Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest).SegmentId);
+        Assert.Equal(output, Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments.Values).FilePath);
+    }
+
+    /// <summary>
+    /// A MERGE OF THE UNNAMED OUTPUT WRITES WHAT ITS OWN MERGE COULD NOT, in its own generation. The first merge's
+    /// write is refused and a source is held; before any tick, a second merge takes the output and a new segment.
+    /// Its write takes the first merge's sources out with its own — or the catalog would name the second output
+    /// and, beside it, a held source whose spans it holds — and lists the held one, which the next start deletes.
+    /// </summary>
+    [Fact]
+    public async Task A_merge_of_the_unnamed_output_writes_the_removal_its_own_merge_could_not()
+    {
+        string dir = Dir("fold");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        string held = Sources(e)[0];
+        e._beforeRetiredDeleteForTest       = p => { if (p == held) throw new IOException("held by another program"); };
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        string first = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        for (int k = 0; k < 100; k++) Write(e, 201 + (ulong)k, BaseNano + (400 + k) * Ms);
+        Flush(e);
+        e.CompactSmallSegments();                                                 // the output and the new segment
+
+        string second = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.NotEqual(first, second);
+        Assert.Equal(0, e.PendingRemovalsForTest);
+        var onDisk = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(second, Assert.Single(onDisk.Segments.Values).FilePath);
+        Assert.Contains(Path.GetFileName(held), onDisk.Retired);
+        e.Dispose();
+
+        var reopened = Open(dir);
+        Assert.False(File.Exists(held), "the start read the held source again");
+        Assert.Equal(300L, await SpansCounted(reopened));
+    }
+
+    // ── What a start lets go of itself ────────────────────────────────────────
+
+    /// <summary>
+    /// A SIDECAR OF A DAMAGED SEGMENT THE START COULD NOT DELETE IS LISTED, AND DELETED. The start deletes a segment
+    /// whose bytes it refuses, with its sidecars; another program holds the <c>.stats</c>. It stayed beside no
+    /// <c>.trc</c> for good — the start lists <c>.trc</c> files only — and is now listed, said, and deleted by the
+    /// retry once let go.
+    /// </summary>
+    [Fact]
+    public void A_sidecar_of_a_damaged_segment_the_start_could_not_delete_is_listed_and_deleted()
+    {
+        string dir = Dir("damaged");
+        var    e   = Open(dir, load: false);
+        for (int k = 0; k < 10; k++) Write(e, 1 + (ulong)k, BaseNano + k * Ms);
+        Flush(e);
+        string trc = Assert.Single(e.ColdSegmentsForTest).FilePath, stats = Path.ChangeExtension(trc, ".stats");
+        Assert.True(File.Exists(stats), "the flush wrote no .stats");
+        e.Dispose();
+        using (var fs = new FileStream(trc, FileMode.Open, FileAccess.Write))
+        {
+            fs.Seek(-4, SeekOrigin.End);
+            fs.Write([0xDE, 0xAD, 0xBE, 0xEF]);   // the footer's magic: damaged, its header intact
+        }
+
+        var  log      = new Lines();
+        var  reopened = Open(dir, log, load: false);
+        long now      = 0;
+        bool refuse   = true;
+        reopened._clockMsForTest             = () => now;
+        reopened._beforeRetiredDeleteForTest = p => { if (refuse && p == stats) throw new IOException("held by another program"); };
+        reopened.LoadColdSegments();
+
+        Assert.False(File.Exists(trc), "the damaged segment was kept");
+        Assert.True(File.Exists(stats));
+        Assert.Equal(new[] { Path.GetFileName(trc) }, reopened.RetiredListedForTest);
+        Assert.Single(log.All, static l => l.Level == MsLogLevel.Warning
+                                        && l.Message.Contains("the start, as unreadable", StringComparison.Ordinal));
+
+        refuse = false;
+        now   += 10_000;
+        reopened.RetryRetiredDeletes();
+        Assert.False(File.Exists(stats), "the retry did not delete the sidecar");
+        Assert.Empty(reopened.RetiredListedForTest);
+    }
+
+    /// <summary>
+    /// A SIDECAR THE SET-ASIDE COULD NOT MOVE IS LISTED, AND DELETED FROM THE DATA DIRECTORY ONLY. A merge's source
+    /// put back by hand is set aside at the start, while another program holds its <c>.stats</c>: the <c>.trc</c>
+    /// goes into <c>redundant/</c>, the <c>.stats</c> stays beside nothing. Its name is listed and said; the retry
+    /// deletes the <c>.stats</c> and leaves what was set aside.
+    /// </summary>
+    [Fact]
+    public async Task A_sidecar_the_set_aside_could_not_move_is_listed_and_deleted()
+    {
+        string dir = Dir("left-beside"), kept = Dir("left-beside-kept");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        string source = Sources(e)[0], name = Path.GetFileName(source), stats = Path.ChangeExtension(source, ".stats");
+        string[] files = [.. FilesOf(source)];
+        Assert.Contains(stats, files);
+        foreach (string f in files) File.Copy(f, Path.Combine(kept, Path.GetFileName(f)));
+        e.CompactSmallSegments();
+        e.Dispose();
+        foreach (string f in files) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);   // put back by hand
+
+        var  log      = new Lines();
+        var  reopened = Open(dir, log, load: false);
+        long now      = 0;
+        reopened._clockMsForTest = () => now;
+        using (new FileStream(stats, FileMode.Open, FileAccess.Read, FileShare.Read))         // a move needs delete
+            reopened.LoadColdSegments();
+
+        string aside = Path.Combine(dir, TraceStorageEngine.RedundantDirectoryName, name);
+        Assert.True(File.Exists(aside), "the .trc was not set aside");
+        Assert.True(File.Exists(stats));
+        Assert.Equal(new[] { name }, reopened.RetiredListedForTest);
+        Assert.Single(log.All, static l => l.Level == MsLogLevel.Warning
+                                        && l.Message.Contains("could not be moved with it", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(reopened));
+
+        now += 10_000;
+        reopened.RetryRetiredDeletes();
+        Assert.False(File.Exists(stats), "the retry did not delete the sidecar left beside");
+        Assert.True(File.Exists(aside), "the retry deleted what was set aside");
+        Assert.Empty(reopened.RetiredListedForTest);
+    }
+
+    /// <summary>
+    /// A SIDECAR IN <c>redundant/</c> GOES ONLY WHEN ITS <c>.trc</c> IS IN NEITHER PLACE. Retention deletes the sidecar
+    /// whose <c>.trc</c> is "nowhere" — what a refused delete of a set-aside segment leaves, undatable, read by
+    /// nothing — and keeps one whose <c>.trc</c> is "aside" beside it or "in place" in the data directory, where a
+    /// set-aside may still be under way for it.
+    /// </summary>
+    [Theory]
+    [InlineData("nowhere",  false)]
+    [InlineData("aside",    true)]
+    [InlineData("in place", true)]
+    public async Task A_sidecar_in_redundant_goes_only_when_its_trc_is_in_neither_place(string trcIs, bool kept)
+    {
+        string dir   = Dir("orphan-" + trcIs.Replace(' ', '-'));
+        var    e     = Open(dir);
+        string aside = Path.Combine(dir, TraceStorageEngine.RedundantDirectoryName);
+        Directory.CreateDirectory(aside);
+        const string Stem = "spans-1-2-3-0badc0de";
+        string sidecar = Path.Combine(aside, Stem + ".stats");
+        File.WriteAllBytes(sidecar, [1, 2, 3]);
+        if (trcIs == "aside")    File.WriteAllBytes(Path.Combine(aside, Stem + ".trc"), [1, 2, 3]);   // undated: kept
+        if (trcIs == "in place") File.WriteAllBytes(Path.Combine(dir,   Stem + ".trc"), [1, 2, 3]);   // after the load: not read
+
+        await e.PruneAsync(TimeSpan.FromDays(1));
+        Assert.Equal(kept, File.Exists(sidecar));
     }
 
     // ── The manifest's list ────────────────────────────────────────────────────

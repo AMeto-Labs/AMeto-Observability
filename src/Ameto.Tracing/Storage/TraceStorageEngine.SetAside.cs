@@ -6,7 +6,10 @@ namespace Ameto.Tracing.Storage;
 // ── What a compaction that did not finish leaves behind ──────────────────────────
 //
 // A compaction writes its merged segment, moves the catalog from its sources to it, and then deletes the
-// sources' files — once, best effort (DeleteSegmentFiles). Any step can be the last one:
+// sources' files — once, best effort, until the catalog listed what a merge lets go of (TraceStorageEngine.
+// Retired.cs): a start now deletes a listed leftover instead of reading it, and what comes here is what the
+// list does not name — a leftover of a build before it, or of a stop the catalog's write was refused to.
+// Any step can be the last one:
 //   - a delete that is refused leaves a source's .trc: on Windows a handle that does not share delete keeps
 //     its file — an antivirus, a backup agent, or, in v1.0.7.134, a span scan's cursor that a read cut short
 //     left open;
@@ -95,6 +98,7 @@ public sealed partial class TraceStorageEngine
         long started  = Stopwatch.GetTimestamp();
         int  compared = 0;
         HashSet<string>? setAside = null;
+        List<string>? leftBeside = null;   // the names of those a sidecar of stayed in the data directory
         for (int i = 0; i < unknown.Count; i++)
         {
             var seg = unknown[i];
@@ -117,9 +121,18 @@ public sealed partial class TraceStorageEngine
             compared++;
             if (holders is null) continue;
 
-            if (!TryMoveAside(seg, holders, out string movedTo)) continue;
+            if (!TryMoveAside(seg, holders, out string movedTo, out bool sidecarLeft)) continue;
             LogSegmentSetAside(_logger, seg.FilePath, NamesOf(holders), movedTo);
             (setAside ??= new HashSet<string>(StringComparer.Ordinal)).Add(seg.FilePath);
+            if (sidecarLeft) (leftBeside ??= []).Add(Path.GetFileName(seg.FilePath));
+        }
+        // A SIDECAR THAT WOULD NOT MOVE stays beside no .trc, which the start does not list: its segment's name goes
+        // on the catalog's list of files let go of, and the retry deletes it from the data directory — never from
+        // redundant/, where its .trc now is.
+        if (leftBeside is not null)
+        {
+            LogSidecarsLeftBeside(_logger, leftBeside.Count, leftBeside[0]);
+            ListLeftBehind(leftBeside);
         }
         if (setAside is null) return loaded;
 
@@ -259,12 +272,19 @@ public sealed partial class TraceStorageEngine
     /// Moves <paramref name="seg"/>'s <c>.trc</c>, and each sidecar it still has, into
     /// <see cref="RedundantDirectoryName"/> — under a name no file there has (<see cref="FreePathAside"/>).
     /// False — and the segment adopted, as before — when the <c>.trc</c> will not move; a sidecar that will
-    /// not is left where it is, which nothing reads without its <c>.trc</c>.
+    /// not is left where it is, which nothing reads without its <c>.trc</c>, and said in
+    /// <paramref name="sidecarLeft"/>, for the caller to list.
+    ///
+    /// <para>THE <c>.trc</c> FIRST. A stop between two moves then leaves sidecars in the data directory beside no
+    /// <c>.trc</c> — inert — and never a sidecar in <c>redundant/</c> whose <c>.trc</c> is still where a start would
+    /// compare it again; the sweep of <c>redundant/</c> (<see cref="DeleteOrphanSidecarsAside"/>) asks both places
+    /// all the same.</para>
     /// </summary>
-    private bool TryMoveAside(SpanSegmentInfo seg, List<SpanSegmentInfo> holders, out string movedTo)
+    private bool TryMoveAside(SpanSegmentInfo seg, List<SpanSegmentInfo> holders, out string movedTo, out bool sidecarLeft)
     {
         string dir = Path.Combine(_dataDir, RedundantDirectoryName);
         movedTo = Path.Combine(dir, Path.GetFileName(seg.FilePath));
+        sidecarLeft = false;
         try
         {
             Directory.CreateDirectory(dir);
@@ -280,7 +300,7 @@ public sealed partial class TraceStorageEngine
         {
             string sidecar = Path.ChangeExtension(seg.FilePath, ext);
             try { if (File.Exists(sidecar)) File.Move(sidecar, Path.ChangeExtension(movedTo, ext)); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* left beside: inert without its .trc */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sidecarLeft = true; }   // left beside: inert without its .trc
         }
         return true;
     }
@@ -350,7 +370,49 @@ public sealed partial class TraceStorageEngine
             if (!File.Exists(trc)) removed++;
         }
         if (removed > 0) LogRedundantSegmentsPruned(_logger, removed, dir);
+        DeleteOrphanSidecarsAside(dir);
         return removed;
+    }
+
+    /// <summary>
+    /// Deletes each sidecar in <paramref name="dir"/> whose <c>.trc</c> is in neither it nor the data directory —
+    /// what a delete above left when one of a segment's files was refused, or a stop between two of them. Nothing
+    /// reads such a file, and it has no header to date it by, so it is not left for a cutoff. One whose
+    /// <c>.trc</c> is in either place, or could not be looked at there, is kept: a set-aside may still be under
+    /// way for it (<see cref="TryMoveAside"/>). Every retention pass sweeps again what one could not delete.
+    /// How many went.
+    /// </summary>
+    private int DeleteOrphanSidecarsAside(string dir)
+    {
+        string[] files;
+        try { files = Directory.GetFiles(dir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogRedundantSegmentsNotListed(_logger, ex, dir);
+            return 0;
+        }
+
+        int removed = 0;
+        foreach (string file in files)
+        {
+            if (!IsSidecar(file)) continue;
+            string trcName = Path.GetFileNameWithoutExtension(file) + ".trc";
+            if (FileLook.Of(Path.Combine(dir, trcName))      != FilePresence.Gone) continue;
+            if (FileLook.Of(Path.Combine(_dataDir, trcName)) != FilePresence.Gone) continue;
+            try { File.Delete(file); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            if (FileLook.Of(file) == FilePresence.Gone) removed++;
+        }
+        if (removed > 0) LogOrphanSidecarsPruned(_logger, removed, dir);
+        return removed;
+
+        static bool IsSidecar(string path)
+        {
+            string ext = Path.GetExtension(path);
+            foreach (string s in SegmentSidecarExtensions)
+                if (string.Equals(ext, s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
     }
 
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
@@ -400,4 +462,14 @@ public sealed partial class TraceStorageEngine
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
         Message = "Retention could not list {Directory}: the trace segments set aside there are tried again at its next pass")]
     private static partial void LogRedundantSegmentsNotListed(ILogger logger, Exception exception, string directory);
+
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
+        Message = "Retention removed {Count} sidecar file(s) from {Directory} whose trace segment is gone")]
+    private static partial void LogOrphanSidecarsPruned(ILogger logger, int count, string directory);
+
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "A sidecar file of {Count} trace segment(s) set aside, {First} the first, could not be moved with it and "
+                + "stays in the data directory, read by nothing: the catalog lists it, and it is deleted from the background "
+                + "and at the next start")]
+    private static partial void LogSidecarsLeftBeside(ILogger logger, int count, string first);
 }
