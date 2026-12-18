@@ -2554,6 +2554,14 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// </summary>
     internal Action<string>? _beforePendingDeleteCatalogCheck;
 
+    /// <summary>
+    /// Test hook: called by the retry loop with its token once a pause is set up, before it waits on it. A token runs its
+    /// callbacks newest first, so one a test registers here runs ahead of the pause's own, and can hold it back: the
+    /// road where a cancellation's callbacks never ran, the token cancelled all the same (see
+    /// <see cref="DisposeCoreAsync"/>). Null in production.
+    /// </summary>
+    internal Action<CancellationToken>? _onSegmentDeleteRetryPausingForTest;
+
     /// <summary>Whether the calling thread holds <c>_importLock</c> (tests, from inside a hook).</summary>
     internal bool ImportLockIsHeldByCurrentThread => _importLock.IsHeldByCurrentThread;
 
@@ -2634,7 +2642,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         {
             while (true)
             {
-                try { await Task.Delay(delay, ct).ConfigureAwait(false); }
+                try
+                {
+                    Task pause = Task.Delay(delay, ct);
+                    _onSegmentDeleteRetryPausingForTest?.Invoke(ct);
+                    await pause.ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     return;   // shutdown: DisposeAsync makes one last attempt
@@ -2645,6 +2658,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                     // which allocates nothing, and the pass goes on (#137).
                     Thread.Sleep(1000);
                 }
+                // Told to stop while it slept, by a cancellation whose callbacks never ran: the pause then ends on its
+                // own timer, not at the cancellation, and a pass now could delete after the teardown has returned. The
+                // token's state is set before its callbacks, so it is read here.
+                if (ct.IsCancellationRequested) return;
 
                 bool more;
                 try { more = RetrySegmentDeletesInBackground(); }
@@ -8404,6 +8421,9 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// teardown waits for it. Past the budget the teardown goes on without the loop, which may then still run after
     /// <see cref="DisposeAsync"/> has returned. Going on leaves nothing locked: the teardown takes its locks only in
     /// methods of their own (see <see cref="DisposeCoreAsync"/>).</item>
+    /// <item>The cancellation reached nobody (<paramref name="told"/> false): no join was set up, the loop was polled for
+    /// within the budget (<see cref="EndedByItself"/>), and it had not ended. It was never woken, and the line says that,
+    /// not that a wait failed.</item>
     /// </list>
     /// Said at Error, told apart by how the loop's task ended: failed (with the loop's own failure, which the join's
     /// registration may have hidden), ended, or still running. The line used to blame the loop on every road; a sink
@@ -8416,7 +8436,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// context — the loops capture it there — and an ASP.NET Core host has none; loops that captured nothing would change
     /// the ordinary road for it.</para>
     /// </summary>
-    private void LoopNotJoinedAtShutdown(Exception ex, Task loop, string name, long deadline)
+    private void LoopNotJoinedAtShutdown(Exception ex, Task loop, string name, long deadline, bool told)
     {
         PollAtShutdown(loop, name, deadline);
         try
@@ -8428,11 +8448,25 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                 Exception own = ex;
                 try { own = loop.Exception?.InnerException ?? ex; }
                 catch (Exception) { /* said with the join's failure */ }
-                if (ReferenceEquals(own, ex))
-                    _logger.LogError(ex, "The {Loop} loop had failed — the teardown goes on", name);
+                // Where the cancellation reached nobody no wait was set up: what threw beside the loop's own failure was
+                // the poll that gave up on it before it failed (EndedByItself), and that is not a failure of its own.
+                if (ReferenceEquals(own, ex) || !told)
+                    _logger.LogError(own, "The {Loop} loop had failed — the teardown goes on", name);
                 else
                     _logger.LogError(own, "The {Loop} loop had failed — the teardown goes on. Shutdown could not set up its wait " +
                                           "for the loop either: {JoinFailure}", name, ex.Message);
+            }
+            else if (!told)
+            {
+                // No wait was set up on this road (EndedByItself polls instead): the loop was not woken, and is said so.
+                if (loop.IsCompleted)
+                    _logger.LogError(ex,
+                        "The cancellation did not reach the {Loop} loop; the loop has ended since, and the teardown goes on", name);
+                else
+                    _logger.LogError(ex,
+                        "The cancellation did not reach the {Loop} loop, and the loop had not ended after {Budget}s. The teardown " +
+                        "goes on without it: the loop ends at its next check, maybe after the teardown has returned",
+                        name, _shutdownWaitBudget.TotalSeconds);
             }
             else if (loop.IsCompleted)
                 _logger.LogError(ex,
@@ -8657,15 +8691,15 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         try { await (told ? _flushLoop : EndedByItself(_flushLoop, "hot-tier age", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
-        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _flushLoop, "hot-tier age", deadline); }
+        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _flushLoop, "hot-tier age", deadline, told); }
         try { await (told ? _walFlushLoop : EndedByItself(_walFlushLoop, "WAL flush", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
-        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _walFlushLoop, "WAL flush", deadline); }
+        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _walFlushLoop, "WAL flush", deadline, told); }
         try { await (told ? _maintenanceLoop : EndedByItself(_maintenanceLoop, "maintenance", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
-        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _maintenanceLoop, "maintenance", deadline); }
+        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _maintenanceLoop, "maintenance", deadline, told); }
         // The despill loop: cancellation ends its wait at once. A despill in its heavy phase is
         // counted like a flush and waited for below; one that had not reached it leaves its file
         // for the next start, as a loop that died anyway (it survives its own failures now) leaves
@@ -8673,7 +8707,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         try { await (told ? _despillLoop : EndedByItself(_despillLoop, "despill", deadline)); }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
-        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _despillLoop, "despill", deadline); }
+        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, _despillLoop, "despill", deadline, told); }
         // The boot catalog scan. The cancellation above stops it at its next file — or ends the hold
         // of one a test never released — and it is waited for here: once this teardown has returned,
         // no task of this engine reads the segments directory, so a host may remove it, or open a
@@ -8700,12 +8734,14 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // Deferred segment deletes: cancellation ends the retry loop's delay at once, so this
         // waits out at most one pass in progress, never a backoff. Then one last attempt each;
         // what is still held stays on disk and the next start's retention pass expires it again.
-        try
-        {
-            Task retries = Volatile.Read(ref _segmentDeleteRetryLoop);
-            await (told ? retries : EndedByItself(retries, "segment delete retry", deadline));
-        }
-        catch { /* best-effort */ }
+        // A cancellation that reached nobody leaves the loop asleep in its backoff, up to
+        // SegmentDeleteRetryMaxDelay: it is polled for within the budget, and when it wakes it finds
+        // the token and ends without a pass. Said like the loops above when it has not ended.
+        Task retries = Volatile.Read(ref _segmentDeleteRetryLoop);
+        try { await (told ? retries : EndedByItself(retries, "segment delete retry", deadline)); }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex) { LoopNotJoinedAtShutdown(ex, retries, "segment delete retry", deadline, told); }
         try { RetryPendingSegmentDeletes(); } catch { /* best-effort */ }
 
         // Flushes scheduled before shutdown. Not the guarantee (see _inFlightFlushes) — only a

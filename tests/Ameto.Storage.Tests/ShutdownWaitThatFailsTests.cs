@@ -159,11 +159,78 @@ public sealed class ShutdownWaitThatFailsTests : IDisposable
             Assert.Equal(theyWake, loops.All(static loop => loop.IsCompleted));
             var lines = log.Snapshot();
             Assert.Contains(lines, static l => l.Contains("could not cancel the background work in full", StringComparison.Ordinal));
-            Assert.Equal(!theyWake, lines.Any(static l => l.Contains("wait for the maintenance loop, and the loop, told to stop, had not ended", StringComparison.Ordinal)));
+            Assert.Equal(!theyWake, lines.Any(static l => l.Contains("The cancellation did not reach the maintenance loop, and the loop had not ended", StringComparison.Ordinal)));
+            // No wait was set up on this road, so no line says one failed.
+            Assert.DoesNotContain(lines, static l => l.Contains("could not set up its wait", StringComparison.Ordinal));
         }
         finally
         {
             theirs.Cancel();
+            await Task.WhenAny(Task.WhenAll(loops), Task.Delay(HangGuard));
+        }
+    }
+
+    /// <summary>
+    /// The same road for the loop that retries parked segment deletes: its token cancelled, its callbacks held back, so the
+    /// loop sleeps out its backoff. The teardown says so and returns; when the pause then ends on its own timer, the loop
+    /// finds the token and ends without a pass. A pass then would delete after the teardown has returned, under a new
+    /// engine a host may open on the directory at once.
+    /// </summary>
+    [Fact]
+    public async Task The_retry_loop_the_cancellation_did_not_reach_makes_no_pass_once_the_teardown_has_returned()
+    {
+        var log    = new Lines();
+        var engine = Open(log);
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        Write(engine, 10);
+        await engine.FlushHotTierAsync().WaitAsync(HangGuard);
+        var segment = Assert.Single(engine.ListSegments());
+
+        using var held    = new ManualResetEventSlim();
+        using var pausing = new ManualResetEventSlim();
+        int returned = 0, late = 0;
+        engine._deleteSegmentFile = static p => throw new IOException($"test: the process cannot access the file '{p}'.");
+        engine._beforePendingDeleteCatalogCheck = _ => { if (Volatile.Read(ref returned) == 1) Interlocked.Increment(ref late); };
+        // At every pause, a callback registered after the pause's own: the cancellation runs it first, and it holds the
+        // rest back until the fact lets them go.
+        engine._onSegmentDeleteRetryPausingForTest = ct =>
+        {
+            ct.Register(() => held.Wait(HangGuard));
+            pausing.Set();
+        };
+        engine.SegmentDeleteRetryInitialDelay = TimeSpan.FromSeconds(3);   // past the teardown, which waits 0.3 s in all
+        engine._shutdownWaitBudget            = TimeSpan.FromMilliseconds(300);
+        var loops = engine.BackgroundLoopsForTest;
+
+        try
+        {
+            await engine.DeleteSegmentAsync(SegmentKey.Of(segment)).WaitAsync(HangGuard);
+            Assert.Equal(1, engine.PendingSegmentDeleteCount);                   // setup: parked
+            Assert.True(pausing.Wait(HangGuard), "setup: the retry loop never paused");
+            var retries = engine.SegmentDeleteRetryLoop;
+
+            // The cancellation is held back by the callback above, so the teardown's await of it suspends: failed there,
+            // as an out-of-memory registration fails it, it reached nobody.
+            Task dispose;
+            OwnerAsync.FirstSuspensionFailsForTest.Value = static stateMachine => stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal);
+            try { dispose = engine.DisposeAsync().AsTask(); }
+            finally { OwnerAsync.FirstSuspensionFailsForTest.Value = null; }
+            await dispose.WaitAsync(HangGuard);
+            Volatile.Write(ref returned, 1);
+
+            AssertClosed(engine);
+            Assert.False(retries.IsCompleted, "setup: the retry loop woke before the teardown returned");
+            var lines = log.Snapshot();
+            Assert.Contains(lines, static l => l.Contains("could not cancel the background work in full", StringComparison.Ordinal));
+            Assert.Contains(lines, static l => l.Contains("The cancellation did not reach the segment delete retry loop, and the loop had not ended",
+                                                          StringComparison.Ordinal));
+
+            await retries.WaitAsync(HangGuard);   // its pause ends on its own timer
+            Assert.True(Volatile.Read(ref late) == 0, "the retry loop made a pass at the parked deletes after the teardown had returned");
+        }
+        finally
+        {
+            held.Set();
             await Task.WhenAny(Task.WhenAll(loops), Task.Delay(HangGuard));
         }
     }
