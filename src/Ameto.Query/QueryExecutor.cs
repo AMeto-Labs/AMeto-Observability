@@ -77,6 +77,10 @@ public sealed class QueryExecutor : IQueryExecutor
         // Once per process: a .NET that no longer says which loop reads a pattern makes searches by a pattern of fixed
         // length ending in $ (ms$) slower, and nothing else would say so.
         Filtering.FilterRegex.WarnIfTheLoopIsUnknown(logger);
+        // And the memory its regex cache may hold: Query.RegexCacheBytes, or the share it derives. Once per process
+        // too where a .NET does not show how far an automaton has grown, as the cache then cannot see it.
+        if (options is not null) Filtering.FilterRegex.CacheBudgetBytes = options.Value.Query.EffectiveRegexCacheBytes;
+        Filtering.FilterRegex.WarnIfTheSizeIsUnknown(logger);
     }
 
     /// <summary>

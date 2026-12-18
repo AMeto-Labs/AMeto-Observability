@@ -378,6 +378,24 @@ public sealed class QueryOptions
     public long EffectiveIndexCacheBytes => IndexCacheBytes ?? MemoryBudgets.Current().IndexCacheBytes;
 
     /// <summary>
+    /// Budget for the cache of the regular expressions filters run (<c>regexMatch</c>,
+    /// <c>regexExtract</c>), charged at each pattern's weight: what building it allocated, plus
+    /// what its automaton has grown to — 32 MB once at its cap. Past it, the patterns asked for
+    /// longest ago go first, down to three quarters of it. A query running and an open live tail
+    /// keep theirs until they end, and an alert rule keeps its own between checks, whatever this
+    /// cache lets go.
+    ///
+    /// <para>Unset (the default) derives it from memory this process may use:
+    /// <c>min(64 MB, 12 % of the managed-heap limit)</c>, and no less than 8 MB — 46 MB in a 512 MB
+    /// container, 64 MB where the runtime reports no limit. An explicit value always wins; 0 keeps
+    /// only the pattern asked for last, and a value below 0 is taken as 0.</para>
+    /// </summary>
+    public long? RegexCacheBytes { get; init; }
+
+    /// <summary>The configured regex cache budget, or the one derived from available memory when unset.</summary>
+    public long EffectiveRegexCacheBytes => RegexCacheBytes ?? MemoryBudgets.Current().RegexCacheBytes;
+
+    /// <summary>
     /// Ceiling on the NATIVE part of the cache — the segment bloom filters' bits, which are
     /// <c>NativeMemory</c> and so sit outside the GC's hard limit that
     /// <see cref="EffectiveIndexCacheBytes"/> is a share of. Whichever ceiling is reached first
