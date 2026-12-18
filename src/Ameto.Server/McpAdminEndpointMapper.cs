@@ -1098,7 +1098,7 @@ internal static class McpAdminEndpointMapper
         catch (TraceQLException e)
         {
             // A query that parsed and could not be run to its end — a regular expression past its
-            // clock on one value, or a page's matches past their budget: the query's fault, said at
+            // clock on one value, or its pages' matches past their budget: the query's fault, said at
             // the query as a parse error is, in the engine's words. The admin wrote the query, and
             // the profile's scope joined to it holds no pattern (TraceGuard.ScopeHoldsPattern).
             return Invalid($"TraceQL error: {e.Message}", "query");

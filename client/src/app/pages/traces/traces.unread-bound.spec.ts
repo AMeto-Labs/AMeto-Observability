@@ -327,12 +327,18 @@ describe('a duration bound that is no number', () => {
     expect(page.c.filtersOpen()).toBe(false);
   });
 
-  it('is named to the rule editor as a bound the rule leaves out', async () => {
+  // A rule of it would leave the bound out, and read more than the page searched for (А-В).
+  it('stops Alert as it stops Apply: the rule editor does not open, and the page says why', async () => {
     const page = await boot();
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
     page.c.filterService = 'checkout';
     await page.max.type('250ms');
+    const searches = asked.length;
     await page.click('Alert');
-    expect(navigate.mock.calls.at(-1)![1]!.queryParams).toMatchObject({ q: '{ service = "checkout" }', dropped: 'max' });
+    expect(navigate.mock.calls.filter(c => (c[0] as unknown[])[0] === '/signals/rules/new')).toEqual([]);
+    expect(page.said()).toEqual([words('Max ms')]);
+    expect(page.red()).toEqual(['Max ms']);
+    expect(asked).toHaveLength(searches);
+    expect(recorded).toEqual([]);
   });
 });
