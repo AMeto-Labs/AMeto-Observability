@@ -18,6 +18,7 @@ public static class Program
     public static async Task<int> Main(string[] args)
     {
         if (args is ["baseline", .. var rest]) return await LogEngineBaseline.RunAsync(rest);
+        if (args is ["pages", .. var corpus]) return await LogEngineBaseline.RunPagesAsync(corpus);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
         return 0;
     }
