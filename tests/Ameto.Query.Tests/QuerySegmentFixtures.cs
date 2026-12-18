@@ -51,7 +51,7 @@ internal static class QuerySegmentFixtures
         engine._groupPayloadBudgetBytes = GroupBudget;
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
 
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         int  tmplIdx   = engine.TemplatePool.Intern("order {OrderId} processed for {Customer}");
@@ -108,7 +108,7 @@ internal static class QuerySegmentFixtures
             Options.Create(new ServerOptions { DataDirectory = dir }),
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         var  buf       = new ArrayBufferWriter<byte>(128);
@@ -166,7 +166,7 @@ internal static class QuerySegmentFixtures
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             engineLog ?? NullLogger<StorageEngine>.Instance);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         int  tmplIdx   = engine.TemplatePool.Intern("evt {n}");
@@ -251,7 +251,7 @@ internal static class QuerySegmentFixtures
             NullLogger<StorageEngine>.Instance);
         if (groupPayloadBudgetBytes is { } budget) engine._groupPayloadBudgetBytes = budget;
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         byte[] exception = new ExceptionInfo
         {

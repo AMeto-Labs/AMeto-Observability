@@ -273,7 +273,7 @@ public sealed class ListByDigitKeyTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        return (engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     /// <summary>The premise: all the rows share ONE index group, so the list and the map met in it.</summary>

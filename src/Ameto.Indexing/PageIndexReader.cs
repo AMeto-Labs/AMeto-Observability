@@ -181,18 +181,41 @@ public sealed class PageIndexQuestion
 
     /// <summary>
     /// Adds the terms of one value in every bucket <paramref name="property"/> may be filed in: its
-    /// own, its dotted spelling when the path has one, and the name an earlier build gave it —
-    /// the three the row index's reader unions (<c>SegmentIndexReader.BucketsFor</c>).
+    /// own, and its dotted spelling when the path has one — the name of ONE key of an event's own
+    /// map that the scan reads the path through as well.
     /// </summary>
     private static bool AddTerms(List<ulong> terms, List<ulong> buckets, PageIndexShape shape, string property, ReadOnlySpan<string?> forms)
     {
         if (!AddTerms(terms, buckets, shape, BucketOf(property), forms)) return false;
 
-        Span<char> spelling = stackalloc char[SegmentInvertedIndex.MaxFlatKeyChars];
-        if (SegmentInvertedIndex.TryFlatSpelling(property, spelling))
+        Span<char> spelling = stackalloc char[MaxFlatKeyChars];
+        if (TryFlatSpelling(property, spelling))
             AddTerms(terms, buckets, shape, BucketOf(spelling[..property.Length]), forms);
-        if (SegmentInvertedIndex.LegacyBucket(property) is { } renamedFrom)
-            AddTerms(terms, buckets, shape, BucketOf(renamedFrom), forms);
+        return true;
+    }
+
+    /// <summary>Longest path given a flat alternate — matches
+    /// <c>FilterEvaluator.MaxFlatKeyChars</c>, which decides the same thing on the scan side.</summary>
+    private const int MaxFlatKeyChars = 512;
+
+    /// <summary>U+0002, the subscript marker <c>PropertyPath</c> writes for <c>Foo[0]</c>. A
+    /// path carrying one is not a flat key name, so it gets no dotted alternate.</summary>
+    private const char PathIndexMarker = (char)2;
+
+    /// <summary>
+    /// Writes the dotted spelling of an encoded path into the first <c>property.Length</c> chars
+    /// of <paramref name="flat"/> (at least <see cref="MaxFlatKeyChars"/> long) and returns true,
+    /// or returns false when the path has no such spelling.
+    /// </summary>
+    private static bool TryFlatSpelling(string property, Span<char> flat)
+    {
+        if (property.Length > MaxFlatKeyChars ||
+            property.IndexOf(ClefFields.PropertyPathSeparator) < 0 ||
+            property.IndexOf(PathIndexMarker) >= 0)
+            return false;
+
+        for (int i = 0; i < property.Length; i++)
+            flat[i] = property[i] == ClefFields.PropertyPathSeparator ? '.' : property[i];
         return true;
     }
 

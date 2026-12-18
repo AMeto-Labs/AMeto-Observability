@@ -81,7 +81,7 @@ public static class PropertyPath
     /// <para><c>FilterParser.ReadPropertyPath</c> splits <c>http.request.method</c> on the dot
     /// and rejoins with <see cref="Separator"/>, but an OTLP attribute of that name is ONE key
     /// with dots in it: <c>OtlpLogMapper</c> copies resource and record attributes verbatim,
-    /// <c>LogEventSerializer.ReadMap</c> stores them verbatim, and <c>SegmentIndexBuilder</c>
+    /// <c>LogEventSerializer.ReadMap</c> stores them verbatim, and <c>IndexWalk</c>
     /// files them verbatim. So the grammar's only reading of a dotted name was "walk a nested
     /// map", and every semantic-convention attribute filter on an OTLP server matched nothing
     /// unless the user knew to bracket-quote it. Both spellings are now candidates, on the
@@ -141,7 +141,7 @@ public static class PropertyPath
     /// Drops array-subscript segments from an encoded path, so the two segments of
     /// <c>Foo[0].Bar</c> survive and the subscript does not.
     ///
-    /// <para>The segment index does not record element positions: <c>SegmentIndexBuilder</c>
+    /// <para>The segment index does not record element positions: <c>IndexWalk</c>
     /// recurses through a msgpack array without extending the flat key, so every element of
     /// <c>Foo</c> is filed under the bare key <c>Foo</c>. The subscripted path therefore has
     /// no bucket of its own, and the stripped path names the bucket that holds every element

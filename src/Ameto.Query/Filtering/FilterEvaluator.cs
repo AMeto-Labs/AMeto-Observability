@@ -163,7 +163,7 @@ public static class FilterEvaluator
 
     /// <summary>
     /// Maximum property-nesting depth searched by free-text: the DEFAULT depth to which
-    /// <c>SegmentIndexBuilder</c> flattens string values into the trigram index
+    /// <c>IndexWalk</c> flattens string values into the index's text filters
     /// (<see cref="IndexingOptions.DefaultMaxPropertyFlattenDepth"/>). A value nested deeper
     /// than this is not indexed by default, so it is not matched here either, or cold-tier
     /// (index-skipped) and hot-tier (full-scan) queries would diverge.
@@ -179,7 +179,7 @@ public static class FilterEvaluator
     /// Bare free-text: every term must appear (case-insensitive substring) in one of
     /// the trigram-indexed text fields — message template, exception type/message, or
     /// any flattened string property value. The field set is kept in lock-step with
-    /// <c>SegmentIndexBuilder</c>'s trigram coverage so hot-tier scans and cold-tier
+    /// <c>IndexWalk</c>'s coverage of text so hot-tier scans and cold-tier
     /// index skips return the same events.
     /// </summary>
     private static bool EvalFreeText(FreeTextNode ft, LogEvent ev)
@@ -219,7 +219,7 @@ public static class FilterEvaluator
 
     /// <summary>
     /// Recursively scans property values for <paramref name="term"/>, mirroring
-    /// <c>SegmentIndexBuilder.FlattenValue</c>: nested maps are walked, arrays/lists are
+    /// <c>IndexWalk.WalkValue</c>: nested maps are walked, arrays/lists are
     /// expanded, and only STRING scalars are matched — numbers and bools are not
     /// trigram-indexed, so matching them would desync the cold-tier index fast-path.
     /// The <paramref name="depth"/> guard mirrors the index's flatten-depth limit so a
@@ -228,7 +228,7 @@ public static class FilterEvaluator
     /// </summary>
     private static bool PropsContainTerm(Dictionary<string, object?> dict, string term, int depth)
     {
-        // Mirrors SegmentIndexBuilder.FlattenProperties' `if (depth > _maxFlattenDepth) return;`.
+        // Mirrors IndexWalk.WalkMap's `if (depth > _maxFlattenDepth)`.
         if (depth > MaxFlattenDepth) return false;
 
         foreach (var v in dict.Values)

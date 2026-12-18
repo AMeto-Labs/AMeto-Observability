@@ -61,7 +61,7 @@ public sealed class AggregationPathProbe
             engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
             Fill(engine);
 
-            var query    = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            var query    = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
             var scanOnly = new AggregationExecutor(query);
             var withHdr  = new AggregationExecutor(query, headerScan: engine);
 

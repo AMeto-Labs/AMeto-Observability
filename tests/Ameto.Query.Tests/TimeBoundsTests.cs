@@ -122,7 +122,7 @@ public sealed class TimeBoundsTests : IDisposable
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        _query   = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _query   = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         var buf = new ArrayBufferWriter<byte>(64);
         void Write(int i)

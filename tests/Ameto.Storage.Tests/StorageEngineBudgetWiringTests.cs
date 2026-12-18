@@ -27,7 +27,6 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
 
     private StorageEngine NewEngine(
         MemoryBudgets budgets,
-        QueryOptions? query = null,
         Microsoft.Extensions.Logging.ILogger<StorageEngine>? logger = null)
     {
         string dir = Path.Combine(_root, Guid.NewGuid().ToString("N"));
@@ -36,7 +35,6 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
         {
             DataDirectory = dir,
             HotTier       = new HotTierOptions { MaxSizeBytes = 16 * MB },
-            Query         = query ?? new QueryOptions(),
         };
         return new StorageEngine(
             Options.Create(opts),
@@ -62,76 +60,25 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
     }
 
     /// <summary>
-    /// THE ONE LINE AN OPERATOR READS to verify the memory plan reported the DERIVED index-cache
-    /// ceiling, never the configured one — and the cache is the only one of the three that is
-    /// configurable. A 512 MB stand told to hold 48 MB was told it would hold 57; a big host told
-    /// to hold 4 GB was told 256 MB, which is the direction that ends in an OOM kill. The
-    /// diagnostics endpoint was given exactly this treatment in this same round — it reports what
-    /// the cache was BUILT with, pinned by DiagnosticsIndexCacheBudgetTests, because a fresh
-    /// derivation "could disagree with the budget the cache was actually built with". The startup
-    /// line was not.
+    /// THE ONE LINE AN OPERATOR READS to verify the memory plan: the two ceilings the engine was
+    /// built with and whether the host or the constants set them. Read back here for the stand and
+    /// for a host with room, so the line cannot come to report a derivation other than the one
+    /// the engine enforces.
     /// </summary>
-    [Fact]
-    public async Task The_startup_line_reports_the_index_cache_that_will_be_enforced()
-    {
-        var log = new CapturingLogger();
-        // Derives 57 MB; configured to 48 MB. The two must not be confusable.
-        await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB),
-            new QueryOptions { IndexCacheBytes = 48 * MB },
-            log);
-
-        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
-
-        Assert.Contains("index cache≤48 MB (configured)", line, StringComparison.Ordinal);
-        Assert.DoesNotContain("index cache≤57 MB", line, StringComparison.Ordinal);
-        // The eviction that is on by default for every install appears in no document and no
-        // other log line; an operator reading this one should not have to infer it.
-        Assert.Contains("idle evict 00:10:00", line, StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// The cache's NATIVE ceiling is on that line too. It became operator-influenced — a configured
-    /// IndexCacheBytes raises it, clamped to a share of the host — and it bounds the one part of the
-    /// cache the GC cannot see and RAM pressure cannot reclaim, so the line that exists to be read
-    /// off a constrained host's log must not leave it to GET /api/diagnostics on a running server.
-    /// </summary>
-    [Fact]
-    public async Task The_startup_line_reports_the_index_caches_native_ceiling_too()
-    {
-        var log   = new CapturingLogger();
-        var query = new QueryOptions { IndexCacheBytes = 48 * MB };
-        await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB), query, log);
-
-        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
-
-        // The figure AddAmetoQuery hands the cache, resolved the same way the line resolves it —
-        // both read this process's budgets, so the assertion holds on a host of any size.
-        long native = query.EffectiveIndexCacheNativeBytes / MB;
-        Assert.True(native > 0);
-        Assert.Contains($"index cache≤48 MB (configured), native≤{native} MB", line, StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// With nothing configured the same line says so, and prints the derived figure.
-    ///
-    /// <para>The figure is THIS PROCESS's derivation, not the budgets injected above: an unset
-    /// Query.IndexCacheBytes resolves through MemoryBudgets.Current(), which is also what
-    /// AddAmetoQuery passes to the cache — so the line reports exactly what will be enforced,
-    /// which is the whole point. In production the two sources are the same call anyway.</para>
-    /// </summary>
-    [Fact]
-    public async Task An_unconfigured_index_cache_is_reported_as_derived()
+    [Theory]
+    [InlineData(384L,     512L,     "managed≤96 MB, native≤128 MB (host-constrained)")]
+    [InlineData(65536L,   65536L,   "managed≤640 MB, native≤512 MB (fixed ceilings)")]
+    public async Task The_startup_line_reports_the_budgets_the_engine_was_built_with(
+        long managedMb, long physicalMb, string expected)
     {
         var log = new CapturingLogger();
         await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB), query: null, log);
+            MemoryBudgets.Derive(managedLimitBytes: managedMb * MB, physicalLimitBytes: physicalMb * MB), log);
 
         string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
 
-        long willEnforce = new QueryOptions().EffectiveIndexCacheBytes / MB;
-        Assert.Contains($"index cache≤{willEnforce} MB (derived)", line, StringComparison.Ordinal);
+        Assert.Contains($"derived from a {managedMb} MB managed-heap limit and {physicalMb} MB physical", line, StringComparison.Ordinal);
+        Assert.EndsWith(expected, line, StringComparison.Ordinal);
     }
 
     /// <summary>What the core-count half of the width formula allows, given what memory allows.</summary>

@@ -180,7 +180,7 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        return (engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     internal static readonly long BaseTicks = new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;

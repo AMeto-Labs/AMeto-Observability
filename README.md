@@ -175,7 +175,7 @@ Ameto.slnx
 ├── src/
 │   ├── Ameto.Core/          — shared models, interfaces, serialization
 │   ├── Ameto.Storage/       — hot-tier NativeMemory arena, WAL, cold compressed segments
-│   ├── Ameto.Indexing/      — inverted index, trigram index, Bloom filter
+│   ├── Ameto.Indexing/      — the page index of a log segment: filters a page, built at flush and merge
 │   ├── Ameto.Ingestion/     — MPMC ring buffer, HTTP ingest endpoint
 │   ├── Ameto.Query/         — Seq Filter parser, evaluator, query executor
 │   ├── Ameto.Tracing/       — span storage and trace model

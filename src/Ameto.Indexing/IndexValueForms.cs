@@ -11,11 +11,12 @@ namespace Ameto.Indexing;
 /// <c>FilterEvaluator</c> reads values through both, so the index and the scan cannot come to
 /// disagree about them again.
 ///
-/// <para>Two encodings live here because the index uses both. The inverted index stores a
-/// TYPE-TAGGED form (<see cref="Serialise"/>: <c>\0l5</c>, <c>\0d5</c>, <c>\0true</c>, bare
-/// text for a string) so two properties with the same digits but different msgpack types stay
-/// apart. The bloom filter stores the PLAIN text (<see cref="PlainText"/>) because it is
-/// keyless and only ever asked "did any value in this segment look like this".</para>
+/// <para>Two encodings live here because the index uses both. Under its property's bucket a
+/// value is filed in a TYPE-TAGGED form (<see cref="Serialise"/>: <c>\0l5</c>, <c>\0d5</c>,
+/// <c>\0true</c>, bare text for a string) so two properties with the same digits but different
+/// msgpack types stay apart. Among a page's texts it is filed as PLAIN text
+/// (<see cref="PlainText"/>): those filters are keyless and only ever asked "did any value in
+/// this page look like this".</para>
 ///
 /// <para>The query side has neither luxury: it knows only what the user typed, and
 /// <c>FilterEvaluator</c>'s property comparison is deliberately coercing — a stored number by
@@ -59,7 +60,7 @@ public static class IndexValueForms
 
     // ── Write side: the single encoding a stored value gets ───────────────────
 
-    /// <summary>The type-tagged form the inverted index files a value under.</summary>
+    /// <summary>The type-tagged form a value is filed under in its property's bucket.</summary>
     public static string Serialise(object? value) => value switch
     {
         null     => "\0null",
@@ -73,9 +74,8 @@ public static class IndexValueForms
     };
 
     /// <summary>
-    /// The untagged text of a value: what the bloom filter holds for it, the text
-    /// <c>SegmentIndexBuilder</c> must add so the two agree by construction — and the text the
-    /// scan reads a non-string scalar as, for <c>contains</c>, <c>like</c>, <c>in</c> and every
+    /// The untagged text of a value: what <c>IndexWalk</c> files for it as text — and the text
+    /// the scan reads a non-string scalar as, for <c>contains</c>, <c>like</c>, <c>in</c> and every
     /// other comparison of text. Invariant, so a filter means the same on every host: <c>12.5</c>,
     /// never <c>12,5</c>, and a minus that is <c>-</c>, never U+2212.
     /// </summary>

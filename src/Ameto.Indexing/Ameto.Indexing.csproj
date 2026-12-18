@@ -21,7 +21,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Ameto.Indexing.Tests" />
     <InternalsVisibleTo Include="Ameto.Perf" />
-    <!-- IndexHintKeyTests runs the executor's prefilter through the view production opens (SegmentIndexView.OverSections). -->
+    <!-- The executor's tests open a group's section and count its checksum passes as production does (PageIndexSection, PageIndexChecks). -->
     <InternalsVisibleTo Include="Ameto.Query.Tests" />
   </ItemGroup>
 

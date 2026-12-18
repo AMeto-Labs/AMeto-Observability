@@ -17,13 +17,7 @@ public sealed class CompiledFilter : IPreparedFilter
     private readonly IReadOnlyList<(string property, string text)>    _trigramHints;
     private readonly IReadOnlyList<(string property, object? value)>  _invertedHints;
 
-    // The inverted hints with some of them left out, by which: worked out the first time a
-    // narrowing asks for that subset and kept, because it asks once per index group. A small
-    // copy-on-write array, read without a lock and replaced whole when a subset is added — a
-    // filter meets one or two subsets, and is often compiled for a single query.
-    private (ulong Skip, IReadOnlyList<(string property, object? value)> Hints)[]? _hintsWithout;
-
-    // The single bloom/MightContain hint, also resolved once at compile time — the
+    // The single equality hint (TryGetIndexHint), also resolved once at compile time — the
     // prefilter asks for it inside a per-segment parallel loop.
     private readonly bool    _hasHint;
     private readonly string  _hintProperty;
@@ -95,16 +89,16 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <summary>
     /// This filter as asked of an index that flattened nested properties only
     /// <paramref name="depth"/> map levels below the top (<c>Indexing.MaxPropertyFlattenDepth</c>,
-    /// which <c>SegmentIndexBuilder</c> stops at): the same predicate — <see cref="Matches"/> and
+    /// which <c>IndexWalk</c> stops at): the same predicate — <see cref="Matches"/> and
     /// everything else about the filter are unchanged — with only the hints such an index holds
     /// the values for.
     ///
     /// <para>A hint on a user property path with more levels than that, a substring hint on one,
     /// and free text (which <see cref="FilterEvaluator"/> searches <see cref="FullIndexDepth"/>
-    /// deep whatever the index holds) are left out: the bloom and the trigram index are keyless,
-    /// so the absence of a value the builder never walked down to reads as proof that no row
-    /// holds it, and the group was dropped with the row in it. Without the hint the rows are read
-    /// instead. Header fields are filed at any depth and keep their hints.</para>
+    /// deep whatever the index holds) are left out: a page's filters hold nothing of a value the
+    /// builder never walked down to, and holding nothing reads as proof that no row of the page
+    /// has it — the page would be passed over with the row in it. Without the hint the rows are
+    /// read instead. Header fields are filed at any depth and keep their hints.</para>
     ///
     /// <para>At <see cref="FullIndexDepth"/> or deeper this is the filter itself — every hint it
     /// gives asks for no more than that. Below it, a copy is made the first time and kept on this
@@ -517,7 +511,7 @@ public sealed class CompiledFilter : IPreparedFilter
     // ── Filter name → index key ───────────────────────────────────────────────
 
     /// <summary>
-    /// The deepest index a hint ever relies on: <c>SegmentIndexBuilder</c>'s default flatten
+    /// The deepest index a hint ever relies on: <c>IndexWalk</c>'s default flatten
     /// depth, five map levels below the top. A user property path is hinted only while it has at
     /// most that many levels below its first segment (six segments, array subscripts not
     /// counted), and free text — which <see cref="FilterEvaluator"/> searches exactly this deep —
@@ -613,10 +607,10 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <summary>
     /// The bucket a USER property path is filed under, when an index flattened to
     /// <paramref name="indexDepth"/> files it at all: the path without its array subscripts —
-    /// <c>SegmentIndexBuilder</c> files every element of an array under the bare key, and an
+    /// <c>IndexWalk</c> files every element of an array under the bare key, and an
     /// array adds no level — with at most <paramref name="indexDepth"/> map levels below its
     /// first segment, the deepest the builder walks down to. Deeper, the builder skips the map
-    /// unread: no bucket, no bloom text, no trigram holds its values. Also asked by the
+    /// unread: no bucket and no filter of text holds its values. Also asked by the
     /// substring hints (<see cref="IsTrigramCovered"/>), which rely on the same walk.
     /// </summary>
     private static bool TryFlattenedKey(string property, int indexDepth, out string key)
@@ -632,10 +626,9 @@ public sealed class CompiledFilter : IPreparedFilter
 
     /// <summary>
     /// True for the one literal no header field is ever filed under: the empty string, on a
-    /// built-in field. <c>SegmentIndexBuilder</c> files the template, the service and the
+    /// built-in field. <c>IndexWalk</c> files the template, the service and the
     /// exception types only when they are not empty, and a level, a trace id or a span id never
-    /// is — so no header bucket holds the empty value, and the bloom holds the empty text only
-    /// where some PROPERTY in the group happened to give it (a nil, an empty string). The scan,
+    /// is — so no header bucket holds the empty value. The scan,
     /// meanwhile, matches <c>@mt = ''</c> against an event that has no template — the filter the
     /// client's "find all like this" builds for one — and <c>@x.type = ''</c> and
     /// <c>@x.inner.type = ''</c> against an exception whose type is empty. So such a predicate
@@ -659,73 +652,10 @@ public sealed class CompiledFilter : IPreparedFilter
 
     /// <summary>
     /// Returns all equality predicates from the AND-chain of the filter.
-    /// Used by QueryExecutor to call <see cref="ISegmentIndex.LookupIntersect"/> for
-    /// event-level offset narrowing inside a segment (not just segment-level skip).
+    /// Used by QueryExecutor to ask a group's page index which of its pages can hold a row
+    /// that satisfies all of them (<c>PageIndexQuestion</c>).
     /// </summary>
     public IReadOnlyList<(string property, object? value)> GetInvertedHints() => _invertedHints;
-
-    /// <summary>
-    /// <see cref="GetInvertedHints"/> without the hints whose positions are set in
-    /// <paramref name="skip"/> — bit <c>i</c> for the hint at index <c>i</c> — in their order. A
-    /// mask that leaves nothing out (zero, or only positions the filter does not have) gets the
-    /// filter's own list, uncopied.
-    ///
-    /// <para>For the narrowing, which counts every hint's posting list before it builds one and
-    /// leaves out the hints whose lists would name nearly the whole of the group in hand
-    /// (<c>QueryExecutor.Narrow</c>): the rest then narrow without them. Which hints those are
-    /// differs from one index group to the next — every row of an Error segment satisfies
-    /// <c>@l = 'Error'</c>, and no row of a Warning one does — so the subset cannot be decided
-    /// when the filter is compiled, and is asked for per group, on the path where a list built
-    /// per call would be garbage per group. Each subset is therefore built once and kept: a
-    /// filter meets a handful of them, however many groups it is asked about. They are kept in a
-    /// small array that is read without a lock and replaced whole when one is added, so a filter
-    /// compiled for one query pays for the subsets it meets — a list and a short array each —
-    /// and for nothing per group.</para>
-    ///
-    /// <para>Positions past the sixty-fourth cannot be named in the mask and are always kept —
-    /// their lists are then built and intersected, which is correct and merely not spared.</para>
-    /// </summary>
-    public IReadOnlyList<(string property, object? value)> GetInvertedHintsWithout(ulong skip)
-    {
-        // A mask is about this filter's hints: a position it does not have leaves nothing out.
-        int count = _invertedHints.Count;
-        if (count < 64) skip &= (1UL << count) - 1;
-        if (skip == 0) return _invertedHints;
-
-        var kept = Volatile.Read(ref _hintsWithout);
-        IReadOnlyList<(string, object?)>? rest = null;
-        while (true)
-        {
-            if (kept is not null)
-                foreach (var (mask, hints) in kept)
-                    if (mask == skip) return hints;
-
-            // A filter of k hints has at most 2^k subsets and meets few of them; the bound is for
-            // the filter with dozens of conjuncts over groups that each leave out a different set.
-            rest ??= Without(_invertedHints, skip);
-            if (kept is { Length: >= MaxKeptHintSubsets }) return rest;
-
-            var grown = new (ulong, IReadOnlyList<(string, object?)>)[(kept?.Length ?? 0) + 1];
-            kept?.CopyTo(grown, 0);
-            grown[^1] = (skip, rest);
-
-            var seen = Interlocked.CompareExchange(ref _hintsWithout, grown, kept);
-            if (ReferenceEquals(seen, kept)) return rest;
-            kept = seen;    // another narrowing added a subset meanwhile — perhaps this one
-        }
-    }
-
-    /// <summary>Subsets of the inverted hints one filter keeps (<see cref="GetInvertedHintsWithout"/>).</summary>
-    private const int MaxKeptHintSubsets = 64;
-
-    private static IReadOnlyList<(string, object?)> Without(
-        IReadOnlyList<(string property, object? value)> hints, ulong skip)
-    {
-        var rest = new List<(string, object?)>(hints.Count);
-        for (int i = 0; i < hints.Count; i++)
-            if (i >= 64 || (skip & (1UL << i)) == 0) rest.Add(hints[i]);
-        return rest.Count == 0 ? Array.Empty<(string, object?)>() : rest;
-    }
 
     private static IReadOnlyList<(string, object?)> BuildInvertedHints(FilterNode root, int indexDepth)
     {
@@ -777,17 +707,16 @@ public sealed class CompiledFilter : IPreparedFilter
     // ── Exception presence: the one question the marker bucket can answer ─────
 
     /// <summary>
-    /// "Which rows carry an exception", as an inverted hint: the bucket
-    /// <c>SegmentIndexBuilder</c> files every such row under, and the one value it files there.
+    /// "Which rows carry an exception", as an equality hint: the bucket
+    /// <c>IndexWalk</c> files every such row under, and the one value it files there.
     ///
     /// <para>This is NOT the field <c>@x.exists</c> being hinted by value — that field has no
     /// value bucket (see its row in <see cref="BuiltinFields"/>): the marker holds "true" and
     /// nothing else, so asking it for <c>false</c> would be answered "no such row" about a
     /// group full of them. It is the single positive question, emitted only for a predicate
-    /// that <see cref="SelectsEventsWithAnException"/> proves is that question. And it is
-    /// honoured only by an index group whose builder vouched that the marker is complete
-    /// (<c>SegmentInvertedIndex.IsExceptionMarker</c>): there the list is the answer and its
-    /// absence drops the group; an older group says "no information" and is scanned.</para>
+    /// that <see cref="SelectsEventsWithAnException"/> proves is that question. Every index
+    /// group knows the marker's bucket, filed in or not: a page without the mark holds no such
+    /// row, and a group none of whose pages has it is not read.</para>
     /// </summary>
     internal static readonly (string Property, object? Value) ExceptionPresentHint = (ClefFields.ExceptionExists, "true");
 
@@ -837,12 +766,12 @@ public sealed class CompiledFilter : IPreparedFilter
     }
 
     /// <summary>
-    /// Whether <c>SegmentIndexBuilder</c> hands this filter-side property's text to the
-    /// trigram index — the <see cref="TryIndexKey"/> question, asked of the other index.
+    /// Whether <c>IndexWalk</c> hands this filter-side property's text to the index's
+    /// filters of text — the <see cref="TryIndexKey"/> question, asked of the other filters.
     ///
-    /// <para>It has to be asked separately and it has to be asked at all:
-    /// <c>SegmentTrigramIndex.Lookup</c> returns an empty array for a trigram it does not
-    /// hold, and <c>QueryExecutor</c> reads that as proof and drops the segment. So a
+    /// <para>It has to be asked separately and it has to be asked at all: a page whose filter
+    /// of text does not hold a run of the text asked for is read as proof that no row of it
+    /// does, and <c>QueryExecutor</c> passes the page over. So a
     /// <c>contains</c> on <c>@tr</c>, <c>@sp</c>, <c>@l</c>, <c>@id</c>, <c>@service</c>
     /// or the exception stack — none of which is ever trigrammed — returned rows while the
     /// events were hot and zero the moment the segment flushed. Same shape as the seed

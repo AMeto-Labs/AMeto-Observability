@@ -116,7 +116,7 @@ public sealed unsafe class SegmentBloomFilter : IDisposable
     /// was folded under; 0 for the others.</summary>
     internal ulong FoldFingerprint => _foldFingerprint;
 
-    /// <summary>Native bytes the bit array occupies — for the index cache's retained-size accounting.</summary>
+    /// <summary>Native bytes the bit array occupies.</summary>
     public long RetainedBytes => (long)_blockCount * (BlockBits / 8);
 
     /// <summary>

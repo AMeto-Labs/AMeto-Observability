@@ -243,20 +243,8 @@ Ameto:
     # the store by the request that carries them, and the ingest ring they sized is gone.
 
   # ── Query ────────────────────────────────────────────────────────────────────
-  # Search budgets and the cross-query cache of decoded segment indexes.
+  # Search budgets and the cache of the regular expressions filters run.
   Query:
-    # Cache of decoded index sections, charged at each entry's RETAINED size (expanded
-    # postings + dictionaries + bloom bits). Unset = min(256 MB, 12% of the managed-heap
-    # limit) — in a 512 MB container the GC's heap limit is 384 MB, so ~46 MB. 0 disables
-    # the cache entirely (every query re-reads and re-decodes what it consults).
-    # For a 512 MB stand an explicit 48 MB is a reasonable floor to pin:
-    # IndexCacheBytes: 50331648
-    #
-    # Drop cached indexes nothing has read for this long. 0 = off, which is how servers
-    # behaved before this setting existed: then only budget pressure ever evicts, and a
-    # server that answers one wide query and goes quiet keeps those postings for ever.
-    # IndexCacheIdleEvict: "00:10:00"
-    #
     # Wall-clock budget for one search; 0 or negative removes it.
     Timeout: "00:01:00"
     # Searches at once: 0 = auto (cores, clamped 2-16), negative = unlimited. Past the

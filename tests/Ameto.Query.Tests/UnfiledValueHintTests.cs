@@ -344,7 +344,7 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     [InlineData(5,  "acmecorp",                           new[] { "nested", "flat" })]
     public async Task ConfiguredFlattenDepth_ReachesTheQuerySide(int depth, string filter, string[] expected)
     {
-        var (engine, hosted, uncached) = await WiredStoreAsync($"depth{depth}-{(uint)filter.GetHashCode():x8}", depth);
+        var (engine, hosted) = await WiredStoreAsync($"depth{depth}-{(uint)filter.GetHashCode():x8}", depth);
 
         Write(engine, NestedRows);
         string[] hot = await RowsAsync(hosted, filter);
@@ -353,13 +353,12 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         await engine.FlushHotTierAsync();
         AssertOneGroup(engine, NestedRows.Length);
 
-        string[] cold    = await RowsAsync(hosted, filter);
-        string[] again   = await RowsAsync(hosted, filter);
-        string[] direct  = await RowsAsync(uncached, filter);
+        // Twice: the second asks a section the first has found sound (PageIndexChecks).
+        string[] cold  = await RowsAsync(hosted, filter);
+        string[] again = await RowsAsync(hosted, filter);
 
         Assert.Equal(hot, cold);
         Assert.Equal(hot, again);
-        Assert.Equal(hot, direct);
     }
 
     /// <summary>
@@ -383,7 +382,7 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     {
         const string filter = "Ctx.Tenant = 'acmecorp'";
         const int    nested = 300;
-        var (engine, hosted, uncached) = await WiredStoreAsync("prepared-" + prepared, depth: 0);
+        var (engine, hosted) = await WiredStoreAsync("prepared-" + prepared, depth: 0);
         var compiled = prepared ? CompiledFilter.Compile(filter) : null;
 
         var rows = new Row[600];
@@ -401,11 +400,9 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         AssertOneGroup(engine, rows.Length);
         AssertAnUncutQuestionLosesTheFirstPage(engine, filter);
 
-        string[] cold   = await PageAsync(hosted, filter, compiled);
-        string[] direct = await PageAsync(uncached, filter, compiled);
+        string[] cold = await PageAsync(hosted, filter, compiled);
 
         Assert.Equal(hot, cold);
-        Assert.Equal(hot, direct);
     }
 
     /// <summary>
@@ -458,9 +455,9 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     /// <summary>
     /// A store in the production wiring: one <see cref="ServerOptions"/>, the builder wired by
     /// <see cref="IndexingWiring"/> and the executor resolved from <c>AddAmetoQuery</c>, both
-    /// reading the option — and an executor made by hand, given the same options.
+    /// reading the option.
     /// </summary>
-    private async Task<(StorageEngine Engine, QueryExecutor Hosted, QueryExecutor Uncached)> WiredStoreAsync(
+    private async Task<(StorageEngine Engine, QueryExecutor Hosted)> WiredStoreAsync(
         string name, int depth)
     {
         var options = new ServerOptions
@@ -486,10 +483,7 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
         _disposables.Add(provider);
         await provider.GetRequiredService<IndexingWiring>().StartAsync(CancellationToken.None);
 
-        var hosted   = (QueryExecutor)provider.GetRequiredService<IQueryExecutor>();
-        var uncached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance,
-                                         indexCache: null, options: Options.Create(options));
-        return (engine, hosted, uncached);
+        return (engine, (QueryExecutor)provider.GetRequiredService<IQueryExecutor>());
     }
 
     [Theory]
@@ -595,7 +589,7 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        return (engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     /// <summary>

@@ -30,7 +30,7 @@ public static class DiagnosticsEndpointMapper
         app.MapGet("/api/diagnostics", (
             StorageEngine storage, ServerOptions options, ProcessCpuSampler cpu,
             Ameto.Ingestion.IngestionEndpoint ingest,
-            Ameto.Indexing.IndexingWiring indexing, Ameto.Indexing.SegmentIndexCache indexCache,
+            Ameto.Indexing.IndexingWiring indexing,
             HttpContext http) =>
         {
             // Metrics and tracing can each be switched off (Ameto:Metrics:Enabled,
@@ -139,36 +139,6 @@ public static class DiagnosticsEndpointMapper
                 gcPauseTotalMs         = Math.Round(GC.GetTotalPauseDuration().TotalMilliseconds, 1),
                 hotTierNativeBytes     = hotTierBytes,
 
-                // Decoded segment indexes held across queries: managed postings plus native
-                // bloom bits, and the part of RSS that used to ratchet up after the first wide
-                // query and never come back down. Retained bytes are what the cache charges
-                // against its budget, not what the .seg sections weigh on disk.
-                indexCacheEntries      = indexCache.EntryCount,
-                indexCacheBytes        = indexCache.TotalBytes,
-                // What the cache enforces, not a fresh derivation: recomputing it per poll cost a
-                // GC.GetGCMemoryInfo and could disagree with the cache after GC.RefreshMemoryLimit.
-                indexCacheBudgetBytes  = indexCache.BudgetBytes,
-                indexCacheHits         = indexCache.HitCount,
-                indexCacheMisses       = indexCache.MissCount,
-                indexCacheIdleEvicted  = indexCache.IdleEvictedCount,
-                // The native share and its own ceiling, reported apart from the total because
-                // these bytes are NativeMemory: no collection reclaims them, they do not count
-                // against the GC's hard limit that indexCacheBudgetBytes is a share of, and on a
-                // small host they are the part of this cache that can push the process past its
-                // container limit. indexCacheShedEvicted counts entries dropped under RAM
-                // pressure — a non-zero value means the server has been giving this cache back.
-                indexCacheNativeBytes       = indexCache.NativeBytes,
-                indexCacheNativeBudgetBytes = indexCache.NativeBudgetBytes,
-                indexCacheShedEvicted       = indexCache.ShedEvictedCount,
-                // Evictions the NATIVE ceiling caused while the total budget still had room. A
-                // cache capped this way looks healthy in every other figure — it simply sits
-                // below its budget and misses — so without this there is nothing to read.
-                indexCacheNativeEvicted     = indexCache.NativeEvictedCount,
-                // Entries replaced because their path now held different bytes — a segment file
-                // replaced under its own name (a re-imported replica). Rare by construction; a
-                // count that climbs is worth finding the cause of.
-                indexCacheStaleReplaced     = indexCache.StaleReplacedCount,
-
                 // Storage
                 segmentCount         = segs.Count,
                 totalEventCount      = totalEvents,
@@ -254,16 +224,14 @@ public static class DiagnosticsEndpointMapper
                 ingestBufferBudgetBytes  = IngestBufferPool.MaxPooledTotalBytes,
 
                 // ── Index build ────────────────────────────────────────────────
-                // Merge rows whose exception column is not a readable exception map: written,
-                // but without their exception type and message terms, so @x.type filters and
-                // free-text search over merged segments miss them. has(@x) still finds the ones
-                // whose payload opens as a map or a non-empty string; one cut off before that
-                // is no exception to a scan either. Non-zero means a producer writes maps the
-                // index cannot read; it was previously counted nowhere an operator could see.
-                indexMalformedExceptionPayloads = indexing.Hints.MalformedExceptionPayloads,
-                // Bytes parked in the index build pools — transient after a gen2 trim, but
-                // counted in no memory budget.
-                indexBuildPooledBytes           = indexing.IndexBuildPooledBytes,
+                // Rows whose exception column is not a readable exception map, as the index
+                // builders met them: written, but without their exception type and the text of
+                // their message in the index, so @x.type filters and free-text search miss them.
+                // has(@x) still finds the ones whose payload opens as a map or a non-empty
+                // string; one cut off before that is no exception to a scan either. Non-zero
+                // means a producer writes maps the index cannot read. Counted at a row's flush
+                // and again at each merge that indexes its page anew, since the process started.
+                indexMalformedExceptionPayloads = indexing.Counters.MalformedExceptionPayloads,
 
                 // ── Metrics: the EFFECTIVE budgets ─────────────────────────────
                 // What the engine enforces after the explicit-value, floor and budget rules — the

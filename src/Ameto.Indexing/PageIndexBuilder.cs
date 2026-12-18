@@ -28,6 +28,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 {
     private readonly PageIndexOptions _options;
     private readonly Microsoft.Extensions.Logging.ILogger? _log;
+    private readonly IndexCounters? _counters;
     private readonly int _termProbes, _trigramProbes, _gramProbes;
 
     // The page being filled.
@@ -75,14 +76,18 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     private static readonly ulong FalseValue     = PageIndexFormat.Value("\0FALSE"u8);
     private static readonly ulong NullValue      = PageIndexFormat.Value("\0NULL"u8);
 
+    /// <param name="counters">What the process counts across its builders, or null for a builder
+    /// that stands alone; this one's own count is <see cref="MalformedExceptionPayloads"/> either way.</param>
     public PageIndexBuilder(int maxFlattenDepth = IndexingOptions.DefaultMaxPropertyFlattenDepth,
                             PageIndexOptions? options = null,
-                            Microsoft.Extensions.Logging.ILogger? log = null)
+                            Microsoft.Extensions.Logging.ILogger? log = null,
+                            IndexCounters? counters = null)
         : base(maxFlattenDepth)
     {
         _options = options ?? PageIndexOptions.Default;
         _options.Validate();
-        _log = log;
+        _log      = log;
+        _counters = counters;
 
         _termProbes    = PageIndexFormat.Probes(_options.TermBits);
         _trigramProbes = PageIndexFormat.Probes(_options.TrigramBits);
@@ -383,6 +388,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     protected override void NoteMalformedException(uint offset, int bytes)
     {
+        _counters?.NoteMalformedException();
         if (_malformedExceptions++ == 0)
         {
             _firstMalformedOrdinal = offset;

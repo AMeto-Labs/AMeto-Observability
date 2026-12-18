@@ -122,17 +122,15 @@ public sealed class RamPressureService : BackgroundService
                     }
                     else if (DateTimeOffset.UtcNow - lastFlush >= _cooldown)
                     {
-                        // Shed FIRST: the decoded postings this drops are garbage before the
-                        // collection below runs, and the native bloom bits are back with the
-                        // allocator immediately — no collection frees those, however aggressive.
-                        // Nothing else in the process can do it either: they belong to the
-                        // segment-index cache, in an assembly this one cannot reference.
+                        // Shed FIRST: what the registered holders drop (MemoryShedRegistry — the
+                        // metric engine's hot tier, in an assembly this one cannot reference) is
+                        // garbage before the collection below runs.
                         long shed = MemoryShedRegistry.Shed();
 
                         _logger.LogWarning(
                             "RAM pressure: system memory at {Pct}% (target {Target}%), " +
                             "{Reclaimable} MB reclaimable ({Native} MB of it off-heap). " +
-                            "Shed {Shed} MB of cached indexes; flushing hot tier to release memory.",
+                            "Shed {Shed} MB held elsewhere in the process; flushing hot tier to release memory.",
                             pct, _options.RamTargetPercent, reclaimable / MB, shedableNative / MB, shed / MB);
 
                         await _storage.FlushHotTierAsync(stoppingToken);

@@ -7,8 +7,7 @@ namespace Ameto.Core;
 /// THE CANONICAL CASE FOLD — one character out for every character in, from a table COMPILED INTO
 /// THE BINARY rather than asked of the host. Every index that answers for a case-insensitive
 /// comparison keys on it: the span attribute blooms (<c>SpanBloom</c>, issue #86) and the log
-/// segment's bloom filter and trigram index (<see cref="SegmentBloomFilter"/>,
-/// <c>SegmentTrigramIndex</c>).
+/// segment's page index (<c>PageIndexFormat</c>, whose sections record <see cref="Fingerprint"/>).
 ///
 /// <para>WHAT AN INDEX NEEDS FROM A FOLD. An index keyed on <c>fold(text)</c> may answer "not here"
 /// for a literal only if every text the scan would accept for it folds the same. The scan has two

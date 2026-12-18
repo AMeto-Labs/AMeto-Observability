@@ -281,7 +281,7 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        return new TestStore(engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        return new TestStore(engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     /// <summary>

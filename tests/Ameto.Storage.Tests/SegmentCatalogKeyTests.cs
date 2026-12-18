@@ -292,7 +292,7 @@ public sealed class SegmentCatalogKeyTests : IAsyncLifetime
         // Through the executor, not the aggregator: the tier is frozen, its id block is covered,
         // and the peer's segment shares one of those ids.
         var query = new Ameto.Query.QueryExecutor(
-            _engine, new Ameto.Indexing.SegmentIndexReaderFactory(),
+            _engine,
             NullLogger<Ameto.Query.QueryExecutor>.Instance);
 
         var hits = new List<LogEvent>();

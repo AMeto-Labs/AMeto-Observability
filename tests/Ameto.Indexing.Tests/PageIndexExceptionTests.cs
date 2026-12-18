@@ -341,6 +341,39 @@ public sealed class PageIndexExceptionTests
             Assert.False(ExceptionInfo.TryReadIndexFields(b, out _, out _, out _));
     }
 
+    /// <summary>
+    /// WHAT AN OPERATOR READS IS THE PROCESS'S COUNT, NOT A BUILDER'S. A builder lives for one
+    /// index group and is gone; <c>/api/diagnostics</c> reports what all of them met, which is
+    /// the <see cref="IndexCounters"/> the server's wiring hands each one. Two builders given the
+    /// same counters add up there, each keeps its own count for its own Warning, and a builder
+    /// given none — a test's, a probe's — counts for itself alone.
+    /// </summary>
+    [Fact]
+    public void Builders_given_the_same_counters_count_into_one_figure()
+    {
+        byte[] truncated = Readable.AsSpan(0, Readable.Length - 4).ToArray();
+        var counters = new IndexCounters();
+
+        Assert.Equal(1, Count([Readable, truncated], counters));
+        Assert.Equal(1, counters.MalformedExceptionPayloads);
+
+        Assert.Equal(2, Count([NonStringType, Readable, truncated], counters));
+        Assert.Equal(3, counters.MalformedExceptionPayloads);
+
+        Assert.Equal(1, Count([NonStringType], counters: null));
+        Assert.Equal(3, counters.MalformedExceptionPayloads);
+
+        static long Count(byte[][] exceptions, IndexCounters? counters)
+        {
+            using var builder = new PageIndexBuilder(IndexingOptions.DefaultMaxPropertyFlattenDepth, null, null, counters);
+            var source = new BytesSource(exceptions);
+            uint row = 0;
+            while (source.TryReadNext(out var ev)) builder.Add(row++, in ev);
+            builder.EndPage();
+            return builder.MalformedExceptionPayloads;
+        }
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// <summary>

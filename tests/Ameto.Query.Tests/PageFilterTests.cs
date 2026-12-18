@@ -104,7 +104,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
                 new RetentionStore(new ServerOptions { DataDirectory = _dir }, NullLogger<RetentionStore>.Instance),
                 NullLogger<StorageEngine>.Instance);
             _engine.IndexSinkFactory = Sink;
-            _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
             _templates =
             [
@@ -498,7 +498,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     [Fact]
     public async Task AReadThatYieldsNoRowStillPauses()
     {
-        var paced = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance)
+        var paced = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance)
         {
             ScanYieldInterval = TimeSpan.Zero,
         };

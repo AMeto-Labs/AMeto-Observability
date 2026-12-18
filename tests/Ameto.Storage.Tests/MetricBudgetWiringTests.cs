@@ -265,8 +265,12 @@ public sealed class MetricBudgetWiringTests
     /// <summary>
     /// THE SUM, AFTER THE RE-CUT. These ceilings went in as an APPEND beside logs shares of
     /// 0.30 + 0.15 + 0.10, for 0.71 of the managed limit, and this bound was 0.75 — a holding
-    /// figure, so the debt could not quietly grow while it was owed. The re-cut has been made:
-    /// logs are 0.25 + 0.12 + 0.05, the six total 0.58, and the bound is that total.
+    /// figure, so the debt could not quietly grow while it was owed. The re-cut made the logs
+    /// shares 0.25 + 0.12 + 0.05 and the six 0.58, and the bound is that total.
+    ///
+    /// <para>The 0.12 was the cache of decoded indexes, which went with the index that named
+    /// rows. The filters' regex cache, given 0.12 of its own beside the six, stands in its place:
+    /// the sum below is every managed share <c>MemoryBudgets</c> derives, with none left out.</para>
     ///
     /// <para>Which is the point of holding it THERE and not at a round number with slack in it.
     /// Every one of the six is a ceiling and they are not all reached at once, so the sum is a
@@ -279,7 +283,7 @@ public sealed class MetricBudgetWiringTests
     public void The_managed_shares_still_leave_the_heap_room_to_work_in()
     {
         double managed = MemoryBudgets.ManagedBuildFraction
-                       + MemoryBudgets.IndexCacheFraction
+                       + MemoryBudgets.RegexCacheFraction
                        + MemoryBudgets.IngestBufferFraction
                        + MemoryBudgets.MetricHotTierFraction
                        + MemoryBudgets.TraceHotTierFraction

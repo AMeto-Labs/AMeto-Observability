@@ -89,12 +89,7 @@ services:
       # Ameto__HotTier__SpillMinFreeDiskBytes: "1073741824"
       # Ameto__Ingestion__BackPressureWait: "00:00:02"
 
-      # ── Query (search budgets + the decoded-index cache) ──────────────────
-      # Unset = min(256 MB, 15% of the GC's heap limit, itself 75% of mem_limit) — ~115 MB at 1g.
-      # 0 disables the cache; an explicit value always wins.
-      # Ameto__Query__IndexCacheBytes: "268435456"
-      # Drop cached indexes nothing has read for this long; "00:00:00" = off (budget pressure only).
-      # Ameto__Query__IndexCacheIdleEvict: "00:10:00"
+      # ── Query (search budgets) ────────────────────────────────────────────
       # Ameto__Query__Timeout: "00:01:00"                 # wall-clock budget for one search
       # Ameto__Query__MaxConcurrent: "0"                  # 0 = auto (cores, 2-16); negative = unlimited
 

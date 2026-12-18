@@ -500,7 +500,7 @@ internal static partial class LogEngineBaseline
         StorageEngine engine, ServerOptions opts, int rounds, DateTimeOffset newest, bool redact)
     {
         QueryExecutor NewExecutor() => new(
-            engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, null, Options.Create(opts));
+            engine, NullLogger<QueryExecutor>.Instance, Options.Create(opts));
 
         Question[] questions = (await Facts.ReadAsync(NewExecutor())).Questions();
 

@@ -80,7 +80,7 @@ public sealed class PageIndexListByKeyTests : IAsyncLifetime
             Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         for (int i = 0; i < Rows.Length; i++) Write(_engine, i);
 

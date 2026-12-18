@@ -313,7 +313,6 @@ internal static class PageIndexFormat
     /// to be relied on where this host compares it otherwise than the table folds it, or where the
     /// section was folded with another table (then only ASCII is): what is asked through such a
     /// character could be answered "no" for a row the scan would return.
-    /// <c>SegmentTrigramIndex.QueryKeys</c> decides the same thing the same way for the row index.
     /// </summary>
     public static int FoldAsked(ReadOnlySpan<char> text, ulong sectionFingerprint, Span<char> units, Span<bool> trusted)
     {

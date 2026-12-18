@@ -277,7 +277,7 @@ public sealed class ExceptionPresenceIndexTests : IAsyncLifetime
         _engines.Add(engine);
         if (aGroupAPage) engine._groupPayloadBudgetBytes = 1;
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;
         int  template  = engine.TemplatePool.Intern("settle {Row}");
@@ -437,7 +437,7 @@ public sealed class ExceptionPresenceIndexTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         // Well in the past, so the merge treats each level's bucket as sealed and takes a pair.
         long baseTicks = new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;

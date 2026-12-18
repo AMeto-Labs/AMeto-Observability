@@ -81,13 +81,39 @@ public sealed class ApiDocsTests
 
         foreach (string field in new[]
                  {
-                     "indexCacheBudgetBytes", "indexCacheIdleEvicted", "indexCacheNativeBytes",
-                     "indexCacheNativeEvicted", "indexCacheStaleReplaced",
-                     "indexBuildPooledBytes",
                      "ingestBufferPooledBytes", "logsQuarantinedBytes", "logsOldFormatBytes",
+                     "indexMalformedExceptionPayloads",
                      // The log ingest path's own: what it gave up on, and the spill backlog on disk.
                      "ingestNotWritten", "ingestNotWrittenCancelled", "logsSpillFilesPending",
                  })
             Assert.Contains(field, doc, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A field that leaves the response is a scrape or a dashboard reading nothing, with no error
+    /// to say why. The index cache's fields left with the cache; the reference names each of them
+    /// once, in the note that says they are gone, and no longer shows them in the example.
+    /// </summary>
+    [Fact]
+    public void The_index_caches_fields_are_named_as_removed_and_are_out_of_the_example()
+    {
+        string doc = Api();
+
+        int note = doc.IndexOf("Removed in this release — the index cache's fields", StringComparison.Ordinal);
+        Assert.True(note >= 0, "docs/API.md does not say that the index cache's fields were removed");
+        int end = doc.IndexOf('\n', note);
+        string said = doc[note..(end < 0 ? doc.Length : end)];
+
+        foreach (string field in new[]
+                 {
+                     "indexCacheEntries", "indexCacheBytes", "indexCacheBudgetBytes", "indexCacheHits", "indexCacheMisses",
+                     "indexCacheIdleEvicted", "indexCacheNativeBytes", "indexCacheNativeBudgetBytes",
+                     "indexCacheShedEvicted", "indexCacheNativeEvicted", "indexCacheStaleReplaced",
+                     "indexBuildPooledBytes",
+                 })
+        {
+            Assert.Contains("`" + field + "`", said, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"" + field + "\":", doc, StringComparison.Ordinal);
+        }
     }
 }

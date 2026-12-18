@@ -103,7 +103,7 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
             Assert.True(reader.Groups.Length >= 3, $"only {reader.Groups.Length} group(s) — this proves nothing");
         }
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         Assert.Equal(Rounds * PerRound, (await RunAsync(query, null, Rounds * PerRound + 10)).Count);
 
@@ -168,7 +168,7 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
         // routed through the TRIGRAM index the builder fills from the exception's own strings —
         // which is precisely the state that would go missing if the merge stopped handing the
         // sink a decodable exception.
-        var query    = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query    = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         int expected = await CountAsync(query, "settlementbarrier", Rounds * PerRound);
         Assert.Equal(Enumerable.Range(0, Rounds * PerRound).Count(n => n % 3 == 0), expected);
 

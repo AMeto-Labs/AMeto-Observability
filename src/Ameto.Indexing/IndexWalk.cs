@@ -143,8 +143,7 @@ public abstract unsafe class IndexWalk
         }
 
         // ServiceName — interned, so memoised by reference: one transcode per distinct service.
-        // Filed under `@service` (ClefFields.ServiceName). Groups built before that filed it
-        // under `service.name`; the readers fall back to that bucket for them.
+        // Filed under `@service` (ClefFields.ServiceName).
         string? service = ev.ServiceName;
         if (!string.IsNullOrEmpty(service))
         {

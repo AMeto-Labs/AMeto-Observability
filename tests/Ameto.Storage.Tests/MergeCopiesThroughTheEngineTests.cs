@@ -104,7 +104,7 @@ public sealed class MergeCopiesThroughTheEngineTests : IAsyncLifetime
                             $"group {g} has no page index of its {reader.Groups[g].BlockCount} pages");
         }
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         Assert.Equal(Total, (await RunAsync(query, null, Total + 10)).Count);
 

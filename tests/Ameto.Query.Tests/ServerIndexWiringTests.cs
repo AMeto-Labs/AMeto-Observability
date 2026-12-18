@@ -98,6 +98,60 @@ public sealed class ServerIndexWiringTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// The builders a server makes count the exception payloads they cannot read into the one
+    /// figure <c>/api/diagnostics</c> reports (<c>indexMalformedExceptionPayloads</c>). A wiring
+    /// that made its builders without the counters would leave the figure at zero for ever, and
+    /// nothing else would notice: the rows are written and found either way.
+    /// </summary>
+    [Fact]
+    public async Task TheServersBuilders_CountWhatTheyCannotRead_WhereDiagnosticsReadsIt()
+    {
+        var options = new ServerOptions { DataDirectory = Path.Combine(_dir, "counted") };
+        Directory.CreateDirectory(options.DataDirectory);
+        var engine = new StorageEngine(
+            Options.Create(options),
+            new RetentionStore(options, NullLogger<RetentionStore>.Instance),
+            NullLogger<StorageEngine>.Instance);
+        _engines.Add(engine);
+
+        var provider = new ServiceCollection()
+            .AddLogging()
+            .AddSingleton(Options.Create(options))
+            .AddSingleton(engine)
+            .AddSingleton<ISegmentProvider>(engine)
+            .AddAmetoIndexing()
+            .AddAmetoQuery()
+            .BuildServiceProvider();
+        _disposables.Add(provider);
+        var wiring = provider.GetRequiredService<IndexingWiring>();
+        await wiring.StartAsync(CancellationToken.None);
+        Assert.Equal(0, wiring.Counters.MalformedExceptionPayloads);
+
+        // An exception map whose type is a number: an exception to a scan, unreadable to the index.
+        var x = new ArrayBufferWriter<byte>(32);
+        var xw = new MessagePackWriter(x);
+        xw.WriteMapHeader(2);
+        xw.Write("type"); xw.Write(42L);
+        xw.Write("msg");  xw.Write("m");
+        xw.Flush();
+
+        long baseTicks = new DateTimeOffset(2026, 9, 2, 9, 0, 0, TimeSpan.Zero).UtcTicks;
+        byte[] noProperties = [0x80];
+        for (int i = 0; i < 3; i++)
+            Assert.True(engine.TryWrite(new LogEventHeader
+            {
+                Id                       = new EventId(0u, (uint)i).RawValue,
+                TimestampUtcTicks        = baseTicks + i * TimeSpan.TicksPerSecond,
+                Level                    = LogLevel.Error,
+                MessageTemplatePoolIndex = engine.TemplatePool.Intern("Settlement failed"),
+            }, noProperties, exception: i == 1 ? x.WrittenSpan : default));
+        await engine.FlushHotTierAsync();
+
+        Assert.Single(engine.ListSegments());
+        Assert.Equal(1, wiring.Counters.MalformedExceptionPayloads);
+    }
+
     /// <summary>A few rows of each of two levels: two segments, each of one index group.</summary>
     private static async Task WriteAndFlushAsync(StorageEngine engine)
     {

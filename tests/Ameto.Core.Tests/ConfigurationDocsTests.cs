@@ -7,13 +7,12 @@ namespace Ameto.Core.Tests;
 /// An option an operator cannot find is an option they do not have. README points at
 /// <c>docs/CONFIGURATION.md</c> and nothing else, so a setting absent from that file is absent
 /// full stop — and two of them were: <c>Ameto:Query</c> had no section at all, which is where the
-/// index cache and its new idle eviction live, including the one tuning knob the memory work
-/// prescribes for a 512 MB stand.
+/// search budgets and the regex cache live.
 ///
 /// <para>This is a drift guard, not a style check. It asks only that every settable option of the
 /// two groups this round changed appears BY NAME in the reference, and that the shipped
 /// <c>config.yml</c> and the compose example carry the block an operator would copy from.
-/// Computed properties (<c>EffectiveIndexCacheBytes</c>) are not settings and are skipped.</para>
+/// Computed properties (<c>EffectiveRegexCacheBytes</c>) are not settings and are skipped.</para>
 /// </summary>
 public sealed class ConfigurationDocsTests
 {
@@ -53,9 +52,30 @@ public sealed class ConfigurationDocsTests
         string doc = Read("docs", "CONFIGURATION.md");
 
         Assert.Contains("## Query options (`Ameto:Query`)", doc, StringComparison.Ordinal);
-        // The two behaviour changes an upgrading operator has to be told about.
-        Assert.Contains("IndexCacheIdleEvict", doc, StringComparison.Ordinal);
-        Assert.Contains("Upgrading", doc, StringComparison.Ordinal);
+        Assert.Contains("`RegexCacheBytes` | long | *unset*", doc, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A setting that is no longer read is the one an operator still has in a file. The reference
+    /// says which they are and that leaving them costs nothing — and lists none of them as a
+    /// setting any more, in the table or in the full example.
+    /// </summary>
+    [Fact]
+    public void The_settings_of_the_removed_index_are_named_as_no_longer_read()
+    {
+        string doc = Read("docs", "CONFIGURATION.md");
+
+        int note = doc.IndexOf("**Upgrading — three settings are no longer read.**", StringComparison.Ordinal);
+        Assert.True(note >= 0, "docs/CONFIGURATION.md does not say which settings are no longer read");
+        int end = doc.IndexOf('\n', note);
+        string said = doc[note..(end < 0 ? doc.Length : end)];
+
+        foreach (string key in new[] { "Query:IndexCacheBytes", "Query:IndexCacheIdleEvict", "Indexing:PageIndex" })
+            Assert.Contains("`" + key + "`", said, StringComparison.Ordinal);
+        Assert.Contains("ignored", said, StringComparison.Ordinal);
+
+        foreach (string row in new[] { "| `IndexCacheBytes`", "| `IndexCacheIdleEvict`", "| `PageIndex`", "IndexCacheBytes:", "IndexCacheIdleEvict:", "PageIndex:" })
+            Assert.DoesNotContain(row, doc, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -64,7 +84,14 @@ public sealed class ConfigurationDocsTests
         Assert.Contains("Query:", Read("src", "Ameto.Server", "config.yml"), StringComparison.Ordinal);
 
         string compose = Read("install", "docker", "docker-compose.example.yml");
-        Assert.Contains("Ameto__Query__IndexCacheBytes", compose, StringComparison.Ordinal);
-        Assert.Contains("Ameto__Query__IndexCacheIdleEvict", compose, StringComparison.Ordinal);
+        Assert.Contains("Ameto__Query__Timeout", compose, StringComparison.Ordinal);
+        Assert.Contains("Ameto__Query__MaxConcurrent", compose, StringComparison.Ordinal);
+
+        // Neither offers a setting the server no longer reads.
+        foreach (string file in new[] { compose, Read("src", "Ameto.Server", "config.yml") })
+        {
+            Assert.DoesNotContain("IndexCache", file, StringComparison.Ordinal);
+            Assert.DoesNotContain("PageIndex", file, StringComparison.Ordinal);
+        }
     }
 }

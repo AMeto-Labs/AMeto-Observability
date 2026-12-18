@@ -207,7 +207,7 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
         _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
 
         for (int i = 0; i < Rows.Length; i++) Write(_engine, i);
-        return new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        return new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
     }
 
     /// <summary>Flushes, and holds the premise: a file a level, each one group of one page, indexed by pages.</summary>

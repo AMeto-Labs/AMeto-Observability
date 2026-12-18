@@ -135,7 +135,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
                 Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance),
                 NullLogger<StorageEngine>.Instance);
             _engine.IndexSinkFactory = Sink;
-            Query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            Query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
             for (int i = 0; i < Rows.Length; i++) Write(_engine, i, Rows[i]);
 
@@ -450,7 +450,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         try
         {
             engine.IndexSinkFactory = static (_, _) => new Store.NoIndex();
-            var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
             for (int i = 0; i < rows; i++)
             {
@@ -578,7 +578,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         try
         {
             engine.IndexSinkFactory = static (_, _) => new Store.NoIndex();
-            var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
             Row[] rows = [.. Rendered, .. Enumerable.Range(0, fillers).Select(Filler)];
             for (int i = 0; i < rows.Length; i++) Store.Write(engine, i, rows[i]);

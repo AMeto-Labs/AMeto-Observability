@@ -216,7 +216,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
                 $"event at +{(ticks - t) / TimeSpan.TicksPerMillisecond} ms came back with service " +
                 $"'{Shorten(events[ticks].Service)}', expected '{Shorten(service)}'");
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         foreach (string service in rotation.OfType<string>().Distinct())
         {
             var found = await QueryAsync(query, $"@service = '{service}'");
@@ -257,7 +257,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
         using (var reader = SegmentReader.Open(merged.FilePath))
             Assert.True(reader.Groups.Length > 0);     // the filter below goes through an index
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         Assert.Equal(20 + 20, (await QueryAsync(query, $"@service = '{NonAscii}'")).Count);
         Assert.Equal(20,      (await QueryAsync(query, $"@service = '{Other}'")).Count);
     }

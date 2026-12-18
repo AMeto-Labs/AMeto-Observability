@@ -118,11 +118,10 @@ public sealed class IndexingOptions
     /// this many map levels below the top, and by the query executor, which then asks the index
     /// nothing about a deeper path and — below the default — nothing about free text, which
     /// searches <see cref="DefaultMaxPropertyFlattenDepth"/> levels down whatever this says;
-    /// such searches read the rows instead. A group does not record the depth it was built
-    /// with, so the query side assumes this one for every segment it holds: raising the value
-    /// from below 5 makes the queries ask segments written under the lower one about values
-    /// they never held, and a segment replicated from a node set lower is asked the same way —
-    /// the value has to be the same on every node that replicates (see docs/CONFIGURATION.md).</para>
+    /// such searches read the rows instead. A group's index records the depth it was built
+    /// with, and one built shallower than this — written under a lower setting, or replicated
+    /// from a node set lower — is asked no deeper than its own. So the value can be changed at
+    /// any time, and need not be the same on every node (see docs/CONFIGURATION.md).</para>
     /// </summary>
     public int MaxPropertyFlattenDepth { get; init; } = DefaultMaxPropertyFlattenDepth;
 
@@ -132,18 +131,6 @@ public sealed class IndexingOptions
     /// searched exactly this deep.
     /// </summary>
     public const int DefaultMaxPropertyFlattenDepth = 5;
-
-    /// <summary>
-    /// Which index the segments written from now on get. True, the default: the index of page
-    /// granularity, a few small filters a page that say what the page cannot hold; a twentieth of
-    /// the size of the other, and the rows of a page it lets through are told apart by the filter
-    /// put to the page's columns. False: the index that names rows — a posting for every value
-    /// and every trigram of every row.
-    ///
-    /// <para>It decides what is WRITTEN. A segment is read by the index it has, so both kinds can
-    /// stand side by side in one store, and the setting can be changed either way at any time.</para>
-    /// </summary>
-    public bool PageIndex { get; init; } = true;
 }
 
 /// <summary>
@@ -370,26 +357,6 @@ public sealed class UpdatesOptions
 public sealed class QueryOptions
 {
     /// <summary>
-    /// Budget for the cross-query cache of decoded segment indexes, charged at each
-    /// entry's RETAINED size (expanded postings + dictionaries + bloom bits — several
-    /// times the packed sections they decode from). Zero or negative disables it —
-    /// every query then re-reads and re-decodes the sections it consults, the
-    /// pre-cache behaviour.
-    ///
-    /// <para>Unset (the default) derives it from memory this process may use:
-    /// <c>min(256 MB, 15 % of the managed-heap limit)</c> — the cache is mostly managed postings,
-    /// so it is a share of the GC's limit (384 MB in a 512 MB container, giving 57 MB), not of
-    /// the container — see <see cref="MemoryBudgets"/>. The flat
-    /// 256 MB this replaces was half of a 512 MB host on its own, before the engine's own
-    /// tiers and index builds asked for anything. An explicit value always wins, including
-    /// a value larger than the derived one.</para>
-    /// </summary>
-    public long? IndexCacheBytes { get; init; }
-
-    /// <summary>The configured budget, or the one derived from available memory when unset.</summary>
-    public long EffectiveIndexCacheBytes => IndexCacheBytes ?? MemoryBudgets.Current().IndexCacheBytes;
-
-    /// <summary>
     /// Budget for the cache of the regular expressions filters run (<c>regexMatch</c>,
     /// <c>regexExtract</c>), charged at each pattern's weight: what building it allocated, plus
     /// what its automaton has grown to — 32 MB once at its cap. Past it, the patterns asked for
@@ -406,67 +373,6 @@ public sealed class QueryOptions
 
     /// <summary>The configured regex cache budget, or the one derived from available memory when unset.</summary>
     public long EffectiveRegexCacheBytes => RegexCacheBytes ?? MemoryBudgets.Current().RegexCacheBytes;
-
-    /// <summary>
-    /// Ceiling on the NATIVE part of the cache — the segment bloom filters' bits, which are
-    /// <c>NativeMemory</c> and so sit outside the GC's hard limit that
-    /// <see cref="EffectiveIndexCacheBytes"/> is a share of. Whichever ceiling is reached first
-    /// evicts from the LRU tail.
-    ///
-    /// <para><b>The rule: an explicitly configured <see cref="IndexCacheBytes"/> may raise this
-    /// ceiling — to 20 % of the budget set — but never above
-    /// <see cref="MemoryBudgets.IndexCacheNativeMaxFraction"/> of the PHYSICAL limit, because a
-    /// budget says how much memory this component may hold and only the host says how much of it
-    /// may be pinned where no collection can reach it.</b></para>
-    ///
-    /// <para>Both halves are needed. Held fixed, the ceiling silently capped the cache of anyone
-    /// who deliberately raised the budget — at the measured worst-case native share of an entry
-    /// (8.3 %) a 96 MB ceiling starts binding at roughly 1.2 GB of configured cache, and past that
-    /// every insert evicts the LRU tail while <c>indexCacheBytes</c> sits far below
-    /// <c>indexCacheBudgetBytes</c> and the hit rate never improves. Scaled without a reference to
-    /// the host, it let the managed knob move NATIVE bytes without bound: in a 512 MB container a
-    /// 1 GB budget asked for 204 MB of bloom bits — 40 % of the box, outside the GC's hard limit
-    /// and unreclaimable by the RAM pressure path, which is the class of defect the backstop
-    /// exists for.</para>
-    ///
-    /// <para>It never follows the budget DOWN — a small configured cache keeps the derived
-    /// backstop — and every figure in the rule is a share of the PHYSICAL limit, because that is
-    /// where these bytes live. An eviction this ceiling causes is counted separately
-    /// (<c>indexCacheNativeEvicted</c>), since it is otherwise invisible. See
-    /// <see cref="MemoryBudgets"/>.</para>
-    /// </summary>
-    public long EffectiveIndexCacheNativeBytes => IndexCacheNativeBytesFor(MemoryBudgets.Current());
-
-    /// <summary>
-    /// That same rule as a pure function of the host's budgets, so it can be checked at 512 MB and
-    /// at 64 GB without a machine of each size — the shape
-    /// <see cref="MemoryBudgets.Derive(long, long)"/> already uses for the budgets themselves.
-    ///
-    /// <para>A host that could not report a physical limit gets no scaling at all: with nothing
-    /// real to clamp against, the backstop is the only figure anchored to anything.</para>
-    /// </summary>
-    public long IndexCacheNativeBytesFor(in MemoryBudgets budgets)
-    {
-        long derived = budgets.IndexCacheNativeBytes;
-        if (IndexCacheBytes is not > 0) return derived;
-
-        long scaled = (long)(IndexCacheBytes.Value * MemoryBudgets.IndexCacheNativeEntryShare);
-        long host   = budgets.PhysicalLimitBytes > 0
-            ? (long)(budgets.PhysicalLimitBytes * MemoryBudgets.IndexCacheNativeMaxFraction)
-            : derived;
-
-        // Max last: the clamp may only lower a SCALED ceiling, never cut into the backstop.
-        return Math.Max(derived, Math.Min(scaled, host));
-    }
-
-    /// <summary>
-    /// Drop cached segment indexes that no query has read for this long. Without it the only
-    /// thing that ever removes an entry is budget pressure, so a server that answers one wide
-    /// query and then goes quiet keeps those postings and native bloom bits resident for the
-    /// rest of its life — the single biggest avoidable chunk of steady-state RSS on a small
-    /// host. Zero or negative turns it off (budget pressure only). Default: 10 minutes.
-    /// </summary>
-    public TimeSpan IndexCacheIdleEvict { get; init; } = TimeSpan.FromMinutes(10);
 
     /// <summary>
     /// Wall-clock budget for one search. A query that exceeds it is stopped and the client
@@ -717,8 +623,7 @@ public sealed class TracesOptions
 /// the metrics module consulted <see cref="MemoryBudgets"/> at all. Worst case at those defaults
 /// is 20 MB of gauge points or <b>84 MB of histogram points</b> before a flush, plus 832 KB of
 /// exemplars per metric NAME (4 000 x <see cref="MetricsOptions.ExemplarBytes"/>) with no cap on
-/// the number of names — inside a GC heap hard limit of 384 MB, next to a 48 MB index cache and a
-/// 16 MB log tier.</para>
+/// the number of names — inside a GC heap hard limit of 384 MB, next to a 16 MB log tier.</para>
 ///
 /// <para><b>A host large enough for the caps behaves exactly as it did</b> — with one deliberate
 /// exception. Every derived default below is <c>min(what it has always been, a share of what this

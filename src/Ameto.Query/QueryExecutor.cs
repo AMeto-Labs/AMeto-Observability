@@ -17,20 +17,14 @@ namespace Ameto.Query;
 ///      query has yet to open (#114; see <see cref="ExecuteAsync"/>).
 ///   1. Time-range filter on <see cref="SegmentInfo"/> (skip segments outside window).
 ///   2. Index fast-skip, in the order the merge consumes segments and only as far as the page
-///      reaches (a batch at a time, see <see cref="MergeSourcesAsync"/>): open each group's
-///      <see cref="SegmentIndexView"/> — the cached memo of what earlier queries worked out,
-///      reading a section only for a new question — and call
-///      <see cref="ISegmentIndex.MightContain"/>; skip groups where the index says no match.
-///   3. Candidate narrowing (<see cref="Narrow"/>), per index group and in two parts. What the
-///      posting lists' COUNTS decide is decided with step 2: a group that holds no match is
-///      dropped, one whose lists name nearly all of it contributes every row, and a short list
-///      is named there. A LONG list — trigram (<see cref="ISegmentIndex.LookupTrigram"/>) aside,
-///      which is still built with step 2 — is, for the first batch of a query, built only when
-///      the scan reaches its group (<see cref="SegmentPlan"/>): the candidate ordinals of that
-///      group, by which the reader skips blocks without candidates and materialises only
-///      candidate rows. Later batches build theirs as they go (<see cref="MergeSourcesAsync"/>).
-///   4. Block decode: LZ4 decompress via <see cref="SegmentReader"/>.
-///   5. Per-event AST evaluation via <see cref="FilterEvaluator"/>.
+///      reaches (a batch at a time, see <see cref="MergeSourcesAsync"/>): the page index of each
+///      index group is asked which of the group's pages can hold a row for the filter
+///      (<see cref="NarrowPages"/>). A group none of whose pages can is not read, and of the
+///      others only the pages left are (<see cref="SegmentPlan"/>). A group that has no index
+///      of pages is read whole.
+///   3. Page decode via <see cref="SegmentReader"/>, the filter put to each page's columns
+///      first where it can be, so that the rows it rules out there are never built.
+///   4. Per-event AST evaluation via <see cref="FilterEvaluator"/>.
 ///
 /// Hot-tier events are scanned directly (no index) and merged with the cold stream on
 /// the same (Timestamp, EventId) key — one globally ordered stream feeds the limit and
@@ -39,24 +33,21 @@ namespace Ameto.Query;
 /// </summary>
 public sealed class QueryExecutor : IQueryExecutor
 {
-    private readonly ISegmentProvider         _segments;
-    private readonly SegmentIndexReaderFactory _indexFactory;
-    private readonly ILogger<QueryExecutor>   _logger;
-    private readonly SegmentIndexCache?       _indexCache;
-    private readonly PageIndexChecks          _pageIndexChecks = new();
+    private readonly ISegmentProvider       _segments;
+    private readonly ILogger<QueryExecutor> _logger;
+    private readonly PageIndexChecks        _pageIndexChecks = new();
 
     /// <summary>
     /// How deep this server's index builder flattens nested properties —
     /// <c>Indexing.MaxPropertyFlattenDepth</c>, the option <c>IndexingWiring</c> hands the builder.
-    /// Every filter is asked of the index as one that flattened only this deep
+    /// Every filter is compiled as one asked of an index flattened this deep
     /// (<see cref="CompiledFilter.ForIndexDepth"/>): a hint on a deeper path, and free text below
     /// the default, is not given, and those rows are read rather than looked up in an index that
     /// never held their values. At the default and above, the filter is asked as it was compiled.
     ///
-    /// <para>One number for every segment, because a group does not record the depth it was
-    /// flattened to: a segment replicated from a peer was flattened as deep as THAT node is
-    /// configured, and is asked at this one's. Hence the option has to be the same on every node
-    /// that replicates (docs/CONFIGURATION.md).</para>
+    /// <para>It is the deepest any group is asked. A group's page index records the depth it was
+    /// built with, and one built shallower — under another setting of the option — is asked at
+    /// its own (<see cref="PageQuestions"/>).</para>
     /// </summary>
     private readonly int _indexFlattenDepth;
 
@@ -64,15 +55,11 @@ public sealed class QueryExecutor : IQueryExecutor
     /// null means the default depth, which is what a builder made without options flattens to.</param>
     public QueryExecutor(
         ISegmentProvider         segments,
-        SegmentIndexReaderFactory indexFactory,
         ILogger<QueryExecutor>   logger,
-        SegmentIndexCache?       indexCache = null,
         IOptions<ServerOptions>? options = null)
     {
         _segments          = segments;
-        _indexFactory      = indexFactory;
         _logger            = logger;
-        _indexCache        = indexCache is { Enabled: true } ? indexCache : null;
         _indexFlattenDepth = options?.Value.Indexing.MaxPropertyFlattenDepth ?? IndexingOptions.DefaultMaxPropertyFlattenDepth;
 
         // Once per process: a .NET that no longer says which loop reads a pattern makes searches by a pattern of fixed
@@ -183,7 +170,7 @@ public sealed class QueryExecutor : IQueryExecutor
         // The level set the filter's AND-chain admits is a `levels` parameter the caller
         // did not spell out — the same exactness (it is computed with the evaluator's own
         // comparison), the same pruning: level-split cold segments drop through their
-        // posting lists, hot headers through the mask. The evaluator still re-checks every
+        // header and their pages' filters, hot headers through the mask. The evaluator still re-checks every
         // event, so like the bounds above this can only skip work. A caller's explicit set
         // is kept as given.
         levels ??= filter.DerivedLevels;
@@ -711,7 +698,7 @@ public sealed class QueryExecutor : IQueryExecutor
             //
             // PREFILTER them lazily too, for the same reason one step earlier. The prefilter
             // used to run over every segment of the window before the first row — open the
-            // file, read each group's bloom, copy its inverted section — and a 50-row page then
+            // file, read each group's index sections — and a 50-row page then
             // primed the newest handful of them. A filtered page cost the WINDOW, not the page:
             // on a copy of the sandbox stand, in a 512 MB two-core container with a cold page
             // cache, `['service.name'] = 'Axiom.API'` took 0.10 s over a day and 0.95 s over 90
@@ -738,25 +725,9 @@ public sealed class QueryExecutor : IQueryExecutor
 
                         int take   = Math.Min(batch, order.Length - checkedUpTo);
 
-                        // THE FIRST BATCH LEAVES LONG POSTING LISTS FOR THE SCAN; THE REST DO NOT.
-                        // A page is usually filled out of the first batch — that is why it is one
-                        // wave of the prefilter's parallelism and no more — and for that batch a
-                        // list built up front is, for all but the group or two the page reads,
-                        // built to be thrown away (see SegmentPlan for what that cost).
-                        //
-                        // A page that comes back for a SECOND batch has said something about
-                        // itself: its rows are thin on the ground, or there are none, and the
-                        // prefilter is going to walk on through the window. From there the lists
-                        // are built as each batch is checked, eight segments at a time, as every
-                        // batch's used to be. Left to the scan they would be built one group at a
-                        // time on the consumer's thread — and what two lists prove only together,
-                        // an intersection that comes out empty, would be learned a segment at a
-                        // time, by a search whose whole cost is finding that out.
-                        int nameAtMost = checkedUpTo == 0 ? NameUpFront : int.MaxValue;
-
                         var passed = await PrefilterSegmentsAsync(
                             new ArraySegment<WindowSegment>(order, checkedUpTo, take),
-                            filter, levels, levelHints, nameAtMost, fromTicks, toTicks, ct);
+                            filter, levels, levelHints, fromTicks, toTicks, ct);
                         // Survivors come back in input order and the input is the next slice
                         // of the priming order, so appending keeps the queue ordered.
                         survivors.AddRange(passed);
@@ -833,7 +804,7 @@ public sealed class QueryExecutor : IQueryExecutor
         }
     }
 
-    // ── Index fast-skip + trigram pre-filter (combined, parallel) ────────────
+    // ── Index fast-skip: which pages of which groups are read (parallel) ─────
 
     /// <summary>
     /// Result of the per-segment prefilter: the segment to scan, what the index decided about
@@ -862,49 +833,33 @@ public sealed class QueryExecutor : IQueryExecutor
         SegmentInfo Info, SegmentPlan? Plan, SegmentReader? Reader, SafeFileHandle? Pin);
 
     /// <summary>
-    /// What the index decided about each group of ONE surviving segment, and what it has left
-    /// undecided: the plan the scan reads the segment by (<see cref="SegmentReader.ReadGroupsAsync"/>),
-    /// one group at a time, in the order it walks them.
+    /// What the index decided about each group of ONE surviving segment: the plan the scan reads
+    /// the segment by (<see cref="SegmentReader.ReadGroupsAsync"/>), one group at a time, in the
+    /// order it walks them.
     ///
-    /// <para>A group is in one of four states. Three are answers the prefilter gave while it had
-    /// the group's index open: nothing of it is read (no match is possible, it lies outside the
-    /// window, or it is empty — the state a slot starts in), all of it is read, or the rows named
-    /// are. The fourth is a question put off, by a query's first prefilter batch only: the
-    /// group's rows have to be named, the posting lists that name them are long, and they are
-    /// not built until the scan asks for this group (<see cref="NameLate"/>).</para>
+    /// <para>A group is in one of three states, each an answer the prefilter gave while it had
+    /// the group's index open: nothing of it is read (no page of it can hold a match, it lies
+    /// outside the window, or it is empty — the state a slot starts in), all of it is read, or
+    /// the pages its index could not rule out are.</para>
     ///
-    /// <para><b>Why put it off.</b> The prefilter works a batch of segments before the first row
-    /// is returned, and a page is mostly filled by the newest one or two. Named up front, a list
-    /// cost twelve to sixteen bytes for every row it named — decoded, copied out of the index,
-    /// gathered into one list for the segment and copied out of that — in every group of every
-    /// segment of the batch: 0.4-1.0 MB for a page of fifty rows over eight groups of 10 000,
-    /// 1.4-3.9 MB over eight of 40 000 (<c>FirstPageIndexCostProbe</c>), and growing with the
-    /// group. Left to the scan, a list is built for the groups the page reads, and a segment
-    /// with many groups pays for the one the page ends in rather than for all of them.</para>
-    ///
-    /// <para><b>Why per group.</b> One candidate list for a whole segment can only name rows. A
-    /// group that contributes every row then has to be spelled as each of its ordinals, and a
-    /// group the index knows nothing about cannot be spelled at all — it used to send the whole
-    /// segment, narrowed groups included, to a full scan. Here each group keeps the answer its
-    /// own index gave.</para>
+    /// <para><b>Why per group.</b> Each group has an index of its own and keeps the answer that
+    /// index gave. One that contributes every row says so without naming any of them, and one
+    /// the index says nothing about is read whole without sending the groups beside it to a
+    /// full scan.</para>
     ///
     /// <para>Filled by one prefilter worker, then read by the scan's thread, never both at once:
     /// the prefilter batch has completed before any of its survivors is primed. Each slot is
-    /// read once and emptied, so a candidate list — or the memo a cacheless query carries to the
-    /// second asking — is not kept for the rest of the query by a group already read.</para>
+    /// read once and emptied, so a group already read does not keep its page bits for the rest
+    /// of the query.</para>
     /// </summary>
-    private sealed class SegmentPlan(
-        QueryExecutor owner, SegmentInfo info, SegmentReader reader,
-        CompiledFilter filter, (string, object?)[][]? levelHints) : ISegmentGroupPlan
+    private sealed class SegmentPlan(SegmentReader reader) : ISegmentGroupPlan
     {
-        private enum Part : byte { None, Whole, Named, Late, Paged }
+        private enum Part : byte { None, Whole, Paged }
 
         private struct Slot
         {
-            public Part                 Part;
-            public ReadOnlyMemory<uint> Candidates;   // Named
-            public SegmentIndexReader?  Memo;         // Late, and only without an index cache
-            public ulong[]?             Pages;        // Paged: one bit a block of the group
+            public Part     Part;
+            public ulong[]? Pages;        // Paged: one bit a block of the group
         }
 
         private readonly Slot[] _groups = new Slot[reader.Groups.Length];
@@ -912,23 +867,7 @@ public sealed class QueryExecutor : IQueryExecutor
         /// <summary>Every row of group <paramref name="group"/> is read: the index said so, or said nothing.</summary>
         public void ReadWhole(int group) => _groups[group].Part = Part.Whole;
 
-        /// <summary>
-        /// Only the rows at <paramref name="candidates"/> are read. The list may be the index
-        /// cache's own (<see cref="ISegmentIndex.TryLookupIntersect"/>), which is why it is
-        /// read-only memory from here to the reader's row walk.
-        /// </summary>
-        public void ReadOnly(int group, ReadOnlyMemory<uint> candidates) =>
-            _groups[group] = new Slot { Part = Part.Named, Candidates = candidates };
-
-        /// <summary>
-        /// The group's rows are named when the scan reaches it. <paramref name="memo"/> is what
-        /// the prefilter's view of the group learned, when no cache is there to keep it
-        /// (<see cref="SegmentIndexView.UncachedMemo"/>).
-        /// </summary>
-        public void NameLater(int group, SegmentIndexReader? memo) =>
-            _groups[group] = new Slot { Part = Part.Late, Memo = memo };
-
-        /// <summary>Only the pages a page index could not rule out (<see cref="NarrowPages"/>).</summary>
+        /// <summary>Only the pages the group's index could not rule out (<see cref="NarrowPages"/>).</summary>
         public void ReadPages(int group, ulong[] pages) =>
             _groups[group] = new Slot { Part = Part.Paged, Pages = pages };
 
@@ -940,59 +879,9 @@ public sealed class QueryExecutor : IQueryExecutor
             return slot.Part switch
             {
                 Part.Whole => GroupRead.Whole,
-                Part.Named => GroupRead.Only(slot.Candidates),
                 Part.Paged => GroupRead.OnlyPages(slot.Pages),
-                Part.Late  => owner.NameLate(info, reader, group, filter, levelHints, slot.Memo),
                 _          => GroupRead.Skip,
             };
-        }
-    }
-
-    /// <summary>
-    /// Index groups whose rows the prefilter left to be named by the scan
-    /// (<see cref="SegmentPlan.NameLater"/>), counted for the plans a scan reads — not for one
-    /// the prefilter then dropped, whose groups are read whole — process-wide, with the caveats
-    /// of <see cref="Pins"/>: a test that reads it needs the assembly's parallelisation off.
-    /// </summary>
-    internal static long GroupsLeftForLater;
-
-    /// <summary>
-    /// The other half of <see cref="GroupsLeftForLater"/>: groups a scan reached and named
-    /// (<see cref="NameLate"/>). The difference is what a query did not pay for — the lists of
-    /// the groups its page never got to — and is the number a test states that saving by.
-    /// </summary>
-    internal static long GroupsNamedLate;
-
-    /// <summary>
-    /// The second asking of a group the prefilter left for later: everything <see cref="Narrow"/>
-    /// has to say about it, with no limit on the lists it builds — the scan is here, and needs
-    /// them now. The answers already taken are taken again, off the memo this time: the group's
-    /// catalog, the lists' counts and where the lists lie, so that what is read of the file is
-    /// the lists themselves (<see cref="SegmentIndexReader"/>).
-    ///
-    /// <para>A failure is the prefilter's kind of failure and gets its answer: the group is read
-    /// whole. The index may cost a query its acceleration, never its rows.</para>
-    /// </summary>
-    private GroupRead NameLate(
-        SegmentInfo info, SegmentReader reader, int group,
-        CompiledFilter filter, (string, object?)[][]? levelHints, SegmentIndexReader? carried)
-    {
-        Interlocked.Increment(ref GroupsNamedLate);
-        try
-        {
-            using var index = _indexFactory.OpenGroup(_indexCache, info.FilePath, group, reader, carried);
-            return Narrow(filter, index, levelHints, reader.Groups[group].EventCount, int.MaxValue, out var candidates) switch
-            {
-                GroupVerdict.Dropped => GroupRead.Skip,
-                GroupVerdict.Named   => GroupRead.Only(candidates),
-                _                    => GroupRead.Whole,
-            };
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex,
-                "Index narrowing failed for group {Group} of segment {Id}, reading the group whole", group, info.Id);
-            return GroupRead.Whole;
         }
     }
 
@@ -1022,15 +911,15 @@ public sealed class QueryExecutor : IQueryExecutor
 
     /// <summary>
     /// How many segments the prefilter works on at once: one per core, at most 8 — each one in
-    /// flight holds index sections of several MB (see <see cref="PrefilterSegmentsAsync"/>). It is
+    /// flight holds a segment mapped (see <see cref="PrefilterSegmentsAsync"/>). It is
     /// also the merge's FIRST prefilter batch, one wave of this parallelism, so a page the newest
     /// few segments can fill pays for no more of them than that.
     /// </summary>
     internal static readonly int PrefilterParallelism = Math.Min(Environment.ProcessorCount, 8);
 
     /// <summary>
-    /// Whether <see cref="PrefilterSegmentsAsync"/> has anything to ask an index: an equality or
-    /// inverted hint, a substring predicate, or a level set. Without one every segment passes
+    /// Whether <see cref="PrefilterSegmentsAsync"/> has anything to ask an index: an equality
+    /// hint, a substring predicate, or a level set. Without one every segment passes
     /// through unopened, and the merge does that without calling it.
     /// </summary>
     private static bool NeedsPrefilter(CompiledFilter filter, HashSet<Ameto.Core.LogLevel>? levels) =>
@@ -1040,35 +929,25 @@ public sealed class QueryExecutor : IQueryExecutor
         || levels is { Count: > 0 };
 
     /// <summary>
-    /// Runs bloom/inverted fast-skip and trigram offset lookup for one batch of cold
-    /// segments in parallel, opening each segment's mmap exactly once. Survivors come
-    /// back in <paramref name="segInfos"/> order — results are written into a slot per
-    /// input index, so the parallel completion order does not leak out — and the merge
-    /// RELIES on that: it hands over consecutive slices of its priming order and appends
-    /// what survives to its priming queue as is (<see cref="MergeSourcesAsync"/>).
+    /// Asks the page index of every index group of one batch of cold segments, in parallel,
+    /// opening each segment's mmap exactly once. Survivors come back in
+    /// <paramref name="segInfos"/> order — results are written into a slot per input index, so
+    /// the parallel completion order does not leak out — and the merge RELIES on that: it hands
+    /// over consecutive slices of its priming order and appends what survives to its priming
+    /// queue as is (<see cref="MergeSourcesAsync"/>).
     ///
-    /// <para>The unit of prefiltering is the INDEX GROUP, not the file. A single bloom
-    /// stretched over 24 h answers "maybe" to everything, so a day-scale segment would
-    /// survive every query and the fast-skip would stop being a skip; per group the filter
-    /// keeps the ~10 bits/term it is sized for. A rejected group costs one bloom read and
-    /// never touches its multi-MB inverted/trigram sections. v4-v6 segments expose exactly
-    /// one group, so they take the same path with the same result as before.</para>
+    /// <para>The unit of prefiltering is the INDEX GROUP, not the file: each group has an index
+    /// of its own pages, and one that is ruled out costs a look at that index where it lies in
+    /// the mapped file and nothing of the pages.</para>
     /// </summary>
     /// <param name="levelHints">
     /// The level set as index hints (<see cref="LevelHints"/>), or null when the query has none.
-    /// </param>
-    /// <param name="nameAtMost">
-    /// The longest posting list this batch builds for a group while it has the group open; a
-    /// group that needs a longer one is left for the scan to name (<see cref="SegmentPlan"/>).
-    /// <see cref="NameUpFront"/> for a query's first batch and no limit after it — see
-    /// <see cref="MergeSourcesAsync"/> for why the two differ.
     /// </param>
     private async Task<List<PrefilterResult>> PrefilterSegmentsAsync(
         IReadOnlyList<WindowSegment>  segInfos,
         CompiledFilter                filter,
         HashSet<Ameto.Core.LogLevel>? levels,
         (string, object?)[][]?        levelHints,
-        int                           nameAtMost,
         long                          fromTicks,
         long                          toTicks,
         CancellationToken             ct)
@@ -1083,18 +962,14 @@ public sealed class QueryExecutor : IQueryExecutor
             return passthrough;
         }
 
-        bool hasIndexHint = !filter.IsMatchAll && filter.TryGetIndexHint(out _, out _);
-
-        // What this filter asks of a group indexed by pages, worked out at the first such group.
+        // What this filter asks of a group's page index, worked out at the first group.
         var asked = new PageQuestions(filter, levelHints);
 
         var results = new PrefilterResult?[segInfos.Count];
 
-        // Bound parallelism conservatively — each in-flight prefilter holds
-        // index byte arrays (inverted + trigram can be several MB per segment),
-        // so a high degree of parallelism over hundreds of segments blows
-        // working-set memory into the gigabytes. ProcessorCount, capped at 8,
-        // is a good balance between throughput and RAM.
+        // Bound parallelism conservatively: each prefilter in flight holds a segment mapped
+        // and touches its groups' index sections. ProcessorCount, capped at 8, is a good
+        // balance between throughput and RAM.
         int degree = Math.Max(1, Math.Min(PrefilterParallelism, segInfos.Count));
 
         try
@@ -1123,19 +998,10 @@ public sealed class QueryExecutor : IQueryExecutor
                         // first group that survives — so a null plan below is a segment with no
                         // survivor — and dropped again if all it turns out to say is "read
                         // everything".
-                        //
-                        // It replaced one candidate list for the whole segment, gathered here from
-                        // the groups' posting lists: a List the groups were appended to and the
-                        // array copied out of it, eight bytes a named row on top of the lists
-                        // themselves, for every segment of the batch, before the first row was
-                        // returned — and a group that contributed every row had to be written
-                        // into it ordinal by ordinal once any other group named its own.
                         SegmentPlan? plan = null;
-                        // True once some group is NOT simply read whole: dropped, named, or left
-                        // to be named. Until then the segment's answer is "every row".
+                        // True once some group is NOT simply read whole: dropped, or read by the
+                        // pages its index left. Until then the segment's answer is "every row".
                         bool narrowed = false;
-                        // Groups the plan leaves for the scan to name (GroupsLeftForLater).
-                        int leftForLater = 0;
 
                         var groups = reader.Groups;
                         for (int g = 0; g < groups.Length; g++)
@@ -1150,118 +1016,29 @@ public sealed class QueryExecutor : IQueryExecutor
                             // group's slot stays empty and it is not read.
                             if (grp.MaxTs < fromTicks || grp.MinTs > toTicks) continue;
 
-                            // A group indexed by PAGES names no rows: it says which of its pages
+                            // A group's index names no rows: it says which of the group's pages
                             // cannot hold one, and the rest are read with the filter put to their
-                            // columns. Told from a group indexed by rows by how its section
-                            // begins, before anything of either kind is read.
-                            if (reader.IndexSectionLead(g) == PageIndexSection.Magic)
-                            {
-                                switch (NarrowPages(reader, g, asked, out ulong[]? pages, _pageIndexChecks))
-                                {
-                                    case GroupVerdict.Dropped:
-                                        narrowed = true;
-                                        break;
-                                    case GroupVerdict.Named:
-                                        plan ??= new SegmentPlan(this, info, reader, filter, levelHints);
-                                        plan.ReadPages(g, pages!);
-                                        narrowed = true;
-                                        break;
-                                    default:
-                                        plan ??= new SegmentPlan(this, info, reader, filter, levelHints);
-                                        plan.ReadWhole(g);
-                                        break;
-                                }
-                                continue;
-                            }
-
-                            // The group's index as this query sees it: the cached memo for (file,
-                            // group) when there is a cache — found, or created empty — else a
-                            // throwaway one. It answers from what earlier queries worked out and
-                            // reads a section of the group, out of the reader opened above, only for
-                            // a question it has not been asked before; then it decodes the one
-                            // bucket or trigram asked for, never the section (#80). Disposed at the
-                            // end of this iteration, `continue` included: the rented sections go
-                            // back to the pool, a bloom it had to deserialise is freed, and the
-                            // cache learns whether this group was a hit (no section read) and what
-                            // the memo grew by.
-                            using var index = _indexFactory.OpenGroup(_indexCache, info.FilePath, g, reader);
-
-                            // Phase 1: the bloom gate on the equality hint — and on the level set —
-                            // before any inverted or trigram lookup. The verdict is per probed text
-                            // and remembered, so a repeated filter pays nothing here; a new value
-                            // reads this group's bloom section once.
-                            //
-                            // "Cheap" is relative: MEASURED by BloomSizingProbe, bloom is 15.6 % of
-                            // a prop-dense group's three sections and 26.6 % of a thin one's. What
-                            // keeps it on the path is not its size but its answer: it is keyless, so
-                            // it rejects a group where the value appears under no property at all —
-                            // including groups where the inverted index would only have said "this
-                            // property is unknown here, scan". The gate lives in PassesBloomGate
-                            // rather than inline: it has to probe every value form the scan would
-                            // accept, and an inline copy of that decision is exactly what once let
-                            // the index prune rows a scan would have matched.
-                            if (hasIndexHint && !PassesBloomGate(filter, index))
-                            {
-                                narrowed = true;
-                                continue;
-                            }
-                            // No level of the set can be present in this group (no false negatives
-                            // in the bloom) — skip it before the inverted lookups.
-                            if (levelHints is not null && !AnyLevelMaybePresent(levelHints, index))
-                            {
-                                narrowed = true;
-                                continue;
-                            }
-
-                            // Phase 2: what the group's posting lists say — by their counts first,
-                            // and by the lists themselves only as far as this batch may build them
-                            // (nameAtMost: short ones in a query's first batch, any after it).
-                            // The fast path above already returned for a filter with no hint of any
-                            // kind, so every group reaching here has something to ask. A group that
-                            // is provably empty for this filter is skipped, not the whole segment —
-                            // the next group may still hold matches.
-                            var verdict = Narrow(filter, index, levelHints, grp.EventCount, nameAtMost,
-                                                 out var groupCandidates);
-                            if (verdict == GroupVerdict.Dropped)
-                            {
-                                narrowed = true;
-                                continue;
-                            }
-
-                            plan ??= new SegmentPlan(this, info, reader, filter, levelHints);
+                            // columns. A group WITHOUT one — its first index section does not begin
+                            // as a page index does: a flush that ran before the builder was wired,
+                            // or a section of a kind this build does not read — has had nothing
+                            // proved about its rows, so all of them are read. That is all it
+                            // means: the groups beside it keep the answers of their own.
+                            ulong[]? pages = null;
+                            var verdict = reader.IndexSectionLead(g) == PageIndexSection.Magic
+                                ? NarrowPages(reader, g, asked, out pages, _pageIndexChecks)
+                                : GroupVerdict.NoInformation;
                             switch (verdict)
                             {
-                                // The group's own ordinals, ascending as Narrow merges them — which
-                                // is NOT a promise the reader takes on trust: it verifies the order
-                                // before its two-pointer walk and sorts a copy when it has to
-                                // (SegmentReader.InWalkOrder). That check is the contract. The walk
-                                // advances a single cursor through the candidates alongside
-                                // ascending row ordinals, so one descending pair makes it step past
-                                // a candidate it will never come back to, and the query silently
-                                // loses rows the index proved it should return.
+                                case GroupVerdict.Dropped:
+                                    narrowed = true;
+                                    break;
                                 case GroupVerdict.Named:
-                                    plan.ReadOnly(g, groupCandidates);
+                                    plan ??= new SegmentPlan(reader);
+                                    plan.ReadPages(g, pages!);
                                     narrowed = true;
                                     break;
-
-                                // The rows have to be named and the lists are long: left for the
-                                // scan, which names them if it gets to this group. With no cache to
-                                // keep what this view has just learned of the group, the plan
-                                // carries it to that second asking.
-                                case GroupVerdict.Deferred:
-                                    plan.NameLater(g, index.UncachedMemo);
-                                    leftForLater++;
-                                    narrowed = true;
-                                    break;
-
-                                // Every row — or NO INFORMATION: a group whose index sections are
-                                // absent (a WAL-recovery flush that ran before the builder was
-                                // wired), or whose index does not know the property. Nothing was
-                                // proved about its rows, so all of them are read; and that is all
-                                // it means. It used to send the whole SEGMENT to a full scan,
-                                // because one list for the segment could not say "all of this
-                                // group" without naming every row of it.
                                 default:
+                                    plan ??= new SegmentPlan(reader);
                                     plan.ReadWhole(g);
                                     break;
                             }
@@ -1280,11 +1057,6 @@ public sealed class QueryExecutor : IQueryExecutor
                         // this build writes is such a file; for one that is not, nothing is
                         // assumed, and every row of it is read.
                         var scanPlan = narrowed && reader.GroupsCoverBlocks ? plan : null;
-                        // Groups left for later are counted once the plan that leaves them is
-                        // the one the scan will read: a plan dropped here, or by a failure below,
-                        // has its groups read whole, never named.
-                        if (scanPlan is not null && leftForLater > 0)
-                            Interlocked.Add(ref GroupsLeftForLater, leftForLater);
                         results[i] = new PrefilterResult(info, scanPlan, reader, seg.Pin);
                         keep = true;
                     }
@@ -1341,18 +1113,6 @@ public sealed class QueryExecutor : IQueryExecutor
         }
     }
 
-    /// <summary>
-    /// Phase 1 of the prefilter: the bloom gate on the equality hint, through the group's view —
-    /// every value form the scan would accept is probed, each verdict answered from the group's
-    /// memo when an earlier query already asked and from its bloom section when not. False drops
-    /// the group before any inverted or trigram lookup.
-    ///
-    /// <para>Factored out of the parallel body together with <see cref="TryNarrowWithIndex"/>
-    /// so the tests that assert "the index never costs a query its rows" can run the decision
-    /// this method makes instead of a copy of it. A copy passed while the original was
-    /// reverted, which is the one thing those tests exist to catch — and so is a test that runs a
-    /// DIFFERENT overload than production does, which is why there is only this one.</para>
-    /// </summary>
     // ── A group indexed by pages ───────────────────────────────────────────────
 
     /// <summary>Pages a page index ruled out, and pages it left to be read, over the process: what a test counts.</summary>
@@ -1541,21 +1301,6 @@ public sealed class QueryExecutor : IQueryExecutor
         }
     }
 
-    internal static bool PassesBloomGate(CompiledFilter filter, SegmentIndexView index)
-    {
-        if (!filter.TryGetIndexHint(out _, out object? hintVal)) return true;
-        return index.MightContainValue(hintVal);
-    }
-
-    /// <summary>True when at least one level of the set might be present per the group's bloom.</summary>
-    private static bool AnyLevelMaybePresent((string, object?)[][] levelHints, SegmentIndexView index)
-    {
-        for (int i = 0; i < levelHints.Length; i++)
-            if (index.MightContainValue(levelHints[i][0].Item2))
-                return true;
-        return false;
-    }
-
     /// <summary>
     /// The level set as index hints, one single-predicate list per level, or null when the query
     /// names no level.
@@ -1563,9 +1308,8 @@ public sealed class QueryExecutor : IQueryExecutor
     /// <para>The levels PARAMETER prunes through the same index the <c>@l = '...'</c> FILTER
     /// uses. It used to prune nothing: an errors-only dashboard query decoded every block of
     /// every surviving segment only for the per-event level check to reject nearly all of it.
-    /// Per group, each level of the set either has a posting list, is provably absent, or
-    /// answers "no information" (a pre-index segment) — the union across the set is definitive
-    /// unless any level answers the latter.</para>
+    /// A page is kept when it may hold a row of ANY level of the set
+    /// (<see cref="PageIndexQuestion"/>).</para>
     /// </summary>
     private static (string, object?)[][]? LevelHints(HashSet<Ameto.Core.LogLevel>? levels)
     {
@@ -1578,397 +1322,24 @@ public sealed class QueryExecutor : IQueryExecutor
         return hints;
     }
 
-    /// <summary>What one index group's index says about a filter: the answer <see cref="Narrow"/> gives.</summary>
+    /// <summary>What one index group's page index says about a filter: the answer <see cref="NarrowPages"/> gives.</summary>
     internal enum GroupVerdict : byte
     {
-        /// <summary>No row of the group can match. It is not read.</summary>
+        /// <summary>No page of the group can hold a row for the filter. It is not read.</summary>
         Dropped,
 
-        /// <summary>
-        /// The group contributes EVERY one of its rows: its posting lists name all of it, or so
-        /// nearly all that naming the rows is not worth a list (<see cref="NamesNearlyAllOf"/>).
-        /// A state and not a list, because the answer is the contiguous range the group directory
-        /// already states; materialising it is what the state exists to avoid.
-        /// </summary>
+        /// <summary>Every page of the group may hold one: the group is read whole.</summary>
         EveryRow,
 
-        /// <summary>Exactly the rows named are candidates.</summary>
+        /// <summary>Only the pages named may hold one; the others are not read.</summary>
         Named,
 
         /// <summary>
-        /// The index has nothing to say about the group's rows — it predates the index, or does
-        /// not know the property. Read like <see cref="EveryRow"/>, and a different statement:
-        /// that one is a fact about the group, this one is the absence of any.
+        /// The index has nothing to say about the group's rows — the group has none this build can
+        /// use, or the filter asks nothing of it. Read like <see cref="EveryRow"/>, and a different
+        /// statement: that one is an answer the index gave, this one is the absence of any.
         /// </summary>
         NoInformation,
-
-        /// <summary>
-        /// The rows have to be named, and a list that names them is longer than the caller let
-        /// be built now. Nothing more is settled by it: asked again without the limit, the group
-        /// may turn out to be any of the others — an intersection of two long lists can be empty.
-        /// </summary>
-        Deferred,
-    }
-
-    /// <summary>
-    /// The longest posting list a query's FIRST prefilter batch builds while it has a group
-    /// open; a longer one waits for the scan to reach the group (<see cref="SegmentPlan"/>).
-    /// Later batches build whatever they need (see <see cref="MergeSourcesAsync"/>).
-    ///
-    /// <para>It is the index's own line between a list its counting walk decodes and one it only
-    /// counts, so that what is named up front is what the count has already decoded — see
-    /// <see cref="SegmentIndexReader.ShortListPostings"/>, which says what a list this short
-    /// costs and why that is not worth a second visit to the group.</para>
-    /// </summary>
-    internal const int NameUpFront = SegmentIndexReader.ShortListPostings;
-
-    /// <summary>
-    /// <see cref="Narrow"/> with no limit on the lists it builds, as the three answers it had
-    /// before there was one to set: false when the group is provably empty for this filter — the
-    /// caller then never reads it — and otherwise <paramref name="candidates"/>, null for "read
-    /// every row" and otherwise the exact local offsets worth deserialising.
-    /// </summary>
-    internal static bool TryNarrowWithIndex(CompiledFilter filter, ISegmentIndex idx, out uint[]? candidates)
-        => TryNarrowWithIndex(filter, idx, levelHints: null, out candidates);
-
-    internal static bool TryNarrowWithIndex(
-        CompiledFilter filter, ISegmentIndex idx, (string, object?)[][]? levelHints, out uint[]? candidates)
-        => TryNarrowWithIndex(filter, idx, levelHints, groupEventCount: 0, out candidates);
-
-    internal static bool TryNarrowWithIndex(
-        CompiledFilter filter, ISegmentIndex idx, (string, object?)[][]? levelHints,
-        uint groupEventCount, out uint[]? candidates)
-        => TryNarrowWithIndex(filter, idx, levelHints, groupEventCount, out candidates, out _);
-
-    /// <param name="everyRow">
-    /// True for <see cref="GroupVerdict.EveryRow"/>, which a null <paramref name="candidates"/>
-    /// alone does not tell from <see cref="GroupVerdict.NoInformation"/>.
-    /// </param>
-    internal static bool TryNarrowWithIndex(
-        CompiledFilter filter, ISegmentIndex idx, (string, object?)[][]? levelHints,
-        uint groupEventCount, out uint[]? candidates, out bool everyRow)
-    {
-        var verdict = Narrow(filter, idx, levelHints, groupEventCount, int.MaxValue, out var rows);
-        candidates = verdict == GroupVerdict.Named ? rows.ToArray() : null;
-        everyRow   = verdict == GroupVerdict.EveryRow;
-        return verdict != GroupVerdict.Dropped;
-    }
-
-    /// <summary>
-    /// Phase 2 of the prefilter: what one group's index says about the filter — the definitive
-    /// <c>MightContain</c> gate, the posting lists' counts, and then, only where still needed and
-    /// allowed, the lists: trigram offsets, the inverted hints' intersection, the level union.
-    ///
-    /// <para><b>Counted before named.</b> Every equality hint and every level of the set is first
-    /// asked how many rows its list holds (<see cref="ISegmentIndex.CountAtMost"/>), which the
-    /// index answers without building the list. Three things are settled by the numbers alone:
-    /// a list that holds no row drops the group; a list that names nearly all of the group
-    /// (<see cref="NamesNearlyAllOf"/>) narrows nothing worth having and is left out, so that
-    /// the group either contributes every row or is narrowed by the other hints alone; and a list
-    /// longer than <paramref name="nameAtMost"/> is not built by this call at all
-    /// (<see cref="GroupVerdict.Deferred"/>).</para>
-    ///
-    /// <para>All three are about what a list COSTS when it buys little. Naming a row costs four
-    /// bytes to decode and four to hand over, and the lists that cost most are the ones that say
-    /// least: <c>@l = 'Error'</c> over the Error segments of a level-split store is every row of
-    /// every group, the rows that carry an exception are nearly every row of the same groups, and
-    /// both were decoded, copied and compared with the group's size to learn that. A full read
-    /// hides it, since the rows it returns dwarf the lists. A PAGE does not: the prefilter works
-    /// a batch of segments before the first row is returned, so fifty rows paid for the lists of
-    /// every group in the batch (<c>FirstPageIndexCostProbe</c>). Hence the limit — the
-    /// prefilter passes <see cref="NameUpFront"/> for a query's first batch, and the scan, when
-    /// it reaches a group left that way, asks again with none.</para>
-    ///
-    /// <para><b>One function, two callers.</b> The limit is the only difference between the two
-    /// askings, deliberately: what drops a group, what makes it whole and which rows it names are
-    /// decided by the same lines whichever asks, so the answer cannot depend on when it was
-    /// given. A filter with a SUBSTRING predicate is the exception to the limit and not to the
-    /// rest: its trigram lists have no count to ask for, and the group they prove empty must be
-    /// dropped here, in the batch, rather than one segment at a time by the scan — so such a
-    /// filter is narrowed whole in one go, as every filter used to be.</para>
-    ///
-    /// <para>SAFE in every direction it errs: "every row" and "no information" are supersets, a
-    /// deferred group is asked again, and the scan re-checks each row it is handed against the
-    /// whole filter. Only <see cref="GroupVerdict.Dropped"/> and <see cref="GroupVerdict.Named"/>
-    /// can cost a row, and both rest on what they always did — a posting list (or its count of
-    /// zero) from an index that knows the property.</para>
-    /// </summary>
-    /// <param name="groupEventCount">
-    /// Events in the group being narrowed, or 0 for "unknown" — in which case no list is ever
-    /// "nearly all" and every one is named.
-    /// </param>
-    /// <param name="nameAtMost">
-    /// The longest posting list this call may build; <see cref="int.MaxValue"/> for no limit.
-    /// </param>
-    /// <param name="candidates">
-    /// The rows named, for <see cref="GroupVerdict.Named"/>; empty for every other verdict.
-    /// READ-ONLY, and not for the look of it: for a single equality whose value the group files
-    /// once — one bucket, one encoding, the usual case — it is the posting list as the index
-    /// keeps it, shared with every query that asks the same
-    /// (<see cref="ISegmentIndex.TryLookupIntersect"/>); the copy that used to stand between
-    /// them was four bytes for every row named, in every group a query named rows in. A value
-    /// filed several ways (a property and its alias, several encodings of a literal) is their
-    /// union, made for the call.
-    /// </param>
-    internal static GroupVerdict Narrow(
-        CompiledFilter filter, ISegmentIndex idx, (string, object?)[][]? levelHints,
-        uint groupEventCount, int nameAtMost, out ReadOnlyMemory<uint> candidates)
-    {
-        candidates = default;
-
-        var trigramHints  = filter.GetTrigramHints();
-        var invertedHints = filter.GetInvertedHints();
-
-        // Definitive inverted-index check (bloom can have false positives) — for a hint that
-        // names a bucket. The message template's names none (CompiledFilter.TryGetIndexHint): the
-        // builder files it in no bucket, phase 1's bloom gate is all the index can say about it,
-        // and a bucket asked in its place is a client property that happens to share the
-        // filter's spelling (`Message`, `@mt`), whose values are not the template's.
-        if (!filter.IsMatchAll
-            && filter.TryGetIndexHint(out string prop, out object? val)
-            && prop.Length != 0
-            && !idx.MightContain(prop, val))
-            return GroupVerdict.Dropped;
-
-        // ── What the counts decide ───────────────────────────────────────────────
-        //
-        // The inverted hints are ANDed, so each one's list bounds the answer by itself: one that
-        // holds no row proves the group empty, and one that names nearly all of the group can be
-        // left out of the intersection, which without it is a superset the scan trims. A hint
-        // whose property the index does not know (null) has no bucket to count and none to
-        // intersect: LookupIntersect passes over it below, as it always has.
-        ulong nearlyAll = 0;       // by position in invertedHints: lists not worth building
-        bool  anyToName = false;   // some hint is left whose list has to be built
-        int   longest   = 0;       // the longest list that would be
-        for (int i = 0; i < invertedHints.Count; i++)
-        {
-            var (property, value) = invertedHints[i];
-            if (idx.CountAtMost(property, value) is not int listed) continue;
-            if (listed == 0) return GroupVerdict.Dropped;
-
-            // The mask has sixty-four positions; a hint past them is named like any other.
-            if (i < 64 && NamesNearlyAllOf(groupEventCount, listed))
-            {
-                nearlyAll |= 1UL << i;
-                continue;
-            }
-            anyToName = true;
-            longest   = Math.Max(longest, listed);
-        }
-
-        // The levels parameter, through the same posting lists a `@l = '...'` filter uses. An
-        // event matches ANY allowed level, so the set is a union — and only definitive when
-        // every level answered (null = the group predates the index or the bucket is unknown:
-        // no information, scan).
-        //
-        // LEVEL-PURE GROUP: an event has exactly one level, so a group's level posting lists
-        // are disjoint and their counts sum to the rows the union names. A sum that reaches the
-        // group — the normal case for a level-split Error segment, where `@l = Error` names all
-        // ~100k of its rows — means the union IS the group, and it is never built: intersecting
-        // with the identity removes nothing, and the union alone would be a group-sized array
-        // to select all of it. A sum of zero proves the group holds none of the allowed levels.
-        bool levelsNearlyAll = false, levelsToName = false;
-        if (levelHints is not null)
-        {
-            long total      = 0;
-            int  longestOne = 0;
-            bool definitive = true;
-            foreach (var hint in levelHints)
-            {
-                if (idx.CountAtMost(hint[0].Item1, hint[0].Item2) is not int listed)
-                {
-                    definitive = false;
-                    break;
-                }
-                total     += listed;
-                longestOne = Math.Max(longestOne, listed);
-            }
-            if (definitive)
-            {
-                if (total == 0) return GroupVerdict.Dropped;
-
-                levelsNearlyAll = NamesNearlyAllOf(groupEventCount, (int)Math.Min(total, int.MaxValue));
-                levelsToName    = !levelsNearlyAll;
-                if (levelsToName) longest = Math.Max(longest, longestOne);
-            }
-        }
-
-        // ── Not now ──────────────────────────────────────────────────────────────
-        //
-        // Everything above was answered from counts. What is left needs a list, and the caller
-        // has said how long a list it will have built at this point. Not for a filter with a
-        // substring predicate — see the summary.
-        if (trigramHints.Count == 0 && longest > nameAtMost) return GroupVerdict.Deferred;
-
-        // ── The lists ────────────────────────────────────────────────────────────
-        //
-        // EVERY posting list below arrives ASCENDING and DISTINCT — SegmentBitmapCodec's
-        // delta encoding cannot decode backwards, and both LookupTrigram and LookupIntersect
-        // now hand back merged sorted arrays. So every combination here is a two-pointer merge.
-        // It used to be a HashSet per step: `new HashSet<uint>(offsets)` for the trigram seed,
-        // one for the inverted result and one for the level union — and for a level-split Error
-        // segment that last one is the WHOLE group, ~2 MB of buckets per group per query,
-        // built to hash data that was already in order. The sorted-array result is also what
-        // lets the segment reader replace its clone-and-sort with one scan.
-        //
-        // `rows` is the answer so far and `named` whether there is one: a list that names no
-        // row never gets this far (it drops the group), so the two cannot be told apart by the
-        // list being empty.
-        ReadOnlyMemory<uint> rows  = default;
-        bool                 named = false;
-
-        if (trigramHints.Count > 0)
-        {
-            uint[]? acc = null;
-            foreach (var (_, text) in trigramHints)
-            {
-                var offsets = idx.LookupTrigram(text);
-                if (offsets is null) continue;              // no information from this hint
-                acc = acc is null ? offsets : IntersectSorted(acc, offsets);
-                if (acc.Length == 0) return GroupVerdict.Dropped;
-            }
-            if (acc is not null)
-            {
-                rows  = acc;
-                named = true;
-            }
-        }
-
-        // Inverted-index event-level narrowing: AND posting lists for the equality predicates
-        // whose lists are worth having. This gives exact event offsets within the group — the
-        // reader will only deserialise those events.
-        if (anyToName)
-        {
-            var toName = nearlyAll == 0 ? invertedHints : filter.GetInvertedHintsWithout(nearlyAll);
-            if (idx.TryLookupIntersect(toName, out var invOffsets))
-            {
-                if (invOffsets.IsEmpty) return GroupVerdict.Dropped;
-
-                if (named)
-                {
-                    rows = IntersectSorted(rows.Span, invOffsets.Span);
-                    if (rows.IsEmpty) return GroupVerdict.Dropped;
-                }
-                else
-                {
-                    rows  = invOffsets;
-                    named = true;
-                }
-            }
-        }
-
-        // The level union, where the allowed levels are a genuine part of the group. The
-        // per-event level re-check in the scan stays the correctness gate, as with every other
-        // narrowing here.
-        if (levelsToName)
-        {
-            ReadOnlyMemory<uint> union = default;
-            bool                 any   = false;
-            foreach (var hint in levelHints!)
-            {
-                if (!idx.TryLookupIntersect(hint, out var offs))
-                {
-                    // The count said this bucket was there. An index that gives no list for it
-                    // has no information after all, and the levels narrow nothing.
-                    levelsToName = false;
-                    break;
-                }
-                if (offs.IsEmpty) continue;
-                union = any ? UnionSorted(union.Span, offs.Span) : offs;
-                any   = true;
-            }
-            if (levelsToName)
-            {
-                if (!any) return GroupVerdict.Dropped;
-
-                if (named)
-                {
-                    rows = IntersectSorted(rows.Span, union.Span);
-                    if (rows.IsEmpty) return GroupVerdict.Dropped;
-                }
-                else
-                {
-                    rows  = union;
-                    named = true;
-                }
-            }
-        }
-
-        if (named)
-        {
-            candidates = rows;
-            return GroupVerdict.Named;
-        }
-
-        // Nothing named. If that is because the lists that could have named rows name the group
-        // — an inverted hint by its count, the level set by its sum — the group contributes all
-        // of its rows, which is a statement about it; otherwise the index had nothing to say.
-        return nearlyAll != 0 || levelsNearlyAll ? GroupVerdict.EveryRow : GroupVerdict.NoInformation;
-    }
-
-    /// <summary>
-    /// Whether a posting list of at most <paramref name="rows"/> rows names so much of a group
-    /// of <paramref name="groupEventCount"/> that the group is carried as "every row" instead of
-    /// the list being built: fifteen rows in sixteen, or more.
-    ///
-    /// <para>SAFE at any threshold — "every row" is a superset, and the scan re-checks each row
-    /// against the whole filter — so the number is about cost alone. Naming a row costs four
-    /// bytes, to decode the list, the first time a group is asked (the index keeps the decoded
-    /// list when there is a cache, and lends it uncopied after that). Not naming it costs a
-    /// decoded row the filter then rejects, and only for the rows the list left out.</para>
-    ///
-    /// <para>MEASURED (<c>ExceptionPresencePageProbe</c>, Release, eight groups of 10 000 Error
-    /// rows). The line was drawn when a list cost twelve to sixteen bytes a row and was built in
-    /// every group of a page's batch: there a full read was indifferent at it, and a page just
-    /// under it cost 1.0-1.4 MB against 0.15 MB just over. Lists are cheaper now and a page
-    /// builds one for the group it reads, so the page no longer feels the line; a full read
-    /// feels it by under one per cent — just under it (93 rows in a hundred) the list saves the
-    /// read 0.9 % of what it allocates, the rows it leaves out, and just over it the read costs
-    /// what the plain scan costs. The line stays where it was: what it gives up on a full read
-    /// is less than the runs differ by, and what it spares is the largest list a group has,
-    /// decoded the first time each group is asked for it.</para>
-    ///
-    /// <para>The count is an UPPER bound and may exceed the group — a row filed under two
-    /// spellings of a value is counted twice — which only ever errs towards "every row". An
-    /// unknown group size (0) never qualifies, and a group of fewer than sixteen rows qualifies
-    /// only when the list is the whole of it.</para>
-    /// </summary>
-    internal static bool NamesNearlyAllOf(uint groupEventCount, int rows) =>
-        groupEventCount != 0 && rows >= groupEventCount - groupEventCount / WholeGroupDivisor;
-
-    /// <summary>A list may leave out one row in this many and still stand for its group.</summary>
-    private const uint WholeGroupDivisor = 16;
-
-    /// <summary>Intersects two ascending, distinct lists into a new ascending array. Neither is written.</summary>
-    private static uint[] IntersectSorted(ReadOnlySpan<uint> a, ReadOnlySpan<uint> b)
-    {
-        var outp = new uint[Math.Min(a.Length, b.Length)];
-        int i = 0, j = 0, k = 0;
-        while (i < a.Length && j < b.Length)
-        {
-            uint x = a[i], y = b[j];
-            if      (x < y) i++;
-            else if (x > y) j++;
-            else { outp[k++] = x; i++; j++; }
-        }
-        return k == outp.Length ? outp : outp[..k];
-    }
-
-    /// <summary>Unions two ascending, distinct lists into a new ascending array. Neither is written.</summary>
-    private static uint[] UnionSorted(ReadOnlySpan<uint> a, ReadOnlySpan<uint> b)
-    {
-        var outp = new uint[a.Length + b.Length];
-        int i = 0, j = 0, k = 0;
-        while (i < a.Length && j < b.Length)
-        {
-            uint x = a[i], y = b[j];
-            if      (x < y) outp[k++] = a[i++];
-            else if (x > y) outp[k++] = b[j++];
-            else { outp[k++] = x; i++; j++; }
-        }
-        while (i < a.Length) outp[k++] = a[i++];
-        while (j < b.Length) outp[k++] = b[j++];
-        return k == outp.Length ? outp : outp[..k];
     }
 
     // ── Segment scan ──────────────────────────────────────────────────────────
@@ -1987,9 +1358,9 @@ public sealed class QueryExecutor : IQueryExecutor
     /// releases it, after this iterator's reader has gone.
     /// </param>
     /// <param name="plan">
-    /// What the prefilter decided about each index group of the segment, and what it left for
-    /// this scan to decide when it reaches the group (<see cref="SegmentPlan"/>); null to read
-    /// every row. A plan is made over <paramref name="borrowed"/> and is never there without it.
+    /// What the prefilter decided about each index group of the segment
+    /// (<see cref="SegmentPlan"/>); null to read every row. A plan is made over
+    /// <paramref name="borrowed"/> and is never there without it.
     /// </param>
     private async IAsyncEnumerable<LogEvent> ScanSegmentAsync(
         SegmentInfo info,
@@ -2031,10 +1402,9 @@ public sealed class QueryExecutor : IQueryExecutor
             // Every segment is v2+: events inside each block are sorted by @t and
             // blocks themselves are sorted, so we can stream lazily without buffering.
             //
-            // With a plan the file is walked a group at a time, and each group is asked about as
-            // the walk reaches it — which is where a group left for later has its rows named.
-            // The plan belongs to the reader the prefilter opened; a scan that opened its own
-            // has none, and reads everything.
+            // With a plan the file is walked a group at a time, and each group is read as the
+            // plan says when the walk reaches it. The plan belongs to the reader the prefilter
+            // opened; a scan that opened its own has none, and reads everything.
             //
             // Either way the filter reads each page's columns first, where it can
             // (CompiledFilter.PageFilter), and the rows it rules out there are never built.

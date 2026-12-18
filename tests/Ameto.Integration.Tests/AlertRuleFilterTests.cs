@@ -67,7 +67,7 @@ public sealed class AlertRuleFilterTests : IAsyncLifetime
         }
         await _engine.FlushHotTierAsync();
 
-        _query = new Recording(new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        _query = new Recording(new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance));
         _store = new AlertRuleStore(alertDir, new NoopProtector(), NullLogger<AlertRuleStore>.Instance);
         _evaluator = new AlertEvaluator(
             _store,

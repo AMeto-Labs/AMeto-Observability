@@ -50,7 +50,7 @@ public sealed class LevelPruneTests : IDisposable
         if (withIndex)
             engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
 
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
         long baseTicks = new DateTimeOffset(2026, 8, 2, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
         var buf = new ArrayBufferWriter<byte>(128);

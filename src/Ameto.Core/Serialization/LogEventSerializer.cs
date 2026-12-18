@@ -687,7 +687,7 @@ public static class LogEventSerializer
     /// nothing. The readers of a stored event walk its values by recursion, so each of them needs a bound of its own: the
     /// ingest keeps a value as it was sent, and an event may already be on disk or come from a replica.
     ///
-    /// <para>One number for every reader — this one, <see cref="MsgPackJsonTranscoder"/> and <c>SegmentIndexBuilder</c>'s
+    /// <para>One number for every reader — this one, <see cref="MsgPackJsonTranscoder"/> and <c>IndexWalk</c>'s
     /// walk — which have to agree on what is there: a container past it is null, and <c>"&lt;null&gt;"</c> as an element
     /// of an array, as an extension is. 64 is also the most the OTLP/protobuf parser accepts, and the JSON one accepts
     /// less, so nothing that came over OTLP is cut.</para>
@@ -750,7 +750,7 @@ public static class LogEventSerializer
         var arr   = new object[count];
         // An element ReadDynamic answers null for — a nil, an extension, a container nested too deep — reads as the string
         // "<null>": what the scan compares, what clients are shown (MsgPackJsonTranscoder writes
-        // the same text) and what SegmentIndexBuilder files for it. A change here is a change to
+        // the same text) and what IndexWalk files for it. A change here is a change to
         // all three.
         for (int i = 0; i < count; i++)
             arr[i] = ReadDynamic(ref reader, nesting) ?? NullElementText;
@@ -1018,7 +1018,7 @@ public static class LogEventSerializer
             // answered as if nothing were there: DeserializePropertiesMap lost the WHOLE map (free
             // text and every nested path saw no properties on the event), and Probe, decoding a
             // value that held such a map — an array of maps, say — answered that the property was
-            // absent. SegmentIndexBuilder's walk skips the pair the same way.
+            // absent. IndexWalk's walk skips the pair the same way.
             if (reader.NextMessagePackType != MessagePackType.String)
             {
                 reader.Skip();   // the key
