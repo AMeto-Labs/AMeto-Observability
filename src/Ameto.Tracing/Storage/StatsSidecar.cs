@@ -749,7 +749,7 @@ internal static class StatsSidecar
     /// </summary>
     internal static bool Verifies(string path)
     {
-        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         long len = RandomAccess.GetLength(h);
         if (!TryReadWho(h, len, out ushort version, out bool tailed, out long sectionAt)
             || version != Version || !tailed || !SectionAtFits(sectionAt, len))
@@ -1139,7 +1139,7 @@ internal static class StatsSidecar
     /// </summary>
     internal static CutProof CutProofForTest(string path, int block)
     {
-        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         long len = RandomAccess.GetLength(h);
         if (!TryReadWho(h, len, out ushort version, out bool tailed, out long sectionAt)
             || version != Version || !tailed || !SectionAtFits(sectionAt, len)

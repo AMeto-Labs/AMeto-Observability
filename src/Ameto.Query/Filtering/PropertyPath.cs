@@ -23,8 +23,28 @@ public static class PropertyPath
     /// evaluator can decide between dictionary-key and list-index lookups.</summary>
     public const char IndexMarker = '\u0002';
 
+    /// <summary>
+    /// The segment <c>[%]</c> writes: any element of a list. It carries <see cref="IndexMarker"/>, so everything that
+    /// passes over a position passes over it too — the index hint (<see cref="StripIndexSegments"/>), the flat-key
+    /// reading (<see cref="MayBeFlatKey"/>), the rules on hidden fields — and <see cref="TryReadPosition"/> reads no
+    /// position in it, so a walk that does not know it finds nothing there. A key named <c>%</c> is <c>['%']</c>, with
+    /// no marker.
+    /// </summary>
+    public const string AnyElement = "\u0002%";
+
     /// <summary>True when the path is nested (contains more than one segment).</summary>
     public static bool IsNested(string path) => path.IndexOf(Separator) >= 0;
+
+    /// <summary>True when the segment is <c>[%]</c>.</summary>
+    public static bool IsAnyElement(ReadOnlySpan<char> segment) => segment.SequenceEqual(AnyElement.AsSpan());
+
+    /// <summary>True when some segment of the encoded path is <c>[%]</c>. Allocation-free.</summary>
+    public static bool HasAnyElement(ReadOnlySpan<char> path)
+    {
+        foreach (var range in path.Split(Separator))
+            if (IsAnyElement(path[range])) return true;
+        return false;
+    }
 
     /// <summary>True when the segment was produced from <c>[number]</c>.</summary>
     public static bool IsIndexSegment(ReadOnlySpan<char> segment) =>

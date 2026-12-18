@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using Ameto.Core;
@@ -144,19 +145,21 @@ internal sealed class TraceManifest
         ulong                                NextSegmentId,
         Dictionary<ulong, TraceSegmentEntry> Segments,
         List<TraceIndexRun>                  Runs,
-        HashSet<ulong>                       Covered)
+        HashSet<ulong>                       Covered,
+        HashSet<string>                      Retired)
     {
-        public static State Empty => new(0, 1, new(), new(), new());
+        public static State Empty => new(0, 1, new(), new(), new(), new(StringComparer.Ordinal));
 
         // THE COPIES A MUTATION STARTS FROM, named rather than spelled out at each call site.
         // "new List<T>(collection)" and "new List<T>(count)" are one shape to the convention
         // scanner in FileBoundsConventionTests and opposites in fact: one copies memory this
         // process owns, the other reserves for a number a file may have supplied — which is the
-        // whole thing that rule exists to police. Three helpers make the distinction once, where
-        // a reviewer can argue with it, instead of seven times where they cannot.
+        // whole thing that rule exists to police. These helpers make the distinction once, where
+        // a reviewer can argue with it, instead of at every call site where they cannot.
         public Dictionary<ulong, TraceSegmentEntry> CopySegments() => new(Segments);
         public List<TraceIndexRun>                  CopyRuns()     => new(Runs);
         public HashSet<ulong>                       CopyCovered()  => new(Covered);
+        public HashSet<string>                      CopyRetired()  => new(Retired, StringComparer.Ordinal);
     }
 
     // ── Reading ────────────────────────────────────────────────────────────────
@@ -189,6 +192,18 @@ internal sealed class TraceManifest
 
     /// <summary>How many segments the index currently vouches for.</summary>
     public int CoveredCount => _state.Covered.Count;
+
+    /// <summary>
+    /// The file names of the segments this catalog has let go of — a merge's sources, the segments
+    /// retention expired — whose files are not known to be gone yet: written in the generation that takes
+    /// them out (<see cref="ReplaceSegments"/>, <see cref="RemoveSegments"/>) and taken off once the file
+    /// system says the <c>.trc</c> and every sidecar are gone (<see cref="ForgetRetired"/>). A start
+    /// deletes them instead of reading them. Copy-on-write, as the coverage set is.
+    /// </summary>
+    public IReadOnlyCollection<string> Retired => _state.Retired;
+
+    /// <summary>Whether <paramref name="fileName"/> is one of <see cref="Retired"/>.</summary>
+    public bool IsRetired(string fileName) => _state.Retired.Contains(fileName);
 
     /// <summary>The segment id for a path, or null when the catalog does not know it.</summary>
     public ulong? IdForPath(string filePath)
@@ -292,9 +307,15 @@ internal sealed class TraceManifest
     /// <para>Returns the paths of the runs that just stopped being named, so the caller can close
     /// and delete them. That is not tidiness: a run dropped here is still OPEN, holding a bloom in
     /// native memory and a handle on a file nothing will ever consult again.</para>
+    ///
+    /// <para>THE SOURCES' FILE NAMES GO ON <see cref="Retired"/> IN THE SAME GENERATION
+    /// (<paramref name="retiredFiles"/>), and that is why it is done here: there is no moment at which a
+    /// source has left the catalog and its name is written nowhere. A delete another program refuses, or a
+    /// stop before the delete, then leaves a file the next start deletes rather than one it reads again.</para>
     /// </summary>
     public IReadOnlyList<string> ReplaceSegments(
-        IReadOnlyCollection<ulong> removedIds, TraceSegmentEntry added, TraceIndexRun? run = null)
+        IReadOnlyCollection<ulong> removedIds, TraceSegmentEntry added, TraceIndexRun? run = null,
+        IReadOnlyCollection<string>? retiredFiles = null)
     {
         lock (_gate)
         {
@@ -311,18 +332,21 @@ internal sealed class TraceManifest
             var runs = KeepRuns(s.Runs, segs, out var dropped);
             if (run is { } r) { runs.Add(r); cov.Add(added.SegmentId); }
 
-            Commit(s with { Segments = segs, Runs = runs, Covered = cov });
+            Commit(s with { Segments = segs, Runs = runs, Covered = cov, Retired = WithRetired(s, retiredFiles) });
             return dropped;
         }
     }
 
     /// <summary>
-    /// Retention: the segments are gone from disk, so they leave the catalog with them. Returns
-    /// the runs that stopped being named, for the caller to close and delete.
+    /// Segments leave the catalog: retention's, whose files go next — their names on <see cref="Retired"/>
+    /// in the same generation (<paramref name="retiredFiles"/>), as a merge's sources are — and the
+    /// entries of files already gone. Returns the runs that stopped being named, for the caller to close
+    /// and delete.
     /// </summary>
-    public IReadOnlyList<string> RemoveSegments(IReadOnlyCollection<ulong> removedIds)
+    public IReadOnlyList<string> RemoveSegments(
+        IReadOnlyCollection<ulong> removedIds, IReadOnlyCollection<string>? retiredFiles = null)
     {
-        if (removedIds.Count == 0) return [];
+        if (removedIds.Count == 0 && (retiredFiles is null || retiredFiles.Count == 0)) return [];
         lock (_gate)
         {
             var s    = _state;
@@ -334,10 +358,61 @@ internal sealed class TraceManifest
                 cov.Remove(id);
             }
             var runs = KeepRuns(s.Runs, segs, out var dropped);
-            Commit(s with { Segments = segs, Runs = runs, Covered = cov });
+            Commit(s with { Segments = segs, Runs = runs, Covered = cov, Retired = WithRetired(s, retiredFiles) });
             return dropped;
         }
     }
+
+    /// <summary>
+    /// Takes names off <see cref="Retired"/>: their files are gone — the <c>.trc</c> and every sidecar,
+    /// by the file system's word. A name the list does not hold is passed over, and nothing to take off
+    /// writes nothing.
+    /// </summary>
+    public void ForgetRetired(IReadOnlyCollection<string> fileNames)
+    {
+        if (fileNames.Count == 0) return;
+        lock (_gate)
+        {
+            var  s   = _state;
+            bool any = false;
+            foreach (string name in fileNames)
+                if (s.Retired.Contains(name)) { any = true; break; }
+            if (!any) return;
+
+            var retired = s.CopyRetired();
+            retired.ExceptWith(fileNames);
+            Commit(s with { Retired = retired });
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="s"/>'s retired names with <paramref name="fileNames"/> added — those a start may
+    /// delete (<see cref="IsRetirableName"/>) — or the same set when there is none to add.
+    /// </summary>
+    private static HashSet<string> WithRetired(State s, IReadOnlyCollection<string>? fileNames)
+    {
+        if (fileNames is null || fileNames.Count == 0) return s.Retired;
+        var retired = s.CopyRetired();
+        foreach (string name in fileNames)
+            if (IsRetirableName(name)) retired.Add(name);
+        return retired;
+    }
+
+    /// <summary>What no name on <see cref="Retired"/> holds: a directory, a drive, a stream, an end.</summary>
+    private static readonly SearchValues<char> NotInARetiredName = SearchValues.Create("/\\:\0");
+
+    /// <summary>
+    /// Whether a name may stand on <see cref="Retired"/>: a segment's own file name — ending in
+    /// <c>.trc</c>, with no directory, drive or stream in it. What a start deletes for a name is that file
+    /// and its sidecars in the data directory and nothing else, so a name that damage the checksum missed
+    /// made, or a bug, can reach neither this manifest, nor the span log, nor a file outside the directory.
+    /// </summary>
+    internal static bool IsRetirableName(string name) =>
+        name.Length > 4
+        && name.EndsWith(".trc", StringComparison.OrdinalIgnoreCase)
+        && name.AsSpan().IndexOfAny(NotInARetiredName) < 0
+        && !Path.IsPathRooted(name)
+        && string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal);
 
     /// <summary>
     /// The backfill's one operation: an index run now exists for a segment that was already in the
@@ -584,6 +659,26 @@ internal sealed class TraceManifest
         var covered  = new HashSet<ulong>(FileBounds.PreallocFor(covCount, 16));
         for (int i = 0; i < covCount; i++) covered.Add(r.U64());
 
+        // THE FILES LET GO OF, the last section, and one a manifest written before it existed does not
+        // have: nothing follows its coverage, and its list is empty. A build before this one reads this
+        // file whole — it never asks whether anything follows the coverage, and the checksum above covers
+        // the section — and the next manifest it writes is without it: its starts then set a leftover
+        // aside or take it in again, as they always did. A version word for the section would have that
+        // build refuse the whole catalog instead. A name a start may not delete (IsRetirableName) is
+        // dropped, not trusted, as a covered id that names no segment is below.
+        HashSet<string> retired;
+        if (r.Remaining == 0) retired = new HashSet<string>(StringComparer.Ordinal);
+        else
+        {
+            int retCount = r.Count(fileBytesPerElement: 3, "Manifest retired files");   // 2 + at least one name byte
+            retired = new HashSet<string>(FileBounds.PreallocFor(retCount, 64), StringComparer.Ordinal);
+            for (int i = 0; i < retCount; i++)
+            {
+                string name = r.Str();
+                if (IsRetirableName(name)) retired.Add(name);
+            }
+        }
+
         // A COVERED ID THAT NAMES NO SEGMENT IS DROPPED, not trusted. It can only arrive through
         // damage this CRC did not catch or a bug on the write side, and either way the read path
         // must not be told the index vouches for something the catalog has never heard of.
@@ -594,7 +689,7 @@ internal sealed class TraceManifest
         // is only meaningful while one id means one segment.
         if (nextId <= maxSeen) nextId = maxSeen + 1;
 
-        return new State(generation, nextId, segments, runs, covered);
+        return new State(generation, nextId, segments, runs, covered, retired);
     }
 
     private void Save(State s)
@@ -633,6 +728,9 @@ internal sealed class TraceManifest
         body.I32(s.Covered.Count);
         foreach (ulong id in s.Covered) body.U64(id);
 
+        body.I32(s.Retired.Count);   // the last section: see Parse
+        foreach (string name in s.Retired) body.Str(name);
+
         body.U32(Crc32c.Append(0, body.Written));
 
         Directory.CreateDirectory(_dir);
@@ -667,6 +765,9 @@ internal sealed class TraceManifest
         public ulong  U64() => BinaryPrimitives.ReadUInt64LittleEndian(Take(8));
         public long   I64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
         public int    I32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+
+        /// <summary>The bytes not read yet.</summary>
+        public int Remaining => _d.Length - _i;
 
         /// <summary>A count, bounded by what the bytes left could possibly describe.</summary>
         public int Count(int fileBytesPerElement, string what)

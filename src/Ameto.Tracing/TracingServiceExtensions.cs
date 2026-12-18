@@ -166,12 +166,12 @@ public static class TracingServiceExtensions
 /// than spinning — new segments are indexed by the flush that writes them, so the index work that
 /// appears here is a segment adopted from an older install.</para>
 ///
-/// <para>Its tick also carries three repairs that are not index work and run whatever the mode is: the
+/// <para>Its tick also carries four repairs that are not index work and run whatever the mode is: the
 /// retry of a segment the cold scan could not open (held by an antivirus or a backup agent, on a volume
-/// that was remounting), the adoption of a segment the catalog refused to name, and the rebuild of a
-/// <c>.stats</c> sidecar a window read found missing, damaged or an older release's. A file waiting for
-/// its retry and a sidecar waiting for its rebuild are what wake it sooner than Quiet
-/// (<see cref="IdleWait"/>).</para>
+/// that was remounting), the delete of a file a merge or retention let go of that another program held,
+/// the adoption of a segment the catalog refused to name, and the rebuild of a <c>.stats</c> sidecar a
+/// window read found missing, damaged or an older release's. A file waiting for its retry or its delete
+/// and a sidecar waiting for its rebuild are what wake it sooner than Quiet (<see cref="IdleWait"/>).</para>
 ///
 /// <para>It cannot fail anything. A segment it cannot index stays uncovered and queryable; the
 /// engine's own backfill step swallows and records that. The worker itself only paces.</para>
@@ -218,12 +218,13 @@ internal sealed class TraceIndexBackfillWorker(
         bool announced = false;
         while (!ct.IsCancellationRequested)
         {
-            bool moreDue, indexed, rebuilt;
+            bool moreDue, deletesDue, indexed, rebuilt;
             try
             {
                 // In this order — left to right is how a tuple's elements are evaluated: a segment
                 // that joins on the retry can be adopted and indexed in the same tick.
-                (moreDue, indexed, rebuilt) = await Task.Run(() => (RetryStep(), IndexStep(ct), RebuildStep(ct)), ct).ConfigureAwait(false);
+                (moreDue, deletesDue, indexed, rebuilt) = await Task.Run(
+                    () => (RetryStep(), DeleteStep(), IndexStep(ct), RebuildStep(ct)), ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
 
@@ -259,9 +260,9 @@ internal sealed class TraceIndexBackfillWorker(
             Interlocked.Increment(ref _ticks);
 
             // The announcement above is about the index; the pause is about any work left due: a retry
-            // pass its budget stopped, the index's next segment, the sidecar queued behind the one
-            // just rebuilt.
-            if (moreDue || indexed || rebuilt)
+            // pass its budget stopped, deletes past a pass's limit, the index's next segment, the sidecar
+            // queued behind the one just rebuilt.
+            if (moreDue || deletesDue || indexed || rebuilt)
             {
                 try { await Task.Delay(pause, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
@@ -290,6 +291,22 @@ internal sealed class TraceIndexBackfillWorker(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Retry pass over the segments startup could not open failed");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A FILE A MERGE OR RETENTION LET GO OF whose delete another program refused is deleted again here,
+    /// on its own pause (<see cref="TraceStorageEngine.RetryRetiredDeletes"/>). Not an index operation, so
+    /// outside the mode gate, and in a try of its own, as the other steps are. True when the pass stopped at
+    /// its limit with more due.
+    /// </summary>
+    private bool DeleteStep()
+    {
+        try { return engine.RetryRetiredDeletes(); }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Retry pass over the trace files a merge or retention let go of failed");
             return false;
         }
     }
@@ -394,8 +411,8 @@ internal sealed class TraceIndexBackfillWorker(
     /// <list type="bullet">
     /// <item>Quiet: new index work only comes from a restart.</item>
     /// <item>Once the cold scan has ended (<paramref name="loaded"/>), the earliest segment it could not
-    /// open coming due for its retry (<see cref="IdleFor"/>). While it runs, its end wakes the worker
-    /// instead (<see cref="IdleAsync"/>).</item>
+    /// open coming due for its retry, or file let go of for its delete (<see cref="IdleFor"/>). While it
+    /// runs, its end wakes the worker instead (<see cref="IdleAsync"/>).</item>
     /// <item>The next queued sidecar rebuild coming due — a held rename's wait, the whole queue's pause
     /// after a machine fault, and past it the failed segment's own (<see cref="TraceStorageEngine.NextStatsRebuildIn"/>) —
     /// never sooner than the eager pause: a rebuild due now that the engine would not take (its
@@ -404,7 +421,7 @@ internal sealed class TraceIndexBackfillWorker(
     /// </summary>
     private TimeSpan IdleWait(bool loaded)
     {
-        var wait = loaded ? IdleFor(engine.NextDeferredRetryIn(), pace) : pace.Quiet;
+        var wait = loaded ? IdleFor(Earliest(engine.NextDeferredRetryIn(), engine.NextRetiredDeleteIn()), pace) : pace.Quiet;
         if (engine.NextStatsRebuildIn() is not { } due) return wait;
         if (due < pace.EagerPause) due = pace.EagerPause;
         return due < wait ? due : wait;
@@ -420,6 +437,9 @@ internal sealed class TraceIndexBackfillWorker(
     /// the point. A pass its budget stopped brings the worker back after its pause instead, without
     /// asking this.
     /// </summary>
+    private static TimeSpan? Earliest(TimeSpan? a, TimeSpan? b) =>
+        a is { } x && b is { } y ? (x < y ? x : y) : a ?? b;
+
     internal static TimeSpan IdleFor(TimeSpan? due, TraceWorkerPacing pace) =>
         due is { } d
             ? TimeSpan.FromTicks(Math.Clamp(d.Ticks, pace.DeferredMin.Ticks, pace.DeferredMax.Ticks))
