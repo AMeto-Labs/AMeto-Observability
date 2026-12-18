@@ -271,8 +271,8 @@ public sealed class AlertShutdownTests
                                                  .Single(t => t.Name.Contains($"<{method}>", StringComparison.Ordinal));
         var moveNext = stateMachine.GetMethod("MoveNext",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
-        Assert.Empty(moveNext.GetMethodBody()!.ExceptionHandlingClauses
-                             .Where(static c => c.Flags == System.Reflection.ExceptionHandlingClauseOptions.Finally));
+        Assert.DoesNotContain(moveNext.GetMethodBody()!.ExceptionHandlingClauses,
+                              static c => c.Flags == System.Reflection.ExceptionHandlingClauseOptions.Finally);
     }
 
     /// <summary>The async state machines nested in <paramref name="type"/>, at any depth, by name.</summary>
