@@ -105,6 +105,9 @@ describe('a Traces filter as TraceQL', () => {
     expect(tqlPatternString('a\\.b')).toBe('`a\\.b`');
     expect(tqlPatternString('a\\.`b')).toBe('"a\\\\.`b"');
     expect(tqlPatternString('a\\.\rb')).toBe('"a\\\\.\\rb"');
+    // A line feed too: the editor's one-line filter field drops it on its first edit, and the name with it.
+    expect(tqlPatternString('a\\.\nb')).toBe('"a\\\\.\\nb"');
+    expect(nameCondition('a.\nb')).toBe('name =~ ".*a\\\\.\\nb.*"');
   });
 
   // The table of the server's TraceQLStringTests.The_literal_of_a_text: it reads each back as the text.
