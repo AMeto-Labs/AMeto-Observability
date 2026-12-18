@@ -58,6 +58,7 @@ public sealed class CompiledFilter : IPreparedFilter
         CollectTimeBounds(root, ref min, ref max);
         MinTimestampTicks = min;
         MaxTimestampTicks = max;
+        ComparesTheTimeToALiteral = HasTimeCompare(root);
     }
 
     /// <summary>
@@ -77,6 +78,7 @@ public sealed class CompiledFilter : IPreparedFilter
         _pageVouch        = source._pageVouch;
         MinTimestampTicks = source.MinTimestampTicks;
         MaxTimestampTicks = source.MaxTimestampTicks;
+        ComparesTheTimeToALiteral = source.ComparesTheTimeToALiteral;
     }
 
     public static CompiledFilter Compile(string? expression) =>
@@ -179,6 +181,24 @@ public sealed class CompiledFilter : IPreparedFilter
 
     /// <inheritdoc cref="MinTimestampTicks"/>
     public long? MaxTimestampTicks { get; }
+
+    /// <summary>
+    /// True when the filter compares <c>@t</c> to a literal, anywhere in it (<see cref="TimeCompareNode"/>). The literal
+    /// is read once, when the filter is compiled: one without a date takes that day's, one without a year that year's,
+    /// and so do the bounds above. A caller that keeps a filter past the day it was compiled on — an alert rule between
+    /// its checks — compiles one of these for each use instead, as every query does.
+    /// </summary>
+    public bool ComparesTheTimeToALiteral { get; }
+
+    /// <summary>Whether <see cref="RewriteTimeCompares"/> put a <see cref="TimeCompareNode"/> in the tree: it walks the same nodes.</summary>
+    private static bool HasTimeCompare(FilterNode node) => node switch
+    {
+        TimeCompareNode => true,
+        AndNode a       => HasTimeCompare(a.Left) || HasTimeCompare(a.Right),
+        OrNode o        => HasTimeCompare(o.Left) || HasTimeCompare(o.Right),
+        NotNode n       => HasTimeCompare(n.Operand),
+        _               => false,
+    };
 
     /// <summary>
     /// Rewrites <c>@t op parseable-literal</c> comparisons into <see cref="TimeCompareNode"/>

@@ -84,6 +84,20 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, (AlertSkip Skip, AlertSource Source, string? Filter)> _skipped = new();
     private readonly ConcurrentDictionary<string, AlertSilence> _silences = new();
     private readonly ConcurrentDictionary<string, MaintenanceWindow> _maintenance = new();
+
+    /// <summary>
+    /// Each saved log rule's filter, compiled once and kept between its checks, by rule id (<see cref="FilterOf"/>); its
+    /// <see cref="CompiledFilter.Expression"/> is the text it was compiled from. A check that finds the same text runs it
+    /// as it is, so the regexes in it are not built and grown again, however the filters' regex cache has let them go.
+    /// Not kept for a filter that compares <c>@t</c> to a literal (<see cref="FilterOf"/>). Replaced when the text
+    /// changes; gone when the rule is disabled, deleted, or no longer a log rule (<see cref="ForgetDeletedRules"/>).
+    /// Written by the checks alone, never by a preview or a history check: they read a draft, and the editor's draft
+    /// carries the saved rule's id with a filter that is not saved.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, CompiledFilter> _ruleFilters = new();
+
+    /// <summary>Test hook: the filter a saved rule keeps between its checks (<see cref="_ruleFilters"/>), or null.</summary>
+    internal CompiledFilter? RuleFilterForTest(string ruleId) => _ruleFilters.GetValueOrDefault(ruleId);
     private readonly AlertHistoryEntry[]   _history = new AlertHistoryEntry[HistoryCapacity];
     private readonly object                _histLock = new();
     private int _histCount, _histHead;
@@ -869,6 +883,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (_store.GetById(id) is null) _skipped.TryRemove(id, out _);
         foreach (var id in _failedWarned.Keys)
             if (_store.GetById(id) is null) _failedWarned.TryRemove(id, out _);
+        // A kept filter goes with the rule, and with what made it a log rule that is checked: disabled, it goes here,
+        // at the end of the cycle that passed it by.
+        foreach (var id in _ruleFilters.Keys)
+            if (_store.GetById(id) is not { Enabled: true, Source: AlertSource.Log }) _ruleFilters.TryRemove(id, out _);
         foreach (var key in _orderWarned.Keys)
             if (_store.GetById(key.Rule) is null) _orderWarned.TryRemove(key, out _);
         // Kept while the rows of a deleted rule wait to be deleted — its groups' or its own state's:
@@ -1571,9 +1589,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <param name="readAt">When the read is made — <paramref name="to"/> for a check and a preview, the
     /// moment of the replay for a history point. A span read that stops at its limit holds no span
     /// longer than from where it stopped to this (<see cref="AlertReading.SampleLongestMs"/>).</param>
+    /// <param name="filter">A log rule's filter compiled by the caller for all its reads — a history check's, for its
+    /// windows (<see cref="FilterOf"/>).</param>
     internal async ValueTask<AlertReading> ReadAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false,
-        DateTimeOffset? readAt = null)
+        DateTimeOffset? readAt = null, CompiledFilter? filter = null)
     {
         IQueryAvailability? store = rule.Source switch
         {
@@ -1588,11 +1608,13 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         if (rule.Source == AlertSource.Log)
         {
             if (LogQueryError(rule) is { } error) return AlertReading.Failed(error);
+            // Compiled once for the whole read: the header shape, and the scan or the select.
+            filter = FilterOf(rule, preview, filter);
             // A slot only for a read that SCANS the store. The header count reads the catalog and
             // the events' headers — milliseconds, no budget — and never queued behind the Logs
             // page's searches: a "volume over the window" rule is checked even when every slot is
             // taken, as it was before slots were asked for.
-            if (ScansLogStore(rule) && !await slot.EnsureAsync(ct).ConfigureAwait(false)) return AlertReading.Refused();
+            if (ScansLogStore(rule, filter) && !await slot.EnsureAsync(ct).ConfigureAwait(false)) return AlertReading.Refused();
         }
 
         AlertReading reading;
@@ -1603,8 +1625,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 AlertSource.Metric when rule.IsPerGroup => await MetricGroupsAsync(rule, from, to, ct, preview),
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
                 AlertSource.Trace            => await TraceReadingAsync(rule, from, to, readAt ?? to, ct, preview),
-                _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview),
-                _                            => await LogCountAsync(rule, from, to, ct, preview),
+                _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview, filter),
+                _                            => await LogCountAsync(rule, from, to, ct, preview, filter),
             };
         }
         catch (ObjectDisposedException) when (store?.Availability == QueryAvailability.Closed)
@@ -1773,8 +1795,8 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// always (it runs the Logs page's executor), a plain count unless it is the header count —
     /// the shape <see cref="LogValueAsync"/> answers from headers alone.
     /// </summary>
-    private bool ScansLogStore(AlertRule rule) =>
-        rule.IsLogAggregation || !(TryHeaderShape(rule.Filter, out var levels, out _) && levels is null);
+    private bool ScansLogStore(AlertRule rule, CompiledFilter? filter = null) =>
+        rule.IsLogAggregation || !(TryHeaderShape(rule.Filter, filter, out var levels, out _) && levels is null);
 
     /// <summary>
     /// A plain count: the header count, or the scan. A scan cut short — its budget, or the cap —
@@ -1785,9 +1807,9 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <param name="preview">The editor's preview or a history check, not an evaluation: a read it
     /// cut short is said in its own answer, not in the log as if a check had been.</param>
     private async Task<AlertReading> LogCountAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview, CompiledFilter? own)
     {
-        var (count, cutShort) = await LogValueAsync(rule, from, to, ct, preview);
+        var (count, cutShort) = await LogValueAsync(rule, from, to, ct, preview, own);
         var reading = AlertReading.Single(count);
         return cutShort is null ? reading : new AlertReading
         {
@@ -1796,7 +1818,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     }
 
     private async Task<(double Count, string? CutShort)> LogValueAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview, CompiledFilter? own)
     {
         // FAST PATH — and only where it is actually fast. The header aggregator reads three
         // columns instead of materialising events, but it consults NO index: it decompresses
@@ -1811,12 +1833,13 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // entirely inside the window is counted from its catalog entry alone, so a 24-hour
         // rule over 500 segments opens the two boundary segments instead of all 500, every
         // 15 seconds. See the totalsOnly parameter on AggregateLogVolumeAsync.
-        if (TryHeaderShape(rule.Filter, out var levels, out var service) && levels is null)
+        if (TryHeaderShape(rule.Filter, own, out var levels, out var service) && levels is null)
             return (await HeaderCountAsync(from, to, service, ct), null);
 
         var req = new QueryRequest
         {
             Filter    = rule.Filter,
+            Prepared  = own,
             FromUtc   = from,
             ToUtc     = to,
             Count     = MaxScannedForCount,
@@ -1949,7 +1972,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// changes only when someone edits the rule, while this question is asked of every
     /// rule on every tick.
     /// </summary>
-    private bool TryHeaderShape(string? filter, out HashSet<LogLevel>? levels, out string? service)
+    private bool TryHeaderShape(string? filter, CompiledFilter? readFilter, out HashSet<LogLevel>? levels, out string? service)
     {
         // Bounded: the key is caller-supplied filter text, and POST /api/alerts/preview
         // lets a client mint a new one per request. Cleared wholesale rather than evicted
@@ -1957,11 +1980,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         // small, and re-analysing a filter costs one parse.
         if (_headerShapes.Count >= MaxCachedShapes) _headerShapes.Clear();
 
-        var shape = _headerShapes.GetOrAdd(filter ?? string.Empty, static f =>
+        // Of the filter the read compiled, when it is this text's: a shape is not worth another compile.
+        var shape = _headerShapes.GetOrAdd(filter ?? string.Empty, static (f, own) =>
         {
             try
             {
-                var compiled = CompiledFilter.Compile(f);
+                var compiled = own is not null && string.Equals(own.Expression ?? string.Empty, f, StringComparison.Ordinal)
+                    ? own
+                    : CompiledFilter.Compile(f);
                 return compiled.TryGetHeaderOnlyShape(out var lv, out var svc)
                     ? new HeaderShape(true, lv, svc)
                     : new HeaderShape(false, null, null);
@@ -1971,7 +1997,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 // A filter that will not compile is the scan path's problem to report.
                 return new HeaderShape(false, null, null);
             }
-        });
+        }, readFilter);
 
         // A COPY of the level set: the caller must not be able to mutate the cached shape.
         levels  = shape.Levels is null ? null : new HashSet<LogLevel>(shape.Levels);
@@ -1981,6 +2007,39 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, HeaderShape> _headerShapes = new();
     private const int MaxCachedShapes = 512;
+
+    /// <summary>
+    /// The filter a log rule's read runs, compiled from the text it runs (<see cref="LogFilterText"/>): the one the
+    /// caller compiled for all its reads (<paramref name="own"/>) when it is of that text; a saved rule's own, kept
+    /// between checks (<see cref="_ruleFilters"/>); else compiled here — and kept, for a check, unless it compares
+    /// <c>@t</c> to a literal: that literal was read for the day it was compiled on
+    /// (<see cref="CompiledFilter.ComparesTheTimeToALiteral"/>), so such a rule compiles its filter at every check, as
+    /// every rule did. Null where the text does not compile: the read then compiles it and says why, as it did.
+    /// </summary>
+    /// <param name="preview">A preview or a history check: reads a draft, which may carry a saved rule's id with
+    /// another filter, so keeps nothing.</param>
+    private CompiledFilter? FilterOf(AlertRule rule, bool preview, CompiledFilter? own = null)
+    {
+        string? text = LogFilterText(rule);
+        if (own is not null && string.Equals(own.Expression, text, StringComparison.Ordinal)) return own;
+        if (!preview && _ruleFilters.TryGetValue(rule.Id, out var kept) && string.Equals(kept.Expression, text, StringComparison.Ordinal))
+            return kept;
+
+        CompiledFilter? compiled;
+        try { compiled = CompiledFilter.Compile(text); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { compiled = null; }
+        if (preview) return compiled;
+        if (compiled is { ComparesTheTimeToALiteral: false }) _ruleFilters[rule.Id] = compiled;
+        else                                                   _ruleFilters.TryRemove(rule.Id, out _);
+        return compiled;
+    }
+
+    /// <summary>
+    /// The filter text a log rule's read runs: its own for a count; for a measure or a group-by, the select's —
+    /// the rule's trimmed, or none for a blank one (<see cref="AlertLogQuery.TryBuild"/>).
+    /// </summary>
+    private string? LogFilterText(AlertRule rule) =>
+        rule.IsLogAggregation ? LogQueryOf(rule).Query?.FilterText : rule.Filter;
 
     private readonly record struct HeaderShape(bool HeaderOnly, HashSet<LogLevel>? Levels, string? Service);
 

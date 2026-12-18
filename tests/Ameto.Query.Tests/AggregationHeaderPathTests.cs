@@ -448,4 +448,39 @@ public sealed class AggregationHeaderPathTests : IDisposable
         Assert.Equal(viaScan.Rows[0].Values[0], viaHeader.Rows[0].Values[0]);
         Assert.True(viaHeader.Rows[0].Values[0] < 400d, "the time bound must have narrowed the count");
     }
+
+    /// <summary>
+    /// ONE COMPILE FOR BOTH ROADS. The header road compiles the filter to read its shape, and the
+    /// scan, which runs a filter the header road declines, compiled it again: every regex in it was
+    /// built twice wherever the regex cache had let it go, as it does at a budget of nothing. And a
+    /// filter its caller compiled — an alert rule keeps its own between checks — is run as it is,
+    /// nothing built.
+    /// </summary>
+    [Fact]
+    public async Task A_filter_is_compiled_once_for_both_roads_or_taken_as_its_caller_compiled_it()
+    {
+        Assert.True(AggregationParser.TryParse("select count(*) where regexMatch(@mt, 'e(v)t') and regexMatch(@mt, 'v(t) ')", out var q));
+        long budget = FilterRegex.CacheBudgetBytes;
+        try
+        {
+            FilterRegex.CacheBudgetBytes = 0;   // keeps the pattern asked for last alone: a second compile builds both again
+            FilterRegex.ClearCacheForTest();    // and not those the parse built
+            long builds = FilterRegex.BuildsForTest;
+            var compiledHere = await _withHeader.ExecuteAsync(q!, From, To);
+            Assert.Equal(2, FilterRegex.BuildsForTest - builds);
+
+            var prepared = CompiledFilter.Compile(q!.FilterText);
+            builds = FilterRegex.BuildsForTest;
+            var taken = await _withHeader.ExecuteAsync(q!, prepared, From, To);
+            Assert.Equal(0, FilterRegex.BuildsForTest - builds);
+
+            // Compiled from another text, it is not taken: the query's own filter is compiled and run.
+            var other = await _withHeader.ExecuteAsync(q!, CompiledFilter.Compile("regexMatch(@mt, 'none')"), From, To);
+
+            Assert.Equal((double?)400, compiledHere.Rows[0].Values[0]);
+            Assert.Equal((double?)400, taken.Rows[0].Values[0]);
+            Assert.Equal((double?)400, other.Rows[0].Values[0]);
+        }
+        finally { FilterRegex.CacheBudgetBytes = budget; }
+    }
 }
