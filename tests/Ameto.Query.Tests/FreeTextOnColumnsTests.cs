@@ -318,7 +318,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     public async Task ARowTheColumnsRuleOutIsNotBuilt(string filter, int besides)
     {
         // Under an index the pages and rows a read wants are the index's to say; the count is of a read of every row.
-        if (SegmentWriter.SinkFactoryOverride is not null || store is PageIndexed) return;
+        if (store is PageIndexed) return;
 
         Assert.NotNull(CompiledFilter.Compile(filter).PageFilter);
 
@@ -366,7 +366,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
 
         Assert.Equal((double)store.Hot[filter].Length, Assert.Single(result.Rows).Values[0]!.Value);
 
-        if (SegmentWriter.SinkFactoryOverride is null && store is not PageIndexed)
+        if (store is not PageIndexed)
             Assert.Equal(offColumns, SegmentReader.RowsTakenOffColumns - before);
     }
 
@@ -378,7 +378,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     [Fact]
     public async Task AColumnWithoutTheTermIsTurnedDownWhole()
     {
-        if (SegmentWriter.SinkFactoryOverride is not null || store is PageIndexed) return;
+        if (store is PageIndexed) return;
 
         long read = PageFilter.TextColumnsRead;
         Assert.Equal(0, await JudgedAsync("zzzznothing"));
@@ -410,7 +410,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     [Fact]
     public async Task APageOfWhichAFewRowsAreWantedIsNotReadForThem()
     {
-        if (SegmentWriter.SinkFactoryOverride is not null || store is PageIndexed) return;
+        if (store is PageIndexed) return;
 
         Assert.Equal(0, Rows.Length % PageFilter.FreeTextWantedShare);
         int few = Rows.Length / PageFilter.FreeTextWantedShare - 1;      // the most rows that are still "a few"
@@ -441,8 +441,6 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     [InlineData(true)]
     public async Task APageWhoseEveryRowIsLeftToTheEvaluatorIsNotRead(bool oneWithout)
     {
-        if (SegmentWriter.SinkFactoryOverride is not null) return;
-
         const int rows = 40;
         string dir = Path.Combine(Path.GetTempPath(), "ameto-freetext-errors-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -609,8 +607,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
             string[] others = [.. rows.Select(r => r.Name).Where(name => name == "filler" ? owed.Length == 0 || owed[0] != "filler" : !owed.Contains(name))];
             Assert.Equal(others, (await QuerySegmentFixtures.RunAsync(query, $"not ({filter})", int.MaxValue, forward: true)).Select(NameOfRow));
 
-            // Under an index the rows a read wants are the index's to say: the count is of a read of every row.
-            if (SegmentWriter.SinkFactoryOverride is null) Assert.Equal(owed.Length + besides, built);
+            Assert.Equal(owed.Length + besides, built);
         }
         finally
         {

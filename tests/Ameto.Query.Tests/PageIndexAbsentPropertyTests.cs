@@ -143,9 +143,6 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
     [InlineData("Tenant = null", 5, 0)]                         // a missing property is null: not an equality to ask for
     public async Task AGroupWithoutTheProperty_IsNotRead(string filter, int opened, int ruledOut)
     {
-        // The count is of this index's own narrowing: another index in its place narrows otherwise.
-        if (SegmentWriter.SinkFactoryOverride is not null) return;
-
         var query = Start();
         await FlushAsync();
 

@@ -38,6 +38,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class LateNamingTests : IAsyncLifetime
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     /// <summary>More segments than the largest prefilter batch (eight), so that on any machine
     /// a read of everything goes on to a second batch.</summary>
     private const int Segments       = 12;
@@ -65,6 +68,7 @@ public sealed class LateNamingTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        _rowIndex.Dispose();
         foreach (var engine in _engines) { try { await engine.DisposeAsync(); } catch { } }
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }

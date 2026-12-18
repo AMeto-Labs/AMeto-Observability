@@ -29,6 +29,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-levelonly-" + Guid.NewGuid().ToString("N"));
     private readonly List<StorageEngine> _extra = [];
 
@@ -41,6 +44,7 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        _rowIndex.Dispose();
         foreach (var e in _extra) { try { await e.DisposeAsync(); } catch { } }
         await _engine.DisposeAsync();
         QuerySegmentFixtures.DeleteDataDirectory(_dir);

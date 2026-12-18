@@ -467,10 +467,6 @@ public sealed class SegmentIndexGroupTests : IDisposable
         using var reader = SegmentReader.Open(path);
         Assert.True(reader.Groups.Length > 2, $"{reader.Groups.Length} groups");
 
-        // A run that puts its own index under every segment (AMETO_TEST_INDEX) replaces the sink:
-        // there the premise is gone and the case says nothing.
-        if (SegmentWriter.SinkFactoryOverride is not null) return;
-
         for (int g = 0; g < reader.Groups.Length; g++)
         {
             Assert.Equal(0L, reader.Groups[g].InvertedOffset);

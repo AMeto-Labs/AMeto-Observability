@@ -30,6 +30,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class ExceptionPresenceIndexTests : IAsyncLifetime
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     /// <summary>Rows of each level in each of the two flushes.</summary>
     private const int PerLevel = 60;
 
@@ -54,6 +57,7 @@ public sealed class ExceptionPresenceIndexTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        _rowIndex.Dispose();
         foreach (var engine in _engines) { try { await engine.DisposeAsync(); } catch { } }
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }

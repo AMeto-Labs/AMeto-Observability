@@ -17,6 +17,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class IndexCacheEquivalenceTests : IDisposable
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     private const int Events = 400;
 
     private readonly string            _dir = Path.Combine(Path.GetTempPath(), "ameto-idxcache-" + Guid.NewGuid().ToString("N"));
@@ -69,6 +72,7 @@ public sealed class IndexCacheEquivalenceTests : IDisposable
 
     public void Dispose()
     {
+        _rowIndex.Dispose();
         try { _engine.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }

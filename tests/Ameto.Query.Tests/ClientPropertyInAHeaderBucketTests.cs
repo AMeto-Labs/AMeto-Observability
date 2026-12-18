@@ -109,6 +109,8 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     [Fact]
     public async Task TheBucketsTriedAreEveryBucketAHeaderFiles_EachWithTheValueFiledThere()
     {
+        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();   // a test of the row index itself
+
         var store = Store("premise");
         Write(store.Engine, 0, "header", Marker, "true");
         await store.Engine.FlushHotTierAsync();

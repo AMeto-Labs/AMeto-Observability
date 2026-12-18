@@ -229,6 +229,8 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     [InlineData("@m")]
     public async Task TemplateHint_IsTheBloomsAlone_AndStillDropsAGroupWithoutIt(string alias)
     {
+        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();   // a test of the row index itself
+
         var compiled = CompiledFilter.Compile($"{alias} = 'Connection refused'");
         Assert.True(compiled.TryGetIndexHint(out string key, out object? value));
         Assert.Equal("", key);
@@ -374,8 +376,12 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     [InlineData(true)]
     public async Task PreparedFilterAndLateNaming_BelowTheDefaultDepth(bool prepared)
     {
+        // A test of the row index itself: late naming is its way of reading a group. The store is
+        // wired as a server is, so the option asks for that index, and the run leaves it in place.
+        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
         const string filter = "Region = 'eu' and Ctx.Tenant = 'acmecorp'";
-        var (engine, hosted, uncached) = await WiredStoreAsync("late-" + prepared, depth: 0);
+        var (engine, hosted, uncached) = await WiredStoreAsync("late-" + prepared, depth: 0, pageIndex: false);
         var compiled = prepared ? CompiledFilter.Compile(filter) : null;
 
         var rows = new Row[600];
@@ -429,12 +435,13 @@ public sealed class UnfiledValueHintTests : IAsyncLifetime
     /// <see cref="IndexingWiring"/> and the executor resolved from <c>AddAmetoQuery</c> (with its
     /// index cache), both reading the option — and an uncached executor given the same options.
     /// </summary>
-    private async Task<(StorageEngine Engine, QueryExecutor Hosted, QueryExecutor Uncached)> WiredStoreAsync(string name, int depth)
+    private async Task<(StorageEngine Engine, QueryExecutor Hosted, QueryExecutor Uncached)> WiredStoreAsync(
+        string name, int depth, bool pageIndex = true)
     {
         var options = new ServerOptions
         {
             DataDirectory = Path.Combine(_dir, name),
-            Indexing      = new IndexingOptions { MaxPropertyFlattenDepth = depth },
+            Indexing      = new IndexingOptions { MaxPropertyFlattenDepth = depth, PageIndex = pageIndex },
         };
         Directory.CreateDirectory(options.DataDirectory);
         var engine = new StorageEngine(

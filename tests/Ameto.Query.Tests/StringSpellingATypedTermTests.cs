@@ -34,6 +34,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-taggedterm-" + Guid.NewGuid().ToString("N"));
     private readonly List<StorageEngine> _engines = [];
 
@@ -41,6 +44,7 @@ public sealed class StringSpellingATypedTermTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        _rowIndex.Dispose();
         foreach (var engine in _engines) { try { await engine.DisposeAsync(); } catch { } }
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }

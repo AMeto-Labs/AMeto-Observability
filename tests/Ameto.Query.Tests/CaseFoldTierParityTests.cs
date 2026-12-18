@@ -211,6 +211,8 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
     [MemberData(nameof(Pruning))]
     public async Task An_absent_literal_is_pruned_where_the_section_can_prove_it(string kind, string filter, string expected)
     {
+        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();   // a test of the row index itself
+
         string path = await SegmentPathAsync(kind);
         using var segment = SegmentReader.Open(path);
         Assert.Equal(1, segment.Groups.Length);
@@ -244,6 +246,8 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
     [InlineData("legacy", "ΟΔΟΣ.EXCEPTION",          "odos-ex")]   // the ASCII windows of a mixed term
     public async Task A_present_literal_narrows_to_its_rows(string kind, string filter, string rows)
     {
+        using var rowIndex = Ameto.Testing.TestIndexKind.RowIndex();   // a test of the row index itself
+
         string path = await SegmentPathAsync(kind);
         using var segment = SegmentReader.Open(path);
 

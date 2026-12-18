@@ -194,6 +194,7 @@ What the frozen tiers may hold is unchanged — `MemoryBudgets`' native share, 2
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `MaxPropertyFlattenDepth` | int | `5` | Max recursion depth when flattening nested structured properties into the segment index (its inverted buckets, bloom filter and trigrams). `0` = index only top-level keys; a negative value indexes no property at all. Queries read it too: a search on a property path with more levels below its first segment than this — `Ctx.Tenant = 'acme'` at `0`, equality and `contains`/`startsWith`/`like` alike — is answered by reading the rows rather than from an index that never held their values, and so is free text whenever this is below `5`, since free text matches property values five levels down. The rows returned do not change; below `5`, those searches are slower. (Until queries read it, a value below `5` made those searches miss rows once they were flushed.) Values above `5` cost index size and speed up no search: no search asks the index more than five levels down. **An index segment does not record the depth it was built with**, so a node asks every segment it holds at its own value — and two consequences follow. **Every node that replicates must use the same value**: a segment replicated from a node set lower is asked about values it never held, and can miss rows. **Raising it** from below `5` is safe for the segments written afterwards, but the segments written under the lower value, on this node or replicated to it, can miss rows of searches that now ask the index for a deeper path or for free text, until retention removes them (compaction rewrites only some of them). **Lowering it** is safe for every segment a node holds; on a cluster, lower it on every node, since a peer still set higher misses rows of the segments the lowered node replicates to it until it is lowered too. |
+| `PageIndex` | bool | `true` | Which index the segments written from now on get. `true`: an index of page granularity — a few small filters for every page of a segment that say what the page cannot hold; the rows of a page it lets through are told apart by the filter put to the page's columns. `false`: the index that names rows, with a posting for every value and every trigram of every row; it makes the file several times larger. The setting decides what is written: a segment is read by the index it has, so both kinds can stand side by side in one data directory and the setting can be changed either way at any time. The rows a query returns are the same under both. |
 
 ---
 
@@ -580,6 +581,7 @@ Ameto:
 
   Indexing:
     MaxPropertyFlattenDepth: 5
+    PageIndex: true           # false: the index that names rows (several times the file)
 
   Ingestion:
     MaxBatchBytes: 4194304        # 4 MB  (CLEF /api/events)

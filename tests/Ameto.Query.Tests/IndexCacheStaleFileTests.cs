@@ -24,11 +24,15 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class IndexCacheStaleFileTests : IDisposable
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     private readonly string _root = Path.Combine(Path.GetTempPath(), "ameto-stalememo-" + Guid.NewGuid().ToString("N"));
     private readonly List<StorageEngine> _engines = [];
 
     public void Dispose()
     {
+        _rowIndex.Dispose();
         foreach (var e in _engines)
             try { e.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         QuerySegmentFixtures.DeleteDataDirectory(_root);

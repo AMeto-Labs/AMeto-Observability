@@ -26,6 +26,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class IndexGroupPrefilterTests : IAsyncLifetime
 {
+    // A test of the row index itself: its stores are written with the index that names rows (TestIndexKind).
+    private readonly IDisposable _rowIndex = Ameto.Testing.TestIndexKind.RowIndex();
+
     private const int Events = QuerySegmentFixtures.GroupedEvents;
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-groupquery-" + Guid.NewGuid().ToString("N"));
@@ -42,6 +45,7 @@ public sealed class IndexGroupPrefilterTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        _rowIndex.Dispose();
         await _engine.DisposeAsync();
         QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }
