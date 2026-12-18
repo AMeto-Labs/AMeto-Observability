@@ -88,6 +88,9 @@ public sealed partial class StorageEngine
         /// <summary>Taken by the despill loop: being despilled, or with its flush retry. Under <see cref="_spillQueueLock"/>.</summary>
         public bool InFlight;
 
+        /// <summary>Said once that the block is kept for the next start (<see cref="NextDespillable"/>). Under <see cref="_spillQueueLock"/>.</summary>
+        public bool KeptForTheNextStartSaid;
+
         /// <summary><see cref="Environment.TickCount64"/> before which a despill that failed is not tried again. Under <see cref="_spillQueueLock"/>.</summary>
         public long NotBefore;
 
@@ -768,11 +771,44 @@ public sealed partial class StorageEngine
     private readonly HashSet<ulong> _bootQuarantined = [];
 
     /// <summary>
+    /// This node's segment ids whose file the boot catalog scan could not open, through its retries,
+    /// for a reason that is not its bytes (<c>CatalogSegmentUnreachable</c>): left under its name, read
+    /// by nobody in this run, and judged neither way. Written by the scan, read once it has completed
+    /// (<see cref="_catalogLoad"/>). Under its own lock. Empty unless such a file was met.
+    /// </summary>
+    private readonly HashSet<ulong> _bootUnread = [];
+
+    /// <summary>
+    /// The levels of a block an earlier run published on which the boot scan has given no word, as of
+    /// <paramref name="scan"/>, the scan task's state. Each such level is a file that run left, and
+    /// only the scan says whether it is whole: accepted, the despill keeps it; set aside, the despill
+    /// writes it again (<see cref="LevelsTheScanKept"/>). A level the scan did not judge — one it could
+    /// not open (<see cref="_bootUnread"/>), and every level while the scan has not RUN TO COMPLETION:
+    /// it is still running, it failed as a whole, or shutdown stopped it — is neither, and without that
+    /// word the despill can neither keep the level nor write it again. So a block with such a level is
+    /// not despilled in this run (<see cref="NextDespillable"/>): its log stays on disk, and the next
+    /// start, whose scan judges the level, writes the block.
+    /// </summary>
+    private byte LevelsWithoutTheScansWord(TaskStatus scan, ulong segId, byte published)
+    {
+        if (scan != TaskStatus.RanToCompletion) return published;
+        byte unjudged = 0;
+        lock (_bootUnread)
+        {
+            if (_bootUnread.Count == 0) return 0;
+            for (int lvl = 0; lvl < LevelSegmentSlots; lvl++)
+                if ((published & (1 << lvl)) != 0 && _bootUnread.Contains(segId + (ulong)lvl))
+                    unjudged |= (byte)(1 << lvl);
+        }
+        return unjudged;
+    }
+
+    /// <summary>
     /// The levels of a block an earlier run published that the despill keeps — the ones the boot
     /// scan ACCEPTED. The mask is taken before the scan has run (see <see cref="DiscoverSpillFiles"/>),
     /// and the scan may find one of those files torn and set it aside: kept in the mask, that level
     /// was skipped, and its events were left in a <c>.seg.corrupt</c> file, served by nobody. Called
-    /// once the scan has completed.
+    /// once the scan has judged every level in the mask (<see cref="LevelsWithoutTheScansWord"/>).
     /// </summary>
     private byte LevelsTheScanKept(ulong segId, byte published)
     {
@@ -926,38 +962,63 @@ public sealed partial class StorageEngine
 
     /// <summary>
     /// The oldest queued block a despill may take now: not in flight, not waiting out a retry delay, not one an earlier
-    /// run half-wrote while the boot scan has not completed (<paramref name="scanned"/>), and not one whose own text finds
-    /// no room beside the frozen tiers'. None (no path) when there is no such block.
+    /// run half-wrote with a level the boot scan has given no word on, as of <paramref name="scan"/>, the scan task's state
+    /// (<see cref="LevelsWithoutTheScansWord"/>), and not one whose own text finds no room beside the frozen tiers'. None
+    /// (no path) when there is no such block.
     /// </summary>
-    private SpillFile NextDespillable(bool scanned)
+    private SpillFile NextDespillable(TaskStatus scan)
     {
+        List<(ulong Block, string Path, int Levels)>? kept = null;
+        SpillFile next = default;
         lock (_spillQueueLock)
         {
             long now = Environment.TickCount64;
             foreach (var (segId, q) in _spillQueue)
             {
                 if (q.InFlight || q.NotBefore > now) continue;
-                // A block an earlier run half-wrote waits for the boot scan: the levels it keeps
-                // are the ones the scan accepted (LevelsTheScanKept). The scan's end wakes the loop.
-                if (q.PublishedLevels != 0 && !scanned) continue;
+                // A block an earlier run half-wrote is despilled on the boot scan's word on every level that
+                // run published (LevelsWithoutTheScansWord): the scan's end wakes the loop. One whose scan
+                // ended without it is kept for the next start, and said once, after the scan's own Error —
+                // not for a scan still running, nor one shutdown stopped: the engine is going away.
+                if (q.PublishedLevels != 0 && LevelsWithoutTheScansWord(scan, segId, q.PublishedLevels) is var unjudged and not 0)
+                {
+                    if (scan is TaskStatus.RanToCompletion or TaskStatus.Faulted && !q.KeptForTheNextStartSaid)
+                    {
+                        q.KeptForTheNextStartSaid = true;
+                        (kept ??= []).Add((segId, q.Path, System.Numerics.BitOperations.PopCount(unjudged)));
+                    }
+                    continue;
+                }
                 // One whose tier's own text found no room beside the frozen tiers' waits for room
                 // (R5-M11): a slot given back with its text wakes the loop. The others go on meanwhile.
                 if (q.TextBytes > 0 && !FrozenTextHasRoomFor(q.TextBytes)) continue;
-                return new SpillFile(segId, q.Path, q.PublishedLevels);
+                next = new SpillFile(segId, q.Path, q.PublishedLevels);
+                break;
             }
         }
-        return default;
+        if (kept is not null) SayKeptForTheNextStart(kept);   // outside the queue's lock: a log line can be slow
+        return next;
+    }
+
+    /// <summary>The blocks <see cref="NextDespillable"/> keeps for the next start, said once each. Guarded: the block is kept either way.</summary>
+    private void SayKeptForTheNextStart(List<(ulong Block, string Path, int Levels)> kept)
+    {
+        foreach (var (block, path, levels) in kept)
+        {
+            try { StorageEngineLog.SpilledBlockKeptForTheNextStart(_logger, block, path, levels); }
+            catch (Exception) { /* the line is lost; the block is kept */ }
+        }
     }
 
     /// <summary>
-    /// <see cref="NextDespillable"/> as the loop asks it: "scanned" is a boot scan that RAN TO ITS
-    /// END (<see cref="CatalogScanRanToItsEnd"/>). One shutdown stopped has not judged the files it
-    /// did not reach, and a torn level among them is still in its block's mask, so such a block is
-    /// not for the taking although the scan's task has ended. (The token that stopped the scan stops
-    /// the loop too, and a despill begun in between gives up at its first check, before it writes;
+    /// <see cref="NextDespillable"/> as the loop asks it, with the boot scan's state as it is now. Only a
+    /// scan that RAN TO COMPLETION has judged the files it listed; one that failed as a whole, or that
+    /// shutdown stopped, has ended without a word on the files it did not reach, and a block with a level
+    /// among them is not for the taking although the scan's task has ended. (The token that stops the scan
+    /// stops the loop too, and a despill begun in between gives up at its first check, before it writes;
     /// the rule is kept here so that it does not rest on that.)
     /// </summary>
-    private SpillFile NextDespillableNow() => NextDespillable(CatalogScanRanToItsEnd);
+    private SpillFile NextDespillableNow() => NextDespillable(_catalogLoad.Status);
 
     /// <summary>Test hook: whether the despill loop would take a block now (<see cref="NextDespillableNow"/>).</summary>
     internal bool AnyBlockDespillableNowForTest => NextDespillableNow().Path is not null;
@@ -1184,7 +1245,7 @@ public sealed partial class StorageEngine
             }
 
             // Of the levels an earlier run published, the ones the boot scan accepted (the loop takes
-            // such a block only once the scan has completed).
+            // such a block only once the scan has judged every one of them: LevelsWithoutTheScansWord).
             if (file.PublishedLevels != 0) file = file with { PublishedLevels = LevelsTheScanKept(file.SegId, file.PublishedLevels) };
 
             _beforeLoadSpillForTest?.Invoke(file.SegId);
