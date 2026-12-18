@@ -62,16 +62,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>
     /// 0 = live, 1 = disposed. The exchange that elects ONE teardown; the other five callers
-    /// await <see cref="_disposeCompleted"/> rather than returning into a half-torn engine.
+    /// wait for it (<see cref="_teardown"/>) rather than returning into a half-torn engine.
     /// </summary>
     private int _disposed;
 
     /// <summary>
-    /// Completed when the teardown has finished. Awaited by every later disposer — the container
+    /// The one teardown. Waited for by every later disposer — the container
     /// holds this instance under six interfaces and a hosted service disposes it as well.
     /// </summary>
-    private readonly TaskCompletionSource _disposeCompleted =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly SharedTeardown _teardown = new();
 
     /// <summary>
     /// 1 once <see cref="DisposeCoreAsync"/> has shut the door: <see cref="WriteSpan"/> refuses,
@@ -7055,17 +7054,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// Returning early on the exchange is what let a test fixture delete the data directory, or
     /// a process exit, run on top of a flush that was still writing a segment.
     /// </summary>
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            await _disposeCompleted.Task.ConfigureAwait(false);
-            return;
-        }
-
-        try { await DisposeCoreAsync().ConfigureAwait(false); }
-        finally { _disposeCompleted.TrySetResult(); }
-    }
+    public ValueTask DisposeAsync() => _teardown.Run(ref _disposed, DisposeCoreAsync);
 
     /// <summary>
     /// The synchronous bridge, kept because <see cref="IDisposable"/> is how most of this
@@ -7097,7 +7086,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// container runtime's kill — to reach the same frozen state later. So the budget stays shared, and is a token rather
     /// than a deadline only so that a test can decide the instant it is spent
     /// (<see cref="_shutdownBudgetForTest"/>) instead of a disk's fsync latency deciding it.</para>
+    ///
+    /// <para>A WAIT THAT CANNOT BE SET UP — out of memory, past the owner builder's tries — ends neither the teardown nor
+    /// the waiting: what it waited for is polled for, within the same budget (<see cref="SharedTeardown.Poll"/>). It used
+    /// to throw out of here, and the engine stayed allocated with its log open and no line saying so.</para>
     /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DisposeCoreAsync()
     {
         using var clockBudget = _shutdownBudgetForTest is null
@@ -7138,7 +7132,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         if (Volatile.Read(ref _heavyPhases) != 0)
         {
             _onWaitingForHeavyPhases?.Invoke();
-            phasesEnded = await CompletesBy(heavyDrained.Task, budget).ConfigureAwait(false);
+            try { await heavyDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+            catch (Exception) { SharedTeardown.Poll(heavyDrained.Task, budget); }
+            phasesEnded = heavyDrained.Task.IsCompleted;
         }
 
         // ── Wait for callers inside the engine: a query still scanning, a span still between
@@ -7150,7 +7146,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         if (Volatile.Read(ref _activeReaders) != 0)
         {
             _onWaitingForReaders?.Invoke();
-            callersEnded = await CompletesBy(readersDrained.Task, budget).ConfigureAwait(false);
+            try { await readersDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+            catch (Exception) { SharedTeardown.Poll(readersDrained.Task, budget); }
+            callersEnded = readersDrained.Task.IsCompleted;
         }
 
         if (!phasesEnded || !callersEnded)
@@ -7164,25 +7162,24 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             return;
         }
 
-        // ── Free. The index holds native memory (the bloom bits) behind every open run, so it
-        //    goes whatever else fails; the WAL's disposal carries the log's last fsync, so
-        //    nothing above may be allowed to skip it.
+        FreeAtShutdown();
+    }
+
+    /// <summary>
+    /// The teardown's last step. The index holds native memory (the bloom bits) behind every open run, so it
+    /// goes whatever else fails; the WAL's disposal carries the log's last fsync, so nothing above may be
+    /// allowed to skip it.
+    ///
+    /// <para>A method of its own, and not an async one: a finally in <see cref="DisposeCoreAsync"/> is skipped once a
+    /// wait of it could not be set up (<see cref="OwnerAsync"/>'s remarks), and the log's disposal is in one.</para>
+    /// </summary>
+    private void FreeAtShutdown()
+    {
         try { _index.Dispose(); } catch (Exception ex) { _logger.LogWarning(ex, "Trace index store failed to close"); }
 
         try { _lock.Dispose(); }
         catch (SynchronizationLockException ex) { _logger.LogWarning(ex, "Trace engine lock still in use at shutdown — left to the finalizer"); }
         finally { _wal.Dispose(); ResourcesFreedForTest = true; }
-    }
-
-    /// <summary>True if <paramref name="task"/> completes before the shutdown <paramref name="budget"/> is spent.</summary>
-    private static async Task<bool> CompletesBy(Task task, CancellationToken budget)
-    {
-        try
-        {
-            await task.WaitAsync(budget).ConfigureAwait(false);
-            return true;
-        }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested) { return false; }
     }
 
     // ── IRetentionTarget ───────────────────────────────────────────────────

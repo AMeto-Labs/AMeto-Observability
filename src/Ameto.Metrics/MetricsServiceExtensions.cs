@@ -65,7 +65,10 @@ internal sealed class MetricStorageHostedService : IHostedService, IAsyncDisposa
 
     public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
 
-    public async Task StopAsync(CancellationToken ct) => await _engine.DisposeAsync();
+    // Not async, here and in DisposeAsync: an await of the teardown that cannot be set up (out of memory) would end the stop
+    // with that error while the teardown still runs, and the host would go on to stop the next service. The teardown's own
+    // task is handed to the host instead (SharedTeardown).
+    public Task StopAsync(CancellationToken ct) => _engine.DisposeAsync().AsTask();
 
-    public async ValueTask DisposeAsync() => await _engine.DisposeAsync();
+    public ValueTask DisposeAsync() => _engine.DisposeAsync();
 }

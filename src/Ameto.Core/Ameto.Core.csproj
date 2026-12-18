@@ -39,6 +39,8 @@
     <InternalsVisibleTo Include="Ameto.Otel" />
     <!-- And the metric engine's flush, which holds the flush gate across an await (round-5 L-16). -->
     <InternalsVisibleTo Include="Ameto.Metrics" />
+    <!-- SharedTeardown: the alert evaluator's DisposeAsync, as the stores' above. -->
+    <InternalsVisibleTo Include="Ameto.Alerts" />
     <InternalsVisibleTo Include="Ameto.Storage.Tests" />
     <!-- PinnedSpanMemoryManager: the index builder reads an event's payload and exception where they
          sit through it (the WAL's replay does too, under the grant above). -->
