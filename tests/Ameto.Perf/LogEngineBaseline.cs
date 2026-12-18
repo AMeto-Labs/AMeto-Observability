@@ -1,0 +1,662 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Ameto.Core;
+using Ameto.Core.Serialization;
+using Ameto.Indexing;
+using Ameto.Ingestion;
+using Ameto.Query;
+using Ameto.Query.Filtering;
+using Ameto.Storage;
+using MessagePack;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace Ameto.Perf;
+
+/// <summary>
+/// The log engine end to end over one corpus: what ingest, flush and merge cost, what the files
+/// weigh section by section, and what a fixed set of queries takes and ANSWERS. It is the yardstick
+/// for a change of the storage format: run it before and after, compare the numbers, and require
+/// the answers to be equal.
+///
+/// <code>
+///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus loggen --events 1000000 --out result.json
+///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus D:\data\segments --redact --out result.json
+///   … --against earlier.json     also compares the answers, and exits 1 when one differs
+/// </code>
+///
+/// <para>The corpus is either the seeded generator of tools/loggen or a folder of existing
+/// <c>.seg</c> files, re-ingested through the same CLEF path. Queries are derived from the events
+/// themselves (the busiest service, a rare id, a numeric percentile…), so both corpora are asked
+/// the same KINDS of question. Nothing here calls into a format detail except
+/// <see cref="Weigh"/>, which splits a file into its sections.</para>
+///
+/// <para>Figures are process-wide. Run it in Release, alone in the process, and read wall clock
+/// only from a quiet machine; sizes, answers and (nearly) allocations do not depend on one.</para>
+/// </summary>
+internal static partial class LogEngineBaseline
+{
+    private const int BatchEvents = 1_000;
+    private const int PageSize    = 500;
+    private const double MB       = 1048576.0;
+
+    public static async Task<int> RunAsync(string[] args)
+    {
+        string? Arg(string name)
+        {
+            int i = Array.IndexOf(args, name);
+            return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        }
+
+        string corpus     = Arg("--corpus") ?? "loggen";
+        int    events     = int.Parse(Arg("--events") ?? "1000000", CultureInfo.InvariantCulture);
+        int    flushEvery = int.Parse(Arg("--flush-every") ?? "125000", CultureInfo.InvariantCulture);
+        int    rounds     = int.Parse(Arg("--rounds") ?? "5", CultureInfo.InvariantCulture);
+        int    seed       = int.Parse(Arg("--seed") ?? "42", CultureInfo.InvariantCulture);
+        string work       = Arg("--work") ?? Path.GetTempPath();
+        string? outFile   = Arg("--out");
+        bool   redact     = args.Contains("--redact");
+
+        CultureInfo.CurrentCulture = CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+        Console.OutputEncoding = Encoding.UTF8;
+#if DEBUG
+        Console.Error.WriteLine("warning: a Debug build — the CPU and wall-clock figures mean nothing.");
+#endif
+
+        string dir = Path.Combine(work, "ameto-baseline-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // The newest event sits at the last UTC midnight: inside every level's retention, and
+            // aligned the same way on any day, so merge buckets fall alike from run to run.
+            var newest = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+
+            string bodies = Path.Combine(dir, "corpus.bin");
+            int count = corpus == "loggen"
+                ? WriteGenerated(bodies, events, seed, newest)
+                : await WriteFromSegmentsAsync(bodies, corpus, newest);
+            Console.WriteLine($"corpus {(redact ? "(segments)" : corpus)}: {count:N0} events, " +
+                              $"{new FileInfo(bodies).Length / MB:F1} MB of CLEF msgpack, flush every {flushEvery:N0}");
+
+            // The bodies alone, for a prototype that wants the same events without the engine.
+            if (Arg("--export") is { } export)
+            {
+                File.Copy(bodies, export, overwrite: true);
+                return 0;
+            }
+
+            var result = await MeasureAsync(Path.Combine(dir, "data"), bodies, count, flushEvery, rounds, newest, redact);
+            if (outFile is not null)
+                await File.WriteAllTextAsync(outFile, JsonSerializer.Serialize(
+                    result with { Corpus = redact ? "segments" : corpus, Seed = seed },
+                    new JsonSerializerOptions { WriteIndented = true }));
+            return Arg("--against") is { } before ? Compare(before, result) : 0;
+        }
+        finally
+        {
+            Ameto.Testing.TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>1 when any query answers differently than in the earlier result, or was not asked there.</summary>
+    private static int Compare(string earlierFile, Result now)
+    {
+        var earlier = JsonSerializer.Deserialize<Result>(File.ReadAllText(earlierFile))!;
+        if (earlier.EventCount != now.EventCount)
+            throw new InvalidOperationException($"not the same corpus: {earlier.EventCount} events there, {now.EventCount} here");
+        int different = 0;
+        Console.WriteLine();
+        foreach (var q in now.Queries)
+        {
+            var e = earlier.Queries.FirstOrDefault(e => e.Name == q.Name);
+            if (e is not null && e.Answer == q.Answer && e.Rows == q.Rows) continue;
+            different++;
+            Console.WriteLine($"ANSWER DIFFERS: {q.Name}: {e?.Rows.ToString() ?? "not asked"} rows then, {q.Rows} now");
+        }
+        Console.WriteLine($"{now.Queries.Length} answers compared, {different} differ");
+        return different == 0 ? 0 : 1;
+    }
+
+    // ── Corpus ───────────────────────────────────────────────────────────────
+    // Request bodies on disk, [events][length][bytes]…, so a million events are neither held on the
+    // heap during the run nor generated inside a measured window.
+
+    private static int WriteGenerated(string path, int events, int seed, DateTimeOffset newest)
+    {
+        // One day of steady traffic. Distinct timestamps, so the order of an answer is settled by
+        // the corpus and not by the ids an engine hands out.
+        long step = TimeSpan.TicksPerDay / events;
+        long tick = newest.UtcTicks - step * events;
+        var  gen  = new EventGenerator(new Random(seed)) { Clock = () => new DateTimeOffset(tick += step, TimeSpan.Zero) };
+        var  buf  = new ArrayBufferWriter<byte>(512 * 1024);
+
+        using var file = new BinaryWriter(File.Create(path));
+        for (int left = events; left > 0; left -= BatchEvents)
+        {
+            buf.ResetWrittenCount();
+            int n = Math.Min(left, BatchEvents);
+            gen.WriteBatch(buf, n);
+            file.Write(n);
+            file.Write(buf.WrittenCount);
+            file.Write(buf.WrittenSpan);
+        }
+        return events;
+    }
+
+    /// <summary>
+    /// Existing segments as CLEF bodies, shifted in time as a whole so the newest event lands on
+    /// <paramref name="newest"/> and nothing in them is past retention.
+    /// </summary>
+    private static async Task<int> WriteFromSegmentsAsync(string path, string folder, DateTimeOffset newest)
+    {
+        var segments = new List<SegmentInfo>();
+        foreach (string f in Directory.EnumerateFiles(folder, "*.seg"))
+            using (var r = SegmentReader.Open(f)) segments.Add(r.Info);
+        if (segments.Count == 0) throw new InvalidOperationException("no .seg files in the corpus folder");
+        segments.Sort(static (a, b) => a.MinTimestampTicks != b.MinTimestampTicks
+            ? a.MinTimestampTicks.CompareTo(b.MinTimestampTicks)
+            : string.CompareOrdinal(Path.GetFileName(a.FilePath), Path.GetFileName(b.FilePath)));
+        long shift = newest.UtcTicks - segments.Max(static s => s.MaxTimestampTicks);
+
+        using var file = new BinaryWriter(File.Create(path));
+        var one   = new ArrayBufferWriter<byte>(64 * 1024);
+        var batch = new ArrayBufferWriter<byte>(4 * 1024 * 1024);
+        int total = 0, inBatch = 0;
+
+        void EndBatch()
+        {
+            if (inBatch == 0) return;
+            var body = new ArrayBufferWriter<byte>(batch.WrittenCount + 8);
+            var w = new MessagePackWriter(body);
+            w.WriteArrayHeader(inBatch);
+            w.WriteRaw(batch.WrittenSpan);
+            w.Flush();
+            file.Write(inBatch);
+            file.Write(body.WrittenCount);
+            file.Write(body.WrittenSpan);
+            batch.ResetWrittenCount();
+            inBatch = 0;
+        }
+
+        foreach (var s in segments)
+        {
+            using var reader = SegmentReader.Open(s.FilePath);
+            await foreach (var ev in reader.ReadEventsAsync(null, null, null, false, CancellationToken.None))
+            {
+                one.ResetWrittenCount();
+                WriteClef(one, ev, shift);
+                batch.Write(one.WrittenSpan);
+                total++;
+                if (++inBatch == BatchEvents || batch.WrittenCount > 2 * 1024 * 1024) EndBatch();
+            }
+        }
+        EndBatch();
+        return total;
+    }
+
+    private static void WriteClef(IBufferWriter<byte> output, LogEvent ev, long shift)
+    {
+        int propCount = 0;
+        ReadOnlyMemory<byte> props = default;
+        if (!ev.RawProperties.IsEmpty)
+        {
+            var r = new MessagePackReader(ev.RawProperties);
+            propCount = r.ReadMapHeader();
+            props = ev.RawProperties[(int)r.Consumed..];
+        }
+        bool trace = (ev.TraceIdHi | ev.TraceIdLo) != 0;
+
+        var w = new MessagePackWriter(output);
+        w.WriteMapHeader(3 + propCount + (trace ? 1 : 0) + (ev.SpanId != 0 ? 1 : 0)
+                         + (ev.HasException ? 1 : 0) + (ev.ServiceName is null ? 0 : 1));
+        w.Write(ClefFields.Timestamp);       w.Write(ev.Timestamp.AddTicks(shift).ToString("O", CultureInfo.InvariantCulture));
+        w.Write(ClefFields.MessageTemplate); w.Write(ev.MessageTemplate);
+        w.Write(ClefFields.Level);           w.Write(ev.Level.ToSeqString());
+        if (ev.ServiceName is not null) { w.Write(ClefFields.ServiceName); w.Write(ev.ServiceName); }
+        if (trace)                      { w.Write(ClefFields.TraceId);     w.Write($"{ev.TraceIdHi:x16}{ev.TraceIdLo:x16}"); }
+        if (ev.SpanId != 0)             { w.Write(ClefFields.SpanId);      w.Write($"{ev.SpanId:x16}"); }
+        if (ev.Exception is { } exc && ev.HasException) { w.Write(ClefFields.Exception); exc.Write(ref w); }
+        if (propCount > 0) w.WriteRaw(props.Span);
+        w.Flush();
+    }
+
+    // ── The run ──────────────────────────────────────────────────────────────
+
+    private static async Task<Result> MeasureAsync(
+        string data, string bodies, int count, int flushEvery, int rounds, DateTimeOffset newest, bool redact)
+    {
+        Directory.CreateDirectory(data);
+        var opts = new ServerOptions { DataDirectory = data };
+        // The background maintenance loop is put off for the whole run: merges happen when this
+        // asks for them, inside their own window.
+        await using var engine = new StorageEngine(
+            Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+            NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromDays(1));
+        var hints = new IndexBuildHints();
+        int depth = opts.Indexing.MaxPropertyFlattenDepth;
+        engine.IndexSinkFactory = (c, t) => new SegmentIndexBuilder(c, depth, t, hints, null);
+        var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
+
+        Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");
+        long mergedBytes = 0;
+        int  merges = 0;
+
+        // ── ingest and flush, alternating ────────────────────────────────────
+        using (var file = new BinaryReader(File.OpenRead(bodies)))
+        {
+            byte[] body = [];
+            int written = 0, inTier = 0;
+            while (written < count)
+            {
+                int n = file.ReadInt32(), len = file.ReadInt32();
+                if (body.Length < len) body = new byte[len + len / 4];
+                file.BaseStream.ReadExactly(body.AsSpan(0, len));
+
+                ingest.Start();
+                using (var batch = endpoint.BeginBatch(len))
+                {
+                    LogEventSerializer.StreamBatch(body.AsMemory(0, len), batch, out int dropped);
+                    var r = await batch.CommitAsync();
+                    if (r.Ingested != n || dropped != 0)
+                        throw new InvalidOperationException($"{n} events sent, {r.Ingested} ingested, {dropped} dropped");
+                }
+                ingest.Stop();
+
+                written += n;
+                inTier  += n;
+                if (inTier >= flushEvery || written >= count)
+                {
+                    inTier = 0;
+                    flush.Start();
+                    await engine.FlushHotTierAsync();
+                    await Task.WhenAll(engine.InFlightFlushTasks());
+                    flush.Stop();
+                }
+            }
+        }
+        long stored = engine.ListSegments().Sum(static s => (long)s.EventCount);
+        if (stored != count) throw new InvalidOperationException($"{count} events sent, {stored} stored");
+        long flushedBytes = engine.ListSegments().Sum(static s => new FileInfo(s.FilePath).Length);
+        var afterFlush = Weigh(engine);
+
+        // ── merge to a fixpoint ──────────────────────────────────────────────
+        var known = engine.ListSegments().Select(static s => s.FilePath).ToHashSet();
+        while (true)
+        {
+            merge.Start();
+            var outcome = await engine.MergeSmallSegmentsOnceAsync(CancellationToken.None);
+            merge.Stop();
+            if (outcome == MergeOutcome.NothingToMerge) break;
+            if (outcome == MergeOutcome.Busy) { await Task.Delay(50); continue; }
+            merges++;
+            foreach (var s in engine.ListSegments())
+                if (known.Add(s.FilePath)) mergedBytes += new FileInfo(s.FilePath).Length;
+        }
+        if (engine.ColdMaintenancePassesStarted != 0) throw new InvalidOperationException("the maintenance loop ran inside the measurement");
+        var afterMerge = Weigh(engine);
+
+        Console.WriteLine();
+        Console.WriteLine($"{"phase",-8} {"CPU µs/ev",10} {"wall ms",9} {"alloc B/ev",11} {"gen0/1/2",12} {"GC pause ms",12} {"peak private MB",16}");
+        var phases = new[] { ingest, flush, merge }.Select(m => m.Report(count)).ToArray();
+        Console.WriteLine($"merges {merges}; written to disk: flush {flushedBytes / MB:F1} MB + merge {mergedBytes / MB:F1} MB = " +
+                          $"{(flushedBytes + mergedBytes) / (double)afterMerge.Total:F2}x of the final size");
+        Console.WriteLine();
+        Console.WriteLine($"{"size, B/event",-14} {"files",6} {"total",8} {"events",8} {"inverted",9} {"trigram",8} {"bloom",7} {"index %",8}");
+        afterFlush.Print("after flush");
+        afterMerge.Print("after merge");
+
+        var queries = await QueriesAsync(engine, opts, rounds, newest, redact);
+        return new Result(
+            RuntimeInformation.FrameworkDescription, Environment.ProcessorCount,
+            "", 0, count, flushEvery, phases, merges, flushedBytes, mergedBytes, afterFlush, afterMerge, queries);
+    }
+
+    /// <summary>The files as they lie, split into the index sections and the rest (blocks, block index, directories).</summary>
+    private static Weight Weigh(StorageEngine engine)
+    {
+        long total = 0, inverted = 0, trigram = 0, bloom = 0, events = 0;
+        int files = 0, groups = 0;
+        foreach (var s in engine.ListSegments())
+        {
+            files++;
+            events += s.EventCount;
+            total  += new FileInfo(s.FilePath).Length;
+            using var r = SegmentReader.Open(s.FilePath);
+            for (int g = 0; g < r.Groups.Length; g++)
+            {
+                groups++;
+                using (var x = r.RentInvertedIndexBytes(g)) inverted += x.Span.Length;
+                using (var x = r.RentTrigramIndexBytes(g))  trigram  += x.Span.Length;
+                using (var x = r.RentBloomFilterBytes(g))   bloom    += x.Span.Length;
+            }
+        }
+        return new Weight(files, groups, events, total, total - inverted - trigram - bloom, inverted, trigram, bloom);
+    }
+
+    // ── Queries ──────────────────────────────────────────────────────────────
+
+    private static async Task<QueryResult[]> QueriesAsync(
+        StorageEngine engine, ServerOptions opts, int rounds, DateTimeOffset newest, bool redact)
+    {
+        SegmentIndexCache NewCache() => new(
+            opts.Query.EffectiveIndexCacheBytes, opts.Query.EffectiveIndexCacheNativeBytes, opts.Query.IndexCacheIdleEvict);
+        QueryExecutor NewExecutor(SegmentIndexCache cache) => new(
+            engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache, Options.Create(opts));
+
+        Question[] questions;
+        using (var cache = NewCache())
+            questions = (await Facts.ReadAsync(NewExecutor(cache))).Questions();
+
+        Console.WriteLine();
+        Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10}  filter");
+        var results = new List<QueryResult>();
+        foreach (var q in questions)
+        {
+            // The answer first, outside every window: it also warms the JIT and the page cache, so
+            // "first" below means a cold INDEX cache and nothing else.
+            int rows; string sha;
+            using (var cache = NewCache()) (rows, sha) = await AnswerAsync(NewExecutor(cache), engine, q, newest);
+
+            var first = new double[rounds];
+            for (int i = 0; i < rounds; i++)
+            {
+                using var cache = NewCache();
+                var exec = NewExecutor(cache);
+                long t0 = Stopwatch.GetTimestamp();
+                await DrainAsync(exec, engine, q);
+                first[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+
+            // Repeated for half a second at least: the process clock moves in steps of 15.6 ms on Windows,
+            // and a query of one millisecond would read as nothing or as a step.
+            var again = new List<double>();
+            double cpu; long alloc;
+            using (var cache = NewCache())
+            {
+                var exec = NewExecutor(cache);
+                await DrainAsync(exec, engine, q);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                long   a0 = GC.GetTotalAllocatedBytes(precise: true);
+                double c0 = Environment.CpuUsage.TotalTime.TotalMilliseconds;
+                long begun = Stopwatch.GetTimestamp();
+                while (again.Count < rounds || Stopwatch.GetElapsedTime(begun).TotalMilliseconds < 500)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    await DrainAsync(exec, engine, q);
+                    again.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
+                }
+                cpu   = (Environment.CpuUsage.TotalTime.TotalMilliseconds - c0) / again.Count;
+                alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / again.Count;
+            }
+
+            var res = new QueryResult(q.Name, redact ? null : q.Text, rows, sha, Median(first), Median([.. again]), cpu, alloc);
+            results.Add(res);
+            Console.WriteLine($"{res.Name,-26} {res.Rows,8:N0} {res.FirstMs,9:F1} {res.AgainMs,9:F1} {res.CpuMs,8:F1} {res.AllocatedBytes / 1024.0,10:N0}  {(redact ? "" : q.Text)}");
+        }
+        return [.. results];
+    }
+
+    private static double Median(double[] v)
+    {
+        Array.Sort(v);
+        return v.Length % 2 == 1 ? v[v.Length / 2] : (v[v.Length / 2 - 1] + v[v.Length / 2]) / 2;
+    }
+
+    private static QueryRequest Page(string? filter) => new() { Filter = filter, Count = PageSize, Direction = QueryDirection.Backward };
+
+    private static async Task DrainAsync(QueryExecutor exec, StorageEngine engine, Question q)
+    {
+        if (AggregationParser.TryParse(q.Text, out var agg))
+        {
+            await new AggregationExecutor(exec, headerScan: engine).ExecuteAsync(agg!, null, null);
+            return;
+        }
+        await foreach (var _ in exec.ExecuteAsync(Page(q.Text), CancellationToken.None)) { }
+    }
+
+    /// <summary>
+    /// Rows and a hash of everything a client can see in them except the id, which an engine
+    /// assigns as it ingests. Times are hashed as a distance from the newest event, so a run on
+    /// another day compares.
+    /// </summary>
+    private static async Task<(int Rows, string Sha)> AnswerAsync(QueryExecutor exec, StorageEngine engine, Question q, DateTimeOffset newest)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Add(string? s) { sha.AppendData(Encoding.UTF8.GetBytes(s ?? "\u0001")); sha.AppendData([0]); }
+        int rows = 0;
+
+        if (AggregationParser.TryParse(q.Text, out var agg))
+        {
+            var r = await new AggregationExecutor(exec, headerScan: engine).ExecuteAsync(agg!, null, null);
+            if (r.Partial) throw new InvalidOperationException($"{q.Name}: partial, {r.PartialReason}");
+            // Rows that tie on the first column come in no promised order, and a sum of doubles
+            // depends on the order they were added in: sorted by key, twelve digits.
+            foreach (var line in r.Rows
+                         .Select(static row => string.Join('\u0002', row.Key.Select(static k => k ?? "\u0001")) + "=" +
+                             string.Join(',', row.Values.Select(static v => v?.ToString("G12", CultureInfo.InvariantCulture) ?? "null")))
+                         .Order(StringComparer.Ordinal))
+            {
+                rows++;
+                Add(line);
+            }
+        }
+        else
+        {
+            await foreach (var ev in exec.ExecuteAsync(Page(q.Text), CancellationToken.None))
+            {
+                rows++;
+                Add((ev.Timestamp.UtcTicks - newest.UtcTicks).ToString(CultureInfo.InvariantCulture));
+                Add(ev.Level.ToString());
+                Add(ev.MessageTemplate);
+                Add(ev.ServiceName);
+                Add($"{ev.TraceIdHi:x16}{ev.TraceIdLo:x16}{ev.SpanId:x16}");
+                Add(ev.RawProperties.IsEmpty ? null : MessagePackSerializer.ConvertToJson(ev.RawProperties));
+                Add(ev.HasException ? JsonSerializer.Serialize(ev.Exception) : null);
+            }
+        }
+        return (rows, Convert.ToHexStringLower(sha.GetHashAndReset())[..16]);
+    }
+
+    private sealed record Question(string Name, string? Text);
+
+    /// <summary>What the corpus holds, read once through the engine, for picking values to ask about.</summary>
+    private sealed class Facts
+    {
+        private sealed class Prop
+        {
+            public long Strings, Numbers;
+            public readonly Dictionary<string, int> Values = [];        // strings, as many as there are
+            public readonly List<double> Sample = [];                   // every 16th number
+        }
+
+        private readonly Dictionary<string, int>  _services = [], _templates = [], _exceptions = [];
+        private readonly SortedDictionary<string, Prop> _props = new(StringComparer.Ordinal);
+        private string? _trace;
+        private long _events;
+
+        public static async Task<Facts> ReadAsync(QueryExecutor exec)
+        {
+            var f = new Facts();
+            var all = new QueryRequest { Count = int.MaxValue, Direction = QueryDirection.Forward };
+            await foreach (var ev in exec.ExecuteAsync(all, CancellationToken.None)) f.Add(ev);
+            return f;
+        }
+
+        private void Add(LogEvent ev)
+        {
+            static void Count(Dictionary<string, int> d, string? k)
+            {
+                if (!string.IsNullOrEmpty(k)) CollectionsMarshal.GetValueRefOrAddDefault(d, k, out _)++;
+            }
+            _events++;
+            Count(_services, ev.ServiceName);
+            Count(_templates, ev.MessageTemplate);
+            if (ev.HasException) Count(_exceptions, ev.Exception?.Type);
+            if ((ev.TraceIdHi | ev.TraceIdLo) != 0 && _events % 1000 == 0 || _trace is null && ev.TraceIdHi != 0)
+                _trace = $"{ev.TraceIdHi:x16}{ev.TraceIdLo:x16}";
+            if (ev.Properties is not { } props) return;
+            foreach (var (k, v) in props)
+            {
+                // A name that needs no quoting, so a question is about the search and not the parser.
+                if (!k.All(char.IsAsciiLetterOrDigit) || !char.IsAsciiLetter(k[0])) continue;
+                if (!_props.TryGetValue(k, out var p)) _props[k] = p = new Prop();
+                if (v is string s) { p.Strings++; if (s.Length is > 0 and <= 128 && !s.Contains('\'')) Count(p.Values, s); }
+                else if (v is sbyte or byte or short or ushort or int or uint or long or ulong or float or double
+                         && p.Numbers++ % 16 == 0) p.Sample.Add(Convert.ToDouble(v, CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static string Top(Dictionary<string, int> d) =>
+            d.OrderByDescending(static e => e.Value).ThenBy(static e => e.Key, StringComparer.Ordinal).First().Key;
+
+        public Question[] Questions()
+        {
+            static string N(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
+            static string Q(string s) => "'" + s.Replace("'", "''") + "'";
+
+            // The property closest to "a new value every time", the one closest to a short enum, and
+            // the number with the widest spread; ties go to the first name.
+            var (idName, id) = _props.Where(static p => p.Value.Values.Keys.Any(static v => v.Length >= 12))
+                                     .MaxBy(static p => p.Value.Values.Count(static v => v.Key.Length >= 12));
+            var (enumName, en) = _props.Where(static p => p.Value.Values.Count is >= 2 and <= 50)
+                                       .MaxBy(static p => p.Value.Strings);
+            var (numName, num) = _props.Where(static p => p.Value.Sample.Count >= 100)
+                                       .MaxBy(static p => p.Value.Sample.Distinct().Count());
+
+            var ids = id.Values.Where(static v => v.Key.Length >= 12).OrderBy(static v => v.Value)
+                               .ThenBy(static v => v.Key, StringComparer.Ordinal).Select(static v => v.Key).ToArray();
+            string a = ids[ids.Length / 3], b = ids[ids.Length / 2], c = ids[ids.Length * 2 / 3];
+            string rareEnum = en.Values.OrderBy(static v => v.Value).ThenBy(static v => v.Key, StringComparer.Ordinal).First().Key;
+            num.Sample.Sort();
+            double p50 = num.Sample[num.Sample.Count / 2], p999 = num.Sample[(int)(num.Sample.Count * 0.999)];
+            string service = Top(_services), template = Top(_templates);
+            string[] words = [.. template.Split([' ', '{', '}', '(', ')', ':', ',', ';', '[', ']', '\'', '"', '@', '/'],
+                                  StringSplitOptions.RemoveEmptyEntries)
+                              .Where(static w => w.Length >= 4 && w.All(char.IsAsciiLetter)).Distinct().Take(2)];
+
+            var q = new List<Question>
+            {
+                new("page, no filter",         null),
+                new("level",                   "@l = 'Error'"),
+                new("service",                 $"@service = {Q(service)}"),
+                new("level and service",       $"@l = 'Error' and @service = {Q(service)}"),
+                new("template",                $"@mt = {Q(template)}"),
+                new("id, one event",           $"{idName} = {Q(a)}"),
+                new("id, no such value",       $"{idName} = {Q(a + "-none")}"),
+                new("id, in of three",         $"{idName} in [{Q(a)}, {Q(b)}, {Q(c)}]"),
+                new("id, or of two",           $"{idName} = {Q(a)} or {idName} = {Q(b)}"),
+                new("id, middle of it",        $"contains({idName}, {Q(a[2..^2])})"),
+                new("id, end of it",           $"endsWith({idName}, {Q(a[^10..])})"),
+                new("id, as plain text",       "\"" + a + "\""),
+                new("short list, rare value",  $"{enumName} = {Q(rareEnum)}"),
+                new("number, 0.1 % of them",   $"{numName} > {N(p999)}"),
+                new("number, half of them",    $"{numName} > {N(p50)}"),
+                new("count by level",          "select count(*) group by @l"),
+                new("count by service",        "select count(*) group by @service"),
+                new("count by template",       "select count(*) group by @mt"),
+                new("count where id",          $"select count(*) where {idName} = {Q(a)}"),
+                new("count where number",      $"select count(*) where {numName} > {N(p999)}"),
+                new("average by short list",   $"select count(*), avg({numName}), max({numName}) group by {enumName}"),
+            };
+            if (words.Length > 0)        q.Insert(10, new("words of a message", string.Join(' ', words)));
+            if (_trace is not null)      q.Insert(5,  new("trace id", $"@tr = '{_trace}'"));
+            if (_exceptions.Count > 0)   q.Insert(5,  new("exception type", $"@x.type = {Q(Top(_exceptions))}"));
+            return [.. q];
+        }
+    }
+
+    // ── Meters and records ───────────────────────────────────────────────────
+
+    /// <summary>Adds up the windows between Start and Stop, process-wide.</summary>
+    private sealed class Meter(string name)
+    {
+        private long _t0, _wall, _a0, _alloc, _peak;
+        private TimeSpan _c0, _cpu, _p0, _pause;
+        private int _g0, _g1, _g2, _n0, _n1, _n2;
+        private Timer? _sampler;
+
+        public void Start()
+        {
+            // 20 ms apart and allocating nothing; a window shorter than that is caught by the read at its end.
+            _sampler ??= new Timer(static m => ((Meter)m!).SamplePeak(), this, Timeout.Infinite, Timeout.Infinite);
+            _sampler.Change(20, 20);
+            _a0 = GC.GetTotalAllocatedBytes();
+            (_n0, _n1, _n2) = (GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
+            _p0 = GC.GetTotalPauseDuration();
+            _c0 = Environment.CpuUsage.TotalTime;
+            _t0 = Stopwatch.GetTimestamp();
+        }
+
+        public void Stop()
+        {
+            _wall  += Stopwatch.GetTimestamp() - _t0;
+            _cpu   += Environment.CpuUsage.TotalTime - _c0;
+            _pause += GC.GetTotalPauseDuration() - _p0;
+            _g0 += GC.CollectionCount(0) - _n0;
+            _g1 += GC.CollectionCount(1) - _n1;
+            _g2 += GC.CollectionCount(2) - _n2;
+            _alloc += GC.GetTotalAllocatedBytes() - _a0;
+            _sampler!.Change(Timeout.Infinite, Timeout.Infinite);
+            SamplePeak();
+        }
+
+        private void SamplePeak()
+        {
+            long now = PrivateBytes();
+            if (now > Volatile.Read(ref _peak)) Volatile.Write(ref _peak, now);
+        }
+
+        public Phase Report(long events)
+        {
+            _sampler?.Dispose();
+            var p = new Phase(name, _cpu.TotalMilliseconds, _wall * 1000.0 / Stopwatch.Frequency, _alloc, _g0, _g1, _g2,
+                              _pause.TotalMilliseconds, _peak, _cpu.TotalMicroseconds / events, _alloc / (double)events);
+            Console.WriteLine($"{p.Name,-8} {p.CpuMicrosPerEvent,10:F2} {p.WallMs,9:F0} {p.AllocatedPerEvent,11:F0} {$"{p.Gen0}/{p.Gen1}/{p.Gen2}",12} {p.GcPauseMs,12:F0} {p.PeakPrivateBytes / MB,16:F0}");
+            return p;
+        }
+    }
+
+    private static long PrivateBytes()
+    {
+        if (!OperatingSystem.IsWindows()) return Environment.WorkingSet;
+        var c = new MemoryCounters { Size = (uint)Marshal.SizeOf<MemoryCounters>() };
+        return GetProcessMemoryInfo(-1, ref c, c.Size) ? (long)c.PrivateUsage : 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryCounters
+    {
+        public uint Size, PageFaultCount;
+        public nuint PeakWorkingSet, WorkingSet, QuotaPeakPaged, QuotaPaged, QuotaPeakNonPaged, QuotaNonPaged,
+                     Pagefile, PeakPagefile, PrivateUsage;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessMemoryInfo(nint process, ref MemoryCounters counters, uint size);
+
+    private sealed record Phase(
+        string Name, double CpuMs, double WallMs, long AllocatedBytes, int Gen0, int Gen1, int Gen2, double GcPauseMs,
+        long PeakPrivateBytes, double CpuMicrosPerEvent, double AllocatedPerEvent);
+
+    private sealed record Weight(
+        int Files, int Groups, long EventCount, long Total, long Events, long Inverted, long Trigram, long Bloom)
+    {
+        public void Print(string name) => Console.WriteLine(
+            $"{name,-14} {Files,6} {Total / (double)EventCount,8:F1} {Events / (double)EventCount,8:F1} {Inverted / (double)EventCount,9:F1} " +
+            $"{Trigram / (double)EventCount,8:F1} {Bloom / (double)EventCount,7:F1} {100.0 * (Inverted + Trigram + Bloom) / Total,8:F1}");
+    }
+
+    private sealed record QueryResult(
+        string Name, string? Text, int Rows, string Answer, double FirstMs, double AgainMs, double CpuMs, long AllocatedBytes);
+
+    private sealed record Result(
+        string Runtime, int Cores, string Corpus, int Seed, int EventCount, int FlushEvery, Phase[] Phases, int Merges,
+        long FlushedBytes, long MergedBytes, Weight AfterFlush, Weight AfterMerge, QueryResult[] Queries);
+}

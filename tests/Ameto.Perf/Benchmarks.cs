@@ -10,12 +10,17 @@ namespace Ameto.Perf;
 
 /// <summary>
 /// Entry point: run "dotnet run -c Release" from the Ameto.Perf project directory.
+/// "dotnet run -c Release -- baseline" measures the whole log engine instead (<see cref="LogEngineBaseline"/>).
 /// Or run individual benchmarks via xUnit [Fact] smoke tests for CI correctness checks.
 /// </summary>
 public static class Program
 {
-    public static void Main(string[] args) =>
+    public static async Task<int> Main(string[] args)
+    {
+        if (args is ["baseline", .. var rest]) return await LogEngineBaseline.RunAsync(rest);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
+        return 0;
+    }
 }
 
 // ── HotTierSegment write throughput ─────────────────────────────────────────
