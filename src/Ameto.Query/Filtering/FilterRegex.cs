@@ -108,8 +108,8 @@ internal static class FilterRegex
     /// (<see cref="WithAnEndThatMatchesNothing"/>). Not by the pattern's text: <c>x|[^\s\S]$</c> ends in a <c>$</c>, and
     /// .NET drops that branch, which matches nothing, with its <c>$</c> — read alone, it is answered wrong. Alone where it
     /// may be, because the end costs a pattern of fixed length that ends in <c>$</c> the search from the end of the value:
-    /// on values of 100 KB, <c>(a|b)c$</c> took 0.165 ms a value with the end and 0.0015 without it, <c>ms$</c> 0.081 and
-    /// 0.0018, <c>(?i)error$</c> 0.54 and 0.0015. One of a length that varies (<c>line \d+$</c>) or that ends otherwise
+    /// on values of 100 KB, <c>(a|b)c$</c> took 0.072 ms a value with the end and 0.0003 without it, <c>ms$</c> 0.025 and
+    /// 0.0003, <c>(?i)error$</c> 0.26 and 0.0003. One of a length that varies (<c>line \d+$</c>) or that ends otherwise
     /// reads the value through either way.</para>
     ///
     /// <para>A pattern with neither <c>$</c> nor <c>Z</c> in its text has no <c>\Z</c> for .NET to find, so it gets the end
@@ -137,8 +137,10 @@ internal static class FilterRegex
     /// what the pattern alone does, its groups the same, and has the <c>\Z</c> that puts it in .NET's general loop.
     ///
     /// <para>After the pattern and not beside it: the engine still finds where a match may start by the pattern's own first
-    /// characters. Over values of 80 B to 2 KB and of 100 KB, <c>timeout</c>, <c>(?i)error</c>, <c>user=\w+</c>,
-    /// <c>.*Exception.*</c> and <c>[0-9a-f]{32}</c> took within 7 % of what they take alone.</para>
+    /// characters. Over values of 80 B to 2 KB, <c>timeout</c>, <c>(?i)error</c>, <c>user=\w+</c>, <c>.*Exception.*</c> and
+    /// <c>[0-9a-f]{32}</c> took within 5 % of what they take alone; over values of 100 KB within 9 %, but <c>user=\w+</c>,
+    /// 0.0144 ms a value against 0.0122. TraceQL measured its end at up to 1.4 times: it holds the pattern to the whole
+    /// value, and its automaton reads each character to the end.</para>
     /// </summary>
     private static Regex WithAnEndThatMatchesNothing(string pattern, RegexOptions options)
     {
