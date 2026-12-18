@@ -496,6 +496,24 @@ public sealed class LetGoFileTests : IDisposable
     }
 
     /// <summary>
+    /// A MERGE WHOSE CATALOG WRITE IS REFUSED CLOSES ITS SOURCES' INDEX RUNS, as one that is written does: nothing in
+    /// the snapshot is theirs once the output is in, and the output's own run goes with the refusal. Left open, each
+    /// held its bloom bits in native memory until the restart.
+    /// </summary>
+    [Fact]
+    public void A_merge_whose_catalog_write_is_refused_closes_its_sources_index_runs()
+    {
+        string dir = Dir("runs");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        Assert.Equal(2, e.IndexStatsForTest.Runs);
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        Assert.Equal(1, e.PendingRemovalsForTest);
+        Assert.Equal(0, e.IndexStatsForTest.Runs);
+    }
+
+    /// <summary>
     /// AN OUTPUT WHOSE SOURCES THE CATALOG STILL NAMES IS NOT ADOPTED. The tick finds the removal still refused:
     /// the output stays unnamed and queued, and the catalog never names it beside its sources. The next tick
     /// writes the removal, then adopts it.
