@@ -27,13 +27,17 @@ internal sealed class MatchBudgetForTest : IDisposable
         TraceQLMatchBudget.DefaultClock = _clock;
     }
 
-    /// <summary>A clock that moves one step at every reading: a match, timed by two readings, costs one step.</summary>
+    /// <summary>
+    /// A clock that moves one step at every reading on the thread that reads it: a match, timed by two
+    /// readings on its own thread (the budget's Started, then its Charge, in one synchronous match), costs
+    /// one step, whatever budgets on other threads read meanwhile — another request's, an alert check's.
+    /// </summary>
     private sealed class TickingClock(TimeSpan step) : TimeProvider
     {
+        [ThreadStatic] private static long t_now;
         private readonly long _stamps = step.Ticks * (ManualTimeProvider.NanosecondFrequency / TimeSpan.TicksPerSecond);
-        private long _now;
 
         public override long TimestampFrequency => ManualTimeProvider.NanosecondFrequency;
-        public override long GetTimestamp() => Interlocked.Add(ref _now, _stamps);
+        public override long GetTimestamp() => t_now += _stamps;
     }
 }
