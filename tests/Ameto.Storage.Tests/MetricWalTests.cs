@@ -1548,6 +1548,72 @@ public sealed class MetricWalTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A threshold flush is writing its files when shutdown cannot wait for it as it would — the drain's list of the
+    /// flushes cannot be taken (out of memory, at its allocation), or the drain's wait, or the teardown's wait for the
+    /// drain, cannot be set up. The store closes only once the flush is over all the same — by the count of the flushes
+    /// past their gate, or polled for — and the log says which way it waited. The list used to fail the drain before
+    /// any wait, and the close went on under the flush, with no line (#178's road).
+    /// </summary>
+    [Theory]
+    [InlineData("the list", "Metric shutdown could not take the list of the threshold flushes to wait for")]
+    [InlineData("<DrainThresholdFlushesAsync>", "Metric shutdown could not set up its wait for the threshold flushes")]
+    [InlineData("<DisposeCoreAsync>", "Metric shutdown could not set up its wait for the drain of the threshold flushes")]
+    public async Task Shutdown_waits_for_a_threshold_flush_it_cannot_wait_for_as_it_would(string failedAt, string line)
+    {
+        var log    = new RecordingLogger();
+        var engine = NewEngine(logger: log);
+        long baseNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+
+        var held       = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var _    = Seam.ReleasedOnExit(held);  // a red assertion below must not strand a thread
+        var atItsWrite = HoldTheFirstFlushAtItsFileWrite(engine, held);
+
+        engine.Ingest(SlowFlushBatch(baseNano));
+        var writing = engine.ScheduleThresholdFlushForTest();
+        await atItsWrite.WaitAsync(HangGuard);
+        Assert.False(writing.IsCompleted, "setup: the flush must still be writing its files");
+
+        int failed = 0, drains = 0;
+        engine.OnThresholdDrainForTest = () =>
+        {
+            Interlocked.Increment(ref drains);
+            if (failedAt != "the list") return;
+            Interlocked.Increment(ref failed);
+            throw new OutOfMemoryException("test: the list of the threshold flushes could not be allocated");
+        };
+        bool Fails(Type stateMachine)
+        {
+            // From the drain on: the teardown's wait for its loops, before it, is not the one under test.
+            if (stateMachine.DeclaringType != typeof(MetricStorageEngine) || !stateMachine.Name.Contains(failedAt, StringComparison.Ordinal)
+                || Volatile.Read(ref drains) == 0) return false;
+            Interlocked.Increment(ref failed);
+            return true;
+        }
+        // On a thread of its own: the poll that stands in for the wait is made on the caller's.
+        var dispose = Task.Run(() =>
+        {
+            OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+            OwnerAsync.LaterSuspensionFailsForTest.Value = (t, _) => Fails(t);
+            return engine.DisposeAsync().AsTask();
+        });
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref failed) > 0, HangGuard), "setup: the wait was not failed");
+        await Task.WhenAny(dispose, Task.Delay(200));   // a pause that can only give a teardown that does not wait the time to close
+        bool closedUnderTheFlush = dispose.IsCompleted;
+        held.SetResult();
+        await dispose.WaitAsync(HangGuard);
+
+        Assert.False(closedUnderTheFlush, "the store closed under a threshold flush still writing its files");
+        Assert.True(writing.IsCompletedSuccessfully, "the tracked flush did not complete cleanly");
+        Assert.Equal(0, engine.RunningThresholdFlushes);
+        Assert.True(TrcCount(_dir, "*.mts") > 0);
+        Assert.Equal((1, 1), (Volatile.Read(ref drains), Volatile.Read(ref failed)));
+        Assert.True(log.Saw(Microsoft.Extensions.Logging.LogLevel.Error, line, out var error), "no line said how the shutdown waited");
+        Assert.IsType<OutOfMemoryException>(error);
+        Assert.Equal(failedAt == "the list" ? 1 : 0, log.Count(Microsoft.Extensions.Logging.LogLevel.Error,
+            "Metric shutdown could not take the list"));   // the count stands in only for a drain that waited for nothing
+    }
+
+    /// <summary>
     /// Two threshold flushes, where the one that finishes FIRST is the one whose handle is
     /// published LAST: a thread descheduled between starting its flush and storing the handle
     /// stores an already-completed task over a live one. A single <c>Task</c> field then holds

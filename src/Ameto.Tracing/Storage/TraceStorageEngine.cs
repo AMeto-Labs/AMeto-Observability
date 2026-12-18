@@ -7088,13 +7088,18 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// (<see cref="_shutdownBudgetForTest"/>) instead of a disk's fsync latency deciding it.</para>
     ///
     /// <para>A WAIT THAT CANNOT BE SET UP — out of memory, past the owner builder's tries — ends neither the teardown nor
-    /// the waiting: what it waited for is polled for, within the same budget (<see cref="SharedTeardown.Poll"/>). It used
-    /// to throw out of here, and the engine stayed allocated with its log open and no line saying so.</para>
+    /// the waiting: what it waited for is polled for, within the same budget (<see cref="SharedTeardown.Poll"/>), and a
+    /// line says so. It used to throw out of here, and the engine stayed allocated with its log open and no line saying so.</para>
+    ///
+    /// <para>No lock, using or other finally in this method's own body (a fact holds it to that): from such a wait on, every
+    /// finally of the method is skipped until an await suspends and resumes (<see cref="OwnerAsync"/>'s remarks). The
+    /// budget's source is disposed by hand at each way out, and every line is guarded (#137): a line that runs out of
+    /// memory after four seconds of failed registrations may not end the teardown before the log is closed.</para>
     /// </summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DisposeCoreAsync()
     {
-        using var clockBudget = _shutdownBudgetForTest is null
+        var clockBudget = _shutdownBudgetForTest is null
             ? new CancellationTokenSource(_shutdownWaitBudget > TimeSpan.Zero ? _shutdownWaitBudget : TimeSpan.Zero)
             : null;
         CancellationToken budget = (clockBudget ?? _shutdownBudgetForTest!).Token;
@@ -7104,17 +7109,37 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         //    commits the WAL and leaves nothing to replay. A failure leaves every span in the
         //    log (Abandon keeps its generation live). Off this thread and bounded, because the
         //    wait inside it is a blocking Task.Wait on whatever flush is already running.
-        try { await Task.Run(FlushHotTier).WaitAsync(budget).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        //    How it ended is read off its task: the await throws only when it cannot be set up,
+        //    and the flush is then still at work — not failed — and polled for (#178).
+        Task? flush = null;
+        try
         {
-            _logger.LogError(
-                "The final span flush did not finish within {Budget}s — the WAL replays the tier "
-              + "on the next start", _shutdownWaitBudget.TotalSeconds);
+            flush = Task.Run(FlushHotTier);
+            await flush.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Final span flush failed — the WAL replays the tier next start");
+            if (flush is not null)
+            {
+                SharedTeardown.Poll(flush, budget);
+                LogWaitNotSetUp(ex, "the final span flush");
+            }
+            else
+            {
+                try { _logger.LogError(ex, "The final span flush could not be started — the WAL replays the tier next start"); }
+                catch (Exception) { /* the line is lost; the teardown is not */ }
+            }
         }
+        try
+        {
+            if (flush is { IsCompleted: false })
+                _logger.LogError(
+                    "The final span flush did not finish within {Budget}s — the WAL replays the tier "
+                  + "on the next start", _shutdownWaitBudget.TotalSeconds);
+            else if (flush?.Exception?.InnerException is { } failed)
+                _logger.LogError(failed, "Final span flush failed — the WAL replays the tier next start");
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
 
         // ── Close the door. A full fence: the other half of each handshake (WriteSpan,
         //    TryBeginHeavyPhase, TryEnterEngine) is a lock-free read, and a store sinking below
@@ -7133,7 +7158,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             _onWaitingForHeavyPhases?.Invoke();
             try { await heavyDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-            catch (Exception) { SharedTeardown.Poll(heavyDrained.Task, budget); }
+            catch (Exception ex)
+            {
+                SharedTeardown.Poll(heavyDrained.Task, budget);
+                LogWaitNotSetUp(ex, "the heavy phases");
+            }
             phasesEnded = heavyDrained.Task.IsCompleted;
         }
 
@@ -7147,22 +7176,45 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             _onWaitingForReaders?.Invoke();
             try { await readersDrained.Task.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
-            catch (Exception) { SharedTeardown.Poll(readersDrained.Task, budget); }
+            catch (Exception ex)
+            {
+                SharedTeardown.Poll(readersDrained.Task, budget);
+                LogWaitNotSetUp(ex, "the callers inside the engine");
+            }
             callersEnded = readersDrained.Task.IsCompleted;
         }
 
+        clockBudget?.Dispose();   // by hand, not by a using: see the summary
         if (!phasesEnded || !callersEnded)
         {
-            _logger.LogError(
-                "Shutdown: {Phases} trace heavy phase(s) and {Callers} caller(s) still inside the "
-              + "engine after {Budget}s — the engine lock, the trace-id index and the span WAL are "
-              + "left frozen rather than freed under them",
-                Volatile.Read(ref _heavyPhases), Volatile.Read(ref _activeReaders),
-                _shutdownWaitBudget.TotalSeconds);
+            try
+            {
+                _logger.LogError(
+                    "Shutdown: {Phases} trace heavy phase(s) and {Callers} caller(s) still inside the "
+                  + "engine after {Budget}s — the engine lock, the trace-id index and the span WAL are "
+                  + "left frozen rather than freed under them",
+                    Volatile.Read(ref _heavyPhases), Volatile.Read(ref _activeReaders),
+                    _shutdownWaitBudget.TotalSeconds);
+            }
+            catch (Exception) { /* the line is lost; the engine stays frozen all the same */ }
             return;
         }
 
         FreeAtShutdown();
+    }
+
+    /// <summary>
+    /// The line for a wait of the teardown that could not be set up and was polled for instead (#178): the teardown goes
+    /// on, and without it nothing would say that it went that way. Guarded, as every line on these roads is (#137).
+    /// </summary>
+    private void LogWaitNotSetUp(Exception notSetUp, string what)
+    {
+        try
+        {
+            _logger.LogError(notSetUp, "Trace shutdown could not set up its wait for {What}; it was polled for within the "
+                + "shutdown budget, and the teardown goes on", what);
+        }
+        catch (Exception) { /* the line is lost; the teardown is not */ }
     }
 
     /// <summary>
