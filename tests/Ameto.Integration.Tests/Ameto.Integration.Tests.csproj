@@ -25,6 +25,8 @@
     <Compile Include="..\Shared\TestDataDirectory.cs" Link="Shared\TestDataDirectory.cs" />
     <!-- What a call allocates, read in up to five windows: a collection can move the count by kilobytes. -->
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
+    <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
+    <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
   </ItemGroup>
 
   <ItemGroup>

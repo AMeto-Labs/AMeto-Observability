@@ -218,12 +218,20 @@ public sealed class LateNamingTests : IAsyncLifetime
 
             // The blocks read are the oldest going forward and the newest going back — those, in
             // that order, holding a row the list names (a block that holds none is skipped), as
-            // many as the page needed. Of their rows the list names the ones that match, and those
-            // are what is made: blocks read whole would make every row they hold, the scan
+            // many as the page needed. Of their rows the list names the ones that match, and no
+            // other row is made: blocks read whole would make every row they hold, the scan
             // rejecting the rest and returning the same page.
+            //
+            // Since v8 not even all of those: a block's rows are built one at a time as the page
+            // takes them, so what is made is the page — fifty — and the rows the list names in
+            // the last block opened, past the fiftieth, are never built. (The blocks before v8
+            // built every named row of every block they opened: the sum below, 64 to 93 here.)
             int blocks = (int)(SegmentReader.BlocksDecoded - decoded);
             var read   = (forward ? byBlock : Enumerable.Reverse(byBlock)).Where(block => block.Any(c.Matches)).Take(blocks);
-            Assert.Equal(read.Sum(block => block.Count(c.Matches)), SegmentReader.RowsMaterialised - made);
+            int namedInBlocksRead = read.Sum(block => block.Count(c.Matches));
+            Assert.True(namedInBlocksRead >= page.Count,
+                $"the {blocks} blocks opened name {namedInBlocksRead} rows, fewer than the page of {page.Count} they filled");
+            Assert.Equal(page.Count, SegmentReader.RowsMaterialised - made);
         }
     }
 

@@ -1,25 +1,31 @@
 using System.Buffers;
 using System.Diagnostics;
-using K4os.Compression.LZ4;
 using MessagePack;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;
+using Ameto.Storage.Columnar;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace Ameto.Perf;
 
 /// <summary>
-/// What LZ4-HC buys and what it costs, measured on the path that now does it: the merge.
+/// What the merge's compression level buys and what it costs, measured on the path that does it.
 ///
-/// <para>HC used to be a background sweep that rewrote a cold file in place. It has been dead
-/// since v6 (its version gate refused every segment written after it) and it cannot simply be
-/// pointed at v7, whose index sections are interleaved between block runs. The replacement is
-/// to encode at HC while the merge is writing the file it already rewrites end to end.</para>
+/// <para>A flush writes its pages at <see cref="SegmentWriter.FlushQuality"/>: it runs on the
+/// ingest's clock. A merge rewrites its files end to end in the background, and writes the result
+/// at <see cref="SegmentWriter.MergeQuality"/>. Before v8 the same split was LZ4's fast level
+/// against its HC; a page's streams are zstd, and the levels are zstd's.</para>
 ///
-/// <para>The three questions this answers: how much smaller is a merged file at HC, what does
-/// the extra encode cost against everything else a merge does, and is L09 the right rung.</para>
+/// <para>The three questions this answers: how much smaller is a merged file at the merge level,
+/// what does the extra encode cost against everything else a merge does, and is the level the
+/// right rung of the ladder.</para>
+///
+/// <para>THE LEVEL IS PROVISIONAL. How much it is worth depends on how much of a file its events
+/// are, and today that is a tenth or less
+/// (<see cref="TheBlockPayloadIsAMinorityOfAMergedFile"/>); the index sections are next to be
+/// rebuilt, and the level is decided again on the file that comes out of that.</para>
 /// </summary>
 public sealed class MergeCompressionProbe : IDisposable
 {
@@ -44,24 +50,18 @@ public sealed class MergeCompressionProbe : IDisposable
     }
 
     /// <summary>
-    /// The merge, run over byte-identical sources at both levels: what HC costs the pass that
-    /// now does it, and what it returns.
+    /// The merge, run over byte-identical sources at both levels: what the merge level costs the
+    /// pass that does it, and what it returns.
     ///
-    /// <para>MEASURED, 48 000 trace-carrying prop-dense events, 17.9 MB of uncompressed payload:
-    /// the merged file goes from 20.49 MB to 19.92 MB (-2.8 %) while its BLOCKS go from 4.45 MB
-    /// to 3.88 MB (-12.8 %), for ~18 % more wall clock on the merge. The gap between the two
-    /// percentages is the whole story and <see cref="TheBlockPayloadIsAMinorityOfAMergedFile"/>
-    /// is where it is explained.</para>
-    ///
-    /// <para>The absolute cost is what settles it: at the merge's own throughput (48 MB of
-    /// uncompressed payload a second through a full merge with the index build), the extra encode
-    /// is ~66 ms per 18 MB. The sandbox stand ingests ~370 MB of stored payload a day and this
-    /// branch measures ~3× write amplification, so a day of its compaction spends on the order of
-    /// twenty seconds of ONE core more than it did. That is the number that makes 2.8 % worth
-    /// having; a percentage of a pass would not have been.</para>
+    /// <para>MEASURED, 48 000 trace-carrying prop-dense events, on a machine that was not idle:
+    /// the merged file's EVENTS go from 1.95 MB to 1.85 MB (-5.0 %) and the file from 17.25 MB to
+    /// 17.16 MB (-0.6 %), for about a third more wall clock on the merge. This is the shape the
+    /// level does least for — every event carries four identifiers no two events share, and no
+    /// level packs those — and the gap between the two percentages is
+    /// <see cref="TheBlockPayloadIsAMinorityOfAMergedFile"/>'s subject.</para>
     /// </summary>
     [Fact]
-    public void HcCostsAMinorityOfAMergeAndTheFileKeepsIt()
+    public void TheMergeLevelCostsAMinorityOfAMergeAndTheFileKeepsIt()
     {
         const double MB = 1048576.0;
 
@@ -69,231 +69,198 @@ public sealed class MergeCompressionProbe : IDisposable
 
         // Warm: JIT, ArrayPool growth and the page cache for the sources.
         Merge(paths, "warm-fast", SegmentCompression.Fast);
-        Merge(paths, "warm-hc",   SegmentCompression.High);
+        Merge(paths, "warm-high", SegmentCompression.High);
 
         var fast = Best(paths, "fast", SegmentCompression.Fast);
-        var hc   = Best(paths, "hc",   SegmentCompression.High);
+        var high = Best(paths, "high", SegmentCompression.High);
         long fastBlocks = Breakdown(paths, "e2e-fast", SegmentCompression.Fast, GroupBudget).Blocks;
-        long hcBlocks   = Breakdown(paths, "e2e-hc",   SegmentCompression.High, GroupBudget).Blocks;
+        long highBlocks = Breakdown(paths, "e2e-high", SegmentCompression.High, GroupBudget).Blocks;
 
-        double payloadShrink = 1 - hcBlocks / (double)fastBlocks;
-        double fileShrink    = 1 - hc.Bytes / (double)fast.Bytes;
-        double slower        = hc.Millis / fast.Millis;
+        double payloadShrink = 1 - highBlocks / (double)fastBlocks;
+        double fileShrink    = 1 - high.Bytes / (double)fast.Bytes;
+        double slower        = high.Millis / fast.Millis;
 
-        _out.WriteLine($"  events merged   : {fast.Events:N0}");
-        _out.WriteLine($"  fast (L00)      : file {fast.Bytes / MB,6:F2} MB  blocks {fastBlocks / MB,5:F2} MB  merge {fast.Millis,6:F0} ms");
-        _out.WriteLine($"  HC   (L06)      : file {hc.Bytes / MB,6:F2} MB  blocks {hcBlocks / MB,5:F2} MB  merge {hc.Millis,6:F0} ms");
-        _out.WriteLine($"  HC shrinks the payload {payloadShrink * 100:F1}%, the file {fileShrink * 100:F1}%, " +
+        _out.WriteLine($"  events merged     : {fast.Events:N0}");
+        _out.WriteLine($"  flush level (z{SegmentWriter.FlushQuality,2}) : file {fast.Bytes / MB,6:F2} MB  events {fastBlocks / MB,5:F2} MB  merge {fast.Millis,6:F0} ms");
+        _out.WriteLine($"  merge level (z{SegmentWriter.MergeQuality,2}) : file {high.Bytes / MB,6:F2} MB  events {highBlocks / MB,5:F2} MB  merge {high.Millis,6:F0} ms");
+        _out.WriteLine($"  the merge level shrinks the events {payloadShrink * 100:F1}%, the file {fileShrink * 100:F1}%, " +
                        $"for {(slower - 1) * 100:F0}% more merge time");
 
-        // Same content on both sides — only the encoder changed.
-        Assert.Equal(fast.Events, hc.Events);
-        Assert.True(hc.Bytes < fast.Bytes, "HC produced a bigger file than the fast level");
+        // Same content on both sides — only the level changed.
+        Assert.Equal(fast.Events, high.Events);
+        Assert.True(high.Bytes < fast.Bytes, "the merge level produced a bigger file than the flush level");
 
-        // The guard is on the PAYLOAD, because that is the quantity the codec controls. Set well
-        // below the measured 12.8 % so a codec upgrade does not fail the build, and far above 0
-        // so a silent revert to the fast level does.
-        Assert.True(payloadShrink > 0.08,
-            $"HC saved only {payloadShrink * 100:F1}% of the payload — the merge is not writing HC");
+        // The guard is on the EVENTS, because that is the quantity the level controls. Set well
+        // below the measured 5.0 % so another build of zstd does not fail this, and far enough
+        // above 0 that a merge silently writing at the flush level does.
+        Assert.True(payloadShrink > 0.02,
+            $"the merge level saved only {payloadShrink * 100:F1}% of the events — the merge is not writing at it");
 
         // Wall clock on a shared machine, so the bound is loose on purpose: it catches the SHAPE
         // of the answer (the encode is a minority of a merge, not a multiple of it) — the rung
-        // choice itself is guarded by the ladder test, on bytes rather than on time.
+        // itself is guarded by the ladder test, on bytes rather than on time.
         Assert.True(slower < 2.0,
-            $"HC merge took {slower:F2}x the fast merge — the encode is no longer a minority of the pass");
+            $"a merge at the merge level took {slower:F2}x one at the flush level — the encode is no longer a minority of the pass");
     }
 
     /// <summary>
-    /// Which HC rung, measured on the exact block payloads the writer emits — block-level, so the
-    /// codec is isolated from the merge's other work.
+    /// Which rung, measured on the pages themselves: the same events written as pages at every
+    /// level, with nothing else of a merge in the way — no index build, no file.
     ///
-    /// <para>MEASURED (uncompressed → compressed, encode rate over uncompressed bytes):</para>
+    /// <para>MEASURED (48 000 events in pages of the production size; the write is timed around
+    /// the page builder alone, per event, on a machine that was not idle):</para>
     /// <code>
-    ///                 id-dense 17.9 MB          text-dense 24.3 MB
-    ///   L00_FAST      4.45 MB        1818 MB/s  3.64 MB        1192 MB/s
-    ///   L03_HC        3.98 MB -10.6%  323 MB/s  2.78 MB -23.6%  360 MB/s
-    ///   L06_HC        3.88 MB -12.7%  235 MB/s  2.67 MB -26.5%  208 MB/s
-    ///   L09_HC        3.88 MB -12.8%  135 MB/s  2.66 MB -26.7%  142 MB/s
-    ///   L12_MAX       3.87 MB -13.1%   29 MB/s  2.65 MB -27.1%   31 MB/s
+    ///              id-dense                     text-dense
+    ///   level  1   1989 KB           2.9 µs     1101 KB           1.8 µs
+    ///   level  3   1972 KB  -0.8 %   3.2        1168 KB  +6.1 %   2.4
+    ///   level  6   2005 KB  +0.8 %   3.2        1055 KB  -4.2 %   4.4
+    ///   level  9   1995 KB  +0.3 %   3.4         960 KB -12.7 %   4.9
+    ///   level 12   1992 KB  +0.2 %   4.5         926 KB -15.8 %   6.7
+    ///   level 15   1886 KB  -5.1 %   9.0         906 KB -17.7 %   9.0
+    ///   level 19   1885 KB  -5.2 %  14.1         850 KB -22.8 %   164
     /// </code>
     ///
-    /// <para>L06 is the rung because L09 buys 0.1-0.2 points more for 1.6× the CPU and L12 buys
-    /// 0.4 for 7×. Decode is measured too and is not neutral in the usual direction: HC emits
-    /// fewer, longer matches, so its blocks read back FASTER (6.5 → 8.2 GB/s id-dense,
-    /// 6.5 → 8.6 GB/s text-dense). The query path never pays for the write-side choice.</para>
+    /// <para>Level 15 is the rung because on events made of identifiers no level below it gives
+    /// anything at all, and on events made of text it is where the ladder flattens: level 19 buys
+    /// that shape a further 6 % of its events — which are 3 % of its file — for eighteen times
+    /// the write. Reading is measured too and does not pay for the choice: the pages written at
+    /// 15 are read as fast as the pages written at 1, or faster.</para>
     /// </summary>
     [Theory]
     [InlineData(Shape.IdDense)]
     [InlineData(Shape.TextDense)]
-    public void TheLevelLadderStopsAtL06(Shape shape)
+    public void TheLevelLadderStopsAtTheMergeLevel(Shape shape)
     {
-        var blocks = BlockPayloads(eventsPerSource: 6_000, shape);
-        long raw = 0;
-        foreach (var b in blocks) raw += b.Length;
+        var paths = BuildSources(eventsPerSource: 6_000, shape);
 
-        _out.WriteLine($"  {blocks.Count} blocks, {raw / 1048576.0:F2} MB uncompressed");
-        _out.WriteLine("  level    | compressed |  ratio | vs L00 |   encode MB/s");
-        _out.WriteLine("  ---------+------------+--------+--------+--------------");
+        _out.WriteLine($"  {shape}");
+        _out.WriteLine("  level |    pages | vs flush | write µs/event");
+        _out.WriteLine("  ------+----------+----------+---------------");
 
-        var ladder = new (string Name, LZ4Level Level)[]
+        int[] ladder = [1, 3, 6, 9, 12, 15, 19];
+        Assert.Contains(SegmentWriter.FlushQuality, ladder);
+        Assert.Contains(SegmentWriter.MergeQuality, ladder);
+
+        WritePages(paths, SegmentWriter.FlushQuality, keep: false);   // warm: JIT, pools, the sources' pages
+
+        var rungs = new Dictionary<int, Rung>();
+        foreach (int quality in ladder)
         {
-            ("L00_FAST", LZ4Level.L00_FAST),
-            ("L03_HC",   LZ4Level.L03_HC),
-            ("L06_HC",   LZ4Level.L06_HC),
-            ("L09_HC",   LZ4Level.L09_HC),
-            ("L12_MAX",  LZ4Level.L12_MAX),
-        };
-
-        long fastBytes = 0;
-        var results = new List<(string Name, long Bytes, double MbPerSec)>();
-        foreach (var (name, level) in ladder)
-        {
-            // Three passes, fastest wins: one rung must not pay for the JIT the next one uses.
-            var r = EncodeAll(blocks, level);
-            for (int i = 0; i < 2; i++)
-            {
-                var again = EncodeAll(blocks, level);
-                Assert.Equal(r.Bytes, again.Bytes);
-                if (again.Millis < r.Millis) r = again;
-            }
-            if (name == "L00_FAST") fastBytes = r.Bytes;
-            results.Add((name, r.Bytes, raw / 1048576.0 / (r.Millis / 1000.0)));
-            _out.WriteLine($"  {name,-8} | {r.Bytes / 1048576.0,7:F2} MB | {raw / (double)r.Bytes,5:F2}x | " +
-                           $"{100 - r.Bytes * 100.0 / fastBytes,5:F1}% | {raw / 1048576.0 / (r.Millis / 1000.0),9:F0}");
+            // Two passes, the faster wins: one rung must not pay for what the machine did meanwhile.
+            var rung  = WritePages(paths, quality, keep: true);
+            var again = WritePages(paths, quality, keep: false);
+            Assert.Equal(rung.Bytes, again.Bytes);
+            if (again.WriteMicros < rung.WriteMicros) rung = rung with { WriteMicros = again.WriteMicros };
+            rungs[quality] = rung;
         }
 
-        // Decode is the query path, and it is not neutral: HC emits fewer, longer matches, so a
-        // block it produced reads back at least as fast as a fast-level one. Whatever the size
-        // argument decides, the read side never pays for it.
-        foreach (var (name, level) in new[] { ladder[0], ladder[2] })
-        {
-            var (bytes, millis) = DecodeAll(blocks, level);
-            _out.WriteLine($"  decode {name,-8}: {raw / 1048576.0 / (millis / 1000.0),6:F0} MB/s ({bytes / 1048576.0:F2} MB compressed)");
-        }
+        long flush = rungs[SegmentWriter.FlushQuality].Bytes;
+        foreach (int quality in ladder)
+            _out.WriteLine($"  {quality,5} | {rungs[quality].Bytes / 1024.0,5:F0} KB | {100 - rungs[quality].Bytes * 100.0 / flush,7:F1}% | {rungs[quality].WriteMicros,14:F2}");
 
-        long l06 = results.Single(static r => r.Name == "L06_HC").Bytes;
-        long l09 = results.Single(static r => r.Name == "L09_HC").Bytes;
-        long l12 = results.Single(static r => r.Name == "L12_MAX").Bytes;
+        // Reading is the query's side, and the level a page was written at is not its business:
+        // whatever the size argument decides, a read must not pay for it.
+        foreach (int quality in (int[])[SegmentWriter.FlushQuality, SegmentWriter.MergeQuality])
+            _out.WriteLine($"  read every row of the level {quality,2} pages: {ReadPages(rungs[quality].Pages):F2} µs/event");
 
-        Assert.True(l06 < fastBytes * 0.92, "HC did not beat the fast level by enough to bother");
+        long merge = rungs[SegmentWriter.MergeQuality].Bytes;
+        long top   = rungs[19].Bytes;
 
-        // The rung choice, as a property rather than as a timing: the two levels ABOVE the one
-        // the writer uses have nothing left to give. If a codec change ever makes L09 materially
-        // smaller than L06, this fails and the constant deserves another look — which is the only
-        // reason the ladder is a test and not a paragraph.
-        Assert.True(l09 > l06 * 0.99,
-            $"L09 is {(1 - l09 / (double)l06) * 100:F1}% smaller than L06 — revisit the rung");
-        Assert.True(l12 > l06 * 0.98,
-            $"L12 is {(1 - l12 / (double)l06) * 100:F1}% smaller than L06 — revisit the rung");
+        Assert.True(merge < flush * 0.98,
+            $"the merge level is {(1 - merge / (double)flush) * 100:F1}% smaller than the flush level — not enough to write a merge slower for");
+
+        // The rung, as a property rather than as a timing: the top of the ladder has little left
+        // to give — a twentieth of the events measured, at up to eighteen times the write. If
+        // another build of zstd, or another layout of a page, ever makes it a tenth, this fails
+        // and the constant deserves another look — which is the only reason the ladder is a test
+        // and not a paragraph.
+        Assert.True(top > merge * 0.90,
+            $"level 19 is {(1 - top / (double)merge) * 100:F1}% smaller than level {SegmentWriter.MergeQuality} — revisit the rung");
     }
 
     /// <summary>
-    /// PACKAGE-UPGRADE CANARY. What <see cref="LZ4Codec.Encode"/> costs a block BEFORE it looks
-    /// at the block — i.e. the compression context it builds and throws away on every call.
+    /// RUNTIME-UPGRADE CANARY. What packing one stream costs before it looks at the stream.
     ///
-    /// <para>Everything below describes the INTERNALS OF A DEPENDENCY, so it is true of
-    /// K4os.Compression.LZ4 1.3.8 and of nothing else by right. That is the point of keeping it
-    /// as a test: the assertion is on the behaviour that would hurt if a version bump changed it
-    /// — that the codec allocates no managed memory per call — and it fails on the upgrade that
-    /// breaks it rather than on the next time someone profiles a merge.</para>
-    ///
-    /// <para>READ OUT OF K4os.Compression.LZ4 1.3.8's IL, not guessed. <c>LZ4Codec.Encode</c>
-    /// dispatches to <c>LLxx.LZ4_compress_fast</c> or <c>LLxx.LZ4_compress_HC</c>:</para>
-    /// <list type="bullet">
-    /// <item>FAST — <c>LL64.LZ4_compress_fast</c> is 15 bytes of IL and allocates NOTHING. Its
-    /// <c>LZ4_stream_t</c> (16 424 B: a 4096-entry hash table) is a LOCAL, so it is the method's
-    /// own stack frame, zeroed by <c>.locals init</c> and again by <c>LZ4_initStream</c>.</item>
-    /// <item>HC — <c>LL64.LZ4_compress_HC</c> calls <c>PinnedMemory.Alloc</c> /
-    /// <c>PinnedMemory.Free</c> around <c>LZ4_compress_HC_extStateHC</c> for an
-    /// <c>LZ4_streamHC_t</c> of 262 192 B (a 32 k hash table plus a 64 k chain table). That is
-    /// NOT a fresh allocation per call: 262 192 &lt; <c>PinnedMemory.MaxPooledSize</c>
-    /// (1 048 576), so it is rented from an <c>ArrayPool</c>-backed pinned buffer pool and
-    /// returned — measured at 0 managed bytes per call. What is paid every call is the ZEROING:
-    /// <c>LZ4_initStreamHC</c> memsets all 262 KB.</item>
-    /// </list>
-    ///
-    /// <para>NOT FIXABLE FROM OUTSIDE THE PACKAGE, and not worth fixing anyway. The reusable
-    /// entry point (<c>LZ4_compress_HC_extStateHC</c>, which takes the caller's state) is on the
-    /// internal <c>Engine.LL64</c>. The public encoders do not help: <c>LZ4BlockEncoder</c>, the
-    /// block-INDEPENDENT one, is 17 bytes of IL that call straight back into
-    /// <c>LZ4Codec.Encode</c>; the ones that do hold a context across blocks
-    /// (<c>LZ4FastChainEncoder</c>, <c>LZ4HighChainEncoder</c>, <c>Pubternal.CompressFast</c>)
-    /// use the <c>_continue</c> family, whose output references the PREVIOUS block. A segment's
-    /// blocks are decoded individually and out of order — the block index seeks straight to one
-    /// — so chained output would not be the same format, and the whole point of the block frame
-    /// is that it is self-contained.</para>
-    ///
-    /// <para>MEASURED here, per call and against a real block of this probe's own payload:
-    /// ~2 µs at L00 (4.5 % of a 62 KB block) and ~16 µs at L06_HC (1.3 % of the same block,
-    /// because HC spends 1.2 ms on it). Both allocate 0 managed bytes. In the quantities that
-    /// matter: the FLUSH path is L00 over ~1000 blocks a 64 MB tier ⇒ ~2 ms per flush, against
-    /// a flush whose index build alone is ~1.3 s; the MERGE path is L06 over 288 blocks in
-    /// <see cref="HcCostsAMinorityOfAMergeAndTheFileKeepsIt"/> ⇒ ~5 ms of a 1452 ms merge, 0.3 %.
-    /// The recon that raised this estimated ~10 % of HC time; measured, it is a fraction of
-    /// that, and there is no supported way to remove it in any case.</para>
+    /// <para>A page is some tens of streams, each packed by itself (a read opens the columns it
+    /// needs and no others), so the encoder is entered tens of times a page where LZ4 was entered
+    /// once a block. <c>ZstdCodec</c> keeps ONE <c>ZstandardEncoder</c> for a writer's life and
+    /// resets it between streams. That is true of the runtime's encoder as it is today and of
+    /// nothing else by right, which is the point of keeping it as a test: the assertion is on the
+    /// behaviour that would hurt if a runtime changed it — that a stream is packed without
+    /// allocating managed memory — and it fails on the upgrade that breaks it, not on the next
+    /// time someone profiles a merge.</para>
     /// </summary>
     [Fact]
-    public void TheCodecRebuildsItsContextPerBlock_AndThatIsAffordable()
+    public void PackingAStreamAllocatesNothing_AndWhatEachCallCostsIsAffordable()
     {
-        var outBuf = new byte[LZ4Codec.MaximumOutputSize(256 * 1024)];
-
         // A 64-byte input, so the compression itself is nothing and what remains is the call's
-        // fixed cost: obtaining the context and zeroing it.
+        // fixed cost: resetting the context for a new frame.
         var tiny = new byte[64];
-        new Random(1).NextBytes(tiny);
+        for (int i = 0; i < tiny.Length; i++) tiny[i] = (byte)(i % 7);
 
-        _out.WriteLine("  fixed per-call cost (64-byte input) and its share of one of the writer's blocks");
-        var blocks = BlockPayloads(eventsPerSource: 2_000, Shape.IdDense);
-        byte[] block = blocks[blocks.Count / 2];
-
-        foreach (var (name, level) in new[] { ("L00_FAST", LZ4Level.L00_FAST), ("L06_HC", LZ4Level.L06_HC) })
+        // And a stream of the size and kind a page holds: 64 KB of this probe's own properties.
+        var stream = new byte[64 * 1024];
+        int filled = 0;
+        using (var source = MergingSegmentEventSource.Open(BuildSources(eventsPerSource: 2_000)))
         {
-            for (int i = 0; i < 2_000; i++) LZ4Codec.Encode(tiny, 0, tiny.Length, outBuf, 0, outBuf.Length, level);
+            while (filled < stream.Length && source.TryReadNext(out var ev))
+            {
+                int n = Math.Min(ev.Properties.Length, stream.Length - filled);
+                ev.Properties[..n].CopyTo(stream.AsSpan(filled));
+                filled += n;
+            }
+        }
+        Assert.Equal(stream.Length, filled);
+
+        _out.WriteLine("  fixed cost of a call (64-byte input) and its share of packing a 64 KB stream");
+        using var dst = new PooledBytes(1 << 20);
+
+        foreach (int quality in (int[])[SegmentWriter.FlushQuality, SegmentWriter.MergeQuality])
+        {
+            using var codec = new ZstdCodec(quality);
+            for (int i = 0; i < 2_000; i++) { dst.Clear(); codec.Store(tiny, dst); }
 
             const int N = 20_000;
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             var sw = Stopwatch.StartNew();
-            for (int i = 0; i < N; i++) LZ4Codec.Encode(tiny, 0, tiny.Length, outBuf, 0, outBuf.Length, level);
+            for (int i = 0; i < N; i++) { dst.Clear(); codec.Store(tiny, dst); }
             sw.Stop();
-            double fixedNs = sw.Elapsed.TotalMilliseconds * 1e6 / N;
+            double fixedNs      = sw.Elapsed.TotalMilliseconds * 1e6 / N;
             double allocPerCall = (GC.GetAllocatedBytesForCurrentThread() - allocBefore) / (double)N;
 
-            int reps = level == LZ4Level.L00_FAST ? 2_000 : 300;
-            for (int i = 0; i < 20; i++) LZ4Codec.Encode(block, 0, block.Length, outBuf, 0, outBuf.Length, level);
+            int reps = quality == SegmentWriter.FlushQuality ? 2_000 : 200;
+            for (int i = 0; i < 20; i++) { dst.Clear(); codec.Store(stream, dst); }
+            int packed = dst.Length;
             sw.Restart();
-            for (int i = 0; i < reps; i++) LZ4Codec.Encode(block, 0, block.Length, outBuf, 0, outBuf.Length, level);
+            for (int i = 0; i < reps; i++) { dst.Clear(); codec.Store(stream, dst); }
             sw.Stop();
-            double blockNs = sw.Elapsed.TotalMilliseconds * 1e6 / reps;
+            double streamNs = sw.Elapsed.TotalMilliseconds * 1e6 / reps;
 
-            _out.WriteLine($"    {name,-8} fixed {fixedNs / 1000.0,7:F1} µs   block ({block.Length / 1024} KB) "
-                         + $"{blockNs / 1000.0,8:F1} µs   ⇒ {100 * fixedNs / blockNs,5:F1} % of a block   "
-                         + $"managed {allocPerCall:F0} B/call");
+            _out.WriteLine($"    level {quality,2}: fixed {fixedNs / 1000.0,7:F1} µs   a 64 KB stream ({packed / 1024.0:F1} KB packed) "
+                         + $"{streamNs / 1000.0,8:F1} µs   ⇒ {100 * fixedNs / streamNs,5:F1} % of it   managed {allocPerCall:F0} B/call");
 
-            // The context is pooled, not allocated. A regression here (a K4os upgrade that stops
-            // pooling, or a level whose context outgrows MaxPooledSize) turns every block into a
-            // quarter-megabyte of native allocation, which is the thing worth noticing.
+            // Averaged over twenty thousand calls, so a collection's own few kilobytes do not
+            // show: anything the encoder allocated per call would be tens of bytes at the least.
             Assert.True(allocPerCall < 1.0,
-                $"{name} allocates {allocPerCall:F0} managed B per Encode call — the codec context is no longer pooled");
+                $"level {quality} allocates {allocPerCall:F0} managed B per stream — the encoder is no longer reused as it stands");
         }
     }
 
     /// <summary>
-    /// Where a merged file's bytes actually are — and therefore why a 13-27 % smaller payload is
-    /// a 2.5-2.8 % smaller file. HC compresses BLOCKS; the inverted, trigram and bloom sections
-    /// go to disk exactly as the index builder serialised them, and they are the majority of a
-    /// v7 segment.
+    /// Where a merged file's bytes actually are — and therefore why events a twentieth to a sixth
+    /// smaller are a file half a percent smaller. The level packs the PAGES; the inverted, trigram
+    /// and bloom sections go to disk exactly as the index builder serialised them, and they are
+    /// nearly all of a segment.
     ///
     /// <para>MEASURED, 48 000 events, one index group:</para>
     /// <code>
-    ///   IdDense    20.49 MB  blocks 21.7 %  inverted 31.4 %  trigram 29.0 %  bloom 17.9 %
-    ///   TextDense  39.55 MB  blocks  9.2 %  inverted 42.9 %  trigram 38.6 %  bloom  9.3 %
+    ///   IdDense    18.23 MB  events 10.7 %  inverted 35.2 %  trigram 34.0 %  bloom 20.1 %
+    ///   TextDense  37.26 MB  events  2.9 %  inverted 46.0 %  trigram 41.2 %  bloom  9.8 %
     /// </code>
-    ///
-    /// <para>This is the correction to the retired sweep's own advertised "~20-30 % smaller":
-    /// that was always the BLOCK payload, and the block payload was never most of the file. It
-    /// also names where the bytes would have to be attacked next — the index sections are not
-    /// compressed at all, and they are 78-90 % of the file. That is a reader change (offsets
-    /// inside a section are seeked, not streamed) and is deliberately not attempted here.</para>
+    /// <para>With LZ4 blocks the events were 21.7 % and 9.2 % of the same two files: the pages
+    /// halved and quartered them, and the sections did not move. That names where the bytes are
+    /// to be attacked next — the index sections are not compressed at all, and they are 89-97 %
+    /// of the file.</para>
     /// </summary>
     [Fact]
     public void TheBlockPayloadIsAMinorityOfAMergedFile()
@@ -314,16 +281,18 @@ public sealed class MergeCompressionProbe : IDisposable
                 $"trigram {b.Trigram / MB,6:F2} MB ({b.Trigram * 100.0 / b.Total,4:F1}%) | " +
                 $"bloom {b.Bloom / MB,5:F2} MB ({b.Bloom * 100.0 / b.Total,4:F1}%)");
             _out.WriteLine(
-                $"    HC: blocks {h.Blocks / MB,6:F2} MB (-{(1 - h.Blocks / (double)b.Blocks) * 100:F1}% of the payload) " +
+                $"    merge level: blocks {h.Blocks / MB,6:F2} MB (-{(1 - h.Blocks / (double)b.Blocks) * 100:F1}% of the payload) " +
                 $"=> file {h.Total / MB:F2} MB (-{(1 - h.Total / (double)b.Total) * 100:F1}% of the file)");
 
-            // The claim that decides how much to invest in the block codec, asserted rather than
-            // printed: whatever the event shape, most of a merged file is index. Set at half the
-            // file against a measured 9-22 %, so it only fires if the balance genuinely inverts.
+            // The claim that decides how much the level is worth, asserted rather than printed:
+            // whatever the event shape, most of a merged file is index. Set at half the file
+            // against a measured 3-11 %, so it only fires when the balance genuinely inverts —
+            // which is what rebuilding the index sections is for, and the day the merge level is
+            // to be decided again.
             Assert.True(b.Blocks * 2 < b.Total,
                 $"{shape}: blocks are {b.Blocks * 100.0 / b.Total:F1}% of the file — the payload is now the majority " +
-                "and the block codec is worth more attention than this branch gave it");
-            Assert.True(h.Blocks < b.Blocks, $"{shape}: HC did not shrink the payload");
+                "and the merge level is worth deciding again");
+            Assert.True(h.Blocks < b.Blocks, $"{shape}: the merge level did not shrink the payload");
         }
     }
 
@@ -400,85 +369,78 @@ public sealed class MergeCompressionProbe : IDisposable
         return new Result((int)info.EventCount, info.CompressedBytes, sw.Elapsed.TotalMilliseconds);
     }
 
-    private static (long Bytes, double Millis) EncodeAll(List<byte[]> blocks, LZ4Level level)
+    /// <summary>One rung: the pages' bytes, what writing them cost, and the pages when asked to keep them.</summary>
+    private readonly record struct Rung(long Bytes, double WriteMicros, List<byte[]> Pages);
+
+    /// <summary>
+    /// The sources' events, in the order a merge reads them, written as pages of the production
+    /// size at <paramref name="quality"/>. Timed around the builder alone: reading the sources is
+    /// the same at every rung and is not what a level costs.
+    /// </summary>
+    private static Rung WritePages(List<string> paths, int quality, bool keep)
     {
-        long total = 0;
-        byte[] buf = ArrayPool<byte>.Shared.Rent(LZ4Codec.MaximumOutputSize(1 << 17));
-        try
-        {
-            // One untimed pass so the timed one measures the codec, not the first-touch faults.
-            foreach (var b in blocks) LZ4Codec.Encode(b, 0, b.Length, buf, 0, buf.Length, level);
+        using var builder = new PageBuilder(PageBuilder.DefaultMaxRows, PageBuilder.DefaultMaxBytes, quality);
+        using var output  = new PooledBytes(1 << 20);
+        var  pages = new List<byte[]>();
+        long bytes = 0, ticks = 0;
+        int  events = 0;
 
-            var sw = Stopwatch.StartNew();
-            foreach (var b in blocks) total += LZ4Codec.Encode(b, 0, b.Length, buf, 0, buf.Length, level);
-            sw.Stop();
-            return (total, sw.Elapsed.TotalMilliseconds);
-        }
-        finally { ArrayPool<byte>.Shared.Return(buf); }
-    }
-
-    /// <summary>Compresses every block at <paramref name="level"/>, then times decoding them all.</summary>
-    private static (long Bytes, double Millis) DecodeAll(List<byte[]> blocks, LZ4Level level)
-    {
-        var comp = new List<byte[]>(blocks.Count);
-        long total = 0;
-        foreach (var b in blocks)
-        {
-            var buf = new byte[LZ4Codec.MaximumOutputSize(b.Length)];
-            int n = LZ4Codec.Encode(b, 0, b.Length, buf, 0, buf.Length, level);
-            comp.Add(buf[..n]);
-            total += n;
-        }
-
-        byte[] outBuf = ArrayPool<byte>.Shared.Rent(1 << 18);
-        try
-        {
-            double best = double.MaxValue;
-            for (int pass = 0; pass < 4; pass++)
-            {
-                var sw = Stopwatch.StartNew();
-                for (int i = 0; i < comp.Count; i++)
-                    LZ4Codec.Decode(comp[i], 0, comp[i].Length, outBuf, 0, blocks[i].Length);
-                sw.Stop();
-                if (pass > 0) best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
-            }
-            return (total, best);
-        }
-        finally { ArrayPool<byte>.Shared.Return(outBuf); }
-    }
-
-    /// <summary>The blocks a merged segment actually contains, pulled back out of one.</summary>
-    private List<byte[]> BlockPayloads(int eventsPerSource, Shape shape)
-    {
-        var paths  = BuildSources(eventsPerSource, shape);
-        string p   = Path.Combine(_dir, $"ladder-{shape}.seg");
         using (var source = MergingSegmentEventSource.Open(paths))
-        using (var writer = new SegmentWriter(p, GroupBudget))
         {
-            writer.WriteEvents(source, static (count, termsPerEvent) => new SegmentIndexBuilder(count, 5, termsPerEvent), CancellationToken.None);
-            writer.Finalise(new NodeId(0), new SegmentId(2UL));
+            while (source.TryReadNext(out var ev))
+            {
+                long t = Stopwatch.GetTimestamp();
+                builder.Add(ev);
+                ticks += Stopwatch.GetTimestamp() - t;
+                events++;
+                if (builder.IsFull) Emit();
+            }
         }
+        if (builder.RowCount > 0) Emit();
+        return new Rung(bytes, Stopwatch.GetElapsedTime(0, ticks).TotalMicroseconds / events, pages);
 
-        var blocks = new List<byte[]>();
-        using var fs = new FileStream(p, FileMode.Open, FileAccess.Read);
-        using var br = new BinaryReader(fs);
-        fs.Seek(-44, SeekOrigin.End);
-        br.ReadInt64(); br.ReadInt64(); br.ReadInt64();
-        long blockIdxOff = br.ReadInt64();
-        fs.Seek(blockIdxOff, SeekOrigin.Begin);
-        uint count = br.ReadUInt32();
-        var offsets = new long[count];
-        for (uint i = 0; i < count; i++) { offsets[i] = br.ReadInt64(); br.ReadInt64(); br.ReadUInt32(); }
-        foreach (long off in offsets)
+        void Emit()
         {
-            fs.Seek(off, SeekOrigin.Begin);
-            int uncomp = (int)br.ReadUInt32();
-            int comp   = (int)br.ReadUInt32();
-            var raw    = new byte[uncomp];
-            Assert.Equal(uncomp, LZ4Codec.Decode(br.ReadBytes(comp), 0, comp, raw, 0, uncomp));
-            blocks.Add(raw);
+            output.Clear();
+            long t = Stopwatch.GetTimestamp();
+            int length = builder.WriteTo(output);
+            ticks += Stopwatch.GetTimestamp() - t;
+            bytes += length;
+            if (keep) pages.Add(output.Written[..length].ToArray());
         }
-        return blocks;
+    }
+
+    /// <summary>Opens every page and takes every column of every row; the fastest of three passes, per event.</summary>
+    private static double ReadPages(List<byte[]> pages)
+    {
+        using var reader  = new PageReader();
+        using var scratch = new PooledBytes(1 << 16);
+        double best = double.MaxValue;
+        long   sink = 0;
+        for (int pass = 0; pass < 3; pass++)
+        {
+            long rows = 0;
+            long t    = Stopwatch.GetTimestamp();
+            foreach (byte[] page in pages)
+            {
+                reader.Open(page);
+                int n = reader.RowCount;
+                for (int i = 0; i < n; i++)
+                {
+                    reader.TryGetTraceId(i, out ulong hi, out ulong lo);
+                    sink += reader.Timestamps[i] + reader.Ids[i] + reader.Levels[i] + (long)(hi ^ lo ^ reader.SpanId(i))
+                          + reader.Template(i).Length + reader.Service(i).Length + reader.ExceptionPayload(i).Length;
+                    scratch.Clear();
+                    reader.WriteProperties(i, scratch);
+                    sink += scratch.Length;
+                }
+                rows += n;
+                reader.Close();
+            }
+            best = Math.Min(best, Stopwatch.GetElapsedTime(t).TotalMicroseconds / rows);
+        }
+        GC.KeepAlive(sink);
+        return best;
     }
 
     /// <summary>
@@ -519,8 +481,8 @@ public sealed class MergeCompressionProbe : IDisposable
     /// Prop-dense events of the shape a payments service actually emits: eight properties, an
     /// id-heavy mix of high-entropy tokens (GUID-ish request ids, wallet ids) and repeated
     /// low-entropy ones (routes, regions, status codes), traces on every row and an exception on
-    /// one in twenty. The mix is what decides HC's ratio: pure repetition flatters it, pure
-    /// entropy defeats it.
+    /// one in twenty. The mix is what decides what a level is worth: pure repetition flatters it,
+    /// pure entropy defeats it.
     /// </summary>
     private static string WriteSource(string dir, int sourceIndex, int events, Shape shape)
     {
@@ -580,8 +542,8 @@ public sealed class MergeCompressionProbe : IDisposable
     }
 
     /// <summary>
-    /// A service that logs request bodies: field names repeat across every event (what LZ4 lives
-    /// on), values vary, and none of it is a high-cardinality index term.
+    /// A service that logs request bodies: field names repeat across every event (what a
+    /// compressor lives on), values vary, and none of it is a high-cardinality index term.
     /// </summary>
     private static string WriteTextDenseSource(string dir, int sourceIndex, int events)
     {

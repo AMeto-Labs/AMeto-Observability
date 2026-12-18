@@ -1022,8 +1022,9 @@ agree; a hand-made push need not, and this is the one place that shows.
 `413` is worth setting deliberately rather than leaving to the framework, whose own default is
 30 MB. What a peer pushes is a hot-tier **level segment** — replication is triggered by a flush
 publishing and by nothing else, so merged segments are not offered to peers — and one flush
-starts from a 64 MB budget (`Ameto:HotTier:MaxSizeBytes`, configurable upward) with LZ4 the only
-thing between that and the wire, so 30 MB is cleared without anything unusual happening. The
+starts from a 64 MB budget (`Ameto:HotTier:MaxSizeBytes`, configurable upward) with the segment's
+own compression the only thing between that and the wire, so 30 MB can be cleared without anything
+unusual happening. The
 default ceiling of 512 MB is the merge target measured before compression: larger than anything
 this system builds, so a legitimate body is never what it refuses. The receiver raises the limit
 for this endpoint alone, and only after the secret matches.

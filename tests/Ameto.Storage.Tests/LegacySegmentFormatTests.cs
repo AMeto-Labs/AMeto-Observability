@@ -16,11 +16,15 @@ namespace Ameto.Storage.Tests;
 /// reader still accepts v4-v6" is not a nicety here — it is the only thing between a deploy
 /// and a wiped data directory.
 ///
-/// <para>These tests build v4, v5 and v6 files byte by byte, in the exact on-disk shape those
-/// writers produced (the block payload has been unchanged since v4; what differs is the
-/// block-index stride and what its second slot means), and drive the CURRENT reader, merge and
-/// writer over them. A round trip through the current <see cref="SegmentWriter"/> would prove
-/// nothing — it can only emit v7.</para>
+/// <para>These tests build v4, v5, v6 and v7 files byte by byte, in the exact on-disk shape those
+/// writers produced (the block payload was unchanged from v4 to v7; what differs is the
+/// block-index stride, what its second slot means, and in v7 the group directory that footer
+/// slot 0 names), and drive the CURRENT reader, merge and writer over them. A round trip through
+/// the current <see cref="SegmentWriter"/> would prove nothing — it can only emit v8.</para>
+///
+/// <para>v7 joined them when v8 made a block a columnar page: the LZ4 block of nine columns is
+/// now a format only old files have, and the reader keeps a branch for it that no file of this
+/// build's writer ever takes.</para>
 /// </summary>
 public sealed class LegacySegmentFormatTests : IDisposable
 {
@@ -39,6 +43,7 @@ public sealed class LegacySegmentFormatTests : IDisposable
     [InlineData((ushort)4)]
     [InlineData((ushort)5)]
     [InlineData((ushort)6)]
+    [InlineData((ushort)7)]
     public void ALegacySegmentOpensAndReturnsEveryEventUnchanged(ushort version)
     {
         var rows = BuildRows(idBase: 1000, tsStep: TimeSpan.TicksPerSecond);
@@ -74,13 +79,15 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// A pre-v7 file must present as ONE implicit group whose section offsets are the footer's
     /// — that synthetic entry is the only thing that lets the group-shaped prefilter read an
     /// old file at all, and a group whose bounds were wrong would drop rows silently rather
-    /// than fail.
+    /// than fail. A v7 file written as one group says the same of itself in its directory, and
+    /// must read as the same group.
     /// </summary>
     [Theory]
     [InlineData((ushort)4)]
     [InlineData((ushort)5)]
     [InlineData((ushort)6)]
-    public void ALegacySegmentIsOneImplicitGroupCoveringTheWholeFile(ushort version)
+    [InlineData((ushort)7)]
+    public void ALegacySegmentIsOneGroupCoveringTheWholeFile(ushort version)
     {
         var rows = BuildRows(idBase: 7000, tsStep: TimeSpan.TicksPerSecond);
         string path = WriteLegacySegment(version, rows, segId: 43);
@@ -113,6 +120,7 @@ public sealed class LegacySegmentFormatTests : IDisposable
     [InlineData((ushort)4)]
     [InlineData((ushort)5)]
     [InlineData((ushort)6)]
+    [InlineData((ushort)7)]
     public void WindowedReadsOverALegacySegmentMatchABruteForceScan(ushort version)
     {
         var rows = BuildRows(idBase: 9000, tsStep: TimeSpan.TicksPerSecond);
@@ -140,7 +148,7 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// rather than left to the comment in <c>SegmentReader</c>.
     /// </summary>
     [Fact]
-    public void CandidateOrdinalsNarrowAV5SegmentAndAreIgnoredForV4()
+    public void CandidateOrdinalsNarrowAV5AndAV7SegmentAndAreIgnoredForV4()
     {
         var rows = BuildRows(idBase: 11_000, tsStep: TimeSpan.TicksPerSecond);
         uint[] cands = [0, 1, 137, (uint)(Rows - 1)];
@@ -148,6 +156,14 @@ public sealed class LegacySegmentFormatTests : IDisposable
         using (var v5 = SegmentReader.Open(WriteLegacySegment(5, rows, 45, "v5-cand.seg")))
         {
             var got = Drain(v5.ReadEventsAsync(cands, null, null, false, default));
+            Assert.Equal(cands.Length, got.Count);
+            for (int i = 0; i < cands.Length; i++)
+                Assert.Equal(rows[(int)cands[i]].Id, got[i].Id.RawValue);
+        }
+
+        using (var v7 = SegmentReader.Open(WriteLegacySegment(7, rows, 71, "v7-cand.seg")))
+        {
+            var got = Drain(v7.ReadEventsAsync(cands, null, null, false, default));
             Assert.Equal(cands.Length, got.Count);
             for (int i = 0; i < cands.Length; i++)
                 Assert.Equal(rows[(int)cands[i]].Id, got[i].Id.RawValue);
@@ -165,8 +181,8 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// <summary>
     /// The reader parses the footer BEFORE it knows the version — it seeks to
     /// <c>length - 44</c> and reads the magic at <c>+40</c> — so 44 is a cross-format
-    /// constant, not a v7 detail. Checked on every version this build can encounter,
-    /// v7 included, from the file rather than from the writer's constants.
+    /// constant, not a detail of one version. Checked on every version this build can
+    /// encounter, the current one included, from the file rather than from the writer's constants.
     /// </summary>
     [Fact]
     public void TheFooterIsFortyFourBytesInEveryVersionThisBuildCanOpen()
@@ -177,8 +193,10 @@ public sealed class LegacySegmentFormatTests : IDisposable
             WriteLegacySegment(4, rows, 47, "foot-v4.seg"),
             WriteLegacySegment(5, rows, 48, "foot-v5.seg"),
             WriteLegacySegment(6, rows, 49, "foot-v6.seg"),
-            WriteCurrentSegment(rows, 50, "foot-v7.seg"),
+            WriteLegacySegment(7, rows, 51, "foot-v7.seg"),
+            WriteCurrentSegment(rows, 50, "foot-current.seg"),
         };
+        var seen = new SortedSet<ushort>();
 
         foreach (var path in paths)
         {
@@ -190,8 +208,13 @@ public sealed class LegacySegmentFormatTests : IDisposable
             // Slot 4 is the footer's own offset — it must name length - 44 exactly.
             long footerOffset = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(bytes.Length - 12));
             Assert.Equal(bytes.Length - 44, footerOffset);
-            Assert.InRange(version, (ushort)4, (ushort)7);
+            Assert.InRange(version, (ushort)4, SegmentReader.MaxSupportedVersion);
+            seen.Add(version);
         }
+
+        // Every version from the oldest this build reads to the one it writes, and no gap: a
+        // version added to the reader without a file of it here would go unchecked.
+        Assert.Equal(Enumerable.Range(4, SegmentReader.MaxSupportedVersion - 4 + 1).Select(v => (ushort)v), seen);
     }
 
     // ── 3. Mixed-level old segments ──────────────────────────────────────────
@@ -248,32 +271,34 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// The assertion stays for the former claim; it used to be worded as the latter.</para>
     /// </summary>
     [Fact]
-    public void AMixedLevelV4AndV5MergeIntoAV7FileWithoutLosingARow()
+    public void MixedLevelV4V5AndV7FilesMergeIntoTheCurrentFormatWithoutLosingARow()
     {
         var a = BuildRows(idBase: 20_000, tsStep: TimeSpan.TicksPerSecond);
         var b = BuildRows(idBase: 40_000, tsStep: TimeSpan.TicksPerSecond, tsOffset: TimeSpan.TicksPerSecond / 2);
+        var c = BuildRows(idBase: 60_000, tsStep: TimeSpan.TicksPerSecond, tsOffset: TimeSpan.TicksPerSecond / 4);
         string pa = WriteLegacySegment(4, a, 60, "merge-v4.seg");
         string pb = WriteLegacySegment(5, b, 61, "merge-v5.seg");
+        string pc = WriteLegacySegment(7, c, 63, "merge-v7.seg");
 
         string outPath = Path.Combine(_dir, "0-62-0-0.seg");
-        using (var source = MergingSegmentEventSource.Open([pa, pb]))
+        using (var source = MergingSegmentEventSource.Open([pa, pb, pc]))
         using (var writer = new SegmentWriter(outPath, SegmentWriter.DefaultGroupPayloadBudgetBytes,
                                               SegmentCompression.High))
         {
             writer.WriteEvents(source, null);
             var info = writer.Finalise(new NodeId(0), new SegmentId(62));
-            Assert.Equal((uint)(a.Count + b.Count), info.EventCount);
+            Assert.Equal((uint)(a.Count + b.Count + c.Count), info.EventCount);
             Assert.Equal(LogLevel.Debug, info.MinLevel);
         }
 
         var outHeader = File.ReadAllBytes(outPath);
-        Assert.Equal(7, BinaryPrimitives.ReadUInt16LittleEndian(outHeader.AsSpan(4)));
+        Assert.Equal(SegmentReader.MaxSupportedVersion, BinaryPrimitives.ReadUInt16LittleEndian(outHeader.AsSpan(4)));
         // Flags byte. The sources were written above with 0x01 alone, and the writer this test
         // constructed was asked for High — so this checks the level reaches the header of a file
         // whose blocks came from LEGACY sources, not that anything in production asks for it.
         Assert.Equal(SegmentWriter.FlagCompressed | SegmentWriter.FlagHighCompression, outHeader[39]);
 
-        var expected = a.Concat(b)
+        var expected = a.Concat(b).Concat(c)
             .OrderBy(r => r.Ticks).ThenBy(r => r.Id)
             .ToList();
 
@@ -299,7 +324,7 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// its name for the build that reads it, #119 review F2).</summary>
     [Theory]
     [InlineData((ushort)3, typeof(InvalidDataException))]
-    [InlineData((ushort)8, typeof(NewerSegmentFormatException))]
+    [InlineData((ushort)(SegmentReader.MaxSupportedVersion + 1), typeof(NewerSegmentFormatException))]
     public void AnUnsupportedVersionIsRejected(ushort version, Type expected)
     {
         var rows = BuildRows(idBase: 30_000, tsStep: TimeSpan.TicksPerSecond);
@@ -354,7 +379,7 @@ public sealed class LegacySegmentFormatTests : IDisposable
         return rows;
     }
 
-    /// <summary>Writes <paramref name="rows"/> through the CURRENT writer (v7), for contrast.</summary>
+    /// <summary>Writes <paramref name="rows"/> through the CURRENT writer, for contrast.</summary>
     private string WriteCurrentSegment(List<Row> rows, ulong segId, string name)
     {
         var pool = new StringInternPool();
@@ -387,15 +412,21 @@ public sealed class LegacySegmentFormatTests : IDisposable
     /// Writes a segment in the on-disk shape of <paramref name="version"/>.
     ///
     /// <para>The BLOCK payload is identical in v4-v7 (nine columns since v4), so it is written
-    /// once. What the version changes is the block-index entry:</para>
+    /// once. What the version changes is the block-index entry, and in v7 where the sections
+    /// are named:</para>
     /// <list type="bullet">
     ///   <item>v4 — 16 B: <c>int64 offset, uint64 firstEventId</c>.</item>
     ///   <item>v5 — 20 B: the same plus <c>uint32 firstOrdinal</c>.</item>
     ///   <item>v6 — 20 B: <c>int64 offset, int64 blockMinTs, uint32 firstOrdinal</c> — the
     ///         second slot becomes the time zone map.</item>
+    ///   <item>v7 — the v6 entry. The sections belong to a GROUP of blocks: a directory of 56 B
+    ///         entries (<c>uint32 firstBlock, blockCount, firstOrdinal, eventCount; int64 minTs,
+    ///         maxTs, inverted, trigram, bloom</c>) behind a <c>uint32</c> count, written here
+    ///         with the one group a small file has.</item>
     /// </list>
-    /// <para>The footer is 44 B in all of them and names the three FILE-level sections in
-    /// slots 0-2, which is exactly what v7 reuses for its group directory.</para>
+    /// <para>The footer is 44 B in all of them. Up to v6 it names the three FILE-level sections
+    /// in slots 0-2; v7 puts its group directory's offset in slot 0 and, in a file without a
+    /// counts section as this one is, zero in slots 1 and 2.</para>
     /// </summary>
     private string WriteLegacySegment(ushort version, List<Row> rows, ulong segId, string? name = null)
     {
@@ -428,6 +459,21 @@ public sealed class LegacySegmentFormatTests : IDisposable
         long triOff = fs.Position; bw.Write((uint)TrigramStub.Length);  bw.Write(TrigramStub);
         long bloOff = fs.Position; bw.Write((uint)BloomStub.Length);    bw.Write(BloomStub);
 
+        long groupDirOff = fs.Position;
+        if (version >= 7)
+        {
+            bw.Write(1u);                                      // one group
+            bw.Write(0u);                                      // its first block
+            bw.Write((uint)blocks.Count);
+            bw.Write(0u);                                      // its first ordinal
+            bw.Write((uint)rows.Count);
+            bw.Write(rows.Min(r => r.Ticks));
+            bw.Write(rows.Max(r => r.Ticks));
+            bw.Write(invOff);
+            bw.Write(triOff);
+            bw.Write(bloOff);
+        }
+
         long blockIdxOff = fs.Position;
         bw.Write((uint)blocks.Count);
         foreach (var (offset, firstId, minTs, firstOrdinal) in blocks)
@@ -438,9 +484,8 @@ public sealed class LegacySegmentFormatTests : IDisposable
         }
 
         long footerOffset = fs.Position;
-        bw.Write(invOff);
-        bw.Write(triOff);
-        bw.Write(bloOff);
+        if (version >= 7) { bw.Write(groupDirOff); bw.Write(0L); bw.Write(0L); }
+        else              { bw.Write(invOff);      bw.Write(triOff); bw.Write(bloOff); }
         bw.Write(blockIdxOff);
         bw.Write(footerOffset);
         bw.Write(0x52_44_46_54u);   // "RDFT"

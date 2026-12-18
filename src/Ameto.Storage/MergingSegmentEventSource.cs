@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using Ameto.Core;
+using Ameto.Storage.Columnar;
 
 namespace Ameto.Storage;
 
@@ -71,7 +72,13 @@ internal sealed class SegmentEventCursor : IDisposable
     private int               _blockLen;
     private int               _blockIndex = -1;
     private int               _row        = -1;
+    private int               _rowCount;
     private BlockColumnLayout _layout;
+
+    // A v8 source: the block is a page, read through its own reader, and the current row's
+    // properties are rebuilt into a buffer that lives as long as the row does.
+    private readonly PageReader?  _page;
+    private readonly PooledBytes? _props;
 
     /// <summary>Sort key of the current row — read eagerly so the heap never materialises a row.</summary>
     public long  TsTicks { get; private set; }
@@ -82,6 +89,11 @@ internal sealed class SegmentEventCursor : IDisposable
         _reader      = reader;
         _stringDedup = stringDedup;
         _dedupByUtf8 = stringDedup.GetAlternateLookup<ReadOnlySpan<byte>>();
+        if (reader.IsPaged)
+        {
+            _page  = new PageReader();
+            _props = new PooledBytes(4096);
+        }
     }
 
     public string FilePath => _reader.Info.FilePath;
@@ -91,9 +103,20 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         while (true)
         {
-            if (_blockIndex >= 0 && _row + 1 < _layout.EventCount)
+            if (_blockIndex >= 0 && _row + 1 < _rowCount)
             {
                 _row++;
+                if (_page is not null)
+                {
+                    try
+                    {
+                        TsTicks = _page.Timestamps[_row];
+                        Id      = unchecked((ulong)_page.Ids[_row]);
+                    }
+                    catch (InvalidDataException e) { throw Damaged(e); }
+                    return true;
+                }
+
                 var span = _block.AsSpan(0, _blockLen);
                 TsTicks  = _layout.MinTs + BinaryPrimitives.ReadInt64LittleEndian(span.Slice(_layout.TOff + _row * 8, 8));
                 Id       = _layout.MinId + BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(_layout.IOff + _row * 8, 8));
@@ -103,9 +126,40 @@ internal sealed class SegmentEventCursor : IDisposable
 
             _blockIndex++;
             _blockLen = _reader.ReadBlockInto(_blockIndex, ref _block);
-            _layout   = BlockColumnLayout.Parse(_block.AsSpan(0, _blockLen));
-            _row      = -1;
+            if (_page is not null)
+            {
+                try { _page.Open(_block.AsMemory(0, _blockLen)); }
+                catch (InvalidDataException e) { throw Damaged(e); }
+                _rowCount = _page.RowCount;
+            }
+            else
+            {
+                _layout   = BlockColumnLayout.Parse(_block.AsSpan(0, _blockLen));
+                _rowCount = _layout.EventCount;
+            }
+            _row = -1;
         }
+    }
+
+    private InvalidDataException Damaged(InvalidDataException inner) =>
+        new($"Block {_blockIndex} of {FilePath} does not read: {inner.Message}", inner);
+
+    /// <summary>The current row of a page. Its properties are rebuilt, byte for byte, into this cursor's buffer.</summary>
+    private SegmentEventRef CurrentOfPage(PageReader page, PooledBytes props)
+    {
+        try
+        {
+            int i = _row;
+            page.TryGetTraceId(i, out ulong trHi, out ulong trLo);
+            string  template = Dedup(page.Template(i)) ?? string.Empty;
+            string? service  = Dedup(page.Service(i));
+
+            props.Clear();
+            page.WriteProperties(i, props);
+            return new SegmentEventRef(Id, TsTicks, (LogLevel)page.Levels[i], trHi, trLo, page.SpanId(i),
+                                       template, service, props.Written, page.ExceptionPayload(i));
+        }
+        catch (InvalidDataException e) { throw Damaged(e); }
     }
 
     /// <summary>Materialises the current row. Valid until the next <see cref="MoveNext"/>.</summary>
@@ -113,6 +167,8 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         get
         {
+            if (_page is not null) return CurrentOfPage(_page, _props!);
+
             var span = _block.AsSpan(0, _blockLen);
             int i    = _row;
             int n    = _layout.EventCount;
@@ -212,6 +268,8 @@ internal sealed class SegmentEventCursor : IDisposable
     public void Dispose()
     {
         if (_block.Length > 0) { ArrayPool<byte>.Shared.Return(_block); _block = []; }
+        _page?.Dispose();
+        _props?.Dispose();
         _reader.Dispose();
     }
 }

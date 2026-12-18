@@ -26,6 +26,14 @@ public sealed class IndexGroupMemoryProbe : IDisposable
     /// <summary>Small enough to seal several groups out of a test-sized segment.</summary>
     private const long GroupBudget = 4L * 1024 * 1024;
 
+    /// <summary>
+    /// The page, scaled down with the group: a group is sealed between two pages and so runs up
+    /// to a page past its budget — under a hundredth of a production group, an eighth of this
+    /// one at the production page, which is a file of three groups where the budget says four.
+    /// 64 KB is the block this budget was chosen against before a block became a page.
+    /// </summary>
+    private const int PageBytes = 64 * 1024;
+
     private readonly ITestOutputHelper _out;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-groupmem-" + Guid.NewGuid().ToString("N"));
 
@@ -97,7 +105,7 @@ public sealed class IndexGroupMemoryProbe : IDisposable
         int  groups = 0;
         long peak   = 0;
 
-        using (var writer = new SegmentWriter(path, groupBudget))
+        using (var writer = new SegmentWriter(path, groupBudget) { PageBytesCut = PageBytes })
         {
             // A FRESH builder per group — the mechanism under test. The previous group's
             // accumulators have been handed back to the pool by the time the next one seals,

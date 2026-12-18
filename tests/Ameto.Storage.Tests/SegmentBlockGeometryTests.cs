@@ -18,6 +18,13 @@ namespace Ameto.Storage.Tests;
 /// 2 097 152 events and 160 MiB of filter for one group — described a writer that does not
 /// exist, overstating the real ceiling by 1.8x. A constant nothing measures is a constant that
 /// can be quietly wrong in either direction, so this measures it.</para>
+///
+/// <para>SINCE V8 a block is a columnar page, and the bytes counted here are no longer bytes of a
+/// block on disk: they are what the writer reckons its rows cost before packing — the fixed
+/// columns and the content, as the block before v8 laid them out — which is the unit a group's
+/// budget and <c>SegmentInfo.UncompressedBytes</c> are kept in. The forecast divides that budget
+/// by this floor exactly as before, so the first test now holds the writer's reckoning to the
+/// floor; what a row weighs in a page is measured by <c>Ameto.Perf pages</c>.</para>
 /// </summary>
 public sealed class SegmentBlockGeometryTests : IDisposable
 {

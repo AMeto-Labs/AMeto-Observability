@@ -124,6 +124,14 @@ internal sealed class ZstdCodec : IDisposable
     /// <summary>Below this a frame's own header eats what compression saves.</summary>
     private const int SmallestWorthCompressing = 48;
 
+    /// <summary>
+    /// In place of a level: every stream stored as it is. A page written so is the format and
+    /// nothing else, which is what a hash of a file can pin — zstd promises that any build of it
+    /// reads what another wrote, not that two builds write the same bytes, and the runtime brings
+    /// its own. A reader needs no telling: a stream says of itself whether it is packed.
+    /// </summary>
+    public const int StoredOnly = int.MinValue;
+
     private readonly int _quality;
     private ZstandardEncoder? _encoder;
     private ZstandardDecoder? _decoder;
@@ -137,7 +145,7 @@ internal sealed class ZstdCodec : IDisposable
     /// </summary>
     public int Store(ReadOnlySpan<byte> raw, PooledBytes dst)
     {
-        if (raw.Length >= SmallestWorthCompressing)
+        if (_quality != StoredOnly && raw.Length >= SmallestWorthCompressing)
         {
             int room = checked((int)ZstandardEncoder.GetMaxCompressedLength(raw.Length));
             var span = dst.GetSpan(room);

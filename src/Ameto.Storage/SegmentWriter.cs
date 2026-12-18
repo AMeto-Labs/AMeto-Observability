@@ -2,37 +2,29 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
-using K4os.Compression.LZ4;
 using MessagePack;
 using Ameto.Core;
+using Ameto.Storage.Columnar;
 
 namespace Ameto.Storage;
 
 /// <summary>
-/// Writes a cold-tier .seg file (v3, columnar) from an <see cref="ISegmentEventSource"/>.
+/// Writes a cold-tier .seg file (v8, columnar pages) from an <see cref="ISegmentEventSource"/>.
 ///
 /// File layout — see ARCHITECTURE.md for full spec.
 ///
-/// Block format (uncompressed, before LZ4):
-///   uint32 eventCount
-///   int64  blockMinTimestampTicks   (base for @t delta)
-///   uint64 blockMinEventId          (base for @i delta)
-///   uint8  columnCount              (= 6)
-///   { uint8 columnId, uint32 byteLen, bytes[byteLen] } * columnCount
+/// A block is one columnar page — see <see cref="PageFormat"/> — of up to <see cref="PageRows"/>
+/// events or <see cref="PageBytesCut"/> staged bytes: the events pulled apart into columns, their
+/// properties included (a column per key and type), each column packed by its own codec and then
+/// by zstd. A page carries its own dictionaries and key table, so it reads without the rest of the
+/// file, and an event comes back from it byte for byte.
 ///
-/// Columns:
-///   1 @t  : int64[eventCount]                — ticks - blockMinTimestamp
-///   2 @l  : byte [eventCount]
-///   3 @i  : uint64[eventCount]               — id - blockMinEventId
-///   4 @mt : string column                    — uint32[eventCount+1] offsets + utf8 bytes
-///   5 @x  : nullable msgpack exception      — uint32[eventCount+1] offsets + bytes: the CLEF @x as it
-///                                              arrived (a map, or a legacy string; ExceptionInfo.Read)
-///                                              (offset[i+1] == offset[i] ⇒ null)
-///   6 props: nullable msgpack map            — uint32[eventCount+1] offsets + bytes
+/// Block outer frame: uint32 stagedBytes, uint32 pageLength, bytes[pageLength]. The first is what
+/// the page's rows cost before packing (<see cref="FixedRowCostBytes"/> and their content): the
+/// unit of <c>SegmentInfo.UncompressedBytes</c> and of the group budget, as the uncompressed size
+/// of an LZ4 block was up to v7.
 ///
-/// Block outer frame: uint32 uncompressedSize, uint32 compressedSize, bytes[compressedSize].
-///
-/// v7 file layout:
+/// File layout (v7 and v8):
 ///   header (46 B)
 ///   group 0: blocks… | inverted | trigram | bloom
 ///   group 1: blocks… | inverted | trigram | bloom
@@ -66,8 +58,81 @@ public sealed class SegmentWriter : IDisposable
     // block index a time zone map, so a windowed query seeks to its blocks instead of
     // decompressing the file. Without it a segment's own Min/MaxTimestamp is the ONLY time
     // index there is, which is why segments have to stay small to be queryable.
-    private const ushort SegVersion  = 7;             // v6: block-index MinTs zone map; v5: FirstOrdinal; v4: + TraceId/SpanId/ServiceName columns
-    private const int    BlockSize   = 64 * 1024;      // 64 KB target uncompressed block size
+    // v8: a block is a COLUMNAR PAGE (Columnar/PageFormat) and no longer an LZ4 frame of nine
+    // columns with the properties as one opaque blob. The file around the blocks — groups, index
+    // sections, counts, block index, footer — is v7's, byte for byte.
+    private const ushort SegVersion  = 8;             // v6: block-index MinTs zone map; v5: FirstOrdinal; v4: + TraceId/SpanId/ServiceName columns
+
+    /// <summary>
+    /// Rows a page holds at most; <see cref="PageBytesCut"/> usually ends it first, and this is
+    /// the limit for thin rows, which would otherwise make a page of tens of thousands.
+    ///
+    /// <para>WHAT THE SIZE IS CHOSEN BY. A larger page packs better, a little — MEASURED
+    /// (<c>Ameto.Perf pages</c> at zstd 1, bytes per event on the generated corpus / on real
+    /// logs):</para>
+    /// <code>
+    ///   cut at 256 KB of staged rows     20.2 / 34.1
+    ///   cut at 512 KB                    19.5 / 32.7     the default
+    ///   cut at   1 MB                    19.0 / 32.0
+    ///   cut at   4 MB and 8,192 rows     18.9 / 32.0
+    ///   cut at 1,024 rows                20.6 / 32.6
+    ///   cut at   256 rows                27.1 / 37.9
+    /// </code>
+    /// <para>and what it costs is memory, and the work of a read that wants a few rows: every
+    /// column a read touches is unpacked for the whole page, and a merge holds one unpacked page
+    /// for every source and the one it is building. Cut at 4 MB, a merge of 96,000 events held
+    /// 17.7 MB beside its index build, where the 64 KB blocks before v8 held about one; cut at
+    /// half a megabyte it holds 0.1 to 4.3 MB (<c>StreamingMergeMemoryProbe</c>). The default
+    /// gives up two or three percent of the size for that. PROVISIONAL until the queries are
+    /// timed at each size on a quiet machine (<c>Ameto.Perf baseline --page-rows --page-bytes</c>).</para>
+    /// </summary>
+    internal int PageRows
+    {
+        get => _pageRows;
+        init => _pageRows = Math.Clamp(value, 1, PageFormat.MaxRows);
+    }
+    private readonly int _pageRows = Math.Clamp(DefaultPageRows, 1, PageFormat.MaxRows);
+
+    /// <summary>
+    /// The most staged bytes a writer may be told to cut its pages at, and with one row's slack
+    /// what a reader holds a page's frame to. A limit of the FORMAT, apart from the size this
+    /// build happens to write, so that changing that size never turns older files into torn ones.
+    /// </summary>
+    internal const int MaxPageBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Staged bytes at which this writer cuts a page before it has <see cref="PageRows"/> rows.
+    /// See <see cref="PageRows"/>: of the two, this is the one that bounds memory.
+    /// </summary>
+    internal int PageBytesCut
+    {
+        get => _pageBytesCut;
+        init => _pageBytesCut = Math.Clamp(value, 1, MaxPageBytes);
+    }
+    private readonly int _pageBytesCut = Math.Clamp(DefaultPageBytesCut, 1, MaxPageBytes);
+
+    /// <summary>
+    /// What <see cref="PageRows"/> and <see cref="PageBytesCut"/> start as, for the writers nobody
+    /// constructs by hand — the engine's. Two callers set them, each once and before any writer
+    /// exists: the measuring harness, which tries page sizes through one engine, and the test
+    /// assemblies, which keep the blocks at the 64 KB the suite's fixtures were sized for (see
+    /// <c>tests/Shared/TestPageSize.cs</c>). Nothing in the server does.
+    /// </summary>
+    internal static int DefaultPageRows = PageBuilder.DefaultMaxRows, DefaultPageBytesCut = PageBuilder.DefaultMaxBytes;
+
+    /// <summary>
+    /// Test seam: the streams of every page stored as they are, with no zstd over them (see
+    /// <see cref="ZstdCodec.StoredOnly"/>) — the file the golden format test hashes.
+    /// </summary>
+    internal bool StoresPagesUnpacked
+    {
+        init
+        {
+            if (!value) return;
+            _page.Dispose();
+            _page = new PageBuilder(PageFormat.MaxRows, long.MaxValue, ZstdCodec.StoredOnly);
+        }
+    }
 
     /// <summary>
     /// Uncompressed block bytes a group accumulates before it is sealed and its indexes built.
@@ -97,9 +162,10 @@ public sealed class SegmentWriter : IDisposable
     public const long DefaultGroupPayloadBudgetBytes = 64L * 1024 * 1024;
 
     /// <summary>
-    /// Uncompressed bytes this block format spends on ONE row before a single byte of that row's
-    /// CONTENT: the fixed-width columns (@t 8, @l 1, @i 8, trace 16, span 8) plus one uint32
-    /// offset in each of the four string columns (@mt, @x, props, @svc).
+    /// Bytes ONE row is counted as before a single byte of that row's CONTENT: what the v7 block
+    /// spent on it uncompressed — the fixed-width columns (@t 8, @l 1, @i 8, trace 16, span 8) plus
+    /// one uint32 offset in each of the four string columns (@mt, @x, props, @svc). A page stores
+    /// a row in far less, but the count is kept: it is the unit budgets and forecasts were tuned in.
     ///
     /// <para>It is both the base of a row's cost estimate and the FLOOR on the divisor that turns
     /// a group's payload budget into an event forecast, and those are the same number on purpose:
@@ -133,21 +199,47 @@ public sealed class SegmentWriter : IDisposable
     public  const byte   FlagCompressed = 0x01;
 
     /// <summary>
-    /// Header flag: this segment's blocks are LZ4-HC, not the fast flush level.
+    /// Header flag: this segment's blocks are packed hard — <see cref="MergeQuality"/> in a v8
+    /// file, LZ4-HC up to v7 — and not at the flush level.
     ///
     /// <para>Same bit the deleted background re-compressor set, and deliberately so: on disk
     /// 0x02 has always meant "these blocks are HC", and a v4/v5 file that sweep already
     /// rewrote on an older build keeps saying exactly that. Nothing in the read path consults
-    /// it — LZ4 block output is level-independent — it is a diagnostic, so "is my cold data
-    /// actually compressed hard?" is answerable from the file rather than from a log line.</para>
+    /// it — a block reads the same whatever level packed it, LZ4 or zstd — it is a diagnostic, so
+    /// "is my cold data actually compressed hard?" is answerable from the file rather than from a
+    /// log line.</para>
     /// </summary>
     public  const byte   FlagHighCompression = 0x02;
+
+    /// <summary>
+    /// zstd level of a flushed page, and of a merged one.
+    ///
+    /// <para>MEASURED (<c>Ameto.Perf pages</c>; bytes per event of the events alone, on the
+    /// generated corpus and on real logs, and the time to build and pack a page against level 1;
+    /// the times are from a machine that was not idle, so read them as a ratio and no finer):</para>
+    /// <code>
+    ///   level   generated   real    time
+    ///     1       18.9      32.0    1
+    ///     3       19.1      33.0    1 to 1.2
+    ///     6       19.4      31.6    1 to 1.3
+    ///    12       19.2      31.0    2 to 3
+    ///    15       18.2      28.4    3.5 to 5.5
+    ///    19       18.2      27.5    9 to 13
+    /// </code>
+    /// <para>The levels do not line up by size until 15: the columns are small and already regular
+    /// when zstd sees them, so its fastest strategy finds what there is, and the levels between
+    /// buy nothing for their time. A flush therefore writes at 1, which is both the smallest of
+    /// the cheap levels and the fastest. A merge writes at 15: its file is kept until retention
+    /// deletes it, and 15 is where a harder search first pays, 4 % on generated events and 11 % on
+    /// real ones, whose weight is the text of their properties. 19 doubles that time again for one
+    /// more percent or three.</para>
+    /// </summary>
+    internal const int FlushQuality = PageBuilder.DefaultQuality, MergeQuality = 15;
 
     private readonly string       _filePath;
     private readonly FileStream   _fs;
     private readonly BinaryWriter _bw;
     private readonly long         _groupBudget;
-    private readonly LZ4Level     _lz4Level;
     private readonly byte         _compressionFlag;
 
     // v6 block-index entry: byte offset of the block, the block's MIN timestamp, and the
@@ -221,22 +313,16 @@ public sealed class SegmentWriter : IDisposable
     /// writes sections itself always produces exactly one group.
     /// </param>
     /// <param name="compression">
-    /// Which LZ4 level the blocks are encoded at — see <see cref="SegmentCompression"/>. The
-    /// choice is per FILE and costs the reader nothing: an LZ4 block decodes identically
-    /// whichever level produced it, so this is a write-side knob only.
+    /// How hard the pages are packed — see <see cref="SegmentCompression"/>. The choice is per
+    /// FILE and costs the reader nothing: a page reads the same whichever level wrote it.
     /// </param>
     public SegmentWriter(string filePath, long groupPayloadBudgetBytes, SegmentCompression compression)
     {
         _filePath    = filePath;
         _groupBudget = Math.Max(1, groupPayloadBudgetBytes);
-        // L06, not the L09 the retired sweep used: MeasuredMergeCompressionProbe walks the whole
-        // ladder on two event shapes and L06 takes 99 % of L09's shrink (12.7 % vs 12.8 % on
-        // id-dense events, 26.5 % vs 26.7 % on text-dense) at 1.7× the encode rate — 235 MB/s
-        // against 135. L12 is 5× slower than L09 again for another 0.3 %.
-        _lz4Level    = compression == SegmentCompression.High ? LZ4Level.L06_HC : LZ4Level.L00_FAST;
-        _compressionFlag = compression == SegmentCompression.High
-            ? (byte)(FlagCompressed | FlagHighCompression)
-            : FlagCompressed;
+        bool hard    = compression == SegmentCompression.High;
+        _page        = new PageBuilder(PageFormat.MaxRows, long.MaxValue, hard ? MergeQuality : FlushQuality);
+        _compressionFlag = hard ? (byte)(FlagCompressed | FlagHighCompression) : FlagCompressed;
         _fs          = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.SequentialScan);
         _bw          = new BinaryWriter(_fs);
     }
@@ -394,8 +480,7 @@ public sealed class SegmentWriter : IDisposable
     /// the caller via <see cref="WriteInvertedIndex"/> and friends.</para>
     /// </param>
     /// <param name="ct">
-    /// Checked once per emitted block (~64 KB), which is free next to the LZ4 + msgpack work of
-    /// filling one. A merged file can now be 512 MB / 4M events, so an un-cancellable write loop
+    /// Checked once per emitted block (a page), which is free next to the work of filling one. A merged file can now be 512 MB / 4M events, so an un-cancellable write loop
     /// would mean shutdown waiting tens of seconds for a pass whose output is thrown away
     /// anyway: the file is still at <c>.seg.tmp</c> and no source has been touched, so throwing
     /// out of here unwinds to exactly the pre-merge state.
@@ -428,7 +513,7 @@ public sealed class SegmentWriter : IDisposable
             int rowCost   = (int)FixedRowCostBytes
                           + tmplUtf8.Length + svcUtf8.Length + ev.Properties.Length + ev.ExceptionPayload.Length;
 
-            if (_stagedCount > 0 && _stagedBytes + rowCost > BlockSize)
+            if (_stagedCount > 0 && PageIsFull(rowCost))
             {
                 ct.ThrowIfCancellationRequested();
                 EmitBlock();
@@ -445,7 +530,7 @@ public sealed class SegmentWriter : IDisposable
             // a block boundary, so a group's postings never straddle the sink that owns them.
             EnsureSink(rowCost, source.RemainingEventHint)?.Add((uint)_eventsWritten, in ev);
 
-            StageEvent(in ev, tmplUtf8, svcUtf8);
+            StageEvent(in ev, tmplUtf8, svcUtf8, rowCost);
             // The column's own bytes and level byte, so the summary and a later header scan of
             // this file see the same thing. The interned name makes a repeat a reference check.
             _counts?.Add(ev.TimestampUtcTicks, (byte)ev.Level, svcUtf8, ev.ServiceName);
@@ -455,6 +540,16 @@ public sealed class SegmentWriter : IDisposable
         if (_stagedCount > 0) EmitBlock();
         if (_sinkFactory is not null) SealGroup();
     }
+
+    /// <summary>
+    /// Is the open page finished before the next row, which costs <paramref name="rowCost"/>, goes
+    /// into it? A group's budget is not asked: a group owns whole pages and is sealed between two,
+    /// as it was between two blocks, so it may run up to a page past its budget — under one percent
+    /// of the default budget at the default page — and a budget smaller than a page gives a group
+    /// to every page, not a page to every row.
+    /// </summary>
+    private bool PageIsFull(int rowCost) =>
+        _stagedCount >= _pageRows || _stagedBytes + rowCost > _pageBytesCut;
 
     // ── Test seam ─────────────────────────────────────────────────────────────
     // The three section writers below are how tests and probes write sections they built by
@@ -791,319 +886,73 @@ public sealed class SegmentWriter : IDisposable
         };
     }
 
-    // ── Columnar block staging ────────────────────────────────────────────────
-
-    // ── Per-block scratch, reused across the ~1000 blocks of a segment flush ──
-    // One SegmentWriter serialises one segment on one thread, so plain instance
-    // fields suffice. Before this, every 64 KB block allocated ~10 arrays, five
-    // MemoryStreams, a ToArray of the whole block and four Stream.CopyTo buffers —
-    // hundreds of MB of (largely LOH) garbage per flushed tier, which slowed
-    // flushes into the back-pressure budget and showed up as ingest drops.
+    // ── Page staging ──────────────────────────────────────────────────────────
     //
-    // Streaming turned this from scratch into STAGING: the block is filled event by
-    // event as the source yields them, because there is nothing to re-read. @t and @i
-    // are held raw and delta-encoded at emit, when the block's bases are finally known.
-    private long[] _stgTs = [];
-    private ulong[] _stgId = [];
-    private byte[] _colL = [];
-    private byte[] _colTr = [];
-    private byte[] _colSp = [];
-    private uint[] _tmplOffsets = [];
-    private uint[] _excOffsets = [];
-    private uint[] _propsOffsets = [];
-    private uint[] _svcOffsets = [];
-    // Plain byte[] + length, not MemoryStream. The block is assembled by appending spans and
-    // reading the result back as one — the two things a MemoryStream charges a virtual call, a
-    // position update and a capacity re-check for, per append, of which there were eight per
-    // event. GetBuffer()/SetLength(0) were already the only stream API in use here.
-    private readonly ScratchBuffer _tmplBytes  = new(1024);
-    private readonly ScratchBuffer _excBytes   = new(256);
-    private readonly ScratchBuffer _propsBytes = new(4096);
-    private readonly ScratchBuffer _svcBytes   = new(256);
-    private readonly ScratchBuffer _blk        = new(BlockSize + 4096);
+    // The open block is a page under construction: each event is pulled apart into the builder's
+    // columns as the source yields it, and the page is packed when it is cut. The writer still
+    // holds exactly one block of staged rows and never sees the segment, as when a block was
+    // 64 KB of LZ4.
+    private readonly PageBuilder _page;
+    private readonly PooledBytes _pageBytes = new(64 * 1024);
 
     // UTF-8 of the last distinct template / service name — see the call site in WriteEvents.
     private readonly Utf8Memo _tmplUtf8 = new();
     private readonly Utf8Memo _svcUtf8  = new();
 
-    private int   _stagedCount;
-    private int   _stagedBytes;
-    private long  _blockMinTs = long.MaxValue;
-    private long  _blockMaxTs = long.MinValue;
-    private ulong _blockMinId = ulong.MaxValue;
+    private int  _stagedCount;
+    private int  _stagedBytes;
+    private long _blockMinTs = long.MaxValue;
+    private long _blockMaxTs = long.MinValue;
 
-    /// <summary>
-    /// Grows a staging column, PRESERVING what is already in it. Copying is not optional here:
-    /// the pre-streaming writer sized every column once, up front, from a known block length —
-    /// staging grows mid-block, so a plain reallocation silently drops the rows staged so far.
-    /// </summary>
-    private static void Ensure<T>(ref T[] buf, int size)
+    /// <summary>Appends one event to the open page.</summary>
+    private void StageEvent(in SegmentEventRef ev, ReadOnlySpan<byte> tmplUtf8, ReadOnlySpan<byte> svcUtf8, int rowCost)
     {
-        if (buf.Length < size) Array.Resize(ref buf, Math.Max(size, Math.Max(64, buf.Length * 2)));
-    }
-
-    /// <summary>Appends one event to the open block's columns.</summary>
-    private void StageEvent(in SegmentEventRef ev, ReadOnlySpan<byte> tmplUtf8, ReadOnlySpan<byte> svcUtf8)
-    {
-        int k = _stagedCount;
-        Ensure(ref _stgTs, k + 1);
-        Ensure(ref _stgId, k + 1);
-        Ensure(ref _colL,  k + 1);
-        Ensure(ref _colTr, (k + 1) * 16);
-        Ensure(ref _colSp, (k + 1) * 8);
-        Ensure(ref _tmplOffsets,  k + 2);
-        Ensure(ref _excOffsets,   k + 2);
-        Ensure(ref _propsOffsets, k + 2);
-        Ensure(ref _svcOffsets,   k + 2);
-
         long ts = ev.TimestampUtcTicks;
         if (ts < _minTimestamp) _minTimestamp = ts;
         if (ts > _maxTimestamp) _maxTimestamp = ts;
         if (ev.Level < _minLevel) _minLevel = ev.Level;
         if (ts < _blockMinTs)   _blockMinTs = ts;
         if (ts > _blockMaxTs)   _blockMaxTs = ts;
-        if (ev.Id < _blockMinId) _blockMinId = ev.Id;
 
-        _stgTs[k] = ts;
-        _stgId[k] = ev.Id;
-        _colL[k]  = (byte)ev.Level;
-        BinaryPrimitives.WriteUInt64LittleEndian(_colTr.AsSpan(k * 16),     ev.TraceIdHi);
-        BinaryPrimitives.WriteUInt64LittleEndian(_colTr.AsSpan(k * 16 + 8), ev.TraceIdLo);
-        BinaryPrimitives.WriteUInt64LittleEndian(_colSp.AsSpan(k * 8),      ev.SpanId);
-
-        _tmplOffsets[k] = (uint)_tmplBytes.Length;
-        _tmplBytes.Append(tmplUtf8);
-
-        _excOffsets[k] = (uint)_excBytes.Length;
         // The bytes as the producer holds them — the hot tier's arena on a flush, a source file's
-        // column on a merge — copied through: the column stores the client's own msgpack, so
-        // there is nothing to encode. The flush used to serialise the tier's object tree here, a
-        // second time after the WAL had, for every exception-carrying event of an Error tier.
-        _excBytes.Append(ev.ExceptionPayload);
+        // page on a merge. Nothing is decoded into objects on the way: the builder reads the
+        // property map where it lies and files each value under its column.
+        _page.Add(in ev, tmplUtf8, svcUtf8);
 
-        _propsOffsets[k] = (uint)_propsBytes.Length;
-        _propsBytes.Append(ev.Properties);
-
-        _svcOffsets[k] = (uint)_svcBytes.Length;
-        _svcBytes.Append(svcUtf8);
-
-        _stagedCount = k + 1;
-        _stagedBytes += 8 + 1 + 8 + 16 + 8 + 16 + tmplUtf8.Length + svcUtf8.Length
-                      + ev.Properties.Length + (_excBytes.Length - (int)_excOffsets[k]);
+        _stagedCount++;
+        _stagedBytes += rowCost;
     }
 
-    /// <summary>Delta-encodes, frames, compresses and writes the staged block, then resets staging.</summary>
+    /// <summary>Packs the staged page, frames and writes it, then resets staging.</summary>
     private void EmitBlock()
     {
         int n = _stagedCount;
         if (n == 0) return;
 
-        _tmplOffsets[n]  = (uint)_tmplBytes.Length;
-        _excOffsets[n]   = (uint)_excBytes.Length;
-        _propsOffsets[n] = (uint)_propsBytes.Length;
-        _svcOffsets[n]   = (uint)_svcBytes.Length;
+        _pageBytes.Clear();
+        int pageLength = _page.WriteTo(_pageBytes);
 
-        long  blockMinTs = _blockMinTs;
-        ulong blockMinId = _blockMinId;
+        long blockOffset = _fs.Position;
+        _blockIndex.Add((blockOffset, _blockMinTs, (uint)_eventsFlushed));
+        _eventsFlushed     += n;
+        _uncompressedBytes += _stagedBytes;
 
-        var blk = _blk;
-        blk.Reset();
-        WriteUInt32(blk, (uint)n);
-        WriteInt64(blk, blockMinTs);
-        WriteUInt64(blk, blockMinId);
-        blk.AppendByte(9);
+        // Group accumulators. The budget is measured in STAGED bytes because that is what
+        // index-build memory tracks (postings scale with indexed text bytes), not the packed
+        // size — which varies by an order of magnitude with content.
+        _groupEventCount   += (uint)n;
+        _groupPayloadBytes += _stagedBytes;
+        if (_blockMinTs < _groupMinTs) _groupMinTs = _blockMinTs;
+        if (_blockMaxTs > _groupMaxTs) _groupMaxTs = _blockMaxTs;
 
-        WriteInt64DeltaColumn(blk, 1, _stgTs, n, blockMinTs);
-        WriteColumn(blk, 2, _colL, n);
-        WriteUInt64DeltaColumn(blk, 3, _stgId, n, blockMinId);
-        WriteStringColumn(blk, 4, _tmplOffsets,  n + 1, _tmplBytes);
-        WriteStringColumn(blk, 5, _excOffsets,   n + 1, _excBytes);
-        WriteStringColumn(blk, 6, _propsOffsets, n + 1, _propsBytes);
-        WriteColumn(blk, 7, _colTr, n * 16);
-        WriteColumn(blk, 8, _colSp, n * 8);
-        WriteStringColumn(blk, 9, _svcOffsets, n + 1, _svcBytes);
-
-        // Compress straight from the scratch buffer — no ToArray copy.
-        int    uncompressedLen = blk.Length;
-        byte[] uncompressed    = blk.Buffer;
-        int    maxOut          = LZ4Codec.MaximumOutputSize(uncompressedLen);
-        byte[] compBuf         = ArrayPool<byte>.Shared.Rent(maxOut);
-        try
-        {
-            int compressedLen = LZ4Codec.Encode(uncompressed, 0, uncompressedLen, compBuf, 0, maxOut, _lz4Level);
-
-            long blockOffset = _fs.Position;
-            _blockIndex.Add((blockOffset, blockMinTs, (uint)_eventsFlushed));
-            _eventsFlushed     += n;
-            _uncompressedBytes += uncompressedLen;
-
-            // Group accumulators. The budget is measured in UNCOMPRESSED payload because that
-            // is what index-build memory tracks (postings scale with indexed text bytes), not
-            // the compressed size — which varies by an order of magnitude with content.
-            _groupEventCount   += (uint)n;
-            _groupPayloadBytes += uncompressedLen;
-            if (blockMinTs  < _groupMinTs) _groupMinTs = blockMinTs;
-            if (_blockMaxTs > _groupMaxTs) _groupMaxTs = _blockMaxTs;
-
-            _bw.Write((uint)uncompressedLen);
-            _bw.Write((uint)compressedLen);
-            _bw.Write(compBuf, 0, compressedLen);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(compBuf);
-        }
+        _bw.Write((uint)_stagedBytes);
+        _bw.Write((uint)pageLength);
+        _bw.Write(_pageBytes.Written);
 
         _stagedCount = 0;
         _stagedBytes = 0;
         _blockMinTs  = long.MaxValue;
         _blockMaxTs  = long.MinValue;
-        _blockMinId  = ulong.MaxValue;
-        _tmplBytes.Reset();
-        _excBytes.Reset();
-        _propsBytes.Reset();
-        _svcBytes.Reset();
-    }
-
-    private static void WriteColumn(ScratchBuffer dst, byte id, byte[] payload, int length)
-    {
-        dst.AppendByte(id);
-        WriteUInt32(dst, (uint)length);
-        dst.Append(payload.AsSpan(0, length));
-    }
-
-    // ── Column emission: ONE reservation per column, not one write per row ───────────────────
-    //
-    // Each of these used to loop `BinaryPrimitives.Write…(stackalloc tmp); dst.Write(tmp)`, so a
-    // block's six variable columns cost SIX MemoryStream.Write calls per event — ~1.2M of them
-    // per flushed tier, each one a virtual call, a capacity check and a position update to move
-    // eight bytes. Reserving the column's whole length once and filling it in place turns that
-    // into one bounds check per column and a tight store loop the JIT can keep in registers.
-
-    private static void WriteInt64DeltaColumn(ScratchBuffer dst, byte id, long[] src, int n, long baseValue)
-    {
-        dst.AppendByte(id);
-        WriteUInt32(dst, (uint)(n * 8));
-        Span<byte> outBytes = dst.Reserve(n * 8);
-        for (int k = 0; k < n; k++)
-            BinaryPrimitives.WriteInt64LittleEndian(outBytes.Slice(k * 8, 8), src[k] - baseValue);
-        dst.Commit(n * 8);
-    }
-
-    private static void WriteUInt64DeltaColumn(ScratchBuffer dst, byte id, ulong[] src, int n, ulong baseValue)
-    {
-        dst.AppendByte(id);
-        WriteUInt32(dst, (uint)(n * 8));
-        Span<byte> outBytes = dst.Reserve(n * 8);
-        for (int k = 0; k < n; k++)
-            BinaryPrimitives.WriteUInt64LittleEndian(outBytes.Slice(k * 8, 8), src[k] - baseValue);
-        dst.Commit(n * 8);
-    }
-
-    private static void WriteStringColumn(ScratchBuffer dst, byte id, uint[] offsets, int offsetCount, ScratchBuffer payload)
-    {
-        int offsetsByteLen = offsetCount * 4;
-        int totalLen       = offsetsByteLen + payload.Length;
-        dst.AppendByte(id);
-        WriteUInt32(dst, (uint)totalLen);
-
-        // The offset array is ALREADY little-endian uint32 in memory on a little-endian
-        // machine, which every platform this runs on is — so the column is one memcpy.
-        //
-        // The else branch is therefore DEAD on every platform .NET currently supports, and it
-        // stays anyway: the format is little-endian by specification, not by accident of the
-        // host, and the reader (SegmentReader, BinaryPrimitives.ReadUInt32LittleEndian) already
-        // reads it that way on any machine. Deleting the branch would leave the writer silently
-        // emitting a file its own reader cannot read, on the day that machine exists. Asserting
-        // instead of branching would turn the same day into a crash rather than a slow path.
-        if (BitConverter.IsLittleEndian)
-        {
-            dst.Append(MemoryMarshal.AsBytes(offsets.AsSpan(0, offsetCount)));
-        }
-        else
-        {
-            Span<byte> outBytes = dst.Reserve(offsetsByteLen);
-            for (int i = 0; i < offsetCount; i++)
-                BinaryPrimitives.WriteUInt32LittleEndian(outBytes.Slice(i * 4, 4), offsets[i]);
-            dst.Commit(offsetsByteLen);
-        }
-
-        dst.Append(payload.Written);
-    }
-
-    private static void WriteUInt32(ScratchBuffer s, uint v)
-    {
-        BinaryPrimitives.WriteUInt32LittleEndian(s.Reserve(4), v);
-        s.Commit(4);
-    }
-
-    private static void WriteInt64(ScratchBuffer s, long v)
-    {
-        BinaryPrimitives.WriteInt64LittleEndian(s.Reserve(8), v);
-        s.Commit(8);
-    }
-
-    private static void WriteUInt64(ScratchBuffer s, ulong v)
-    {
-        BinaryPrimitives.WriteUInt64LittleEndian(s.Reserve(8), v);
-        s.Commit(8);
-    }
-
-    /// <summary>
-    /// A growable byte buffer: what the writer actually needed from the five
-    /// <see cref="MemoryStream"/>s it used to hold — append spans, read the whole thing back.
-    ///
-    /// <para>Appends are made through <see cref="Reserve"/>/<see cref="Commit"/> so a caller
-    /// can format straight into the tail instead of into a stack or pooled buffer and copying.
-    /// Nothing here is thread-safe and nothing needs to be: one writer serialises one segment
-    /// on one thread.</para>
-    /// </summary>
-    private sealed class ScratchBuffer(int capacity)
-    {
-        public byte[] Buffer = new byte[capacity];
-        public int    Length;
-
-        public ReadOnlySpan<byte> Written => Buffer.AsSpan(0, Length);
-
-        public void Reset() => Length = 0;
-
-        /// <summary>Room for <paramref name="count"/> bytes at the end — NOT yet part of the
-        /// buffer; the caller fills it and calls <see cref="Commit"/>.</summary>
-        public Span<byte> Reserve(int count)
-        {
-            EnsureCapacity(Length + count);
-            return Buffer.AsSpan(Length, count);
-        }
-
-        public void Commit(int count) => Length += count;
-
-        /// <remarks>
-        /// NOT SELF-APPEND SAFE: <paramref name="src"/> must not point into <see cref="Buffer"/>.
-        /// <see cref="Reserve"/> can resize, which leaves the caller's span over the OLD array —
-        /// it would copy the right bytes from a buffer nothing reads again — and even without a
-        /// resize the destination may overlap the source. No caller does this (every source is
-        /// another buffer, a memo, or the producer's own payload) and none should; a buffer that
-        /// needs to repeat itself should <see cref="Reserve"/> and copy under its own eye.
-        /// </remarks>
-        public void Append(ReadOnlySpan<byte> src)
-        {
-            if (src.IsEmpty) return;
-            src.CopyTo(Reserve(src.Length));
-            Length += src.Length;
-        }
-
-        public void AppendByte(byte value)
-        {
-            EnsureCapacity(Length + 1);
-            Buffer[Length++] = value;
-        }
-
-        public void EnsureCapacity(int needed)
-        {
-            if (Buffer.Length >= needed) return;
-            long grown = Math.Max(needed, Math.Min((long)Buffer.Length * 2, int.MaxValue));
-            Array.Resize(ref Buffer, (int)grown);
-        }
     }
 
     /// <summary>
@@ -1155,6 +1004,8 @@ public sealed class SegmentWriter : IDisposable
         // accumulators — the bloom filter is NativeMemory, so leaking it leaks off-heap.
         _sink?.Dispose();
         _sink = null;
+        _page.Dispose();
+        _pageBytes.Dispose();
         _bw.Dispose();
         _fs.Dispose();
     }

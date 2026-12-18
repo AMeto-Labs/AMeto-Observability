@@ -13,11 +13,18 @@ namespace Ameto.Storage.Columnar;
 /// </summary>
 internal sealed class PageBuilder : IDisposable
 {
-    public const int DefaultMaxRows  = 8192;
-    public const int DefaultMaxBytes = 4 * 1024 * 1024;
+    /// <summary>
+    /// Where a page ends when nobody says otherwise: at the first of these it reaches. The
+    /// measurements behind the two numbers are on <c>SegmentWriter.PageRows</c>.
+    /// </summary>
+    public const int DefaultMaxRows  = 4096;
+    public const int DefaultMaxBytes = 512 * 1024;
 
-    /// <summary>zstd level of a page written by a flush.</summary>
-    public const int DefaultQuality = 3;
+    /// <summary>
+    /// zstd level of a page when nobody says otherwise: the one a flush writes at. See
+    /// <c>SegmentWriter.FlushQuality</c> for the measurement behind it.
+    /// </summary>
+    public const int DefaultQuality = 1;
 
     /// <summary>
     /// Maps inside maps that are pulled apart into columns, the event's own map counted. A map nested
@@ -136,6 +143,26 @@ internal sealed class PageBuilder : IDisposable
 
     public void Add(in SegmentEventRef ev)
     {
+        _text.Clear();
+        int template = Encode(ev.MessageTemplate), service = Encode(ev.ServiceName);
+        var utf8 = _text.Written;
+        Add(in ev, utf8.Slice(0, template), utf8.Slice(template, service));
+    }
+
+    private int Encode(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        int n = Encoding.UTF8.GetBytes(text, _text.GetSpan(Encoding.UTF8.GetMaxByteCount(text.Length)));
+        _text.Advance(n);
+        return n;
+    }
+
+    /// <summary>
+    /// Adds an event whose template and service name the caller holds in UTF-8 already (empty for
+    /// none): a segment writer encodes each once for its own counts, and a page need not again.
+    /// </summary>
+    public void Add(in SegmentEventRef ev, ReadOnlySpan<byte> templateUtf8, ReadOnlySpan<byte> serviceUtf8)
+    {
         if (_rows >= PageFormat.MaxRows) throw new InvalidOperationException("The page is full.");
 
         _rows++;
@@ -145,8 +172,8 @@ internal sealed class PageBuilder : IDisposable
         if (ev.TimestampUtcTicks < _minTimestamp) _minTimestamp = ev.TimestampUtcTicks;
         if (ev.TimestampUtcTicks > _maxTimestamp) _maxTimestamp = ev.TimestampUtcTicks;
 
-        AddText(_templates, _templateCodes, ev.MessageTemplate);
-        AddText(_services, _serviceCodes, ev.ServiceName);
+        AddText(_templates, _templateCodes, ev.MessageTemplate, templateUtf8);
+        AddText(_services, _serviceCodes, ev.ServiceName, serviceUtf8);
 
         if (ev.HasTraceId)
         {
@@ -195,9 +222,9 @@ internal sealed class PageBuilder : IDisposable
         _stagedBytes += 40 + properties.Length + ev.ExceptionPayload.Length + ev.MessageTemplate.Length;
     }
 
-    private void AddText(StringColumnBuilder column, Dictionary<string, int> codes, string? text)
+    private static void AddText(StringColumnBuilder column, Dictionary<string, int> codes, string? text, ReadOnlySpan<byte> utf8)
     {
-        if (string.IsNullOrEmpty(text))
+        if (utf8.IsEmpty)
         {
             column.Add(default);
             return;
@@ -205,18 +232,14 @@ internal sealed class PageBuilder : IDisposable
 
         // Templates and service names are interned upstream: the same string object comes back for
         // every event of a template, and its number is then one lookup by reference.
-        if (column.IsDictionary && codes.TryGetValue(text, out int known))
+        if (column.IsDictionary && codes.TryGetValue(text!, out int known))
         {
             column.AddCode(known);
             return;
         }
 
-        _text.Clear();
-        int max = Encoding.UTF8.GetMaxByteCount(text.Length);
-        int n   = Encoding.UTF8.GetBytes(text, _text.GetSpan(max));
-        _text.Advance(n);
-        int code = column.Add(_text.Written);
-        if (code >= 0 && codes.Count < StringColumnBuilder.MaxDictionary) codes[text] = code;
+        int code = column.Add(utf8);
+        if (code >= 0 && codes.Count < StringColumnBuilder.MaxDictionary) codes[text!] = code;
     }
 
     // ── Pulling one event's map apart ────────────────────────────────────────

@@ -858,9 +858,16 @@ internal sealed class PageReader : IDisposable
         }
     }
 
-    public void Dispose()
+    /// <summary>Forgets the open page. The buffers stay, for the next one.</summary>
+    public void Close() => Forget();
+
+    /// <summary>
+    /// Forgets the open page and gives every buffer back to the pool. The reader opens the next
+    /// page as before; its buffers grow again as that page needs them.
+    /// </summary>
+    public void Release()
     {
-        _zstd.Dispose();
+        Forget();
         _scratchA.Dispose();
         _scratchB.Dispose();
         _lengths.Dispose();
@@ -893,5 +900,11 @@ internal sealed class PageReader : IDisposable
         _usedStamp.Dispose();
         _usedCount.Dispose();
         foreach (var column in _columns) column.Dispose();
+    }
+
+    public void Dispose()
+    {
+        Release();
+        _zstd.Dispose();
     }
 }

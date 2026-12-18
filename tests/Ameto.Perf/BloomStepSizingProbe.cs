@@ -48,6 +48,17 @@ public sealed class BloomStepSizingProbe : IDisposable
     /// </summary>
     private const long GroupBudget = 1L * 1024 * 1024;
 
+    /// <summary>
+    /// The page, scaled down with the group. A group is sealed between two pages, and the seal
+    /// that ends a group whose filter is filling looks one page ahead, so both are right "to about
+    /// a page": under a hundredth of a production group, which is 64 MB of half-megabyte pages.
+    /// At this probe's budget a production page would be half a group, and the filter of a group
+    /// that turns dense would be spent inside its first page, before the seal had once been asked.
+    /// 64 KB is the block the budget was scaled against before a block became a page, so the
+    /// numbers in the summary above still describe what runs here.
+    /// </summary>
+    private const int PageBytes = 64 * 1024;
+
     private readonly ITestOutputHelper _out;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-bloomstep-" + Guid.NewGuid().ToString("N"));
 
@@ -189,7 +200,7 @@ public sealed class BloomStepSizingProbe : IDisposable
         string p     = Path.Combine(_dir, name + ".seg");
         var    built = new List<SegmentIndexBuilder>();
         using (var source = MergingSegmentEventSource.Open(paths))
-        using (var writer = new SegmentWriter(p, GroupBudget))
+        using (var writer = new SegmentWriter(p, GroupBudget) { PageBytesCut = PageBytes })
         {
             writer.WriteEvents(source, (count, termsPerEvent) =>
             {
@@ -203,16 +214,15 @@ public sealed class BloomStepSizingProbe : IDisposable
         var costs = new List<GroupCost>();
         using (var reader = SegmentReader.Open(p))
         {
-            var    groups = reader.Groups;
-            byte[] blk    = [];
+            var groups = reader.Groups;
             for (int g = 0; g < groups.Length; g++)
             {
                 using var bloom = reader.RentBloomFilterBytes(g);
-                // Payload per group, from the blocks themselves — terms per PAYLOAD BYTE is the
+                // Payload per group, as its blocks give it — terms per PAYLOAD BYTE is the
                 // density that decides saturation, because payload is what seals a group.
                 long payload = 0;
                 for (int b = 0; b < groups[g].BlockCount; b++)
-                    payload += reader.ReadBlockInto(groups[g].FirstBlock + b, ref blk);
+                    payload += reader.StagedBytesOfBlock(groups[g].FirstBlock + b);
                 costs.Add(new GroupCost(g, groups[g].EventCount,
                                         g < built.Count ? built[g].BloomTermsAdded : 0,
                                         bloom.Span.Length, payload));

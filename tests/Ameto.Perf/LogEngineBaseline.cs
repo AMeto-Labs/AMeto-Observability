@@ -28,6 +28,7 @@ namespace Ameto.Perf;
 ///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus loggen --events 1000000 --out result.json
 ///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus D:\data\segments --redact --out result.json
 ///   … --against earlier.json     also compares the answers, and exits 1 when one differs
+///   … --page-rows 2048 --page-bytes 262144     writes pages of another size than the default
 /// </code>
 ///
 /// <para>The corpus is either the seeded generator of tools/loggen or a folder of existing
@@ -62,6 +63,13 @@ internal static partial class LogEngineBaseline
         string? outFile   = Arg("--out");
         bool   redact     = args.Contains("--redact");
 
+        // The page a segment is cut into, for choosing its size by what the queries and the
+        // merges then cost. Process-wide, and set before any writer exists.
+        if (Arg("--page-rows") is { } pageRows)
+            SegmentWriter.DefaultPageRows = int.Parse(pageRows, CultureInfo.InvariantCulture);
+        if (Arg("--page-bytes") is { } pageBytes)
+            SegmentWriter.DefaultPageBytesCut = int.Parse(pageBytes, CultureInfo.InvariantCulture);
+
         CultureInfo.CurrentCulture = CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
         Console.OutputEncoding = Encoding.UTF8;
 #if DEBUG
@@ -82,6 +90,8 @@ internal static partial class LogEngineBaseline
                 : await WriteFromSegmentsAsync(bodies, corpus, newest);
             Console.WriteLine($"corpus {(redact ? "(segments)" : corpus)}: {count:N0} events, " +
                               $"{new FileInfo(bodies).Length / MB:F1} MB of CLEF msgpack, flush every {flushEvery:N0}");
+            Console.WriteLine($"pages of up to {SegmentWriter.DefaultPageRows:N0} rows or " +
+                              $"{SegmentWriter.DefaultPageBytesCut:N0} staged bytes");
 
             // The bodies alone, for a prototype that wants the same events without the engine.
             if (Arg("--export") is { } export)
