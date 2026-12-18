@@ -45,7 +45,7 @@ namespace Ameto.Query.Filtering;
 ///   comparison := value  op  value
 ///   value    := property | string | number | 'true' | 'false' | 'null'
 ///   property := (ident | bracket_seg) ('.' ident | bracket_seg)*
-///   bracket_seg := '[' (string | number) ']'
+///   bracket_seg := '[' (string | number | '%') ']'     -- '%': any element of the list, only in the property a condition tests
 ///   op       := '=' | '!=' | '<>' | '<' | '<=' | '>' | '>='
 ///
 /// The parser reads the WHOLE expression or refuses it. Every diagnostic is a
@@ -1221,13 +1221,15 @@ public sealed class FilterParser
     }
 
     /// <summary>
-    /// Parses <c>(ident | '[' string ']') ('.' ident | '[' string ']')*</c> and
+    /// Parses <c>(ident | '[' string ']') ('.' ident | '[' (string | number | %) ']')*</c> and
     /// returns the canonical encoded form (segments joined by
     /// <see cref="PropertyPath.Separator"/>). The initial identifier may itself
     /// contain dots (the lexer merges <c>Foo.Bar</c> into a single token); those
     /// are also treated as segment separators. A path may also start with a
     /// bracket-quoted segment, e.g. <c>['1']['$type']</c>, which is necessary
     /// when the top-level property name is not a valid identifier.
+    /// A <c>[%]</c> is any element of the list there (<see cref="PropertyPath.AnyElement"/>); where one may stand is
+    /// for the caller to say (<see cref="RefuseAnyElement"/>), and the first one's place is left in <c>_anyElementAt</c>.
     /// </summary>
     private string ReadPropertyPath()
     {
@@ -1286,7 +1288,7 @@ public sealed class FilterParser
     /// between <c>[</c> and <c>]</c>). String literals are returned verbatim;
     /// numeric literals are returned prefixed with <see cref="PropertyPath.IndexMarker"/>
     /// so the evaluator can perform list-indexed lookups against array-valued
-    /// properties.
+    /// properties. A <c>%</c> is returned as <see cref="PropertyPath.AnyElement"/>.
     /// </summary>
     private string ReadBracketSegment()
     {
@@ -1306,7 +1308,7 @@ public sealed class FilterParser
             _pos++;
             return PropertyPath.AnyElement;
         }
-        throw new FormatException($"Expected quoted segment or numeric index at pos {t.Pos}");
+        throw new FormatException($"Expected quoted segment, numeric index or % at pos {t.Pos}");
     }
 
     private string ConsumeString()
@@ -1488,6 +1490,10 @@ public sealed class FilterParser
                     _pos++;
                     segs.Add(seg.Raw); // numeric string — evaluator treats as array index
                 }
+                else if (seg.Kind == TokenKind.AnyElement)
+                    throw new FormatException(
+                        $"Expected string key or numeric index at pos {seg.Pos}, not [%]: [%] is any element only in the property a " +
+                        "condition tests, as in items[%].id = 5 or has(items[%].id)");
                 else
                     throw new FormatException($"Expected string key or numeric index at pos {seg.Pos}");
                 Consume(TokenKind.RBracket);

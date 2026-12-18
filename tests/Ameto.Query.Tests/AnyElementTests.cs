@@ -199,7 +199,8 @@ public sealed class AnyElementTests
     [InlineData("toJson(Items[%]) = '[]'",           "Expected a property without [%] at pos 12" + Elsewhere)]
     [InlineData("round(Items[%].Qty, 1) = 1",        "Expected a property without [%] at pos 11" + Elsewhere)]
     [InlineData("length(Name) = Items[%].Qty",       "Expected a property without [%] at pos 20" + Elsewhere)]
-    [InlineData("fromJson(Body).items[%] = 1",       "Expected string key or numeric index at pos 21")]
+    [InlineData("fromJson(Body).items[%] = 1",       "Expected string key or numeric index at pos 21, not [%]" + Elsewhere)]
+    [InlineData("Items[true].Sku = 1",               "Expected quoted segment, numeric index or % at pos 6")]
     [InlineData("Items[%].Sku and A = 1",            "Expected a condition after the property with [%] at pos 13, as in items[%].id = 5")]
     [InlineData("A = 1 and Items[%].Sku",            "Expected a condition after the property with [%] at pos 22, as in items[%].id = 5")]
     public void Any_element_where_no_condition_tests_it_is_refused(string filter, string words) =>
