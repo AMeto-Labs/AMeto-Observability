@@ -97,7 +97,8 @@ public sealed class AnyElementTests
 
     /// <summary>
     /// A name with dots in it, as an OTLP attribute has, as the help says: found by its dotted spelling without a position,
-    /// and with one only in brackets. Spelled with dots, a position reads five names and finds nothing, [%] as [0].
+    /// and with one only in brackets. Spelled with dots, the name reads as four names, one inside the other, and with a
+    /// position after them finds nothing, [%] as [0].
     /// </summary>
     [Fact]
     public void A_name_with_dots_takes_a_position_in_brackets()
@@ -214,10 +215,13 @@ public sealed class AnyElementTests
     [InlineData("toJson(Items[%]) = '[]'",           "Expected a property without [%] at pos 12" + Elsewhere)]
     [InlineData("round(Items[%].Qty, 1) = 1",        "Expected a property without [%] at pos 11" + Elsewhere)]
     [InlineData("length(Name) = Items[%].Qty",       "Expected a property without [%] at pos 20" + Elsewhere)]
-    [InlineData("fromJson(Body).items[%] = 1",       "Expected string key or numeric index at pos 21, not [%]" + Elsewhere)]
+    [InlineData("fromJson(Body).items[%] = 1",       "Expected string key or numeric index at pos 21, not [%]: a fromJson() path takes no [%]; " +
+                                                     "[%] stands in a property of the event, as in items[%].id = 5 or has(items[%].id)")]
     [InlineData("Items[true].Sku = 1",               "Expected quoted segment, numeric index or % at pos 6")]
     [InlineData("Items[%].Sku and A = 1",            "Expected a condition after the property with [%] at pos 13, as in items[%].id = 5")]
     [InlineData("A = 1 and Items[%].Sku",            "Expected a condition after the property with [%] at pos 22, as in items[%].id = 5")]
+    [InlineData("Items[%].Sku and A in ['x']",       "Expected a condition after the property with [%] at pos 13, as in items[%].id = 5")]
+    [InlineData("Items[%].Sku and has(A)",           "Expected a condition after the property with [%] at pos 13, as in items[%].id = 5")]
     public void Any_element_where_no_condition_tests_it_is_refused(string filter, string words) =>
         Assert.Equal(words, Assert.Throws<FormatException>(() => CompiledFilter.Compile(filter)).Message);
 
@@ -232,6 +236,8 @@ public sealed class AnyElementTests
     /// <summary>The % outside [%] is the punctuation it was, and words that are no filter are the words they were.</summary>
     [Theory]
     [InlineData("Items[%]", "Items[]")]
+    [InlineData("Items[%].Sku timeout", "Items[].Sku timeout")]
+    [InlineData("Items[%].Sku and A=1", "Items[].Sku and A=1")]
     [InlineData("50% done", "50 done")]
     [InlineData("[%]", "[]")]
     [InlineData("progress [50%]", "progress [50]")]

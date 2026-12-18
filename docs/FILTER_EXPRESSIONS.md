@@ -183,15 +183,17 @@ has(Items[%].Discount)
   position: before the first name (`[%].Sku`), in the right-hand property of a comparison of two,
   in the argument of a function that reads the whole value (`length`, `elementAt`, `keys`,
   `toJson`, `coalesce`, `round` and the others) and in the value a function is compared with, in
-  a `fromJson()` path, in what a query counts or groups by, and with no condition after it in a
-  filter of more than that (`Items[%].Sku and A = 1`). A filter of `Items[%].Sku` and nothing
-  else is a search for its words, as `Items[0].Sku` alone is.
+  a `fromJson()` path, in what a query counts or groups by, and with no condition after it where
+  the input is plainly an expression: a comparison with spaces around its sign
+  (`Items[%].Sku and A = 1`), an `in [` or a call of a filter function. Anywhere else such input
+  is a search for its words, as `Items[%].Sku` and `Items[%].Sku timeout` are, and `Items[0].Sku`
+  alone is.
 - It is answered from the index as `Items[0].Sku` is: the index files every element under
   `Items.Sku`.
 - A name with dots in it, as an OTLP attribute has (`http.request.header.accept`), is found by
   its dotted spelling only without a position. With `[%]` or `[0]`, write the name in brackets:
   `['http.request.header.accept'][%] = 'json'`. Spelled with dots,
-  `http.request.header.accept[%]` is read as five names, one inside the other, and finds nothing.
+  `http.request.header.accept[%]` is read as four names, one inside the other, and finds nothing.
 - A filter or an alert rule with `[%]` does not read on a version before it; to go back, take
   the `[%]` out first.
 
@@ -420,7 +422,8 @@ The first node the XPath finds in a property that holds an XML document, or the 
 nested 64 deep. A document nested further matches nothing, as one that is not well formed does. A DOCTYPE is passed over,
 so a document that uses an entity declared there matches nothing either. The XPath is XPath 1.0, and one that does not
 read as that is refused where the filter is read, as is one with a prefix, a variable or a function XPath 1.0 does not
-have: a name in a namespace is matched as `//*[local-name()='a']`.
+have: a name in a namespace is matched as `//*[local-name()='a']`. `id()` is refused too, wherever it stands in the
+XPath: a document read here has no IDs, and an element is found by its attribute, as `//*[@id='x']`.
 
 ```
 fromXml(Soap, '//code') = '200'

@@ -177,7 +177,7 @@ public sealed class FilterRegexTests
         Assert.Equal(needsTheEnd, PastTheCap(alone, pattern).Wrong > 0);
         Assert.Equal(needsTheEnd, built.ToString() != pattern);
         var past = PastTheCap(built, pattern);
-        Assert.True(past.Grown >= AtTheCap, $"setup: the automaton grew by {past.Grown} bytes, short of its cap");
+        Assert.True(past.NfaStates > 0, $"setup: the automaton did not go past its cap (states of its NFA: {past.NfaStates})");
         Assert.Equal((0, 0), (past.Wrong, past.WrongGroups));
     }
 
@@ -290,16 +290,16 @@ public sealed class FilterRegexTests
     /// <summary>
     /// What the regex answers otherwise than the backtracking engine once its automaton is as large as it gets, of 500
     /// values, each a stretch of the same text with a "z" after it: how many it matches otherwise, and how many it matches
-    /// with other groups (regexExtract reads them). And what it allocated growing there, the witness that it is at its cap.
+    /// with other groups (regexExtract reads them). And how many states of its NFA it built growing there, the witness
+    /// that it is past its cap.
     /// </summary>
-    private static (int Wrong, int WrongGroups, long Grown) PastTheCap(Regex regex, string pattern)
+    private static (int Wrong, int WrongGroups, int? NfaStates) PastTheCap(Regex regex, string pattern)
     {
         var random = new Random(1);
-        long before = GC.GetAllocatedBytesForCurrentThread();
         string first = Text(random, 1_000, "abcd ");
         regex.IsMatch(first);
         for (int i = 0; i < 60; i++) regex.IsMatch(Text(random, 5_000, "abcd "));
-        long grown = GC.GetAllocatedBytesForCurrentThread() - before;
+        int? nfaStates = NfaStates(regex);
 
         int wrong = 0, wrongGroups = 0;
         for (int length = 200; length < 700; length++)
@@ -308,15 +308,23 @@ public sealed class FilterRegexTests
             if (regex.IsMatch(value) != Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant)) wrong++;
             if (Shape(regex.Match(value)) != Shape(Regex.Match(value, pattern, RegexOptions.CultureInvariant))) wrongGroups++;
         }
-        return (wrong, wrongGroups, grown);
+        return (wrong, wrongGroups, nfaStates);
     }
 
     /// <summary>
-    /// What an automaton has allocated by the time it is at its cap, at the least: some 45 MB here for each pattern of the
-    /// theory (TraceQL measured 41 to 70 over nine patterns), against 0.6 MB for <c>(c.{100}z)</c>, which this text does not
-    /// grow — the text itself is that much.
+    /// How many states of its NFA an automaton has built: none until it is at its cap, where .NET turns from the DFA to
+    /// the NFA. Over the text above <c>(c.{0,100}z)$</c> and <c>(c.{100}z)$</c> build 102 of them, after some 6 500
+    /// states of the DFA, and <c>(?i)(c.{60}z)$</c> 62, after 12 288; <c>(c.{100}z)</c>, which this text does not grow,
+    /// none, with 5 states of the DFA. Read where .NET 10 keeps them, as <see cref="FilterRegex.ReadsByTheGeneralLoop"/>
+    /// reads what it reads; null where this runtime keeps them elsewhere.
     /// </summary>
-    private const long AtTheCap = 8 << 20;
+    private static int? NfaStates(Regex regex)
+    {
+        const System.Reflection.BindingFlags Hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        object? factory = typeof(Regex).GetField("factory", Hidden)?.GetValue(regex);
+        object? matcher = factory?.GetType().GetField("_matcher", Hidden)?.GetValue(factory);
+        return (matcher?.GetType().GetField("_nfaIdByCoreId", Hidden)?.GetValue(matcher) as System.Collections.ICollection)?.Count;
+    }
 
     private sealed class NoSegments : ISegmentProvider
     {

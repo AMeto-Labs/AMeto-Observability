@@ -1492,8 +1492,8 @@ public sealed class FilterParser
                 }
                 else if (seg.Kind == TokenKind.AnyElement)
                     throw new FormatException(
-                        $"Expected string key or numeric index at pos {seg.Pos}, not [%]: [%] is any element only in the property a " +
-                        "condition tests, as in items[%].id = 5 or has(items[%].id)");
+                        $"Expected string key or numeric index at pos {seg.Pos}, not [%]: a fromJson() path takes no [%]; [%] stands " +
+                        "in a property of the event, as in items[%].id = 5 or has(items[%].id)");
                 else
                     throw new FormatException($"Expected string key or numeric index at pos {seg.Pos}");
                 Consume(TokenKind.RBracket);
