@@ -106,8 +106,11 @@ Two properties compared with each other (`A = B`) compare by the numbers they ho
 `B = A` agree whatever their types: an integer equals a floating-point value only where that value
 is exactly the integer.
 The results of functions (`round`, `bucket`, `toNumber`, …) are compared as doubles that are equal
-within 1e-15, since their own arithmetic can land a hair off the value meant. A NaN or an infinity among them is found by
-its name, as a stored one is: `coalesce(Ratio, 0) = 'NaN'`.
+within 1e-15, since their own arithmetic can land a hair off the value meant. `coalesce` and `elementAt` give the event's
+own value, and a NaN or an infinity they give is found by its name, as a stored one is: `coalesce(Ratio, 0) = 'NaN'`.
+A function that computes from a number — `round`, `bucket`, `toNumber`, `totalMilliseconds`, `toTimeString`,
+`toHexString` — matches nothing for a NaN, so neither `= 'NaN'` nor `<> 'NaN'` holds there. `round`, `toNumber` and
+`totalMilliseconds` keep an infinity, found by its name; `bucket` matches nothing for one either.
 
 `contains`, `startsWith`, `endsWith`, `like`, `in`, the regex functions and the text functions
 read a number as its invariant digits — `12.5`, never `12,5`, and `-` as the minus sign —
