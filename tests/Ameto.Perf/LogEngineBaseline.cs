@@ -29,6 +29,7 @@ namespace Ameto.Perf;
 ///   dotnet run -c Release --project tests/Ameto.Perf -- baseline --corpus D:\data\segments --redact --out result.json
 ///   … --against earlier.json     also compares the answers, and exits 1 when one differs
 ///   … --page-rows 2048 --page-bytes 262144     writes pages of another size than the default
+///   … --index pages [--term-bits 12 --trigram-bits 8 --gram-bits 10]     indexes pages, not rows; 0 bits leaves a filter out
 /// </code>
 ///
 /// <para>The corpus is either the seeded generator of tools/loggen or a folder of existing
@@ -70,6 +71,29 @@ internal static partial class LogEngineBaseline
         if (Arg("--page-bytes") is { } pageBytes)
             SegmentWriter.DefaultPageBytesCut = int.Parse(pageBytes, CultureInfo.InvariantCulture);
 
+        // The index a segment gets: the one that names rows (what is shipped, and the default) or
+        // the one that names pages, with the bits each of its filters spends on an entry — a
+        // filter given no bits is not written.
+        PageIndexOptions? pageIndex = null;
+        switch (Arg("--index") ?? "rows")
+        {
+            case "rows": break;
+            case "pages":
+                int Number(string name, int otherwise) =>
+                    Arg(name) is { } text ? int.Parse(text, CultureInfo.InvariantCulture) : otherwise;
+                var d = PageIndexOptions.Default;
+                pageIndex = d with
+                {
+                    TermBits    = Number("--term-bits", d.TermBits),
+                    TrigramBits = Number("--trigram-bits", d.TrigramBits),
+                    GramBits    = Number("--gram-bits", d.GramBits),
+                    GramLength  = Number("--gram-length", d.GramLength),
+                    GramWindow  = Number("--gram-window", d.GramWindow),
+                };
+                break;
+            default: throw new ArgumentException("--index is 'rows' or 'pages'");
+        }
+
         CultureInfo.CurrentCulture = CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
         Console.OutputEncoding = Encoding.UTF8;
 #if DEBUG
@@ -92,6 +116,10 @@ internal static partial class LogEngineBaseline
                               $"{new FileInfo(bodies).Length / MB:F1} MB of CLEF msgpack, flush every {flushEvery:N0}");
             Console.WriteLine($"pages of up to {SegmentWriter.DefaultPageRows:N0} rows or " +
                               $"{SegmentWriter.DefaultPageBytesCut:N0} staged bytes");
+            Console.WriteLine(pageIndex is null
+                ? "index: names rows"
+                : $"index: names pages — bits an entry: terms {pageIndex.TermBits}, trigrams {pageIndex.TrigramBits}, " +
+                  $"grams {pageIndex.GramBits} (of {pageIndex.GramLength}, one kept in {pageIndex.GramWindow})");
 
             // The bodies alone, for a prototype that wants the same events without the engine.
             if (Arg("--export") is { } export)
@@ -100,7 +128,7 @@ internal static partial class LogEngineBaseline
                 return 0;
             }
 
-            var result = await MeasureAsync(Path.Combine(dir, "data"), bodies, count, flushEvery, rounds, newest, redact);
+            var result = await MeasureAsync(Path.Combine(dir, "data"), bodies, count, flushEvery, rounds, newest, redact, pageIndex);
             if (outFile is not null)
                 await File.WriteAllTextAsync(outFile, JsonSerializer.Serialize(
                     result with { Corpus = redact ? "segments" : corpus, Seed = seed },
@@ -238,7 +266,8 @@ internal static partial class LogEngineBaseline
     // ── The run ──────────────────────────────────────────────────────────────
 
     private static async Task<Result> MeasureAsync(
-        string data, string bodies, int count, int flushEvery, int rounds, DateTimeOffset newest, bool redact)
+        string data, string bodies, int count, int flushEvery, int rounds, DateTimeOffset newest, bool redact,
+        PageIndexOptions? pageIndex)
     {
         Directory.CreateDirectory(data);
         var opts = new ServerOptions { DataDirectory = data };
@@ -249,7 +278,8 @@ internal static partial class LogEngineBaseline
             NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromDays(1));
         var hints = new IndexBuildHints();
         int depth = opts.Indexing.MaxPropertyFlattenDepth;
-        engine.IndexSinkFactory = (c, t) => new SegmentIndexBuilder(c, depth, t, hints, null);
+        if (pageIndex is null) engine.IndexSinkFactory = (c, t) => new SegmentIndexBuilder(c, depth, t, hints, null);
+        else                   engine.IndexSinkFactory = (_, _) => new PageIndexBuilder(depth, pageIndex);
         var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
 
         Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");
@@ -330,7 +360,8 @@ internal static partial class LogEngineBaseline
     private static Weight Weigh(StorageEngine engine)
     {
         long total = 0, inverted = 0, trigram = 0, bloom = 0, events = 0;
-        int files = 0, groups = 0;
+        long pageTerms = 0, pageTrigrams = 0, pageGrams = 0;
+        int files = 0, groups = 0, pages = 0, indexedPages = 0;
         foreach (var s in engine.ListSegments())
         {
             files++;
@@ -340,12 +371,31 @@ internal static partial class LogEngineBaseline
             for (int g = 0; g < r.Groups.Length; g++)
             {
                 groups++;
-                using (var x = r.RentInvertedIndexBytes(g)) inverted += x.Span.Length;
+                pages += r.Groups[g].BlockCount;
+                using (var x = r.RentInvertedIndexBytes(g))
+                {
+                    inverted += x.Span.Length;
+                    // A page index lies where the inverted section did: weighed with it, and its
+                    // three filters apart.
+                    if (r.IndexSectionLead(g) == PageIndexSection.Magic &&
+                        PageIndexSection.TryOpen(x.Span, r.Groups[g].BlockCount, out var index))
+                    {
+                        indexedPages += index.Pages;
+                        for (int p = 0; p < index.Pages; p++)
+                        {
+                            var (terms, trigrams, grams) = index.FilterBytes(p);
+                            pageTerms    += terms;
+                            pageTrigrams += trigrams;
+                            pageGrams    += grams;
+                        }
+                    }
+                }
                 using (var x = r.RentTrigramIndexBytes(g))  trigram  += x.Span.Length;
                 using (var x = r.RentBloomFilterBytes(g))   bloom    += x.Span.Length;
             }
         }
-        return new Weight(files, groups, events, total, total - inverted - trigram - bloom, inverted, trigram, bloom);
+        return new Weight(files, groups, events, total, total - inverted - trigram - bloom, inverted, trigram, bloom,
+                          pages, indexedPages, pageTerms, pageTrigrams, pageGrams);
     }
 
     // ── Queries ──────────────────────────────────────────────────────────────
@@ -363,7 +413,7 @@ internal static partial class LogEngineBaseline
             questions = (await Facts.ReadAsync(NewExecutor(cache))).Questions();
 
         Console.WriteLine();
-        Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10}  filter");
+        Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10} {"pages",6} {"built",8}  filter");
         var results = new List<QueryResult>();
         foreach (var q in questions)
         {
@@ -385,7 +435,7 @@ internal static partial class LogEngineBaseline
             // Repeated for half a second at least: the process clock moves in steps of 15.6 ms on Windows,
             // and a query of one millisecond would read as nothing or as a step.
             var again = new List<double>();
-            double cpu; long alloc;
+            double cpu; long alloc; int pages; long built;
             using (var cache = NewCache())
             {
                 var exec = NewExecutor(cache);
@@ -403,11 +453,17 @@ internal static partial class LogEngineBaseline
                 }
                 cpu   = (Environment.CpuUsage.TotalTime.TotalMilliseconds - c0) / again.Count;
                 alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / again.Count;
+
+                // Once more, outside the windows, for what the query opened: nothing else reads here.
+                long p0 = SegmentReader.PagesOpened, b0 = SegmentReader.RowsMaterialised;
+                await DrainAsync(exec, engine, q);
+                pages = (int)(SegmentReader.PagesOpened - p0);
+                built = SegmentReader.RowsMaterialised - b0;
             }
 
-            var res = new QueryResult(q.Name, redact ? null : q.Text, rows, sha, Median(first), Median([.. again]), cpu, alloc);
+            var res = new QueryResult(q.Name, redact ? null : q.Text, rows, sha, Median(first), Median([.. again]), cpu, alloc, pages, built);
             results.Add(res);
-            Console.WriteLine($"{res.Name,-26} {res.Rows,8:N0} {res.FirstMs,9:F1} {res.AgainMs,9:F1} {res.CpuMs,8:F1} {res.AllocatedBytes / 1024.0,10:N0}  {(redact ? "" : q.Text)}");
+            Console.WriteLine($"{res.Name,-26} {res.Rows,8:N0} {res.FirstMs,9:F1} {res.AgainMs,9:F1} {res.CpuMs,8:F1} {res.AllocatedBytes / 1024.0,10:N0} {res.PagesOpened,6:N0} {res.RowsBuilt,8:N0}  {(redact ? "" : q.Text)}");
         }
         return [.. results];
     }
@@ -656,15 +712,27 @@ internal static partial class LogEngineBaseline
         long PeakPrivateBytes, double CpuMicrosPerEvent, double AllocatedPerEvent);
 
     private sealed record Weight(
-        int Files, int Groups, long EventCount, long Total, long Events, long Inverted, long Trigram, long Bloom)
+        int Files, int Groups, long EventCount, long Total, long Events, long Inverted, long Trigram, long Bloom,
+        int Pages = 0, int IndexedPages = 0, long PageTerms = 0, long PageTrigrams = 0, long PageGrams = 0)
     {
-        public void Print(string name) => Console.WriteLine(
-            $"{name,-14} {Files,6} {Total / (double)EventCount,8:F1} {Events / (double)EventCount,8:F1} {Inverted / (double)EventCount,9:F1} " +
-            $"{Trigram / (double)EventCount,8:F1} {Bloom / (double)EventCount,7:F1} {100.0 * (Inverted + Trigram + Bloom) / Total,8:F1}");
+        public void Print(string name)
+        {
+            Console.WriteLine(
+                $"{name,-14} {Files,6} {Total / (double)EventCount,8:F1} {Events / (double)EventCount,8:F1} {Inverted / (double)EventCount,9:F1} " +
+                $"{Trigram / (double)EventCount,8:F1} {Bloom / (double)EventCount,7:F1} {100.0 * (Inverted + Trigram + Bloom) / Total,8:F1}");
+            // The page index is the "inverted" column above; here its three filters apart, and
+            // what is left of it (headers, directories, checksums).
+            if (IndexedPages > 0)
+                Console.WriteLine(
+                    $"{"",-14} {"",6} page index of {IndexedPages:N0} of {Pages:N0} pages: terms {PageTerms / (double)EventCount:F2}, " +
+                    $"trigrams {PageTrigrams / (double)EventCount:F2}, grams {PageGrams / (double)EventCount:F2}, " +
+                    $"frame {(Inverted - PageTerms - PageTrigrams - PageGrams) / (double)EventCount:F2} B/event");
+        }
     }
 
     private sealed record QueryResult(
-        string Name, string? Text, int Rows, string Answer, double FirstMs, double AgainMs, double CpuMs, long AllocatedBytes);
+        string Name, string? Text, int Rows, string Answer, double FirstMs, double AgainMs, double CpuMs, long AllocatedBytes,
+        int PagesOpened = 0, long RowsBuilt = 0);
 
     private sealed record Result(
         string Runtime, int Cores, string Corpus, int Seed, int EventCount, int FlushEvery, Phase[] Phases, int Merges,
