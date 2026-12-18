@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Logging;
 
 namespace Ameto.Query.Filtering;
 
@@ -19,8 +21,8 @@ namespace Ameto.Query.Filtering;
 /// Only the fallback carries that timeout: the linear engine checks the clock too, and a
 /// budget there would turn a big value on a loaded box into a silently missing row.</para>
 ///
-/// <para><b>The linear engine's patterns have an end that matches nothing</b>
-/// (<see cref="ReadByTheGeneralLoop"/>): without it .NET 10 answers some values without their last
+/// <para><b>The linear engine reads every pattern by its general loop</b>
+/// (<see cref="ReadByTheGeneralLoop"/>): by its faster one, .NET 10 and 11 answer some values without their last
 /// character.</para>
 /// </summary>
 internal static class FilterRegex
@@ -42,17 +44,31 @@ internal static class FilterRegex
     private static readonly ConcurrentDictionary<(string Pattern, bool IgnoreCase), Regex> Cache = new();
     private const int MaxCached = 256;
 
+    /// <summary>The regex of <see cref="Build"/>, built once per pattern and kept in <see cref="Cache"/>.</summary>
+    /// <exception cref="FormatException">As <see cref="Build"/>.</exception>
+    public static Regex Compile(string pattern, bool ignoreCase)
+    {
+        var key = (pattern, ignoreCase);
+        if (Cache.TryGetValue(key, out var cached)) return cached;
+
+        var built = Build(pattern, ignoreCase);
+        if (Cache.Count >= MaxCached) Cache.Clear();
+        Cache[key] = built;
+        return built;
+    }
+
+    /// <summary>
+    /// The regex a filter runs for the pattern, built anew and kept by nothing: what <see cref="Compile"/> keeps. A test
+    /// that grows an automaton to its cap builds here, so the tens of MB it holds go with the test.
+    /// </summary>
     /// <exception cref="FormatException">
     /// The pattern is not a valid regex. Thrown as the parser's own error type so a bad
     /// pattern is reported the same way as any other filter syntax error — and at parse
     /// time, rather than from the middle of a result stream, which is where the static
     /// per-event call used to throw it.
     /// </exception>
-    public static Regex Compile(string pattern, bool ignoreCase)
+    internal static Regex Build(string pattern, bool ignoreCase)
     {
-        var key = (pattern, ignoreCase);
-        if (Cache.TryGetValue(key, out var cached)) return cached;
-
         var options = RegexOptions.CultureInvariant
                     | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
 
@@ -77,24 +93,39 @@ internal static class FilterRegex
             // refuses them at construction. The timeout is what stands in for it.
             built = new Regex(pattern, options, MatchTimeout);
         }
-
-        if (Cache.Count >= MaxCached) Cache.Clear();
-        Cache[key] = built;
         return built;
     }
 
     /// <summary>
-    /// The pattern with <c>(?:|\Z[^\n])</c> after it: nothing, or a character past the end, which no value has. It matches
-    /// what the pattern alone does, its groups the same — AND IT IS NOT REDUNDANT. .NET 10 reads a pattern with a
-    /// <c>\Z</c> in it by its general loop, and one without by a faster one, which is wrong where the automaton has grown to
-    /// its cap: a value whose last character needs a state the automaton does not have is answered without that character.
-    /// Measured, <c>a.{0,100}z</c> after 300 KB of text answered 500 values of 500 wrong, and the pattern stays in
-    /// <see cref="Cache"/> until a restart.
+    /// The linear engine's regex for the pattern, read by .NET's general loop. .NET reads a pattern with a <c>\Z</c> in it
+    /// (or a <c>$</c>, which is one without <c>(?m)</c>) by its general loop, and one without by a faster one, which is
+    /// wrong where the automaton has grown to its cap: a value whose last character needs a state the automaton does not
+    /// have is answered without that character. Measured, <c>a.{0,100}z</c> after 300 KB of text answered 500 values of
+    /// 500 wrong, and the pattern stays in <see cref="Cache"/> until a restart.
     ///
-    /// <para>After the pattern and not beside it: the engine still finds where a match may start by the pattern's own first
-    /// characters. Measured over values of 80 B to 100 KB, ordinary patterns take what they took.</para>
+    /// <para>So the pattern alone where .NET says it reads it by the general loop already
+    /// (<see cref="ReadsByTheGeneralLoop"/>), and the pattern with an end that matches nothing where it does not
+    /// (<see cref="WithAnEndThatMatchesNothing"/>). Not by the pattern's text: <c>x|[^\s\S]$</c> ends in a <c>$</c>, and
+    /// .NET drops that branch, which matches nothing, with its <c>$</c> — read alone, it is answered wrong. Alone where it
+    /// may be, because the end costs a pattern that ends in <c>$</c> the search from the end of the value: on values of
+    /// 100 KB, <c>(a|b)c$</c> took 0.165 ms a value with the end and 0.0015 without it, <c>ms$</c> 0.081 and 0.0018,
+    /// <c>(?i)error$</c> 0.54 and 0.0015. One that ends otherwise reads the value through either way.</para>
     /// </summary>
     private static Regex ReadByTheGeneralLoop(string pattern, RegexOptions options)
+    {
+        var alone = new Regex(pattern, options);
+        return ReadsByTheGeneralLoop(alone) == true ? alone : WithAnEndThatMatchesNothing(pattern, options);
+    }
+
+    /// <summary>
+    /// The pattern with <c>(?:|\Z[^\n])</c> after it: nothing, or a character past the end, which no value has. It matches
+    /// what the pattern alone does, its groups the same, and has the <c>\Z</c> that puts it in .NET's general loop.
+    ///
+    /// <para>After the pattern and not beside it: the engine still finds where a match may start by the pattern's own first
+    /// characters. Over values of 80 B to 2 KB and of 100 KB, <c>timeout</c>, <c>(?i)error</c>, <c>user=\w+</c>,
+    /// <c>.*Exception.*</c> and <c>[0-9a-f]{32}</c> took within 7 % of what they take alone.</para>
+    /// </summary>
+    private static Regex WithAnEndThatMatchesNothing(string pattern, RegexOptions options)
     {
         const string End = @")(?:|\Z[^\n])";
         try { return new Regex("(?:" + pattern + End, options); }
@@ -104,5 +135,45 @@ internal static class FilterRegex
             // break ends the comment, and is nothing else to a pattern under (?x).
             return new Regex("(?:" + pattern + "\n" + End, options);
         }
+    }
+
+    private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    private static readonly FieldInfo? RegexFactory = typeof(Regex).GetField("factory", Hidden);
+
+    /// <summary>
+    /// Whether .NET reads a linear-engine regex by its general loop, as its own matcher records it (.NET 10 and 11 keep
+    /// that in <c>_containsEndZAnchor</c>); null where this runtime keeps it elsewhere, and then the pattern gets the end.
+    /// Reflection once per pattern built — never per value.
+    /// </summary>
+    internal static bool? ReadsByTheGeneralLoop(Regex regex)
+    {
+        object? factory = RegexFactory?.GetValue(regex);
+        object? matcher = factory?.GetType().GetField("_matcher", Hidden)?.GetValue(factory);
+        return matcher?.GetType().GetField("_containsEndZAnchor", Hidden)?.GetValue(matcher) as bool?;
+    }
+
+    /// <summary>True when this runtime says which loop reads a pattern: <c>$</c> by the general one, <c>a</c> by the other.</summary>
+    internal static bool TheLoopIsKnown =>
+        _loopIsKnown ??= ReadsByTheGeneralLoop(new Regex("$", RegexOptions.NonBacktracking)) == true
+                      && ReadsByTheGeneralLoop(new Regex("a", RegexOptions.NonBacktracking)) == false;
+    private static bool? _loopIsKnown;
+    private static int   _warned;
+
+    /// <summary>Says once per process that this runtime does not say which loop reads a pattern (<see cref="WarnOnce"/>).</summary>
+    internal static void WarnIfTheLoopIsUnknown(ILogger logger) => WarnOnce(logger, TheLoopIsKnown, ref _warned);
+
+    /// <summary>
+    /// Every pattern then gets the end, and one that ends in <c>$</c> is read through to the end of every value, which is
+    /// slower; nothing else says so. Returns whether it wrote.
+    /// </summary>
+    internal static bool WarnOnce(ILogger logger, bool loopIsKnown, ref int warned)
+    {
+        if (loopIsKnown || Interlocked.Exchange(ref warned, 1) != 0) return false;
+        logger.LogWarning(
+            "This .NET ({Version}) does not say which loop its linear regex engine reads a pattern by, so every pattern " +
+            "of a filter is given an end that keeps the general loop. A pattern that ends in $ is then read through to " +
+            "the end of each value, and a search with one is slower. FilterRegex reads this from .NET 10 and 11.",
+            Environment.Version);
+        return true;
     }
 }
