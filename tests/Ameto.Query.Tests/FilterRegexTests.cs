@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Query.Filtering;
 
 namespace Ameto.Query.Tests;
@@ -9,6 +11,9 @@ namespace Ameto.Query.Tests;
 /// </summary>
 public sealed class FilterRegexTests
 {
+    // Each group by its number: whether it took part, where, and how long. The name is the number's, from the pattern.
+    private static string Shape(Match m) => !m.Success ? "none" : string.Join(" ", m.Groups.Cast<Group>().Select(static g => g.Success ? $"{g.Index}+{g.Length}" : "-"));
+
     private static string Text(Random random, int length, string letters) =>
         string.Create(length, (random, letters), static (span, s) => { for (int i = 0; i < span.Length; i++) span[i] = s.letters[s.random.Next(s.letters.Length)]; });
 
@@ -128,9 +133,6 @@ public sealed class FilterRegexTests
             }
         }
         Assert.True(asked > 5_000 && found > 1_000 && grouped > 500, $"setup: {found} of {asked} found, {grouped} with groups");
-
-        // Each group by its number: whether it took part, where, and how long. The name is the number's, from the pattern.
-        static string Shape(Match m) => !m.Success ? "none" : string.Join(" ", m.Groups.Cast<Group>().Select(static g => g.Success ? $"{g.Index}+{g.Length}" : "-"));
     }
 
     /// <summary>
@@ -152,6 +154,8 @@ public sealed class FilterRegexTests
     [InlineData("(c.{0,100}z)(?#c)$",      false)]
     [InlineData("(c.{0,100}z)|x{0}$",      false)]
     [InlineData("(c.{0,100}z)\\\\?$",      false)]
+    [InlineData("(c.{100}z)$",             false)]   // of fixed length: searched for from the end of the value
+    [InlineData("(?i)(c.{60}z)$",          false)]
     [InlineData("(c.{0,100}z)",            true)]
     [InlineData("(c.{0,100}z)\\z",         true)]
     [InlineData("(c.{0,100}z)$?",          true)]
@@ -170,9 +174,76 @@ public sealed class FilterRegexTests
         var alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
         var built = FilterRegex.Build(pattern, ignoreCase: false);
 
-        Assert.Equal(needsTheEnd, WrongPastTheCap(alone, pattern) > 0);
+        Assert.Equal(needsTheEnd, PastTheCap(alone, pattern).Wrong > 0);
         Assert.Equal(needsTheEnd, built.ToString() != pattern);
-        Assert.Equal(0, WrongPastTheCap(built, pattern));
+        var past = PastTheCap(built, pattern);
+        Assert.True(past.Grown >= AtTheCap, $"setup: the automaton grew by {past.Grown} bytes, short of its cap");
+        Assert.Equal((0, 0), (past.Wrong, past.WrongGroups));
+    }
+
+    /// <summary>
+    /// Alone only where .NET is known to say which loop reads a pattern and says the general one: a field that is missing
+    /// (null), or one a later .NET keeps with another meaning, gives the end.
+    /// </summary>
+    [Theory]
+    [InlineData(true,  true,  true)]
+    [InlineData(true,  false, false)]
+    [InlineData(true,  null,  false)]
+    [InlineData(false, true,  false)]
+    [InlineData(false, null,  false)]
+    public void A_pattern_is_kept_alone_only_where_dotnet_is_known_to_read_it_by_the_general_loop(
+        bool loopIsKnown, bool? readsByTheGeneralLoop, bool keptAlone) =>
+        Assert.Equal(keptAlone, FilterRegex.KeptAlone(loopIsKnown, readsByTheGeneralLoop));
+
+    /// <summary>
+    /// On a .NET taken not to say which loop reads a pattern, the query executor writes it down once, and a pattern that
+    /// ends in <c>$</c> gets the end like any other.
+    /// </summary>
+    [Fact]
+    public void A_dotnet_that_does_not_say_is_written_down_by_the_query_executor()
+    {
+        const string Pattern = "took \\d+ ms$";
+        var logger = new CountingLogger();
+        try
+        {
+            FilterRegex.TakeTheLoopAs(false);
+            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            Assert.Equal(1, logger.Warnings);
+            Assert.NotEqual(Pattern, FilterRegex.Build(Pattern, ignoreCase: false).ToString());
+        }
+        finally { FilterRegex.TakeTheLoopAs(null); }
+        Assert.Equal(Pattern, FilterRegex.Build(Pattern, ignoreCase: false).ToString());
+    }
+
+    /// <summary>
+    /// A pattern with neither <c>$</c> nor <c>Z</c> in its text is never read by the general loop alone, so it gets the end
+    /// without being built alone first: over patterns of every kind of atom, the escapes of both among them.
+    /// </summary>
+    [Fact]
+    public void Only_a_pattern_with_a_dollar_or_a_Z_in_it_may_be_read_by_the_general_loop_alone()
+    {
+        string[] atoms = ["a", ".", "\\w", "(a|b)", "\\b", "^", "$", "\\A", "\\z", "\\Z", "(?m)$", "(?-m:$)", "[$]", "\\$", "\\x24",
+                          "\\u005A", "\\p{Zs}", "(?i:z)", "\n", "(?#$)", "(?:x|$)", "\\B", "(?=a)"];
+        string[] times = ["", "", "*", "?", "{2}"];
+        var random = new Random(5);
+        int general = 0, without = 0;
+        for (int i = 0; i < 3_000; i++)
+        {
+            string pattern = "";
+            for (int n = random.Next(1, 5); n > 0; n--) pattern += atoms[random.Next(atoms.Length)] + times[random.Next(times.Length)];
+            Regex alone;
+            try { alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException) { continue; }
+            bool? readsByTheGeneralLoop = FilterRegex.ReadsByTheGeneralLoop(alone);
+            if (!FilterRegex.MayEndAtTheEnd(pattern))
+            {
+                without++;
+                Assert.True(readsByTheGeneralLoop == false, $"{Regex.Escape(pattern)} is read by the general loop");
+            }
+            else if (readsByTheGeneralLoop == true) general++;
+        }
+        Assert.True(general > 300 && without > 300, $"setup: {general} by the general loop, {without} without $ or Z");
     }
 
     /// <summary>What <see cref="FilterRegex.Build"/> builds is what <see cref="FilterRegex.Compile"/> keeps, built anew each time.</summary>
@@ -217,26 +288,43 @@ public sealed class FilterRegexTests
     }
 
     /// <summary>
-    /// How many of 500 values the regex answers otherwise than the backtracking engine once its automaton is as large as it
-    /// gets: each value is a stretch of the same text with a "z" after it.
+    /// What the regex answers otherwise than the backtracking engine once its automaton is as large as it gets, of 500
+    /// values, each a stretch of the same text with a "z" after it: how many it matches otherwise, and how many it matches
+    /// with other groups (regexExtract reads them). And what it allocated growing there, the witness that it is at its cap.
     /// </summary>
-    private static int WrongPastTheCap(Regex regex, string pattern)
+    private static (int Wrong, int WrongGroups, long Grown) PastTheCap(Regex regex, string pattern)
     {
         var random = new Random(1);
+        long before = GC.GetAllocatedBytesForCurrentThread();
         string first = Text(random, 1_000, "abcd ");
         regex.IsMatch(first);
         for (int i = 0; i < 60; i++) regex.IsMatch(Text(random, 5_000, "abcd "));
+        long grown = GC.GetAllocatedBytesForCurrentThread() - before;
 
-        int wrong = 0;
+        int wrong = 0, wrongGroups = 0;
         for (int length = 200; length < 700; length++)
         {
             string value = first[..length] + "z";
             if (regex.IsMatch(value) != Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant)) wrong++;
+            if (Shape(regex.Match(value)) != Shape(Regex.Match(value, pattern, RegexOptions.CultureInvariant))) wrongGroups++;
         }
-        return wrong;
+        return (wrong, wrongGroups, grown);
     }
 
-    private sealed class CountingLogger : Microsoft.Extensions.Logging.ILogger
+    /// <summary>
+    /// What an automaton has allocated by the time it is at its cap, at the least: some 45 MB here for each pattern of the
+    /// theory (TraceQL measured 41 to 70 over nine patterns), against 0.6 MB for <c>(c.{100}z)</c>, which this text does not
+    /// grow — the text itself is that much.
+    /// </summary>
+    private const long AtTheCap = 8 << 20;
+
+    private sealed class NoSegments : ISegmentProvider
+    {
+        public IReadOnlyList<SegmentInfo> GetSegments(DateTimeOffset? from, DateTimeOffset? to) => [];
+        public IHotTierReader OpenHotTierReader() => throw new NotSupportedException("a test of the constructor reads nothing");
+    }
+
+    private sealed class CountingLogger : Microsoft.Extensions.Logging.ILogger<QueryExecutor>
     {
         public int Warnings;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;

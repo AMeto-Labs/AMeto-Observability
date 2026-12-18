@@ -107,15 +107,30 @@ internal static class FilterRegex
     /// (<see cref="ReadsByTheGeneralLoop"/>), and the pattern with an end that matches nothing where it does not
     /// (<see cref="WithAnEndThatMatchesNothing"/>). Not by the pattern's text: <c>x|[^\s\S]$</c> ends in a <c>$</c>, and
     /// .NET drops that branch, which matches nothing, with its <c>$</c> — read alone, it is answered wrong. Alone where it
-    /// may be, because the end costs a pattern that ends in <c>$</c> the search from the end of the value: on values of
-    /// 100 KB, <c>(a|b)c$</c> took 0.165 ms a value with the end and 0.0015 without it, <c>ms$</c> 0.081 and 0.0018,
-    /// <c>(?i)error$</c> 0.54 and 0.0015. One that ends otherwise reads the value through either way.</para>
+    /// may be, because the end costs a pattern of fixed length that ends in <c>$</c> the search from the end of the value:
+    /// on values of 100 KB, <c>(a|b)c$</c> took 0.165 ms a value with the end and 0.0015 without it, <c>ms$</c> 0.081 and
+    /// 0.0018, <c>(?i)error$</c> 0.54 and 0.0015. One of a length that varies (<c>line \d+$</c>) or that ends otherwise
+    /// reads the value through either way.</para>
+    ///
+    /// <para>A pattern with neither <c>$</c> nor <c>Z</c> in its text has no <c>\Z</c> for .NET to find, so it gets the end
+    /// without being built alone first.</para>
     /// </summary>
     private static Regex ReadByTheGeneralLoop(string pattern, RegexOptions options)
     {
+        if (!MayEndAtTheEnd(pattern)) return WithAnEndThatMatchesNothing(pattern, options);
         var alone = new Regex(pattern, options);
-        return ReadsByTheGeneralLoop(alone) == true ? alone : WithAnEndThatMatchesNothing(pattern, options);
+        return KeptAlone(TheLoopIsKnown, ReadsByTheGeneralLoop(alone)) ? alone : WithAnEndThatMatchesNothing(pattern, options);
     }
+
+    /// <summary>Whether the text has a <c>$</c> or a <c>Z</c>: the two ways a <c>\Z</c> gets into a pattern.</summary>
+    internal static bool MayEndAtTheEnd(string pattern) => pattern.AsSpan().IndexOfAny('$', 'Z') >= 0;
+
+    /// <summary>
+    /// The pattern is kept alone only where this runtime is known to say which loop reads a pattern AND says the general
+    /// one for this pattern. A field that is missing (null) or that a later .NET keeps with another meaning gives the end:
+    /// the end is right on any .NET, only slower for some patterns.
+    /// </summary>
+    internal static bool KeptAlone(bool loopIsKnown, bool? readsByTheGeneralLoop) => loopIsKnown && readsByTheGeneralLoop == true;
 
     /// <summary>
     /// The pattern with <c>(?:|\Z[^\n])</c> after it: nothing, or a character past the end, which no value has. It matches
@@ -159,20 +174,31 @@ internal static class FilterRegex
     private static bool? _loopIsKnown;
     private static int   _warned;
 
+    /// <summary>
+    /// For a test: what <see cref="TheLoopIsKnown"/> is taken to be from here on (null: read it again), and the warning
+    /// not yet written. Patterns built meanwhile stay in <see cref="Cache"/> as they were built.
+    /// </summary>
+    internal static void TakeTheLoopAs(bool? loopIsKnown)
+    {
+        _loopIsKnown = loopIsKnown;
+        Volatile.Write(ref _warned, 0);
+    }
+
     /// <summary>Says once per process that this runtime does not say which loop reads a pattern (<see cref="WarnOnce"/>).</summary>
     internal static void WarnIfTheLoopIsUnknown(ILogger logger) => WarnOnce(logger, TheLoopIsKnown, ref _warned);
 
     /// <summary>
-    /// Every pattern then gets the end, and one that ends in <c>$</c> is read through to the end of every value, which is
-    /// slower; nothing else says so. Returns whether it wrote.
+    /// Every pattern then gets the end, and one .NET would search from the end of a value — of fixed length, ending in
+    /// <c>$</c> — is read from its start instead, which is slower; nothing else says so. Returns whether it wrote.
     /// </summary>
     internal static bool WarnOnce(ILogger logger, bool loopIsKnown, ref int warned)
     {
         if (loopIsKnown || Interlocked.Exchange(ref warned, 1) != 0) return false;
         logger.LogWarning(
             "This .NET ({Version}) does not say which loop its linear regex engine reads a pattern by, so every pattern " +
-            "of a filter is given an end that keeps the general loop. A pattern that ends in $ is then read through to " +
-            "the end of each value, and a search with one is slower. FilterRegex reads this from .NET 10 and 11.",
+            "of a filter is given an end that keeps the general loop. A pattern of fixed length that ends in $, as ms$, " +
+            "is then read from the start of each value rather than searched for from its end, and a search with one is " +
+            "slower. FilterRegex reads this from .NET 10 and 11.",
             Environment.Version);
         return true;
     }
