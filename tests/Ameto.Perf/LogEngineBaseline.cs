@@ -32,6 +32,7 @@ namespace Ameto.Perf;
 ///   … --index pages [--term-bits 12 --trigram-bits 8 --gram-bits 10]     indexes pages, not rows; 0 bits leaves a filter out
 ///   … --no-copy     a merge builds every page from its rows, and moves none as it is
 ///   … --merge-every 1     merges after every flush, as a running server does, not once at the end
+///   … --pin 2 --warm-ms 30     for telling the machine from the engine: see <see cref="Pin"/> and <see cref="s_warmMs"/>
 /// </code>
 ///
 /// <para>The corpus is either the seeded generator of tools/loggen or a folder of existing
@@ -83,6 +84,8 @@ internal static partial class LogEngineBaseline
         // what a count of flushes here stands for: after every so many, the merges run until
         // nothing is left for them.
         int mergeEvery = int.Parse(Arg("--merge-every") ?? "0", CultureInfo.InvariantCulture);
+        if (Arg("--pin") is { } pin) Pin(int.Parse(pin, CultureInfo.InvariantCulture));
+        s_warmMs = int.Parse(Arg("--warm-ms") ?? "0", CultureInfo.InvariantCulture);
 
         // The index a segment gets: the one that names rows (what is shipped, and the default) or
         // the one that names pages, with the bits each of its filters spends on an entry — a
@@ -276,6 +279,35 @@ internal static partial class LogEngineBaseline
         w.Flush();
     }
 
+    // ── Telling the machine from the engine ──────────────────────────────────
+
+    /// <summary>
+    /// Holds the process to the first <paramref name="processors"/> logical processors, at high
+    /// priority. A short burst of work — a small flush between two waits for the disk — is timed
+    /// by where the scheduler puts it and at what clock that core is running, as much as by what
+    /// it does; on one core every burst of the run meets the same conditions.
+    /// </summary>
+    private static void Pin(int processors)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        using var me = Process.GetCurrentProcess();
+        me.ProcessorAffinity = (nint)((1L << Math.Clamp(processors, 1, 62)) - 1);
+        me.PriorityClass     = ProcessPriorityClass.High;
+    }
+
+    /// <summary>
+    /// Milliseconds a core is kept busy right before each flush, outside every window. If a flush
+    /// costs more after a merge that had little to compute, and this takes the difference away,
+    /// the difference was the core coming up to speed and not the flush's own work.
+    /// </summary>
+    private static int s_warmMs;
+
+    private static void KeepBusy(int milliseconds)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(t0).TotalMilliseconds < milliseconds) Thread.SpinWait(256);
+    }
+
     // ── The run ──────────────────────────────────────────────────────────────
 
     private static async Task<Result> MeasureAsync(
@@ -314,7 +346,22 @@ internal static partial class LogEngineBaseline
             }
         }
 
+        // What the merges did between the last flush and this one — 0 nothing, 1 merged and moved
+        // no page, 2 moved pages — and what a flush took after each.
+        int      passBefore = 0;
+        int[]    flushesAfter = new int[3];
+        double[] flushMsAfter = new double[3], flushUserAfter = new double[3], flushKernelAfter = new double[3];
+        long[]   flushFaultsAfter = new long[3];
+
         async Task MergeToAFixpointAsync()
+        {
+            int  merged0 = merges;
+            long moved0  = SegmentWriter.PagesCopied;
+            try { await Passes(); }
+            finally { passBefore = merges == merged0 ? 0 : SegmentWriter.PagesCopied == moved0 ? 1 : 2; }
+        }
+
+        async Task Passes()
         {
             while (true)
             {
@@ -354,10 +401,21 @@ internal static partial class LogEngineBaseline
                 if (inTier >= flushEvery || written >= count)
                 {
                     inTier = 0;
+                    if (s_warmMs > 0) KeepBusy(s_warmMs);
+                    long flushed0 = Stopwatch.GetTimestamp();
+                    var  cpu0     = Environment.CpuUsage;
+                    long faults0  = PageFaults();
                     flush.Start();
                     await engine.FlushHotTierAsync();
                     await Task.WhenAll(engine.InFlightFlushTasks());
                     flush.Stop();
+                    flushesAfter[passBefore]++;
+                    flushMsAfter[passBefore] += Stopwatch.GetElapsedTime(flushed0).TotalMilliseconds;
+                    var cpu1 = Environment.CpuUsage;
+                    flushUserAfter[passBefore]   += (cpu1.UserTime - cpu0.UserTime).TotalMilliseconds;
+                    flushKernelAfter[passBefore] += (cpu1.PrivilegedTime - cpu0.PrivilegedTime).TotalMilliseconds;
+                    flushFaultsAfter[passBefore] += PageFaults() - faults0;
+                    passBefore = 0;
                     Count(ref flushedBytes, pages: false);
                     if (mergeEvery > 0 && ++flushes % mergeEvery == 0) await MergeToAFixpointAsync();
                 }
@@ -381,6 +439,17 @@ internal static partial class LogEngineBaseline
                           $"{(flushedBytes + mergedBytes) / (double)afterMerge.Total:F2}x of the final size");
         Console.WriteLine($"pages the merges wrote: {mergedPages:N0}, of them moved as they were {pagesCopied:N0}" +
                           $" ({(mergedPages == 0 ? 0 : 100.0 * pagesCopied / mergedPages):F0} %), built long to take a short tail {pagesStretched:N0}");
+        if (mergeEvery > 0)
+        {
+            // Each: how many, and what one took — on the clock, in the process's own code, in the
+            // kernel, and in pages of memory it had to be given.
+            string After(int kind) => flushesAfter[kind] == 0
+                ? "none"
+                : $"{flushesAfter[kind]} of {flushMsAfter[kind] / flushesAfter[kind]:F1} ms" +
+                  $" (user {flushUserAfter[kind] / flushesAfter[kind]:F1}, kernel {flushKernelAfter[kind] / flushesAfter[kind]:F1}," +
+                  $" {flushFaultsAfter[kind] / flushesAfter[kind]:N0} page faults)";
+            Console.WriteLine($"a flush after: no merge — {After(0)}; a merge that moved no page — {After(1)}; one that moved pages — {After(2)}");
+        }
         Console.WriteLine();
         Console.WriteLine($"{"size, B/event",-14} {"files",6} {"total",8} {"events",8} {"inverted",9} {"trigram",8} {"bloom",7} {"index %",8}");
         afterFlush.Print("after flush");
@@ -724,6 +793,14 @@ internal static partial class LogEngineBaseline
             Console.WriteLine($"{p.Name,-8} {p.CpuMicrosPerEvent,10:F2} {p.WallMs,9:F0} {p.AllocatedPerEvent,11:F0} {$"{p.Gen0}/{p.Gen1}/{p.Gen2}",12} {p.GcPauseMs,12:F0} {p.PeakPrivateBytes / MB,16:F0}");
             return p;
         }
+    }
+
+    /// <summary>Page faults of the process so far: memory it touched that had to be given to it or brought back.</summary>
+    private static long PageFaults()
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        var c = new MemoryCounters { Size = (uint)Marshal.SizeOf<MemoryCounters>() };
+        return GetProcessMemoryInfo(-1, ref c, c.Size) ? c.PageFaultCount : 0;
     }
 
     private static long PrivateBytes()
