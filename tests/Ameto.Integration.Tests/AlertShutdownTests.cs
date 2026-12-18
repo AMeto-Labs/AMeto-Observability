@@ -231,6 +231,27 @@ public sealed class AlertShutdownTests
         rig.AssertStillFiring();
     }
 
+    /// <summary>
+    /// The hosted services that stop the evaluator and the stores hand the host the teardown's own task, and do not await
+    /// it themselves: an await of theirs that could not be set up (out of memory) would end the stop with that error while
+    /// the teardown runs, and the host would stop the next service. Read off the methods, as no seam reaches such an await.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(AlertEvaluator), "Ameto.Alerts.AlertsHostedService")]
+    [InlineData(typeof(Ameto.Metrics.Storage.MetricStorageEngine), "Ameto.Metrics.MetricStorageHostedService")]
+    [InlineData(typeof(TraceStorageEngine), "Ameto.Tracing.TraceStorageHostedService")]
+    [InlineData(typeof(TraceStorageEngine), "Ameto.Tracing.SpanDrainerService")]
+    public void A_hosted_stop_does_not_await_its_teardown(Type inAssemblyOf, string service)
+    {
+        var type = inAssemblyOf.Assembly.GetType(service, throwOnError: true)!;
+        foreach (string name in (string[])["StopAsync", "DisposeAsync"])
+        {
+            var method = type.GetMethod(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)!;
+            Assert.True(method.GetCustomAttributes(typeof(System.Runtime.CompilerServices.AsyncStateMachineAttribute), false).Length == 0,
+                $"{type.Name}.{name} is an async method");
+        }
+    }
+
     private static AlertState StateOf(AlertEvaluator evaluator, string ruleId) =>
         evaluator.GetStates().Single(s => s.RuleId == ruleId).State;
 

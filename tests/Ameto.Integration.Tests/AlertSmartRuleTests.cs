@@ -3486,10 +3486,12 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
     /// <summary>
     /// And when that wait cannot be set up — out of memory at the await (AlertShutdownTests has the wait for the loop):
-    /// the stop still returns only after they are answered.
+    /// the stop still returns only after they are answered. The teardown's await of the drain, or the drain's own await.
     /// </summary>
-    [Fact]
-    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications()
+    [Theory]
+    [InlineData("<DisposeCoreAsync>")]
+    [InlineData("<DrainSendsAsync>")]
+    public async Task A_stop_that_cannot_set_up_its_wait_still_waits_for_the_notifications(string failedIn)
     {
         var time = new ManualTimeProvider();
         var wire = new GatedWebhook("hooks.invalid");
@@ -3504,7 +3506,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         int failed = 0;
         bool Fails(Type stateMachine)
         {
-            if (stateMachine.DeclaringType != typeof(AlertEvaluator) || !stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal)) return false;
+            if (stateMachine.DeclaringType != typeof(AlertEvaluator) || !stateMachine.Name.Contains(failedIn, StringComparison.Ordinal)) return false;
             Interlocked.Increment(ref failed);
             return true;
         }

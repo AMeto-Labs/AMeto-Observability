@@ -2170,12 +2170,17 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// that does not answer, it does not go in that time, and the receivers that answer are not held
     /// by it. What is still unanswered then is said in the log, and left — each send logs its own failure.
     /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task DrainSendsAsync()
     {
         var sending = _sending.ToArray();
         if (sending.Length == 0) return;
-        try { await Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time).ConfigureAwait(false); }
-        catch (TimeoutException)
+        // How the wait ended is read off its task. The await throws only when it cannot be set up (out of memory), and the
+        // wait is then polled for: before, that was taken for a send's failure, and the stop went on at once.
+        Task wait = Task.WhenAll(sending.Select(static s => s.Key)).WaitAsync(SendDrainLimit, _time);
+        try { await wait.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { SharedTeardown.Poll(wait); }
+        if (wait.Exception?.InnerException is TimeoutException)   // a send's own failure it logs itself
         {
             try
             {
@@ -2187,7 +2192,6 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             }
             catch (Exception) { /* the line is lost; the teardown is not */ }
         }
-        catch (Exception) { /* a send logs its own failure */ }
     }
 
     private sealed class MutableState
