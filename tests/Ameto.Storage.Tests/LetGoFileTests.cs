@@ -17,7 +17,9 @@ namespace Ameto.Storage.Tests;
 /// <para>The catalog now names them: the generation that takes a segment out puts its file name on the manifest's
 /// list of files let go of, the delete is tried again on the index worker's tick until the file system says the
 /// <c>.trc</c> and every sidecar are gone, and a start deletes a listed file instead of reading it. A refusal is
-/// made here by a seam that throws for chosen paths, on every system: Linux removes a file under an open handle.</para>
+/// made here by a seam that throws for chosen paths, on every system: Linux removes a file under an open handle. One
+/// test holds a file as <c>main</c>'s own code can be made to meet it — a handle that does not share delete, which
+/// Windows alone refuses — and runs on Windows only.</para>
 ///
 /// <para>A removal the catalog refused to write is kept and written again — by the index worker before it adopts
 /// anything, by a merge of the unnamed output, at the stop — and what a start lets go of itself (a damaged
@@ -75,9 +77,10 @@ public sealed class LetGoFileTests : IDisposable
         Assert.Equal(new[] { name }, TraceManifest.Load(dir, NullLogger.Instance).Retired);
         Assert.Equal(new[] { name }, e.RetiredRetryForTest);
         Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
-                                 && l.Message.Contains(name,                   StringComparison.Ordinal)
-                                 && l.Message.Contains("by a merge",           StringComparison.Ordinal)
-                                 && l.Message.Contains("could not be deleted", StringComparison.Ordinal));
+                                 && l.Message.Contains(name,                     StringComparison.Ordinal)
+                                 && l.Message.Contains("by a merge",             StringComparison.Ordinal)
+                                 && l.Message.Contains("could not be deleted",   StringComparison.Ordinal)
+                                 && l.Message.Contains("They are not read again", StringComparison.Ordinal));
         Assert.Equal(200L, await SpansCounted(e));
 
         Assert.Equal(TimeSpan.FromSeconds(10), e.NextRetiredDeleteIn());
@@ -87,6 +90,9 @@ public sealed class LetGoFileTests : IDisposable
         Assert.False(e.RetryRetiredDeletes());                                   // due, and still held
         Assert.True(File.Exists(held));
         Assert.Equal(TimeSpan.FromSeconds(20), e.NextRetiredDeleteIn());          // the pause doubled
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Debug
+                                 && l.Message.Contains(name,                 StringComparison.Ordinal)
+                                 && l.Message.Contains("on this try either", StringComparison.Ordinal));
 
         refuse = false;
         now += 19_999;
@@ -396,6 +402,10 @@ public sealed class LetGoFileTests : IDisposable
         e.CompactSmallSegments();
         e._beforeCatalogRegistrationForTest = null;
         Assert.Equal(1, e.PendingRemovalsForTest);
+        Assert.Single(log.All, static l => l.Level == MsLogLevel.Warning
+                                        && l.Message.Contains("could not be deleted", StringComparison.Ordinal)
+                                        && l.Message.Contains("still names them",     StringComparison.Ordinal));
+        Assert.DoesNotContain(log.All, static l => l.Message.Contains("They are not read again", StringComparison.Ordinal));
 
         e._beforeCatalogRemovalForTest = static () => throw new IOException("injected: still refused");
         e.Dispose();
@@ -466,7 +476,8 @@ public sealed class LetGoFileTests : IDisposable
     public async Task What_retention_could_not_write_the_tick_writes()
     {
         string dir = Dir("retention-refused");
-        var    e   = Open(dir, load: false);
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
         long   now = 0;
         e._clockMsForTest = () => now;
         for (int k = 0; k < 10; k++) Write(e, 1 + (ulong)k, BaseNano + k * Ms);
@@ -478,6 +489,10 @@ public sealed class LetGoFileTests : IDisposable
         Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));
         Assert.Equal(1, e.PendingRemovalsForTest);
         Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments);    // still named on disk
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains("by retention",     StringComparison.Ordinal)
+                                 && l.Message.Contains(name,               StringComparison.Ordinal)
+                                 && l.Message.Contains("still names them", StringComparison.Ordinal));
         e.AdoptUnnamedSegments();                                                 // the tick, still refused
         Assert.Equal(1, e.PendingRemovalsForTest);
 
@@ -522,8 +537,12 @@ public sealed class LetGoFileTests : IDisposable
     public void An_output_whose_sources_the_catalog_still_names_is_not_adopted()
     {
         string dir = Dir("adoption-waits");
-        var    e   = Open(dir, load: false);
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        long   now = 0;
+        e._clockMsForTest = () => now;
         WriteTwoSources(e);
+        string[] names = [.. Sources(e).Select(static s => Path.GetFileName(s))];
         e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
         e.CompactSmallSegments();
         e._beforeCatalogRegistrationForTest = null;
@@ -540,6 +559,62 @@ public sealed class LetGoFileTests : IDisposable
         e._beforeCatalogRemovalForTest = null;
         e.AdoptUnnamedSegments();
         Assert.NotEqual(0UL, Assert.Single(e.ColdSegmentsForTest).SegmentId);
+        Assert.Equal(output, Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments.Values).FilePath);
+
+        // The sources' names the write listed are looked at, and taken off: their files went with the merge, and no
+        // line says they were deleted now.
+        Assert.Equal(names.Order(StringComparer.Ordinal), e.RetiredListedForTest.Order(StringComparer.Ordinal));
+        now += 10_000;
+        e.RetryRetiredDeletes();
+        Assert.Empty(e.RetiredListedForTest);
+        Assert.Empty(e.RetiredRetryForTest);
+        Assert.DoesNotContain(log.All, static l => l.Message.Contains("are deleted now", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// AN OUTPUT QUEUED WHILE ADOPTION RUNS WAITS FOR ITS REMOVAL. Adoption has copied its queue when a merge's catalog
+    /// write is refused: the merge keeps its removal and queues its output, and adoption, which writes the removals the
+    /// catalog refused only after its copy, writes this one too. It does not name the output: that waits for the next
+    /// pass, once its sources are out. Written before the copy, the removal went unseen, the copy held the output, and
+    /// the catalog named it beside its sources.
+    /// </summary>
+    [Fact]
+    public async Task An_output_queued_while_adoption_runs_waits_for_its_removal()
+    {
+        string dir = Dir("adoption-race");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        using var claimed  = new ManualResetEventSlim();
+        using var goMerge  = new ManualResetEventSlim();
+        using var copied   = new ManualResetEventSlim();
+        using var goAdopt  = new ManualResetEventSlim();
+        using var deleting = new ManualResetEventSlim();
+        e._compactionStageForTest = s =>
+        {
+            if (s != TraceStorageEngine.CompactionStage.Claimed) return;
+            claimed.Set();
+            goMerge.Wait(TimeSpan.FromSeconds(30));
+        };
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e._beforeRetiredDeleteForTest       = _ => deleting.Set();   // the merge has kept its removal and queued its output
+        e._adoptionQueueCopiedForTest       = () => { copied.Set(); goAdopt.Wait(TimeSpan.FromSeconds(30)); };
+        e.QueueForAdoptionForTest(Path.Combine(dir, "spans-none.trc"));   // something queued, or adoption has nothing to do
+
+        var merge = Task.Run(e.CompactSmallSegments);
+        Assert.True(claimed.Wait(TimeSpan.FromSeconds(30)), "the merge did not claim its sources");
+        var adopt = Task.Run(e.AdoptUnnamedSegments);
+        Assert.True(copied.Wait(TimeSpan.FromSeconds(30)), "adoption did not copy its queue");
+        goMerge.Set();
+        Assert.True(deleting.Wait(TimeSpan.FromSeconds(30)), "the merge did not reach its deletes");
+        goAdopt.Set();
+        await adopt.WaitAsync(TimeSpan.FromSeconds(30));
+        await merge.WaitAsync(TimeSpan.FromSeconds(30));
+        e._adoptionQueueCopiedForTest = null;
+
+        string output = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.Equal(0, e.PendingRemovalsForTest);
+        Assert.Empty(TraceManifest.Load(dir, NullLogger.Instance).Segments);     // the sources out, the output not yet in
+        e.AdoptUnnamedSegments();
         Assert.Equal(output, Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments.Values).FilePath);
     }
 
@@ -578,6 +653,144 @@ public sealed class LetGoFileTests : IDisposable
         var reopened = Open(dir);
         Assert.False(File.Exists(held), "the start read the held source again");
         Assert.Equal(300L, await SpansCounted(reopened));
+    }
+
+    /// <summary>
+    /// A MERGE OF THE UNNAMED OUTPUT REFUSED AGAIN KEEPS ONE REMOVAL FOR BOTH: its own, holding the first merge's, in
+    /// that one's place. The tick writes it and adopts the second output, and the next start counts each span once.
+    /// </summary>
+    [Fact]
+    public async Task A_merge_of_the_unnamed_output_refused_again_keeps_one_removal_for_both()
+    {
+        string dir = Dir("fold-refused");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        for (int k = 0; k < 100; k++) Write(e, 201 + (ulong)k, BaseNano + (400 + k) * Ms);
+        Flush(e);
+        e.CompactSmallSegments();                                                 // the output and the new segment, refused again
+        e._beforeCatalogRegistrationForTest = null;
+        string second = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        e.AdoptUnnamedSegments();
+        Assert.Equal(0, e.PendingRemovalsForTest);
+        Assert.Equal(second, Assert.Single(TraceManifest.Load(dir, NullLogger.Instance).Segments.Values).FilePath);
+        e.Dispose();
+        Assert.Equal(300L, await SpansCounted(Open(dir)));
+    }
+
+    /// <summary>
+    /// A MERGE THAT ENDS IN AN EXCEPTION KEEPS THE REMOVAL IT TOOK IN. The second merge takes in the first one's refused
+    /// removal, is refused itself, and ends in an exception before it keeps its own (out of memory, here a seam). The
+    /// first merge's removal still waits: the tick writes it and adopts the first output, and the next start counts each
+    /// span once. Taken out of the list before the write, it was lost, and the catalog named the first merge's sources
+    /// for good.
+    /// </summary>
+    [Fact]
+    public async Task A_merge_that_ends_in_an_exception_keeps_the_removal_it_took_in()
+    {
+        string dir = Dir("fold-throws");
+        var    e   = Open(dir, load: false);
+        WriteTwoSources(e);
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        string first = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        for (int k = 0; k < 100; k++) Write(e, 201 + (ulong)k, BaseNano + (400 + k) * Ms);
+        Flush(e);
+        e._compactionStageForTest = static s =>
+        {
+            if (s == TraceStorageEngine.CompactionStage.Catalogued) throw new InvalidOperationException("injected: the pass ends here");
+        };
+        e.CompactSmallSegments();
+        e._compactionStageForTest           = null;
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(2, e.ColdSegmentsForTest.Length);                            // the pass ended before its swap
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        e.AdoptUnnamedSegments();
+        Assert.Equal(0, e.PendingRemovalsForTest);
+        var named = TraceManifest.Load(dir, NullLogger.Instance).Segments.Values.Select(static s => s.FilePath).ToList();
+        Assert.Equal(2, named.Count);                                             // the first output and the new segment
+        Assert.Contains(first, named);
+        e.Dispose();
+        Assert.Equal(300L, await SpansCounted(Open(dir)));
+    }
+
+    /// <summary>
+    /// A REMOVAL KEPT AFTER THE STOP'S TRY IS SAID. A merge is at work when the stop begins, and nothing waits to be
+    /// written then: the stop's try has nothing to do, and the door closes with the merge still inside. Its catalog
+    /// write is refused there; the removal it keeps is not written — the door is closed — and the stop says so, as it
+    /// says a refusal of its own try.
+    /// </summary>
+    [Fact]
+    public async Task A_removal_kept_after_the_stops_try_is_said()
+    {
+        string dir = Dir("kept-after-stop");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        WriteTwoSources(e);
+        string[] sources = Sources(e);
+        using var claimed = new ManualResetEventSlim();
+        using var go      = new ManualResetEventSlim();
+        e._compactionStageForTest = s =>
+        {
+            if (s != TraceStorageEngine.CompactionStage.Claimed) return;
+            claimed.Set();
+            go.Wait(TimeSpan.FromSeconds(30));
+        };
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        var merge = Task.Run(e.CompactSmallSegments);
+        Assert.True(claimed.Wait(TimeSpan.FromSeconds(30)), "the merge did not claim its sources");
+
+        e._onWaitingForHeavyPhases = () => go.Set();   // the door is closed, and the stop waits for the merge
+        var stop = Task.Run(e.Dispose);
+        await merge.WaitAsync(TimeSpan.FromSeconds(30));
+        await stop.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(1, e.PendingRemovalsForTest);
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains("before the stop", StringComparison.Ordinal)
+                                 && sources.Any(s => l.Message.Contains(Path.GetFileName(s), StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// A NAME LEAVES THE LIST ONLY WHEN THE FILE SYSTEM SAYS ITS FILES ARE GONE — not when it could not look. The tick
+    /// deletes a held source once it is let go, but the look at its <c>.trc</c> fails: the name stays listed and on the
+    /// retry, and goes on the next try, when the look answers.
+    /// </summary>
+    [Fact]
+    public void A_name_whose_look_fails_stays_listed()
+    {
+        string dir = Dir("look-fails");
+        var    e   = Open(dir, load: false);
+        long   now = 0;
+        e._clockMsForTest = () => now;
+        WriteTwoSources(e);
+        string held = Sources(e)[0], name = Path.GetFileName(held);
+        e._beforeRetiredDeleteForTest = p => { if (p == held) throw new IOException("held by another program"); };
+        e.CompactSmallSegments();
+        Assert.Equal(new[] { name }, e.RetiredListedForTest);
+
+        e._beforeRetiredDeleteForTest = null;
+        now += 10_000;
+        Ameto.Core.FileRefusal.ForTest.Value = (p, a) =>
+            a == Ameto.Core.FileRefusal.Access.Look && p == held ? new IOException("injected: the share did not answer") : null;
+        try { e.RetryRetiredDeletes(); }
+        finally { Ameto.Core.FileRefusal.ForTest.Value = null; }
+        Assert.False(File.Exists(held), "the retry did not delete the file");     // gone, and the look could not say so
+        Assert.Equal(new[] { name }, e.RetiredListedForTest);
+        Assert.Equal(new[] { name }, e.RetiredRetryForTest);
+
+        now += 20_000;
+        e.RetryRetiredDeletes();
+        Assert.Empty(e.RetiredListedForTest);
+        Assert.Empty(e.RetiredRetryForTest);
     }
 
     // ── What a start lets go of itself ────────────────────────────────────────
@@ -634,6 +847,8 @@ public sealed class LetGoFileTests : IDisposable
     [Fact]
     public async Task A_sidecar_the_set_aside_could_not_move_is_listed_and_deleted()
     {
+        if (!OperatingSystem.IsWindows()) return;   // a move under a handle that does not share delete is refused on Windows alone
+
         string dir = Dir("left-beside"), kept = Dir("left-beside-kept");
         var    e   = Open(dir, load: false);
         WriteTwoSources(e);
@@ -671,12 +886,15 @@ public sealed class LetGoFileTests : IDisposable
     /// A SIDECAR IN <c>redundant/</c> GOES ONLY WHEN ITS <c>.trc</c> IS IN NEITHER PLACE. Retention deletes the sidecar
     /// whose <c>.trc</c> is "nowhere" — what a refused delete of a set-aside segment leaves, undatable, read by
     /// nothing — and keeps one whose <c>.trc</c> is "aside" beside it or "in place" in the data directory, where a
-    /// set-aside may still be under way for it.
+    /// set-aside may still be under way for it. A look at either place that fails — "unseen aside", "unseen in place" —
+    /// keeps it too: gone is only what the file system says is gone.
     /// </summary>
     [Theory]
-    [InlineData("nowhere",  false)]
-    [InlineData("aside",    true)]
-    [InlineData("in place", true)]
+    [InlineData("nowhere",         false)]
+    [InlineData("aside",           true)]
+    [InlineData("in place",        true)]
+    [InlineData("unseen aside",    true)]
+    [InlineData("unseen in place", true)]
     public async Task A_sidecar_in_redundant_goes_only_when_its_trc_is_in_neither_place(string trcIs, bool kept)
     {
         string dir   = Dir("orphan-" + trcIs.Replace(' ', '-'));
@@ -688,8 +906,18 @@ public sealed class LetGoFileTests : IDisposable
         File.WriteAllBytes(sidecar, [1, 2, 3]);
         if (trcIs == "aside")    File.WriteAllBytes(Path.Combine(aside, Stem + ".trc"), [1, 2, 3]);   // undated: kept
         if (trcIs == "in place") File.WriteAllBytes(Path.Combine(dir,   Stem + ".trc"), [1, 2, 3]);   // after the load: not read
+        string? unseen = trcIs switch
+        {
+            "unseen aside"    => Path.Combine(aside, Stem + ".trc"),
+            "unseen in place" => Path.Combine(dir,   Stem + ".trc"),
+            _                 => null,
+        };
+        if (unseen is not null)
+            Ameto.Core.FileRefusal.ForTest.Value = (p, a) =>
+                a == Ameto.Core.FileRefusal.Access.Look && p == unseen ? new IOException("injected: the share did not answer") : null;
 
-        await e.PruneAsync(TimeSpan.FromDays(1));
+        try { await e.PruneAsync(TimeSpan.FromDays(1)); }
+        finally { Ameto.Core.FileRefusal.ForTest.Value = null; }
         Assert.Equal(kept, File.Exists(sidecar));
     }
 

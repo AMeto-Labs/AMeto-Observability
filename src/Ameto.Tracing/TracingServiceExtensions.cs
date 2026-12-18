@@ -427,6 +427,10 @@ internal sealed class TraceIndexBackfillWorker(
         return due < wait ? due : wait;
     }
 
+    /// <summary>The earlier of two waits, either of which may be none.</summary>
+    private static TimeSpan? Earliest(TimeSpan? a, TimeSpan? b) =>
+        a is { } x && b is { } y ? (x < y ? x : y) : a ?? b;
+
     /// <summary>
     /// The idle sleep for the segments the cold scan could not open, once it has ended: until the
     /// earliest is due — <paramref name="due"/> — clamped to [<see cref="TraceWorkerPacing.DeferredMin"/>,
@@ -437,9 +441,6 @@ internal sealed class TraceIndexBackfillWorker(
     /// the point. A pass its budget stopped brings the worker back after its pause instead, without
     /// asking this.
     /// </summary>
-    private static TimeSpan? Earliest(TimeSpan? a, TimeSpan? b) =>
-        a is { } x && b is { } y ? (x < y ? x : y) : a ?? b;
-
     internal static TimeSpan IdleFor(TimeSpan? due, TraceWorkerPacing pace) =>
         due is { } d
             ? TimeSpan.FromTicks(Math.Clamp(d.Ticks, pace.DeferredMin.Ticks, pace.DeferredMax.Ticks))
