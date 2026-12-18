@@ -784,6 +784,23 @@ public sealed partial class StorageEngine
                 if ((published & (1 << lvl)) != 0 && _bootQuarantined.Contains(segId + (ulong)lvl))
                     published &= (byte)~(1 << lvl);
         }
+        // And never a level whose file is still under its name in an OLDER FORMAT. A scan that ran
+        // to its end has set every such file aside and recorded it above; one that FAILED as a whole
+        // counts as ended too (CatalogScanRanToItsEnd) and has judged only what it reached. Kept in
+        // the mask, such a level was skipped, the rest of the block written and the log deleted:
+        // its events were then in a file of the build before and nowhere this one reads — at the
+        // one start where that file is certain to be there, the first after an upgrade. Asked of
+        // the file itself, six bytes of it, for the few blocks an earlier run left half written.
+        for (int lvl = 0; lvl < LevelSegmentSlots; lvl++)
+        {
+            if ((published & (1 << lvl)) == 0) continue;
+            foreach (var file in Directory.EnumerateFiles(_segDir, $"{_options.NodeId.Value}-{segId + (ulong)lvl}-*.seg"))
+            {
+                if (!SegmentReader.HeaderNamesAnOlderFormat(file)) continue;
+                published &= (byte)~(1 << lvl);
+                break;
+            }
+        }
         return published;
     }
 

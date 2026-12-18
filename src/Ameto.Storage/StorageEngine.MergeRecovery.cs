@@ -135,11 +135,18 @@ public sealed partial class StorageEngine
         string output = manifest[..^".mergemanifest".Length];
 
         // A MERGE OF THE BUILD BEFORE, whose output a start has set aside as .seg.old (see the Older
-        // case below): the manifest waits with it, for that build. Not pinned and not read. It goes
-        // when its output does — only a .seg.old the file system says is GONE lets the sweep on, to
-        // find the output absent and delete the manifest; one it could not look at leaves the
-        // manifest for a later sweep, like any look that failed.
-        if (Look(output) == Presence.Gone && Look(output + OldFormatMark) != Presence.Gone) return;
+        // case below): the manifest waits with it, for that build, and nothing of it is this
+        // build's to read, pin or call unserved. Asked of the set-aside file FIRST, and let go of
+        // before the return. Asked of the output's own name first, a sweep whose look at that name
+        // failed went on to defer a verdict on a file that is not there — its span pinned, the store
+        // Degraded for an output "served by nobody" — and every later sweep returned here without
+        // undoing either, until a restart. The manifest goes when the set-aside file does: see the
+        // Absent case.
+        if (Look(output + OldFormatMark) == Presence.There && Look(output) != Presence.There)
+        {
+            LetGoOfMergeOutput(output);
+            return;
+        }
 
         _undecidedMergeOutputs.TryAdd(output, SpanOfMergeOutputName(output));
 
@@ -161,6 +168,12 @@ public sealed partial class StorageEngine
             case MergeOutputState.Absent:
                 // Never committed (or gone since): the sources are the only copy, free to merge.
                 LetGoOfMergeOutput(output);
+                // Unless it is absent under its own name because a start set it aside as .seg.old
+                // (see the top): then the manifest is that file's, and goes only once the file
+                // system says there is no such file. Asked again here, at the verdict: the looks
+                // above and this one are different moments, and a look that failed then — or one
+                // that fails now — is not an absence.
+                if (Look(output + OldFormatMark) != Presence.Gone) return;
                 _deleteMergeManifest(manifest);
                 _outputsWithKeptManifest.TryRemove(output, out _);
                 ForgetMergeOutputWarnings(output);

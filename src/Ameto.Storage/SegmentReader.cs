@@ -25,6 +25,14 @@ public sealed partial class SegmentReader : ISegmentReader
     internal const ushort SupportedVersion = 8;
     internal const ushort MaxSupportedVersion = SupportedVersion;
 
+    /// <summary>
+    /// The oldest format a file of an OLDER FORMAT may name (<see cref="RefusedAsOlderFormat"/>): the
+    /// oldest the releases before this one read, and the first whose header is laid out as
+    /// <see cref="TryReadExpiryOfHeader"/> reads it. A version below it is no release's file — a
+    /// damaged field, as every release has taken it.
+    /// </summary>
+    internal const ushort OldestKnownVersion = 4;
+
     /// <summary>Group-directory entry size on disk — one definition, shared with the writer.</summary>
     private const int GroupEntrySize = SegmentWriter.GroupEntrySize;
 
@@ -171,12 +179,32 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
+    /// Whether the file at <paramref name="filePath"/> begins as a segment of an older format does:
+    /// a segment's first bytes and a version an earlier release wrote. Read off its first six bytes;
+    /// false for a file that is not there or cannot be read now.
+    /// </summary>
+    internal static bool HeaderNamesAnOlderFormat(string filePath)
+    {
+        Span<byte> head = stackalloc byte[6];
+        try
+        {
+            using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (RandomAccess.Read(handle, head, 0) != head.Length) return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
+        return BinaryPrimitives.ReadUInt32LittleEndian(head) == MagicHeader
+            && version >= OldestKnownVersion && version < SupportedVersion;
+    }
+
+    /// <summary>
     /// When a segment file this build does not read would have expired: the newest timestamp and the
     /// lowest level its header names, the two a served segment expires by
     /// (<see cref="SegmentInfo.IsExpired"/>). Read off the header alone, whose first 39 bytes hold
     /// the same fields at the same offsets in every format since v4 — which is why the open reads
     /// them before it looks at the version. False for a file that is not there, cannot be read now,
-    /// or does not begin as a segment does.
+    /// does not begin as a segment does, or names a version outside those formats.
     /// </summary>
     internal static bool TryReadExpiryOfHeader(string filePath, out long maxTimestampTicks, out Ameto.Core.LogLevel minLevel)
     {
@@ -190,7 +218,10 @@ public sealed partial class SegmentReader : ISegmentReader
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
 
+        // And only of a version whose header is known to hold them there.
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(header[4..]);
         if (BinaryPrimitives.ReadUInt32LittleEndian(header) != MagicHeader
+            || version < OldestKnownVersion || version > MaxSupportedVersion
             || header[38] > (byte)Ameto.Core.LogLevel.Fatal) return false;
         maxTimestampTicks = BinaryPrimitives.ReadInt64LittleEndian(header[26..]);
         minLevel          = (Ameto.Core.LogLevel)header[38];
@@ -278,6 +309,16 @@ public sealed partial class SegmentReader : ISegmentReader
         // that cannot read a file has to hear (an import refuses it, merge recovery does not take it
         // for a whole output), and the refusal carries the version (RefusedAsOlderFormat): the catalog
         // scan gives such a file a name of its own, .seg.old, where torn bytes go to .seg.corrupt.
+        //
+        // Only a version an earlier release wrote. Any number below this build's used to count, and
+        // 0 to 3 are no release's: a version field damaged downward — one cleared bit of an 8 is a
+        // 0 — joined the one line that says nothing is wrong, was set aside with the whole files,
+        // and went by a header no format vouches for. Those are torn bytes, as they were to every
+        // release before this one.
+        if (version < OldestKnownVersion)
+            throw new InvalidDataException(
+                $"Unsupported segment version {version} in {filePath}: no release wrote it " +
+                $"(this build reads {SupportedVersion}; the ones before it wrote {OldestKnownVersion} to {SupportedVersion - 1})");
         if (version < SupportedVersion)
             throw new InvalidDataException(
                 $"Segment {filePath} is of version {version}, older than the only one this build reads ({SupportedVersion}): " +

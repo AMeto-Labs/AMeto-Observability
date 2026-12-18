@@ -663,6 +663,12 @@ public sealed partial class StorageEngine
                     files++;
                     bytes += length;
                 }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Gone since the listing — an operator deleting the files while the server runs,
+                    // or another pass. Not a file that could not be removed: counted as one, it said
+                    // a Warning that was not true and spent the one a process says.
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     // Past its period, and still here.

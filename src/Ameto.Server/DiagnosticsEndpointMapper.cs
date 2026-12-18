@@ -71,7 +71,7 @@ public static class DiagnosticsEndpointMapper
             // Quarantined segments are logs storage the catalog no longer lists; they stay on disk
             // until an operator removes them, so leaving them out would put the total under `du`.
             // So are the segments of an older format, until retention removes them.
-            long logsBytes    = logsSegmentBytes + dir.WalBytes + dir.QuarantinedSegmentBytes + dir.OldFormatSegmentBytes;
+            long logsBytes    = logsSegmentBytes + dir.LogBytesOutsideTheCatalog;
             long metricsBytes = dir.MetricsBytes;
             long tracesBytes  = dir.TracesBytes;
             long dbBytes      = dir.DatabaseBytes;

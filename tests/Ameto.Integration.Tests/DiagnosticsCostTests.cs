@@ -104,6 +104,10 @@ public sealed class DiagnosticsCostTests : IDisposable
 
         Assert.Equal(5070, s.OldFormatSegmentBytes);
         Assert.Equal(300, s.QuarantinedSegmentBytes);
+        // And inside logsStorageBytes, with the logs and the quarantined files: what the endpoint
+        // adds to the catalog's own total.
+        Assert.Equal(s.WalBytes + 300 + 5070, s.LogBytesOutsideTheCatalog);
+        Assert.True(s.WalBytes > 0, "the fixture holds a write-ahead log, and the sum has to show it");
         long everythingElse = s.MetricsBytes + s.TracesBytes + s.WalBytes + s.DatabaseBytes + s.OtherBytes;
         Assert.Equal(920, everythingElse);
     }

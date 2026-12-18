@@ -260,6 +260,50 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// …AND A BOOT SCAN THAT FAILED. A scan that fails as a whole counts as ended — the catalog is
+    /// then all this process will have of the disk — and it has judged only the files it reached:
+    /// here none, so nothing is recorded as rejected. The despill used to go by that record alone,
+    /// kept the older-format level in its mask, wrote the rest and deleted the log: 100 events in a
+    /// file of the build before and nowhere this one reads, at the one start where such a file is
+    /// certain to be there. A level whose file is of an older format is asked of the file itself.
+    /// </summary>
+    [Fact]
+    public async Task A_level_of_an_older_format_is_written_again_though_the_boot_scan_failed()
+    {
+        var opts = Options();
+        var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+        using (var header = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+        {
+            header.Seek(4, SeekOrigin.Begin);   // header bytes 4-5: the format version
+            header.Write([7, 0]);
+        }
+
+        var scan = new TaskCompletionSource();
+        StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+        StorageEngine run2;
+        try { run2 = Engine(opts); }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+        run2._flushRetryDelay = TimeSpan.FromMilliseconds(50);
+        run2._beforeCatalogScanForTest = static () => throw new IOException("test: the segments directory could not be listed");
+        try
+        {
+            scan.SetResult();
+            await Assert.ThrowsAsync<IOException>(() => run2.CatalogLoaded);
+            Assert.True(File.Exists(infoLevel), "a scan that listed nothing renamed a file");
+            Assert.False(File.Exists(infoLevel + ".old"));
+
+            WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+            AssertEveryEventOnce(run2, 150);
+            Assert.Equal(SegmentReader.SupportedVersion, FormatVersionOf(infoLevel));
+        }
+        finally
+        {
+            scan.TrySetResult();
+            await run2.DisposeAsync();
+        }
+    }
+
     /// <summary>The format version a segment file's header names (bytes 4-5), read past whoever has the file open.</summary>
     private static ushort FormatVersionOf(string segment)
     {

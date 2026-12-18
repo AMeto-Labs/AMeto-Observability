@@ -176,6 +176,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(file));
         Assert.True(SegmentReader.RefusedAsOlderFormat(refused, out ushort version));
         Assert.Equal(7, version);
+        Assert.True(SegmentReader.HeaderNamesAnOlderFormat(file));
 
         var log = new Entries();
         await using (var engine = await StartAsync(log))
@@ -193,6 +194,38 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         Assert.True(SegmentReader.TryReadExpiryOfHeader(file + ".old", out long newest, out var lowest));
         Assert.Equal(639236772130000000, newest);
         Assert.Equal(Ameto.Core.LogLevel.Warning, lowest);
+    }
+
+    /// <summary>
+    /// "OLDER" IS A FORMAT AN EARLIER RELEASE WROTE (v4 to v7), not any number below this build's.
+    /// A version below 4 is no release's file: a damaged field — one cleared bit of an 8 is a 0 —
+    /// and torn bytes to every release before this one. Taken for an older format, such a file
+    /// joined the one line that says nothing is wrong, was set aside with the whole files, and went
+    /// by a header no format vouches for.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    public async Task A_version_no_release_wrote_is_torn_bytes_and_not_an_older_format(ushort version)
+    {
+        var segs = await WriteSegmentsAsync(2);
+        WriteUInt16At(segs[0], 4, version);
+
+        var refused = Assert.Throws<InvalidDataException>(() => SegmentReader.Open(segs[0]));
+        Assert.False(SegmentReader.RefusedAsOlderFormat(refused, out _));
+        Assert.False(SegmentReader.HeaderNamesAnOlderFormat(segs[0]));
+        Assert.False(SegmentReader.TryReadExpiryOfHeader(segs[0], out _, out _));
+        Assert.False(SegmentReader.HeaderNamesAnOlderFormat(segs[1]));   // nor is this build's own
+
+        var log = new Entries();
+        await using (var engine = await StartAsync(log))
+            Assert.Equal(segs[1], Assert.Single(engine.ListSegments()).FilePath);
+
+        Assert.True(File.Exists(segs[0] + ".corrupt"));
+        Assert.False(File.Exists(segs[0] + ".old"));
+        var error = Assert.Single(log.Snapshot(), e => e.Level >= MsLogLevel.Error);
+        Assert.Contains(Path.GetFileName(segs[0]), error.Message);
+        Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("older segment format", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -391,6 +424,84 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
     }
 
     /// <summary>
+    /// A PASS, NOT A START. The sweep runs again at every maintenance pass, and one pass may fail to
+    /// look at a file the next one sees.
+    ///
+    /// <para>The set-aside file is asked FIRST: where it is there, a look at the output's own name
+    /// that fails settles nothing and changes nothing. Asked the other way round, such a pass went
+    /// on to defer a verdict on a file that is not there. And a pass that can look at neither name
+    /// does defer one, as it does for any merge — the store Degraded, the span pinned — which the
+    /// next pass that sees the set-aside file undoes; it used to return before it had, and both held
+    /// until a restart.</para>
+    ///
+    /// <para>The manifest goes in the same process once the set-aside output has: by retention when
+    /// its period has passed, or by an operator sooner.</para>
+    /// </summary>
+    [Fact]
+    public async Task A_pass_that_could_not_look_at_the_files_leaves_nothing_pinned_or_unserved_behind()
+    {
+        var (output, _, manifest, _) = await AnUnfinishedMergeOfTheEarlierReleaseAsync();
+        await using (await StartAsync(new Entries())) { }   // the first start: every file set aside
+
+        await using var engine = await StartAsync(new Entries(), static e => e._allowIndexlessMerge = true);
+        string own = Path.GetFileName(output), aside = own + ".old";
+
+        // A pass that cannot look at the output's own name: the set-aside file is there, and that is all there is to know.
+        StorageEngine.LookFailsForTest.Value = path => path.EndsWith(own, StringComparison.Ordinal);
+        try { await engine.RunColdMaintenancePassAsync(CancellationToken.None); }
+        finally { StorageEngine.LookFailsForTest.Value = null; }
+        Assert.True(File.Exists(manifest));
+        Assert.Equal(QueryAvailability.Available, engine.Availability);
+
+        // A pass that can look at neither: for all it knows an output waits there, unread.
+        StorageEngine.LookFailsForTest.Value = path =>
+            path.EndsWith(own, StringComparison.Ordinal) || path.EndsWith(aside, StringComparison.Ordinal);
+        try { await engine.RunColdMaintenancePassAsync(CancellationToken.None); }
+        finally { StorageEngine.LookFailsForTest.Value = null; }
+        Assert.True(File.Exists(manifest));
+        Assert.Equal(QueryAvailability.Degraded, engine.Availability);
+
+        // The next pass sees the file set aside, and lets go of what that one held.
+        await engine.RunColdMaintenancePassAsync(CancellationToken.None);
+        Assert.True(File.Exists(manifest));
+        Assert.Equal(QueryAvailability.Available, engine.Availability);
+        await WriteAsync(engine, 10);
+        Assert.True(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None),
+                    "the span of the earlier release's merge is still pinned by a pass that could not look at its files");
+
+        // And the manifest goes with the file it waits for, without a restart.
+        File.Delete(output + ".old");
+        await engine.RunColdMaintenancePassAsync(CancellationToken.None);
+        Assert.False(File.Exists(manifest));
+    }
+
+    /// <summary>
+    /// The files of such a merge that could not be renamed stay under their names, and every pass
+    /// meets the output again: left alone each time — nothing renamed, nothing quarantined, the
+    /// manifest whole, the store Available — and said once.
+    /// </summary>
+    [Fact]
+    public async Task A_merge_whose_files_could_not_be_renamed_is_left_alone_by_every_pass()
+    {
+        var (_, _, manifest, all) = await AnUnfinishedMergeOfTheEarlierReleaseAsync();
+        string[] listed = File.ReadAllLines(manifest);
+
+        var log = new Entries();
+        await using var engine = await StartAsync(
+            log, static e => e._beforeQuarantineMoveForTest = static _ => throw new IOException("test: held by another process"));
+        await engine.RunColdMaintenancePassAsync(CancellationToken.None);
+        await engine.RunColdMaintenancePassAsync(CancellationToken.None);
+
+        foreach (var f in all) Assert.True(File.Exists(f));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.old"));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.corrupt*"));
+        Assert.Equal(listed, File.ReadAllLines(manifest));
+        Assert.Equal(QueryAvailability.Available, engine.Availability);
+        Assert.Single(log.Snapshot(), static e => e.Message.StartsWith("Merge recovery: the output", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Snapshot(), static e => e.Level >= MsLogLevel.Error);
+    }
+
+    /// <summary>
     /// Nothing in the span of such a merge is kept out of this build's merges: the sweep pins the span
     /// of an output it has still to judge, and this one it does not judge at all. The pin left on, the
     /// segments this build wrote into that span were never merged for the life of the process.
@@ -470,7 +581,8 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
     public async Task A_set_aside_file_with_no_header_to_read_goes_by_its_last_write_and_the_longest_period()
     {
         Directory.CreateDirectory(SegDir);
-        string longAgo = Path.Combine(SegDir, "0-1-1-2.seg.old"), recent = Path.Combine(SegDir, "0-2-1-2.seg.old");
+        // The first is named as a replica is, by node and id alone: retention goes by the mark, not by the name's shape.
+        string longAgo = Path.Combine(SegDir, "9-77.seg.old"), recent = Path.Combine(SegDir, "0-2-1-2.seg.old");
         File.WriteAllBytes(longAgo, new byte[64]);
         // Begins as a segment does and ends before its header: the bytes that are not there are not
         // read as a timestamp of zero and the lowest level.
@@ -482,13 +594,23 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(header, 0x52_44_4C_47);
         header[38] = 9;
         File.WriteAllBytes(noSuchLevel, header);
-        File.SetLastWriteTimeUtc(longAgo,     DateTime.UtcNow.AddDays(-91));
-        File.SetLastWriteTimeUtc(recent,      DateTime.UtcNow.AddDays(-4));    // past Debug's 3 days, inside the longest
-        File.SetLastWriteTimeUtc(noSuchLevel, DateTime.UtcNow.AddDays(-4));
+        // A whole header of a version below the ones whose layout is known (v3), a newest timestamp
+        // of zero and the Debug level: its offsets are nobody's word, and it is not believed either.
+        string noSuchVersion = Path.Combine(SegDir, "0-4-1-2.seg.old");
+        byte[] v3 = new byte[64];
+        BinaryPrimitives.WriteUInt32LittleEndian(v3, 0x52_44_4C_47);
+        BinaryPrimitives.WriteUInt16LittleEndian(v3.AsSpan(4), 3);
+        v3[38] = (byte)Ameto.Core.LogLevel.Debug;
+        File.WriteAllBytes(noSuchVersion, v3);
+        File.SetLastWriteTimeUtc(longAgo,       DateTime.UtcNow.AddDays(-91));
+        File.SetLastWriteTimeUtc(recent,        DateTime.UtcNow.AddDays(-4));    // past Debug's 3 days, inside the longest
+        File.SetLastWriteTimeUtc(noSuchLevel,   DateTime.UtcNow.AddDays(-4));
+        File.SetLastWriteTimeUtc(noSuchVersion, DateTime.UtcNow.AddDays(-4));
 
-        Assert.False(SegmentReader.TryReadExpiryOfHeader(longAgo,     out _, out _));
-        Assert.False(SegmentReader.TryReadExpiryOfHeader(recent,      out _, out _));
-        Assert.False(SegmentReader.TryReadExpiryOfHeader(noSuchLevel, out _, out _));
+        Assert.False(SegmentReader.TryReadExpiryOfHeader(longAgo,       out _, out _));
+        Assert.False(SegmentReader.TryReadExpiryOfHeader(recent,        out _, out _));
+        Assert.False(SegmentReader.TryReadExpiryOfHeader(noSuchLevel,   out _, out _));
+        Assert.False(SegmentReader.TryReadExpiryOfHeader(noSuchVersion, out _, out _));
 
         await using var engine = await StartAsync(new Entries());
         var result = await engine.EnforceRetentionAsync();
@@ -496,6 +618,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         Assert.False(File.Exists(longAgo));
         Assert.True(File.Exists(recent));
         Assert.True(File.Exists(noSuchLevel));
+        Assert.True(File.Exists(noSuchVersion));
         Assert.Equal(1, result.DeletedSegments);
         Assert.Equal(64, result.FreedBytes);
     }
@@ -540,6 +663,33 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
         Assert.Same(refused, said[0].Error);
         Assert.Contains("could not be removed", said[0].Message);
         Assert.Equal(MsLogLevel.Debug, said[1].Level);
+    }
+
+    /// <summary>
+    /// A file gone since the pass listed the directory — an operator deleting the files while the
+    /// server runs, which the documentation invites — is not a file that could not be removed. Counted
+    /// as one, it said a Warning that was not true, and spent the one a process says: a file that
+    /// truly cannot be deleted was then said at Debug only.
+    /// </summary>
+    [Fact]
+    public async Task A_file_gone_since_the_listing_is_not_one_that_could_not_be_removed()
+    {
+        var segs = await WriteSegmentsAsync(1);
+        WriteUInt16At(segs[0], 4, 7);
+        WriteInt64At(segs[0], 26, DateTimeOffset.UtcNow.AddDays(-91).UtcTicks);
+
+        Exception fails = new FileNotFoundException("test: gone since the listing");
+        var log = new Entries();
+        await using var engine = await StartAsync(log, e => e._deleteOldFormatFile = _ => throw fails);
+
+        var gone = await engine.EnforceRetentionAsync();
+        Assert.Equal(0, gone.DeletedSegments);
+        Assert.DoesNotContain(log.Snapshot(), static e => e.Message.Contains("could not be removed", StringComparison.Ordinal));
+
+        fails = new UnauthorizedAccessException("test: the file may not be deleted");
+        await engine.EnforceRetentionAsync();
+        var said = Assert.Single(log.Snapshot(), static e => e.Message.Contains("could not be removed", StringComparison.Ordinal));
+        Assert.Equal(MsLogLevel.Warning, said.Level);   // the one Warning was not spent on a file that had gone
     }
 
     /// <summary>A byte count as the log writes it: the logger formats its values in the invariant culture, whatever the host's.</summary>

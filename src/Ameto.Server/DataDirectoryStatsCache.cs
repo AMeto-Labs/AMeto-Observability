@@ -62,6 +62,13 @@ public sealed class DataDirectoryStatsCache
         /// the catalog does not list. Logs storage, and not in any other figure here.
         /// </summary>
         public long OldFormatSegmentBytes;
+
+        /// <summary>
+        /// The log store's bytes that no catalog entry counts: the write-ahead logs, and the segment
+        /// files set aside — quarantined, or of an older format. Added to the catalog's own total
+        /// they are <c>logsStorageBytes</c>.
+        /// </summary>
+        public long LogBytesOutsideTheCatalog => WalBytes + QuarantinedSegmentBytes + OldFormatSegmentBytes;
         public int  MetricsSegments;
         public int  TracesSegments;
         /// <summary>The data root this snapshot describes.</summary>
