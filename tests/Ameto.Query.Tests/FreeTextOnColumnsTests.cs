@@ -1,5 +1,6 @@
 using System.Buffers;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Indexing;
 using Ameto.Query.Filtering;
 using Ameto.Storage;
@@ -479,6 +480,193 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
             await engine.DisposeAsync();
             TestDataDirectory.Delete(dir);
         }
+    }
+
+    // ── A text of the reader's own ──────────────────────────────────────────────
+
+    private static void Nil(ref MessagePackWriter w, string key, int levels)
+    {
+        w.Write(key);
+        for (int i = 0; i < levels; i++) { w.WriteMapHeader(1); w.Write("m" + i); }
+        w.WriteNil();
+    }
+
+    /// <summary>
+    /// Rows for the one text free text reads that is in no byte of a value: <c>&lt;null&gt;</c>,
+    /// which is how an element of a list reads when it is a nil, an extension, or a container
+    /// nested deeper than the reader follows. With them the rows that only look like it — a nil
+    /// that is a property's value and reads as nothing, the byte of a nil's code inside bytes —
+    /// and the text itself, typed by a client.
+    /// </summary>
+    private static readonly Row[] Rendered =
+    [
+        new("nil element",   1, static (ref MessagePackWriter w) => { w.Write("Tags"); w.WriteArrayHeader(2); w.Write("a"); w.WriteNil(); }),
+        new("ext element",   1, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Tags"); w.WriteArrayHeader(2); w.Write("a");
+            w.WriteExtensionFormat(new ExtensionResult(1, new byte[] { 0x01 }));
+        }),
+        new("nil below",     1, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Order"); w.WriteMapHeader(1); w.Write("Items"); w.WriteArrayHeader(1); w.WriteArrayHeader(2); w.Write(7); w.WriteNil();
+        }),
+        // Seventy lists one in another: the reader follows sixty-four, and the next is an element it does not read.
+        new("deep element",  1, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Tags");
+            for (int i = 0; i < 70; i++) w.WriteArrayHeader(1);
+            w.Write(7);
+        }),
+        // The same under three maps, which are above the value a page keeps: sixty-two lists, and the last is not read —
+        // and sixty-one, the last of which is.
+        new("deep under maps", 1, static (ref MessagePackWriter w) => Lists(ref w, 62)),
+        new("typed",         1, static (ref MessagePackWriter w) => { w.Write("Note"); w.Write("the value was <null> here"); }),
+        new("typed in list", 1, static (ref MessagePackWriter w) => { w.Write("Tags"); w.WriteArrayHeader(1); w.Write("<NULL>"); }),
+
+        // A nil that is a value reads as nothing, at the top and in a map too deep for a page to pull apart.
+        new("nil value",     1, static (ref MessagePackWriter w) => Nil(ref w, "Opt", 0)),
+        new("nil far down",  1, static (ref MessagePackWriter w) => Nil(ref w, "Opt", 6)),
+        // Bytes are not text, whatever byte is among them; a list of texts and numbers has no such element.
+        new("bytes",         1, static (ref MessagePackWriter w) => { w.Write("Blob"); w.Write(new byte[] { 0xC0, 0x3C, 0x6E }.AsSpan()); }),
+        new("list",          1, static (ref MessagePackWriter w) => { w.Write("Tags"); w.WriteArrayHeader(3); w.Write("a"); w.Write("nul"); w.Write(12); }),
+        new("lists",         1, static (ref MessagePackWriter w) =>
+        {
+            w.Write("Tags");
+            for (int i = 0; i < 20; i++) w.WriteArrayHeader(1);
+            w.Write("l>");
+        }),
+        // Letters whose first byte is also the code of an extension (0xD7). A text of a column of
+        // texts is not asked what it could hold: it is no list. In a list the byte could be an
+        // element, and the row is read.
+        new("script",        1, static (ref MessagePackWriter w) => { w.Write("Note"); w.Write("\u05E9\u05DC\u05D5\u05DD"); }),
+        new("script list",   1, static (ref MessagePackWriter w) => { w.Write("Tags"); w.WriteArrayHeader(1); w.Write("\u05E9\u05DC\u05D5\u05DD"); }),
+        new("not as deep",   1, static (ref MessagePackWriter w) => Lists(ref w, 61)),
+    ];
+
+    private static void Lists(ref MessagePackWriter w, int lists)
+    {
+        w.Write("M");
+        foreach (string key in new[] { "a", "b", "c" }) { w.WriteMapHeader(1); w.Write(key); }
+        for (int i = 0; i < lists; i++) w.WriteArrayHeader(1);
+        w.Write(7);
+    }
+
+    /// <summary>
+    /// A term the reader's own text holds is found in a row that has such an element, though no
+    /// byte of the row spells it — and the rows without one are turned down as for any other
+    /// term. <paramref name="besides"/>: rows built that the filter does not return — a value
+    /// whose bytes could hold such an element and do not: a nil far down a map, bytes with the
+    /// byte of a nil among them, a list of a text in another script, lists one short of too deep.
+    /// </summary>
+    [Theory]
+    [InlineData("'<null>'",      new[] { "nil element", "ext element", "nil below", "deep element", "deep under maps", "typed", "typed in list" }, 4)]
+    [InlineData("'null'",        new[] { "nil element", "ext element", "nil below", "deep element", "deep under maps", "typed", "typed in list" }, 4)]
+    [InlineData("'NULL'",        new[] { "nil element", "ext element", "nil below", "deep element", "deep under maps", "typed", "typed in list" }, 4)]
+    [InlineData("'l>'",          new[] { "nil element", "ext element", "nil below", "deep element", "deep under maps", "typed", "typed in list", "lists" }, 4)]
+    [InlineData("nul",           new[] { "nil element", "ext element", "nil below", "deep element", "deep under maps", "typed", "typed in list", "list" }, 4)]
+    [InlineData("'<null> here'", new[] { "typed" }, 0)]
+    [InlineData("'<null>x'",     new string[0], 0)]
+    [InlineData("'null' filler", new string[0], 0)]   // every term has to be somewhere: a row that may hold one is turned down for the other
+    [InlineData("'null' value",  new[] { "typed" }, 0)]
+    [InlineData("filler",        null, 0)]
+    public async Task ATextOfTheReadersOwnIsFoundWhereNoByteSpellsIt(string filter, string[]? owed, int besides)
+    {
+        const int fillers = 33;   // forty-eight rows: three times what a read has to want for the page to be read
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-freetext-null-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var options = new ServerOptions { DataDirectory = dir, HotTier = new HotTierOptions { MaxAge = TimeSpan.FromHours(6) } };
+        var engine  = new StorageEngine(
+            Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
+        try
+        {
+            engine.IndexSinkFactory = static (_, _) => new Store.NoIndex();
+            var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+
+            Row[] rows = [.. Rendered, .. Enumerable.Range(0, fillers).Select(Filler)];
+            for (int i = 0; i < rows.Length; i++) Store.Write(engine, i, rows[i]);
+            string NameOfRow(LogEvent ev) => rows[Convert.ToInt32(ev.Properties!["Row"])].Name;
+
+            owed ??= [.. Enumerable.Repeat("filler", fillers)];
+
+            // The evaluator's word first, while the rows are hot.
+            var compiled = CompiledFilter.Compile(filter);
+            var hot      = await QuerySegmentFixtures.RunAsync(query, null, int.MaxValue, forward: true);
+            Assert.Equal(rows.Length, hot.Count);
+            Assert.Equal(owed, hot.Where(compiled.Matches).Select(NameOfRow));
+
+            await engine.FlushHotTierAsync();
+            Assert.Single(engine.ListSegments());
+
+            long made = SegmentReader.RowsMaterialised;
+            Assert.Equal(owed, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: true)).Select(NameOfRow));
+            long built = SegmentReader.RowsMaterialised - made;
+
+            string[] back = [.. owed];
+            Array.Reverse(back);
+            Assert.Equal(back, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: false)).Select(NameOfRow));
+
+            // And under a not, where a row turned down is one vouched for.
+            string[] others = [.. rows.Select(r => r.Name).Where(name => name == "filler" ? owed.Length == 0 || owed[0] != "filler" : !owed.Contains(name))];
+            Assert.Equal(others, (await QuerySegmentFixtures.RunAsync(query, $"not ({filter})", int.MaxValue, forward: true)).Select(NameOfRow));
+
+            // Under an index the rows a read wants are the index's to say: the count is of a read of every row.
+            if (SegmentWriter.SinkFactoryOverride is null) Assert.Equal(owed.Length + besides, built);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>What <c>MayReadAsNull</c> says of a value's bytes: "no" only where no element could be one the reader does not read.</summary>
+    [Fact]
+    public void AValueIsAskedWhetherItCouldHoldAnElementTheReaderDoesNotRead()
+    {
+        static byte[] Pack(Props write)
+        {
+            var buf = new ArrayBufferWriter<byte>(64);
+            var w   = new MessagePackWriter(buf);
+            write(ref w);
+            w.Flush();
+            return buf.WrittenSpan.ToArray();
+        }
+        static byte[] Lists(int depth) => Pack((ref MessagePackWriter w) => { for (int i = 0; i < depth; i++) w.WriteArrayHeader(1); w.Write(7); });
+
+        Assert.True(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(1); w.WriteNil(); })));
+        Assert.True(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(1); w.WriteExtensionFormat(new ExtensionResult(5, new byte[] { 1, 2, 3 })); })));
+        Assert.True(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(1); w.WriteExtensionFormat(new ExtensionResult(5, new byte[40])); })));
+        Assert.True(PageFilter.MayReadAsNull(Lists(LogEventSerializer.MaxValueNesting + 1)));
+        Assert.True(PageFilter.MayReadAsNull(Lists(LogEventSerializer.MaxValueNesting - 8)));
+        Assert.True(PageFilter.MayReadAsNull(Lists(LogEventSerializer.MaxValueNesting / 2)));
+
+        // Every code of a nil and of an extension, by its byte.
+        foreach (byte code in new byte[] { 0xC0, 0xC7, 0xC8, 0xC9, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8 })
+            Assert.True(PageFilter.MayReadAsNull([0x91, code]), code.ToString("X2"));
+        Assert.False(PageFilter.MayReadAsNull([0x91, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xCA, 0xD3, 0xD9, 0xDA]));
+
+        // Every header a container may have, one in another to half the depth the reader follows — and one short of it.
+        const int half = LogEventSerializer.MaxValueNesting / 2;
+        foreach (byte[] header in new byte[][]
+                 {
+                     [0x81, 0xA1, (byte)'k'], [0x8F], [0x90], [0x9F],
+                     [0xDC, 0x00, 0x01], [0xDD, 0x00, 0x00, 0x00, 0x01],
+                     [0xDE, 0x00, 0x01, 0xA1, (byte)'k'], [0xDF, 0x00, 0x00, 0x00, 0x01, 0xA1, (byte)'k'],
+                 })
+        {
+            byte[] Nested(int depth) => [.. Enumerable.Repeat(header, depth).SelectMany(static h => h), 0x07];
+            Assert.True(PageFilter.MayReadAsNull(Nested(half)), header[0].ToString("X2"));
+            Assert.False(PageFilter.MayReadAsNull(Nested(half - 1)), header[0].ToString("X2"));
+        }
+        // The bytes beside those headers are none: a text's, a number's, the header of bytes.
+        Assert.False(PageFilter.MayReadAsNull([.. Enumerable.Repeat<byte>(0x7F, 200), .. Enumerable.Repeat<byte>(0xA0, 200), .. Enumerable.Repeat<byte>(0xDB, 200), .. Enumerable.Repeat<byte>(0xE0, 200)]));
+
+        Assert.False(PageFilter.MayReadAsNull(Lists(LogEventSerializer.MaxValueNesting / 2 - 1)));
+        Assert.False(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(3); w.Write("a"); w.Write("<null>"); w.Write(12); })));
+        Assert.False(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(1); w.Write(new string('x', 100)); })));
+        // "Yes" is not "has one": a text two hundred bytes long is told so by a byte that is also an extension's code.
+        Assert.True(PageFilter.MayReadAsNull(Pack(static (ref MessagePackWriter w) => { w.WriteArrayHeader(1); w.Write(new string('x', 200)); })));
+        Assert.False(PageFilter.MayReadAsNull([]));
     }
 
     /// <summary>The same store, its segment indexed by pages.</summary>

@@ -694,6 +694,13 @@ public static class LogEventSerializer
     /// </summary>
     public const int MaxValueNesting = 64;
 
+    /// <summary>
+    /// The text an element of an array reads as when it is a nil, an extension or a container
+    /// nested past <see cref="MaxValueNesting"/> (<see cref="ReadArray"/>). A text of the reader's
+    /// own: no byte of the value spells it.
+    /// </summary>
+    public const string NullElementText = "<null>";
+
     /// <param name="nesting">The arrays and maps the value lies in, the property map itself not counted.</param>
     private static object? ReadDynamic(ref MessagePackReader reader, int nesting)
     {
@@ -746,7 +753,7 @@ public static class LogEventSerializer
         // the same text) and what SegmentIndexBuilder files for it. A change here is a change to
         // all three.
         for (int i = 0; i < count; i++)
-            arr[i] = ReadDynamic(ref reader, nesting) ?? "<null>";
+            arr[i] = ReadDynamic(ref reader, nesting) ?? NullElementText;
         return arr;
     }
 

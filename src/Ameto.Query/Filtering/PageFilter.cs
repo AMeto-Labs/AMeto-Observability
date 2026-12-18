@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text;
 using System.Text.Unicode;
 using Ameto.Core;
+using Ameto.Core.Serialization;
 using Ameto.Storage;
 
 namespace Ameto.Query.Filtering;
@@ -142,6 +143,38 @@ internal sealed class PageFilter : PageRowFilter
     /// text of which has the term was turned down whole.
     /// </summary>
     internal static long TextsJudgedOneByOne;
+
+    /// <summary>The codes of a nil and of every extension, one byte each: nil; ext 8, 16 and 32; fixext 1 to 16.</summary>
+    private static readonly SearchValues<byte> NilOrExtension =
+        SearchValues.Create([0xC0, 0xC7, 0xC8, 0xC9, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8]);
+
+    /// <summary>
+    /// Whether a value kept as its bytes may read with <c>LogEventSerializer.NullElementText</c>
+    /// in it: whether an element of a list in it may be a nil, an extension, or a container
+    /// the reader does not follow. A nil and an extension are each a byte of their own code
+    /// in the value. A container the reader does not follow lies in
+    /// <c>LogEventSerializer.MaxValueNesting</c> others, a few of which may be above the value
+    /// and the rest of which each put a header of their own into its bytes: fewer bytes that
+    /// could be such a header than HALF that depth, and there is no such container. "No" is
+    /// exact; "yes" is a byte that may as well be a part of a text, of a number or of bytes,
+    /// and costs the row a read by the evaluator.
+    /// </summary>
+    internal static bool MayReadAsNull(ReadOnlySpan<byte> value)
+    {
+        if (value.IndexOfAny(NilOrExtension) >= 0) return true;
+
+        const int deep = LogEventSerializer.MaxValueNesting / 2;
+        if (value.Length < deep) return false;
+
+        int headers = 0;
+        for (int i = 0; i < value.Length; i++)
+        {
+            byte b = value[i];
+            // fixmap and fixarray, then array16, array32, map16, map32.
+            if ((uint)(b - 0x80) < 0x20 || (uint)(b - 0xDC) < 4) headers++;
+        }
+        return headers >= deep;
+    }
 
     // ── One walk of the tree over one page ─────────────────────────────────
 
@@ -572,6 +605,13 @@ internal sealed class PageFilter : PageRowFilter
     /// text; of a value kept as its bytes nothing can be said for such a term, and every row
     /// that has one may hold it.</para>
     ///
+    /// <para>ONE TEXT IS IN NO BYTE OF A VALUE: the reader's own. An element of a list that is a
+    /// nil, an extension or a container nested past what the reader follows reads as the text
+    /// <c>&lt;null&gt;</c> (<c>LogEventSerializer.NullElementText</c>), and free text finds a term
+    /// in it as in any other. So for a term that text holds, a value kept as its bytes is asked
+    /// one thing more — whether it could have such an element (<see cref="MayReadAsNull"/>) —
+    /// and a row that has one that could is left to the evaluator.</para>
+    ///
     /// <para>All of that reads every text of the page, which is not worth a few rows: of a page
     /// the read wants less than one row in <see cref="FreeTextWantedShare"/> of — the rows an
     /// index named, the edge of a window — nothing is said, and those rows are built as before.
@@ -582,12 +622,18 @@ internal sealed class PageFilter : PageRowFilter
     {
         private readonly string[] _terms;
         private readonly bool[]   _together;   // the term may be looked for in a column's texts taken together
+        private readonly bool[]   _rendered;   // the term is in the text the reader gives an element it does not read
 
         public FreeTextLeaf(string[] terms)
         {
             _terms    = terms;
             _together = new bool[terms.Length];
-            for (int t = 0; t < terms.Length; t++) _together[t] = !terms[t].Contains('\uFFFD');
+            _rendered = new bool[terms.Length];
+            for (int t = 0; t < terms.Length; t++)
+            {
+                _together[t] = !terms[t].Contains('\uFFFD');
+                _rendered[t] = FilterEvaluator.TermIn(LogEventSerializer.NullElementText, terms[t]);
+            }
             CanYes = false;
         }
 
@@ -645,7 +691,7 @@ internal sealed class PageFilter : PageRowFilter
                     bool any      = false;
                     var  together = scan.Decode(text.AllUtf8);
                     for (int t = 0; t < n; t++)
-                        any |= hits[t] = !_together[t] || FilterEvaluator.TermIn(together, _terms[t]);
+                        any |= hits[t] = !_together[t] || (raw && _rendered[t]) || FilterEvaluator.TermIn(together, _terms[t]);
                     if (!any) continue;
 
                     int slots = text.Slots;
@@ -665,9 +711,11 @@ internal sealed class PageFilter : PageRowFilter
                         else
                         {
                             Interlocked.Add(ref TextsJudgedOneByOne, slots);
+                            bool rendered = raw && _rendered[t];
                             for (int s = 0; s < slots; s++)
                             {
-                                if (!FilterEvaluator.TermIn(scan.Decode(text.Utf8(s)), _terms[t])) continue;
+                                var value = text.Utf8(s);
+                                if (!(rendered && MayReadAsNull(value)) && !FilterEvaluator.TermIn(scan.Decode(value), _terms[t])) continue;
                                 marks[s] = Holds;
                                 found    = true;
                             }
