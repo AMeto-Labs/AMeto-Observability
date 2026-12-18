@@ -571,7 +571,6 @@ public sealed class CompiledFilter : IPreparedFilter
         return false;
     }
 
-
     /// <summary>
     /// Same mapping for the bloom gate, which is keyless: what matters is whether the
     /// field's VALUE was ever handed to the filter. The returned key is only used for the

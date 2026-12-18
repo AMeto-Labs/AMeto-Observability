@@ -28,7 +28,9 @@ namespace Ameto.Integration.Tests;
 /// <para>The traces: roots with children, an OK root whose child failed, a trace whose root never
 /// arrived, durations of 0, of 0.5 ms and a nanosecond either side of it, on a bound; names with the
 /// signs a pattern reads, beside the names an unescaped pattern would also find; names a space before
-/// or after "pay" tells from <c>GET /pay</c>, as the list, which trims no name, tells them.</para>
+/// or after "pay" tells from <c>GET /pay</c>, as the list, which trims no name, tells them; a line feed
+/// in a name; HTTP codes just past a class, 300 and 600; an Unset root whose child failed. A trace with
+/// two roots has a host of its own (<see cref="AlertFromTracesTwoRootsTests"/>).</para>
 /// </summary>
 public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -50,7 +52,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
 
     // ── The table ────────────────────────────────────────────────────────────────
 
-    private sealed record Row(string Service, string Name, string Status, string? MinMs, string? MaxMs, string Http, string Query, string Counts)
+    internal sealed record Row(string Service, string Name, string Status, string? MinMs, string? MaxMs, string Http, string Query, string Counts)
     {
         public override string ToString() =>
             $"service={Service} name={Name} status={Status} min={MinMs} max={MaxMs} http={Http} → {Query}";
@@ -109,6 +111,12 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         (new("GET /fail", "web", 5 * Ms, SpanStatusCode.Error), [new("db fail", "db", Ms, SpanStatusCode.Error)]),
         (Ok("pay now", 5), []),                                                                                           // "pay ", which GET /pay is not
         (Ok("send pay", 5), []),                                                                                          // " pay", which GET /pay is not
+        (new("GET /unset", "web", 3 * Ms, SpanStatusCode.Unset, 204), [new("unset child", "web", Ms, SpanStatusCode.Error)]),  // an Unset root, a failed child
+        (Ok("GET /moved", 5, 300), []),                                                                                   // just past 2xx
+        (Ok("GET /odd", 5, 600), []),                                                                                     // just past 5xx
+        (Ok("x^y$z+w?{1}|q", 5), []),                                                                                     // the signs a pattern reads; no decoy: see below
+        (Ok("a.\nb", 5), []),                                                                                             // a line feed in the name
+        (Ok("a.\nb!", 5), []),                                                                                            // and another, so the row tells from a.b
     ];
 
     /// <summary>Every trace twenty minutes ago, ten milliseconds apart, its spans a millisecond after its root.</summary>
@@ -141,7 +149,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     // ── The two counts ───────────────────────────────────────────────────────────
 
     /// <summary>The rows the Traces page lists for the row's fields, asked for as the page asks: the last hour.</summary>
-    private async Task<int> ListCount(HttpClient client, Row row)
+    internal static async Task<int> ListCount(HttpClient client, Row row)
     {
         var now = DateTimeOffset.UtcNow;
         var q = new StringBuilder($"/api/traces?limit=1000&from={Uri.EscapeDataString(now.AddHours(-1).ToString("O"))}"
@@ -156,11 +164,12 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         using var response = await client.GetAsync(q.ToString());
         string body = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == HttpStatusCode.OK, $"{row}: {(int)response.StatusCode} {body}");
-        return JsonDocument.Parse(body).RootElement.GetArrayLength();
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.GetArrayLength();
     }
 
     /// <summary>What a count rule on the row's query reads over the last hour, as the rule editor's preview asks for it.</summary>
-    private static async Task<int> RuleCount(HttpClient client, Row row)
+    internal static async Task<int> RuleCount(HttpClient client, Row row)
     {
         using var response = await client.PostAsJsonAsync("/api/alerts/preview", new
         {
@@ -168,7 +177,8 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         });
         string body = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == HttpStatusCode.OK, $"{row}: {(int)response.StatusCode} {body}");
-        return (int)JsonDocument.Parse(body).RootElement.GetProperty("value").GetDouble();
+        using var doc = JsonDocument.Parse(body);
+        return (int)doc.RootElement.GetProperty("value").GetDouble();
     }
 
     // ── The facts ────────────────────────────────────────────────────────────────
@@ -176,7 +186,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     [Fact]
     public async Task Every_spelling_the_client_writes_is_a_filter_the_server_takes()
     {
-        var admin = Admin();
+        using var admin = Admin();
         foreach (var row in Table())
         {
             using var response = await admin.PostAsJsonAsync("/api/alerts/validate", new
@@ -193,13 +203,15 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { """{ nestedSetParent < 0 && name =~ ".*pay.*" }""", 5 },                 // the roots of pay, PAYMENT, pay/status, pay now and send pay, not the child named pay
         { """{ nestedSetParent < 0 && name =~ ".*PAY.*" }""", 5 },
         { """{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }""", 2 },
-        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 17 },                    // all 19 roots but 0 and 0.5 ms less a nanosecond
+        { "{ nestedSetParent < 0 && duration >= 0.5ms }", 23 },                    // all 25 roots but 0 and 0.5 ms less a nanosecond
         { "{ nestedSetParent < 0 && duration <= 0ms }", 1 },
-        { "{ nestedSetParent < 0 }", 19 },                                         // a minimum of 0: every trace whose root arrived
+        { "{ nestedSetParent < 0 }", 25 },                                         // a minimum of 0: every trace whose root arrived
         { "{ nestedSetParent < 0 && duration >= 0.5ms && duration <= 0.5ms }", 1 },
         { "{ nestedSetParent < 0 && duration >= 1ms && duration <= 2.5ms }", 3 },
+        { "{ nestedSetParent < 0 && duration >= 1e-7ms }", 24 },                   // an exponent, as String(ms) writes it: all but 0
         { "{ nestedSetParent < 0 && .http.status_code = 404 }", 2 },               // not the children of 404
-        { "{ nestedSetParent < 0 && .http.status_code >= 200 && .http.status_code < 300 }", 4 },
+        { "{ nestedSetParent < 0 && .http.status_code >= 200 && .http.status_code < 300 }", 5 },   // not 300
+        { "{ nestedSetParent < 0 && .http.status_code >= 500 && .http.status_code < 600 }", 2 },   // not 600, nor the rootless 500
         { "{ nestedSetParent < 0 && name =~ `.*a\\.b.*` }", 1 },                   // not GET /axb
         { "{ nestedSetParent < 0 && name =~ \".*x`y\\\\.z.*\" }", 1 },
         { "{ nestedSetParent < 0 && name =~ \".*say \\\"hi\\\".*\" }", 1 },
@@ -211,6 +223,12 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { """{ nestedSetParent < 0 && name =~ ".*pay .*" }""", 1 },                // pay now, not GET /pay or send pay
         { """{ nestedSetParent < 0 && name =~ ".* pay.*" }""", 1 },                // send pay, not GET /pay or the child SELECT pay
         { "{ nestedSetParent < 0 && duration >= 200ms }", 2 },                     // a blank service and name: pay and PAYMENT, not the rootless 300 ms
+        // No decoy beside it, unlike foo() and [v2]*: any of these signs left unescaped loses the name
+        // itself (0 for 1), and a decoy that pattern found — q… for |, x^y$z+w?|q for {1} — would make
+        // it 1 for 1 again. A lone { is a letter to .NET (\?{1\} reads ?{1}): only the client's checks,
+        // which compare the text, see it.
+        { "{ nestedSetParent < 0 && name =~ `.*x\\^y\\$z\\+w\\?\\{1\\}\\|q.*` }", 1 },   // | is a sign, not a choice
+        { """{ nestedSetParent < 0 && name =~ ".*a\\.\nb.*" }""", 2 },             // both, not a.b
     };
 
     [Theory]
@@ -218,7 +236,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     public async Task A_rule_of_the_root_fields_counts_the_traces_the_list_shows(string query, int traces)
     {
         await Seed();
-        var admin = Admin();
+        using var admin = Admin();
         var row = Find(query);
         Assert.Equal("traces", row.Counts);
         Assert.Equal(traces, await ListCount(admin, row));
@@ -241,10 +259,11 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     [Theory]
     [InlineData("""{ nestedSetParent < 0 && status = error && name =~ ".*pay.*" }""", 2, 1)]   // the list: PAYMENT and pay/status; the rule: pay/status
     [InlineData("""{ nestedSetParent < 0 && status = ok && name =~ ".*pay.*" }""",    3, 4)]   // the list: pay, pay now and send pay; the rule: PAYMENT too
+    [InlineData("{ nestedSetParent < 0 && status = unset && .http.status_code >= 200 && .http.status_code < 300 }", 1, 2)]   // the list: health; the rule: unset too
     public async Task A_status_beside_the_root_fields_is_the_roots_own(string query, int listed, int counted)
     {
         await Seed();
-        var admin = Admin();
+        using var admin = Admin();
         var row = Find(query);
         Assert.Equal("traces", row.Counts);
         Assert.Equal((listed, counted), (await ListCount(admin, row), await RuleCount(admin, row)));
@@ -257,14 +276,61 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     [Theory]
     [InlineData("""{ service = "checkout" && status = error && name =~ ".*pay.*" }""", 1, 2)]   // pay/status; and the span of the trace with no root
     [InlineData("""{ service = "checkout" }""",                                       3, 5)]   // its traces whose root arrived; each of its spans
-    [InlineData("{ status = error }",                                                 4, 5)]   // a trace with an error; each failed span
-    [InlineData("",                                                                    20, 26)] // every trace; every span
+    [InlineData("{ status = error }",                                                 5, 6)]   // a trace with an error; each failed span
+    [InlineData("",                                                                    26, 33)] // every trace; every span
     public async Task A_service_or_a_status_alone_counts_spans(string query, int listed, int counted)
     {
         await Seed();
-        var admin = Admin();
+        using var admin = Admin();
         var row = Find(query);
         Assert.Equal("spans", row.Counts);
         Assert.Equal((listed, counted), (await ListCount(admin, row), await RuleCount(admin, row)));
+    }
+}
+
+/// <summary>
+/// A TRACE WITH TWO ROOTS — two spans with no parent. The list reads one of them, the first it meets:
+/// here, with both still in memory, the first stored (once on disk, a segment holds its spans in start
+/// order, and the memory is read before the segments); a rule of the root's fields counts each. The
+/// difference pinned (docs/API.md, «From the Traces page»), on a host of its own: beside the traces of
+/// <see cref="AlertFromTracesMatchTests"/> it would move every count of theirs that takes both roots.
+/// </summary>
+public sealed class AlertFromTracesTwoRootsTests : IClassFixture<AmetoWebAppFactory>
+{
+    private const long Ms = 1_000_000L;
+    private static readonly ConditionalWeakTable<AmetoWebAppFactory, Task> Seeded = new();
+
+    private readonly AmetoWebAppFactory _factory;
+    public AlertFromTracesTwoRootsTests(AmetoWebAppFactory factory) => _factory = factory;
+
+    /// <summary>One trace twenty minutes ago: the root GET /alpha, stored first, and the root beta a millisecond after it.</summary>
+    private static async Task SeedAsync(AmetoWebAppFactory factory)
+    {
+        var engine = factory.Services.GetRequiredService<TraceStorageEngine>();
+        await engine.ColdLoadCompleted.WaitAsync(TimeSpan.FromSeconds(60));
+        long start = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 20 * 60_000L) * Ms;
+        Write(7001, "GET /alpha", start);
+        Write(7002, "beta", start + Ms);
+
+        void Write(ulong id, string name, long startNano) =>
+            Assert.True(engine.WriteSpan(new SpanIngestItem
+            {
+                TraceId = new TraceId(0, 7000), SpanId = new SpanId(id), ParentSpanId = default,
+                StartTimeUnixNano = startNano, DurationNanos = 5 * Ms,
+                Name = name, ServiceName = "web", Kind = SpanKind.Server, Status = SpanStatusCode.Ok,
+            }));
+    }
+
+    [Theory]
+    [InlineData("""{ nestedSetParent < 0 && name =~ ".*beta.*" }""", "beta", null, 0, 1)]   // the list reads GET /alpha alone
+    [InlineData("{ nestedSetParent < 0 }",                            "",     "0",  1, 2)]   // a minimum of 0: the trace once; each root
+    public async Task The_list_reads_the_first_root_and_the_rule_each(string query, string name, string? minMs, int listed, int counted)
+    {
+        await Seeded.GetValue(_factory, SeedAsync);
+        using var admin = _factory.CreateClient();
+        admin.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, "admin");
+        var row = new AlertFromTracesMatchTests.Row("", name, "", minMs, null, "", query, "traces");
+        Assert.Equal((listed, counted),
+            (await AlertFromTracesMatchTests.ListCount(admin, row), await AlertFromTracesMatchTests.RuleCount(admin, row)));
     }
 }

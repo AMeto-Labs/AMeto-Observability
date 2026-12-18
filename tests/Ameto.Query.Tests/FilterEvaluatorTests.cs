@@ -744,6 +744,39 @@ public sealed class FilterEvaluatorTests
         }
     }
 
+    /// <summary>
+    /// A function that computes from a number has nothing to give for a NaN, so no comparison of it holds — the reference
+    /// says so, and this holds the reference to it. An infinity it keeps is found by its name; one bucket() cannot place
+    /// matches nothing.
+    /// </summary>
+    [Fact]
+    public void A_function_that_computes_from_a_number_matches_nothing_for_a_NaN()
+    {
+        static void Is(bool want, string filter, double number)
+        {
+            var ev = MakeEvent(props: new() { ["X"] = number });
+            Assert.True(Eval(filter, ev) == want, $"{filter} of {number}");
+        }
+
+        foreach (string value in new[] { "round(X, 2)", "bucket(X, 0.1)", "toNumber(X)", "totalMilliseconds(X)", "toTimeString(X)", "toHexString(X)" })
+            foreach (string comparison in new[] { "= 'NaN'", "<> 'NaN'", "= 0", "<> 0", "= 'Infinity'", "<> 'Infinity'", ">= 'NaN'", "<= 'NaN'" })
+                Is(false, $"{value} {comparison}", double.NaN);
+
+        foreach (string value in new[] { "round(X, 2)", "toNumber(X)", "totalMilliseconds(X)" })
+        {
+            Is(true,  $"{value} = 'Infinity'", double.PositiveInfinity);
+            Is(false, $"{value} <> 'Infinity'", double.PositiveInfinity);
+            Is(true,  $"{value} = '-Infinity'", double.NegativeInfinity);
+            Is(true,  $"{value} <> 'Infinity'", double.NegativeInfinity);
+            Is(true,  $"{value} <> 'NaN'", double.PositiveInfinity);
+        }
+
+        foreach (double infinity in new[] { double.PositiveInfinity, double.NegativeInfinity })
+            foreach (string comparison in new[] { "= 'Infinity'", "= '-Infinity'", "<> 'Infinity'", "<> '-Infinity'", "<> 'NaN'", "> 0", "< 0" })
+                Is(false, $"bucket(X, 0.1) {comparison}", infinity);
+        Is(true, "bucket(X, 0.1) = 1200", 1234);                 // and a number it can place still compares
+    }
+
     /// <summary>An infinity is a number, and the text an event's JSON has for it reads as that number.</summary>
     [Fact]
     public void An_infinity_equals_the_text_that_names_it()

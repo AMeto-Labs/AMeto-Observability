@@ -45,7 +45,7 @@ namespace Ameto.Query.Filtering;
 ///   comparison := value  op  value
 ///   value    := property | string | number | 'true' | 'false' | 'null'
 ///   property := (ident | bracket_seg) ('.' ident | bracket_seg)*
-///   bracket_seg := '[' (string | number) ']'
+///   bracket_seg := '[' (string | number | '%') ']'     -- '%': any element of the list, only in the property a condition tests
 ///   op       := '=' | '!=' | '<>' | '<' | '<=' | '>' | '>='
 ///
 /// The parser reads the WHOLE expression or refuses it. Every diagnostic is a
@@ -1221,13 +1221,15 @@ public sealed class FilterParser
     }
 
     /// <summary>
-    /// Parses <c>(ident | '[' string ']') ('.' ident | '[' string ']')*</c> and
+    /// Parses <c>(ident | '[' string ']') ('.' ident | '[' (string | number | %) ']')*</c> and
     /// returns the canonical encoded form (segments joined by
     /// <see cref="PropertyPath.Separator"/>). The initial identifier may itself
     /// contain dots (the lexer merges <c>Foo.Bar</c> into a single token); those
     /// are also treated as segment separators. A path may also start with a
     /// bracket-quoted segment, e.g. <c>['1']['$type']</c>, which is necessary
     /// when the top-level property name is not a valid identifier.
+    /// A <c>[%]</c> is any element of the list there (<see cref="PropertyPath.AnyElement"/>); where one may stand is
+    /// for the caller to say (<see cref="RefuseAnyElement"/>), and the first one's place is left in <c>_anyElementAt</c>.
     /// </summary>
     private string ReadPropertyPath()
     {
@@ -1286,7 +1288,7 @@ public sealed class FilterParser
     /// between <c>[</c> and <c>]</c>). String literals are returned verbatim;
     /// numeric literals are returned prefixed with <see cref="PropertyPath.IndexMarker"/>
     /// so the evaluator can perform list-indexed lookups against array-valued
-    /// properties.
+    /// properties. A <c>%</c> is returned as <see cref="PropertyPath.AnyElement"/>.
     /// </summary>
     private string ReadBracketSegment()
     {
@@ -1306,7 +1308,7 @@ public sealed class FilterParser
             _pos++;
             return PropertyPath.AnyElement;
         }
-        throw new FormatException($"Expected quoted segment or numeric index at pos {t.Pos}");
+        throw new FormatException($"Expected quoted segment, numeric index or % at pos {t.Pos}");
     }
 
     private string ConsumeString()
@@ -1346,8 +1348,8 @@ public sealed class FilterParser
     /// match nothing, the same for every event. Two ways: one that does not read as XPath 1.0 (the compile throws), and
     /// one that reads but needs a context XSLT would give — a prefix, a variable, a function of its own — which .NET finds
     /// only when it evaluates, as it finds an id() no document read here answers. So it is evaluated once, on an empty
-    /// document: what then depends on the document (not well formed, nested too deep, an id() inside a step that the empty
-    /// document never reaches) still matches nothing for that value alone.
+    /// document: what then depends on the document (not well formed, nested too deep) still matches nothing for that
+    /// value alone. An id() inside a step the empty document never reaches is found by the text (<see cref="CallsId"/>).
     /// </summary>
     private static void RefuseXPathNoDocumentAnswers(string xpath, int pos)
     {
@@ -1365,12 +1367,43 @@ public sealed class FilterParser
         }
         // id() is XPath 1.0, and the document read from a value declares no IDs: .NET's navigator over it says so by
         // throwing, not with an empty set.
-        catch (NotSupportedException)
+        catch (NotSupportedException) { throw NoId(xpath, pos); }
+        if (CallsId(xpath)) throw NoId(xpath, pos);
+    }
+
+    private static FormatException NoId(string xpath, int pos) => new(
+        $"Expected an XPath 1.0 expression without id() in fromXml() at pos {pos}, not '{xpath}'; " +
+        "a document read here has no IDs, and an element is found by its attribute as //*[@id='x']");
+
+    /// <summary>
+    /// Whether the XPath calls id(), read by XPath 1.0's own lexical rules (3.7): outside a literal ('...' or "...", which
+    /// escape nothing), a name with a '(' after it, spaces between allowed, is a function's or a node type's and never an
+    /// element's; and <c>id</c> is one unless a prefix's ':', a variable's '$' or an attribute's '@' is right before it.
+    /// Asked of an XPath that compiled and ran on an empty document, so every other name before a '(' is a function of
+    /// XPath 1.0's: a name read short here could only be one of those, and none ends in id.
+    /// </summary>
+    internal static bool CallsId(ReadOnlySpan<char> xpath)
+    {
+        for (int i = 0; i < xpath.Length;)
         {
-            throw new FormatException(
-                $"Expected an XPath 1.0 expression without id() in fromXml() at pos {pos}, not '{xpath}'; " +
-                "a document read here has no IDs, and an element is found by its attribute as //*[@id='x']");
+            char c = xpath[i];
+            if (c is '\'' or '"')
+            {
+                int close = xpath[(i + 1)..].IndexOf(c);
+                if (close < 0) return false;
+                i += close + 2;
+                continue;
+            }
+            if (!char.IsLetter(c) && c != '_') { i++; continue; }
+
+            int start = i;
+            while (i < xpath.Length && (char.IsLetterOrDigit(xpath[i]) || xpath[i] is '.' or '-' or '_')) i++;
+            if (xpath[start..i] is not "id" || start > 0 && xpath[start - 1] is ':' or '$' or '@') continue;
+            int next = i;
+            while (next < xpath.Length && xpath[next] is ' ' or '\t' or '\r' or '\n') next++;
+            if (next < xpath.Length && xpath[next] == '(') return true;
         }
+        return false;
     }
 
     /// <summary>
@@ -1457,6 +1490,10 @@ public sealed class FilterParser
                     _pos++;
                     segs.Add(seg.Raw); // numeric string — evaluator treats as array index
                 }
+                else if (seg.Kind == TokenKind.AnyElement)
+                    throw new FormatException(
+                        $"Expected string key or numeric index at pos {seg.Pos}, not [%]: a fromJson() path takes no [%]; [%] stands " +
+                        "in a property of the event, as in items[%].id = 5 or has(items[%].id)");
                 else
                     throw new FormatException($"Expected string key or numeric index at pos {seg.Pos}");
                 Consume(TokenKind.RBracket);

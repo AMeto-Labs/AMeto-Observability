@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Ameto.Core;
 
 /// <summary>
@@ -30,10 +32,22 @@ internal sealed class SharedTeardown
         finally { _begun.TrySetResult(begun ?? Task.CompletedTask); }
     }
 
+    /// <summary>
+    /// A later caller's wait: for the teardown to have begun, then for it to end. On the owner builder, and each wait polled
+    /// for when it cannot be set up, as the teardowns' own are: on the default builder a box that could not be made handed
+    /// the caller an out of memory at once, and it returned with the teardown still at work — the host then stopped the next
+    /// service under it (the summary's two chains).
+    /// </summary>
+    [AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private async Task EndedAsync()
     {
-        Task teardown = await _begun.Task.ConfigureAwait(false);
-        await teardown.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Task<Task> begun = _begun.Task;   // never faults: Run only ever gives it a result
+        try { await begun.ConfigureAwait(false); }
+        catch (Exception) { Poll(begun); }
+
+        Task teardown = begun.Result;
+        try { await teardown.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        catch (Exception) { Poll(teardown); }
     }
 
     /// <summary>

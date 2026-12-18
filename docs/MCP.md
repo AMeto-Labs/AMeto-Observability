@@ -273,13 +273,14 @@ pages and of its reads of whole traces —, end a search as they end a query on 
 call stopped so before it sent a row or read a page through is refused (`RefusalKind` `input`,
 recorded as `Refused`, never as `Failed`, and not logged as a server error) in the engine's words,
 which name the slowest pattern and say what to change. A call stopped after that answers what it
-sent, with a cursor and a note in the same words, recorded as `Trimmed`: the call that goes on has
-5 s of its own, and is refused in those words when it cannot get past the same place, so no cursor
-is offered that only stops again. The patterns that run are the AI's own: the profile's services
-are joined to the filter as equalities — should they ever hold a pattern, the refusal and the note
-would say so in general words rather than name one the profile is not shown. A call whose time
-budget runs out while its patterns match ends as any other out of time does (`Timed out`): a trace
-whose read the budget cut is not sent.
+sent, with a cursor and a note in the same words, recorded as `Trimmed`. The call that goes on has
+5 s of its own — the note says so — and is refused in those words when it cannot get past the
+place its cursor names: a call that did not move hands back no cursor, so no place is handed out
+twice. The patterns that run are the AI's own: the profile's services are joined to the filter as
+equalities — should they ever hold a pattern, the refusal and the note would say so in general
+words rather than name one the profile is not shown. A call whose time budget runs out while its
+patterns match ends as any other out of time does (`Timed out`): a trace whose read the budget cut
+is not sent.
 
 **A profile limited to services is shown and counted by its own spans alone.** The scope is
 part of the question, not a cut of the answer: a trace is found by a span of a service the profile
@@ -395,19 +396,17 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   it was at most once after each page that moves, and grows its page at most three times — a stop
   at a crowded millisecond costs it up to four pages that settle nothing, the largest of them
   1 000 traces and 10 000 matching spans, and as many again of the instant —, and the call's time
-  budget and its 5 s of matches bound them all. The page's
-  size is not in the cursor: each call that goes on and meets the same crowd pays it again. A trace
-  a page meets above where the call has reached, but under the cursor the call began
-  from, arrived after the page that reached its place was read — a span written between two pages
-  —: it is passed over, and said to be, by that answer and by every one after it, as a part of the
-  window the store could not read is, each on its own line, so an answer never says `end of
-  results` over a window it did not read without a word. One a page
-  meets at or above the cursor the call began from is taken as sent by an earlier call. An answer
-  cut by the size budget goes on after the
-  last row it sent; one cut by the time budget sends no part of a trace whose read it cut, and the
-  next call sends it whole. A span written while a search goes on that starts earlier than where its
-  trace stood moves the trace down; moved below the cursor, the trace comes again in a later call,
-  with that span in it.
+  budget and its 5 s of matches bound them all. The page's size is not in the cursor: each call
+  that goes on and meets the same crowd pays it again. A trace a page meets above where the call
+  has reached, but under the cursor the call began from, arrived after the page that reached its
+  place was read — a span written between two pages —: it is passed over, and said to be, by that
+  answer and by every one after it, as a part of the window the store could not read is, each on
+  its own line, so an answer never says `end of results` over a window it did not read without a
+  word. One a page meets at or above the cursor the call began from is taken as sent by an earlier
+  call. An answer cut by the size budget goes on after the last row it sent; one cut by the time
+  budget sends no part of a trace whose read it cut, and the next call sends it whole. A span
+  written while a search goes on that starts earlier than where its trace stood moves the trace
+  down; moved below the cursor, the trace comes again in a later call, with that span in it.
 - **A row costs a read of the whole trace.** Each trace a page meets is read by id, one after
   another — on each page of the call that meets it until it is sent, since a span written between
   two pages can move it: every span of it, of every service, however many. Not read: a trace a page
@@ -669,8 +668,9 @@ A rule names a property and what happens to its value.
 - The elements of a list are named by the list's own path: `Items.Sku` is the `Sku` of every
   item, whichever way a filter spells the position — `Items[0].Sku`, `Items.0.Sku`,
   `Items[' 0'].Sku` — and `Items[%].Sku`, any item, is judged as a position is: a rule that hides
-  `Items.Sku` refuses all four. What counts as a position is asked of the query engine itself, so
-  the rules and the engine cannot read one spelling two ways.
+  `Items.Sku` judges all four alike, and refuses `Items[%].Sku` wherever it refuses `Items[0].Sku`.
+  What counts as a position is asked of the query engine itself, so the rules and the engine
+  cannot read one spelling two ways.
 - A rule may be limited to some services. An event of another service is then answered as if the
   rule were not there. A filter or a table is not about one service but about every service its
   profile reads, so there a field counts as hidden when a rule hides it in *any* of them — and a

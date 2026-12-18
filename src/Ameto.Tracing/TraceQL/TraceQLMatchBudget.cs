@@ -107,6 +107,7 @@ public sealed class TraceQLMatchBudget
     public bool? Evaluate(SpanPredicate predicate, SpanRecord span)
     {
         ArgumentNullException.ThrowIfNull(predicate);
+        ArgumentNullException.ThrowIfNull(span);
         var outer = Enter(this);
         try     { return predicate.Evaluate(span); }
         finally { Leave(outer); }
