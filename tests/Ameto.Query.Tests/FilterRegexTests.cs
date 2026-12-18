@@ -15,9 +15,9 @@ public sealed class FilterRegexTests
     [Fact]
     public void The_last_character_counts_whatever_was_read_before()
     {
-        // No other test has this pattern: the expression lives in a cache the whole process shares.
+        // Built, not compiled: an automaton at its cap holds some 26 MB, and the cache would keep it for the whole run.
         const string Pattern = "(a.{0,100}z)";
-        var regex  = FilterRegex.Compile(Pattern, ignoreCase: false);
+        var regex  = FilterRegex.Build(Pattern, ignoreCase: false);
         var random = new Random(1);
         string first = Text(random, 1_000, "abcd ");
         Assert.False(regex.IsMatch(first));                                           // its states are in the automaton
@@ -98,7 +98,7 @@ public sealed class FilterRegexTests
     /// <summary>
     /// The end is added exactly where .NET alone answers wrong past its automaton's cap: where it does not read the pattern
     /// by its general loop. Not by the text: the last two end in a <c>$</c> that .NET drops with a branch matching nothing.
-    /// (Each pattern here and nowhere else: the expression lives in a cache the whole process shares.)
+    /// (Built, not compiled, as above: twenty-six automata at their cap would hold some 700 MB for the whole run.)
     /// </summary>
     [Theory]
     [InlineData("(c.{0,100}z)$",           false)]
@@ -130,11 +130,29 @@ public sealed class FilterRegexTests
     public void The_end_is_added_where_dotnet_alone_answers_wrong(string pattern, bool needsTheEnd)
     {
         var alone = new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-        var built = FilterRegex.Compile(pattern, ignoreCase: false);
+        var built = FilterRegex.Build(pattern, ignoreCase: false);
 
         Assert.Equal(needsTheEnd, WrongPastTheCap(alone, pattern) > 0);
         Assert.Equal(needsTheEnd, built.ToString() != pattern);
         Assert.Equal(0, WrongPastTheCap(built, pattern));
+    }
+
+    /// <summary>What <see cref="FilterRegex.Build"/> builds is what <see cref="FilterRegex.Compile"/> keeps, built anew each time.</summary>
+    [Theory]
+    [InlineData("built (\\d+) ms$", false)]
+    [InlineData("built (\\d+) ms",  true)]
+    [InlineData("(?x) built #$",    false)]
+    [InlineData("built (a)\\1",     false)]          // the other engine's
+    public void Build_is_what_Compile_keeps(string pattern, bool ignoreCase)
+    {
+        var kept  = FilterRegex.Compile(pattern, ignoreCase);
+        var built = FilterRegex.Build(pattern, ignoreCase);
+
+        Assert.Same(kept, FilterRegex.Compile(pattern, ignoreCase));
+        Assert.NotSame(built, FilterRegex.Build(pattern, ignoreCase));
+        Assert.Equal(kept.ToString(), built.ToString());
+        Assert.Equal(kept.Options, built.Options);
+        Assert.Equal(kept.MatchTimeout, built.MatchTimeout);
     }
 
     /// <summary>

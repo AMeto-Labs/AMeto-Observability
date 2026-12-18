@@ -44,17 +44,31 @@ internal static class FilterRegex
     private static readonly ConcurrentDictionary<(string Pattern, bool IgnoreCase), Regex> Cache = new();
     private const int MaxCached = 256;
 
+    /// <summary>The regex of <see cref="Build"/>, built once per pattern and kept in <see cref="Cache"/>.</summary>
+    /// <exception cref="FormatException">As <see cref="Build"/>.</exception>
+    public static Regex Compile(string pattern, bool ignoreCase)
+    {
+        var key = (pattern, ignoreCase);
+        if (Cache.TryGetValue(key, out var cached)) return cached;
+
+        var built = Build(pattern, ignoreCase);
+        if (Cache.Count >= MaxCached) Cache.Clear();
+        Cache[key] = built;
+        return built;
+    }
+
+    /// <summary>
+    /// The regex a filter runs for the pattern, built anew and kept by nothing: what <see cref="Compile"/> keeps. A test
+    /// that grows an automaton to its cap builds here, so the tens of MB it holds go with the test.
+    /// </summary>
     /// <exception cref="FormatException">
     /// The pattern is not a valid regex. Thrown as the parser's own error type so a bad
     /// pattern is reported the same way as any other filter syntax error — and at parse
     /// time, rather than from the middle of a result stream, which is where the static
     /// per-event call used to throw it.
     /// </exception>
-    public static Regex Compile(string pattern, bool ignoreCase)
+    internal static Regex Build(string pattern, bool ignoreCase)
     {
-        var key = (pattern, ignoreCase);
-        if (Cache.TryGetValue(key, out var cached)) return cached;
-
         var options = RegexOptions.CultureInvariant
                     | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
 
@@ -79,9 +93,6 @@ internal static class FilterRegex
             // refuses them at construction. The timeout is what stands in for it.
             built = new Regex(pattern, options, MatchTimeout);
         }
-
-        if (Cache.Count >= MaxCached) Cache.Clear();
-        Cache[key] = built;
         return built;
     }
 
