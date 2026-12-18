@@ -1400,18 +1400,17 @@ public static class FilterEvaluator
             if (!TryGetInstant(e, out var dt)) return false;
             if (node.OffsetHours is int h && !TryShift(ref dt, h)) return false;
 
-            int part = node.Part.ToLowerInvariant() switch
+            int part = node.Kind switch
             {
-                "year" => dt.Year,
-                "month" => dt.Month,
-                "day" => dt.Day,
-                "hour" => dt.Hour,
-                "minute" => dt.Minute,
-                "second" => dt.Second,
-                "weekday" => ((int)dt.DayOfWeek + 6) % 7 + 1,
-                _ => int.MinValue,
+                DatePart.Year    => dt.Year,
+                DatePart.Month   => dt.Month,
+                DatePart.Day     => dt.Day,
+                DatePart.Hour    => dt.Hour,
+                DatePart.Minute  => dt.Minute,
+                DatePart.Second  => dt.Second,
+                DatePart.Weekday => ((int)dt.DayOfWeek + 6) % 7 + 1,
+                _ => throw new System.Diagnostics.UnreachableException(),   // the parser reads no other
             };
-            if (part == int.MinValue) return false;
             return Compare(part, node.Value, node.Op);
         });
     }

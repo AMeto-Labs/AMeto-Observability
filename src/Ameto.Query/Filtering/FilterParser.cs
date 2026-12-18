@@ -686,7 +686,22 @@ public sealed class FilterParser
             Consume(TokenKind.LParen);
             string prop = ReadProperty();
             Consume(TokenKind.Comma);
-            string part = ConsumeString();
+            int    partPos = Peek().Pos;
+            string part    = ConsumeString();
+            // In any case, as the evaluator read it per event before: 'Hour' is the hour. Another part matched nothing, so
+            // `not (datePart(p, 'foo') = 1)` held of every event.
+            DatePart kind = part.ToLowerInvariant() switch
+            {
+                "year"    => DatePart.Year,
+                "month"   => DatePart.Month,
+                "day"     => DatePart.Day,
+                "hour"    => DatePart.Hour,
+                "minute"  => DatePart.Minute,
+                "second"  => DatePart.Second,
+                "weekday" => DatePart.Weekday,
+                _ => throw new FormatException(
+                    $"Expected year, month, day, hour, minute, second or weekday in datePart() at pos {partPos}, not '{part}'"),
+            };
             int? offset = null;
             if (PeekKind() == TokenKind.Comma)
             {
@@ -697,7 +712,7 @@ public sealed class FilterParser
             if (!TryConsumeOp(out var cmpOp))
                 throw new FormatException($"Expected comparison operator after datePart() at pos {Peek().Pos}");
             object? rhs = ParseValue(out _);
-            return new DatePartCompareNode(prop, part, offset, cmpOp, rhs);
+            return new DatePartCompareNode(prop, part, kind, offset, cmpOp, rhs);
         }
 
         if (t.Kind == TokenKind.TimeOfDay)

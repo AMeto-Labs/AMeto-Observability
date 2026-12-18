@@ -638,17 +638,24 @@ public sealed class ToIsoStringCompareNode : FilterNode
     }
 }
 
+/// <summary>The parts <c>datePart()</c> reads; any other is refused where the filter is read.</summary>
+public enum DatePart : byte { Year, Month, Day, Hour, Minute, Second, Weekday }
+
 public sealed class DatePartCompareNode : FilterNode
 {
     public string Property { get; }
+    /// <summary>The part as the filter writes it.</summary>
     public string Part     { get; }
+    /// <summary>The part read once, by the parser: no text is compared per event.</summary>
+    public DatePart Kind   { get; }
     public int? OffsetHours { get; }
     public CompareOp Op    { get; }
     public object? Value   { get; }
-    public DatePartCompareNode(string property, string part, int? offsetHours, CompareOp op, object? value)
+    public DatePartCompareNode(string property, string part, DatePart kind, int? offsetHours, CompareOp op, object? value)
     {
         Property = property;
         Part = part;
+        Kind = kind;
         OffsetHours = offsetHours;
         Op = op;
         Value = value;

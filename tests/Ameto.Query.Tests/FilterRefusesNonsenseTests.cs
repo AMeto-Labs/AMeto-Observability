@@ -331,6 +331,30 @@ public sealed class FilterRefusesNonsenseTests
     public void An_argument_no_value_can_be_read_with_is_refused(string filter, string words) =>
         Assert.Equal(words, Rejects(filter).Message);
 
+    /// <summary>These were read, and matched nothing — `not` before one held of every event.</summary>
+    [Theory]
+    [InlineData("datePart(p, 'foo') = 1",               "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 12, not 'foo'")]
+    [InlineData("not (datePart(p, 'hours', 2) = 1)",    "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 17, not 'hours'")]
+    [InlineData("datePart(p, '') = 1",                  "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 12, not ''")]
+    public void A_part_no_date_has_is_refused(string filter, string words) =>
+        Assert.Equal(words, Rejects(filter).Message);
+
+    /// <summary>In any case, as each value read it before; and each part is the one it names.</summary>
+    [Theory]
+    [InlineData("year", 2026)]
+    [InlineData("Month", 8)]
+    [InlineData("DAY", 23)]
+    [InlineData("hour", 12)]
+    [InlineData("minute", 34)]
+    [InlineData("second", 56)]
+    [InlineData("WeekDay", 7)]   // a Sunday
+    public void Each_part_reads_what_it_names(string part, int value)
+    {
+        var ev = Event(LogLevel.Error, ("p", "2026-08-23T12:34:56Z"));
+        Assert.True(CompiledFilter.Compile($"datePart(p, '{part}') = {value}").Matches(ev));
+        Assert.False(CompiledFilter.Compile($"datePart(p, '{part}') <> {value}").Matches(ev));
+    }
+
     [Theory]
     [InlineData("round(p, 0) >= 0")]
     [InlineData("round(p, 15) >= 0")]

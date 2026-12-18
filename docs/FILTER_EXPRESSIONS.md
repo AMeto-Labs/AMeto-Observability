@@ -341,7 +341,8 @@ concat(FirstName, ' ', LastName) = 'John Smith'
 
 ### `datePart(Property, 'part', offsetHours?)` (in comparisons)
 
-Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`. A value that is no instant, or one whose
+Supported parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, in any case; another part is refused where
+the filter is read. `weekday` is 1 for Monday to 7 for Sunday. A value that is no instant, or one whose
 clock at that offset is before year 1 or after 9999, matches nothing; so in `timeOfDay()` and `toIsoString()`. The offset
 is in whole hours, -14 to 14, in all three.
 
