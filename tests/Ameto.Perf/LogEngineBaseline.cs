@@ -413,7 +413,7 @@ internal static partial class LogEngineBaseline
             questions = (await Facts.ReadAsync(NewExecutor(cache))).Questions();
 
         Console.WriteLine();
-        Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10} {"pages",6} {"built",8}  filter");
+        Console.WriteLine($"{"query",-26} {"rows",8} {"first ms",9} {"again ms",9} {"CPU ms",8} {"alloc KB",10} {"pages",6} {"ruled",6} {"built",8}  filter");
         var results = new List<QueryResult>();
         foreach (var q in questions)
         {
@@ -435,7 +435,7 @@ internal static partial class LogEngineBaseline
             // Repeated for half a second at least: the process clock moves in steps of 15.6 ms on Windows,
             // and a query of one millisecond would read as nothing or as a step.
             var again = new List<double>();
-            double cpu; long alloc; int pages; long built;
+            double cpu; long alloc; int pages, ruled; long built;
             using (var cache = NewCache())
             {
                 var exec = NewExecutor(cache);
@@ -455,15 +455,16 @@ internal static partial class LogEngineBaseline
                 alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / again.Count;
 
                 // Once more, outside the windows, for what the query opened: nothing else reads here.
-                long p0 = SegmentReader.PagesOpened, b0 = SegmentReader.RowsMaterialised;
+                long p0 = SegmentReader.PagesOpened, b0 = SegmentReader.RowsMaterialised, r0 = QueryExecutor.PagesRuledOut;
                 await DrainAsync(exec, engine, q);
                 pages = (int)(SegmentReader.PagesOpened - p0);
                 built = SegmentReader.RowsMaterialised - b0;
+                ruled = (int)(QueryExecutor.PagesRuledOut - r0);
             }
 
-            var res = new QueryResult(q.Name, redact ? null : q.Text, rows, sha, Median(first), Median([.. again]), cpu, alloc, pages, built);
+            var res = new QueryResult(q.Name, redact ? null : q.Text, rows, sha, Median(first), Median([.. again]), cpu, alloc, pages, built, ruled);
             results.Add(res);
-            Console.WriteLine($"{res.Name,-26} {res.Rows,8:N0} {res.FirstMs,9:F1} {res.AgainMs,9:F1} {res.CpuMs,8:F1} {res.AllocatedBytes / 1024.0,10:N0} {res.PagesOpened,6:N0} {res.RowsBuilt,8:N0}  {(redact ? "" : q.Text)}");
+            Console.WriteLine($"{res.Name,-26} {res.Rows,8:N0} {res.FirstMs,9:F1} {res.AgainMs,9:F1} {res.CpuMs,8:F1} {res.AllocatedBytes / 1024.0,10:N0} {res.PagesOpened,6:N0} {res.PagesRuledOut,6:N0} {res.RowsBuilt,8:N0}  {(redact ? "" : q.Text)}");
         }
         return [.. results];
     }
@@ -732,7 +733,7 @@ internal static partial class LogEngineBaseline
 
     private sealed record QueryResult(
         string Name, string? Text, int Rows, string Answer, double FirstMs, double AgainMs, double CpuMs, long AllocatedBytes,
-        int PagesOpened = 0, long RowsBuilt = 0);
+        int PagesOpened = 0, long RowsBuilt = 0, int PagesRuledOut = 0);
 
     private sealed record Result(
         string Runtime, int Cores, string Corpus, int Seed, int EventCount, int FlushEvery, Phase[] Phases, int Merges,
