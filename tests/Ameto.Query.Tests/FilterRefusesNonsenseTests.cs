@@ -331,6 +331,71 @@ public sealed class FilterRefusesNonsenseTests
     public void An_argument_no_value_can_be_read_with_is_refused(string filter, string words) =>
         Assert.Equal(words, Rejects(filter).Message);
 
+    /// <summary>These were read, and matched nothing — `not` before one held of every event.</summary>
+    [Theory]
+    [InlineData("datePart(p, 'foo') = 1",               "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 12, not 'foo'")]
+    [InlineData("not (datePart(p, 'hours', 2) = 1)",    "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 17, not 'hours'")]
+    [InlineData("datePart(p, '') = 1",                  "Expected year, month, day, hour, minute, second or weekday in datePart() at pos 12, not ''")]
+    public void A_part_no_date_has_is_refused(string filter, string words) =>
+        Assert.Equal(words, Rejects(filter).Message);
+
+    private const string NoXPath  = "Expected an XPath 1.0 expression in fromXml() at pos 11, not ";
+    private const string NoXslt   = "Expected an XPath 1.0 expression without prefixes, variables or functions of its own in fromXml() at pos 11, not ";
+    private const string Hint     = "; a name in a namespace is matched as //*[local-name()='a']";
+
+    /// <summary>These were read, and each value then threw and matched nothing — the same for every document.</summary>
+    [Theory]
+    [InlineData("fromXml(p, '//a[') = 'x'",          NoXPath + "'//a['")]
+    [InlineData("fromXml(p, 'a//') = 'x'",           NoXPath + "'a//'")]
+    [InlineData("fromXml(p, '') = 'x'",              NoXPath + "''")]
+    [InlineData("fromXml(p, 'count()') = 1",         NoXPath + "'count()'")]
+    [InlineData("fromXml(p, '//ns:a') = 'x'",        NoXslt + "'//ns:a'" + Hint)]
+    [InlineData("fromXml(p, '$total') = 'x'",        NoXslt + "'$total'" + Hint)]
+    [InlineData("fromXml(p, '//a[shout(.)]') = 'x'", NoXslt + "'//a[shout(.)]'" + Hint)]
+    [InlineData("fromXml(p, 'id(''x'')') = 'x'",         NoId + "'id('x')'" + IdHint)]
+    [InlineData("fromXml(p, 'string(id(''x''))') = 'x'", NoId + "'string(id('x'))'" + IdHint)]
+    public void An_XPath_no_document_answers_is_refused(string filter, string words) =>
+        Assert.Equal(words, Rejects(filter).Message);
+
+    private const string NoId   = "Expected an XPath 1.0 expression without id() in fromXml() at pos 11, not ";
+    private const string IdHint = "; a document read here has no IDs, and an element is found by its attribute as //*[@id='x']";
+
+    /// <summary>Refused where the filter is read: the parser of .NET has a bound of its own on nesting.</summary>
+    [Fact]
+    public void An_XPath_nested_past_any_use_is_refused()
+    {
+        string deep = new string('(', 5_000) + "1" + new string(')', 5_000);
+        Assert.StartsWith(NoXPath, Rejects($"fromXml(p, '{deep}') = 1").Message);
+    }
+
+    /// <summary>What XPath 1.0 has reads as before: its functions, a name in a namespace by its local name, a computed value.</summary>
+    [Theory]
+    [InlineData("fromXml(p, '//*[local-name()=''code'']') = '200'")]
+    [InlineData("fromXml(p, 'count(//*)') = 3")]
+    [InlineData("fromXml(p, 'string((//*)[3])') = '200'")]
+    [InlineData("fromXml(p, '//*[contains(., ''20'')]') = '200'")]
+    public void An_XPath_1_0_expression_still_reads(string filter)
+    {
+        var ev = Event(LogLevel.Error, ("p", "<s:env xmlns:s='urn:s'><s:body><s:code>200</s:code></s:body></s:env>"));
+        Assert.True(CompiledFilter.Compile(filter).Matches(ev), filter);
+    }
+
+    /// <summary>In any case, as each value read it before; and each part is the one it names.</summary>
+    [Theory]
+    [InlineData("year", 2026)]
+    [InlineData("Month", 8)]
+    [InlineData("DAY", 23)]
+    [InlineData("hour", 12)]
+    [InlineData("minute", 34)]
+    [InlineData("second", 56)]
+    [InlineData("WeekDay", 7)]   // a Sunday
+    public void Each_part_reads_what_it_names(string part, int value)
+    {
+        var ev = Event(LogLevel.Error, ("p", "2026-08-23T12:34:56Z"));
+        Assert.True(CompiledFilter.Compile($"datePart(p, '{part}') = {value}").Matches(ev));
+        Assert.False(CompiledFilter.Compile($"datePart(p, '{part}') <> {value}").Matches(ev));
+    }
+
     [Theory]
     [InlineData("round(p, 0) >= 0")]
     [InlineData("round(p, 15) >= 0")]

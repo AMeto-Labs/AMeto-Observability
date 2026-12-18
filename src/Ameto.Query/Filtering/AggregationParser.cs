@@ -242,7 +242,7 @@ public static class AggregationParser
             or TokenKind.And or TokenKind.Or or TokenKind.Not or TokenKind.In or TokenKind.Like
             or TokenKind.Eq or TokenKind.Ne or TokenKind.Lt or TokenKind.Le or TokenKind.Gt or TokenKind.Ge
             or TokenKind.LParen or TokenKind.RParen or TokenKind.LBracket or TokenKind.RBracket
-            or TokenKind.Comma or TokenKind.Dot or TokenKind.Eof);
+            or TokenKind.Comma or TokenKind.Dot or TokenKind.AnyElement or TokenKind.Eof);
 
         private static bool TryKind(string word, out AggregateKind kind)
         {
