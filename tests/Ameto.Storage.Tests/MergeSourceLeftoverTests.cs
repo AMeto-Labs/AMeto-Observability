@@ -22,6 +22,11 @@ namespace Ameto.Storage.Tests;
 /// takes; and the start moves an uncatalogued segment whose every span the catalogued segments hold — one of them
 /// or several — into <c>redundant/</c> instead of adopting it, adopts anything short of that, as before, and
 /// retention removes what it moved with the window it holds.</para>
+///
+/// <para>Since the catalog lists the files a merge lets go of, a start deletes a leftover the list names
+/// (<see cref="LetGoFileTests"/>), and what comes here is what it does not: a leftover a build before that list
+/// left, or one whose list a manifest write refused. The tests that leave a merge's sources model that with
+/// <see cref="AsAnEarlierBuildLeftIt"/>.</para>
 /// </summary>
 public sealed class MergeSourceLeftoverTests : IDisposable
 {
@@ -124,6 +129,7 @@ public sealed class MergeSourceLeftoverTests : IDisposable
             if (!File.Exists(f)) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);
         if (how == "held") Assert.False(File.Exists(Path.ChangeExtension(held, ".stats")), "the merge's delete kept the sidecars");
         e.Dispose();
+        AsAnEarlierBuildLeftIt(dir);
 
         var log      = new Lines();
         var reopened = Open(dir, log);
@@ -166,6 +172,7 @@ public sealed class MergeSourceLeftoverTests : IDisposable
         e.CompactSmallSegments();
         Assert.Single(e.ColdSegmentsForTest);
         e.Dispose();
+        AsAnEarlierBuildLeftIt(dir);
         foreach (string f in left)
             if (!File.Exists(f)) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);
 
@@ -201,6 +208,7 @@ public sealed class MergeSourceLeftoverTests : IDisposable
         e.CompactSmallSegments();
         string merged = Assert.Single(e.ColdSegmentsForTest).FilePath;
         e.Dispose();
+        AsAnEarlierBuildLeftIt(dir);
         foreach (string f in left)
             if (!File.Exists(f)) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);
         if (why.StartsWith("count", StringComparison.Ordinal))
@@ -635,7 +643,8 @@ public sealed class MergeSourceLeftoverTests : IDisposable
 
     /// <summary>
     /// Two sources merged, and every file of both put back, as a server stopped between the catalog's move and the
-    /// deletes leaves them: the merged segment's path, and the sources' (in order).
+    /// deletes leaves them — one of a build before the catalog listed what a merge lets go of
+    /// (<see cref="AsAnEarlierBuildLeftIt"/>): the merged segment's path, and the sources' (in order).
     /// </summary>
     private (string Merged, string[] Sources) LeaveBothSources(string dir)
     {
@@ -648,9 +657,20 @@ public sealed class MergeSourceLeftoverTests : IDisposable
         e.CompactSmallSegments();
         string merged = Assert.Single(e.ColdSegmentsForTest).FilePath;
         e.Dispose();
+        AsAnEarlierBuildLeftIt(dir);
         foreach (string f in left)
             if (!File.Exists(f)) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);
         return (merged, sources);
+    }
+
+    /// <summary>
+    /// The manifest's list of the files a merge or retention let go of, emptied, as a build before that list leaves
+    /// the manifest: its next write is without the section. A leftover is then the set-aside's to find.
+    /// </summary>
+    private static void AsAnEarlierBuildLeftIt(string dir)
+    {
+        var m = TraceManifest.Load(dir, NullLogger.Instance);
+        m.ForgetRetired([.. m.Retired]);
     }
 
     /// <summary>
