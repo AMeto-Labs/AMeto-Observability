@@ -2,6 +2,8 @@ using System.Buffers;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 using Ameto.Core;
+using Ameto.Testing;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 
 namespace Ameto.Storage.Tests;
 
@@ -265,8 +267,9 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
         var despill = new TaskCompletionSource();
         StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
         StorageEngine.HoldDespillForTest.Value     = despill.Task;
+        var log = new Lines();
         StorageEngine run2;
-        try { run2 = Engine(opts); }
+        try { run2 = Engine(opts, log); }
         finally
         {
             StorageEngine.HoldCatalogScanForTest.Value = null;
@@ -285,11 +288,244 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
         Assert.Equal(1, run2.SpillFilesPending);
         Assert.False(run2.AnyBlockDespillableNowForTest,
             "a block an earlier run half-wrote is for the taking after a boot scan that shutdown stopped — a scan that judged none of its levels");
+        Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("is kept in", StringComparison.Ordinal));
 
         await using var run3 = Engine(opts);
         await run3.CatalogLoaded;
         WaitFor(() => run3.SpillFilesPending == 0 && !File.Exists(spill), "run 3, whose scan ran to its end, to despill the block");
         AssertEveryEventOnce(run3, 150);
+    }
+
+    /// <summary>
+    /// A block an earlier run half-wrote is despilled on the boot scan's word on each level that run
+    /// published. A scan that FAILED as a whole has given none on the files it did not reach (after a
+    /// listing that failed, on no file at all), so the block, one level of it torn here, is not
+    /// despilled in that run: its spill file stays on disk, the log says so once, and the next start,
+    /// whose scan sets the torn level aside, writes every event of the block once.
+    /// </summary>
+    [Fact]
+    public async Task A_block_an_earlier_run_half_wrote_is_not_taken_after_a_scan_that_failed()
+    {
+        var opts = Options();
+        try
+        {
+            var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+            using (var torn = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+                torn.SetLength(16);
+
+            var (taken, kept) = await SecondRunAsync(opts, ScanFails, ScanFaulted);
+
+            await ThirdRunHoldsEveryEventOnceAsync(opts, spill);
+            Assert.False(taken, "a block an earlier run half-wrote was taken after a boot scan that failed — a scan that judged none of its levels");
+            AssertKeptForTheNextStart(kept, spill, levels: 1);
+        }
+        finally { TestDataDirectory.Delete(_dir); }   // every engine is disposed by then
+    }
+
+    /// <summary>
+    /// The same after a scan that failed, for a WAL whose flush a crash cut short (one level moved into
+    /// place, torn): the replay hands it to the despill, which keeps it, and nothing else in the run
+    /// that follows (the start's sweeps of the log directory, its shutdown) takes it away. The next
+    /// start writes it, the torn level included.
+    /// </summary>
+    [Fact]
+    public async Task A_wal_the_crash_cut_short_is_kept_on_disk_after_a_scan_that_failed()
+    {
+        var opts = Options();
+        try
+        {
+            var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+            string wal = Path.ChangeExtension(spill, ".wal");   // the same log, as a crash leaves a live WAL
+            File.Move(spill, wal);
+            File.Move(spill + ".pool", wal + ".pool");
+            using (var torn = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+                torn.SetLength(16);
+
+            var (taken, kept) = await SecondRunAsync(opts, ScanFails, ScanFaulted);
+            bool keptOnDisk = File.Exists(wal) && File.Exists(wal + ".pool");
+
+            await ThirdRunHoldsEveryEventOnceAsync(opts, wal);
+            Assert.False(taken, "a WAL the crash cut short was taken after a boot scan that failed");
+            Assert.True(keptOnDisk, "the WAL, or its pool, did not outlive the run whose scan failed");
+            AssertKeptForTheNextStart(kept, wal, levels: 1);
+        }
+        finally { TestDataDirectory.Delete(_dir); }   // every engine is disposed by then
+    }
+
+    /// <summary>
+    /// The same block after a boot scan that ran to its end but could not open the published level,
+    /// for a reason that is not its bytes (held by another process past the scan's retries, here the
+    /// scan's open made to fail): the level is left where it is, unjudged, and the store reads
+    /// Degraded. The block is not despilled in that run; the next start, whose scan reads the level,
+    /// writes it.
+    /// </summary>
+    [Fact]
+    public async Task A_block_an_earlier_run_half_wrote_is_not_taken_while_the_scan_could_not_open_its_level()
+    {
+        var opts = Options();
+        try
+        {
+            var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+            using (var torn = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+                torn.SetLength(16);
+
+            string level = Path.GetFileName(infoLevel);
+            var (taken, kept) = await SecondRunAsync(opts,
+                run2 =>
+                {
+                    run2._catalogScanWaitForTest = static _ => { };
+                    run2._beforeScanOpensSegment = f =>
+                    {
+                        if (Path.GetFileName(f) == level) throw new IOException("test: the level is held by another process");
+                    };
+                },
+                static async run2 =>
+                {
+                    await run2.CatalogLoaded;
+                    Assert.Equal(QueryAvailability.Degraded, run2.Availability);
+                });
+
+            await ThirdRunHoldsEveryEventOnceAsync(opts, spill);
+            Assert.False(taken, "a block an earlier run half-wrote was taken while the boot scan had not read one of its published levels");
+            AssertKeptForTheNextStart(kept, spill, levels: 1);
+        }
+        finally { TestDataDirectory.Delete(_dir); }   // every engine is disposed by then
+    }
+
+    /// <summary>
+    /// A level the scan could not open makes a block wait only when it is one of that block's: with
+    /// another segment unread instead, the scan has judged the block's level, and the block is
+    /// despilled in the same run, the torn level written again, nothing said.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_the_scan_could_not_open_keeps_no_other_block_from_its_despill()
+    {
+        var opts = Options();
+        try
+        {
+            var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+            using (var torn = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+                torn.SetLength(16);
+            string other = Path.Combine(Path.GetDirectoryName(infoLevel)!, $"{opts.NodeId.Value}-1-0-0.seg");
+            File.WriteAllBytes(other, new byte[64]);
+
+            var log = new Lines();
+            var scan = new TaskCompletionSource();
+            StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+            StorageEngine run2;
+            try { run2 = Engine(opts, log); }
+            finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+            try
+            {
+                run2._catalogScanWaitForTest = static _ => { };
+                run2._beforeScanOpensSegment = f =>
+                {
+                    if (Path.GetFileName(f) == Path.GetFileName(other)) throw new IOException("test: another segment is held by another process");
+                };
+                scan.SetResult();
+                await run2.CatalogLoaded;
+                Assert.Equal(QueryAvailability.Degraded, run2.Availability);
+
+                WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+                Assert.True(File.Exists(infoLevel + ".corrupt"), "setup: the scan did not set the torn level aside");
+                AssertEveryEventOnce(run2, 150);
+                Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("is kept in", StringComparison.Ordinal));
+            }
+            finally
+            {
+                scan.TrySetResult();
+                await run2.DisposeAsync();
+            }
+        }
+        finally { TestDataDirectory.Delete(_dir); }   // every engine is disposed by then
+    }
+
+    private static void ScanFails(StorageEngine run2) =>
+        run2._beforeCatalogScanForTest = static () => throw new IOException("test: the segments directory cannot be listed");
+
+    private static async Task ScanFaulted(StorageEngine run2) => await Assert.ThrowsAsync<IOException>(() => run2.CatalogLoaded);
+
+    /// <summary>
+    /// Run 2 of the tests above: its scan and its despill held, <paramref name="arrange"/> sets the
+    /// scan's seams, the scan runs and <paramref name="scanned"/> checks how it ended. Returns whether
+    /// the despill would take the block then — asked twice, as the loop asks at every round — and the
+    /// Warning lines run 2 wrote. A block it takes is despilled before run 2 goes. Asked first while
+    /// the scan is still held: nothing is said of a block before the scan has ended.
+    /// </summary>
+    private static async Task<(bool Taken, List<string> Kept)> SecondRunAsync(
+        ServerOptions opts, Action<StorageEngine> arrange, Func<StorageEngine, Task> scanned)
+    {
+        var log     = new Lines();
+        var scan    = new TaskCompletionSource();
+        var despill = new TaskCompletionSource();
+        StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+        StorageEngine.HoldDespillForTest.Value     = despill.Task;
+        StorageEngine run2;
+        try { run2 = Engine(opts, log); }
+        finally
+        {
+            StorageEngine.HoldCatalogScanForTest.Value = null;
+            StorageEngine.HoldDespillForTest.Value     = null;
+        }
+        bool taken;
+        try
+        {
+            arrange(run2);
+            Assert.False(run2.AnyBlockDespillableNowForTest, "setup: the block did not wait for the boot scan");
+            Assert.DoesNotContain(log.Snapshot(), e => e.Message.Contains("is kept in", StringComparison.Ordinal));
+            scan.SetResult();
+            await scanned(run2);
+            Assert.Equal(1, run2.SpillFilesPending);
+            taken = run2.AnyBlockDespillableNowForTest;
+            Assert.Equal(taken, run2.AnyBlockDespillableNowForTest);
+            despill.SetResult();
+            if (taken) WaitFor(() => run2.DespillsCompletedForTest == 1, "run 2's despill of the block");
+        }
+        finally
+        {
+            scan.TrySetResult();
+            despill.TrySetResult();
+            await run2.DisposeAsync();
+        }
+        var kept = new List<string>();
+        foreach (var (level, message) in log.Snapshot())
+            if (level == MsLogLevel.Warning && message.Contains("is kept in", StringComparison.Ordinal)) kept.Add(message);
+        return (taken, kept);
+    }
+
+    /// <summary>Run 3, whose scan reads every file: it sets the torn level aside, and the block's despill writes it again.</summary>
+    private static async Task ThirdRunHoldsEveryEventOnceAsync(ServerOptions opts, string log)
+    {
+        await using var run3 = Engine(opts);
+        await run3.CatalogLoaded;
+        WaitFor(() => run3.SpillFilesPending == 0 && !File.Exists(log), "run 3 to despill the block");
+        AssertEveryEventOnce(run3, 150);
+    }
+
+    /// <summary>One Warning for the block, naming it and its log, and saying what to do.</summary>
+    private static void AssertKeptForTheNextStart(List<string> kept, string log, int levels)
+    {
+        string line = Assert.Single(kept);
+        Assert.Contains($"Spilled block {Block} is kept in {log} until the next start", line);
+        Assert.Contains($"has no word on {levels} of the levels", line);
+        Assert.Contains("Restart once the cause the scan logged is fixed", line);
+    }
+
+    /// <summary>The lines an engine logs, with their level.</summary>
+    private sealed class Lines : Microsoft.Extensions.Logging.ILogger<StorageEngine>
+    {
+        private readonly List<(MsLogLevel Level, string Message)> _lines = [];
+
+        public List<(MsLogLevel Level, string Message)> Snapshot() { lock (_lines) return [.. _lines]; }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(MsLogLevel level) => true;
+
+        public void Log<TState>(MsLogLevel level, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? error,
+                                Func<TState, Exception?, string> formatter)
+        {
+            lock (_lines) _lines.Add((level, formatter(state, error)));
+        }
     }
 
     /// <summary>
@@ -371,10 +607,10 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
         return buf.WrittenSpan.ToArray();
     }
 
-    private static StorageEngine Engine(ServerOptions opts) => new(
+    private static StorageEngine Engine(ServerOptions opts, Microsoft.Extensions.Logging.ILogger<StorageEngine>? log = null) => new(
         Microsoft.Extensions.Options.Options.Create(opts),
         new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
-        NullLogger<StorageEngine>.Instance);
+        log ?? NullLogger<StorageEngine>.Instance);
 
     private static void WaitFor(Func<bool> condition, string what) =>
         Assert.True(SpinWait.SpinUntil(condition, HangGuard), $"timed out waiting for {what}");
