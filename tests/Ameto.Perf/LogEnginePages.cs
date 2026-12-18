@@ -56,7 +56,7 @@ internal static partial class LogEngineBaseline
         }
     }
 
-    public static async Task<int> RunPagesAsync(string[] args)
+    public static async Task<int> RunPagesAsync(string[] args, bool index = false)
     {
         string? Arg(string name)
         {
@@ -131,6 +131,15 @@ internal static partial class LogEngineBaseline
             var files = engine.ListSegments().Select(static s => s.FilePath).ToList();
             if (old.EventCount != count) throw new InvalidOperationException($"{count} events sent, {old.EventCount} stored");
 
+            if (index)
+            {
+                // The texts the baseline's three text queries look for; of a corpus of the user's own
+                // nothing is known, and nothing of it is printed.
+                string[] needles = corpus == "loggen"
+                    ? ["q-37fc7cb1c7c01b", "req-37fc7cb1c7c01bed", "HTTP", "Method", "deadlock"]
+                    : [];
+                return WeighLightIndex(files, count, old, rows, bytes, quality, depth, needles, named: corpus == "loggen");
+            }
             return WeighPages(files, count, old, rows, bytes, quality);
         }
         finally

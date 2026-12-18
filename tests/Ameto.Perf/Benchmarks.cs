@@ -19,6 +19,7 @@ public static class Program
     {
         if (args is ["baseline", .. var rest]) return await LogEngineBaseline.RunAsync(rest);
         if (args is ["pages", .. var corpus]) return await LogEngineBaseline.RunPagesAsync(corpus);
+        if (args is ["lightindex", .. var paged]) return await LogEngineBaseline.RunPagesAsync(paged, index: true);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
         return 0;
     }
