@@ -1,0 +1,506 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Unicode;
+using Ameto.Core;
+using Ameto.Storage;
+
+namespace Ameto.Indexing;
+
+/// <summary>
+/// Builds the page index of ONE INDEX GROUP (<see cref="PageIndexFormat"/>): the writer pushes
+/// each event in, says where a page ends (<see cref="EndPage"/>), and asks for the section when
+/// the group is sealed.
+///
+/// <para>What it holds while it works is one page's worth: three sets of 64-bit hashes — the
+/// page's distinct terms, trigrams and kept grams — and the filters of the pages already ended.
+/// A page that ends turns its sets into three Bloom filters sized for exactly what they hold,
+/// and the sets are emptied. So build memory does not grow with the group, and a filter is never
+/// asked to hold more than it was sized for: there is no forecast to get wrong.</para>
+///
+/// <para>The terms are <see cref="IndexWalk"/>'s, the same the row index is built from. This class
+/// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
+/// filter may search in — the text's trigrams and kept grams.</para>
+/// </summary>
+public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
+{
+    private readonly PageIndexOptions _options;
+    private readonly Microsoft.Extensions.Logging.ILogger? _log;
+    private readonly int _termProbes, _trigramProbes, _gramProbes;
+
+    // The page being filled.
+    private Set64 _terms, _trigrams, _grams;
+    private int   _rows;
+    private int   _once;                       // what this page has been given already: see the Once* bits
+    private const int OnceException = 1, OnceTrue = 2, OnceFalse = 4;
+
+    // The pages already ended: their filters end to end, and three sizes a page.
+    private byte[] _filters = ArrayPool<byte>.Shared.Rent(64 * 1024);
+    private int    _filtersLength;
+    private int[]  _sizes = new int[3 * 64];
+    private int    _pages;
+
+    // Scratch, grown on demand.
+    private byte[]  _fold  = new byte[256];    // a value's folded text, UTF-8
+    private char[]  _units = new char[256];    // the same text, one UTF-16 unit per scalar
+    private ulong[] _kept  = new ulong[256];   // the kept grams of one text
+
+    // TEXT ALREADY CUT INTO GRAMS IN THIS PAGE. Most values of a page repeat — a method, a status,
+    // a path — and the grams of a text are the same wherever it stands, so a text the page has
+    // been given is not cut again. Kept by its bytes, not by a hash of them: a text skipped for
+    // another one's sake would be a text the page then denies holding. Direct-mapped and of fixed
+    // width, so it costs one comparison and never grows; a longer text is cut every time.
+    private const int MemoSlots = 1024, MemoWidth = 96;
+    private readonly byte[]    _memo       = new byte[MemoSlots * MemoWidth];
+    private readonly byte[]    _memoLength = new byte[MemoSlots];
+    private readonly string?[] _templates  = new string?[TemplateSlots];   // by reference: templates are pooled
+    private const int TemplateSlots = 256;
+    private bool _memoUsed, _templatesUsed;
+
+    private long _malformedExceptions;
+    private uint _firstMalformedOrdinal;
+    private int  _firstMalformedBytes;
+    private bool _written, _disposed;
+
+    private static readonly ulong LevelBucket    = PageIndexFormat.Bucket("@l"u8);
+    private static readonly ulong TemplateBucket = PageIndexFormat.Bucket(PageIndexFormat.TemplateBucket);
+    private static readonly ulong ExceptionTerm  = PageIndexFormat.Term(PageIndexFormat.Bucket("@x.exists"u8), PageIndexFormat.Value("TRUE"u8));
+    private static readonly ulong TrueValue      = PageIndexFormat.Value("\0TRUE"u8);
+    private static readonly ulong FalseValue     = PageIndexFormat.Value("\0FALSE"u8);
+    private static readonly ulong NullValue      = PageIndexFormat.Value("\0NULL"u8);
+
+    public PageIndexBuilder(int maxFlattenDepth = IndexingOptions.DefaultMaxPropertyFlattenDepth,
+                            PageIndexOptions? options = null,
+                            Microsoft.Extensions.Logging.ILogger? log = null)
+        : base(maxFlattenDepth)
+    {
+        _options = options ?? PageIndexOptions.Default;
+        _options.Validate();
+        _log = log;
+
+        _termProbes    = PageIndexFormat.Probes(_options.TermBits);
+        _trigramProbes = PageIndexFormat.Probes(_options.TrigramBits);
+        _gramProbes    = PageIndexFormat.Probes(_options.GramBits);
+
+        _terms    = new Set64(16 * 1024);
+        _trigrams = new Set64(_trigramProbes == 0 ? 16 : 16 * 1024);
+        _grams    = new Set64(_gramProbes == 0 ? 16 : 4 * 1024);
+    }
+
+    /// <summary>Pages ended so far.</summary>
+    public int Pages => _pages;
+
+    /// <summary>Rows whose exception column delivery cannot read (see <see cref="IndexWalk"/>).</summary>
+    public long MalformedExceptionPayloads => _malformedExceptions;
+
+    // A page index sizes every filter after the fact, from what the page held: it has no capacity
+    // to run out of and nothing for the writer's forecast to size. Zero is the contract's word
+    // for both ("cannot say"), and the writer then seals a group on its payload alone.
+    long ISegmentIndexSink.BloomTermsAdded   => 0;
+    long ISegmentIndexSink.BloomTermCapacity => 0;
+
+    public void Add(uint fileOrdinal, in SegmentEventRef ev)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_written) throw new InvalidOperationException("The section of this group has been written.");
+        Walk(fileOrdinal, in ev);
+        _rows++;
+    }
+
+    /// <summary>
+    /// The rows added since the last call are one page of the file, and the next row starts
+    /// another. A call with no row since the last one adds no page.
+    /// </summary>
+    public void EndPage()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_rows == 0) return;
+
+        int terms    = PageIndexFormat.FilterBytes(_terms.Count, _options.TermBits);
+        int trigrams = PageIndexFormat.FilterBytes(_trigrams.Count, _options.TrigramBits);
+        int grams    = PageIndexFormat.FilterBytes(_grams.Count, _options.GramBits);
+
+        int need = checked(_filtersLength + terms + trigrams + grams);
+        if (need > _filters.Length)
+        {
+            byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, _filters.Length * 2));
+            _filters.AsSpan(0, _filtersLength).CopyTo(grown);
+            ArrayPool<byte>.Shared.Return(_filters);
+            _filters = grown;
+        }
+
+        var page = _filters.AsSpan(_filtersLength, terms + trigrams + grams);
+        page.Clear();
+        _terms.WriteTo(page[..terms], _termProbes);
+        _trigrams.WriteTo(page.Slice(terms, trigrams), _trigramProbes);
+        _grams.WriteTo(page.Slice(terms + trigrams, grams), _gramProbes);
+        _filtersLength = need;
+
+        if ((_pages + 1) * 3 > _sizes.Length) Array.Resize(ref _sizes, _sizes.Length * 2);
+        _sizes[_pages * 3]     = terms;
+        _sizes[_pages * 3 + 1] = trigrams;
+        _sizes[_pages * 3 + 2] = grams;
+        _pages++;
+
+        _terms.Clear();
+        _trigrams.Clear();
+        _grams.Clear();
+        _rows = 0;
+        _once = 0;
+        if (_memoUsed)      { _memoLength.AsSpan().Clear(); _memoUsed = false; }
+        if (_templatesUsed) { _templates.AsSpan().Clear();  _templatesUsed = false; }
+    }
+
+    /// <summary>
+    /// Writes the section where the directory's first offset points, framed as every section is,
+    /// and reports no trigram and no bloom section: this index has neither. Rows added since the
+    /// last <see cref="EndPage"/> are a page of their own — a writer that ends its pages never
+    /// leaves any.
+    /// </summary>
+    public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EndPage();
+        _written = true;
+
+        trigramOffset  = 0;
+        bloomOffset    = 0;
+        invertedOffset = destination.Position;
+
+        int directory = _pages * PageIndexFormat.DirectoryEntry;
+        int length    = checked(PageIndexFormat.HeaderSize + directory + _filtersLength + 4);
+
+        byte[] head = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory);
+        try
+        {
+            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory);
+            BinaryPrimitives.WriteUInt32LittleEndian(span, (uint)length);
+
+            var h = span.Slice(4, PageIndexFormat.HeaderSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(h, PageIndexFormat.Magic);
+            h[4] = PageIndexFormat.Version;
+            h[5] = (byte)_termProbes;
+            h[6] = (byte)_trigramProbes;
+            h[7] = (byte)_gramProbes;
+            h[8] = (byte)_options.GramLength;
+            h[9] = (byte)_options.GramWindow;
+            h[10] = 0;
+            h[11] = 0;
+            BinaryPrimitives.WriteUInt32LittleEndian(h[12..], (uint)_pages);
+            BinaryPrimitives.WriteUInt64LittleEndian(h[16..], CaseFold.Fingerprint);
+
+            var d = span[(4 + PageIndexFormat.HeaderSize)..];
+            for (int i = 0; i < _pages * 3; i++)
+                BinaryPrimitives.WriteUInt32LittleEndian(d[(i * 4)..], (uint)_sizes[i]);
+
+            uint crc = Crc32c.Append(0, span[4..]);
+            crc = Crc32c.Append(crc, _filters.AsSpan(0, _filtersLength));
+
+            destination.Write(span);
+            destination.Write(_filters, 0, _filtersLength);
+            Span<byte> tail = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(tail, crc);
+            destination.Write(tail);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(head);
+        }
+
+        if (_malformedExceptions > 0 && _log is { } log && log.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Warning))
+            LogMalformedExceptions(log, _malformedExceptions, _firstMalformedOrdinal, _firstMalformedBytes, null);
+    }
+
+    private static readonly Action<Microsoft.Extensions.Logging.ILogger, long, uint, int, Exception?> LogMalformedExceptions =
+        Microsoft.Extensions.Logging.LoggerMessage.Define<long, uint, int>(
+            Microsoft.Extensions.Logging.LogLevel.Warning,
+            new Microsoft.Extensions.Logging.EventId(4712, "PageIndexMalformedException"),
+            "{Rows} row(s) of an index group carry an exception column that cannot be read; the first is row {Ordinal} ({Bytes} bytes). The rows are stored; nothing of their exception is indexed.");
+
+    /// <summary>The section alone: a page index has no second and third.</summary>
+    (byte[] Inverted, byte[] Trigram, byte[] Bloom) ISegmentIndexSink.Serialise() => (Serialise(), [], []);
+
+    /// <summary>The section's bytes, without the writer's length before them — for tests and probes.</summary>
+    public byte[] Serialise()
+    {
+        var ms = new MemoryStream();
+        WriteSections(ms, out _, out _, out _);
+        return ms.GetBuffer().AsSpan(4, (int)ms.Length - 4).ToArray();
+    }
+
+    // ── What a term becomes ────────────────────────────────────────────────────
+
+    protected override void FileLevel(uint offset, ReadOnlySpan<byte> level) =>
+        _terms.Add(PageIndexFormat.Term(LevelBucket, PageIndexFormat.Value(Fold(level, out _))));
+
+    /// <summary>
+    /// A template is a value to ask for whole (<c>@mt = '…'</c>) and text to search in. One per
+    /// page per pooled string: the next row with the same template adds nothing.
+    /// </summary>
+    protected override void FileTemplate(uint offset, string template)
+    {
+        int slot = RuntimeHelpers.GetHashCode(template) & (TemplateSlots - 1);
+        if (ReferenceEquals(_templates[slot], template)) return;
+        _templates[slot] = template;
+        _templatesUsed   = true;
+
+        if (template.Length > _units.Length) _units = new char[Math.Max(template.Length, _units.Length * 2)];
+        int n     = CaseFold.FoldUtf16(template, _units);
+        var units = _units.AsSpan(0, n);
+
+        _terms.Add(PageIndexFormat.Term(TemplateBucket, PageIndexFormat.Value(Utf8Of(units))));
+        Cut(units);
+    }
+
+    protected override void FileId(uint offset, ReadOnlySpan<byte> bucket, Span<byte> hex)
+    {
+        Ascii.ToUpperInPlace(hex, out _);
+        _terms.Add(PageIndexFormat.Term(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(hex)));
+    }
+
+    protected override void FileHeaderString(uint offset, ReadOnlySpan<byte> bucket, ReadOnlySpan<byte> value) =>
+        _terms.Add(PageIndexFormat.Term(PageIndexFormat.Bucket(bucket), PageIndexFormat.Value(Fold(value, out _))));
+
+    protected override void FileExceptionPresent(uint offset)
+    {
+        if ((_once & OnceException) != 0) return;
+        _once |= OnceException;
+        _terms.Add(ExceptionTerm);
+    }
+
+    protected override void FileText(uint offset, ReadOnlySpan<byte> utf8)
+    {
+        var folded = Fold(utf8, out int units);
+        Text(folded, PageIndexFormat.Value(folded), units);
+    }
+
+    protected override void NoteMalformedException(uint offset, int bytes)
+    {
+        if (_malformedExceptions++ == 0)
+        {
+            _firstMalformedOrdinal = offset;
+            _firstMalformedBytes   = bytes;
+        }
+    }
+
+    protected override void FileBool(uint offset, ReadOnlySpan<byte> flatKey, bool value)
+    {
+        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), value ? TrueValue : FalseValue));
+
+        // A text predicate reads a bool as "True" or "False": two texts a page is given once each.
+        int bit = value ? OnceTrue : OnceFalse;
+        if ((_once & bit) != 0) return;
+        _once |= bit;
+        Cut(value ? "TRUE" : "FALSE");
+    }
+
+    protected override void FileString(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> value)
+    {
+        var   folded = Fold(value, out int units);
+        ulong hash   = PageIndexFormat.Value(folded);
+        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), hash));
+        Text(folded, hash, units);
+    }
+
+    protected override void FileNil(uint offset, ReadOnlySpan<byte> flatKey) =>
+        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), NullValue));
+
+    /// <summary>
+    /// A number is asked for by its typed spelling (<c>P = 5</c>) and searched in by its digits
+    /// (<c>contains(P, '50')</c>): a text predicate stringifies whatever the property holds.
+    /// </summary>
+    protected override void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised)
+    {
+        _terms.Add(PageIndexFormat.Term(BucketOf(flatKey), PageIndexFormat.Value(Fold(serialised, out _))));
+
+        var digits = Fold(plain, out int units);
+        Text(digits, PageIndexFormat.Value(digits), units);
+    }
+
+    /// <summary>
+    /// The bucket of a flattened key, hashed as the UTF-8 a filter's spelling of it encodes to. A
+    /// key that is not well-formed UTF-8 reaches a filter decoded, each bad sequence one U+FFFD,
+    /// and is asked for in that spelling — so that is the spelling hashed here. No client library
+    /// writes such a key; the two checks before the slow path are what every other key costs.
+    /// </summary>
+    private static ulong BucketOf(ReadOnlySpan<byte> flatKey)
+    {
+        if (Ascii.IsValid(flatKey) || Utf8.IsValid(flatKey)) return PageIndexFormat.Bucket(flatKey);
+        return PageIndexFormat.Bucket(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(flatKey)));
+    }
+
+    // ── Folding, and cutting text into grams ───────────────────────────────────
+
+    /// <summary>
+    /// The UTF-8 of <paramref name="value"/>'s folded text, in scratch that the next call
+    /// overwrites. <paramref name="units"/> is -1 for ASCII, whose folded bytes are its units;
+    /// otherwise the count of units left in <see cref="_units"/>.
+    /// </summary>
+    private ReadOnlySpan<byte> Fold(ReadOnlySpan<byte> value, out int units)
+    {
+        if (value.Length > _fold.Length) _fold = new byte[Math.Max(value.Length, _fold.Length * 2)];
+        if (Ascii.ToUpper(value, _fold, out int n) == OperationStatus.Done)
+        {
+            units = -1;
+            return _fold.AsSpan(0, n);
+        }
+
+        // One unit per scalar, so never more units than bytes.
+        if (value.Length > _units.Length) _units = new char[Math.Max(value.Length, _units.Length * 2)];
+        units = CaseFold.FoldUtf8(value, _units);
+        return Utf8Of(_units.AsSpan(0, units));
+    }
+
+    /// <summary>Folded units as UTF-8: a fold may change how many bytes a character takes, three at most.</summary>
+    private ReadOnlySpan<byte> Utf8Of(ReadOnlySpan<char> units)
+    {
+        int max = units.Length * 3;
+        if (max > _fold.Length) _fold = new byte[Math.Max(max, _fold.Length * 2)];
+        return _fold.AsSpan(0, Encoding.UTF8.GetBytes(units, _fold));
+    }
+
+    /// <summary>
+    /// Text to search in, as <see cref="Fold"/> left it: cut into grams unless this page has cut
+    /// the same bytes already.
+    /// </summary>
+    private void Text(ReadOnlySpan<byte> folded, ulong hash, int units)
+    {
+        int n = units < 0 ? folded.Length : units;
+        if (n < 3 || (_trigramProbes | _gramProbes) == 0) return;
+
+        if (folded.Length <= MemoWidth)
+        {
+            int slot = (int)(hash & (MemoSlots - 1));
+            var kept = _memo.AsSpan(slot * MemoWidth, MemoWidth);
+            if (_memoLength[slot] == folded.Length && kept[..folded.Length].SequenceEqual(folded)) return;
+            folded.CopyTo(kept);
+            _memoLength[slot] = (byte)folded.Length;
+            _memoUsed         = true;
+        }
+
+        if (units < 0)
+        {
+            if (n > _units.Length) _units = new char[Math.Max(n, _units.Length * 2)];
+            Ascii.ToUtf16(folded, _units, out _);
+        }
+        Cut(_units.AsSpan(0, n));
+    }
+
+    /// <summary>Every trigram of the folded text, and its kept grams (<see cref="PageIndexFormat.KeptGrams"/>).</summary>
+    private void Cut(ReadOnlySpan<char> units)
+    {
+        if (_trigramProbes != 0)
+            for (int i = 0; i + 3 <= units.Length; i++)
+                _trigrams.Add(PageIndexFormat.Trigram(units[i], units[i + 1], units[i + 2]));
+
+        if (_gramProbes == 0) return;
+        int grams = units.Length - _options.GramLength + 1;
+        if (grams < _options.GramWindow) return;
+
+        if (grams > _kept.Length) _kept = new ulong[Math.Max(grams, _kept.Length * 2)];
+        int kept = PageIndexFormat.KeptGrams(units, _options.GramLength, _options.GramWindow, _kept);
+        for (int i = 0; i < kept; i++) _grams.Add(_kept[i]);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _terms.Release();
+        _trigrams.Release();
+        _grams.Release();
+        ArrayPool<byte>.Shared.Return(_filters);
+        _filters = [];
+        _templates.AsSpan().Clear();
+    }
+
+    /// <summary>
+    /// The distinct 64-bit hashes of one page: open addressing over a pooled array, zero for an
+    /// empty slot (a hash that is zero is kept apart). Kept exactly, where a filter could have
+    /// been set as the hashes came, because a filter's size is the count of what it holds — and
+    /// that is known only once the page has ended.
+    /// </summary>
+    private struct Set64
+    {
+        private ulong[] _slots;
+        private int     _mask, _count;
+        private bool    _zero;
+
+        public Set64(int capacity)
+        {
+            _slots = ArrayPool<ulong>.Shared.Rent(capacity);
+            _mask  = capacity - 1;
+            _count = 0;
+            _zero  = false;
+            _slots.AsSpan(0, capacity).Clear();
+        }
+
+        public readonly int Count => _count + (_zero ? 1 : 0);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Add(ulong hash)
+        {
+            if (hash == 0) { _zero = true; return; }
+
+            ulong[] slots = _slots;
+            int     mask  = _mask;
+            int     i     = (int)(hash >> 32) & mask;
+            while (true)
+            {
+                ulong held = slots[i];
+                if (held == hash) return;
+                if (held == 0) break;
+                i = (i + 1) & mask;
+            }
+            slots[i] = hash;
+            if (++_count * 2 > mask) Grow();
+        }
+
+        private void Grow()
+        {
+            ulong[] old      = _slots;
+            int     capacity = (_mask + 1) * 2;
+            ulong[] grown    = ArrayPool<ulong>.Shared.Rent(capacity);
+            grown.AsSpan(0, capacity).Clear();
+
+            int mask = capacity - 1;
+            for (int s = 0; s <= _mask; s++)
+            {
+                ulong hash = old[s];
+                if (hash == 0) continue;
+                int i = (int)(hash >> 32) & mask;
+                while (grown[i] != 0) i = (i + 1) & mask;
+                grown[i] = hash;
+            }
+            ArrayPool<ulong>.Shared.Return(old);
+            _slots = grown;
+            _mask  = mask;
+        }
+
+        /// <summary>Sets every held hash in <paramref name="bits"/>, which is sized for <see cref="Count"/> and zeroed.</summary>
+        public readonly void WriteTo(Span<byte> bits, int probes)
+        {
+            if (bits.IsEmpty) return;
+            if (_zero) PageIndexFormat.Set(bits, 0, probes);
+            ulong[] slots = _slots;
+            for (int s = 0; s <= _mask; s++)
+                if (slots[s] != 0) PageIndexFormat.Set(bits, slots[s], probes);
+        }
+
+        public void Clear()
+        {
+            if (_count != 0) _slots.AsSpan(0, _mask + 1).Clear();
+            _count = 0;
+            _zero  = false;
+        }
+
+        public void Release()
+        {
+            if (_slots.Length != 0) ArrayPool<ulong>.Shared.Return(_slots);
+            _slots = [];
+            _mask  = -1;
+            _count = 0;
+        }
+    }
+}

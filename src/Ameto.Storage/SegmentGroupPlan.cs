@@ -23,14 +23,15 @@ public interface ISegmentGroupPlan
 /// </summary>
 public readonly struct GroupRead
 {
-    private enum Part : byte { None, Whole, Named }
+    private enum Part : byte { None, Whole, Named, Paged }
 
     private readonly Part _part;
 
-    private GroupRead(Part part, ReadOnlyMemory<uint> candidates)
+    private GroupRead(Part part, ReadOnlyMemory<uint> candidates, ReadOnlyMemory<ulong> pages = default)
     {
         _part      = part;
         Candidates = candidates;
+        Pages      = pages;
     }
 
     /// <summary>Nothing of the group is read. The default value, so an unset slot reads nothing.</summary>
@@ -53,7 +54,32 @@ public readonly struct GroupRead
     public bool IsSkip => _part == Part.None;
 
     /// <summary>True when the group's rows are named (<see cref="Only"/>), even if none is.</summary>
+    /// <summary>
+    /// Only the pages whose bit is set in <paramref name="pages"/>: bit <c>i</c> stands for the
+    /// group's <c>i</c>-th block, in file order. Every row of such a page is read — and put to the
+    /// read's row filter, if it has one — and no other block of the group is opened.
+    ///
+    /// <para>What an index of page granularity gives: it cannot name a row, only say which pages
+    /// cannot hold one. A set too short for the group's blocks reads the blocks it does not
+    /// reach as left out.</para>
+    /// </summary>
+    public static GroupRead OnlyPages(ReadOnlyMemory<ulong> pages) => new(Part.Paged, default, pages);
+
     public bool IsNamed => _part == Part.Named;
+
+    /// <summary>True for a read of some pages of the group (<see cref="OnlyPages"/>).</summary>
+    public bool IsPaged => _part == Part.Paged;
+
+    /// <summary>The pages of an <see cref="OnlyPages"/> read; empty otherwise.</summary>
+    public ReadOnlyMemory<ulong> Pages { get; }
+
+    /// <summary>Whether a read of this kind opens the group's <paramref name="block"/>-th block.</summary>
+    public bool Opens(int block)
+    {
+        if (_part != Part.Paged) return _part != Part.None;
+        var pages = Pages.Span;
+        return (uint)(block >> 6) < (uint)pages.Length && (pages[block >> 6] & (1UL << (block & 63))) != 0;
+    }
 
     /// <summary>The rows named; empty unless <see cref="IsNamed"/>.</summary>
     public ReadOnlyMemory<uint> Candidates { get; }

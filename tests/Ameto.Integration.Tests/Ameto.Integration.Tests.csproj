@@ -27,6 +27,7 @@
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
     <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
+    <Compile Include="..\Shared\TestIndexKind.cs" Link="Shared\TestIndexKind.cs" />
   </ItemGroup>
 
   <ItemGroup>

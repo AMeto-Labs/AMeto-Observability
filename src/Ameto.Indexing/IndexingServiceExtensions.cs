@@ -72,8 +72,13 @@ public sealed class IndexingWiring : Microsoft.Extensions.Hosting.IHostedService
         // it selective, and one filter stretched over a day's terms prunes nothing. Both counts
         // are the writer's forecast for the group — events from the payload budget, terms per
         // event from what the file's already-sealed groups measured. See SegmentWriter.EnsureSink.
-        _storage.IndexSinkFactory = (estimatedEventCount, estimatedTermsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, maxDepth, estimatedTermsPerEvent, hints, log);
+        //
+        // A page index has neither concern: it sizes each page's filters from what the page held,
+        // and holds one page's worth while it works (PageIndexBuilder).
+        _storage.IndexSinkFactory = _opts.PageIndex
+            ? (_, _) => new PageIndexBuilder(maxDepth, PageIndexOptions.Default, log)
+            : (estimatedEventCount, estimatedTermsPerEvent) =>
+                new SegmentIndexBuilder(estimatedEventCount, maxDepth, estimatedTermsPerEvent, hints, log);
         return Task.CompletedTask;
     }
 

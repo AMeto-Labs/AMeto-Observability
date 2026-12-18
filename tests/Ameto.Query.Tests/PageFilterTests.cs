@@ -64,6 +64,8 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
 
     private static (ulong Hi, ulong Lo) TraceOf(int i) => (0x1111_0000_0000_0000UL + (ulong)(i % 30), 0x2222_0000_0000_0000UL + (ulong)(i % 30));
 
+    internal static string TraceHexOf(int i) => TraceHex(i);
+
     private static string TraceHex(int i)
     {
         var (hi, lo) = TraceOf(i);
@@ -75,8 +77,15 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     /// of <see cref="AggregationColumnsTests"/>, which writes more rows after these and leaves
     /// them in the hot tier.
     /// </summary>
-    public sealed class Store : IAsyncLifetime
+    public class Store : IAsyncLifetime
     {
+        /// <summary>
+        /// The index the fixture's segments get: the one that names rows, unless a class that puts
+        /// the same rows and filters to another kind says otherwise (<c>PageIndexQueryTests</c>).
+        /// </summary>
+        private protected virtual SegmentIndexSinkFactory Sink =>
+            static (estimatedEventCount, termsPerEvent) => new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+
         private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-pagefilter-" + Guid.NewGuid().ToString("N"));
 
         private StorageEngine _engine = null!;
@@ -94,8 +103,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
                 Options.Create(new ServerOptions { DataDirectory = _dir, HotTier = new HotTierOptions { MaxAge = TimeSpan.FromHours(6) } }),
                 new RetentionStore(new ServerOptions { DataDirectory = _dir }, NullLogger<RetentionStore>.Instance),
                 NullLogger<StorageEngine>.Instance);
-            _engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-                new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+            _engine.IndexSinkFactory = Sink;
             _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
 
             _templates =
@@ -266,7 +274,7 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
 
     private static ulong[] Ids(IEnumerable<LogEvent> events) => events.Select(static e => e.Id.RawValue).ToArray();
 
-    private static readonly string[] AllFilters =
+    internal static readonly string[] AllFilters =
     [
         // ── A number compared: every operator, an integer and a fraction on the right.
         "Elapsed > 4500", "Elapsed >= 4500", "Elapsed < 300", "Elapsed <= 300.5", "Elapsed = 1210", "Elapsed != 1210",

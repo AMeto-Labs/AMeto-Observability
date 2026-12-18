@@ -613,6 +613,8 @@ public sealed partial class SegmentReader : ISegmentReader
                     int idx = reversed ? firstBlock + blocks - 1 - bi : firstBlock + bi;
                     ct.ThrowIfCancellationRequested();
                     if (sink is { Full: true }) yield break;
+                    // A page the plan leaves out is not opened: not read off the file, not counted.
+                    if (read.IsPaged && !read.Opens(idx - firstBlock)) { Interlocked.Increment(ref PagesLeftOut); continue; }
 
                     if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session, rowFilter, sink) is not { } events) continue;
                     foreach (var evt in events)
@@ -1527,6 +1529,26 @@ public sealed partial class SegmentReader : ISegmentReader
     // span), so renting kills what used to be gigabytes of short-lived arrays when
     // prefiltering hundreds of segments in parallel.
     public PooledSection RentInvertedIndexBytes(int group = 0) => RentSection(_groups[group].InvertedOffset);
+
+    /// <summary>
+    /// The first four bytes of the group's first index section as a little-endian number, or 0
+    /// when the group has no such section. They say what KIND of index the group has — a section
+    /// of each kind begins with its own mark — so a reader of one kind is never handed the bytes
+    /// of another.
+    /// </summary>
+    public uint IndexSectionLead(int group)
+    {
+        long section = _groups[group].InvertedOffset;
+        if (section <= 0 || (uint)ReadInt32At(section) < 4) return 0;
+        return (uint)ReadInt32At(section + 4);
+    }
+
+    /// <summary>
+    /// Blocks a group read did not open because its plan named pages and left them out
+    /// (<see cref="GroupRead.OnlyPages"/>), by any reader in this process. What a test states
+    /// "the index kept this page closed" with.
+    /// </summary>
+    internal static long PagesLeftOut;
     public PooledSection RentTrigramIndexBytes(int group = 0)  => RentSection(_groups[group].TrigramOffset);
     public PooledSection RentBloomFilterBytes(int group = 0)   => RentSection(_groups[group].BloomOffset);
 

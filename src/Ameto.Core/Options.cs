@@ -132,6 +132,18 @@ public sealed class IndexingOptions
     /// searched exactly this deep.
     /// </summary>
     public const int DefaultMaxPropertyFlattenDepth = 5;
+
+    /// <summary>
+    /// Which index the segments written from now on get. False, the default: the index that names
+    /// rows — a posting for every value and every trigram of every row. True: the index of page
+    /// granularity, a few small filters a page that say what the page cannot hold; a twentieth of
+    /// the size, and the rows of a page it lets through are told apart by the filter put to the
+    /// page's columns.
+    ///
+    /// <para>It decides what is WRITTEN. A segment is read by the index it has, so both kinds can
+    /// stand side by side in one store, and the setting can be changed either way at any time.</para>
+    /// </summary>
+    public bool PageIndex { get; init; }
 }
 
 /// <summary>

@@ -129,6 +129,17 @@ public interface ISegmentIndexSink : IDisposable
     void Add(uint fileOrdinal, in SegmentEventRef ev);
 
     /// <summary>
+    /// The events added since the last call are one block of the file — one page — and the next
+    /// one starts another. Called by the writer after it emits each block of the group, the last
+    /// included, before <see cref="WriteSections"/>.
+    ///
+    /// <para>For an index that describes PAGES rather than rows: the page is the writer's to cut,
+    /// by rows and by bytes, and an index that guessed where it cut would describe pages the file
+    /// does not have. An index that names rows has no use for it, hence the default.</para>
+    /// </summary>
+    void EndPage() { }
+
+    /// <summary>
     /// Bloom TERMS this sink has added so far — the quantity the bloom section is actually
     /// sized in, as opposed to the events the writer forecasts.
     ///

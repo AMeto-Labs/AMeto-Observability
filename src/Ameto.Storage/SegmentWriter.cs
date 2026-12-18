@@ -121,6 +121,14 @@ public sealed class SegmentWriter : IDisposable
     internal static int DefaultPageRows = PageBuilder.DefaultMaxRows, DefaultPageBytesCut = PageBuilder.DefaultMaxBytes;
 
     /// <summary>
+    /// Test seam: the index every writer of the process builds, in place of the one its caller
+    /// asked for. A caller that asked for NO index still gets none — what such a file stands for
+    /// is a group without sections. It lets a test assembly run as it is against another kind of
+    /// index (see <c>tests/Shared/TestIndexKind.cs</c>); nothing in the server sets it.
+    /// </summary>
+    internal static SegmentIndexSinkFactory? SinkFactoryOverride;
+
+    /// <summary>
     /// Test seam: the streams of every page stored as they are, with no zstd over them (see
     /// <see cref="ZstdCodec.StoredOnly"/>) — the file the golden format test hashes.
     /// </summary>
@@ -489,7 +497,7 @@ public sealed class SegmentWriter : IDisposable
                             CancellationToken ct = default)
     {
         _fs.Seek(SegmentFileHeader.Size, SeekOrigin.Begin);
-        _sinkFactory = indexSink;
+        _sinkFactory = indexSink is null ? null : SinkFactoryOverride ?? indexSink;
         if (WritesCountsSummary) _counts ??= new SegmentCountsBuilder();
 
         while (source.TryReadNext(out var ev))
@@ -948,6 +956,10 @@ public sealed class SegmentWriter : IDisposable
         _bw.Write((uint)_stagedBytes);
         _bw.Write((uint)pageLength);
         _bw.Write(_pageBytes.Written);
+
+        // Every row of this block has been handed to the group's sink, and none of the next:
+        // a row goes to the sink before it is staged (WriteEvents).
+        _sink?.EndPage();
 
         _stagedCount = 0;
         _stagedBytes = 0;

@@ -227,6 +227,75 @@ public sealed class SegmentPagedReadTests : IDisposable
         Assert.Equal(beforeIt, read);
     }
 
+    // ── Pages a plan names ───────────────────────────────────────────────────
+
+    private sealed class PagesOfTheGroup(ulong[] pages) : ISegmentGroupPlan
+    {
+        public GroupRead Read(int group) => group == 0 ? GroupRead.OnlyPages(pages) : GroupRead.Skip;
+    }
+
+    /// <summary>
+    /// A plan that names pages — what an index of page granularity gives — has every row of those
+    /// pages read and no other page opened: not decoded, and not counted as read.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APlanThatNamesPagesOpensThosePagesOnly(bool reversed)
+    {
+        string path = Write("pages.seg", Rows);
+        using var reader = SegmentReader.Open(path);
+        int blocks = reader.BlockCount;
+        Assert.True(blocks >= 5, $"{blocks} page(s)");
+        Assert.True(reader.GroupsCoverBlocks);
+        Assert.Equal(1, reader.Groups.Length);
+
+        int[] named = [1, 3, blocks - 1];
+        var bits = new ulong[(blocks + 63) >> 6];
+        foreach (int b in named) bits[b >> 6] |= 1UL << (b & 63);
+
+        var want = new List<int>();
+        foreach (int b in named)
+        {
+            int first = (int)reader.FirstOrdinalOfBlock(b);
+            int end   = b + 1 < blocks ? (int)reader.FirstOrdinalOfBlock(b + 1) : Rows;
+            for (int row = first; row < end; row++) want.Add(row);
+        }
+        if (reversed) want.Reverse();
+
+        long opened = SegmentReader.BlocksDecoded, leftOut = SegmentReader.PagesLeftOut;
+        var got = new List<int>();
+        await foreach (var ev in reader.ReadGroupsAsync(new PagesOfTheGroup(bits), null, null, reversed)) got.Add(RowOf(ev));
+
+        Assert.Equal(want, got);
+        Assert.Equal(named.Length, SegmentReader.BlocksDecoded - opened);
+        Assert.Equal(blocks - named.Length, SegmentReader.PagesLeftOut - leftOut);
+    }
+
+    /// <summary>A set that names no page reads nothing, and one too short for the group leaves out the pages past its end.</summary>
+    [Fact]
+    public async Task APageSetNamesOnlyWhatItReaches()
+    {
+        string path = Write("short.seg", Rows, pageRows: 40);
+        using var reader = SegmentReader.Open(path);
+        int blocks = reader.BlockCount;
+        Assert.True(blocks > 64, $"{blocks} page(s): the set below must be shorter than the group");
+
+        var none = new List<int>();
+        await foreach (var ev in reader.ReadGroupsAsync(new PagesOfTheGroup(new ulong[(blocks + 63) >> 6]), null, null)) none.Add(RowOf(ev));
+        Assert.Empty(none);
+
+        // One word: pages 0..63 can be named, and of them the first and the last are.
+        var got = new List<int>();
+        await foreach (var ev in reader.ReadGroupsAsync(new PagesOfTheGroup([1UL | 1UL << 63]), null, null)) got.Add(RowOf(ev));
+        int afterFirst = (int)reader.FirstOrdinalOfBlock(1), last = (int)reader.FirstOrdinalOfBlock(63), afterLast = (int)reader.FirstOrdinalOfBlock(64);
+        Assert.Equal(Enumerable.Range(0, afterFirst).Concat(Enumerable.Range(last, afterLast - last)), got);
+
+        Assert.False(GroupRead.Skip.Opens(0));
+        Assert.True(GroupRead.Whole.Opens(1_000_000));
+        Assert.True(GroupRead.Only(new uint[] { 5 }).Opens(3));
+    }
+
     // ── Fixture ──────────────────────────────────────────────────────────────
 
     private static byte[] Props(int row, int blobChars)

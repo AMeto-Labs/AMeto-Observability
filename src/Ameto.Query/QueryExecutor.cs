@@ -888,13 +888,14 @@ public sealed class QueryExecutor : IQueryExecutor
         QueryExecutor owner, SegmentInfo info, SegmentReader reader,
         CompiledFilter filter, (string, object?)[][]? levelHints) : ISegmentGroupPlan
     {
-        private enum Part : byte { None, Whole, Named, Late }
+        private enum Part : byte { None, Whole, Named, Late, Paged }
 
         private struct Slot
         {
             public Part                 Part;
             public ReadOnlyMemory<uint> Candidates;   // Named
             public SegmentIndexReader?  Memo;         // Late, and only without an index cache
+            public ulong[]?             Pages;        // Paged: one bit a block of the group
         }
 
         private readonly Slot[] _groups = new Slot[reader.Groups.Length];
@@ -918,6 +919,10 @@ public sealed class QueryExecutor : IQueryExecutor
         public void NameLater(int group, SegmentIndexReader? memo) =>
             _groups[group] = new Slot { Part = Part.Late, Memo = memo };
 
+        /// <summary>Only the pages a page index could not rule out (<see cref="NarrowPages"/>).</summary>
+        public void ReadPages(int group, ulong[] pages) =>
+            _groups[group] = new Slot { Part = Part.Paged, Pages = pages };
+
         GroupRead ISegmentGroupPlan.Read(int group)
         {
             var slot = _groups[group];
@@ -927,6 +932,7 @@ public sealed class QueryExecutor : IQueryExecutor
             {
                 Part.Whole => GroupRead.Whole,
                 Part.Named => GroupRead.Only(slot.Candidates),
+                Part.Paged => GroupRead.OnlyPages(slot.Pages),
                 Part.Late  => owner.NameLate(info, reader, group, filter, levelHints, slot.Memo),
                 _          => GroupRead.Skip,
             };
@@ -1070,6 +1076,9 @@ public sealed class QueryExecutor : IQueryExecutor
 
         bool hasIndexHint = !filter.IsMatchAll && filter.TryGetIndexHint(out _, out _);
 
+        // What this filter asks of a group indexed by pages, worked out at the first such group.
+        var asked = new PageQuestions(filter, levelHints);
+
         var results = new PrefilterResult?[segInfos.Count];
 
         // Bound parallelism conservatively — each in-flight prefilter holds
@@ -1131,6 +1140,30 @@ public sealed class QueryExecutor : IQueryExecutor
                             // out would buy nothing. In a plan that exists for another reason the
                             // group's slot stays empty and it is not read.
                             if (grp.MaxTs < fromTicks || grp.MinTs > toTicks) continue;
+
+                            // A group indexed by PAGES names no rows: it says which of its pages
+                            // cannot hold one, and the rest are read with the filter put to their
+                            // columns. Told from a group indexed by rows by how its section
+                            // begins, before anything of either kind is read.
+                            if (reader.IndexSectionLead(g) == PageIndexSection.Magic)
+                            {
+                                switch (NarrowPages(reader, g, asked, out ulong[]? pages))
+                                {
+                                    case GroupVerdict.Dropped:
+                                        narrowed = true;
+                                        break;
+                                    case GroupVerdict.Named:
+                                        plan ??= new SegmentPlan(this, info, reader, filter, levelHints);
+                                        plan.ReadPages(g, pages!);
+                                        narrowed = true;
+                                        break;
+                                    default:
+                                        plan ??= new SegmentPlan(this, info, reader, filter, levelHints);
+                                        plan.ReadWhole(g);
+                                        break;
+                                }
+                                continue;
+                            }
 
                             // The group's index as this query sees it: the cached memo for (file,
                             // group) when there is a cache — found, or created empty — else a
@@ -1311,6 +1344,73 @@ public sealed class QueryExecutor : IQueryExecutor
     /// reverted, which is the one thing those tests exist to catch — and so is a test that runs a
     /// DIFFERENT overload than production does, which is why there is only this one.</para>
     /// </summary>
+    // ── A group indexed by pages ───────────────────────────────────────────────
+
+    /// <summary>Pages a page index ruled out, and pages it left to be read, over the process: what a test counts.</summary>
+    internal static long PagesRuledOut, PagesLeftToRead;
+
+    /// <summary>
+    /// What a page index says about one group: <see cref="GroupVerdict.Dropped"/> when no page can
+    /// hold a row for the filter, <see cref="GroupVerdict.Named"/> with the pages that may
+    /// (<paramref name="pages"/>, one bit a block), <see cref="GroupVerdict.EveryRow"/> when all of
+    /// them may, and <see cref="GroupVerdict.NoInformation"/> when the index cannot be asked: a
+    /// section this build cannot use (<see cref="PageIndexSection.TryOpen"/>), or a filter it has
+    /// nothing to ask about. The last two read the group whole.
+    ///
+    /// <para>The section is read off the file for the question and given back: a few megabytes a
+    /// group, of which a question touches a few bits a page.</para>
+    /// </summary>
+    internal static GroupVerdict NarrowPages(SegmentReader reader, int group, PageQuestions asked, out ulong[]? pages)
+    {
+        pages = null;
+        int blocks = reader.Groups[group].BlockCount;
+
+        using var section = reader.RentInvertedIndexBytes(group);
+        if (!PageIndexSection.TryOpen(section.Span, blocks, out var index)) return GroupVerdict.NoInformation;
+
+        var question = asked.For(index.Shape);
+        if (question.AsksNothing) return GroupVerdict.NoInformation;
+
+        var bits = new ulong[(blocks + 63) >> 6];
+        int left = index.Narrow(question, bits);
+        Interlocked.Add(ref PagesRuledOut, blocks - left);
+        Interlocked.Add(ref PagesLeftToRead, left);
+
+        if (left == 0)      return GroupVerdict.Dropped;
+        if (left == blocks) return GroupVerdict.EveryRow;
+        pages = bits;
+        return GroupVerdict.Named;
+    }
+
+    /// <summary>
+    /// One filter's question to the page indexes of a query (<see cref="PageIndexQuestion"/>). A
+    /// question depends on how a section was built — its fold table, the shape of its grams — and
+    /// every section a build writes is built alike, so the last one made is kept and nearly always
+    /// the one asked for. Shared by the prefilter's parallel bodies: what is kept is immutable, and
+    /// two bodies that both make it make the same thing.
+    /// </summary>
+    internal sealed class PageQuestions(CompiledFilter filter, (string, object?)[][]? levelHints)
+    {
+        private PageIndexQuestion? _last;
+
+        public PageIndexQuestion For(PageIndexShape shape)
+        {
+            var last = Volatile.Read(ref _last);
+            if (last is not null && last.Shape == shape) return last;
+
+            // The hint with no bucket is the message template's (CompiledFilter.TryGetIndexHint).
+            object? template    = null;
+            bool    hasTemplate = !filter.IsMatchAll
+                && filter.TryGetIndexHint(out string property, out template)
+                && property.Length == 0;
+
+            var made = PageIndexQuestion.Build(
+                shape, filter.GetInvertedHints(), hasTemplate, template, levelHints, filter.GetTrigramHints());
+            Volatile.Write(ref _last, made);
+            return made;
+        }
+    }
+
     internal static bool PassesBloomGate(CompiledFilter filter, SegmentIndexView index)
     {
         if (!filter.TryGetIndexHint(out _, out object? hintVal)) return true;
