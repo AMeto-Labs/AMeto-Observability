@@ -114,7 +114,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         (new("GET /unset", "web", 3 * Ms, SpanStatusCode.Unset, 204), [new("unset child", "web", Ms, SpanStatusCode.Error)]),  // an Unset root, a failed child
         (Ok("GET /moved", 5, 300), []),                                                                                   // just past 2xx
         (Ok("GET /odd", 5, 600), []),                                                                                     // just past 5xx
-        (Ok("x^y$z+w?{1}|q", 5), []),                                                                                     // the signs a pattern reads; with | unescaped, nothing matches
+        (Ok("x^y$z+w?{1}|q", 5), []),                                                                                     // the signs a pattern reads; no decoy: see below
         (Ok("a.\nb", 5), []),                                                                                             // a line feed in the name
         (Ok("a.\nb!", 5), []),                                                                                            // and another, so the row tells from a.b
     ];
@@ -223,6 +223,10 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
         { """{ nestedSetParent < 0 && name =~ ".*pay .*" }""", 1 },                // pay now, not GET /pay or send pay
         { """{ nestedSetParent < 0 && name =~ ".* pay.*" }""", 1 },                // send pay, not GET /pay or the child SELECT pay
         { "{ nestedSetParent < 0 && duration >= 200ms }", 2 },                     // a blank service and name: pay and PAYMENT, not the rootless 300 ms
+        // No decoy beside it, unlike foo() and [v2]*: any of these signs left unescaped loses the name
+        // itself (0 for 1), and a decoy that pattern found — q… for |, x^y$z+w?|q for {1} — would make
+        // it 1 for 1 again. A lone { is a letter to .NET (\?{1\} reads ?{1}): only the client's checks,
+        // which compare the text, see it.
         { "{ nestedSetParent < 0 && name =~ `.*x\\^y\\$z\\+w\\?\\{1\\}\\|q.*` }", 1 },   // | is a sign, not a choice
         { """{ nestedSetParent < 0 && name =~ ".*a\\.\nb.*" }""", 2 },             // both, not a.b
     };
@@ -285,10 +289,11 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
 }
 
 /// <summary>
-/// A TRACE WITH TWO ROOTS — two spans with no parent. The list reads the first root it stored; a rule
-/// of the root's fields counts each. The difference pinned (docs/API.md, «From the Traces page»), on a
-/// host of its own: beside the traces of <see cref="AlertFromTracesMatchTests"/> it would move every
-/// count of theirs that takes both roots.
+/// A TRACE WITH TWO ROOTS — two spans with no parent. The list reads one of them, the first it meets:
+/// here, with both still in memory, the first stored (once on disk, a segment holds its spans in start
+/// order, and the memory is read before the segments); a rule of the root's fields counts each. The
+/// difference pinned (docs/API.md, «From the Traces page»), on a host of its own: beside the traces of
+/// <see cref="AlertFromTracesMatchTests"/> it would move every count of theirs that takes both roots.
 /// </summary>
 public sealed class AlertFromTracesTwoRootsTests : IClassFixture<AmetoWebAppFactory>
 {
