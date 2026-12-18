@@ -694,20 +694,27 @@ internal static class FilterGuard
     /// </summary>
     private static void Chain(StringBuilder sb, FilterNode node, bool bracketed)
     {
-        bool and = node is AndNode;
-        var members = new List<FilterNode>(4);          // the left spine, last member first
-        for (FilterNode at = node; ; )
+        bool and     = node is AndNode;
+        var  members = Members(node);
+        for (int i = members.Count - 1; i >= 0; i--)
+        {
+            if (i < members.Count - 1) sb.Append(and ? " and " : " or ");
+            Member(sb, members[i], bracketed);
+        }
+    }
+
+    /// <summary>The members of a chain of one operator — its left spine, followed by a loop — the last first.</summary>
+    private static List<FilterNode> Members(FilterNode chain)
+    {
+        bool and     = chain is AndNode;
+        var  members = new List<FilterNode>(4);
+        for (FilterNode at = chain; ; )
         {
             var (left, right) = at is AndNode a ? (a.Left, a.Right) : (((OrNode)at).Left, ((OrNode)at).Right);
             members.Add(right);
             if (and ? left is AndNode : left is OrNode) { at = left; continue; }
             members.Add(left);
-            break;
-        }
-        for (int i = members.Count - 1; i >= 0; i--)
-        {
-            if (i < members.Count - 1) sb.Append(and ? " and " : " or ");
-            Member(sb, members[i], bracketed);
+            return members;
         }
     }
 
@@ -898,8 +905,20 @@ internal static class FilterGuard
     {
         switch (node)
         {
-            case AndNode and: sb.Append("and("); Describe(sb, and.Left, values); sb.Append(','); Describe(sb, and.Right, values); sb.Append(')'); break;
-            case OrNode or:   sb.Append("or(");  Describe(sb, or.Left, values);  sb.Append(','); Describe(sb, or.Right, values);  sb.Append(')'); break;
+            // A chain's members side by side, as Chain writes them: the first is never a chain of the same operator, so a
+            // group that is one still reads as a group.
+            case AndNode or OrNode:
+            {
+                var members = Members(node);
+                sb.Append(node is AndNode ? "and(" : "or(");
+                for (int i = members.Count - 1; i >= 0; i--)
+                {
+                    Describe(sb, members[i], values);
+                    if (i > 0) sb.Append(',');
+                }
+                sb.Append(')');
+                break;
+            }
             case NotNode not: sb.Append("not("); Describe(sb, not.Operand, values); sb.Append(')'); break;
 
             // A path is always part of the shape; only what stands where a value stands is left out.

@@ -54,7 +54,7 @@ public sealed class ShutdownLoopJoinTests : IDisposable
     /// <summary>How the loop whose join could not be set up ends while the teardown polls for it.</summary>
     public enum Ending
     {
-        /// <summary>Let go 250 ms into the poll: a pause that can only give an engine that does not wait the time to return first.</summary>
+        /// <summary>Let go at the poll's third pause: an engine that does not wait for the loop never comes to it, and returns first.</summary>
         WhilePolled,
         /// <summary>Not within the budget (1 s): the teardown's poll ends at the budget's deadline, without one pause past it.</summary>
         Never,
@@ -119,26 +119,21 @@ public sealed class ShutdownLoopJoinTests : IDisposable
         // The teardown polls for the loop it could not join.
         int polled = 0, pauses = 0;
         long polledUntil = 0, cancelled = 0;
-        engine._onPollPauseAtShutdownForTest = at => { if (at == named) Interlocked.Increment(ref pauses); };
+        engine._onPollPauseAtShutdownForTest = at =>
+        {
+            if (at != named || Interlocked.Increment(ref pauses) != 3) return;
+            if (ending == Ending.WhilePolled)      release[loop].Set();
+            if (ending == Ending.FailsWhilePolled) stand.SetException(failure);
+        };
         engine._onPollingAtShutdownForTest = (at, budgetEnds) =>
         {
             if (at != named) return;
             Interlocked.Increment(ref polled);
             polledUntil = budgetEnds;
-            switch (ending)
-            {
-                case Ending.WhilePolled:
-                    _ = Task.Delay(250).ContinueWith(_ => release[loop].Set(), TaskScheduler.Default);
-                    break;
-                case Ending.Never:
-                    // Here until the deadline has passed, on the clock the poll reads: a poll on the shared budget then
-                    // ends without a pause, however late this machine wakes it; one on a budget of its own pauses.
-                    while (Environment.TickCount64 < budgetEnds) Thread.Sleep(1);
-                    break;
-                case Ending.FailsWhilePolled:
-                    _ = Task.Delay(250).ContinueWith(_ => stand.SetException(failure), TaskScheduler.Default);
-                    break;
-            }
+            // Here until the deadline has passed, on the clock the poll reads: a poll on the shared budget then
+            // ends without a pause, however late this machine wakes it; one on a budget of its own pauses.
+            if (ending == Ending.Never)
+                while (Environment.TickCount64 < budgetEnds) Thread.Sleep(1);
         };
         if (ending == Ending.Never) engine._shutdownWaitBudget = TimeSpan.FromSeconds(1);
 
@@ -216,7 +211,7 @@ public sealed class ShutdownLoopJoinTests : IDisposable
                 Assert.True(Volatile.Read(ref pauses) == 0,
                     $"the teardown paused {Volatile.Read(ref pauses)} time(s) past its budget's deadline: it polled on a budget of its own");
             else
-                Assert.True(Volatile.Read(ref pauses) > 0, "setup: the poll made no pause, so none could have been counted");
+                Assert.True(Volatile.Read(ref pauses) >= 3, "setup: the poll made no pause, so none could have been counted");
 
             // And the line says what happened.
             var lines = log.Snapshot();

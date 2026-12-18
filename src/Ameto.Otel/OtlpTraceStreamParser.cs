@@ -281,17 +281,18 @@ public static class OtlpTraceStreamParser
 
             if (JsonStringText.NameIs(ref reader, "resource"u8))
             {
-                if (resourceReadAhead)
+                if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                    reader.Skip();
+                else if (resourceReadAhead)
                 {
                     resourceReadAhead = false;   // a further one still adds to it, for the scopes after it
                     reader.Skip();
                 }
-                else if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                else
                 {
                     ReadResource(ref reader, resBuf, ref resCount, ref st);
                     resourceSeen = true;
                 }
-                else reader.Skip();
             }
             else if (JsonStringText.NameIs(ref reader, "scopeSpans"u8))
             {
@@ -348,7 +349,7 @@ public static class OtlpTraceStreamParser
         {
             if (peek.TokenType != JsonTokenType.PropertyName) { peek.Skip(); continue; }
             if (!JsonStringText.NameIs(ref peek, "resource"u8)) { peek.Skip(); continue; }
-            if (!peek.Read() || peek.TokenType != JsonTokenType.StartObject) { peek.Skip(); return false; }
+            if (!peek.Read() || peek.TokenType != JsonTokenType.StartObject) { peek.Skip(); continue; }   // null: not this one
             ReadResource(ref peek, resBuf, ref resCount, ref st);
             return true;
         }
@@ -714,7 +715,7 @@ public static class OtlpTraceStreamParser
     /// <summary>
     /// One AnyValue → one msgpack value, whatever it holds: the count in the map's header is of pairs, and a pair of no
     /// value, or of two, leaves a map that does not read — stored as nil, so that the span loses every attribute it has.
-    /// The first case of the oneof decides; a second (not OTLP) is skipped. A member that is not what its name says is
+    /// The first case of the oneof that is set decides; a second (not OTLP) is skipped, and a <c>null</c> sets none. A member that is not what its name says is
     /// the one value lost, nil, and not a request refused.
     /// </summary>
     private static void WriteAnyValue(
@@ -729,40 +730,42 @@ public static class OtlpTraceStreamParser
 
             if (JsonStringText.NameIs(ref reader, "stringValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 CaptureString(ref reader, keyKind, ref promo);
                 WriteJsonStringToMsgpack(ref reader, ref w);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "intValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 CaptureAndWriteInt(ref reader, ref w, keyKind, ref promo);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "boolValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 if (reader.TokenType is JsonTokenType.True or JsonTokenType.False) w.Write(reader.TokenType == JsonTokenType.True);
                 else w.WriteNil();
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "doubleValue"u8))
             {
-                reader.Read();
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
                 WriteDouble(ref reader, ref w);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "arrayValue"u8))
             {
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                if (reader.TokenType == JsonTokenType.StartObject)
                     WriteArrayValue(ref reader, ref w, depth);
                 else w.WriteArrayHeader(0);
                 wrote = true;
             }
             else if (JsonStringText.NameIs(ref reader, "kvlistValue"u8))
             {
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                if (!JsonStringText.MoveToValue(ref reader)) continue;
+                if (reader.TokenType == JsonTokenType.StartObject)
                     WriteKvlistValue(ref reader, ref w, depth);
                 else w.WriteMapHeader(0);
                 wrote = true;
@@ -818,7 +821,7 @@ public static class OtlpTraceStreamParser
     {
         if (reader.TokenType == JsonTokenType.String)
         {
-            if (!TryReadInt64Text(ref reader, out long parsed))
+            if (!JsonStringText.TryReadInt64(ref reader, out long parsed))
             {
                 w.WriteNil();   // not an int64 — the DOM mapper writes nil here too
                 return;
@@ -849,57 +852,9 @@ public static class OtlpTraceStreamParser
     {
         double value = 0;
         bool   read  = reader.TokenType == JsonTokenType.Number ? reader.TryGetDouble(out value)
-                     : reader.TokenType == JsonTokenType.String && TryReadDoubleText(ref reader, out value);
+                     : reader.TokenType == JsonTokenType.String && JsonStringText.TryReadDouble(ref reader, out value);
         if (read) w.Write(value);
         else      w.WriteNil();
-    }
-
-    /// <summary>The current string token as a double, whole or not at all, as <see cref="TryReadInt64Text"/> reads an int64.</summary>
-    private static bool TryReadDoubleText(ref Utf8JsonReader reader, out double value)
-    {
-        if (reader.ValueIsEscaped) return TryReadEscapedDouble(ref reader, out value);
-
-        ReadOnlySpan<byte> raw = reader.ValueSpan;
-        return Utf8Parser.TryParse(raw, out value, out int consumed) && consumed == raw.Length;
-    }
-
-    /// <summary>Its own frame, as <see cref="TryReadEscapedInt64"/>. An exact double is 17 digits; a text past the buffer is nil.</summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static bool TryReadEscapedDouble(ref Utf8JsonReader reader, out double value)
-    {
-        Span<byte> tmp = stackalloc byte[64];
-        if (!JsonStringText.TryUnescape(reader.ValueSpan, tmp, out int len)) { value = 0; return false; }   // outgrew the buffer
-        return Utf8Parser.TryParse(tmp[..len], out value, out int used) && used == len;
-    }
-
-    /// <summary>
-    /// The current string token as an <c>int64</c>, whole or not at all.
-    ///
-    /// <para>The escape branch exists for the same reason <see cref="CaptureEscapedString"/> does
-    /// — the DOM path unescapes before it parses, so <c>"200"</c> is 200 there —
-    /// and its buffer needs no pooled fallback: an <c>int64</c> is at most 20 characters of text
-    /// and no character escapes to more than the six bytes of <c>\uXXXX</c>, so an escaped form
-    /// past this buffer cannot unescape to one.</para>
-    /// </summary>
-    private static bool TryReadInt64Text(ref Utf8JsonReader reader, out long value)
-    {
-        if (reader.ValueIsEscaped) return TryReadEscapedInt64(ref reader, out value);
-
-        ReadOnlySpan<byte> raw = reader.ValueSpan;
-        return Utf8Parser.TryParse(raw, out value, out int consumed) && consumed == raw.Length;
-    }
-
-    /// <summary>Its own frame, so the stack buffer is not in every attribute's.</summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static bool TryReadEscapedInt64(ref Utf8JsonReader reader, out long value)
-    {
-        const int MaxEscapedInt64Bytes = 20 * 6;   // 20 characters, \uXXXX each
-
-        if (reader.ValueSpan.Length > MaxEscapedInt64Bytes) { value = 0; return false; }
-
-        Span<byte> tmp = stackalloc byte[MaxEscapedInt64Bytes];
-        if (!JsonStringText.TryUnescape(reader.ValueSpan, tmp, out int len)) { value = 0; return false; }   // outgrew the buffer: no int64
-        return Utf8Parser.TryParse(tmp[..len], out value, out int used) && used == len;
     }
 
     /// <summary>String value of a promoted key: parse the HTTP status / run the URL check.</summary>

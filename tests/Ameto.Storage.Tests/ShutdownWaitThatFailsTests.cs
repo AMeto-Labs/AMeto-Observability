@@ -1,0 +1,252 @@
+using System.Buffers;
+using System.Reflection;
+using MessagePack;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Ameto.Core;
+using Ameto.Testing;
+using LogLevel = Ameto.Core.LogLevel;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
+
+namespace Ameto.Storage.Tests;
+
+/// <summary>
+/// The teardown's waits outside its joins (<see cref="ShutdownLoopJoinTests"/> has those): the cancellation it begins
+/// with, the swap lock, the heavy phases, the readers. One that cannot be set up — out of memory — ended the teardown
+/// where it stood, with the write-ahead log and counts.db open. Each is a poll now, within the same budget, and the
+/// teardown goes on to its end.
+/// </summary>
+public sealed class ShutdownWaitThatFailsTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "ameto-shutwait-" + Guid.NewGuid().ToString("N"));
+
+    /// <summary>Bound on a step that, on a correct engine, a signal ends at once: only a hang reaches it.</summary>
+    private static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(30);
+
+    public void Dispose() => TestDataDirectory.Delete(_root);
+
+    /// <summary>Three pauses in a row fail; then the lock is let go, and the teardown takes it.</summary>
+    [Fact]
+    public async Task A_pause_at_the_swap_lock_that_fails_is_slept_out()
+    {
+        var engine = Open();
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        Assert.True(engine.FlushLockForTest.Wait(HangGuard));
+        int failed = 0;
+        engine._beforeOwnerPollForTest = semaphore =>
+        {
+            if (!ReferenceEquals(semaphore, engine.FlushLockForTest)) return;
+            if (Interlocked.Increment(ref failed) == 3) engine.FlushLockForTest.Release();
+            throw new OutOfMemoryException("test: the pause");
+        };
+
+        await engine.DisposeAsync().AsTask().WaitAsync(HangGuard);
+
+        Assert.True(failed >= 3, $"setup: {failed} pauses failed");
+        AssertClosed(engine);
+    }
+
+    /// <summary>The flush is let go only at the poll's third pause, so the teardown polls for it, and does not free the tier under it.</summary>
+    [Fact]
+    public async Task A_wait_for_a_flush_that_fails_is_a_poll_for_it()
+    {
+        var engine = Open();
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        Write(engine, 50);
+        var tier = engine.LiveHotTier;
+
+        using var parked = new ManualResetEventSlim();
+        using var letGo  = new ManualResetEventSlim();
+        bool freedUnderIt = true;
+        engine._afterLevelPublished = _ =>
+        {
+            parked.Set();
+            letGo.Wait(HangGuard);
+            freedUnderIt = tier.IsDisposed;
+        };
+        var flush = Task.Run(() => engine.FlushHotTierAsync());
+        Assert.True(parked.Wait(HangGuard), "setup: the flush reached no level");
+
+        using var seam = new FailingWait();
+        int pauses = 0;
+        engine._onWaitingForHeavyPhases      = seam.Arm;
+        engine._onPollPauseAtShutdownForTest = name => { if (name == "heavy phases" && ++pauses == 3) letGo.Set(); };
+        try { await seam.Dispose(engine).WaitAsync(HangGuard); }
+        finally { letGo.Set(); }
+        await flush.WaitAsync(HangGuard);
+
+        Assert.True(seam.Failed, "setup: the wait for the flush did not fail");
+        Assert.True(pauses >= 3, $"the flush was polled for {pauses} times, and it was still running");
+        Assert.False(freedUnderIt, "the tier was freed under the flush that was writing it");
+        Assert.True(tier.IsDisposed, "the tier was not freed once its flush had ended");
+        AssertClosed(engine);
+    }
+
+    [Fact]
+    public async Task A_wait_for_a_reader_that_fails_is_a_poll_for_it()
+    {
+        var engine = Open();
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        var tier   = engine.LiveHotTier;
+        var reader = engine.OpenHotTierReader();
+
+        using var seam = new FailingWait();
+        bool freedUnderIt = true;
+        int  pauses       = 0;
+        engine._onWaitingForReaders          = seam.Arm;
+        engine._onPollPauseAtShutdownForTest = name =>
+        {
+            if (name != "readers" || ++pauses != 3) return;
+            freedUnderIt = tier.IsDisposed;
+            reader.Dispose();
+        };
+        try { await seam.Dispose(engine).WaitAsync(HangGuard); }
+        finally { reader.Dispose(); }
+
+        Assert.True(seam.Failed, "setup: the wait for the reader did not fail");
+        Assert.False(freedUnderIt, "the tier was freed under the reader");
+        Assert.True(tier.IsDisposed, "the tier was not freed once its reader had closed");
+        AssertClosed(engine);
+    }
+
+    /// <summary>The registration of the await fails, the cancellation itself is on its way: the loops hear it.</summary>
+    [Fact]
+    public async Task A_cancellation_that_cannot_be_awaited_does_not_end_the_teardown()
+    {
+        var log    = new Lines();
+        var engine = Open(log);
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        using var seam = new FailingWait();
+        engine.ShutdownTokenForTest.Register(() => seam.Failing.Wait(HangGuard));   // so that the await does suspend
+        seam.Arm();
+
+        await seam.Dispose(engine).WaitAsync(HangGuard);
+
+        Assert.True(seam.Failed, "setup: the await did not fail");
+        Assert.All(engine.BackgroundLoopsForTest, static loop => Assert.True(loop.IsCompleted));
+        Assert.Contains(log.Snapshot(), static l => l.Contains("could not cancel the background work in full", StringComparison.Ordinal));
+        AssertClosed(engine);
+    }
+
+    /// <summary>
+    /// A cancellation that reached nobody: the loops sleep on, told to stop only by a token they look at when they wake. They
+    /// are polled for, not joined. One that wakes within the budget has ended when the teardown returns; past it the teardown
+    /// goes on without them, where a join would have waited for as long as they sleep.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Loops_the_cancellation_did_not_reach_are_waited_for_within_the_budget(bool theyWake)
+    {
+        var log    = new Lines();
+        var engine = Open(log);
+        var loops  = engine.BackgroundLoopsForTest;
+        await engine.CatalogLoaded.WaitAsync(HangGuard);
+        var source       = typeof(StorageEngine).GetField("_cts", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var theirs = (CancellationTokenSource)source.GetValue(engine)!;   // what the loops listen to
+        var unheard      = new CancellationTokenSource();
+        unheard.Token.Register(static () => throw new OutOfMemoryException("test: the cancellation"));
+        source.SetValue(engine, unheard);
+        if (theyWake) engine._onPollingAtShutdownForTest = (_, _) => theirs.Cancel();
+        else          engine._shutdownWaitBudget = TimeSpan.FromMilliseconds(300);
+
+        try
+        {
+            await engine.DisposeAsync().AsTask().WaitAsync(HangGuard);
+
+            AssertClosed(engine);
+            Assert.Equal(theyWake, loops.All(static loop => loop.IsCompleted));
+            var lines = log.Snapshot();
+            Assert.Contains(lines, static l => l.Contains("could not cancel the background work in full", StringComparison.Ordinal));
+            Assert.Equal(!theyWake, lines.Any(static l => l.Contains("wait for the maintenance loop, and the loop, told to stop, had not ended", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            theirs.Cancel();
+            await Task.WhenAny(Task.WhenAll(loops), Task.Delay(HangGuard));
+        }
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// <summary>Fails the next suspension of the teardown once armed: its registration out of memory, past the builder's tries.</summary>
+    private sealed class FailingWait : IDisposable
+    {
+        private int _armed;
+        public readonly ManualResetEventSlim Failing = new();
+        public bool Failed => Failing.IsSet;
+
+        public void Arm() => Volatile.Write(ref _armed, 1);
+
+        public Task Dispose(StorageEngine engine)
+        {
+            OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+            OwnerAsync.LaterSuspensionFailsForTest.Value = (stateMachine, _) => Fails(stateMachine);
+            try { return engine.DisposeAsync().AsTask(); }
+            finally
+            {
+                OwnerAsync.FirstSuspensionFailsForTest.Value = null;
+                OwnerAsync.LaterSuspensionFailsForTest.Value = null;
+            }
+        }
+
+        private bool Fails(Type stateMachine)
+        {
+            if (!stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal) || Interlocked.Exchange(ref _armed, 0) == 0) return false;
+            Failing.Set();
+            return true;
+        }
+
+        public void Dispose() => Failing.Dispose();
+    }
+
+    /// <summary>The teardown came to its end: what it closes last is closed.</summary>
+    private static void AssertClosed(StorageEngine engine)
+    {
+        Assert.Equal(QueryAvailability.Closed, engine.Availability);
+        Assert.True(IsDisposed(engine.LiveWalForTest!), "the live WAL is still open");
+        Assert.True(IsDisposed(engine.CountsStoreForTest!), "the counts store is still open");
+
+        static bool IsDisposed(object disposable) =>
+            (bool)disposable.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(disposable)!;
+    }
+
+    private StorageEngine Open(ILogger<StorageEngine>? logger = null)
+    {
+        string dir = Path.Combine(_root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var opts = new ServerOptions { DataDirectory = dir, HotTier = new HotTierOptions { MaxSizeBytes = 8 * 1024 * 1024 } };
+        return new StorageEngine(Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+                                 logger ?? NullLogger<StorageEngine>.Instance);
+    }
+
+    private static void Write(StorageEngine engine, int events)
+    {
+        var buffer = new ArrayBufferWriter<byte>(32);
+        var w      = new MessagePackWriter(buffer);
+        w.WriteMapHeader(1);
+        w.Write("n"); w.Write(1L);
+        w.Flush();
+        int template = engine.TemplatePool.Intern("evt {n}");
+        for (int i = 0; i < events; i++)
+            Assert.True(engine.TryWrite(new LogEventHeader
+            {
+                TimestampUtcTicks = DateTime.UtcNow.Ticks, Level = LogLevel.Information, MessageTemplatePoolIndex = template,
+            }, buffer.WrittenSpan));
+    }
+
+    private sealed class Lines : ILogger<StorageEngine>
+    {
+        private readonly List<string> _lines = [];
+        public string[] Snapshot() { lock (_lines) return [.. _lines]; }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(MsLogLevel logLevel) => true;
+        public void Log<TState>(MsLogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception,
+                                Func<TState, Exception?, string> formatter)
+        {
+            string line = formatter(state, exception);
+            lock (_lines) _lines.Add(line);
+        }
+    }
+}
