@@ -57,7 +57,7 @@ public sealed class LetGoFileTests : IDisposable
     {
         string dir = Dir("tick");
         var    log = new Lines();
-        var    e   = Open(dir, log, load: false);
+        var    e   = Open(dir, log);   // loaded: an engine that has not loaded its catalog reads no window out
         long   now = 1_000_000;
         e._clockMsForTest = () => now;
         WriteTwoSources(e);
@@ -124,7 +124,9 @@ public sealed class LetGoFileTests : IDisposable
         string[] sources = Sources(e);
         string[] refused = what switch
         {
-            "every file" => [.. sources.SelectMany(FilesOf)],
+            // The index's run file is the index store's: the merge hands it over (_index.Remove), and its delete is
+            // not the one another program's handle stands in for here.
+            "every file" => [.. sources.SelectMany(FilesOf).Where(static f => !f.EndsWith(".tix", StringComparison.Ordinal))],
             "the .trc"   => [sources[0]],
             _            => [Path.ChangeExtension(sources[0], ".stats")],
         };
@@ -405,6 +407,53 @@ public sealed class LetGoFileTests : IDisposable
         Assert.Equal(2, onDisk.Segments.Count);
         Assert.Empty(onDisk.Retired);
         Assert.True(File.Exists(sources[0]));
+    }
+
+    /// <summary>
+    /// THE STOP'S WRITE IS WAITED FOR WHEN ITS WAIT CANNOT BE SET UP. A merge's catalog write is refused and a source
+    /// is held, as above; at the stop the catalog accepts, but no wait of the teardown can be set up (out of memory).
+    /// The write, which had not begun, is polled for before the close — not skipped there for a closed engine — and
+    /// the line says how the stop waited: the next start reads 200 spans, not 300.
+    /// </summary>
+    [Fact]
+    public async Task The_stops_write_is_waited_for_when_its_wait_cannot_be_set_up()
+    {
+        string dir = Dir("stop-not-set-up");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        WriteTwoSources(e);
+        string held = Sources(e)[0];
+        e._beforeRetiredDeleteForTest       = p => { if (p == held) throw new IOException("held by another program"); };
+        e._beforeCatalogRegistrationForTest = static () => throw new IOException("injected: the manifest write failed");
+        e.CompactSmallSegments();
+        e._beforeCatalogRegistrationForTest = null;
+        Assert.Equal(1, e.PendingRemovalsForTest);
+
+        using var began = new ManualResetEventSlim();
+        using var letGo = new ManualResetEventSlim();
+        bool closedFirst = false;
+        e._beforeStopRemovalsForTest = () => { began.Set(); letGo.Wait(TimeSpan.FromSeconds(30)); };
+        e._onWritesClosedForTest     = () => closedFirst = !letGo.IsSet;
+        static bool Fails(Type stateMachine) =>
+            stateMachine.DeclaringType == typeof(TraceStorageEngine)
+            && stateMachine.Name.Contains("<DisposeCoreAsync>", StringComparison.Ordinal);
+        var stop = Task.Run(() =>
+        {
+            Ameto.Core.OwnerAsync.FirstSuspensionFailsForTest.Value = Fails;
+            Ameto.Core.OwnerAsync.LaterSuspensionFailsForTest.Value = static (t, _) => Fails(t);
+            e.Dispose();
+        });
+        Assert.True(began.Wait(TimeSpan.FromSeconds(30)), "the stop did not try the refused removal");
+        await Task.Delay(200);   // a pause in which a stop that does not wait for the write closes the engine
+        letGo.Set();
+        await stop.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.False(closedFirst, "the stop closed the engine before its write of the refused removal ran");
+        Assert.Single(log.All, static l => l.Message.Contains("could not set up its wait for the catalog's last try",
+                                                              StringComparison.Ordinal));
+        var reopened = Open(dir);
+        Assert.False(File.Exists(held), "the start read the held source again");
+        Assert.Equal(200L, await SpansCounted(reopened));
     }
 
     /// <summary>

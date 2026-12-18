@@ -107,11 +107,12 @@ public sealed partial class TraceStorageEngine
     /// The start's part, before anything is read: the files of every name the manifest lists as let go of —
     /// a delete an earlier run did not complete — deleted, with their sidecars, instead of read; the gone ones
     /// taken off the list in one write, the rest tried again on the tick. The listing passes these names over
-    /// (<see cref="ScanColdSegments"/>).
+    /// (<see cref="ScanColdSegments"/>). <paramref name="listed"/>: the list as the start found it — the published set,
+    /// replaced by a write and never changed. A name the listing put on it (a damaged segment's sidecar it could not
+    /// delete) was tried a moment ago and waits for the tick, not for a second try here at a doubled pause.
     /// </summary>
-    private void DeleteRetiredAtLoad()
+    private void DeleteRetiredAtLoad(IReadOnlyCollection<string> listed)
     {
-        var listed = _manifest.Retired;   // the published set: replaced by a write, never changed
         if (listed.Count == 0) return;
 
         List<string>? gone = null;
@@ -305,6 +306,9 @@ public sealed partial class TraceStorageEngine
     /// </summary>
     internal Action? _beforeCatalogRemovalForTest;
 
+    /// <summary>Test seam: called first in the stop's try at the refused removals, off the teardown's thread. Null in production.</summary>
+    internal Action? _beforeStopRemovalsForTest;
+
     /// <summary>Test hook: how many removals wait to be written.</summary>
     internal int PendingRemovalsForTest { get { lock (_retiredGate) return _pendingRemovals.Count; } }
 
@@ -386,6 +390,7 @@ public sealed partial class TraceStorageEngine
     /// </summary>
     private void WritePendingRemovalsAtStop()
     {
+        _beforeStopRemovalsForTest?.Invoke();
         if (!HasPendingRemovals || !TryBeginHeavyPhase()) return;
         try
         {
@@ -394,40 +399,40 @@ public sealed partial class TraceStorageEngine
         finally { EndHeavyPhase(); }
     }
 
-    [LoggerMessage(Level = LogLevel.Warning,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
         Message = "{Count} trace segment(s) let go of by {What} could not be deleted, {First} the first — another "
                 + "program holds a file of it, or the file system did not answer. They are not read again: the catalog "
                 + "lists them, and they are tried again from {Seconds} s, doubling up to ten minutes, and at the next start")]
     private static partial void LogLetGoNotDeleted(ILogger logger, Exception? exception, int count, string what, string first, long seconds);
 
-    [LoggerMessage(Level = LogLevel.Information,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
         Message = "{Count} trace segment(s) let go of that an earlier try could not delete are deleted now, {First} the first")]
     private static partial void LogLetGoDeletedLater(ILogger logger, int count, string first);
 
-    [LoggerMessage(Level = LogLevel.Information,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
         Message = "The start deleted what was left of {Count} trace segment(s) that a merge or retention had let go of "
                 + "before it stopped, instead of reading them")]
     private static partial void LogRetiredDeletedAtLoad(ILogger logger, int count);
 
-    [LoggerMessage(Level = LogLevel.Debug,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Debug,
         Message = "The trace catalog could not take {Count} deleted segment(s) off its list of files let go of; tried again")]
     private static partial void LogRetiredNotForgotten(ILogger logger, Exception exception, int count);
 
-    [LoggerMessage(Level = LogLevel.Warning,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
         Message = "The trace catalog could not list {Count} trace segment(s) whose files are left in the data directory, "
                 + "{First} the first: they are deleted from the background for as long as the server runs, and a start "
                 + "that finds them reads them again")]
     private static partial void LogLeftBehindNotListed(ILogger logger, Exception exception, int count, string first);
 
-    [LoggerMessage(Level = LogLevel.Information,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
         Message = "The trace catalog took out {Count} merge or retention step(s) whose write it had refused")]
     private static partial void LogRemovalWritten(ILogger logger, int count);
 
-    [LoggerMessage(Level = LogLevel.Debug,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Debug,
         Message = "The trace catalog still refuses to take out {Count} merge or retention step(s); tried again")]
     private static partial void LogRemovalNotWritten(ILogger logger, Exception exception, int count);
 
-    [LoggerMessage(Level = LogLevel.Warning,
+    [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Warning,
         Message = "The trace catalog could not take out {Count} merge or retention step(s) before the stop, {First} the "
                 + "first file: it still names segments whose files were deleted or are going. A file of them still in "
                 + "the data directory is read again by the next start, and where a merge's output holds its spans they "

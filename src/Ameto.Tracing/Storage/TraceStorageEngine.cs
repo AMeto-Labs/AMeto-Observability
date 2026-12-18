@@ -3215,6 +3215,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         var  sw          = System.Diagnostics.Stopwatch.StartNew();
         var  loaded      = new List<SpanSegmentInfo>();
+        var  listedBefore = _manifest.Retired;   // what earlier runs let go of; what this listing adds is tried on the tick
         long? cohortDueMs = null;                // see DeferColdSegment's call below
         List<DeferredColdSegment>? deferred = null;   // what this scan defers: due again from its end
         // The unreadable ranges this listing records are rebuilt ONCE, when it ends — before the
@@ -3352,7 +3353,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             }
         }
 
-        DeleteRetiredAtLoad();
+        DeleteRetiredAtLoad(listedBefore);
 
         if (_failColdScanAfterListingForTest is { } late) throw late;
 
@@ -7168,16 +7169,42 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         // ── The removals the catalog refused to a merge or retention, once more: what this writes, the next start
         //    does not read again (WritePendingRemovalsAtStop). After the flush and before the close, an ordinary
-        //    heavy phase, out of the same budget.
+        //    heavy phase, out of the same budget — and one that has not begun by the close is skipped. How it ended
+        //    is read off its task: the await throws only when it cannot be set up (out of memory), and the write is
+        //    then polled for, not left to the close, and that is said. No finally here, and every line guarded, as
+        //    on the teardown's other roads (#178, #137).
         if (HasPendingRemovals)
         {
-            try { await Task.Run(WritePendingRemovalsAtStop).WaitAsync(budget).ConfigureAwait(false); }
+            Task? removals = null;
+            Exception? notStarted = null;
+            try
+            {
+                removals = Task.Run(WritePendingRemovalsAtStop);
+                await removals.WaitAsync(budget).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex,
-                    "The trace catalog's last try at the merge or retention steps it had refused did not end within "
-                  + "{Budget}s or failed — the next start may read their files again", _shutdownWaitBudget.TotalSeconds);
+                if (removals is null) notStarted = ex;   // the line below says it
+                else
+                {
+                    SharedTeardown.Poll(removals, budget);
+                    try
+                    {
+                        _logger.LogError(ex, "Trace shutdown could not set up its wait for {What}; it was polled for "
+                            + "within the shutdown budget, and the teardown goes on",
+                            "the catalog's last try at the steps it had refused");
+                    }
+                    catch (Exception) { /* the line is lost; the teardown is not */ }
+                }
             }
+            try
+            {
+                if (removals is not { IsCompletedSuccessfully: true })
+                    _logger.LogWarning(notStarted ?? removals?.Exception?.InnerException,
+                        "The trace catalog's last try at the merge or retention steps it had refused did not end within "
+                      + "{Budget}s or failed — the next start may read their files again", _shutdownWaitBudget.TotalSeconds);
+            }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
         }
 
         // ── Close the door. A full fence: the other half of each handshake (WriteSpan,

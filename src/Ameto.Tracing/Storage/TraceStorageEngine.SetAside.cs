@@ -397,11 +397,11 @@ public sealed partial class TraceStorageEngine
         {
             if (!IsSidecar(file)) continue;
             string trcName = Path.GetFileNameWithoutExtension(file) + ".trc";
-            if (FileLook.Of(Path.Combine(dir, trcName))      != FilePresence.Gone) continue;
-            if (FileLook.Of(Path.Combine(_dataDir, trcName)) != FilePresence.Gone) continue;
+            if (Ameto.Core.FileLook.Of(Path.Combine(dir, trcName))      != Ameto.Core.FilePresence.Gone) continue;
+            if (Ameto.Core.FileLook.Of(Path.Combine(_dataDir, trcName)) != Ameto.Core.FilePresence.Gone) continue;
             try { File.Delete(file); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            if (FileLook.Of(file) == FilePresence.Gone) removed++;
+            if (Ameto.Core.FileLook.Of(file) == Ameto.Core.FilePresence.Gone) removed++;
         }
         if (removed > 0) LogOrphanSidecarsPruned(_logger, removed, dir);
         return removed;
