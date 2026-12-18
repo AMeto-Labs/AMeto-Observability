@@ -768,7 +768,7 @@ internal static partial class SpanReader
 
         try
         {
-            using var fs = new FileStream(statsPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096);
+            using var fs = new FileStream(statsPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096);
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != StatsMagic) return [];

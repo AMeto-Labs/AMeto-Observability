@@ -3228,6 +3228,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // would count them twice in every aggregate until the publish lands.
             if (string.Equals(file, _publishingSegmentPath, StringComparison.Ordinal)) continue;
 
+            // A SEGMENT THE CATALOG LET GO OF is not read: a merge or retention took it out of the catalog
+            // and an earlier run's delete of it did not complete. Deleted once the listing is over
+            // (DeleteRetiredAtLoad), not compared, adopted or set aside.
+            if (_manifest.IsRetired(Path.GetFileName(file))) continue;
+
             try
             {
                 var info = ReadColdSegmentInfo(file);
@@ -3346,6 +3351,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 MeetDamagedColdSegment(file, ex);
             }
         }
+
+        DeleteRetiredAtLoad();
 
         if (_failColdScanAfterListingForTest is { } late) throw late;
 
@@ -5573,7 +5580,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // the files are gone; the ids are resolved AFTER the claim, so one adoption finished
         // before it is retired too. See _adoptionGate.
         var processedPaths = new HashSet<string>(processed.Count, StringComparer.Ordinal);
-        foreach (var s in processed) processedPaths.Add(s.FilePath);
+        var sourceNames    = new List<string>(processed.Count);   // what the catalog lists as let go of
+        foreach (var s in processed)
+        {
+            processedPaths.Add(s.FilePath);
+            sourceNames.Add(Path.GetFileName(s.FilePath));
+        }
         // Recorded BEFORE the union: a union that throws part-way (the set grows) must still be
         // undone by the finally, or the paths it did add stay claimed for the life of the process
         // and adoption skips them forever. ExceptWith of the whole set is safe either way.
@@ -5606,7 +5618,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                 CatalogIdsOfSources(processed, processedPaths),
                 new TraceSegmentEntry(mergedId, merged.FilePath,
                                       merged.MinStartNano, merged.MaxStartNano, merged.SpanCount),
-                run);
+                run, sourceNames);
 
             // The sources' runs close here and their files are deleted below with the rest of
             // the sidecars. After the merged run is open, so a reader never finds the key in
@@ -5625,7 +5637,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // by the time it can throw the merged run is already OPEN. Leaving it open leaks a
             // bloom in native memory behind a file no manifest names — and worse, the two lines
             // that close the SOURCES' runs are skipped, so their readers stay open while
-            // DeleteSegmentFiles below unlinks the .tix underneath them. The merged run's path
+            // DeleteLetGoFiles below unlinks the .tix underneath them. The merged run's path
             // is spans-*.tix, which the startup sweep does not touch (it takes tix-L* only),
             // so nothing would ever collect it either.
             if (run is { } stranded) _index.Remove([stranded.FilePath], deleteFiles: true);
@@ -5661,8 +5673,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         if (mergedUnnamed) lock (_unnamedSegments) _unnamedSegments.Add(merged.FilePath);
 
-        foreach (var seg in processed)   // delete only the segments we actually merged
-            DeleteSegmentFiles(seg.FilePath);   // .trc + all companion sidecars
+        DeleteLetGoFiles(processedPaths, "a merge");   // only the segments merged: .trc and every sidecar
         lock (_summaryRows)
             foreach (var seg in processed) _summaryRows.Remove(seg.FilePath);
     }
@@ -7214,13 +7225,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         finally { _lock.ExitWriteLock(); }
 
         // The catalog first, then the files. A catalog entry outliving its file would have the
-        // index vouching for data that is gone; a file outliving its entry is only a file nobody
-        // has a name for yet, which the next load adopts.
+        // index vouching for data that is gone; a file outliving its entry is one the catalog lists
+        // as let go of, in the same write, which the next load deletes instead of reading it.
         IReadOnlyList<string> orphanedRuns = [];
         try
         {
             orphanedRuns = _manifest.RemoveSegments(
-                toDelete.Select(static s => s.SegmentId).Where(static id => id != 0).ToList());
+                toDelete.Select(static s => s.SegmentId).Where(static id => id != 0).ToList(),
+                toDelete.Select(static s => Path.GetFileName(s.FilePath)).ToList());
         }
         catch (Exception ex)
         {
@@ -7233,8 +7245,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         _index.Remove(toDelete.Select(static s => IndexPathFor(s.FilePath)));
         RetireDroppedRuns(orphanedRuns);
 
-        foreach (var s in toDelete)
-            DeleteSegmentFiles(s.FilePath);
+        DeleteLetGoFiles(toDelete.Select(static s => s.FilePath), "retention");
 
         // The copies a start set aside go by the same cutoff: nothing keeps a span past the time it may be kept.
         int setAsideRemoved = PruneRedundantSegments(cutoffNano);

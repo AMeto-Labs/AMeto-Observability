@@ -1,0 +1,613 @@
+using System.Buffers.Binary;
+using System.Text;
+using Ameto.Testing;
+using Ameto.Tracing;
+using Ameto.Tracing.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
+using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
+
+namespace Ameto.Storage.Tests;
+
+/// <summary>
+/// THE FILES A MERGE OR RETENTION LET GO OF. The delete of a segment the catalog had just taken out was one try,
+/// its refusal swallowed: a handle that did not share delete kept the file, and the next start read it again — set
+/// aside when it could prove the catalogued segments held every span of it, taken in beside them otherwise — and a
+/// sidecar whose delete was refused stayed for good beside no <c>.trc</c>.
+///
+/// <para>The catalog now names them: the generation that takes a segment out puts its file name on the manifest's
+/// list of files let go of, the delete is tried again on the index worker's tick until the file system says the
+/// <c>.trc</c> and every sidecar are gone, and a start deletes a listed file instead of reading it. A refusal is
+/// made here by a seam that throws for chosen paths, on every system: Linux removes a file under an open handle.</para>
+/// </summary>
+public sealed class LetGoFileTests : IDisposable
+{
+    private const long Ms = 1_000_000L;
+    private static readonly DateTimeOffset Base     = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
+    private static readonly long           BaseNano = Base.ToUnixTimeMilliseconds() * Ms;
+    private static readonly DateTimeOffset From     = Base.AddMinutes(-1);
+    private static readonly DateTimeOffset To       = Base.AddMinutes(1);
+
+    private readonly string                   _root = Path.Combine(Path.GetTempPath(), "ameto-letgo-" + Guid.NewGuid().ToString("N"));
+    private readonly List<TraceStorageEngine> _engines = [];
+
+    public LetGoFileTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        foreach (var e in _engines) e.Dispose();
+        TestDataDirectory.Delete(_root);
+    }
+
+    // ── A merge's sources ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A SOURCE WHOSE DELETE IS REFUSED IS LISTED, AND DELETED ON THE TICK. Another program holds the first source's
+    /// <c>.trc</c> when the merge deletes it: its sidecars go, the <c>.trc</c> stays, and the catalog lists its name
+    /// in the write that took it out. A Warning says so. The tick passes it over until it is due — ten seconds —
+    /// tries it then and doubles the pause when it is still held, and once it is let go deletes it, takes it off
+    /// the list on disk, and says so. The window counts each span once throughout.
+    /// </summary>
+    [Fact]
+    public async Task A_source_whose_delete_is_refused_is_listed_and_deleted_on_the_tick()
+    {
+        string dir = Dir("tick");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        long   now = 1_000_000;
+        e._clockMsForTest = () => now;
+        WriteTwoSources(e);
+        string[] sources = Sources(e);
+        string   held    = sources[0], name = Path.GetFileName(held);
+        bool     refuse  = true;
+        e._beforeRetiredDeleteForTest = p => { if (refuse && p == held) throw new IOException("held by another program"); };
+
+        e.CompactSmallSegments();
+        Assert.Single(e.ColdSegmentsForTest);
+        Assert.True(File.Exists(held), "the seam did not hold the source");
+        Assert.False(File.Exists(Path.ChangeExtension(held, ".stats")), "a refused .trc kept its sidecars");
+        Assert.All(AllFilesOf(sources[1]), f => Assert.False(File.Exists(f), $"{Path.GetFileName(f)} was not deleted"));
+        Assert.Equal(new[] { name }, e.RetiredListedForTest);
+        Assert.Equal(new[] { name }, TraceManifest.Load(dir, NullLogger.Instance).Retired);
+        Assert.Equal(new[] { name }, e.RetiredRetryForTest);
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains(name,                   StringComparison.Ordinal)
+                                 && l.Message.Contains("by a merge",           StringComparison.Ordinal)
+                                 && l.Message.Contains("could not be deleted", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(e));
+
+        Assert.Equal(TimeSpan.FromSeconds(10), e.NextRetiredDeleteIn());
+        Assert.False(e.RetryRetiredDeletes());                                   // not due yet
+        Assert.True(File.Exists(held));
+        now += 10_000;
+        Assert.False(e.RetryRetiredDeletes());                                   // due, and still held
+        Assert.True(File.Exists(held));
+        Assert.Equal(TimeSpan.FromSeconds(20), e.NextRetiredDeleteIn());          // the pause doubled
+
+        refuse = false;
+        now += 19_999;
+        e.RetryRetiredDeletes();
+        Assert.True(File.Exists(held), "a file was tried again before it was due");
+        now += 1;
+        e.RetryRetiredDeletes();
+        Assert.False(File.Exists(held), "the tick did not delete a file let go of");
+        Assert.Empty(e.RetiredListedForTest);
+        Assert.Empty(TraceManifest.Load(dir, NullLogger.Instance).Retired);
+        Assert.Empty(e.RetiredRetryForTest);
+        Assert.Null(e.NextRetiredDeleteIn());
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Information
+                                 && l.Message.Contains(name,              StringComparison.Ordinal)
+                                 && l.Message.Contains("are deleted now", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(e));
+    }
+
+    /// <summary>
+    /// WHAT A MERGE COULD NOT DELETE, THE NEXT START DELETES INSTEAD OF READING IT. The server stops while another
+    /// program holds "every file" of both sources — the stop between the catalog's move and the deletes looks the
+    /// same — or only "the .trc" of one, or only "a sidecar" of one: its <c>.trc</c> gone, its <c>.stats</c> kept,
+    /// which no listing would find. The next start deletes what is left, with nothing in <c>redundant/</c> and no
+    /// comparison, takes the names off the list, says so, and counts each span once.
+    /// </summary>
+    [Theory]
+    [InlineData("every file")]
+    [InlineData("the .trc")]
+    [InlineData("a sidecar")]
+    public async Task What_a_merge_could_not_delete_the_next_start_deletes_instead_of_reading(string what)
+    {
+        string dir = Dir("start-" + what.Replace(' ', '-').Replace(".", ""));
+        var e = Open(dir, load: false);
+        WriteTwoSources(e);
+        string[] sources = Sources(e);
+        string[] refused = what switch
+        {
+            "every file" => [.. sources.SelectMany(FilesOf)],
+            "the .trc"   => [sources[0]],
+            _            => [Path.ChangeExtension(sources[0], ".stats")],
+        };
+        Assert.All(refused, f => Assert.True(File.Exists(f), $"{Path.GetFileName(f)} was never written"));
+        e._beforeRetiredDeleteForTest = p => { if (refused.Contains(p)) throw new IOException("held by another program"); };
+        e.CompactSmallSegments();
+        string merged = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        Assert.All(refused, f => Assert.True(File.Exists(f), $"{Path.GetFileName(f)} was deleted under the seam"));
+        string[] listed = what == "every file" ? [.. sources.Select(static s => Path.GetFileName(s))] : [Path.GetFileName(sources[0])];
+        Assert.Equal(listed.Order(StringComparer.Ordinal), e.RetiredListedForTest.Order(StringComparer.Ordinal));
+        e.Dispose();
+
+        var log      = new Lines();
+        var reopened = Open(dir, log);
+        Assert.Equal(merged, Assert.Single(reopened.ColdSegmentsForTest).FilePath);
+        Assert.All(sources.SelectMany(AllFilesOf), f => Assert.False(File.Exists(f), $"{Path.GetFileName(f)} is still in the data directory"));
+        Assert.False(Directory.Exists(Path.Combine(dir, TraceStorageEngine.RedundantDirectoryName)), "the start set a listed file aside");
+        Assert.Empty(reopened.RetiredListedForTest);
+        Assert.Empty(TraceManifest.Load(dir, NullLogger.Instance).Retired);
+        Assert.DoesNotContain(log.All, static l => l.Message.Contains("nothing was deleted", StringComparison.Ordinal));
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Information
+                                 && l.Message.Contains($"what was left of {listed.Length} trace segment(s)", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(reopened));
+        Assert.Equal(200,  (await reopened.GetTraceVolumeAsync(From, To, 10)).TotalTraces);
+    }
+
+    /// <summary>
+    /// A LISTED FILE THE START CANNOT DELETE IS NOT READ, AND IS TRIED AGAIN. The program that held a merge's source
+    /// still holds it at the next start: the file stays and stays listed, a Warning says so, nothing reads it — the
+    /// merged segment alone is served, each span once — and the tick deletes it when it is let go.
+    /// </summary>
+    [Fact]
+    public async Task A_listed_file_the_start_cannot_delete_is_not_read_and_is_tried_again()
+    {
+        string dir = Dir("still-held");
+        var e = Open(dir, load: false);
+        WriteTwoSources(e);
+        string held = Sources(e)[0], name = Path.GetFileName(held);
+        e._beforeRetiredDeleteForTest = p => { if (p == held) throw new IOException("held by another program"); };
+        e.CompactSmallSegments();
+        string merged = Assert.Single(e.ColdSegmentsForTest).FilePath;
+        e.Dispose();
+
+        var  log      = new Lines();
+        var  reopened = Open(dir, log, load: false);
+        long now      = 0;
+        bool refuse   = true;
+        reopened._clockMsForTest             = () => now;
+        reopened._beforeRetiredDeleteForTest = p => { if (refuse && p == held) throw new IOException("still held"); };
+        reopened.LoadColdSegments();
+
+        Assert.True(File.Exists(held));
+        Assert.Equal(merged, Assert.Single(reopened.ColdSegmentsForTest).FilePath);
+        Assert.False(Directory.Exists(Path.Combine(dir, TraceStorageEngine.RedundantDirectoryName)));
+        Assert.Equal(new[] { name }, reopened.RetiredListedForTest);
+        Assert.Equal(new[] { name }, reopened.RetiredRetryForTest);
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains(name,             StringComparison.Ordinal)
+                                 && l.Message.Contains("an earlier run", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(reopened));
+
+        refuse = false;
+        now   += 10_000;
+        reopened.RetryRetiredDeletes();
+        Assert.False(File.Exists(held));
+        Assert.Empty(reopened.RetiredListedForTest);
+    }
+
+    // ── Retention ──────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// WHAT RETENTION COULD NOT DELETE, THE NEXT START DELETES. A segment months past the cutoff is held when
+    /// retention deletes it: it leaves the snapshot and the catalog, its name goes on the list, and a Warning says
+    /// so. The next start deletes it rather than take it in for an hour until the next pass.
+    /// </summary>
+    [Fact]
+    public async Task What_retention_could_not_delete_the_next_start_deletes()
+    {
+        string dir = Dir("retention");
+        var    log = new Lines();
+        var    e   = Open(dir, log, load: false);
+        for (int k = 0; k < 10; k++) Write(e, 1 + (ulong)k, BaseNano + k * Ms);
+        Flush(e);
+        string old = Assert.Single(e.ColdSegmentsForTest).FilePath, name = Path.GetFileName(old);
+        e._beforeRetiredDeleteForTest = p => { if (p == old) throw new IOException("held by another program"); };
+
+        Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));
+        Assert.Empty(e.ColdSegmentsForTest);
+        Assert.True(File.Exists(old));
+        Assert.Equal(new[] { name }, e.RetiredListedForTest);
+        Assert.Single(log.All, l => l.Level == MsLogLevel.Warning
+                                 && l.Message.Contains(name,           StringComparison.Ordinal)
+                                 && l.Message.Contains("by retention", StringComparison.Ordinal));
+        e.Dispose();
+
+        var reopened = Open(dir);
+        Assert.All(AllFilesOf(old), f => Assert.False(File.Exists(f), $"{Path.GetFileName(f)} is still in the data directory"));
+        Assert.Empty(reopened.ColdSegmentsForTest);
+        Assert.Empty(reopened.RetiredListedForTest);
+    }
+
+    // ── What the list does not name ────────────────────────────────────────────
+
+    /// <summary>
+    /// A FILE PUT BACK BY HAND, ONCE ITS NAME IS OFF THE LIST, IS NOT DELETED. A merge deleted both sources and took
+    /// their names off; then one is put back from a copy. The next start reads it as a file the catalog does not
+    /// name — compared, and set aside, since the merged segment holds its spans — and deletes nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_file_put_back_by_hand_whose_name_is_off_the_list_is_not_deleted()
+    {
+        string dir = Dir("put-back"), kept = Dir("put-back-kept");
+        var e = Open(dir, load: false);
+        WriteTwoSources(e);
+        string source = Sources(e)[0], name = Path.GetFileName(source);
+        string[] files = [.. FilesOf(source)];
+        foreach (string f in files) File.Copy(f, Path.Combine(kept, Path.GetFileName(f)));
+        e.CompactSmallSegments();
+        Assert.Empty(e.RetiredListedForTest);
+        e.Dispose();
+        foreach (string f in files) File.Copy(Path.Combine(kept, Path.GetFileName(f)), f);
+
+        var log      = new Lines();
+        var reopened = Open(dir, log);
+        Assert.True(File.Exists(Path.Combine(dir, TraceStorageEngine.RedundantDirectoryName, name)), "the file put back was deleted");
+        Assert.Single(log.All, l => l.Message.Contains(name, StringComparison.Ordinal)
+                                 && l.Message.Contains("nothing was deleted", StringComparison.Ordinal));
+        Assert.Equal(200L, await SpansCounted(reopened));
+    }
+
+    // ── The tick's pass ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A PASS TAKES AT MOST ITS LIMIT, THE LONGEST WAITING FIRST, AND SAYS WHEN MORE WAS DUE: the name due last, one
+    /// past the limit, stays for the next pass, which takes it and says nothing more is due.
+    /// </summary>
+    [Fact]
+    public void A_pass_takes_at_most_its_limit_and_says_more_was_due()
+    {
+        var  e   = Open(Dir("limit"));
+        long now = 0;
+        e._clockMsForTest = () => now;
+        for (int i = 0; i < TraceStorageEngine.RetiredPassLimit; i++) e.ScheduleRetiredForTest($"spans-{i:D4}.trc");
+        now = 1;
+        e.ScheduleRetiredForTest("spans-last.trc");                              // due a millisecond after the rest
+        now = 1_000_000;
+
+        Assert.True(e.RetryRetiredDeletes());
+        Assert.Equal(new[] { "spans-last.trc" }, e.RetiredRetryForTest);
+        Assert.False(e.RetryRetiredDeletes());
+        Assert.Empty(e.RetiredRetryForTest);
+    }
+
+    /// <summary>
+    /// A PASS STOPS WHEN THE ENGINE CLOSES. A teardown that begins while the pass deletes the first of two files
+    /// waits for the pass, and the pass does not go on to the second: its name stays listed for the next start.
+    /// </summary>
+    [Fact]
+    public async Task A_pass_stops_when_the_engine_closes()
+    {
+        string dir = Dir("closing");
+        var e = Open(dir, load: false);
+        long now = 0;
+        e._clockMsForTest = () => now;
+        WriteTwoSources(e);
+        string[] sources = Sources(e);
+        e._beforeRetiredDeleteForTest = static _ => throw new IOException("held by another program");
+        e.CompactSmallSegments();
+        Assert.Equal(2, e.RetiredListedForTest.Length);
+
+        Task? closing = null;
+        bool  closed  = false;
+        var   tried   = new List<string>();
+        e._beforeRetiredDeleteForTest = p =>
+        {
+            lock (tried) tried.Add(p);
+            if (closing is not null) return;
+            closing = Task.Run(e.Dispose);
+            closed  = SpinWait.SpinUntil(() => e.WritesClosedForTest, TimeSpan.FromSeconds(30));
+        };
+        now += 10_000;
+        e.RetryRetiredDeletes();
+        Assert.NotNull(closing);
+        await closing;
+
+        Assert.True(closed, "the teardown never began");
+        string first = Path.ChangeExtension(Assert.Single(tried, static p => p.EndsWith(".trc", StringComparison.Ordinal)), ".trc");
+        string other = Assert.Single(sources, s => s != first);
+        Assert.True(File.Exists(other), "the pass deleted the second file after the teardown began");
+        Assert.Contains(Path.GetFileName(other), TraceManifest.Load(dir, NullLogger.Instance).Retired);
+    }
+
+    // ── The index worker ───────────────────────────────────────────────────────
+
+    /// <summary>
+    /// THE WORKER SLEEPS UNTIL A FILE LET GO OF IS DUE: quiet with nothing waiting; once a merge's delete is refused,
+    /// the ten seconds until its next try, shortening as the clock goes on.
+    /// </summary>
+    [Fact]
+    public void The_worker_s_idle_wait_ends_when_a_file_let_go_of_is_due()
+    {
+        var  e   = Open(Dir("idle"));
+        long now = 0;
+        e._clockMsForTest = () => now;
+        using var worker = Worker(e, idlePause: TimeSpan.FromSeconds(5));
+        WriteTwoSources(e);
+        Assert.Equal(TimeSpan.FromMinutes(5), worker.IdleWaitForTest);
+
+        e._beforeRetiredDeleteForTest = static p => { if (p.EndsWith(".trc", StringComparison.Ordinal)) throw new IOException("held"); };
+        e.CompactSmallSegments();
+        Assert.Equal(TimeSpan.FromSeconds(10), worker.IdleWaitForTest);
+        now += 4_000;
+        Assert.Equal(TimeSpan.FromSeconds(6), worker.IdleWaitForTest);
+    }
+
+    /// <summary>
+    /// THE WORKER'S TICK DELETES A FILE LET GO OF, AND A REFUSAL WAKES IT. The worker sleeps quiet — five minutes,
+    /// nothing to do — when a merge's delete is refused: it wakes at once to reckon its wait (a pause of its own
+    /// would have ticked within the half second it was watched), and once the file is let go and due, a tick
+    /// deletes it — this one, or the next, ten seconds on.
+    /// </summary>
+    [Fact]
+    public async Task The_worker_s_tick_deletes_a_file_let_go_of_and_a_refusal_wakes_it()
+    {
+        var  e   = Open(Dir("worker"));
+        long now = 0;
+        e._clockMsForTest = () => Volatile.Read(ref now);
+        WriteTwoSources(e);
+        string held = Sources(e)[0];
+        using var worker = Worker(e, idlePause: TimeSpan.FromMilliseconds(100));
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => worker.TicksForTest >= 1, TimeSpan.FromSeconds(30)), "the worker never ticked");
+            int ticks = Settled(worker);
+
+            bool refuse = true;
+            e._beforeRetiredDeleteForTest = p => { if (Volatile.Read(ref refuse) && p == held) throw new IOException("held"); };
+            e.CompactSmallSegments();
+            Volatile.Write(ref refuse, false);
+            Interlocked.Add(ref now, 10_000);
+            Assert.True(SpinWait.SpinUntil(() => worker.TicksForTest > ticks, TimeSpan.FromSeconds(5)), "a refusal did not wake the worker");
+            Assert.True(SpinWait.SpinUntil(() => !File.Exists(held), TimeSpan.FromSeconds(30)), "the worker's tick did not delete the file");
+            Assert.True(SpinWait.SpinUntil(() => e.RetiredListedForTest.Length == 0, TimeSpan.FromSeconds(5)), "the name stayed on the list");
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    // ── The manifest's list ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// THE LIST SURVIVES A RESTART, AND A NAME LEAVES IT ONLY WHEN TAKEN OFF. Retention's and a merge's names are
+    /// written in the generation that takes their segments out; taking off a name the list does not hold writes
+    /// nothing.
+    /// </summary>
+    [Fact]
+    public void The_list_survives_a_restart_and_a_name_leaves_only_when_taken_off()
+    {
+        string dir = Dir("manifest");
+        var m = TraceManifest.Load(dir, NullLogger.Instance);
+        ulong a = m.AllocateSegmentId(), b = m.AllocateSegmentId();
+        m.AddSegment(new TraceSegmentEntry(a, "a.trc", 1, 2, 10));
+        m.AddSegment(new TraceSegmentEntry(b, "b.trc", 1, 2, 10));
+
+        m.RemoveSegments([a], ["spans-a.trc"]);
+        ulong c = m.AllocateSegmentId();
+        m.ReplaceSegments([b], new TraceSegmentEntry(c, "c.trc", 1, 2, 20), null, ["spans-b.trc"]);
+        var reopened = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(new[] { "spans-a.trc", "spans-b.trc" }, reopened.Retired.Order(StringComparer.Ordinal));
+        Assert.Equal(new[] { c }, reopened.Segments.Keys);
+
+        ulong generation = reopened.Generation;
+        reopened.ForgetRetired(["spans-x.trc"]);
+        Assert.Equal(generation, reopened.Generation);                         // nothing to take off: nothing written
+        reopened.ForgetRetired(["spans-a.trc", "spans-x.trc"]);
+        Assert.Equal(new[] { "spans-b.trc" }, TraceManifest.Load(dir, NullLogger.Instance).Retired);
+
+        m.RemoveSegments([], ["spans-d.trc"]);                                 // no segment, still a write
+        Assert.Contains("spans-d.trc", TraceManifest.Load(dir, NullLogger.Instance).Retired);
+    }
+
+    /// <summary>
+    /// A MANIFEST WRITTEN BEFORE THE LIST EXISTED loads whole, with an empty list: the file as such a build writes
+    /// it — nothing after the coverage — keeps its segments and its coverage, and the next write adds the section.
+    /// </summary>
+    [Fact]
+    public void A_manifest_written_before_the_list_loads_with_an_empty_one()
+    {
+        string dir = Dir("older");
+        var m = TraceManifest.Load(dir, NullLogger.Instance);
+        ulong a = m.AllocateSegmentId();
+        m.AddSegment(new TraceSegmentEntry(a, "a.trc", 1, 2, 10), new TraceIndexRun(1, "a.tix", 1, 9, 5, [a]));
+        string path = Path.Combine(dir, TraceManifest.FileName);
+        byte[] raw  = File.ReadAllBytes(path);
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(raw.Length - 8)));   // the empty list's count
+        File.WriteAllBytes(path, Checksummed([.. raw.AsSpan(0, raw.Length - 8), .. new byte[4]]));
+
+        var older = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(new[] { a }, older.Segments.Keys);
+        Assert.True(older.IsCovered(a));
+        Assert.Empty(older.Retired);
+        older.RemoveSegments([], ["spans-a.trc"]);
+        Assert.Equal(new[] { "spans-a.trc" }, TraceManifest.Load(dir, NullLogger.Instance).Retired);
+    }
+
+    /// <summary>
+    /// A NAME A START MAY NOT DELETE IS NEVER LISTED: only a segment's own file name, a <c>.trc</c> with no directory,
+    /// drive or stream in it. Anything else could reach the manifest, the span log or a file outside the directory.
+    /// </summary>
+    [Theory]
+    [InlineData("spans-1-2-3-0badc0de.trc", true)]
+    [InlineData("SPANS.TRC",                true)]
+    [InlineData("traces.manifest",          false)]
+    [InlineData("spans.wal",                false)]
+    [InlineData("x.stats",                  false)]
+    [InlineData(".trc",                     false)]
+    [InlineData("../x.trc",                 false)]
+    [InlineData("..\\x.trc",                false)]
+    [InlineData("redundant/x.trc",          false)]
+    [InlineData("C:x.trc",                  false)]
+    [InlineData("x.trc:stream.trc",         false)]
+    public void A_name_a_start_may_not_delete_is_never_listed(string name, bool listed)
+    {
+        Assert.Equal(listed, TraceManifest.IsRetirableName(name));
+        var m = TraceManifest.Load(Dir("names-" + Guid.NewGuid().ToString("N")[..8]), NullLogger.Instance);
+        m.RemoveSegments([], [name]);
+        Assert.Equal(listed, m.IsRetired(name));
+    }
+
+    /// <summary>
+    /// A NAME IN THE FILE THAT A START MAY NOT DELETE IS DROPPED ON LOAD, not trusted — the checksum passes, as
+    /// damage it missed or a bug would leave it — and the other names, the segments and the coverage load as written.
+    /// </summary>
+    [Fact]
+    public void A_name_in_the_file_a_start_may_not_delete_is_dropped_on_load()
+    {
+        string dir = Dir("bad-name");
+        var m = TraceManifest.Load(dir, NullLogger.Instance);
+        ulong a = m.AllocateSegmentId();
+        m.AddSegment(new TraceSegmentEntry(a, "a.trc", 1, 2, 10));
+        m.RemoveSegments([], ["abcdefghij.trc", "spans-kept.trc"]);
+
+        string path = Path.Combine(dir, TraceManifest.FileName);
+        byte[] raw  = File.ReadAllBytes(path);
+        byte[] good = Encoding.UTF8.GetBytes("abcdefghij.trc"), bad = Encoding.UTF8.GetBytes("..\\..\\..\\x.trc");
+        Assert.Equal(good.Length, bad.Length);
+        int at = raw.AsSpan().IndexOf(good);
+        Assert.True(at > 0);
+        bad.CopyTo(raw, at);
+        File.WriteAllBytes(path, Checksummed(raw));
+
+        var reopened = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Equal(new[] { "spans-kept.trc" }, reopened.Retired);
+        Assert.Equal(new[] { a }, reopened.Segments.Keys);
+    }
+
+    /// <summary>
+    /// A COUNT PAST THE BYTES LEFT is damage like any other section's: the manifest is not believed — an empty
+    /// catalog, and nothing reserved for the count it claims.
+    /// </summary>
+    [Fact]
+    public void A_list_count_past_the_bytes_left_is_damage()
+    {
+        string dir = Dir("count");
+        var m = TraceManifest.Load(dir, NullLogger.Instance);
+        m.AddSegment(new TraceSegmentEntry(m.AllocateSegmentId(), "a.trc", 1, 2, 10));
+        m.RemoveSegments([], ["abcdefghij.trc"]);
+        string path = Path.Combine(dir, TraceManifest.FileName);
+        byte[] raw  = File.ReadAllBytes(path);
+        int    at   = raw.Length - 4 - (4 + 2 + 14);                          // the count, before one name and the checksum
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(at)));
+        BinaryPrimitives.WriteInt32LittleEndian(raw.AsSpan(at), int.MaxValue);
+        File.WriteAllBytes(path, Checksummed(raw));
+
+        var reopened = TraceManifest.Load(dir, NullLogger.Instance);
+        Assert.Empty(reopened.Segments);
+        Assert.Empty(reopened.Retired);
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────────────────────
+
+    private string Dir(string name)
+    {
+        string d = Path.Combine(_root, name);
+        Directory.CreateDirectory(d);
+        return d;
+    }
+
+    private TraceStorageEngine Open(string dir, Microsoft.Extensions.Logging.ILogger<TraceStorageEngine>? log = null, bool load = true)
+    {
+        var e = new TraceStorageEngine(dir, log ?? NullLogger<TraceStorageEngine>.Instance);
+        _engines.Add(e);
+        if (load) e.LoadColdSegments();
+        return e;
+    }
+
+    private static TraceIndexBackfillWorker Worker(TraceStorageEngine e, TimeSpan idlePause)
+    {
+        var pace = new TraceWorkerPacing(StartDelay: TimeSpan.Zero, IdlePause: idlePause,
+                                         EagerPause: TimeSpan.FromMilliseconds(100), Quiet: TimeSpan.FromMinutes(5),
+                                         DeferredMin: TimeSpan.FromSeconds(1), DeferredMax: TimeSpan.FromMinutes(5));
+        return new TraceIndexBackfillWorker(
+            e, new TraceIndexOptions(TraceIndexBackfillMode.Idle) { Pacing = pace }, NullLogger<TraceIndexBackfillWorker>.Instance);
+    }
+
+    /// <summary>The worker's tick count once it has stopped moving for half a second: it is asleep.</summary>
+    private static int Settled(TraceIndexBackfillWorker worker)
+    {
+        int seen = worker.TicksForTest;
+        for (int calm = 0; calm < 5; )
+        {
+            Thread.Sleep(100);
+            int now = worker.TicksForTest;
+            if (now == seen) calm++;
+            else { seen = now; calm = 0; }
+        }
+        return seen;
+    }
+
+    /// <summary>Two sources one merge takes: a hundred spans each, two hundred milliseconds apart, one trace a span.</summary>
+    private static void WriteTwoSources(TraceStorageEngine e)
+    {
+        for (int k = 0; k < 100; k++) Write(e, 1 + (ulong)k, BaseNano + k * Ms);
+        Flush(e);
+        for (int k = 0; k < 100; k++) Write(e, 101 + (ulong)k, BaseNano + (200 + k) * Ms);
+        Flush(e);
+    }
+
+    private static string[] Sources(TraceStorageEngine e) =>
+        [.. e.ColdSegmentsForTest.Select(static s => s.FilePath).Order(StringComparer.Ordinal)];
+
+    private static void Write(TraceStorageEngine e, ulong id, long start) =>
+        e.WriteSpan(new SpanIngestItem
+        {
+            TraceId = new TraceId(0xC0, id), SpanId = new SpanId(id), ParentSpanId = default,
+            StartTimeUnixNano = start, DurationNanos = 2 * Ms,
+            Name = "GET /orders", ServiceName = "billing", Kind = SpanKind.Server, Status = SpanStatusCode.Ok,
+        });
+
+    private static void Flush(TraceStorageEngine e)
+    {
+        e.FlushHotTier();
+        e.WaitForFlushForTest();
+    }
+
+    private static readonly string[] Extensions = [".trc", ".stats", ".svcgraph", ".tracesum", ".tix"];
+
+    /// <summary>A segment's <c>.trc</c> and each sidecar it has.</summary>
+    private static IEnumerable<string> FilesOf(string trc) => AllFilesOf(trc).Where(File.Exists);
+
+    /// <summary>A segment's <c>.trc</c> and each sidecar it may have, there or not.</summary>
+    private static IEnumerable<string> AllFilesOf(string trc) => Extensions.Select(ext => Path.ChangeExtension(trc, ext));
+
+    /// <summary><paramref name="raw"/> with its last four bytes the checksum of the rest, as the manifest writes it.</summary>
+    private static byte[] Checksummed(byte[] raw)
+    {
+        uint crc = Ameto.Core.Crc32c.Append(0, raw.AsSpan(0, raw.Length - 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(raw.Length - 4), crc);
+        return raw;
+    }
+
+    /// <summary>
+    /// The spans the window statistics count over the whole window — read once, every sidecar the read queued
+    /// rebuilt, and read again.
+    /// </summary>
+    private static async Task<long> SpansCounted(TraceStorageEngine e)
+    {
+        await e.GetWindowStatsAsync(From, To);
+        while (e.RebuildNextStatsSidecar()) { }
+        var read = await e.GetWindowStatsAsync(From, To);
+        Assert.False(read.Unreadable);
+        return read.Services.Sum(static s => (long)s.SpanCount);
+    }
+
+    /// <summary>Every line the engine logs, with its level.</summary>
+    private sealed class Lines : Microsoft.Extensions.Logging.ILogger<TraceStorageEngine>
+    {
+        private readonly List<(MsLogLevel Level, string Message)> _lines = [];
+
+        public (MsLogLevel Level, string Message)[] All { get { lock (_lines) return [.. _lines]; } }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(MsLogLevel level) => true;
+
+        public void Log<TState>(MsLogLevel level, Microsoft.Extensions.Logging.EventId eventId, TState state,
+                                Exception? error, Func<TState, Exception?, string> formatter)
+        {
+            lock (_lines) _lines.Add((level, formatter(state, error)));
+        }
+    }
+}
