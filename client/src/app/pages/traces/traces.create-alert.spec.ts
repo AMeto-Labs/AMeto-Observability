@@ -9,9 +9,11 @@ import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
 
 /**
- * The Traces page's Alert button hands the rule editor the search on screen: in TraceQL mode the
- * query as typed, in Filter mode its fields spelled as TraceQL — with the mode, the span name, which
- * the bar matched as a part of a name and TraceQL compares whole, and the fields the query leaves out.
+ * The Traces page's Alert button hands the rule editor the search on screen (design canvas, «Алерты»,
+ * Alerts-from-traces): in TraceQL mode the query as typed; in Filter mode its fields spelled as
+ * TraceQL — the root's fields with the root test, so the rule counts the traces the list shows — with
+ * what the rule counts, the service and the status the editor's words name, a name made of the
+ * fields, and a minimum long enough to widen the window. A search the list refuses opens no editor.
  */
 
 class NoopResizeObserver {
@@ -24,7 +26,7 @@ class NoopResizeObserver {
 describe('the Traces page\'s Alert button', () => {
   function boot(admin: boolean) {
     const api: Partial<ApiService> = {
-      streamTraceList:  () => NEVER as any,
+      streamTraceList:  vi.fn(() => NEVER as any),
       streamTraceQuery: () => NEVER as any,
       getTraceStats:    () => NEVER as any,
       getServiceNames:  () => of([]) as any,
@@ -58,70 +60,103 @@ describe('the Traces page\'s Alert button', () => {
     expect(boot(true).el.querySelector('.btn-alert')).not.toBeNull();
   });
 
-  it('hands over the Filter mode\'s search as TraceQL, and the name it matched as a part', () => {
-    const { fixture, c, el, toEditor } = boot(true);
-    c.filterService = 'checkout';
-    c.filterName = 'pay';
-    c.filterStatus = 'Error';
-    c.filterHttpStatus = '5xx';
-    fixture.detectChanges();
-    (el.querySelector('.btn-alert') as HTMLButtonElement).click();
+  /** The editor's address for a Filter mode search: what the button adds to the query and what it counts. */
+  const filterMode = (q: string | null, more: Record<string, string | null> = {}) => ({ queryParams: {
+    from: 'traces', mode: 'filter', q, counts: 'traces', service: null, status: null, name: null, min: null, ...more,
+  } });
 
-    expect(toEditor()).toEqual([{ queryParams: {
-      from: 'traces', mode: 'filter',
-      q: '{ service = "checkout" && status = error && name = "pay" && .http.status_code >= 500 && .http.status_code < 600 }',
-      inexact: 'pay', dropped: null,
-    } }]);
+  /** Alert pressed over the given fields. */
+  function alertOver(fields: Record<string, unknown>) {
+    const page = boot(true);
+    Object.assign(page.c, fields);
+    page.fixture.detectChanges();
+    (page.el.querySelector('.btn-alert') as HTMLButtonElement).click();
+    return page;
+  }
+
+  it('hands over the root\'s fields with the root test: the rule counts the traces the list shows', () => {
+    const { toEditor } = alertOver({ filterName: 'pay', filterMinDurationMs: 200, filterHttpStatus: '5xx' });
+    expect(toEditor()).toEqual([filterMode(
+      '{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }',
+      { name: 'Traces: “pay”, ≥ 200 ms, 5xx' })]);
+  });
+
+  it('hands over the status beside the root\'s fields, for the editor to say that it is the root\'s', () => {
+    const { toEditor } = alertOver({ filterName: 'pay', filterStatus: 'Error' });
+    expect(toEditor()).toEqual([filterMode('{ nestedSetParent < 0 && status = error && name =~ ".*pay.*" }',
+      { status: 'Error', name: 'Traces: “pay”, Error' })]);
+  });
+
+  it('hands over a service without the root test, and the service for the editor to name', () => {
+    const { toEditor } = alertOver({ filterService: 'checkout', filterName: 'pay', filterStatus: 'Error', filterHttpStatus: '5xx' });
+    expect(toEditor()).toEqual([filterMode(
+      '{ service = "checkout" && status = error && name =~ ".*pay.*" && .http.status_code >= 500 && .http.status_code < 600 }',
+      { counts: 'spans', service: 'checkout', status: 'Error', name: 'Traces: “pay”, checkout, Error, 5xx' })]);
   });
 
   it('hands over a service and a name of any characters', () => {
-    const { fixture, c, el, toEditor } = boot(true);
-    c.filterService = 'a"b\'c`d';
-    c.filterName = 'pay\\';
-    c.filterStatus = 'Error';
-    fixture.detectChanges();
-    (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: '{ service = "a\\"b\'c`d" && status = error && name = "pay\\\\" }', inexact: 'pay\\', dropped: null } }]);
+    const { toEditor } = alertOver({ filterService: 'a"b\'c`d', filterName: 'pay\\', filterStatus: 'Error' });
+    expect(toEditor()).toEqual([filterMode('{ service = "a\\"b\'c`d" && status = error && name =~ `.*pay\\\\.*` }',
+      { counts: 'spans', service: 'a"b\'c`d', status: 'Error', name: 'Traces: “pay\\”, a"b\'c`d, Error' })]);
   });
 
-  // TEMPORARY, as the spelling of a duration is (traceqlFromFilters): the list applies "at most 0" and a
-  // part of a millisecond (D7), which the hand-over does not write yet. The query is wider than the
-  // search by such a bound — it is named, and the editor says so.
-  it('names a duration bound it cannot carry over yet, which the query leaves out', () => {
-    for (const [min, max, q, dropped] of [
-      [null, 0.5, '{ service = "checkout" }', 'max'],
-      [null, 0,   '{ service = "checkout" }', 'max'],
-      [0.5,  null, '{ service = "checkout" }', 'min'],
-      [200,  0.5, '{ service = "checkout" && duration >= 200ms }', 'max'],
-      [0.5,  0,   '{ service = "checkout" }', 'min,max'],
+  it('hands over a service and a name as the list reads them: spaces around them kept, a blank one none', () => {
+    let { toEditor } = alertOver({ filterService: ' checkout', filterName: 'pay ' });
+    expect(toEditor()).toEqual([filterMode('{ service = " checkout" && name =~ ".*pay .*" }',
+      { counts: 'spans', service: ' checkout', name: 'Traces: “pay ”,  checkout' })]);
+    TestBed.resetTestingModule();
+    vi.restoreAllMocks();
+    ({ toEditor } = alertOver({ filterService: '  ', filterName: '   ', filterMinDurationMs: 200 }));
+    expect(toEditor()).toEqual([filterMode('{ nestedSetParent < 0 && duration >= 200ms }', { name: 'Traces: ≥ 200 ms' })]);
+  });
+
+  it('carries every bound the list applies: a part of a millisecond and 0, and a minimum of 0 as the root test alone', () => {
+    for (const [min, max, q, name] of [
+      [null, 0.5,  '{ nestedSetParent < 0 && duration <= 0.5ms }', 'Traces: ≤ 0.5 ms'],
+      [null, 0,    '{ nestedSetParent < 0 && duration <= 0ms }', 'Traces: ≤ 0 ms'],
+      [0,    null, '{ nestedSetParent < 0 }', 'Traces: ≥ 0 ms'],
+      [0.5,  0.5,  '{ nestedSetParent < 0 && duration >= 0.5ms && duration <= 0.5ms }', 'Traces: 0.5–0.5 ms'],
+      [250,  1000, '{ nestedSetParent < 0 && duration >= 250ms && duration <= 1000ms }', 'Traces: 250–1000 ms'],
     ] as const) {
-      const { fixture, c, el, toEditor } = boot(true);
-      c.filterService = 'checkout';
-      c.filterMinDurationMs = min;
-      c.filterMaxDurationMs = max;
-      fixture.detectChanges();
-      (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-      expect({ min, max, sent: toEditor() })
-        .toEqual({ min, max, sent: [{ queryParams: { from: 'traces', mode: 'filter', q, inexact: null, dropped } }] });
+      const { toEditor } = alertOver({ filterMinDurationMs: min, filterMaxDurationMs: max });
+      expect({ min, max, sent: toEditor() }).toEqual({ min, max, sent: [filterMode(q, { name })] });
+      TestBed.resetTestingModule();
+      vi.restoreAllMocks();
+    }
+    // Beside a service, a minimum of 0 adds nothing.
+    const { toEditor } = alertOver({ filterService: 'checkout', filterMinDurationMs: 0 });
+    expect(toEditor()).toEqual([filterMode('{ service = "checkout" }', { counts: 'spans', service: 'checkout', name: 'Traces: checkout, ≥ 0 ms' })]);
+  });
+
+  it('hands over a minimum past half of the 5 minutes a new rule watches, for the editor to widen the window', () => {
+    for (const [min, sent] of [[150_000, null], [150_001, '150001'], [600_000, '600000']] as const) {
+      const { toEditor } = alertOver({ filterMinDurationMs: min });
+      expect([min, toEditor()[0]!.queryParams!['min']]).toEqual([min, sent]);
       TestBed.resetTestingModule();
       vi.restoreAllMocks();
     }
   });
 
-  it('carries whole milliseconds over, and leaves out a minimum of 0 without a word: it bounds nothing', () => {
-    for (const [min, max, q] of [
-      [0,   null, '{ service = "checkout" }'],
-      [0,   900,  '{ service = "checkout" && duration <= 900ms }'],
-      [250, 1000, '{ service = "checkout" && duration >= 250ms && duration <= 1000ms }'],
-    ] as const) {
-      const { fixture, c, el, toEditor } = boot(true);
-      c.filterService = 'checkout';
-      c.filterMinDurationMs = min;
-      c.filterMaxDurationMs = max;
-      fixture.detectChanges();
-      (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-      expect({ min, max, sent: toEditor() })
-        .toEqual({ min, max, sent: [{ queryParams: { from: 'traces', mode: 'filter', q, inexact: null, dropped: null } }] });
+  // A rule of such a search would count 0 for ever. Alert runs it as Apply does, and the page says why
+  // in its own words — the server's, for a bound it refuses (TraceListFilterBoundTests).
+  it('runs a search the list refuses, as Apply does, and opens no editor', () => {
+    for (const fields of [
+      { filterMinDurationMs: 500, filterMaxDurationMs: 200 },
+      { filterMinDurationMs: 1.0000001, filterMaxDurationMs: 1.0000002 },
+      { filterMinDurationMs: -5 },
+      { filterMaxDurationMs: 9_223_372_036_855 },
+      { filterStatus: 'Eror' },
+      { filterHttpStatus: '6xx' },
+      { filterService: 'checkout', filterHttpStatus: 'teapot' },
+    ]) {
+      const { c, toEditor } = boot(true);
+      const apply = vi.spyOn(c, 'applyFilters');
+      const list = TestBed.inject(ApiService).streamTraceList as unknown as { mock: { calls: unknown[] } };
+      const searches = list.mock.calls.length;
+      Object.assign(c, fields);
+      c.createAlert();
+      expect({ fields, sent: toEditor(), applied: apply.mock.calls.length, searched: list.mock.calls.length > searches })
+        .toEqual({ fields, sent: [], applied: 1, searched: true });
       TestBed.resetTestingModule();
       vi.restoreAllMocks();
     }
@@ -140,7 +175,7 @@ describe('the Traces page\'s Alert button', () => {
   it('hands over no search when none is set: the rule starts from every span', () => {
     const { el, toEditor } = boot(true);
     (el.querySelector('.btn-alert') as HTMLButtonElement).click();
-    expect(toEditor()).toEqual([{ queryParams: { from: 'traces', mode: 'filter', q: null, inexact: null, dropped: null } }]);
+    expect(toEditor()).toEqual([filterMode(null, { counts: 'spans' })]);
   });
 
   it('searches by a field of any characters from its menu: its quotes and backslashes escaped, not dropped', () => {
@@ -167,11 +202,21 @@ describe('the Traces page\'s Alert button', () => {
     c.filterMinDurationMs = 0;       // no limit there, and none in the entry
     c.filterMaxDurationMs = 900;
     c.applyFilters();
-    expect(recorded).toEqual(['{ service = "check\\"out" && duration <= 900ms }']);
-
-    // A bound the query does not spell: it would be wider than the search — no entry.
+    // A part of a millisecond, as the list applies it; without a service, the root test.
     c.filterMaxDurationMs = 0.5;
     c.applyFilters();
-    expect(recorded).toHaveLength(1);
+    c.filterService = '';
+    c.applyFilters();
+    expect(recorded).toEqual([
+      '{ service = "check\\"out" && duration <= 900ms }',
+      '{ service = "check\\"out" && duration <= 0.5ms }',
+      '{ nestedSetParent < 0 && duration <= 0.5ms }',
+    ]);
+
+    // A search the list refuses, as the Alert button takes none: no entry.
+    c.filterMinDurationMs = 500;
+    c.filterMaxDurationMs = 200;
+    c.applyFilters();
+    expect(recorded).toHaveLength(3);
   });
 });

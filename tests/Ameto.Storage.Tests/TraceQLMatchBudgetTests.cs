@@ -261,6 +261,44 @@ public sealed class TraceQLMatchBudgetTests
     }
 
     /// <summary>
+    /// A SPAN A CALLER OUTSIDE THE ENGINE EVALUATES ITSELF IS TIMED AGAINST THE BUDGET IT HOLDS
+    /// (<see cref="TraceQLMatchBudget.Evaluate"/>) — the MCP trace search reads each trace it meets
+    /// whole, span by span, against the budget its pages charge: the answer is the predicate's, every
+    /// match is charged, one past the limit ends the query in the budget's words, and the budget is
+    /// current for that span alone — the one current before, a page's on the same thread, is put back,
+    /// on the way out of a match that ended the query too, and charged nothing. A filter with no
+    /// pattern charges nothing.
+    /// </summary>
+    [Fact]
+    public void A_span_evaluated_against_a_budget_is_charged_to_it_alone_and_the_one_before_is_put_back()
+    {
+        var budget = new TraceQLMatchBudget(TimeSpan.FromMilliseconds(25), new TickingClock(Step));
+        var filter = TraceQLParser.Parse("""{ name =~ "GET.*" }""");
+
+        Assert.Equal(true, budget.Evaluate(filter, Span(1)));
+        Assert.Equal(false, budget.Evaluate(TraceQLParser.Parse("""{ name =~ "POST.*" }"""), Span(2)));
+        Assert.Null(TraceQLMatchBudget.Current);
+        Assert.Equal(2, budget.MatchesForTest);
+
+        var page  = new TraceQLMatchBudget(TimeSpan.FromHours(1), new TickingClock(Step));
+        var outer = TraceQLMatchBudget.Enter(page);
+        try
+        {
+            var ex = Assert.Throws<TraceQLException>(() => budget.Evaluate(filter, Span(3)));   // 30 ms, past 25
+            _out.WriteLine(ex.Message);
+            Assert.StartsWith("The regular expressions of this query ran longer than 25 ms in all, over 3 matches", ex.Message);
+            Assert.Same(page, TraceQLMatchBudget.Current);
+        }
+        finally { TraceQLMatchBudget.Leave(outer); }
+        Assert.Null(TraceQLMatchBudget.Current);
+        Assert.Equal(0, page.MatchesForTest);
+        Assert.Equal(3, budget.MatchesForTest);
+
+        Assert.Equal(true, budget.Evaluate(TraceQLParser.Parse("""{ name = "GET /orders" }"""), Span(4)));
+        Assert.Equal(3, budget.MatchesForTest);
+    }
+
+    /// <summary>
     /// THE WAIT FOR ANOTHER QUERY'S MATCH OF THE SAME PREDICATE IS NOT CHARGED. An alert rule's check and its preview
     /// share one, and match one at a time. The other match is the lock held here, for ten seconds of the budget's clock,
     /// while this query stands at it: charged, they would end a query that has matched for no time at all.

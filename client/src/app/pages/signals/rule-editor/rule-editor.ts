@@ -20,7 +20,9 @@ import {
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
-import { TRACEQL_KEYS, TRACEQL_TOKENS, nameCondition, tqlString } from '../../../shared/utils/traceql';
+import {
+  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, asTheListReads, durationCondition, tqlString, windowForMinimum,
+} from '../../../shared/utils/traceql';
 import { groupByParam, metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
@@ -160,17 +162,17 @@ export class RuleEditorComponent implements MayLeave {
   readonly isNew      = signal(true);
   readonly fromPage   = signal<FromPage | null>(null);
   /**
-   * The span name the Traces page's Filter mode matched as a PART of a name; the rule's TraceQL
-   * compares the whole name — marked under the filter, to check, while the filter has its condition.
+   * From the Traces page's Filter mode: what a rule on its search counts — the traces the list shows,
+   * by their root span, or spans — and the service and the status the search named, for the words
+   * under the filter (filterModeNote). Null from anywhere else.
    */
-  readonly inexactName = signal<string | null>(null);
-  /** From the Traces page's Filter mode: the page listed traces, the rule counts spans — said under the filter. */
-  readonly fromFilterMode = signal(false);
+  readonly tracesSearch = signal<{ counts: 'traces' | 'spans'; service: string; status: string } | null>(null);
   /**
-   * The Filter mode's fields the rule's filter leaves out: a duration bound the hand-over does not
-   * carry yet ('min', 'max'), an HTTP status that is none.
+   * The Filter mode's minimum duration, in milliseconds as the page sent it, when it is past half of
+   * the window a new rule watches, and the window it set for it — twice the minimum, up to a whole
+   * minute (windowForMinimum) — for the line under the window (windowNote).
    */
-  readonly droppedFields = signal<string[]>([]);
+  readonly traceMinimum = signal<{ ms: number; windowSeconds: number } | null>(null);
   /** A Logs table with several value columns: the ones the rule could watch. */
   readonly columns    = signal<AlertDraft['measures']>([]);
   readonly propNames  = signal<string[]>([]);
@@ -253,32 +255,38 @@ export class RuleEditorComponent implements MayLeave {
   /** The preview on screen was read with a condition that fires above the threshold. */
   readonly previewFiresAbove = computed(() => this.previewComparator() === 'GreaterThan' || this.previewComparator() === 'GreaterOrEqual');
   /**
-   * The name the Filter mode matched as a part, and the condition it went over as — while the filter
-   * still has that condition: one fixed or removed needs no mark.
+   * What a rule made from the Traces page's Filter mode counts, against what the page listed — the
+   * words of the design canvas («Алерты», Alerts-from-traces), as one sentence or two. A search of the
+   * root's fields: the rule counts traces, by their root — and a status, which it reads off the root
+   * alone, is the one place where its count and the list differ. A service: the spans of that
+   * service. Only a status, or nothing: spans. A note on the root holds while the filter still has
+   * the root condition, and one on the service while it still has that service: a filter edited
+   * away from them counts spans, and says so in the last words. Null from anywhere else.
    */
-  readonly inexactNote = computed(() => {
-    const name = this.inexactName();
-    if (!name) return null;
-    const condition = nameCondition(name);
-    return this.draft().filter.includes(condition) ? { name, condition } : null;
+  readonly filterModeNote = computed(() => {
+    const search = this.tracesSearch();
+    if (!search) return null;
+    const filter = this.draft().filter;
+    if (search.counts === 'traces' && filter.includes(ROOT_CONDITION)) {
+      const status = search.status.toLowerCase();
+      if (status === 'error') return `${COUNTS_TRACES} ${ERROR_BESIDE}`;
+      if (status === 'ok' || status === 'unset') return `${COUNTS_TRACES} ${okBeside(status === 'ok' ? 'OK' : 'Unset')}`;
+      return COUNTS_TRACES;
+    }
+    if (search.service && filter.includes(`service = ${tqlString(search.service)}`)) return countsServiceSpans(search.service);
+    return COUNTS_SPANS;
   });
 
   /**
-   * What of the Traces filter this filter leaves out, and why, as one sentence: a duration bound the
-   * hand-over does not carry yet — a part of a millisecond, "at most 0" — whose words are TEMPORARY,
-   * as that patch is (traceqlFromFilters): the alerts' hand-over carries any bound; an HTTP status off
-   * the page's address that is neither a code nor a class. Null when nothing was left out.
+   * The line under the window for a long minimum duration of the Traces page's Filter mode: the window
+   * it set, and why — while the window and the bound are the ones the search set. Null otherwise.
    */
-  readonly droppedNote = computed(() => {
-    const fields = this.droppedFields();
-    const bounds = fields.filter(f => f === 'min' || f === 'max').map(f => f === 'min' ? 'minimum' : 'maximum');
-    const why: string[] = [];
-    if (bounds.length) why.push(`${bounds.join(' and ')} duration${bounds.length > 1 ? 's are' : ' is'} not carried over to `
-      + 'a rule yet (only a whole number of milliseconds above 0 is)');
-    if (fields.includes('http')) why.push('HTTP status is neither a code (500) nor a class (5xx)');
-    if (!why.length) return null;
-    return `The Traces filter's ${why.join(', and its ')}, so this filter leaves ${fields.length > 1 ? 'them' : 'it'} out: `
-      + 'the rule reads more than the page searched for.';
+  readonly windowNote = computed(() => {
+    const min = this.traceMinimum();
+    const d = this.draft();
+    if (!min || d.windowSeconds !== min.windowSeconds || !d.filter.includes(durationCondition('>=', min.ms))) return null;
+    const shown = min.ms % 1000 === 0 ? this.fmtSpan(min.ms / 1000) : `${String(min.ms)} ms`;
+    return `Twice the Traces filter's minimum duration, ${shown}: a span counts only once it has ended, and one longer than the window never does.`;
   });
 
   /**
@@ -557,20 +565,26 @@ export class RuleEditorComponent implements MayLeave {
 
   /**
    * The Traces page's search: its TraceQL as typed — the server's parser reads it here as it does
-   * there — counted until another measure is chosen. From the Filter mode, the editor says that the
-   * page listed traces and the rule counts spans, marks a name the page matched as a part, and names
-   * a bound the query leaves out.
+   * there — counted until another measure is chosen. From the Filter mode: what the rule counts, the
+   * service and the status, for the words under the filter; the name made of the search's fields;
+   * and a long minimum duration, which sets the window to twice it.
    */
   private fromTraces(qp: { get(name: string): string | null }): void {
     this.fromPage.set('Traces');
-    this.fromFilterMode.set(qp.get('mode') === 'filter');
-    this.inexactName.set(qp.get('inexact')?.trim() || null);
-    this.droppedFields.set((qp.get('dropped') ?? '').split(',').map(f => f.trim())
-      .filter(f => f === 'min' || f === 'max' || f === 'http'));
+    const filterMode = qp.get('mode') === 'filter';
+    this.tracesSearch.set(filterMode ? {
+      counts: qp.get('counts') === 'traces' ? 'traces' : 'spans',
+      // The service as the rule's query holds it, spaces around it too: the words name what it counts.
+      service: asTheListReads(qp.get('service') ?? ''), status: qp.get('status')?.trim() ?? '',
+    } : null);
+    const min = filterMode ? Number(qp.get('min') || NaN) : NaN;
+    const windowSeconds = Number.isFinite(min) ? windowForMinimum(min) : null;
+    this.traceMinimum.set(windowSeconds != null ? { ms: min, windowSeconds } : null);
     const filter = (qp.get('q') ?? '').trim();
     this.patch({
       source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,
-      name: nameFor(filter, null, [], 'all spans'),
+      name: (filterMode && qp.get('name')?.trim()) || nameFor(filter, null, [], 'all spans'),
+      ...(windowSeconds != null ? { windowSeconds } : {}),
     });
     this.ready();
   }
@@ -846,6 +860,18 @@ export class RuleEditorComponent implements MayLeave {
     return p.value == null || p.wouldFire ? c : OPPOSITE[c];
   }
 }
+
+// The words under the filter of a rule made from the Traces page's Filter mode (filterModeNote), as
+// the design canvas has them («Алерты», Alerts-from-traces).
+const COUNTS_TRACES = 'This rule counts traces, as the Traces page lists them: it reads each trace\'s root span.';
+const ERROR_BESIDE = 'The page also lists a trace in which another span failed and the root did not; this rule does not count it.';
+const okBeside = (status: string) =>
+  `The page leaves out a trace in which another span failed and the root is ${status}; this rule counts it.`;
+const countsServiceSpans = (service: string) =>
+  'The Traces page lists traces: by their root span\'s name, duration and HTTP code, and by a service or an error on any of '
+  + `their spans. This rule counts the spans of “${service}” that meet every condition themselves.`;
+const COUNTS_SPANS = 'The Traces page\'s filter lists traces — by their root span\'s name, duration and HTTP code, and by a service '
+  + 'or an error on any of their spans. This rule counts spans, each of which meets every condition on its own.';
 
 /** The 400 of a validate call or a save — the parser's message and the part of the rule it is about. */
 function ruleError(e: unknown): AlertRuleError | null {

@@ -33,7 +33,7 @@ internal static partial class ServiceGraphSidecar
 
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096);
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != GraphMagic) return false;

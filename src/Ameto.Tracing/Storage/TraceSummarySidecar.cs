@@ -285,7 +285,7 @@ internal static partial class TraceSummarySidecar
 
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 16384, FileOptions.SequentialScan);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 16384, FileOptions.SequentialScan);
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != Magic) return null;
@@ -373,7 +373,7 @@ internal static partial class TraceSummarySidecar
 
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
             using var br = new BinaryReader(fs);
 
             if (br.ReadUInt32() != Magic) return false;

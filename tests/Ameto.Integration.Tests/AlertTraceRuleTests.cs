@@ -3452,6 +3452,39 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(MetricAggregation.Quantile, _metrics.LastRequest!.Aggregation);
     }
 
+    /// <summary>
+    /// A span is counted by its start, and an exporter sends it once it has ended: a span longer than a rule's window
+    /// is never counted live, since when it arrives its start is behind the window of every check from then on. The
+    /// history replays a window that held its start, and counts it — the rule would have fired, and it never does. A
+    /// rule made from a Traces search with a long minimum duration therefore watches twice that minimum (А-В).
+    /// </summary>
+    [Fact]
+    public async Task A_span_longer_than_the_window_is_never_counted_live_and_a_window_twice_as_long_counts_it()
+    {
+        // Ten minutes long, ended half a minute before the check: it has just arrived.
+        Spans(1, durationMs: 600_000, agoMs: 630_000);
+        var start = _now - TimeSpan.FromMilliseconds(630_000 + 1);   // the first span's id is 1
+        const string Long = "{ duration >= 600000ms }";
+        var five   = TraceRule("five",   Long, AlertMeasureKind.Count, 1, window: TimeSpan.FromMinutes(5));
+        var twenty = TraceRule("twenty", Long, AlertMeasureKind.Count, 1, window: TimeSpan.FromMinutes(20));
+
+        Assert.Equal(0, await ValueAsync(five));
+        Assert.Equal(1, await ValueAsync(twenty));
+        // A later check's window starts later still.
+        using (var slot = new AlertSearchSlot(null))
+            Assert.Equal(0, ValueOf(five, await _evaluator.ReadAsync(five, _now + TimeSpan.FromMinutes(1) - five.Window,
+                _now + TimeSpan.FromMinutes(1), slot, CancellationToken.None, preview: true)));
+        // The history's point four minutes after the span started: its window held the start.
+        var past = start + TimeSpan.FromMinutes(4);
+        using (var slot = new AlertSearchSlot(null))
+            Assert.Equal(1, ValueOf(five, await _evaluator.ReadAsync(five, past - five.Window, past, slot, CancellationToken.None,
+                preview: true, readAt: _now)));
+
+        await Check();
+        Assert.Equal("twenty", Assert.Single(_sent).Rule.Id);
+        Assert.Equal(AlertState.Ok, State("five").State);
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────────
 
     private Task Check() => _evaluator.EvaluateOnceAsync(_now);
@@ -3729,11 +3762,11 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
 
     private AlertRule TraceRule(
         string id, string? filter, AlertMeasureKind kind, double threshold, string[]? groupBy = null, bool perGroup = false,
-        AlertComparator cmp = AlertComparator.GreaterOrEqual) => Save(new AlertRule
+        AlertComparator cmp = AlertComparator.GreaterOrEqual, TimeSpan? window = null) => Save(new AlertRule
     {
         Id = id, Name = id, Source = AlertSource.Trace, Filter = filter, Measure = new AlertMeasure { Kind = kind },
         GroupBy = groupBy, PerGroup = perGroup, Comparator = cmp, Threshold = threshold,
-        Window = TimeSpan.FromMinutes(10), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
+        Window = window ?? TimeSpan.FromMinutes(10), For = TimeSpan.Zero, Cooldown = TimeSpan.Zero,
     });
 
     private AlertRule LegacyRule(string id, string? service, TraceMetricKind metric, double threshold) => Save(new AlertRule

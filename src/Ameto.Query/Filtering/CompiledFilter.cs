@@ -519,6 +519,9 @@ public sealed class CompiledFilter : IPreparedFilter
     /// their array subscripts removed — and must lie within the depth the index was flattened
     /// to (<see cref="TryFlattenedKey"/>).</para>
     ///
+    /// <para>A user path that may reach a list through a key of digits gets none
+    /// (<see cref="MayReachAListByAKey"/>): no one bucket holds what it reads.</para>
+    ///
     /// <para>Returning false means "emit no hint": the segment gets scanned, which is
     /// slower and correct. Emitting a key the index does not have is neither.</para>
     /// </summary>
@@ -531,8 +534,43 @@ public sealed class CompiledFilter : IPreparedFilter
             return key is not null;
         }
 
+        if (MayReachAListByAKey(property))
+        {
+            indexKey = string.Empty;
+            return false;
+        }
+
         return TryFlattenedKey(property, indexDepth, out indexKey);
     }
+
+    /// <summary>
+    /// True when a segment after the first is a key, not a subscript, that reads as a position
+    /// (<see cref="PropertyPath.TryReadPosition"/>): <c>P.0</c>, <c>P['0']</c>, <c>Q.Items.0.Name</c>. The
+    /// evaluator reads such a segment as a key on a map and as a position on a list, and the
+    /// builder files the two apart: a map's value under <c>P.0</c>, a list's elements under the
+    /// list's own name, <c>P</c>. Asked through <c>P.0</c>, a group whose maps made that bucket
+    /// known answered that no row holds a value its list holds. So such a path gets no hint, and
+    /// the group is read.
+    ///
+    /// <para>A subscript (<c>[0]</c>, <c>[%]</c>) reaches only a list and is stripped to the list's
+    /// bucket (<see cref="TryFlattenedKey"/>); the first segment is a key of the event's own map.
+    /// The trigram index holds text under no bucket, so a substring hint is not asked this.</para>
+    /// </summary>
+    internal static bool MayReachAListByAKey(string property)
+    {
+        var path  = property.AsSpan();
+        int first = path.IndexOf(PropertyPath.Separator);
+        if (first < 0) return false;
+
+        var rest = path[(first + 1)..];
+        foreach (var range in rest.Split(PropertyPath.Separator))
+        {
+            var segment = rest[range];
+            if (!PropertyPath.IsIndexSegment(segment) && PropertyPath.TryReadPosition(segment, out _)) return true;
+        }
+        return false;
+    }
+
 
     /// <summary>
     /// Same mapping for the bloom gate, which is keyless: what matters is whether the

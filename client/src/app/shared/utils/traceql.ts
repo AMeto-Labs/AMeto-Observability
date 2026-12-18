@@ -45,86 +45,184 @@ export function tqlString(value: string): string {
 
 const ESCAPES: Readonly<Record<string, string>> = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
 
-/** A span name as a TraceQL condition — <code>name = "…"</code>. */
-export function nameCondition(name: string): string {
-  return `name = ${tqlString(name)}`;
-}
-
-/** The Traces page's Filter mode, field by field, as its bar holds them. */
-export interface TraceFilterFields {
-  service: string;
-  /** Matched by the bar as a part of the span's name, in any case. */
-  name: string;
-  /** 'Ok' or 'Error'; '' for any. */
-  status: string;
-  /**
-   * As the bar holds them, in milliseconds, both ends included. The search applies any bound it is
-   * sent — 0 and a part of a millisecond as well — and refuses a negative one (D7).
-   */
-  minMs: number | null;
-  maxMs: number | null;
-  /** A code ('500') or a class ('5xx'); '' for any. */
-  http: string;
-}
-
-/** A Filter mode search spelled as TraceQL, and what of it TraceQL cannot say exactly. */
-export interface TraceQLFromFilters {
-  query: string;
-  /**
-   * The bar's name, which it matches as a PART of a span's name; TraceQL compares the whole name —
-   * both in any case. The editor marks it to check. Null when the bar had none.
-   */
-  inexactName: string | null;
-  /**
-   * The fields the search had that the query leaves out, so that it is wider than the search by
-   * them: a duration bound this spelling does not carry yet — <code>'min'</code>,
-   * <code>'max'</code>; see traceqlFromFilters — and an HTTP status off the page's address that is
-   * neither a code nor a class, <code>'http'</code>.
-   */
-  dropped: ('min' | 'max' | 'http')[];
+/**
+ * A text as a TraceQL string that a pattern reads as written: in backticks, where a backslash stands
+ * for itself — `\.` is a dot — unless the text holds a backtick, or a carriage return, which a
+ * backtick string drops; in double quotes otherwise, escaped as {@link tqlString} escapes them.
+ */
+export function tqlPatternString(pattern: string): string {
+  return pattern.includes('\\') && !/[`\r]/.test(pattern) ? `\`${pattern}\`` : tqlString(pattern);
 }
 
 /**
- * The Filter mode's fields as TraceQL, in the bar's order: the service and the status as they are,
- * the durations inclusive, an HTTP class as the range of codes it stands for, the name as
- * <code>name = "…"</code> — returned in <code>inexactName</code>. '' when no field is set.
+ * The span name the Filter mode matches — a part of the name, in any case — as a TraceQL condition
+ * that asks the same: an anchored, case-blind pattern (`=~`) of anything, the text with every sign a
+ * pattern reads escaped, and anything. `name =~ ".*pay.*"`, `name =~ \`.*pay\.v2.*\``.
+ */
+export function nameCondition(name: string): string {
+  return `name =~ ${tqlPatternString(`.*${name.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}.*`)}`;
+}
+
+/** A duration bound as a TraceQL condition: the number of milliseconds as the page sends it to the list. */
+export function durationCondition(op: '>=' | '<=', ms: number): string {
+  return `duration ${op} ${String(ms)}ms`;
+}
+
+/** The condition that asks for a trace's root span: what makes a count of spans a count of traces. */
+export const ROOT_CONDITION = 'nestedSetParent < 0';
+
+/**
+ * The Traces page's Filter mode, field by field, as its bar holds them. The list reads a service and a
+ * name as they are sent, spaces around them too, and a blank one as none ({@link asTheListReads}).
+ */
+export interface TraceFilterFields {
+  /** Any of the trace's spans has it. */
+  service: string;
+  /** Matched by the bar as a part of the root span's name, in any case. */
+  name: string;
+  /** 'Ok' or 'Error' — 'Unset' too, off the page's address; '' for any. */
+  status: string;
+  /**
+   * The root span's duration, as the bar holds the bounds, in milliseconds, both ends included: the
+   * list applies any bound it is sent — 0 and a part of a millisecond as well — and refuses a negative
+   * one (D7). NaN for a field holding text that is no number.
+   */
+  minMs: number | null;
+  maxMs: number | null;
+  /** The root span's: a code ('500') or a class ('5xx'); '' for any. */
+  http: string;
+}
+
+/**
+ * A service or a name as the list reads it: none when blank, else the text as it is, spaces around it
+ * included — the server trims neither (`NullIfEmpty`), so `pay ` lists the roots whose name holds
+ * "pay " and not `GET /pay`. A status and an HTTP status it does trim.
+ */
+export function asTheListReads(text: string): string {
+  return text.trim() ? text : '';
+}
+
+/** A Filter mode search spelled as TraceQL, and what the rule made of it counts. */
+export interface TraceQLFromFilters {
+  query: string;
+  /**
+   * 'traces': the query asks for each trace's root span, and a rule on it counts the traces the list
+   * shows (but for a status, which it reads off the root). 'spans': it does not — a service, a status
+   * alone, or nothing — and a rule counts spans, each of which meets every condition on its own.
+   */
+  counts: 'traces' | 'spans';
+}
+
+/**
+ * The Filter mode's fields as TraceQL. The list shows TRACES: by their root span's name, duration and
+ * HTTP code, and by a service or an error on any of their spans. A query matches SPANS, each of which
+ * meets every condition on its own. So the root's fields go over with the root test first
+ * ({@link ROOT_CONDITION}), and the query matches one span a trace, its root — but not beside a
+ * service: a service deep in the traces has no root span, and a rule on such a query would count 0
+ * for ever. A minimum of 0 bounds nothing, and adds the root test alone: the list leaves out a trace
+ * whose root it has not read, at any bound. Then, in the bar's order, the service and the status as
+ * they are, the name as the list matches it ({@link nameCondition}), the durations inclusive, as
+ * the page sends them ({@link durationCondition}), and an HTTP class as the range of codes it stands
+ * for. '' when no field is set.
  *
- * <p>A duration bound goes over as a whole number of milliseconds above 0, and a minimum of 0 is
- * left out: it bounds nothing. TEMPORARY, until the alerts' hand-over spells a duration of any
- * kind: the search applies "at most 0" and a part of a millisecond as well (D7), and refuses a
- * negative bound, and this spelling writes none of them — each is left out of the query, which is
- * then wider than the search, and named in <code>dropped</code>, for the editor to say so.</p>
- *
- * <p>Each field in TraceQL's words — not the page's set. The page lists TRACES: by their root
- * span's name, duration and HTTP code, and by a service or an error on any of their spans. The
- * query matches SPANS, each of which meets every condition on its own; the editor says so.</p>
+ * <p>Asked only of a search the list takes ({@link listRefuses}): an HTTP status that is neither a
+ * code nor a class goes over as nothing.</p>
  */
 export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   const parts: string[] = [];
-  const dropped: TraceQLFromFilters['dropped'] = [];
-  let inexactName: string | null = null;
+  const service = asTheListReads(f.service), name = asTheListReads(f.name), http = f.http.trim();
+  const counts = !service && (!!name || f.minMs != null || f.maxMs != null || !!http) ? 'traces' : 'spans';
 
-  const service = f.service.trim();
+  if (counts === 'traces') parts.push(ROOT_CONDITION);
   if (service) parts.push(`service = ${tqlString(service)}`);
   if (f.status) parts.push(`status = ${f.status.toLowerCase()}`);
-  const name = f.name.trim();
-  if (name) {
-    parts.push(nameCondition(name));
-    inexactName = name;
-  }
-  // A bound as a condition, or left out — and named but for a minimum of 0 (TEMPORARY, see above).
-  const bound = (ms: number | null, end: 'min' | 'max', op: '>=' | '<=') => {
-    if (ms == null || (end === 'min' && ms === 0)) return;
-    if (Number.isInteger(ms) && ms > 0) parts.push(`duration ${op} ${ms}ms`);
-    else dropped.push(end);
-  };
-  bound(f.minMs, 'min', '>=');
-  bound(f.maxMs, 'max', '<=');
-  const http = f.http.trim();
+  if (name) parts.push(nameCondition(name));
+  if (f.minMs != null && f.minMs !== 0) parts.push(durationCondition('>=', f.minMs));
+  if (f.maxMs != null) parts.push(durationCondition('<=', f.maxMs));
   const cls = /^([1-5])xx$/i.exec(http);
   if (cls) parts.push(`.http.status_code >= ${cls[1]}00 && .http.status_code < ${+cls[1] + 1}00`);
   else if (/^\d+$/.test(http)) parts.push(`.http.status_code = ${http}`);
-  else if (http) dropped.push('http');
 
-  return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', inexactName, dropped };
+  return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', counts };
+}
+
+/** The longest a span can last, `long.MaxValue` nanoseconds. */
+const LONGEST_SPAN_NS = 9_223_372_036_854_775_807n;
+
+/**
+ * A duration bound as the list reads it — the text the page sends, `String(ms)` — in whole
+ * nanoseconds, rounded as the server rounds (`DurationBound`): the least at or above the value, for a
+ * minimum, and the greatest at or below it, for a maximum. 'negative' and 'too-large' — past the
+ * longest a span can last — for a bound the list refuses; null for no number.
+ */
+export function boundNanos(ms: number): { atLeast: bigint; atMost: bigint } | 'negative' | 'too-large' | null {
+  if (!Number.isFinite(ms)) return null;
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(ms));
+  if (!m) return null;
+  const [, sign, whole, part = '', exponent = '0'] = m;
+  const digits = (whole + part).replace(/^0+/, '');
+  if (!digits) return { atLeast: 0n, atMost: 0n };   // 0 and -0, either way
+  if (sign) return 'negative';
+  const k = Number(exponent) - part.length + 6;      // the digits × 10^k nanoseconds
+  const n = BigInt(digits);
+  const atMost = k >= 0 ? n * 10n ** BigInt(k) : n / 10n ** BigInt(-k);
+  const inPart = k < 0 && n % 10n ** BigInt(-k) !== 0n;
+  if (atMost > LONGEST_SPAN_NS || (inPart && atMost === LONGEST_SPAN_NS)) return 'too-large';
+  return { atLeast: inPart ? atMost + 1n : atMost, atMost };
+}
+
+/**
+ * The search the list refuses (D7), with the words it says why in: a bound that is no number,
+ * negative, past the longest a span can last, or a minimum above the maximum as the list rounds them
+ * — a part of a nanosecond, so two bounds inside one are refused too; a status none of the three it
+ * reads; an HTTP status neither a class, 1xx to 5xx, nor a code from 100 to 599. Neither goes into a
+ * rule, which would count 0 for ever, nor into the history, where it would replay as an empty list.
+ */
+export function listRefuses(f: TraceFilterFields): boolean {
+  const status = f.status.trim(), http = f.http.trim();
+  if (status && !/^(unset|ok|error)$/i.test(status)) return true;
+  if (http && !/^[1-5](xx|\d\d)$/i.test(http)) return true;
+  const min = f.minMs == null ? undefined : boundNanos(f.minMs);
+  const max = f.maxMs == null ? undefined : boundNanos(f.maxMs);
+  if (min === null || min === 'negative' || min === 'too-large' || max === null || max === 'negative' || max === 'too-large') return true;
+  return min !== undefined && max !== undefined && min.atLeast > max.atMost;
+}
+
+/**
+ * A rule's name from the search, as the bar shows its fields, in its order: `Traces: “pay”, checkout,
+ * Error, ≥ 200 ms, 5xx` — the name in quotes, a duration as typed. It is the notification's title.
+ * '' when no field is set.
+ */
+export function ruleNameFromFilters(f: TraceFilterFields): string {
+  const parts: string[] = [];
+  const name = asTheListReads(f.name), service = asTheListReads(f.service), http = f.http.trim();
+  if (name) parts.push(`“${name}”`);
+  if (service) parts.push(service);
+  if (f.status) parts.push(STATUS_SHOWN[f.status.toLowerCase()] ?? f.status);
+  const { minMs: min, maxMs: max } = f;
+  if (min != null && max != null) parts.push(`${min}–${max} ms`);
+  else if (min != null) parts.push(`≥ ${min} ms`);
+  else if (max != null) parts.push(`≤ ${max} ms`);
+  if (http) parts.push(http);
+  return parts.length ? `Traces: ${parts.join(', ')}` : '';
+}
+
+const STATUS_SHOWN: Readonly<Record<string, string>> = { error: 'Error', ok: 'OK', unset: 'Unset' };
+
+/** The window a new rule watches, 5 minutes, in seconds. */
+const DEFAULT_WINDOW_SECONDS = 300;
+
+/** The longest window a rule's seconds can hold (an int on the server), in whole minutes. */
+const LONGEST_WINDOW_SECONDS = Math.floor(2_147_483_647 / 60) * 60;
+
+/**
+ * The window for a minimum duration, in seconds: twice the minimum, up to the next whole minute, once
+ * that is longer than the 5 minutes a new rule watches; null below, and past the longest window a rule
+ * can have. A span is counted by its start and arrives once it has ended, so a span longer than the
+ * window is never counted live (А-В).
+ */
+export function windowForMinimum(minMs: number | null): number | null {
+  if (minMs == null || !(minMs * 2 > DEFAULT_WINDOW_SECONDS * 1000)) return null;
+  const seconds = Math.ceil(minMs * 2 / 60_000) * 60;
+  return seconds <= LONGEST_WINDOW_SECONDS ? seconds : null;
 }

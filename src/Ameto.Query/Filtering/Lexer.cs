@@ -25,6 +25,9 @@ internal enum TokenKind
     // Punctuation
     LParen, RParen, LBracket, RBracket, Comma, Dot,
 
+    /// <summary>The <c>%</c> of <c>[%]</c>, any element of a list; a <c>%</c> anywhere else is no token.</summary>
+    AnyElement,
+
     // Special
     Eof
 }
@@ -57,7 +60,7 @@ internal readonly struct Token
 ///               toHexString, bucket, offsetIn, arrived,
 ///               ci_endsWith, true, false, null
 ///   - Comparison operators: =, !=, &lt;, &lt;=, &gt;, &gt;=
-///   - Brackets, parens, comma
+///   - Brackets, parens, comma, and the % of [%]
 /// </summary>
 internal sealed class Lexer
 {
@@ -85,6 +88,10 @@ internal sealed class Lexer
             if (c == ')' )      { tokens.Add(Punct(TokenKind.RParen));  continue; }
             if (c == '[' )      { tokens.Add(Punct(TokenKind.LBracket)); continue; }
             if (c == ']' )      { tokens.Add(Punct(TokenKind.RBracket)); continue; }
+            // [%], any element. Only there: elsewhere a % is punctuation around words, skipped below, and so is it in
+            // what is read as free text after all.
+            if (c == '%' && Peek(1) == ']' && tokens.Count > 0 && tokens[^1].Kind == TokenKind.LBracket && tokens[^1].Pos == _pos - 1)
+                                { tokens.Add(Punct(TokenKind.AnyElement)); continue; }
             if (c == ',' )      { tokens.Add(Punct(TokenKind.Comma));   continue; }
             if (c == '.' && (_pos + 1 >= _src.Length || !char.IsDigit(_src[_pos+1])))
                                 { tokens.Add(Punct(TokenKind.Dot));     continue; }

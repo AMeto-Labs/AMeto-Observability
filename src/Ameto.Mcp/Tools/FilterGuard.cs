@@ -759,7 +759,11 @@ internal static class FilterGuard
         foreach (var range in encoded.AsSpan().Split(PropertyPath.Separator))
         {
             ReadOnlySpan<char> segment = encoded.AsSpan(range);
-            if (PropertyPath.IsIndexSegment(segment))
+            if (PropertyPath.IsAnyElement(segment))
+            {
+                sb.Append("[%]");   // judged as a position is: RulePath leaves both out
+            }
+            else if (PropertyPath.IsIndexSegment(segment))
             {
                 ReadOnlySpan<char> index = PropertyPath.SegmentValue(segment);
                 if (index.IsEmpty || index.ContainsAnyExceptInRange('0', '9'))

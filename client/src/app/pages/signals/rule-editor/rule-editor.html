@@ -174,19 +174,8 @@
             } @else if (check().state === 'ok') {
               <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
             }
-            @if (fromFilterMode()) {
-              <p class="field-msg note filter-mode" role="note"><lucide-icon name="info" [size]="12" />
-                <span>The Traces page's filter lists traces — by their root span's name, duration and HTTP code, and by a service or
-                  an error on any of their spans. This rule counts spans, each of which meets every condition on its own.</span></p>
-            }
-            @if (droppedNote(); as note) {
-              <p class="field-msg warn dropped" role="note"><lucide-icon name="triangle-alert" [size]="12" />
-                <span>{{ note }}</span></p>
-            }
-            @if (inexactNote(); as x) {
-              <p class="field-msg warn inexact" role="note"><lucide-icon name="triangle-alert" [size]="12" />
-                <span>The Traces filter matched span names <b>containing</b> “{{ x.name }}”; TraceQL compares the whole name, in any
-                  case — check <code>{{ x.condition }}</code>.</span></p>
+            @if (filterModeNote(); as note) {
+              <p class="field-msg note filter-mode" role="note"><lucide-icon name="info" [size]="12" /> <span>{{ note }}</span></p>
             }
           </div>
         }
@@ -332,6 +321,9 @@
             @for (s of durationsFor(draft().forSeconds, true); track s) { <option [ngValue]="s">{{ s ? fmtDuration(s) : 'at once' }}</option> }
           </select>
         </div>
+        @if (windowNote(); as note) {
+          <p class="field-msg note window-note" role="note"><lucide-icon name="info" [size]="12" /> <span>{{ note }}</span></p>
+        }
         @if (isLog() && draft().noData) { <p class="hint">The dead-man's switch decides the condition: <code>count &lt; 1</code>.</p> }
         <div class="cond-row">
           <label class="mini">Cooldown

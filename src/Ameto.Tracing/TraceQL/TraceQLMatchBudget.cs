@@ -23,16 +23,19 @@ namespace Ameto.Tracing.TraceQL;
 /// (<c>TraceQLExecutor.AggregateAsync</c>, the overload that takes one), so the two match for 5 s
 /// together, not for 5 s each. The rule's own budget, 10 s for reading and
 /// matching together, bounds them from outside as well. A caller outside the engine that pages one
-/// query — such as the MCP trace search — can hand every page the same budget the same way
-/// (<c>TraceQLExecutor.ExecuteAsync</c>, the overload in nanoseconds that takes one).</para>
+/// query — such as the MCP trace search — hands every page the same budget the same way
+/// (<c>TraceQLExecutor.ExecuteAsync</c>, the overload in nanoseconds that takes one), and the spans it
+/// evaluates itself — the search reads each trace it meets whole — it evaluates through
+/// <see cref="Evaluate"/>, against the same budget.</para>
 ///
-/// <para><b>Public for that hand-over alone</b>: a caller outside the engine can make one and hand it
-/// on; how it is charged, and the clock it reads, are the engine's.</para>
+/// <para><b>Public for that hand-over and for <see cref="Evaluate"/> alone</b>: a caller outside the
+/// engine can make one, hand it on and evaluate a span against it; how it is charged, and the clock it
+/// reads, are the engine's.</para>
 ///
-/// <para><b>How a match finds it.</b> The evaluator makes it <see cref="Current"/> for one span's
-/// evaluation — synchronous, so a thread-static is that span's and no other's — and
-/// <see cref="RegexPredicate"/> times each match against it. A predicate evaluated with no evaluator
-/// around it is bounded by its own clock alone.</para>
+/// <para><b>How a match finds it.</b> The evaluator — or <see cref="Evaluate"/> — makes it
+/// <see cref="Current"/> for one span's evaluation — synchronous, so a thread-static is that span's and
+/// no other's — and <see cref="RegexPredicate"/> times each match against it. A predicate evaluated with
+/// neither around it is bounded by its own clock alone.</para>
 ///
 /// <para><b>Not for two threads at once</b>: one query's matches run one after another, page after
 /// page, as its evaluators do.</para>
@@ -91,6 +94,23 @@ public sealed class TraceQLMatchBudget
 
     /// <summary>Puts back what <see cref="Enter"/> replaced.</summary>
     internal static void Leave(TraceQLMatchBudget? outer) => t_current = outer;
+
+    /// <summary>
+    /// <see cref="SpanPredicate.Evaluate"/>'s three-valued answer for <paramref name="span"/>, every
+    /// match made while answering it timed against this budget — as a page's evaluator times its
+    /// spans' — for a caller outside the engine that evaluates spans of a query itself. This budget is
+    /// current for the span alone: the one current before is put back, on the way out of a match that
+    /// ended the query too.
+    /// </summary>
+    /// <exception cref="TraceQLException">A regular expression ran past its clock on one of the span's
+    /// values, or this budget's matches ran past its limit, all together.</exception>
+    public bool? Evaluate(SpanPredicate predicate, SpanRecord span)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        var outer = Enter(this);
+        try     { return predicate.Evaluate(span); }
+        finally { Leave(outer); }
+    }
 
     /// <summary>The clock's reading as a match begins: what <see cref="Charge"/> takes the match's time from.</summary>
     internal long Started() => _clock.GetTimestamp();
