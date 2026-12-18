@@ -36,6 +36,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal((long)(384 * MB * 0.25), b.ManagedBuildBytes);   //  96 MB
         Assert.Equal((long)(512 * MB * 0.25), b.NativeTierBytes);     // 128 MB
         Assert.Equal((long)(384 * MB * 0.12), b.IndexCacheBytes);     //  46 MB
+        Assert.Equal((long)(384 * MB * 0.12), b.RegexCacheBytes);     //  46 MB: one pattern grown to its cap, beside the ordinary ones
         Assert.True(b.IsConstrained);
 
         // The index cache's NATIVE share (bloom bits) is the second budget taken of the
@@ -195,6 +196,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.MetricHotTierCapBytes,    b.MetricHotTierBytes);
         Assert.Equal(MemoryBudgets.TraceHotTierCapBytes,     b.TraceHotTierBytes);
         Assert.Equal(MemoryBudgets.TraceMergeCapBytes,       b.TraceMergeBytes);
+        Assert.Equal(MemoryBudgets.RegexCacheCapBytes,       b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
 
         // And the margin, so the next cut can see how much room it is spending: the largest cap
@@ -202,7 +204,8 @@ public sealed class MemoryBudgetTests
         double bar = MemoryBudgets.ManagedBuildCapBytes / (double)(hostGb * GB);
         foreach (double f in (double[])[MemoryBudgets.ManagedBuildFraction, MemoryBudgets.IndexCacheFraction,
                                         MemoryBudgets.IngestBufferFraction, MemoryBudgets.MetricHotTierFraction,
-                                        MemoryBudgets.TraceHotTierFraction, MemoryBudgets.TraceMergeFraction])
+                                        MemoryBudgets.TraceHotTierFraction, MemoryBudgets.TraceMergeFraction,
+                                        MemoryBudgets.RegexCacheFraction])
             Assert.True(f > bar, $"a fraction of {f:P0} is below {bar:P1}, so a {hostGb} GB host no longer takes the caps");
     }
 
@@ -215,6 +218,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,   b.NativeTierBytes);
         Assert.Equal(MemoryBudgets.IndexCacheCapBytes,   b.IndexCacheBytes);
         Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
+        Assert.Equal(MemoryBudgets.RegexCacheCapBytes,   b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
     }
 
@@ -266,7 +270,8 @@ public sealed class MemoryBudgetTests
                     || b.IndexCacheBytes    < MemoryBudgets.IndexCacheCapBytes
                     || b.MetricHotTierBytes < MemoryBudgets.MetricHotTierCapBytes
                     || b.TraceHotTierBytes  < MemoryBudgets.TraceHotTierCapBytes
-                    || b.TraceMergeBytes    < MemoryBudgets.TraceMergeCapBytes;
+                    || b.TraceMergeBytes    < MemoryBudgets.TraceMergeCapBytes
+                    || b.RegexCacheBytes    < MemoryBudgets.RegexCacheCapBytes;
 
             Assert.True(cut == b.IsConstrained,
                 $"at a {limit / MB} MB limit some ceiling is {(cut ? "cut" : "at its constant")} "
@@ -290,6 +295,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,   b.NativeTierBytes);
         Assert.Equal(MemoryBudgets.IndexCacheCapBytes,   b.IndexCacheBytes);
         Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
+        Assert.Equal(MemoryBudgets.RegexCacheCapBytes,   b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
     }
 
@@ -312,6 +318,7 @@ public sealed class MemoryBudgetTests
         Assert.True(b.ManagedBuildBytes >= 16 * MB);
         Assert.True(b.NativeTierBytes   >= 16 * MB);
         Assert.True(b.IndexCacheBytes   >=  8 * MB);
+        Assert.Equal(8 * MB, b.RegexCacheBytes);    // 12 % of 32 MB is 3.8 MB: a few ordinary patterns
 
         // 5 % of 32 MB is 1.6 MB, which would not hold one production group's bloom section:
         // the native ceiling has a floor of its own, and it is the floor that applies here.

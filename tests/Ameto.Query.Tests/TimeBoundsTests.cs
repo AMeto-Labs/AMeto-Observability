@@ -48,6 +48,33 @@ public sealed class TimeBoundsTests : IDisposable
             Bounds("not (@t >= '2026-08-22T10:00:00Z')"));
     }
 
+    /// <summary>
+    /// A filter says whether it compares <c>@t</c> to a literal, wherever in it: the literal is read when the filter is
+    /// compiled, one without a date for that day, so a caller that keeps a filter past the day compiles such a one again
+    /// (an alert rule does). Any literal, with a date or without: which is which is the parser's to say.
+    /// </summary>
+    [Fact]
+    public void A_filter_says_whether_it_compares_the_time_to_a_literal()
+    {
+        long before = DateTime.UtcNow.Date.Ticks;
+        var  eight  = CompiledFilter.Compile("@t >= '08:00'");
+        long after  = DateTime.UtcNow.Date.Ticks;
+        Assert.Contains(eight.MinTimestampTicks, new long?[] { before + 8 * TimeSpan.TicksPerHour, after + 8 * TimeSpan.TicksPerHour });
+
+        foreach (var timed in new[]
+                 {
+                     "@t >= '08:00'", "@t >= '2026-08-22T10:00:00Z'", "Customer = 'x' or @t < '08:00'", "not (@t >= '08:00')",
+                     "Customer = 'x' and (@l = 'Error' or not (@t <= '23:59:59'))",
+                 })
+        {
+            var filter = CompiledFilter.Compile(timed);
+            Assert.True(filter.ComparesTheTimeToALiteral, timed);
+            Assert.True(filter.ForIndexDepth(1).ComparesTheTimeToALiteral, timed + ", for an index one level deep");
+        }
+        foreach (var untimed in new[] { "@l = 'Error'", "@t >= 'not a date'", "now() > 0", "Customer = 'x' or @l = 'Error'", "" })
+            Assert.False(CompiledFilter.Compile(untimed).ComparesTheTimeToALiteral, untimed);
+    }
+
     [Fact]
     public void Unparseable_literal_keeps_the_old_node_and_no_bounds()
     {

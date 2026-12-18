@@ -93,14 +93,14 @@ public sealed partial class AlertEvaluator
     /// — under the rule's budget. Values come back worst first.
     /// </summary>
     private async Task<AlertReading> LogAggregationAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview, CompiledFilter? filter)
     {
         var built = LogQueryOf(rule);
         if (built.Query is null) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
 
         using var budget = StartRuleBudget(ct);
         var result = await new AggregationExecutor(_logQuery, LogScanBudget, headerScan: _storage)
-            .ExecuteAsync(built.Query, from, to, budget.Token).ConfigureAwait(false);
+            .ExecuteAsync(built.Query, filter, from, to, budget.Token).ConfigureAwait(false);
 
         var values = new List<AlertGroupValue>(result.Rows.Count);
         foreach (var row in result.Rows)
@@ -1532,12 +1532,15 @@ public sealed partial class AlertEvaluator
 
         var readings = new List<(DateTimeOffset At, AlertReading Reading)>(n);
         string? stopped = null;
+        // A log rule's filter compiled once for all its windows, not once a window: up to 144 compiles, each building
+        // its regexes anew where the cache has let them go. Null for any other rule, and where it does not compile.
+        var filter = rule.Source == AlertSource.Log && LogQueryError(rule) is null ? FilterOf(rule, preview: true) : null;
         for (int i = 0; i < n; i++)
         {
             if (deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
             var at = now - step * i;
             AlertReading r;
-            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now).ConfigureAwait(false); }
+            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now, filter).ConfigureAwait(false); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
 
             if (r.Error is not null)

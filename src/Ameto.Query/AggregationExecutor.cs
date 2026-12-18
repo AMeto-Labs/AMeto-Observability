@@ -76,14 +76,33 @@ public sealed class AggregationExecutor(
     /// </summary>
     public const int MaxScanned = 2_000_000;
 
+    public Task<AggregationResult> ExecuteAsync(
+        AggregationQuery   query,
+        DateTimeOffset?    fromUtc,
+        DateTimeOffset?    toUtc,
+        CancellationToken  ct = default) =>
+        ExecuteAsync(query, prepared: null, fromUtc, toUtc, ct);
+
+    /// <summary>
+    /// The aggregation, with the filter a caller compiled once and keeps — an alert rule between its checks — so that
+    /// its regexes are not built again on each run. Taken only when it was compiled from the query's own filter text;
+    /// otherwise the filter is compiled here. Either way once, for both roads: the header count's shape and the scan.
+    /// </summary>
     public async Task<AggregationResult> ExecuteAsync(
         AggregationQuery   query,
+        CompiledFilter?    prepared,
         DateTimeOffset?    fromUtc,
         DateTimeOffset?    toUtc,
         CancellationToken  ct = default)
     {
+        // A filter that does not compile is the scan's error to report, as it was: the header road declines, and the
+        // scan, given no prepared filter, compiles the text and throws the parser's message.
+        var filter = prepared is not null && string.Equals(prepared.Expression, query.FilterText, StringComparison.Ordinal)
+            ? prepared
+            : TryCompile(query.FilterText);
+
         // A shape the header scan can answer never reaches the event scan at all.
-        if (await TryHeaderCountAsync(query, fromUtc, toUtc, ct).ConfigureAwait(false) is { } headerAnswer)
+        if (await TryHeaderCountAsync(query, filter, fromUtc, toUtc, ct).ConfigureAwait(false) is { } headerAnswer)
             return headerAnswer;
 
         var keys  = query.Keys;
@@ -106,6 +125,7 @@ public sealed class AggregationExecutor(
         var request = new QueryRequest
         {
             Filter    = query.FilterText,
+            Prepared  = filter,
             FromUtc   = fromUtc,
             ToUtc     = toUtc,
             // ONE MORE than the budget, so the loop below can SEE that there was more. Asking
@@ -185,6 +205,16 @@ public sealed class AggregationExecutor(
             .Take(limit)
             .ToArray();
 
+    /// <summary>
+    /// The query's filter compiled, or null where it does not compile: the header road then declines, and the scan,
+    /// which compiles it again, says why in the parser's words.
+    /// </summary>
+    private static CompiledFilter? TryCompile(string? filterText)
+    {
+        try { return CompiledFilter.Compile(filterText); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+    }
+
     // ── The header-only shortcut ──────────────────────────────────────────────
 
     /// <summary>
@@ -246,7 +276,7 @@ public sealed class AggregationExecutor(
     /// partial comes back complete — and it genuinely is.</para>
     /// </summary>
     private async Task<AggregationResult?> TryHeaderCountAsync(
-        AggregationQuery query, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, CancellationToken ct)
+        AggregationQuery query, CompiledFilter? filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, CancellationToken ct)
     {
         if (headerScan is null) return null;
 
@@ -266,16 +296,11 @@ public sealed class AggregationExecutor(
             grouping = HeaderGrouping.Level;
         }
 
-        string? service;
-        try
-        {
-            // A level constraint declines: it is exactly what the scan's index hint narrows by,
-            // and exactly what this road would have to decode the whole window to apply.
-            if (!CompiledFilter.Compile(query.FilterText).TryGetHeaderOnlyShape(out var levels, out service) ||
-                levels is not null)
-                return null;
-        }
-        catch { return null; }     // a filter that will not compile is the scan path's error to report
+        // A level constraint declines: it is exactly what the scan's index hint narrows by, and
+        // exactly what this road would have to decode the whole window to apply. A filter that
+        // will not compile (null) is the scan path's error to report.
+        if (filter is null || !filter.TryGetHeaderOnlyShape(out var levels, out string? service) || levels is not null)
+            return null;
 
         LogVolumeCounts counts;
         try

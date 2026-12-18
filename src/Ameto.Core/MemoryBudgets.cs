@@ -53,6 +53,14 @@ public readonly struct MemoryBudgets
     public const long IndexCacheCapBytes = 256L * 1024 * 1024;
 
     /// <summary>
+    /// Cross-query cache of the regular expressions filters run, by the weight it charges each
+    /// (<c>FilterRegex.WeightOf</c>): about 1 MB for an ordinary pattern, a little over 32 MB for
+    /// one whose automaton has grown to its cap — so one of those beside the ordinary ones. Two are
+    /// over it, and the cache lets go down to three quarters, so one stays.
+    /// </summary>
+    public const long RegexCacheCapBytes = 64L * 1024 * 1024;
+
+    /// <summary>
     /// The NATIVE part of that cache — the segment bloom filters' bits, which are
     /// <c>NativeMemory</c> and therefore sit outside the GC's hard limit entirely.
     ///
@@ -310,6 +318,13 @@ public readonly struct MemoryBudgets
     public const double TraceMergeFraction = 0.06;
 
     /// <summary>
+    /// Share of the MANAGED-HEAP limit the filters' regex cache may hold: the index cache's share,
+    /// for the same reason — losing an entry costs a rebuild, not an answer. 46 MB in a 512 MB
+    /// container, one grown automaton beside the ordinary patterns.
+    /// </summary>
+    public const double RegexCacheFraction = 0.12;
+
+    /// <summary>
     /// A guard for a runtime that does not report <c>GCHighMemPercent</c>. The .NET 10 runtime
     /// reports the EFFECTIVE percentage, whether configured or chosen by default, including the
     /// higher default at 80 GB of physical memory or more. Measured on 10.0.11: 90 with nothing set,
@@ -324,6 +339,7 @@ public readonly struct MemoryBudgets
     private const long MinNativeBytes           = 16L * 1024 * 1024;
     private const long MinIndexCacheBytes       =  8L * 1024 * 1024;
     private const long MinIndexCacheNativeBytes =  4L * 1024 * 1024;
+    private const long MinRegexCacheBytes       =  8L * 1024 * 1024;
     /// <summary>
     /// ONE FULL SET OF THE POOL'S OWN BUCKETS, asked of the pool rather than written down here.
     ///
@@ -356,7 +372,7 @@ public readonly struct MemoryBudgets
     private MemoryBudgets(
         long managedLimit, long physicalLimit, long managed, long native, long indexCache,
         long indexCacheNative, long ingestBuffers,
-        long metricHotTier, long traceHotTier, long traceMerge)
+        long metricHotTier, long traceHotTier, long traceMerge, long regexCache)
     {
         ManagedLimitBytes     = managedLimit;
         PhysicalLimitBytes    = physicalLimit;
@@ -368,6 +384,7 @@ public readonly struct MemoryBudgets
         MetricHotTierBytes    = metricHotTier;
         TraceHotTierBytes     = traceHotTier;
         TraceMergeBytes       = traceMerge;
+        RegexCacheBytes       = regexCache;
     }
 
     /// <summary>
@@ -413,6 +430,9 @@ public readonly struct MemoryBudgets
     /// <summary>Ceiling on one trace compaction pass's working set. Consumed by WP8.</summary>
     public long TraceMergeBytes { get; }
 
+    /// <summary>Default budget for the filters' regex cache. See <see cref="RegexCacheFraction"/>.</summary>
+    public long RegexCacheBytes { get; }
+
     /// <summary>
     /// True when a share of a limit, not the constant, set a ceiling — what
     /// <c>StorageEngine</c> prints beside the budgets at startup as "host-constrained" rather
@@ -438,7 +458,8 @@ public readonly struct MemoryBudgets
         IndexCacheBytes    < IndexCacheCapBytes    ||
         MetricHotTierBytes < MetricHotTierCapBytes ||
         TraceHotTierBytes  < TraceHotTierCapBytes  ||
-        TraceMergeBytes    < TraceMergeCapBytes;
+        TraceMergeBytes    < TraceMergeCapBytes    ||
+        RegexCacheBytes    < RegexCacheCapBytes;
 
     /// <summary>
     /// One figure for both limits — what a process with no GC hard limit sees, where the heap
@@ -468,7 +489,8 @@ public readonly struct MemoryBudgets
             Share(managedBase,  IngestBufferFraction, IngestBufferCapBytes, MinIngestBufferBytes),
             Share(managedBase,  MetricHotTierFraction, MetricHotTierCapBytes, MinMetricHotTierBytes),
             Share(managedBase,  TraceHotTierFraction,  TraceHotTierCapBytes,  MinTraceHotTierBytes),
-            Share(managedBase,  TraceMergeFraction,    TraceMergeCapBytes,    MinTraceMergeBytes));
+            Share(managedBase,  TraceMergeFraction,    TraceMergeCapBytes,    MinTraceMergeBytes),
+            Share(managedBase,  RegexCacheFraction,    RegexCacheCapBytes,    MinRegexCacheBytes));
 
         static long Share(long limit, double fraction, long cap, long floor)
         {
