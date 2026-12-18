@@ -10,8 +10,8 @@
   slot. The kept rounds stay in <OutRoot>; ab-summary.ps1 turns them into tables.
 
 .EXAMPLE
-  ./ab-compare.ps1 -A C:\tmp\treeA\src\Ameto.Server\bin\Release\net10.0 `
-                   -B C:\tmp\treeB\src\Ameto.Server\bin\Release\net10.0 `
+  ./ab-compare.ps1 -A C:\tmp\treeA\src\Ameto.Server\bin\Release\net11.0 `
+                   -B C:\tmp\treeB\src\Ameto.Server\bin\Release\net11.0 `
                    -OutRoot C:\tmp\rounds -Signal traces -Rate 50 -Pairs 3
 #>
 [CmdletBinding()]

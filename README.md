@@ -21,7 +21,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 
 | Layer | Technology |
 |-------|-----------|
-| Runtime | .NET 10, C# 14 |
+| Runtime | .NET 11, C# 15 |
 | HTTP server | Kestrel (HTTP/1.1 + HTTP/2) |
 | Configuration | YAML (`config.yml`) via `NetEscapades.Configuration.Yaml` |
 | Auth | JWT Bearer (8 h lifetime) + API-key cache for ingest hot path + OAuth |
@@ -36,7 +36,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 
 ### 1. Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 - [Node.js 22+ / npm 10+](https://nodejs.org/) — only required for UI development
 
 ### 2. Run the server
