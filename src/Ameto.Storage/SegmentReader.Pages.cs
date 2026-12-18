@@ -61,26 +61,83 @@ public sealed partial class SegmentReader
     }
 
     /// <summary>
-    /// Asks <paramref name="filter"/> which of the open page's rows cannot match, and returns the
-    /// rows it left: one bit a row, in the session's own words.
+    /// The open page put to <paramref name="filter"/>: of the rows the read wants (its candidates,
+    /// inside its window), which cannot match. Returns the rows left to build, one bit a row, in
+    /// the session's own words.
+    ///
+    /// <para>With a <paramref name="sink"/> the filter is asked for more — which rows match for
+    /// certain — and those are offered to the sink first; what it takes is not built, so the rows
+    /// left are the ones the filter could neither rule out nor vouch for, and the ones the sink
+    /// left.</para>
     /// </summary>
-    private ulong[] NarrowPage(long blockOffset, PageSession session, PageRowFilter filter, int rows)
+    private ulong[] NarrowPage(
+        long blockOffset, PageSession session, PageRowFilter filter, PageRowSink? sink, int rows,
+        ReadOnlyMemory<uint>? cands, uint firstOrdinal, long fromTicks, long toTicks)
     {
-        ulong[] left = session.RowBits(rows);
-        var words = left.AsSpan(0, (rows + 63) >> 6);
+        ulong[] leftBits = session.RowBits(rows);
+        ulong[] sureBits = session.SureBits(rows);
+        var left = leftBits.AsSpan(0, (rows + 63) >> 6);
+        var sure = sureBits.AsSpan(0, left.Length);
         try
         {
-            filter.Narrow(session.Columns, words);
+            // The rows the read wants, before the filter is asked: a row it does not want is
+            // offered to nobody, whatever the filter says of it.
+            if (cands is { } named)
+            {
+                var ordinals = named.Span;
+                for (int k = 0; k < ordinals.Length; k++)
+                {
+                    uint row = ordinals[k] - firstOrdinal;
+                    if (row < (uint)rows) sure[(int)(row >> 6)] |= 1UL << (int)(row & 63);
+                }
+                for (int i = 0; i < left.Length; i++) left[i] &= sure[i];
+                sure.Clear();
+            }
+            if (fromTicks != long.MinValue || toTicks != long.MaxValue)
+            {
+                var ticks = session.Page.Timestamps;
+                for (int r = 0; r < ticks.Length; r++)
+                    if (ticks[r] < fromTicks || ticks[r] > toTicks) left[r >> 6] &= ~(1UL << (r & 63));
+            }
+
+            int wanted = Count(left);
+            if (sink is null)
+            {
+                filter.Narrow(session.Columns, left);
+                Interlocked.Add(ref RowsRuledOut, wanted - Count(left));
+                return leftBits;
+            }
+
+            filter.Judge(session.Columns, left, sure);
+            int standing = Count(left);
+
+            // Vouched for, and wanted: a filter is not relied on to keep to the rows it was given.
+            for (int i = 0; i < left.Length; i++)
+            {
+                sure[i] &= left[i];
+                left[i] &= ~sure[i];
+            }
+            int offered = Count(sure);
+            if (offered > 0) sink.Take(session.Columns, sure);
+
+            // What the sink left is built after all.
+            for (int i = 0; i < left.Length; i++) left[i] |= sure[i];
+
+            Interlocked.Add(ref RowsRuledOut, wanted - standing);
+            Interlocked.Add(ref RowsTakenOffColumns, offered - Count(sure));
+            return leftBits;
         }
         catch (InvalidDataException e)
         {
             throw DamagedPage(blockOffset, e);
         }
 
-        int kept = 0;
-        for (int i = 0; i < words.Length; i++) kept += System.Numerics.BitOperations.PopCount(words[i]);
-        Interlocked.Add(ref RowsRuledOut, rows - kept);
-        return left;
+        static int Count(ReadOnlySpan<ulong> bits)
+        {
+            int n = 0;
+            for (int i = 0; i < bits.Length; i++) n += System.Numerics.BitOperations.PopCount(bits[i]);
+            return n;
+        }
     }
 
     /// <summary>

@@ -31,6 +31,7 @@ public sealed class CompiledFilter : IPreparedFilter
 
     private readonly HeaderPredicate? _headerPredicate;
     private readonly PageFilter? _pageFilter;
+    private readonly PageFilter? _pageVouch;
 
     // How deep an index this filter's hints may rely on (see ForIndexDepth), and the one
     // shallower copy of it a server asks for, made on first use.
@@ -51,6 +52,7 @@ public sealed class CompiledFilter : IPreparedFilter
         _hasHint       = TryExtract(root, _indexDepth, out _hintProperty, out _hintValue);
         _headerPredicate = Filtering.HeaderPredicate.TryBuild(root);
         _pageFilter      = PageFilter.TryBuild(root);
+        _pageVouch       = PageFilter.TryBuildVouching(root);
 
         long? min = null, max = null;
         CollectTimeBounds(root, ref min, ref max);
@@ -72,6 +74,7 @@ public sealed class CompiledFilter : IPreparedFilter
         _hasHint       = TryExtract(_root, indexDepth, out _hintProperty, out _hintValue);
         _headerPredicate  = source._headerPredicate;
         _pageFilter       = source._pageFilter;
+        _pageVouch        = source._pageVouch;
         MinTimestampTicks = source.MinTimestampTicks;
         MaxTimestampTicks = source.MaxTimestampTicks;
     }
@@ -153,6 +156,14 @@ public sealed class CompiledFilter : IPreparedFilter
     /// same name says what it answers for.
     /// </summary>
     internal PageFilter? PageFilter => _pageFilter;
+
+    /// <summary>
+    /// <see cref="PageFilter"/> with both of its answers: besides the rows that cannot match, the
+    /// rows of a page that match FOR CERTAIN, which a reader that wants a count or a sum of them
+    /// takes off the columns without building one (<see cref="QueryExecutor"/>'s read with a
+    /// <see cref="Ameto.Storage.PageRowSink"/>). Null when the columns can vouch for no row.
+    /// </summary>
+    internal PageFilter? PageVouch => _pageVouch;
 
     // ── @t bounds ─────────────────────────────────────────────────────────────
 

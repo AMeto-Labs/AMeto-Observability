@@ -25,13 +25,23 @@ namespace Ameto.Query.Filtering;
 /// <c>…Holds</c> members of <see cref="FilterEvaluator"/>), given of the value the row is built
 /// with (<see cref="PageColumns.ReadProperty"/>), so a row ruled out here is a row
 /// <see cref="CompiledFilter.Matches"/> would have turned down. A row left standing is built and
-/// put to it as before: nothing here is trusted as a match.</para>
+/// put to it as before: a read of rows trusts nothing here as a match.</para>
+///
+/// <para>The other answer, "it holds", is given too, by the same leaves and of the same values,
+/// and a reader that wants something OF the matching rows and not the rows takes it at its word
+/// (<see cref="TryBuildVouching"/>, <see cref="PageRowFilter.Judge"/>): a row every leaf it hangs
+/// on answered for is a row <see cref="CompiledFilter.Matches"/> would have matched.</para>
 /// </summary>
 internal sealed class PageFilter : PageRowFilter
 {
     private readonly Node _root;
+    private readonly bool _vouches;
 
-    private PageFilter(Node root) => _root = root;
+    private PageFilter(Node root, bool vouches)
+    {
+        _root    = root;
+        _vouches = vouches;
+    }
 
     /// <summary>Null when the columns can rule out no row of this filter's.</summary>
     public static PageFilter? TryBuild(FilterNode root)
@@ -39,7 +49,19 @@ internal sealed class PageFilter : PageRowFilter
         // Only "does not hold" is asked of the root, so a part of the tree that can never say it
         // is not read at all.
         Node tree = Prune(Build(root), needYes: false, needNo: true);
-        return tree is Unknown ? null : new PageFilter(tree);
+        return tree is Unknown ? null : new PageFilter(tree, vouches: false);
+    }
+
+    /// <summary>
+    /// The same reading with both answers kept: it rules out what <see cref="TryBuild"/>'s does,
+    /// and it says which rows match for certain (<see cref="Judge"/>). Null when the columns can
+    /// vouch for no row of this filter's — free text, a function, an exception's field standing
+    /// where every match must pass it.
+    /// </summary>
+    public static PageFilter? TryBuildVouching(FilterNode root)
+    {
+        Node tree = Prune(Build(root), needYes: true, needNo: true);
+        return tree.CanYes ? new PageFilter(tree, vouches: true) : null;
     }
 
     public override void Narrow(PageColumns page, Span<ulong> rows)
@@ -52,6 +74,36 @@ internal sealed class PageFilter : PageRowFilter
             _root.Judge(ref scan, 0);
             var no = scan.No(0);
             for (int i = 0; i < words; i++) rows[i] &= ~no[i];
+        }
+        finally
+        {
+            scan.Release();
+            ArrayPool<ulong>.Shared.Return(arena);
+        }
+    }
+
+    public override void Judge(PageColumns page, Span<ulong> rows, Span<ulong> sure)
+    {
+        // The tree that only rules out has lost the parts that could only vouch, and an "and"
+        // with one of its sides gone would vouch for that side alone.
+        if (!_vouches)
+        {
+            base.Judge(page, rows, sure);
+            return;
+        }
+
+        int words = rows.Length;
+        ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
+        var scan = new Scan(page, words, arena);
+        try
+        {
+            _root.Judge(ref scan, 0);
+            Span<ulong> yes = scan.Yes(0), no = scan.No(0);
+            for (int i = 0; i < words; i++)
+            {
+                rows[i] &= ~no[i];
+                sure[i]  = yes[i];
+            }
         }
         finally
         {
@@ -156,6 +208,27 @@ internal sealed class PageFilter : PageRowFilter
         public override void Judge(ref Scan scan, int depth)
         {
             scan.Yes(depth).Clear();
+            scan.No(depth).Clear();
+        }
+    }
+
+    /// <summary>No filter at all: every row matches.</summary>
+    private sealed class Everything : Node
+    {
+        public static readonly Everything Instance = new();
+        private Everything() => CanNo = false;
+
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth);
+            yes.Fill(ulong.MaxValue);
+            // No bit past the last row; and the words past the last row's own are zero.
+            int whole = scan.Rows >> 6, rest = scan.Rows & 63;
+            if (whole < yes.Length)
+            {
+                yes[whole] = rest == 0 ? 0 : (1UL << rest) - 1;
+                yes[(whole + 1)..].Clear();
+            }
             scan.No(depth).Clear();
         }
     }
@@ -273,8 +346,9 @@ internal sealed class PageFilter : PageRowFilter
             var levels = scan.Page.Levels;
             for (int r = 0; r < scan.Rows; r++)
             {
-                int level = levels[r];
-                if ((uint)level > PastLevels) level = PastLevels;
+                // The level the row is built with: the column's number as the byte a level is.
+                int level = (int)(LogLevel)levels[r];
+                if (level > PastLevels) level = PastLevels;
                 if (_holds[level]) yes[r >> 6] |= 1UL << (r & 63);
                 else               no[r >> 6]  |= 1UL << (r & 63);
             }
@@ -449,6 +523,7 @@ internal sealed class PageFilter : PageRowFilter
             case AndNode and:               return new Both(Build(and.Left), Build(and.Right));
             case OrNode or:                 return new Either(Build(or.Left), Build(or.Right));
             case NotNode not:               return new Negation(Build(not.Operand));
+            case MatchAllNode:              return Everything.Instance;
             case LevelNode keyword:         return new LevelLeaf(level => level == keyword.Level);
             case TimeCompareNode time:      return new TimeLeaf(time);
             case TraceIdCompareNode trace:  return new TraceLeaf(trace);
@@ -469,18 +544,59 @@ internal sealed class PageFilter : PageRowFilter
             };
         }
 
+        return TryNameColumn(property, out byte[]? key, out byte[]? firstSegment)
+            ? new PropertyLeaf(test, key, firstSegment)
+            : Unknown.Instance;
+    }
+
+    /// <summary>
+    /// The key a page keeps a property of the event's map under, for a name that is not one of
+    /// the built-in fields; false for a name the columns cannot be asked by.
+    ///
+    /// <para>A plain name is the key the evaluator probes. A dotted one, <c>http.status</c>, it
+    /// reads two ways (<see cref="FilterEvaluator.ReadProperty"/>): as a walk into the map under
+    /// its first segment, and failing that as ONE key spelled with the dots, which is how every
+    /// OTLP attribute arrives. The walk finds something only where the first segment holds a map
+    /// or a list, and a page reports such a value as <see cref="PageValueKind.Other"/>; so
+    /// wherever <paramref name="firstSegment"/> is anything else — not there, nil, a bool, a
+    /// number, a text — the property is what <paramref name="key"/> holds, and the rows where it
+    /// is Other are the evaluator's (<see cref="ReadColumn"/>).</para>
+    /// </summary>
+    internal static bool TryNameColumn(
+        string property,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out byte[]? key,
+        out byte[]? firstSegment)
+    {
+        key          = null;
+        firstSegment = null;
+
         // A position in a list, Tags[0], is a walk and nothing else.
-        if (property.Contains(PropertyPath.IndexMarker)) return Unknown.Instance;
+        if (property.Contains(PropertyPath.IndexMarker)) return false;
 
         int dot = property.IndexOf(PropertyPath.Separator);
-        if (dot < 0)
-            return TryEncode(property, out byte[]? plain) ? new PropertyLeaf(test, plain, firstSegment: null) : Unknown.Instance;
+        if (dot < 0) return TryEncode(property, out key);
 
-        if (property.Length > MaxFlatKeyChars || !PropertyPath.MayBeFlatKey(property)) return Unknown.Instance;
+        if (property.Length > MaxFlatKeyChars || !PropertyPath.MayBeFlatKey(property)) return false;
         string flat = property.Replace(PropertyPath.Separator, '.');
-        return TryEncode(flat, out byte[]? flatKey) && TryEncode(property[..dot], out byte[]? head)
-            ? new PropertyLeaf(test, flatKey, head)
-            : Unknown.Instance;
+        return TryEncode(flat, out key) && TryEncode(property[..dot], out firstSegment);
+    }
+
+    /// <summary>
+    /// What every row of <paramref name="page"/> holds under a property named by
+    /// <see cref="TryNameColumn"/>, into the caller's spans, one entry a row: as
+    /// <see cref="PageColumns.ReadProperty(ReadOnlySpan{byte}, Span{PageValueKind}, Span{long}, out PageText)"/>
+    /// gives it, with the rows a walk into the first segment could find something in made
+    /// <see cref="PageValueKind.Other"/> — the rows the dotted key does not speak for.
+    /// </summary>
+    internal static void ReadColumn(
+        PageColumns page, byte[] key, byte[]? firstSegment, Span<PageValueKind> kinds, Span<long> values, out PageText text)
+    {
+        page.ReadProperty(key, kinds, values, out text);
+        if (firstSegment is null) return;
+
+        page.ReadProperty(firstSegment, out var heads, out _, out _);
+        for (int r = 0; r < heads.Length; r++)
+            if (heads[r] == PageValueKind.Other) kinds[r] = PageValueKind.Other;
     }
 
     /// <summary>

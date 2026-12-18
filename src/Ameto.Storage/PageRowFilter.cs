@@ -134,6 +134,21 @@ public sealed class PageColumns
         text   = textColumn < 0 ? default : new PageText(_page, textColumn);
     }
 
+    /// <summary>
+    /// <see cref="ReadProperty(ReadOnlySpan{byte}, out ReadOnlySpan{PageValueKind}, out ReadOnlySpan{long}, out PageText)"/>
+    /// into the caller's own two spans, one entry a row each, for a reader that holds several
+    /// properties of the page at once.
+    /// </summary>
+    /// <exception cref="ArgumentException">A span is shorter than the page has rows.</exception>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public void ReadProperty(ReadOnlySpan<byte> keyUtf8, Span<PageValueKind> kinds, Span<long> values, out PageText text)
+    {
+        int rows = _page.RowCount;
+        if (kinds.Length < rows || values.Length < rows) throw new ArgumentException("Fewer entries than the page has rows.");
+        _page.ReadValues(keyUtf8, kinds[..rows], values[..rows], out int textColumn);
+        text = textColumn < 0 ? default : new PageText(_page, textColumn);
+    }
+
     /// <summary>Gives the buffers back; they grow again at the next read.</summary>
     internal void Release()
     {
@@ -160,4 +175,50 @@ public abstract class PageRowFilter
     /// </summary>
     /// <exception cref="InvalidDataException">The page does not read.</exception>
     public abstract void Narrow(PageColumns page, Span<ulong> rows);
+
+    /// <summary>
+    /// <see cref="Narrow"/>, and besides it the rows that match FOR CERTAIN, set in
+    /// <paramref name="sure"/> (as many words as <paramref name="rows"/>, whatever they held). A
+    /// row set there is one the filter itself would match, with nothing more to ask of it; that
+    /// is a promise of another weight than leaving a row standing, and a filter that cannot make
+    /// it sets none — which is what this does unless it is overridden.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public virtual void Judge(PageColumns page, Span<ulong> rows, Span<ulong> sure)
+    {
+        Narrow(page, rows);
+        sure.Clear();
+    }
+}
+
+/// <summary>
+/// Where a read hands the rows a page's filter vouches for (<see cref="PageRowFilter.Judge"/>),
+/// for a reader that wants something OF the rows — a count, a sum, the values of one property —
+/// and not the rows: it takes that off the page's columns, and the rows are never built.
+///
+/// <para>It may leave any row it is offered; a row it leaves is built and comes out of the read
+/// like any other. So a sink answers for the rows it can and owes nothing for the rest — down to
+/// one that takes nothing and is there for <see cref="Pause"/> alone, on a read whose filter
+/// rules rows out a page at a time.</para>
+/// </summary>
+public abstract class PageRowSink
+{
+    /// <summary>
+    /// Takes what it wants of the rows set in <paramref name="rows"/> — rows of the open
+    /// <paramref name="page"/> that match the read's filter and lie inside its window — and
+    /// CLEARS the bit of every row it took. One bit a row, row 0 in the lowest bit of the first
+    /// word. Called on the thread of the read, a page at a time.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public abstract void Take(PageColumns page, Span<ulong> rows);
+
+    /// <summary>True once the sink wants no more: the read stops at the page it is on.</summary>
+    public virtual bool Full => false;
+
+    /// <summary>
+    /// Asked after each page: true when the read should let other work have its thread before the
+    /// next one. A read whose pages are ruled out or handed over whole yields no row for long
+    /// stretches, and it is at the rows that its caller would have paused.
+    /// </summary>
+    public virtual bool Pause() => false;
 }

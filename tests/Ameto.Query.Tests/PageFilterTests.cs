@@ -23,22 +23,22 @@ namespace Ameto.Query.Tests;
 /// <see cref="SegmentReader.RowsRuledOut"/>: the rows ruled out were not built, which a test that
 /// compares rows alone cannot tell from a scan that built them all and rejected each.
 /// Process-wide counters, so this depends on the assembly's <c>DisableTestParallelization</c>.</para>
+///
+/// <para>The store is written once for the class (<see cref="Store"/>): no test here writes to it.</para>
 /// </summary>
-public sealed class PageFilterTests : IAsyncLifetime
+public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture<PageFilterTests.Store>
 {
-    private const int Rows = 6_000;
+    internal const int Rows = 6_000;
 
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-pagefilter-" + Guid.NewGuid().ToString("N"));
+    private StorageEngine _engine => store.Engine;
+    private QueryExecutor _query  => store.Query;
 
-    private StorageEngine _engine = null!;
-    private QueryExecutor _query  = null!;
-
-    private static readonly long BaseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+    internal static readonly long BaseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
     /// <summary>What row <paramref name="i"/> of the fixture holds under <c>Elapsed</c>.</summary>
-    private enum Held { Integer, Double, Text, List, Nil, Map, Twice, NotThere, NoProperties, Float32 }
+    internal enum Held { Integer, Double, Text, List, Nil, Map, Twice, NotThere, NoProperties, Float32 }
 
-    private static Held HeldBy(int i) => (i % 32) switch
+    internal static Held HeldBy(int i) => (i % 32) switch
     {
         0  => Held.NotThere,
         1  => Held.Text,
@@ -54,11 +54,11 @@ public sealed class PageFilterTests : IAsyncLifetime
     };
 
     /// <summary>The rows whose <c>Elapsed</c> a page hands out as one value, or as nothing: the rest it leaves, and they are built.</summary>
-    private static bool PageAnswersForElapsed(int i) =>
+    internal static bool PageAnswersForElapsed(int i) =>
         HeldBy(i) is not (Held.List or Held.Map or Held.Twice or Held.Float32);
 
     /// <summary>The same for <c>Path</c>, which is a list in one row of sixty-four and one value or absent in the others.</summary>
-    private static bool PageAnswersForPath(int i) => i % 64 != 33 || HeldBy(i) == Held.NoProperties;
+    internal static bool PageAnswersForPath(int i) => i % 64 != 33 || HeldBy(i) == Held.NoProperties;
 
     private static readonly string[] Paths = ["/api/a", "/api/b", "/API/A", "/health", ""];
 
@@ -70,58 +70,91 @@ public sealed class PageFilterTests : IAsyncLifetime
         return TraceIdHelper.FormatTraceId(hi, lo)!;
     }
 
-    public async Task InitializeAsync()
+    /// <summary>
+    /// The store the tests read: <see cref="Rows"/> rows, written and flushed once. Also the store
+    /// of <see cref="AggregationColumnsTests"/>, which writes more rows after these and leaves
+    /// them in the hot tier.
+    /// </summary>
+    public sealed class Store : IAsyncLifetime
     {
-        Directory.CreateDirectory(_dir);
-        _engine = new StorageEngine(
-            Options.Create(new ServerOptions { DataDirectory = _dir }),
-            new RetentionStore(new ServerOptions { DataDirectory = _dir }, NullLogger<RetentionStore>.Instance),
-            NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-pagefilter-" + Guid.NewGuid().ToString("N"));
 
-        int[] templates =
-        [
-            _engine.TemplatePool.Intern("request {Row} took {Elapsed} ms"),
-            _engine.TemplatePool.Intern("Request {Row} FAILED"),
-            _engine.TemplatePool.Intern("cache miss for {Path}"),
-        ];
-        int[] services = [_engine.TemplatePool.Intern("Svc.Web"), _engine.TemplatePool.Intern("Svc.Api"), _engine.TemplatePool.Intern("svc.web"), -1];
-        LogLevel[] levels = [LogLevel.Information, LogLevel.Warning, LogLevel.Error, LogLevel.Debug, LogLevel.Information];
+        private StorageEngine _engine = null!;
+        private QueryExecutor _query  = null!;
 
-        var buf  = new ArrayBufferWriter<byte>(1024);
-        var body = new ArrayBufferWriter<byte>(1024);
-        for (int i = 0; i < Rows; i++)
+        internal StorageEngine Engine => _engine;
+        internal QueryExecutor Query  => _query;
+
+        public async Task InitializeAsync()
         {
-            buf.ResetWrittenCount();
+            Directory.CreateDirectory(_dir);
+            // No flush by age: a store shared by a class of tests outlives the five minutes a
+            // tier is given, and the rows another class leaves hot must stay so.
+            _engine = new StorageEngine(
+                Options.Create(new ServerOptions { DataDirectory = _dir, HotTier = new HotTierOptions { MaxAge = TimeSpan.FromHours(6) } }),
+                new RetentionStore(new ServerOptions { DataDirectory = _dir }, NullLogger<RetentionStore>.Instance),
+                NullLogger<StorageEngine>.Instance);
+            _engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
+                new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+            _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+
+            _templates =
+            [
+                _engine.TemplatePool.Intern("request {Row} took {Elapsed} ms"),
+                _engine.TemplatePool.Intern("Request {Row} FAILED"),
+                _engine.TemplatePool.Intern("cache miss for {Path}"),
+            ];
+            _services = [_engine.TemplatePool.Intern("Svc.Web"), _engine.TemplatePool.Intern("Svc.Api"), _engine.TemplatePool.Intern("svc.web"), -1];
+
+            for (int i = 0; i < Rows; i++) WriteRow(i);
+            // A flush writes a file for each level, so the fixture is four of them; a read of
+            // everything puts their rows back in the order they were written, which is by time.
+            await _engine.FlushHotTierAsync();
+            Assert.Equal(4, _engine.ListSegments().Count);
+        }
+
+        private int[] _templates = [], _services = [];
+        private static readonly LogLevel[] Levels = [LogLevel.Information, LogLevel.Warning, LogLevel.Error, LogLevel.Debug, LogLevel.Information];
+
+        private readonly ArrayBufferWriter<byte> _buf = new(1024), _body = new(1024);
+
+        /// <summary>
+        /// Writes row <paramref name="i"/> of the fixture to the engine. The first <see cref="Rows"/>
+        /// are written and flushed before any test; a test that wants rows in the hot tier as well
+        /// writes the ones after them.
+        /// </summary>
+        internal void WriteRow(int i)
+        {
+            _buf.ResetWrittenCount();
             if (HeldBy(i) != Held.NoProperties)
             {
-                body.ResetWrittenCount();
-                int entries = WriteEntries(body, i);
-                var head = new MessagePackWriter(buf);
+                _body.ResetWrittenCount();
+                int entries = WriteEntries(_body, i);
+                var head = new MessagePackWriter(_buf);
                 head.WriteMapHeader(entries);
                 head.Flush();
-                buf.Write(body.WrittenSpan);
+                _buf.Write(_body.WrittenSpan);
             }
 
             var header = new LogEventHeader
             {
                 Id                       = new EventId(0u, (uint)i).RawValue,
                 TimestampUtcTicks        = BaseTicks + i * TimeSpan.TicksPerSecond,
-                Level                    = levels[i % levels.Length],
-                MessageTemplatePoolIndex = templates[i % templates.Length],
-                ServiceNamePoolIndex     = services[i % services.Length],
+                Level                    = Levels[i % Levels.Length],
+                MessageTemplatePoolIndex = _templates[i % _templates.Length],
+                ServiceNamePoolIndex     = _services[i % _services.Length],
             };
             if (i % 6 == 0) (header.TraceIdHi, header.TraceIdLo) = TraceOf(i);
             if (i % 9 == 0) header.SpanId = 0x5000UL + (ulong)(i % 20);
 
-            Assert.True(_engine.TryWrite(header, buf.WrittenSpan.ToArray()));
+            Assert.True(_engine.TryWrite(header, _buf.WrittenSpan.ToArray()));
         }
-        // A flush writes a file for each level, so the fixture is four of them; a read of
-        // everything puts their rows back in the order they were written, which is by time.
-        await _engine.FlushHotTierAsync();
-        Assert.Equal(4, _engine.ListSegments().Count);
+
+        public async Task DisposeAsync()
+        {
+            try { await _engine.DisposeAsync(); } catch { }
+            QuerySegmentFixtures.DeleteDataDirectory(_dir);
+        }
     }
 
     /// <summary>The entries of row <paramref name="i"/>'s map, and how many were written.</summary>
@@ -196,15 +229,36 @@ public sealed class PageFilterTests : IAsyncLifetime
         // Longer than the evaluator's probe reads in place.
         if (i % 50 == 0) { w.Write("Big"); w.Write(new string('x', 600) + (i % 100 == 0 ? "needle" : "thread")); n++; }
 
+        // Odd: what a sum must leave out and what it must read — not a number, the infinities,
+        // minus zero, text that reads as a number and text that only looks like one. Every number
+        // here is one a sum takes exactly, in whatever order.
+        switch (i % 40)
+        {
+            case 3:  w.Write("Odd"); w.Write(double.NaN); n++; break;
+            case 4:  w.Write("Odd"); w.Write(double.PositiveInfinity); n++; break;
+            case 5:  w.Write("Odd"); w.Write(-0.0); n++; break;
+            case 6:  w.Write("Odd"); w.Write(0.25); n++; break;
+            case 7:  w.Write("Odd"); w.Write("NaN"); n++; break;
+            case 8:  w.Write("Odd"); w.Write("1e3"); n++; break;
+            case 9:  w.Write("Odd"); w.Write(" 5"); n++; break;
+            case 10: w.Write("Odd"); w.Write("Infinity"); n++; break;
+            case 11: w.Write("Odd"); w.Write(double.NegativeInfinity); n++; break;
+            case 12: w.Write("Odd"); w.Write("0x10"); n++; break;
+            case 13: w.Write("Odd"); w.Write("1,000"); n++; break;
+        }
+        // Wide: numbers past what a double holds exactly, and kinds a column does not hand out.
+        switch (i % 40)
+        {
+            case 14: w.Write("Wide"); w.Write(9007199254740993L); n++; break;
+            case 15: w.Write("Wide"); w.Write(long.MinValue); n++; break;
+            case 16: w.Write("Wide"); w.Write(1e300); n++; break;
+            case 17: w.Write("Wide"); w.Write(ulong.MaxValue - (ulong)(i % 3)); n++; break;
+            case 18: w.Write("Wide"); w.Write(5f); n++; break;
+        }
+
         w.Write("pad"); w.Write(new string((char)('a' + i % 26), 40)); n++;
         w.Flush();
         return n;
-    }
-
-    public async Task DisposeAsync()
-    {
-        try { await _engine.DisposeAsync(); } catch { }
-        QuerySegmentFixtures.DeleteDataDirectory(_dir);
     }
 
     private Task<List<LogEvent>> RunAsync(string? filter, bool forward) =>
@@ -304,6 +358,237 @@ public sealed class PageFilterTests : IAsyncLifetime
         Array.Reverse(owed);
         Assert.Equal(owed, Ids(await RunAsync(filter, forward: false)));
     }
+
+    // ── What a page vouches for ──────────────────────────────────────────────
+    //
+    // A reader that wants a count of the matching rows and not the rows takes the page's word
+    // that a row matches (PageRowSink), so that word is put to the evaluator here, row by row.
+
+    /// <summary>Takes what <paramref name="wants"/> says of each row offered, and remembers when each taken row was logged.</summary>
+    private sealed class Taking(Func<long, bool>? wants = null, int fullAfterPages = int.MaxValue) : PageRowSink
+    {
+        public readonly List<long> Ticks = [];
+        public int Pages;
+
+        public override bool Full => Pages >= fullAfterPages;
+
+        public override void Take(PageColumns page, Span<ulong> rows)
+        {
+            Pages++;
+            var ticks = page.Timestamps;
+            for (int r = 0; r < page.RowCount; r++)
+            {
+                ulong bit = 1UL << (r & 63);
+                if ((rows[r >> 6] & bit) == 0 || (wants is not null && !wants(ticks[r]))) continue;
+                Ticks.Add(ticks[r]);
+                rows[r >> 6] &= ~bit;
+            }
+        }
+    }
+
+    private async Task<List<LogEvent>> StreamAsync(QueryRequest request, PageRowSink sink)
+    {
+        var events = new List<LogEvent>();
+        await foreach (var ev in _query.ExecuteAsync(request, sink)) events.Add(ev);
+        return events;
+    }
+
+    private static QueryRequest Request(string? filter, bool forward = false) => new()
+    {
+        Filter    = filter,
+        Count     = int.MaxValue,
+        Direction = forward ? QueryDirection.Forward : QueryDirection.Backward,
+    };
+
+    private static long[] Sorted(IEnumerable<long> ticks)
+    {
+        long[] sorted = ticks.ToArray();
+        Array.Sort(sorted);
+        return sorted;
+    }
+
+    [Theory]
+    [MemberData(nameof(Filters))]
+    public async Task TheRowsAPageVouchesForAreTheEvaluatorsToo(string filter)
+    {
+        var everything = await RunAsync(null, forward: true);
+        var compiled   = CompiledFilter.Compile(filter);
+        long[] owed    = Sorted(everything.Where(compiled.Matches).Select(static e => e.Timestamp.UtcTicks));
+
+        // Every row a sink is handed is a match, and the stream holds the matches it was not
+        // handed: each row once, by one of the two ways. (A row's time is its own in the fixture.)
+        var all    = new Taking();
+        var stream = await StreamAsync(Request(filter), all);
+        Assert.Equal(owed, Sorted(all.Ticks.Concat(stream.Select(static e => e.Timestamp.UtcTicks))));
+        if (compiled.PageVouch is null) Assert.Empty(all.Ticks);
+
+        // A sink that leaves half of what it is offered gets the other half as events.
+        var half = new Taking(static ticks => (ticks / TimeSpan.TicksPerSecond) % 2 == 0);
+        stream   = await StreamAsync(Request(filter, forward: true), half);
+        Assert.Equal(owed, Sorted(half.Ticks.Concat(stream.Select(static e => e.Timestamp.UtcTicks))));
+        Assert.All(half.Ticks, static ticks => Assert.Equal(0, (ticks / TimeSpan.TicksPerSecond) % 2));
+    }
+
+    /// <summary>
+    /// The premise of the theory above: pages do vouch. Most of the filters have rows handed over
+    /// as columns, and across them most of the matching rows are.
+    /// </summary>
+    [Fact]
+    public async Task MostOfWhatMatchesIsVouchedFor()
+    {
+        var everything = await RunAsync(null, forward: true);
+        int vouching = 0;
+        long matched = 0, taken = 0;
+        foreach (string filter in AllFilters)
+        {
+            var sink = new Taking();
+            await StreamAsync(Request(filter), sink);
+            if (sink.Ticks.Count > 0) vouching++;
+            taken   += sink.Ticks.Count;
+            matched += everything.Count(CompiledFilter.Compile(filter).Matches);
+        }
+        Assert.True(vouching >= AllFilters.Length * 8 / 10, $"{vouching} of {AllFilters.Length} filters had rows vouched for");
+        Assert.True(taken >= matched * 8 / 10, $"{taken:N0} of {matched:N0} matching rows were vouched for");
+    }
+
+    /// <summary>With no filter every row matches, and with a sink that takes them none is built.</summary>
+    [Fact]
+    public async Task WithNoFilterEveryRowIsHandedOverAndNoneIsBuilt()
+    {
+        long made = SegmentReader.RowsMaterialised, offColumns = SegmentReader.RowsTakenOffColumns;
+        var sink = new Taking();
+        Assert.Empty(await StreamAsync(Request(null), sink));
+
+        Assert.Equal(Rows, sink.Ticks.Count);
+        Assert.Equal(Rows, sink.Ticks.Distinct().Count());
+        Assert.Equal(0, SegmentReader.RowsMaterialised - made);
+        Assert.Equal(Rows, SegmentReader.RowsTakenOffColumns - offColumns);
+    }
+
+    /// <summary>
+    /// A read that hands whole pages to a sink yields no row, and still hands its consumer a
+    /// pending step by the query's pace (<see cref="ScanPace"/>) — here set to be due at every
+    /// page, on a fixture far too small to take the default's 50 ms.
+    /// </summary>
+    [Fact]
+    public async Task AReadThatYieldsNoRowStillPauses()
+    {
+        var paced = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance)
+        {
+            ScanYieldInterval = TimeSpan.Zero,
+        };
+
+        var sink = new Taking();
+        await using var scan = paced.ExecuteAsync(Request(null), sink).GetAsyncEnumerator();
+        ValueTask<bool> only = scan.MoveNextAsync();
+        Assert.False(only.IsCompleted, "the scan of every page ran inside one synchronous step");
+        Assert.False(await only);
+        Assert.Equal(Rows, sink.Ticks.Count);
+
+        // The same read at the default pace has no reason to pause on so little, and need not.
+        var steady = new Taking();
+        Assert.Empty(await StreamAsync(Request(null), steady));
+        Assert.Equal(Rows, steady.Ticks.Count);
+    }
+
+    /// <summary>
+    /// A row the columns answer for is handed over when it matches and ruled out when it does
+    /// not; what is built is the rows they do not answer for, matching or not.
+    /// </summary>
+    [Theory]
+    [InlineData("Elapsed > 4500")]
+    [InlineData("not (Elapsed > 4500)")]
+    [InlineData("Elapsed > 2000 and Elapsed < 2100 or Elapsed = 5")]
+    public async Task OnlyTheRowsTheColumnsDoNotAnswerForAreBuilt(string filter)
+    {
+        var everything = await RunAsync(null, forward: true);
+        var compiled   = CompiledFilter.Compile(filter);
+
+        int answered = 0, left = 0;
+        for (int i = 0; i < everything.Count; i++)
+        {
+            if (!PageAnswersForElapsed(i)) left++;
+            else if (compiled.Matches(everything[i])) answered++;
+        }
+        Assert.True(answered > 0 && left > 0);
+
+        long made = SegmentReader.RowsMaterialised;
+        var sink = new Taking();
+        await StreamAsync(Request(filter), sink);
+
+        Assert.Equal(answered, sink.Ticks.Count);
+        Assert.Equal(left, SegmentReader.RowsMaterialised - made);
+    }
+
+    /// <summary>The time window is the read's, not the filter's: a row outside it is offered to nobody.</summary>
+    [Fact]
+    public async Task ARowOutsideTheWindowIsNotHandedOver()
+    {
+        var from = new DateTimeOffset(BaseTicks + 1000 * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+        var to   = new DateTimeOffset(BaseTicks + 1999 * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+
+        var sink   = new Taking();
+        var stream = await StreamAsync(new QueryRequest { Filter = "has(Row)", Count = int.MaxValue, FromUtc = from, ToUtc = to }, sink);
+
+        // Row is in every row that has properties; the rows that have none are ruled out.
+        int owed = Enumerable.Range(1000, 1000).Count(static i => HeldBy(i) != Held.NoProperties);
+        Assert.Equal(owed, sink.Ticks.Count + stream.Count);
+        Assert.True(sink.Ticks.Count > owed / 2);
+        Assert.All(sink.Ticks, ticks => Assert.InRange(ticks, from.UtcTicks, to.UtcTicks));
+    }
+
+    /// <summary>
+    /// A level set of the request's own, or a cursor, narrows by more than the filter a page
+    /// vouches for: such a request is read as if it had no sink.
+    /// </summary>
+    [Fact]
+    public async Task ARequestThatNarrowsByMoreThanItsFilterHandsNothingOver()
+    {
+        var sink   = new Taking();
+        var stream = await StreamAsync(
+            new QueryRequest { Filter = "has(Row)", Count = int.MaxValue, Levels = [LogLevel.Error] }, sink);
+        Assert.Empty(sink.Ticks);
+        Assert.NotEmpty(stream);
+        Assert.All(stream, static e => Assert.Equal(LogLevel.Error, e.Level));
+
+        var after = stream[10];
+        stream = await StreamAsync(
+            new QueryRequest { Filter = "has(Row)", Count = int.MaxValue, AfterTimestampTicks = after.Timestamp.UtcTicks, AfterEventId = after.Id }, sink);
+        Assert.Empty(sink.Ticks);
+        Assert.NotEmpty(stream);
+    }
+
+    /// <summary>A sink that has enough ends the read: no further page is opened for it.</summary>
+    [Fact]
+    public async Task AFullSinkEndsTheRead()
+    {
+        var sink = new Taking(fullAfterPages: 2);
+        await StreamAsync(Request(null), sink);
+
+        Assert.Equal(2, sink.Pages);
+        Assert.InRange(sink.Ticks.Count, 1, Rows - 1);
+        Assert.Equal(sink.Ticks.Count, sink.Ticks.Distinct().Count());
+    }
+
+    /// <summary>What can never be vouched for: a filter every match of which passes something the columns do not hold.</summary>
+    [Theory]
+    [InlineData("request took")]
+    [InlineData("Elapsed > 5 and request")]
+    [InlineData("@x.type = 'System.Exception'")]
+    [InlineData("has(@x)")]
+    [InlineData("Tags[0] = 'alpha'")]
+    [InlineData("Elapsed = Row")]
+    public void AFilterTheColumnsCannotAnswerVouchesForNothing(string filter) =>
+        Assert.Null(CompiledFilter.Compile(filter).PageVouch);
+
+    /// <summary>And what can: an "or" vouches by either side, an "and" only by both.</summary>
+    [Theory]
+    [InlineData("Elapsed > 5900 or request")]
+    [InlineData("not (Elapsed > 5 and request)")]
+    [InlineData(null)]
+    [InlineData("")]
+    public void AFilterOneSideOfWhichTheColumnsAnswerVouchesByThatSide(string? filter) =>
+        Assert.NotNull(CompiledFilter.Compile(filter).PageVouch);
 
     /// <summary>
     /// The premise of the theory above: its filters do split the fixture. One that matched every
@@ -455,18 +740,22 @@ public sealed class PageFilterTests : IAsyncLifetime
     public void AFilterTheColumnsCannotRuleOutARowOfHasNoPagePart(string filter) =>
         Assert.Null(CompiledFilter.Compile(filter).PageFilter);
 
-    /// <summary>The same parts beside something the columns do read: the page part is there, and reads only that.</summary>
+    /// <summary>
+    /// The same parts beside something the columns do read: the page part is there, and reads only
+    /// that. What it rules out is counted of the rows the read wanted — for the last filter the
+    /// ones an index named for its word, two templates of the three, and not the whole fixture.
+    /// </summary>
     [Theory]
-    [InlineData("Elapsed > 5900 and (Path = '/health' or request)")]
-    [InlineData("Elapsed > 5900 and request")]
-    [InlineData("not (Elapsed <= 5900 or request)")]
-    [InlineData("(Elapsed > 5900 or Path = '/health') and request")]
-    public async Task APartTheColumnsCannotReadLeavesTheRestToThem(string filter)
+    [InlineData("Elapsed > 5900 and (Path = '/health' or request)", Rows / 2)]
+    [InlineData("Elapsed > 5900 and request", Rows / 2)]
+    [InlineData("not (Elapsed <= 5900 or request)", Rows / 2)]
+    [InlineData("(Elapsed > 5900 or Path = '/health') and request", Rows / 3)]
+    public async Task APartTheColumnsCannotReadLeavesTheRestToThem(string filter, int atLeast)
     {
         Assert.NotNull(CompiledFilter.Compile(filter).PageFilter);
 
         long ruledOut = SegmentReader.RowsRuledOut;
         await RunAsync(filter, forward: false);
-        Assert.True(SegmentReader.RowsRuledOut - ruledOut > Rows / 2, $"{SegmentReader.RowsRuledOut - ruledOut} rows ruled out");
+        Assert.True(SegmentReader.RowsRuledOut - ruledOut > atLeast, $"{SegmentReader.RowsRuledOut - ruledOut} rows ruled out");
     }
 }

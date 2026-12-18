@@ -57,7 +57,8 @@ internal sealed class PageSession
     public readonly PageColumns Columns;
 
     private byte[]  _stored  = [];
-    private ulong[] _rowBits = [];
+    private ulong[] _rowBits  = [];
+    private ulong[] _sureBits = [];
 
     private PageSession() => Columns = new PageColumns(Page);
 
@@ -78,6 +79,22 @@ internal sealed class PageSession
         bits.Fill(ulong.MaxValue);
         if ((rows & 63) != 0) bits[words - 1] = (1UL << (rows & 63)) - 1;
         return _rowBits;
+    }
+
+    /// <summary>
+    /// A second set of <see cref="RowBits"/>'s size, all zero: the rows a filter vouches for.
+    /// </summary>
+    public ulong[] SureBits(int rows)
+    {
+        int words = (rows + 63) >> 6;
+        if (_sureBits.Length < words)
+        {
+            ulong[] grown = ArrayPool<ulong>.Shared.Rent(words);
+            if (_sureBits.Length > 0) ArrayPool<ulong>.Shared.Return(_sureBits);
+            _sureBits = grown;
+        }
+        _sureBits.AsSpan(0, words).Clear();
+        return _sureBits;
     }
 
     /// <summary>
@@ -114,6 +131,11 @@ internal sealed class PageSession
         {
             ArrayPool<ulong>.Shared.Return(session._rowBits);
             session._rowBits = [];
+        }
+        if (session._sureBits.Length > 0)
+        {
+            ArrayPool<ulong>.Shared.Return(session._sureBits);
+            session._sureBits = [];
         }
         if (session._stored.Length > 0)
         {

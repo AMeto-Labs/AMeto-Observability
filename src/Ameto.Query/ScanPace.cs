@@ -84,6 +84,19 @@ internal sealed class ScanPace
     /// context. Awaiting it allocates nothing beyond the state machine box the iterator creates on
     /// its first pending await, once.
     /// </summary>
+    /// <summary>
+    /// <see cref="Due"/> for a step that is a page of rows and not one: the clock is read at
+    /// every call, since a page is as much work as the rows <see cref="Due"/> counts between reads.
+    /// </summary>
+    public bool DueNow()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now - _lastYieldStamp < _intervalStamps) return false;
+        _lastYieldStamp = now;
+        _untilClockRead = EventsPerClockRead;
+        return true;
+    }
+
     public static ConfiguredTaskAwaitable Yield() =>
         Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 }

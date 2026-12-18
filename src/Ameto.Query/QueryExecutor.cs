@@ -84,8 +84,29 @@ public sealed class QueryExecutor : IQueryExecutor
 
     // ── IQueryExecutor ────────────────────────────────────────────────────────
 
-    public async IAsyncEnumerable<LogEvent> ExecuteAsync(
+    public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default)
+        => ExecuteAsync(request, sink: null, ct);
+
+    /// <summary>
+    /// The same query for a reader that wants something OF the matching events — how many, a sum,
+    /// the values of a property — and not the events: where a page of a cold segment can say for
+    /// certain which of its rows match (<see cref="CompiledFilter.PageVouch"/>), those rows are
+    /// offered to <paramref name="sink"/> off the page's columns, and the ones it takes are never
+    /// built and are NOT in the stream.
+    ///
+    /// <para>Everything else still is, filtered as ever and in order: the hot tier's events, the
+    /// rows a page could not vouch for, the rows the sink left, the rows of a file older than v8.
+    /// So the matches of the query are the rows the sink took together with the events
+    /// enumerated, each exactly once, and a caller adds the two up. The rows the sink takes come
+    /// in no order relative to the stream. <see cref="QueryRequest.Count"/> bounds the stream
+    /// alone; the sink says for itself when it has enough (<see cref="PageRowSink.Full"/>).</para>
+    ///
+    /// <para>A request that narrows by more than its filter and window — a level set of its own, a
+    /// cursor — is read as if it had no sink: every row comes in the stream.</para>
+    /// </summary>
+    internal async IAsyncEnumerable<LogEvent> ExecuteAsync(
         QueryRequest request,
+        PageRowSink? sink,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
         // A caller that runs the same request shape over and over (the live tail, once per
@@ -112,6 +133,10 @@ public sealed class QueryExecutor : IQueryExecutor
         var  afterId  = request.AfterEventId;
         var  afterTs  = request.AfterTimestampTicks;
         var  levels   = request.Levels;
+
+        // What a page vouches for is a match of the FILTER, inside the window the reader is given.
+        // A level set or a cursor of the request's own is neither, and is applied to built rows.
+        PageFilter? vouch = sink is not null && levels is null && afterId is null && afterTs is null ? filter.PageVouch : null;
 
         // The cursor is the tightest time bound the request carries: everything strictly
         // past it in the query direction was already served, so page k must not re-open
@@ -235,8 +260,13 @@ public sealed class QueryExecutor : IQueryExecutor
             // a consumer that sends while the scan works never gets the chance (see ScanPace).
             var pace      = new ScanPace(ScanYieldInterval);
             var hotStream = HotEventsAsync(hotReader, filter, from, to, afterTs, afterId, forward, levels, pace, ct);
+            // What the segment scans ask each page: the filter's reading of its columns, where it
+            // has one, and with it the pace — a page whose rows are all ruled out or handed to a
+            // sink yields none, and the scan must still pause between such pages.
+            PageRowFilter? pageFilter = (PageRowFilter?)vouch ?? filter.PageFilter;
+            var taken = pageFilter is null ? null : new PagesTaken(pageFilter, vouch is null ? null : sink, pace);
 
-            await foreach (var ev in MergeSourcesAsync(hotStream, window, pins, filter, levels, from, to, afterTs, afterId, forward, pace, ct))
+            await foreach (var ev in MergeSourcesAsync(hotStream, window, pins, filter, levels, from, to, afterTs, afterId, forward, pace, taken, ct))
             {
                 if (ct.IsCancellationRequested) yield break;
                 yield return ev;
@@ -558,6 +588,26 @@ public sealed class QueryExecutor : IQueryExecutor
     /// — the caller owns and releases them, after this method's finally has closed every reader
     /// mapped from one.
     /// </param>
+    /// <summary>
+    /// What a segment scan puts to each page before it builds a row of it: the filter's reading of
+    /// the page's columns, the caller's sink where the read has one and the filter vouches for
+    /// rows, and the query's one pace (<see cref="ScanPace"/>).
+    ///
+    /// <para>The pace is here because the rows are not. A scan paused at the rows it looked at
+    /// while it built every one of them; a page whose rows are ruled out off its columns, or
+    /// handed to a sink, yields none, so a search for something rare would run through the whole
+    /// store in one synchronous step and its consumer would never get to send what it has. The
+    /// reader asks after every page instead.</para>
+    /// </summary>
+    private sealed class PagesTaken(PageRowFilter filter, PageRowSink? sink, ScanPace pace) : PageRowSink
+    {
+        public PageRowFilter Filter => filter;
+
+        public override void Take(PageColumns page, Span<ulong> rows) => sink?.Take(page, rows);
+        public override bool Full    => sink is { Full: true };
+        public override bool Pause() => pace.DueNow();
+    }
+
     private async IAsyncEnumerable<LogEvent> MergeSourcesAsync(
         IAsyncEnumerable<LogEvent>           hotStream,
         IReadOnlyList<SegmentInfo>           segInfos,
@@ -570,6 +620,7 @@ public sealed class QueryExecutor : IQueryExecutor
         Ameto.Core.EventId?                 afterId,
         bool                                 forward,
         ScanPace                             pace,
+        PagesTaken?                          taken,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         long fromTicks = from?.UtcTicks ?? long.MinValue;
@@ -668,6 +719,10 @@ public sealed class QueryExecutor : IQueryExecutor
             {
                 while (true)
                 {
+                    // A sink with enough has no use for another segment, and what the stream still
+                    // holds its consumer is about to leave.
+                    if (taken is { Full: true }) return;
+
                     if (next == survivors.Count)
                     {
                         if (checkedUpTo == order.Length || !CouldBeat(order[checkedUpTo].Info)) return;
@@ -708,7 +763,7 @@ public sealed class QueryExecutor : IQueryExecutor
                     // primed or not, so the scan must not dispose what it did not open. So is
                     // the pin, which the scan maps its own reader from when there is none.
                     var stream = ScanSegmentAsync(segInfo, filter, levels, segPlan, segReader, segPin,
-                                                  from, to, afterTs, afterId, !forward, pace, ct);
+                                                  from, to, afterTs, afterId, !forward, pace, taken, ct);
                     var newIt = stream.GetAsyncEnumerator(ct);
                     if (await newIt.MoveNextAsync())
                     {
@@ -1719,6 +1774,7 @@ public sealed class QueryExecutor : IQueryExecutor
         Ameto.Core.EventId? afterId,
         bool reversed,
         ScanPace pace,
+        PagesTaken? taken,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         SegmentReader? opened = null;
@@ -1752,9 +1808,13 @@ public sealed class QueryExecutor : IQueryExecutor
             //
             // Either way the filter reads each page's columns first, where it can
             // (CompiledFilter.PageFilter), and the rows it rules out there are never built.
+            //
+            // A read with a sink asks the same of the filter's fuller reading, which rules out no
+            // less and vouches besides; the rows the sink takes are not among those that follow.
+            // And the reader pauses by the query's pace after each page it puts to the filter.
             var events = plan is not null && borrowed is not null
-                ? reader.ReadGroupsAsync(plan, filter.PageFilter, from, to, reversed, ct)
-                : reader.ReadEventsAsync(null, filter.PageFilter, from, to, reversed, ct);
+                ? reader.ReadGroupsAsync(plan, taken?.Filter, taken, from, to, reversed, ct)
+                : reader.ReadEventsAsync(null, taken?.Filter, taken, from, to, reversed, ct);
             await foreach (var ev in events)
             {
                 if (pace.Due()) await ScanPace.Yield();
