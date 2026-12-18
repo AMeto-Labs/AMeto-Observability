@@ -29,7 +29,9 @@ import { PropertyMenuComponent } from '../../shared/components/property-menu/pro
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
-import { TRACEQL_TOKENS, TraceFilterFields, tqlString, traceqlFromFilters } from '../../shared/utils/traceql';
+import {
+  TRACEQL_TOKENS, TraceFilterFields, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters, windowForMinimum,
+} from '../../shared/utils/traceql';
 
 /**
  * Who asked for a load of the trace list.
@@ -1720,33 +1722,22 @@ export class TracesComponent implements OnInit, OnDestroy {
    * set — a plain Clear (which blanks every field before calling applyFilters) records nothing.
    */
   private synthesizeTraceql(): string {
-    // Two fields are ALL-or-nothing here: the span-name box matches by case-insensitive
-    // SUBSTRING server-side while the grammar's `=` is exact, and the history records an HTTP
-    // status only as one code the list reads, not a bucket pick ('2xx'/'4xx'/'5xx'). Dropping just the
-    // offending field from a COMBINED search would record a strictly WIDER query than the one
-    // that ran — replayed, it silently returns more than the user saw. A search touching
-    // either is therefore not recorded at all: no entry beats an entry that lies about what
-    // it will find, in either direction.
+    // Two fields are ALL-or-nothing here, as they were before the spelling could write them: a span
+    // name, and an HTTP status other than one code — a class ('2xx'/'4xx'/'5xx'). A search touching
+    // either is not recorded at all. Dropping just that field from a COMBINED search would record a
+    // strictly WIDER query than the one that ran — replayed, it silently returns more than the user
+    // saw: no entry beats an entry that lies about what it will find, in either direction.
     if (this.filterName) return '';
-    if (this.filterHttpStatus && (this.httpUnknown() || !/^\d+$/.test(this.filterHttpStatus))) return '';
-    // Nor is a search the list refuses (D7). A status off the page's address that is none of the
-    // three the list reads, in any case: TraceQL took one it did not know for unset, and replayed
-    // another search. A minimum above the maximum, a bound above the longest a span can last:
-    // recorded, each would replay as an empty list, not as the refusal. Any other bound it refuses
-    // is one the query does not spell (below).
-    if (this.filterStatus && !/^(unset|ok|error)$/i.test(this.filterStatus.trim())) return '';
-    const min = this.filterMinDurationMs, max = this.filterMaxDurationMs;
-    if (min != null && max != null && min > max) return '';
-    if ((min ?? 0) > LONGEST_SPAN_MS || (max ?? 0) > LONGEST_SPAN_MS) return '';
-    // A field the query leaves out — a duration bound it does not spell yet (traceqlFromFilters'
-    // dropped) — makes it wider than the search: not recorded either.
-    const tql = traceqlFromFilters(this.filterFields());
-    return tql.dropped.length ? '' : tql.query;
+    if (this.filterHttpStatus && !/^\d+$/.test(this.filterHttpStatus)) return '';
+    // Nor is a search the list refuses (D7): recorded, it would replay as an empty list, not as the
+    // refusal. The same check keeps it out of a rule (createAlert).
+    const fields = this.filterFields();
+    return listRefuses(fields) ? '' : traceqlFromFilters(fields).query;
   }
 
   /** The Filter mode's fields, as traceqlFromFilters reads them. */
   private filterFields(): TraceFilterFields {
-    // NaN for text that is no number: a bound the query cannot spell, and the rule editor names it.
+    // NaN for text that is no number: a bound the list refuses (listRefuses), in the page's words.
     const ms = (field: ElementRef<HTMLInputElement> | undefined, value: number | null) => this.unread(field) ? NaN : value;
     return {
       service: this.filterService, name: this.filterName, status: this.filterStatus,
@@ -1766,22 +1757,28 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   /**
-   * A rule from the search on screen (design canvas, «Алерты», entry points): in TraceQL mode the
-   * query as typed; in Filter mode its fields spelled as TraceQL (traceqlFromFilters), with the mode
-   * — the editor says that the page lists traces and the rule counts spans — the span name, which
-   * the bar matches as a part of a name and TraceQL whole, to mark, and the fields the query leaves
-   * out — a duration bound it does not carry yet (TEMPORARY, see traceqlFromFilters), an HTTP status
-   * that is none — for the editor to say so. The server's parser reads the query there, as it reads
-   * it here.
+   * A rule from the search on screen (design canvas, «Алерты», entry points and Alerts-from-traces):
+   * in TraceQL mode the query as typed; in Filter mode its fields spelled as TraceQL
+   * (traceqlFromFilters), what a rule on it counts, the service and the status the editor's words
+   * name, a name made of the fields, and a minimum duration the editor widens the window for. The
+   * server's parser reads the query there, as it reads it here.
+   *
+   * <p>A Filter mode search the list refuses (listRefuses) is no rule — it would count 0 for ever.
+   * Alert runs it, as Apply does, and the page says why in its own words.</p>
    */
   createAlert(): void {
     if (this.traceqlMode()) {
       void this.router.navigate(['/signals/rules/new'], { queryParams: { from: 'traces', q: this.traceqlInput.trim() || null } });
       return;
     }
-    const tql = traceqlFromFilters(this.filterFields());
+    const fields = this.filterFields();
+    if (listRefuses(fields)) { this.applyFilters(); return; }
+    const tql = traceqlFromFilters(fields);
+    const min = fields.minMs;
     void this.router.navigate(['/signals/rules/new'], { queryParams: {
-      from: 'traces', mode: 'filter', q: tql.query || null, inexact: tql.inexactName, dropped: tql.dropped.join(',') || null,
+      from: 'traces', mode: 'filter', q: tql.query || null, counts: tql.counts,
+      service: fields.service.trim() || null, status: fields.status || null, name: ruleNameFromFilters(fields) || null,
+      min: min != null && windowForMinimum(min) != null ? String(min) : null,
     } });
   }
 
@@ -2281,9 +2278,6 @@ export class TracesComponent implements OnInit, OnDestroy {
 function isZeroId(id: string): boolean {
   return !id || /^0+$/.test(id);
 }
-
-/** The longest a span can last, in milliseconds — `long.MaxValue` nanoseconds: a bound above it the list refuses (D7). */
-const LONGEST_SPAN_MS = 9_223_372_036_854.775807;
 
 /**
  * A Min or Max ms off the page's address: the number it spells, or null — no bound — for a blank
