@@ -218,6 +218,7 @@
   <!-- ══ SILENCES & MAINTENANCE ════════════════════════════════════════════ -->
   @if (tab() === 'silences') {
     <div class="sub-hdr">Active silences</div>
+    <p class="mute-hint">A silence mutes a rule's notifications. The resolve of an incident announced before it still goes out.</p>
     @if (!silences().length) {
       <div class="panel-empty sm">No active silences.</div>
     } @else {
@@ -257,7 +258,7 @@
         <button class="btn-secondary" (click)="addMaintenance()" [disabled]="!maintDraft.name.trim()">+ Add</button>
       </div>
     }
-    <p class="maint-hint">Times are UTC. While a window is active, matching rules' notifications are muted.</p>
+    <p class="mute-hint">Times are UTC. While a window is active, matching rules' notifications are muted. The resolve of an incident announced before it still goes out.</p>
 
     @if (maintenance().length) {
       <div class="silences">

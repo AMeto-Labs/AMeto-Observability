@@ -189,6 +189,7 @@
 .sub-hdr { font-size: var(--fs-2xs); font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: var(--ls-caps);
   color: var(--text-muted); margin: 4px 0 6px; }
 .sub-hdr.maint-top { margin-top: 16px; }
+.mute-hint { font-size: var(--fs-xs); color: var(--text-muted); margin: 0 0 10px; }
 .maint-add {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;
   background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-card); padding: var(--gap) var(--section-pad);
@@ -207,7 +208,6 @@
   &:hover { color: var(--text-primary); }
   &.on { background: var(--accent); color: #000; border-color: var(--accent); font-weight: var(--fw-semibold); }
 }
-.maint-hint { font-size: var(--fs-xs); color: var(--text-muted); margin: 0 0 10px; }
 .maint-active { font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: var(--success); }
 // ── Phone ─────────────────────────────────────────────────────────────────────
 @include bp.below(bp.$bp-sm) {

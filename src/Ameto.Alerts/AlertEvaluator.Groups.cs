@@ -1011,7 +1011,7 @@ public sealed partial class AlertEvaluator
         gs.Group.Id, gs.WrittenKey ?? gs.Group.Parts, gs.State.State, gs.State.LastValue, gs.State.PendingSince,
         gs.State.LastFiredAt, gs.State.EvaluatedAt == default ? null : gs.State.EvaluatedAt,
         gs.State.FiringSince, gs.LastSeen, gs.State.AckedAt, gs.State.AckedBy, gs.State.Escalated, gs.DefinitionHash,
-        Open: gs.State.Open, Missed: gs.State.Missed);
+        Open: gs.State.Open, Missed: gs.State.Missed, Reached: gs.State.Reached);
 
     /// <summary>
     /// An acknowledgement, or its withdrawal, of a rule's groups (<paramref name="change"/>, under
@@ -1187,7 +1187,7 @@ public sealed partial class AlertEvaluator
     private static AlertGroupNotice Notice(GroupState gs, double value, string? note = null) => new()
     {
         Id = gs.Group.Id, Key = gs.Group.Parts, Label = gs.Group.Label, Value = value, Note = note,
-        Open = gs.State.Open, Missed = gs.State.Missed,
+        Open = gs.State.Open, Missed = gs.State.Missed, Reached = gs.State.Reached,
     };
 
     /// <summary>The close of a group that ends as it stands, for <paramref name="note"/>, not for its value.</summary>
@@ -1435,13 +1435,13 @@ public sealed partial class AlertEvaluator
     /// Keeps that a check passed a rule by, and why — shown in its state, not only in the log once a
     /// minute. The time is the first skip of the run: a rule blind for an hour says an hour, whatever
     /// the reason was at each check. The rest is the last check's: its reason, how many groups it left
-    /// undecided, and the words of the filter's fault that failed it (<see cref="AlertSkip.Error"/>).
+    /// undecided, and the words of the filter's fault that failed it (<see cref="AlertSkip.Error"/>) —
+    /// kept with the filter the check ran, so a rule saved with another is not shown them (<see cref="GetStates"/>).
     /// </summary>
     private void NoteSkipped(AlertRule rule, string reason, DateTimeOffset now, int? groups = null, string? error = null) =>
-        _skipped.AddOrUpdate(rule.Id, static (_, a) => new AlertSkip(a.Reason, a.Now, a.Groups, a.Error),
-            static (_, old, a) => old.Reason == a.Reason && old.Groups == a.Groups && old.Error == a.Error
-                ? old : old with { Reason = a.Reason, Groups = a.Groups, Error = a.Error },
-            (Reason: reason, Now: now, Groups: groups, Error: error));
+        _skipped.AddOrUpdate(rule.Id, static (_, a) => (a.Skip, a.Source, a.Filter),
+            static (_, old, a) => (a.Skip with { Since = old.Skip.Since }, a.Source, a.Filter),
+            (Skip: new AlertSkip(reason, now, groups, error), rule.Source, rule.Filter));
 
     /// <summary>
     /// After a check that read the rule: no longer skipped — unless the read was partial, or a

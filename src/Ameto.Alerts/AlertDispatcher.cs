@@ -117,6 +117,11 @@ public sealed class AlertDispatcher
     /// receivers; a receiver no send of the check goes to has none. Each part holds, event by event in
     /// the order given, the receiver's channels that take the event (<see cref="Takes"/>), with what of
     /// it the receiver is to get (<see cref="AlertFiredEvent.For"/>).
+    ///
+    /// <para>A resolve whose severity none of a receiver's channels takes — the rule's lowered since the
+    /// trigger, or the channel's least severity raised — still goes to the receiver if it was handed
+    /// something of the incident (<see cref="AlertFiredEvent.ForReached"/>), by each of its channels, as a
+    /// resolve does: nothing after it would close what the receiver opened.</para>
     /// </summary>
     internal static List<ReceiverPart> PartsOf(IReadOnlyList<AlertFiredEvent> events)
     {
@@ -126,6 +131,7 @@ public sealed class AlertDispatcher
         var ids      = new string[channels.Count];
         var of       = new ReceiverPart[channels.Count];
         var byKey    = new Dictionary<string, ReceiverPart>(StringComparer.Ordinal);
+        var resolves = new HashSet<ReceiverPart>();   // those a resolve goes to at the rule's severity now
         for (int i = 0; i < channels.Count; i++)
         {
             string receiver = ReceiverOf(channels[i]);
@@ -136,10 +142,16 @@ public sealed class AlertDispatcher
             }
             of[i]  = part;
             ids[i] = AlertGroup.IdOf(receiver);
+            if (SeverityAllows(channels[i], events[0].Rule.Severity)) resolves.Add(part);
         }
         foreach (var e in events)
             for (int i = 0; i < channels.Count; i++)
-                if (Takes(channels[i], e) && e.For(ids[i]) is { } its) of[i].Sends.Add((channels[i], its));
+            {
+                var its = Takes(channels[i], e) ? e.For(ids[i])
+                        : e.State == AlertState.Ok && !resolves.Contains(of[i]) ? e.ForReached(ids[i])
+                        : null;
+                if (its is not null) of[i].Sends.Add((channels[i], its));
+            }
         parts.RemoveAll(static p => p.Sends.Count == 0);
         return parts;
     }
@@ -181,7 +193,8 @@ public sealed class AlertDispatcher
     /// <summary>
     /// Whether a channel takes an event: a test hits every channel; otherwise a channel must pass
     /// its severity gate, and the tier must match (escalation events → escalation-only channels;
-    /// the initial firing → non-escalation channels; a resolve → all matching channels).
+    /// the initial firing → non-escalation channels; a resolve → all matching channels — and the
+    /// receivers that have the incident open, whatever the gate, <see cref="PartsOf"/>).
     /// </summary>
     private static bool Takes(AlertChannel c, AlertFiredEvent f) =>
         f.IsTest || (f.State == AlertState.Ok ? SeverityAllows(c, f.Rule.Severity) : TakesFiring(c, f.Rule.Severity, f.IsEscalation));

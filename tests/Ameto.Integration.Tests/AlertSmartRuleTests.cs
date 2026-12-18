@@ -144,13 +144,14 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         public TimeSpan        For        = TimeSpan.Zero;
         public TimeSpan        Cooldown   = TimeSpan.Zero;
         public TimeSpan        Escalate   = TimeSpan.Zero;
+        public AlertSeverity   Severity   = AlertSeverity.Warning;
         public IReadOnlyList<AlertChannel> Channels = [Hook(Main)];
 
         public AlertRule Build() => new()
         {
             Id = Id, Name = Id, Enabled = Enabled, Source = AlertSource.Log, Filter = Filter, Measure = Measure, GroupBy = GroupBy,
             PerGroup = PerGroup, MaxGroups = MaxGroups, NoData = NoData, Comparator = Comparator, Threshold = Threshold,
-            Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate, Channels = Channels,
+            Window = Window, For = For, Cooldown = Cooldown, RepeatInterval = Repeat, EscalateAfter = Escalate, Severity = Severity, Channels = Channels,
         };
     }
 
@@ -1942,7 +1943,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(2));
         await restarted.EvaluateOnceAsync(_t0.AddMinutes(3));
         Assert.Empty(_sent);
-        Assert.Equal(row, StoredState(rule));
+        AssertSameRow(row, StoredState(rule));
         Assert.Single(_log.Lines, l => l.StartsWith(
             "Alert rule unread has a state on disk, and is not among the rules this server could read", StringComparison.Ordinal));
         Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Alert rule unread is deleted", StringComparison.Ordinal));
@@ -2023,7 +2024,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         Assert.Empty(_sent);
         Assert.Null(StoredState(gone));
         Assert.Single(_log.Lines, l => l.Contains("Alert rule gone-beside is deleted, and 1 incident(s) of it were firing", StringComparison.Ordinal));
-        Assert.Equal(kept, StoredState(unread));
+        AssertSameRow(kept, StoredState(unread));
         Assert.Single(_log.Lines, l => l.Contains("Alert rule unread-beside has a state on disk", StringComparison.Ordinal));
     }
 
@@ -2534,6 +2535,15 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
     /// <summary>A rule's own row in <c>alert_state</c>; null when it has none.</summary>
     private AlertStateRow? StoredState(AlertRule rule) => _persist.LoadStates().SingleOrDefault(s => s.RuleId == rule.Id);
+
+    /// <summary>The same row, its sets of receivers by what they hold: a record compares them as references.</summary>
+    private static void AssertSameRow(AlertStateRow? expected, AlertStateRow? actual)
+    {
+        Assert.NotNull(expected);
+        Assert.Equal(expected with { Missed = null, Reached = null }, actual! with { Missed = null, Reached = null });
+        Assert.Equal(expected.Missed?.Order(), actual.Missed?.Order());
+        Assert.Equal(expected.Reached?.Order(), actual.Reached?.Order());
+    }
 
     // ── Search slots ─────────────────────────────────────────────────────────────
 
