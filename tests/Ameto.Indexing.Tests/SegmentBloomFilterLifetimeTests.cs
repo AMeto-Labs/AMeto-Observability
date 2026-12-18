@@ -103,10 +103,9 @@ public sealed class SegmentBloomFilterLifetimeTests
     }
 
     /// <summary>
-    /// The two counters are managed state and <c>ISegmentIndexSink</c> requires them to outlive
-    /// disposal — the writer seals a group, disposes the sink, and sizes the next group from what
-    /// this one measured. Guarding them alongside the bits would have broken that contract, so the
-    /// exemption is pinned here rather than left to the comment on it.
+    /// The two counters are managed state and are documented to outlive disposal: only the bits
+    /// are native. Guarding them alongside the bits would break that, so the exemption is pinned
+    /// here rather than left to the comment on it.
     /// </summary>
     [Fact]
     public void Term_counters_stay_readable_after_dispose()

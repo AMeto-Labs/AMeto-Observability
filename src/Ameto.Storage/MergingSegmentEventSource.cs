@@ -428,7 +428,6 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
     private          int                  _heapCount;
     private          bool                 _advancePending;
     private          bool                 _pageTaken;   // what is pending is a whole page of the top cursor, not one row
-    private          long                 _remaining;
 
     internal MergingSegmentEventSource(IReadOnlyList<SegmentReader> readers)
     {
@@ -448,10 +447,7 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
         try
         {
             for (int i = 0; i < readers.Count; i++)
-            {
-                _remaining += readers[i].Info.EventCount;
                 if (_cursors[i].MoveNext()) _heap[_heapCount++] = i;
-            }
             for (int i = _heapCount / 2 - 1; i >= 0; i--) SiftDown(i);
         }
         catch
@@ -480,9 +476,6 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
             throw;
         }
     }
-
-    /// <summary>Exact, not an estimate: every source's event count is in its file header.</summary>
-    public long RemainingEventHint => Math.Max(0, _remaining);
 
     /// <summary>
     /// Moves the top cursor past what was handed out last, a row or a whole page. The previous
@@ -546,7 +539,6 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
         var page = _cursors[_heap[0]].TakePage(sink, counts);
         _advancePending = true;
         _pageTaken      = true;
-        _remaining     -= page.Rows;
         return page;
     }
 
@@ -558,7 +550,6 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
 
         ev = _cursors[_heap[0]].Current;
         _advancePending = true;
-        _remaining--;
         return true;
     }
 

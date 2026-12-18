@@ -67,9 +67,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// avoid a circular project reference; null until it is wired, which is why merge waits.
     ///
     /// <para>A FRESH sink per group is the mechanism that keeps peak index-build memory
-    /// O(group) rather than O(segment) — the accumulators die at the boundary. The sink must
-    /// emit posting-list offsets as the FILE ordinals the writer hands it, not group-local
-    /// ones.</para>
+    /// O(group) rather than O(segment) — what a sink holds goes at the boundary.</para>
     /// </summary>
     public SegmentIndexSinkFactory? IndexSinkFactory
     {

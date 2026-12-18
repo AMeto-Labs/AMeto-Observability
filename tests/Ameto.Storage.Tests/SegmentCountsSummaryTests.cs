@@ -393,8 +393,8 @@ public sealed class SegmentCountsSummaryTests
 
         var ea = new List<string>();
         var eb = new List<string>();
-        await foreach (var e in a.ReadEventsAsync(null, null, null)) ea.Add(Describe(e));
-        await foreach (var e in b.ReadEventsAsync(null, null, null)) eb.Add(Describe(e));
+        await foreach (var e in a.ReadEventsAsync(null, null)) ea.Add(Describe(e));
+        await foreach (var e in b.ReadEventsAsync(null, null)) eb.Add(Describe(e));
         Assert.Equal(eb, ea);
         Assert.Equal(events.Count, ea.Count);
     }
@@ -590,7 +590,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory   = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory   = static () => new PageIndexBuilder();
         engine._segmentsCarryCounts = carryCounts;
         // The boot scan of the empty directory ends before the first write: until it has, a
         // backfill pass sweeps no row and the progress reads NotYet (#158 review M1), by design.
@@ -831,7 +831,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         int names = SegmentCountsBuilder.MaxServiceBytesTotal / 1_000 + 2;
         var buf = new ArrayBufferWriter<byte>(64);
         for (int i = 0; i < names; i++)
@@ -979,7 +979,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
         await using var booting = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromHours(1), bootScanHeldUntil: held.Task);
-        booting.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        booting.IndexSinkFactory = static () => new PageIndexBuilder();
 
         var pass = await booting.BackfillCountsOnceAsync(CancellationToken.None, dutyCycle: 1);
         Assert.Equal(0, pass.Swept);
@@ -1120,7 +1120,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
         await using var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromHours(1), bootScanHeldUntil: held.Task);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         int calls = 0;
         engine._beforeBackfillSegment = _ =>
         {
@@ -1153,7 +1153,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         engine.CatalogLoaded.GetAwaiter().GetResult();
         return engine;
     }
@@ -1196,7 +1196,7 @@ public sealed class SegmentCountsEngineTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         // Two Error segments in a long-sealed bucket: the planner merges such a pair.
         var buf = new ArrayBufferWriter<byte>(64);

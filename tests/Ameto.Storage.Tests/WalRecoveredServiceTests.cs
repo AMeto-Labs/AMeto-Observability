@@ -242,7 +242,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
         long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
 
         // Flushed normally, indexed, before the crash.
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         for (int n = 0; n < 20; n++) Write(old + n * TimeSpan.TicksPerSecond, NonAscii, n);
         await _engine.FlushHotTierAsync();
 
@@ -251,7 +251,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
         await CrashAndRestartAsync();
         Assert.Equal(2, _engine.ListSegments().Count);
 
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         var merged = Assert.Single(_engine.ListSegments());
         using (var reader = SegmentReader.Open(merged.FilePath))

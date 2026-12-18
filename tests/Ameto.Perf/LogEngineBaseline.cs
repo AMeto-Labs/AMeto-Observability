@@ -232,7 +232,7 @@ internal static partial class LogEngineBaseline
         foreach (var s in segments)
         {
             using var reader = SegmentReader.Open(s.FilePath);
-            await foreach (var ev in reader.ReadEventsAsync(null, null, null, false, CancellationToken.None))
+            await foreach (var ev in reader.ReadEventsAsync(null, null, false, CancellationToken.None))
             {
                 one.ResetWrittenCount();
                 WriteClef(one, ev, shift);
@@ -314,7 +314,7 @@ internal static partial class LogEngineBaseline
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromDays(1));
         int depth = opts.Indexing.MaxPropertyFlattenDepth;
-        engine.IndexSinkFactory = (_, _) => new PageIndexBuilder(depth, pageIndex);
+        engine.IndexSinkFactory = () => new PageIndexBuilder(depth, pageIndex);
         var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
 
         Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");

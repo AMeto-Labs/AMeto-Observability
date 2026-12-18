@@ -113,7 +113,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     public class Store : IAsyncLifetime
     {
         /// <summary>No index: nothing names a row or leaves a page out, and the page filter judges every row.</summary>
-        private protected virtual SegmentIndexSinkFactory Sink => static (_, _) => new NoIndex();
+        private protected virtual SegmentIndexSinkFactory Sink => static () => new NoIndex();
 
         /// <summary>Row 0's time; a row a second after the one before it.</summary>
         internal static readonly long BaseTicks = new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;
@@ -181,8 +181,6 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         internal sealed class NoIndex : ISegmentIndexSink
         {
             public void Add(uint fileOrdinal, in SegmentEventRef ev) { }
-            public long BloomTermsAdded   => 0;
-            public long BloomTermCapacity => 0;
 
             public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset) =>
                 invertedOffset = trigramOffset = bloomOffset = 0;
@@ -449,7 +447,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
             Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
         try
         {
-            engine.IndexSinkFactory = static (_, _) => new Store.NoIndex();
+            engine.IndexSinkFactory = static () => new Store.NoIndex();
             var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
             for (int i = 0; i < rows; i++)
@@ -577,7 +575,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
             Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
         try
         {
-            engine.IndexSinkFactory = static (_, _) => new Store.NoIndex();
+            engine.IndexSinkFactory = static () => new Store.NoIndex();
             var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
             Row[] rows = [.. Rendered, .. Enumerable.Range(0, fillers).Select(Filler)];
@@ -669,7 +667,7 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     /// <summary>The same store, its segment indexed by pages.</summary>
     public sealed class PageIndexed : Store
     {
-        private protected override SegmentIndexSinkFactory Sink => static (_, _) => new PageIndexBuilder();
+        private protected override SegmentIndexSinkFactory Sink => static () => new PageIndexBuilder();
     }
 }
 

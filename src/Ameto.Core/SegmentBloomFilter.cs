@@ -129,34 +129,11 @@ public sealed unsafe class SegmentBloomFilter : IDisposable
     private const long MaxExpectedItems = (long)int.MaxValue / 10;
 
     /// <summary>
-    /// Hard ceiling on ONE filter's bits, in bytes. A filter is allocated from a FORECAST — the
-    /// writer's guess at how many terms a group will hold, made before the group's first event is
-    /// indexed — and a forecast has no upper bound of its own. This gives it one.
-    ///
-    /// <para>16 MiB is ~13.4 M terms at the design's 10 bits/term, which is more terms than a
-    /// 64 MB index group can hold. MEASURED on the two ends of event shape: prop-dense events
-    /// (trace ids, eight properties, an exception on one in twenty) run 21.1 terms per event over
-    /// 329 payload bytes, so a full 64 MB group holds ~4.3 M terms; thin ones run 7.0 terms over
-    /// 151 bytes, ~3.1 M terms. Even doubled for headroom the densest of those asks for 10.7 MB,
-    /// so the ceiling is a backstop against a wrong forecast rather than a budget anything
-    /// realistic bumps into.</para>
-    ///
-    /// <para>What it backstops: the writer's event forecast divides the group's payload budget by
-    /// the file's measured bytes per row, floored at what the block format spends on a row before
-    /// any content — 57 bytes (<c>SegmentWriter.FixedRowCostBytes</c>). On the merge path, where
-    /// the source's remaining-event hint is the sum of every source and so does not bind, a 64 MB
-    /// group can therefore be forecast at up to 1 177 348 events; at the fallback 64 terms/event
-    /// that is 75.3 M terms and 89.8 MiB of <see cref="NativeMemory"/> for a SINGLE group's
-    /// filter, copied into an equally large managed array at <see cref="Serialise"/> and written
-    /// to the file. Capping costs selectivity only in the case that was already pathological, and
-    /// costs it gracefully: bits are shared out over more terms rather than the allocation being
-    /// let run.</para>
-    ///
-    /// <para>That 57 is the whole basis of the figure, so it is pinned by
-    /// <c>SegmentBlockGeometryTests</c> rather than merely asserted here. The paragraph used to
-    /// read 2 097 152 events and 160 MiB, which needs a 32-byte row — a divisor nothing in the
-    /// format could produce, since the fixed columns and the four string columns' offsets cost 57
-    /// before a template, a service name or a property is written.</para>
+    /// Hard ceiling on ONE filter's bits, in bytes: 16 MiB, which is ~13.4 M keys at the design's
+    /// 10 bits each. A filter is allocated from the count its caller expects and cannot grow, so
+    /// a count gone wrong would otherwise be an allocation gone wrong; capped, the bits are
+    /// shared out over more keys instead. The one caller left, the trace index, counts the keys
+    /// it is about to add, so this is a backstop and not a budget anything reaches.
     /// </summary>
     private const long MaxFilterBytes = 16L * 1024 * 1024;
 
@@ -205,12 +182,9 @@ public sealed unsafe class SegmentBloomFilter : IDisposable
     /// <para>Every overload funnels through the byte one, so this is the whole write side in a
     /// single counter, and it survives <see cref="Dispose"/> (only the bits are native) — the one
     /// deliberate exception to the disposed-state guards on <see cref="Add(ReadOnlySpan{byte})"/>,
-    /// <see cref="MightContain(ReadOnlySpan{byte})"/> and <see cref="Serialise"/>, and required to
-    /// be so by <c>ISegmentIndexSink.BloomTermsAdded</c>. It
-    /// exists because sizing a filter by a guessed terms-per-event is what makes the section
-    /// cost what it does; a writer that can read this back sizes the next group from what the
-    /// last one measured. Reading it back is also the only way to state bits-per-term, which is
-    /// the number that says whether a filter is selective or saturated.</para>
+    /// <see cref="MightContain(ReadOnlySpan{byte})"/> and <see cref="Serialise"/>. Reading it
+    /// back is the only way to state bits-per-term, which is the number that says whether a
+    /// filter is selective or saturated.</para>
     /// </summary>
     public long AddedTermCount => _added;
 
@@ -218,11 +192,9 @@ public sealed unsafe class SegmentBloomFilter : IDisposable
     /// Terms these bits carry at the design's ~10 bits each — what the filter can actually hold,
     /// which is the request only when <see cref="MaxFilterBytes"/> did not bite.
     ///
-    /// <para>The writer reads it off the group's sink and seals the group before
-    /// <see cref="AddedTermCount"/> reaches it, so a forecast that was too small costs a smaller
-    /// group instead of a saturated filter. That is also what makes the ceiling a real bound
-    /// rather than a quality setting: a capped filter reports the capped number, so the group is
-    /// cut at the bits it was given.</para>
+    /// <para>A capped filter reports the capped number, so a caller can tell that it was given
+    /// fewer bits than it asked for. Readable after <see cref="Dispose"/>, like
+    /// <see cref="AddedTermCount"/>.</para>
     /// </summary>
     public long Capacity => _capacity;
 

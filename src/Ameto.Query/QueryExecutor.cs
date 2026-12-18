@@ -1414,7 +1414,7 @@ public sealed class QueryExecutor : IQueryExecutor
             // And the reader pauses by the query's pace after each page it puts to the filter.
             var events = plan is not null && borrowed is not null
                 ? reader.ReadGroupsAsync(plan, taken?.Filter, taken, from, to, reversed, ct)
-                : reader.ReadEventsAsync(null, taken?.Filter, taken, from, to, reversed, ct);
+                : reader.ReadEventsAsync(taken?.Filter, taken, from, to, reversed, ct);
             await foreach (var ev in events)
             {
                 if (pace.Due()) await ScanPace.Yield();

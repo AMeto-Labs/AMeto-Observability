@@ -119,12 +119,6 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// <summary>Rows whose exception column delivery cannot read (see <see cref="IndexWalk"/>).</summary>
     public long MalformedExceptionPayloads => _malformedExceptions;
 
-    // A page index sizes every filter after the fact, from what the page held: it has no capacity
-    // to run out of and nothing for the writer's forecast to size. Zero is the contract's word
-    // for both ("cannot say"), and the writer then seals a group on its payload alone.
-    long ISegmentIndexSink.BloomTermsAdded   => 0;
-    long ISegmentIndexSink.BloomTermCapacity => 0;
-
     public void Add(uint fileOrdinal, in SegmentEventRef ev)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

@@ -49,7 +49,7 @@ internal static class QuerySegmentFixtures
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         engine._groupPayloadBudgetBytes = GroupBudget;
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
@@ -165,7 +165,7 @@ internal static class QuerySegmentFixtures
             Options.Create(new ServerOptions { DataDirectory = dir }),
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             engineLog ?? NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
@@ -250,7 +250,7 @@ internal static class QuerySegmentFixtures
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         if (groupPayloadBudgetBytes is { } budget) engine._groupPayloadBudgetBytes = budget;
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         byte[] exception = new ExceptionInfo

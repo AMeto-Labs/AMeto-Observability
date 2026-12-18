@@ -71,7 +71,7 @@ public sealed class LiveTailFrameProbe
             var decoded = new List<LogEvent>(PollRows);
             using (var reader = SegmentReader.Open(path))
             {
-                await foreach (var ev in reader.ReadEventsAsync(null, null, null, reversed: false, default))
+                await foreach (var ev in reader.ReadEventsAsync(null, null, reversed: false, default))
                 {
                     decoded.Add(ev);
                     if (decoded.Count >= PollRows) break;

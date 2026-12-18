@@ -303,7 +303,7 @@ public sealed class MergeCompressionProbe : IDisposable
         using (var source = MergingSegmentEventSource.Open(paths))
         using (var writer = new SegmentWriter(p, budget, c))
         {
-            writer.WriteEvents(source, static (_, _) => new PageIndexBuilder(), CancellationToken.None);
+            writer.WriteEvents(source, static () => new PageIndexBuilder(), CancellationToken.None);
             writer.Finalise(new NodeId(0), new SegmentId(3UL));
         }
 
@@ -361,7 +361,7 @@ public sealed class MergeCompressionProbe : IDisposable
         using (var source = MergingSegmentEventSource.Open(paths))
         using (var writer = new SegmentWriter(merged, GroupBudget, compression))
         {
-            writer.WriteEvents(source, static (_, _) => new PageIndexBuilder(), CancellationToken.None);
+            writer.WriteEvents(source, static () => new PageIndexBuilder(), CancellationToken.None);
             info = writer.Finalise(new NodeId(0), new SegmentId(1UL));
         }
         sw.Stop();

@@ -31,7 +31,7 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
 
     private static readonly long Origin = new DateTimeOffset(2026, 9, 3, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
-    private static readonly SegmentIndexSinkFactory Pages = static (_, _) => new PageIndexBuilder();
+    private static readonly SegmentIndexSinkFactory Pages = static () => new PageIndexBuilder();
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-copyindex-" + Guid.NewGuid().ToString("N"));
     private ulong _nextId = 1;
@@ -111,9 +111,9 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
     {
         SegmentIndexSinkFactory sources = difference switch
         {
-            "window"      => static (_, _) => new PageIndexBuilder(options: new PageIndexOptions { GramWindow = 4 }),
-            "depth"       => static (_, _) => new PageIndexBuilder(maxFlattenDepth: 0),
-            "no trigrams" => static (_, _) => new PageIndexBuilder(options: new PageIndexOptions { TrigramBits = 0 }),
+            "window"      => static () => new PageIndexBuilder(options: new PageIndexOptions { GramWindow = 4 }),
+            "depth"       => static () => new PageIndexBuilder(maxFlattenDepth: 0),
+            "no trigrams" => static () => new PageIndexBuilder(options: new PageIndexOptions { TrigramBits = 0 }),
             _             => throw new ArgumentOutOfRangeException(nameof(difference)),
         };
         string a = Write("a.seg", Run(0, 330), sources), b = Write("b.seg", Run(1_000, 330), sources);
@@ -135,7 +135,7 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
     {
         var eleven = new PageIndexOptions { TermBits = 11 };
         Assert.Equal(PageIndexFormat.Probes(PageIndexOptions.Default.TermBits), PageIndexFormat.Probes(eleven.TermBits));
-        SegmentIndexSinkFactory sources = (_, _) => new PageIndexBuilder(options: eleven);
+        SegmentIndexSinkFactory sources = () => new PageIndexBuilder(options: eleven);
         string a = Write("a.seg", Run(0, 330), sources), b = Write("b.seg", Run(1_000, 330), sources);
 
         var moved = Merge("moved.seg", [a, b], Pages);
@@ -300,7 +300,6 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
     private sealed class ListSource(List<Row> rows) : ISegmentEventSource
     {
         private int _at;
-        public long RemainingEventHint => rows.Count - _at;
 
         public bool TryReadNext(out SegmentEventRef ev)
         {

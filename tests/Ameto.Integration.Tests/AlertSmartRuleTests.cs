@@ -74,7 +74,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
     }
 

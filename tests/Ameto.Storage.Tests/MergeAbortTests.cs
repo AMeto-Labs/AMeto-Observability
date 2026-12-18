@@ -288,8 +288,6 @@ public sealed class MergeAbortTests : IAsyncLifetime
     private sealed class ThrowingSink(Exception thrown) : ISegmentIndexSink
     {
         public void Add(uint fileOrdinal, in SegmentEventRef ev) => throw thrown;
-        public long BloomTermsAdded   => 0;
-        public long BloomTermCapacity => 0;
         public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset) =>
             throw thrown;
         public void Dispose() { }
@@ -315,7 +313,7 @@ public sealed class MergeAbortTests : IAsyncLifetime
         Exception thrown = kind == "overflow"
             ? new OverflowException("Arithmetic operation resulted in an overflow.")
             : new ArgumentOutOfRangeException("start");
-        _engine.IndexSinkFactory = (_, _) => new ThrowingSink(thrown);
+        _engine.IndexSinkFactory = () => new ThrowingSink(thrown);
         Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         AssertUntouched(SegDir, sources);
         foreach (var s in _engine.ListSegments()) Assert.Contains(SegmentKey.Of(s), _engine._mergeSkip);

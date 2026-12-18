@@ -268,7 +268,7 @@ public sealed class ExceptionBytesProbe
                 var sink = new ArrayBufferWriter<byte>(256 * 1024);
                 using var json = new Utf8JsonWriter(sink);
                 long before = GC.GetAllocatedBytesForCurrentThread();
-                await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+                await foreach (var ev in reader.ReadEventsAsync(null, null))
                 {
                     if (!deliver) continue;
                     sink.ResetWrittenCount();

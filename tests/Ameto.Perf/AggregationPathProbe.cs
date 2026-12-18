@@ -58,7 +58,7 @@ public sealed class AggregationPathProbe
             NullLogger<StorageEngine>.Instance);
         try
         {
-            engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
             Fill(engine);
 
             var query    = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);

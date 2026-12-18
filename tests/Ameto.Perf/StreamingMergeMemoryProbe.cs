@@ -240,7 +240,7 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
         using (var source = MergingSegmentEventSource.Open(paths))
         using (var writer = new SegmentWriter(mergedPath, GroupBudget))
         {
-            writer.WriteEvents(source, (_, _) => new PeakSink(new PageIndexBuilder(), sealedPages =>
+            writer.WriteEvents(source, () => new PeakSink(new PageIndexBuilder(), sealedPages =>
             {
                 // Sampled at the seal: the group's index at its fullest, a filter for every page
                 // of it, with everything from earlier groups already unreachable.
@@ -267,7 +267,7 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
         foreach (var p in paths)
         {
             using var reader = SegmentReader.Open(p);
-            held.Add(Drain(reader.ReadEventsAsync(null, null, null)));
+            held.Add(Drain(reader.ReadEventsAsync(null, null)));
         }
         long live = GC.GetTotalMemory(forceFullCollection: true) - baseline;
         GC.KeepAlive(held);
@@ -291,10 +291,6 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
     {
         public void Add(uint fileOrdinal, in SegmentEventRef ev) => inner.Add(fileOrdinal, in ev);
         public void EndPage() => inner.EndPage();
-
-        // As the builder answers: an index of pages has no filter to forecast.
-        public long BloomTermsAdded   => 0;
-        public long BloomTermCapacity => 0;
 
         public bool Accepts(ReadOnlySpan<byte> section, int pages) => inner.Accepts(section, pages);
         public void AddPage(ReadOnlySpan<byte> section, int pages, int page) => inner.AddPage(section, pages, page);

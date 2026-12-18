@@ -837,9 +837,6 @@ public sealed class PageIndexTests
         Assert.Equal(all.Length, 104 + length);
         Assert.Equal(PageIndexSection.Magic, BinaryPrimitives.ReadUInt32LittleEndian(all.AsSpan(104)));
         Assert.True(PageIndexSection.TryOpen(all.AsSpan(104, length), 1, out _));
-
-        Assert.Equal(0, ((ISegmentIndexSink)builder).BloomTermsAdded);
-        Assert.Equal(0, ((ISegmentIndexSink)builder).BloomTermCapacity);
     }
 
     // ── A section that cannot be believed ────────────────────────────────────────

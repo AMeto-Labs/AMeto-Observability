@@ -123,7 +123,7 @@ public sealed class LevelOnlyNarrowingTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         _extra.Add(engine);
         engine._groupPayloadBudgetBytes = QuerySegmentFixtures.GroupBudget;   // several groups, one small file
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         var query     = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
         long baseTicks = new DateTimeOffset(2026, 8, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;

@@ -36,7 +36,7 @@ public sealed class SegmentReaderLazyDecodeTests : IDisposable
         using var reader = SegmentReader.Open(path);
 
         int seen = 0;
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+        await foreach (var ev in reader.ReadEventsAsync(null, null))
         {
             // The row carries an exception and knows so WITHOUT building one.
             Assert.True(ev.HasException);
@@ -69,7 +69,7 @@ public sealed class SegmentReaderLazyDecodeTests : IDisposable
         string? service = null;
         int rows = 0;
 
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+        await foreach (var ev in reader.ReadEventsAsync(null, null))
         {
             if (templates.TryGetValue(ev.MessageTemplate, out var first))
                 Assert.Same(first, ev.MessageTemplate);

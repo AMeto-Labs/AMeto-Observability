@@ -40,7 +40,7 @@ public sealed class MergeCopiesThroughTheEngineTests : IAsyncLifetime
             NullLogger<StorageEngine>.Instance);
         // A group every few pages, so the moved pages of one source group go to several.
         _engine._groupPayloadBudgetBytes = 256 * 1024;
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         return Task.CompletedTask;
     }
 

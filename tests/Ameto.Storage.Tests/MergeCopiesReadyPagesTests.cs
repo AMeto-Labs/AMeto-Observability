@@ -511,7 +511,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         string a = Write("a.seg", Run(0, 300), sink: writing.Factory), b = Write("b.seg", Run(1_000, 300), sink: writing.Factory);
 
         int added = 0;
-        var moved = Merge("moved.seg", [a, b], sink: (_, _) => new RowSink(() => added++));
+        var moved = Merge("moved.seg", [a, b], sink: () => new RowSink(() => added++));
 
         Assert.Equal(0, moved.Copied);
         Assert.Equal(600, added);
@@ -609,7 +609,6 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
     private sealed class ListSource(List<Row> rows) : ISegmentEventSource
     {
         private int _at;
-        public long RemainingEventHint => rows.Count - _at;
 
         public bool TryReadNext(out SegmentEventRef ev)
         {
@@ -648,8 +647,6 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
             PageRows = pageRows, PageBytesCut = pageBytes, CopiesReadyPages = copies,
         };
         writer.WriteEvents(source, sink, ct);
-        // A page taken whole is counted off what is left like its rows: a sink is sized by it.
-        Assert.Equal(0, source.RemainingEventHint);
         var info = writer.Finalise(new NodeId(0), new SegmentId(_nextId++));
         return new Merged(path, info, SegmentWriter.PagesCopied - copied, SegmentWriter.PagesStretched - stretched);
     }
@@ -720,7 +717,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         public int  Rows, Asked;
         public readonly List<(int Pages, int Page)> Taken = [];
 
-        public SegmentIndexSinkFactory Factory => (_, _) => new PageSink(this);
+        public SegmentIndexSinkFactory Factory => () => new PageSink(this);
     }
 
     /// <summary>
@@ -730,9 +727,6 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
     private sealed class PageSink(Journal journal) : ISegmentIndexSink, IReadyPageSink
     {
         private int _waiting, _pages;
-
-        public long BloomTermsAdded   => 0;
-        public long BloomTermCapacity => 0;
 
         public void Add(uint fileOrdinal, in SegmentEventRef ev)
         {
@@ -781,8 +775,6 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
     /// <summary>A sink that is given rows and nothing else.</summary>
     private sealed class RowSink(Action onRow) : ISegmentIndexSink
     {
-        public long BloomTermsAdded   => 0;
-        public long BloomTermCapacity => 0;
         public void Add(uint fileOrdinal, in SegmentEventRef ev) => onRow();
 
         public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset)

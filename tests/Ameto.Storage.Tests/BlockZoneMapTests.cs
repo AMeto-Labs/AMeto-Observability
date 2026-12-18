@@ -38,7 +38,7 @@ public sealed class BlockZoneMapTests : IDisposable
     {
         using var reader = SegmentReader.Open(path);
         var list = new List<LogEvent>();
-        var e = reader.ReadEventsAsync(null, from, to, reversed, default).GetAsyncEnumerator();
+        var e = reader.ReadEventsAsync(from, to, reversed, default).GetAsyncEnumerator();
         try { while (e.MoveNextAsync().GetAwaiter().GetResult()) list.Add(e.Current); }
         finally { e.DisposeAsync().GetAwaiter().GetResult(); }
         return list;

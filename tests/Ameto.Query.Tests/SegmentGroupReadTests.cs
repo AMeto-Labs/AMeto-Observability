@@ -5,17 +5,15 @@ namespace Ameto.Query.Tests;
 
 /// <summary>
 /// <see cref="SegmentReader.ReadGroupsAsync"/>: a segment read one index group at a time, each
-/// group by the answer its plan gives when the read gets there — none of it, all of it, or the
-/// rows named.
+/// group by the answer its plan gives when the read gets there — none of it, all of it, or some
+/// of its pages.
 ///
 /// <para>The query's scan reads every prefiltered segment this way, so what is pinned here is
 /// what a query's rows rest on: walking the groups is walking the file (the same rows, in the
 /// same order, as <see cref="SegmentReader.ReadEventsAsync"/> gives), each group gets its own
-/// answer and no other's, and a group is asked about only when the read reaches it — which is
-/// what lets a caller leave an answer unbuilt for the groups a page never gets to. Over the
+/// answer and no other's, and a group is asked about only when the read reaches it. Over the
 /// multi-group segment the other suites of this fixture assert on, with plans written by hand:
-/// the narrowing that produces a real one is <c>NarrowByCountTests</c>' and
-/// <c>LateNamingTests</c>'.</para>
+/// the narrowing that produces a real one is <c>PageNarrowedAnswersTests</c>'.</para>
 /// </summary>
 public sealed class SegmentGroupReadTests : IAsyncLifetime
 {
@@ -72,7 +70,7 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
 
         var plan   = new Plan(static _ => GroupRead.Whole);
         var byPlan = await ReadAsync(reader.ReadGroupsAsync(plan, null, null, reversed));
-        var byFile = await ReadAsync(reader.ReadEventsAsync(null, null, null, reversed));
+        var byFile = await ReadAsync(reader.ReadEventsAsync(null, null, reversed));
 
         Assert.Equal(Events, byFile.Count);
         Assert.Equal(byFile, byPlan);
@@ -80,9 +78,9 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Three kinds of group in one read, in turn: skipped, whole, and named by every seventh of
-    /// its rows with its first and last. Each group reads what its own answer says, and the rows
-    /// come out in file order, or its reverse.
+    /// Three kinds of group in one read, in turn: skipped, whole, and read by every other of its
+    /// pages. Each group reads what its own answer says, and the rows come out in file order, or
+    /// its reverse.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -92,26 +90,38 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
         using var reader = SegmentReader.Open(_segPath);
         var groups = reader.Groups.ToArray();
 
-        var owed = new List<int>();
-        var plan = new Plan(g =>
+        // Bit i of a group's set is its i-th page: the even ones.
+        ulong[] EvenPages(int g)
         {
-            int first = (int)groups[g].FirstOrdinal, count = (int)groups[g].EventCount;
-            switch (g % 3)
-            {
-                case 0: return GroupRead.Skip;
-                case 1: return GroupRead.Whole;
-                default:
-                    uint[] named = [.. Enumerable.Range(first, count)
-                        .Where(o => o == first || o == first + count - 1 || o % 7 == 0).Select(static o => (uint)o)];
-                    return GroupRead.Only(named);
-            }
+            var bits = new ulong[(groups[g].BlockCount + 63) >> 6];
+            for (int b = 0; b < groups[g].BlockCount; b += 2) bits[b >> 6] |= 1UL << (b & 63);
+            return bits;
+        }
+
+        var owed = new List<int>();
+        var plan = new Plan(g => (g % 3) switch
+        {
+            0 => GroupRead.Skip,
+            1 => GroupRead.Whole,
+            _ => GroupRead.OnlyPages(EvenPages(g)),
         });
+        bool paged = false;
         for (int g = 0; g < groups.Length; g++)
         {
             int first = (int)groups[g].FirstOrdinal, count = (int)groups[g].EventCount;
             if (g % 3 == 1) owed.AddRange(Enumerable.Range(first, count));
-            if (g % 3 == 2) owed.AddRange(Enumerable.Range(first, count).Where(o => o == first || o == first + count - 1 || o % 7 == 0));
+            if (g % 3 != 2) continue;
+
+            for (int b = 0; b < groups[g].BlockCount; b += 2)
+            {
+                int block = groups[g].FirstBlock + b;
+                int from  = (int)reader.FirstOrdinalOfBlock(block);
+                int to    = block + 1 < reader.BlockCount ? (int)reader.FirstOrdinalOfBlock(block + 1) : Events;
+                owed.AddRange(Enumerable.Range(from, to - from));
+            }
+            paged |= groups[g].BlockCount > 1;
         }
+        Assert.True(paged, "no group read by its pages has more than one: the set names all of it");
         if (reversed) owed.Reverse();
 
         Assert.Equal(owed, await ReadAsync(reader.ReadGroupsAsync(plan, null, null, reversed)));
@@ -128,7 +138,7 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
         var to   = new DateTimeOffset(_baseTicks + 4_321 * TimeSpan.TicksPerSecond, TimeSpan.Zero);
 
         var byPlan = await ReadAsync(reader.ReadGroupsAsync(new Plan(static _ => GroupRead.Whole), from, to, reversed));
-        var byFile = await ReadAsync(reader.ReadEventsAsync(null, from, to, reversed));
+        var byFile = await ReadAsync(reader.ReadEventsAsync(from, to, reversed));
 
         Assert.Equal(4_321 - 1_234 + 1, byFile.Count);
         Assert.Equal(byFile, byPlan);
@@ -169,39 +179,18 @@ public sealed class SegmentGroupReadTests : IAsyncLifetime
         }
     }
 
-    // ── The rows named ───────────────────────────────────────────────────────
+    // ── No page named ────────────────────────────────────────────────
 
     /// <summary>
-    /// The row walk needs its candidates ascending and the reader makes no caller promise it:
-    /// a list out of order is sorted into a copy, and the caller's — which may be an index
-    /// cache's own — is left exactly as it was.
+    /// A group read by its pages whose set names none reads nothing — it does not fall back to
+    /// "no set, so all of it".
     /// </summary>
     [Fact]
-    public async Task ALIstOutOfOrder_NamesTheSameRows_AndIsNotTouched()
-    {
-        using var reader = SegmentReader.Open(_segPath);
-        var    group = reader.Groups[1];
-        uint[] named = [.. Enumerable.Range((int)group.FirstOrdinal, (int)group.EventCount)
-            .Where(static o => o % 5 == 0).Select(static o => (uint)o).Reverse()];
-        uint[] asGiven = [.. named];
-
-        var rows = await ReadAsync(reader.ReadGroupsAsync(
-            new Plan(g => g == 1 ? GroupRead.Only(named) : GroupRead.Skip), null, null));
-
-        Assert.Equal(asGiven.Reverse().Select(static o => (int)o), rows);
-        Assert.Equal(asGiven, named);
-    }
-
-    /// <summary>
-    /// A group that is named and names no row reads nothing — it does not fall back to
-    /// "no list, so all of it", which is what an empty list means to the file-wide read.
-    /// </summary>
-    [Fact]
-    public async Task AGroupNamedByNoRow_ReadsNothing()
+    public async Task AGroupNoPageOfWhichIsNamed_ReadsNothing()
     {
         using var reader = SegmentReader.Open(_segPath);
 
-        Assert.Empty(await ReadAsync(reader.ReadGroupsAsync(new Plan(static _ => GroupRead.Only(default)), null, null)));
+        Assert.Empty(await ReadAsync(reader.ReadGroupsAsync(new Plan(static _ => GroupRead.OnlyPages(default)), null, null)));
         Assert.Empty(await ReadAsync(reader.ReadGroupsAsync(new Plan(static _ => GroupRead.Skip), null, null)));
         Assert.True(default(GroupRead).IsSkip);
     }

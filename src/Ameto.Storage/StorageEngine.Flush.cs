@@ -1669,9 +1669,9 @@ public sealed partial class StorageEngine
     private SegmentInfo FlushToCold(HotTierSegment hot, SegmentId segId, string segPath, int[]? order_ = null, int orderCount = -1)
     {
         LevelWriteStartingForTest.Value?.Invoke(hot);
-        // One sort order shared by the index build and the block writer: posting-list
-        // offsets become file ordinals, which the reader maps back to blocks/rows.
-        // A caller-supplied order may be a SUBSET of the tier (level-split flush).
+        // One sort order shared by the index build and the block writer: a row's place in
+        // the file is its ordinal. A caller-supplied order may be a SUBSET of the tier
+        // (level-split flush).
         int[] order = order_ ?? SegmentWriter.ComputeSortOrder(hot);
         int   count = orderCount >= 0 ? orderCount : order.Length;
 

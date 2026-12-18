@@ -204,7 +204,7 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
         _engine = new StorageEngine(
             Options.Create(options), new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         for (int i = 0; i < Rows.Length; i++) Write(_engine, i);
         return new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);

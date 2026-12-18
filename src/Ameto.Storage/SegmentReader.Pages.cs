@@ -58,8 +58,8 @@ public sealed partial class SegmentReader
     }
 
     /// <summary>
-    /// The open page put to <paramref name="filter"/>: of the rows the read wants (its candidates,
-    /// inside its window), which cannot match. Returns the rows left to build, one bit a row, in
+    /// The open page put to <paramref name="filter"/>: of the rows the read wants (those inside
+    /// its window), which cannot match. Returns the rows left to build, one bit a row, in
     /// the session's own words.
     ///
     /// <para>With a <paramref name="sink"/> the filter is asked for more — which rows match for
@@ -69,7 +69,7 @@ public sealed partial class SegmentReader
     /// </summary>
     private ulong[] NarrowPage(
         long blockOffset, PageSession session, PageRowFilter filter, PageRowSink? sink, int rows,
-        ReadOnlyMemory<uint>? cands, uint firstOrdinal, long fromTicks, long toTicks)
+        long fromTicks, long toTicks)
     {
         ulong[] leftBits = session.RowBits(rows);
         ulong[] sureBits = session.SureBits(rows);
@@ -79,17 +79,6 @@ public sealed partial class SegmentReader
         {
             // The rows the read wants, before the filter is asked: a row it does not want is
             // offered to nobody, whatever the filter says of it.
-            if (cands is { } named)
-            {
-                var ordinals = named.Span;
-                for (int k = 0; k < ordinals.Length; k++)
-                {
-                    uint row = ordinals[k] - firstOrdinal;
-                    if (row < (uint)rows) sure[(int)(row >> 6)] |= 1UL << (int)(row & 63);
-                }
-                for (int i = 0; i < left.Length; i++) left[i] &= sure[i];
-                sure.Clear();
-            }
             if (fromTicks != long.MinValue || toTicks != long.MaxValue)
             {
                 var ticks = session.Page.Timestamps;

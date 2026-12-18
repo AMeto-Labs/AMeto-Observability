@@ -830,7 +830,7 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             Assert.Equal(1, engine.SpillFilesPending);
 
             int sinks = 0;
-            engine.IndexSinkFactory = (_, _) =>
+            engine.IndexSinkFactory = () =>
             {
                 Interlocked.Increment(ref sinks);
                 return new Ameto.Indexing.PageIndexBuilder();

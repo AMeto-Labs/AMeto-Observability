@@ -47,7 +47,7 @@ public sealed class AlertHeaderCountTests : IAsyncLifetime
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         // The evaluator does not act on a log store still scanning its catalog (#95), and the
         // engine starts that scan in the background — so the ticks below wait for it, not race it.

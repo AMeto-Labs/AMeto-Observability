@@ -161,7 +161,7 @@ public sealed class PageIndexExceptionTests
             using (var writer = new SegmentWriter(path))
             {
                 writer.WriteEvents(new BytesSource([Readable, truncated, NonStringType, Readable]),
-                                   (_, _) => builder = new PageIndexBuilder(IndexingOptions.DefaultMaxPropertyFlattenDepth, null, log));
+                                   () => builder = new PageIndexBuilder(IndexingOptions.DefaultMaxPropertyFlattenDepth, null, log));
                 info = writer.Finalise(new NodeId(0), new SegmentId(1));
             }
         }
@@ -421,7 +421,6 @@ public sealed class PageIndexExceptionTests
         private static readonly long   Ticks = new DateTimeOffset(2026, 11, 16, 9, 0, 0, TimeSpan.Zero).UtcTicks;
 
         private int _i;
-        public long RemainingEventHint => exceptions.Length - _i;
         public bool TryReadNext(out SegmentEventRef ev)
         {
             if (_i == exceptions.Length) { ev = default; return false; }

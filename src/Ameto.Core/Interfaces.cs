@@ -134,11 +134,10 @@ public interface ISegmentReader : IDisposable
     SegmentInfo Info { get; }
 
     /// <summary>
-    /// Returns events matching the optional filter expression and time range.
-    /// candidateBitmap: if non-null, only events at these offsets are decoded (index result).
+    /// The segment's events inside the time range, in file order — ascending (timestamp, id) —
+    /// or in its reverse.
     /// </summary>
     IAsyncEnumerable<LogEvent> ReadEventsAsync(
-        uint[]? candidateOffsets,
         DateTimeOffset? from,
         DateTimeOffset? to,
         bool reversed = false,

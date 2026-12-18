@@ -281,7 +281,7 @@ public sealed class CountsSummaryProbe
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance,
             MemoryBudgets.Current(), bootScanHeldUntil: bootScanHeldUntil);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         var store = new Store(engine);
         try
         {

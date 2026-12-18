@@ -310,7 +310,7 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         return new TestStore(engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 

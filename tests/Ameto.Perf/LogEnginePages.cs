@@ -96,7 +96,7 @@ internal static partial class LogEngineBaseline
                 Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
                 NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromDays(1));
             int depth = opts.Indexing.MaxPropertyFlattenDepth;
-            engine.IndexSinkFactory = (_, _) => new PageIndexBuilder(depth);
+            engine.IndexSinkFactory = () => new PageIndexBuilder(depth);
             var endpoint = new IngestionEndpoint(engine, engine.TemplatePool, opts, NullLogger<IngestionEndpoint>.Instance);
 
             using (var file = new BinaryReader(File.OpenRead(bodies)))

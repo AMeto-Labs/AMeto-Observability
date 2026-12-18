@@ -39,7 +39,7 @@ public sealed class LogVolumeTotalsOnlyTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         // Three flushes, so the catalog holds several cold segments with different spans, then
         // a hot tier that is never a "whole segment" and always has to be walked.

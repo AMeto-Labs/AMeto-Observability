@@ -48,7 +48,7 @@ public sealed class LevelPruneTests : IDisposable
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         if (withIndex)
-            engine.IndexSinkFactory = static (_, _) => new PageIndexBuilder();
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
         long baseTicks = new DateTimeOffset(2026, 8, 2, 0, 0, 0, TimeSpan.Zero).UtcTicks;

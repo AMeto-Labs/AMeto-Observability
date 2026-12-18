@@ -4,11 +4,10 @@ namespace Ameto.Storage;
 /// What a query has decided about the index groups of one segment, asked for a group at a time
 /// by the read that walks them (<see cref="SegmentReader.ReadGroupsAsync"/>).
 ///
-/// <para>An interface and not a list, because the answer for a group may not exist yet when the
-/// read starts: the caller may leave the costly ones — a posting list a row — until the read
-/// reaches the group, and a read that ends first never asks. So <see cref="Read"/> is called at
-/// most once per group, in the order the read walks them, from the thread that drives the read,
-/// and only for groups it gets to.</para>
+/// <para>An interface and not a list, so that the answer for a group need not outlive its
+/// reading, nor exist before it: <see cref="Read"/> is called at most once per group, in the
+/// order the read walks them, from the thread that drives the read, and only for groups it gets
+/// to — a plan may let go of an answer as it gives it, and a read that ends first never asks.</para>
 /// </summary>
 public interface ISegmentGroupPlan
 {
@@ -17,43 +16,28 @@ public interface ISegmentGroupPlan
 }
 
 /// <summary>
-/// One group's part in a read: none of it, all of it, or the rows named. The three answers a
+/// One group's part in a read: none of it, all of it, or some of its pages. The three answers a
 /// group's index can give about a filter, carried as what they are — "all of it" is a state here
-/// and not a list of every ordinal the group holds.
+/// and not a set with every bit on.
 /// </summary>
 public readonly struct GroupRead
 {
-    private enum Part : byte { None, Whole, Named, Paged }
+    private enum Part : byte { None, Whole, Paged }
 
     private readonly Part _part;
 
-    private GroupRead(Part part, ReadOnlyMemory<uint> candidates, ReadOnlyMemory<ulong> pages = default)
+    private GroupRead(Part part, ReadOnlyMemory<ulong> pages = default)
     {
-        _part      = part;
-        Candidates = candidates;
-        Pages      = pages;
+        _part = part;
+        Pages = pages;
     }
 
     /// <summary>Nothing of the group is read. The default value, so an unset slot reads nothing.</summary>
     public static GroupRead Skip => default;
 
     /// <summary>Every row of the group is read.</summary>
-    public static GroupRead Whole => new(Part.Whole, default);
+    public static GroupRead Whole => new(Part.Whole);
 
-    /// <summary>
-    /// Only the rows at <paramref name="candidates"/> — file ordinals, all of them inside the
-    /// group — are read; an empty list reads nothing.
-    ///
-    /// <para>Read-only memory, because the list is often not the caller's to give away: it may be
-    /// the array an index cache keeps and answers every later query from, lent for this read
-    /// without a copy. The reader cannot write to it, by type.</para>
-    /// </summary>
-    public static GroupRead Only(ReadOnlyMemory<uint> candidates) => new(Part.Named, candidates);
-
-    /// <summary>True for <see cref="Skip"/>.</summary>
-    public bool IsSkip => _part == Part.None;
-
-    /// <summary>True when the group's rows are named (<see cref="Only"/>), even if none is.</summary>
     /// <summary>
     /// Only the pages whose bit is set in <paramref name="pages"/>: bit <c>i</c> stands for the
     /// group's <c>i</c>-th block, in file order. Every row of such a page is read — and put to the
@@ -61,11 +45,12 @@ public readonly struct GroupRead
     ///
     /// <para>What an index of page granularity gives: it cannot name a row, only say which pages
     /// cannot hold one. A set too short for the group's blocks reads the blocks it does not
-    /// reach as left out.</para>
+    /// reach as left out. Read-only memory: the set is the caller's, lent for the read.</para>
     /// </summary>
-    public static GroupRead OnlyPages(ReadOnlyMemory<ulong> pages) => new(Part.Paged, default, pages);
+    public static GroupRead OnlyPages(ReadOnlyMemory<ulong> pages) => new(Part.Paged, pages);
 
-    public bool IsNamed => _part == Part.Named;
+    /// <summary>True for <see cref="Skip"/>.</summary>
+    public bool IsSkip => _part == Part.None;
 
     /// <summary>True for a read of some pages of the group (<see cref="OnlyPages"/>).</summary>
     public bool IsPaged => _part == Part.Paged;
@@ -80,7 +65,4 @@ public readonly struct GroupRead
         var pages = Pages.Span;
         return (uint)(block >> 6) < (uint)pages.Length && (pages[block >> 6] & (1UL << (block & 63))) != 0;
     }
-
-    /// <summary>The rows named; empty unless <see cref="IsNamed"/>.</summary>
-    public ReadOnlyMemory<uint> Candidates { get; }
 }

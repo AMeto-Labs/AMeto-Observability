@@ -61,7 +61,7 @@ public sealed class SegmentPagedReadTests : IDisposable
 
         long made = SegmentReader.RowsMaterialised, opened = SegmentReader.BlocksDecoded;
         var got = new List<int>();
-        await foreach (var ev in reader.ReadEventsAsync(null, At(first), At(last), reversed)) got.Add(RowOf(ev));
+        await foreach (var ev in reader.ReadEventsAsync(At(first), At(last), reversed)) got.Add(RowOf(ev));
 
         var want = Enumerable.Range(first, last - first + 1);
         Assert.Equal(reversed ? want.Reverse() : want, got);
@@ -86,7 +86,7 @@ public sealed class SegmentPagedReadTests : IDisposable
 
         long made = SegmentReader.RowsMaterialised, opened = SegmentReader.BlocksDecoded;
         var got = new List<int>();
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null, reversed))
+        await foreach (var ev in reader.ReadEventsAsync(null, null, reversed))
         {
             got.Add(RowOf(ev));
             if (got.Count == 10) break;
@@ -97,37 +97,9 @@ public sealed class SegmentPagedReadTests : IDisposable
         Assert.Equal(10, SegmentReader.RowsMaterialised - made);
 
         var all = new List<int>();
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null, reversed)) all.Add(RowOf(ev));
+        await foreach (var ev in reader.ReadEventsAsync(null, null, reversed)) all.Add(RowOf(ev));
         Assert.Equal(reversed ? Enumerable.Range(0, Rows).Reverse() : Enumerable.Range(0, Rows), all);
     }
-
-    /// <summary>
-    /// Rows the index names are the rows built: a page that holds none of them is not opened, and
-    /// a row named twice is built once.
-    /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ANamedRowIsBuiltOnce_AndNoOtherRowOfItsPageIs(bool reversed)
-    {
-        string path = Write("named.seg", Rows);
-        using var reader = SegmentReader.Open(path);
-        Assert.True(reader.BlockCount >= 4, $"{reader.BlockCount} page(s): the candidates need a page that holds none of them");
-
-        uint inThird = reader.FirstOrdinalOfBlock(2) + 1;
-        uint[] named = [3, 3, 50, inThird, inThird, Rows - 1];
-
-        long made = SegmentReader.RowsMaterialised, opened = SegmentReader.BlocksDecoded;
-        var got = new List<int>();
-        await foreach (var ev in reader.ReadEventsAsync(named, null, null, reversed)) got.Add(RowOf(ev));
-
-        int[] want = [3, 50, (int)inThird, Rows - 1];
-        Assert.Equal(reversed ? want.Reverse() : want, got);
-        Assert.Equal(3, SegmentReader.BlocksDecoded - opened);     // the first page, the third and the last
-        Assert.Equal(want.Length, SegmentReader.RowsMaterialised - made);
-    }
-
-    // ── A page's edges, as a file has them ───────────────────────────────────
 
     /// <summary>
     /// What a reader holds a page's frame to is the FORMAT's limit, not the size this build writes
@@ -149,7 +121,7 @@ public sealed class SegmentPagedReadTests : IDisposable
             Assert.True(staged > PageBuilder.DefaultMaxBytes, "the limit is no larger than the default: this proves nothing");
 
             int row = 0;
-            await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+            await foreach (var ev in reader.ReadEventsAsync(null, null))
             {
                 Assert.Equal(row, RowOf(ev));
                 Assert.True(Props(row, BlobChars).AsSpan().SequenceEqual(ev.RawProperties.Span), $"properties differ at row {row}");
@@ -164,13 +136,13 @@ public sealed class SegmentPagedReadTests : IDisposable
         long most = SegmentWriter.MaxPageBytes + 2 * HotTierSegment.ChunkPayloadBytes;
         Patch(path, firstBlock, BitConverter.GetBytes(checked((int)most)));
         using (var atTheLimit = SegmentReader.Open(path))
-            await foreach (var _ in atTheLimit.ReadEventsAsync(null, null, null)) { }
+            await foreach (var _ in atTheLimit.ReadEventsAsync(null, null)) { }
 
         Patch(path, firstBlock, BitConverter.GetBytes(checked((int)most + 1)));
         var torn = await Assert.ThrowsAsync<InvalidDataException>(async () =>
         {
             using var reader = SegmentReader.Open(path);
-            await foreach (var _ in reader.ReadEventsAsync(null, null, null)) { }
+            await foreach (var _ in reader.ReadEventsAsync(null, null)) { }
         });
         Assert.Contains("torn block frame", torn.Message);
     }
@@ -203,7 +175,7 @@ public sealed class SegmentPagedReadTests : IDisposable
         var byRow = await Assert.ThrowsAsync<InvalidDataException>(async () =>
         {
             using var reader = SegmentReader.Open(path);
-            await foreach (var ev in reader.ReadEventsAsync(null, null, null)) got.Add(RowOf(ev));
+            await foreach (var ev in reader.ReadEventsAsync(null, null)) got.Add(RowOf(ev));
         });
         Assert.Contains($"Block at {frame} in {path}", byRow.Message);
         Assert.Equal(Enumerable.Range(0, beforeIt), got);
@@ -293,7 +265,6 @@ public sealed class SegmentPagedReadTests : IDisposable
 
         Assert.False(GroupRead.Skip.Opens(0));
         Assert.True(GroupRead.Whole.Opens(1_000_000));
-        Assert.True(GroupRead.Only(new uint[] { 5 }).Opens(3));
     }
 
     // ── Fixture ──────────────────────────────────────────────────────────────

@@ -496,31 +496,29 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     public IAsyncEnumerable<LogEvent> ReadEventsAsync(
-        uint[]? candidateOffsets,
         DateTimeOffset? from,
         DateTimeOffset? to,
         bool reversed = false,
         CancellationToken ct = default)
-        => ReadEventsAsync(candidateOffsets, rowFilter: null, from, to, reversed, ct);
+        => ReadEventsAsync(rowFilter: null, from, to, reversed, ct);
 
     /// <summary>
-    /// <see cref="ReadEventsAsync(uint[], DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// <see cref="ReadEventsAsync(DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// with a filter's reading of each page put before the building of its rows: a row
     /// <paramref name="rowFilter"/> rules out is not built. The filter is asked about the pages of a
     /// v8 file; the blocks of an older one are read as they always were, so the caller still puts
     /// every row it is handed to the filter itself.
     /// </summary>
     public IAsyncEnumerable<LogEvent> ReadEventsAsync(
-        uint[]? candidateOffsets,
         PageRowFilter? rowFilter,
         DateTimeOffset? from,
         DateTimeOffset? to,
         bool reversed = false,
         CancellationToken ct = default)
-        => ReadEventsAsync(candidateOffsets, rowFilter, sink: null, from, to, reversed, ct);
+        => ReadEventsAsync(rowFilter, sink: null, from, to, reversed, ct);
 
     /// <summary>
-    /// <see cref="ReadEventsAsync(uint[], PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// <see cref="ReadEventsAsync(PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// for a reader that wants something of the matching rows and not the rows: the rows of a
     /// page that <paramref name="rowFilter"/> vouches for (<see cref="PageRowFilter.Judge"/>) are
     /// offered to <paramref name="sink"/> a page at a time, and those it takes are not built and
@@ -530,7 +528,6 @@ public sealed partial class SegmentReader : ISegmentReader
     /// the sink is <see cref="PageRowSink.Full"/>. A sink without a filter to vouch is never asked.
     /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadEventsAsync(
-        uint[]? candidateOffsets,
         PageRowFilter? rowFilter,
         PageRowSink? sink,
         DateTimeOffset? from,
@@ -541,10 +538,6 @@ public sealed partial class SegmentReader : ISegmentReader
         if (rowFilter is null) sink = null;
         long fromTicks = from?.UtcTicks ?? long.MinValue;
         long toTicks   = to?.UtcTicks   ?? long.MaxValue;
-
-        // The null is spelled with its type: a bare one would be read as an EMPTY list of candidates (an
-        // array converts to ReadOnlyMemory, and null is an array), and an empty list names no row.
-        ReadOnlyMemory<uint>? cands = candidateOffsets is { Length: > 0 } ? InWalkOrder(candidateOffsets) : (ReadOnlyMemory<uint>?)null;
 
         // One vocabulary table for the whole read — blocks of one segment share their
         // templates and service names, so the table is what makes string allocation
@@ -562,7 +555,7 @@ public sealed partial class SegmentReader : ISegmentReader
                 ct.ThrowIfCancellationRequested();
                 if (sink is { Full: true }) yield break;
 
-                if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session, rowFilter, sink) is not { } events) continue;
+                if (BlockEvents(idx, fromTicks, toTicks, reversed, dedup, session, rowFilter, sink) is not { } events) continue;
                 foreach (var evt in events)
                 {
                     long ts = evt.Timestamp.UtcTicks;
@@ -582,28 +575,18 @@ public sealed partial class SegmentReader : ISegmentReader
 
     /// <summary>
     /// Reads the segment ONE INDEX GROUP AT A TIME, asking <paramref name="plan"/> about each
-    /// group when the read gets to it and not before: skip it, read all of it, or read the rows
+    /// group when the read gets to it and not before: skip it, read all of it, or read the pages
     /// it names. Groups come in file order, or in reverse when <paramref name="reversed"/>, and
     /// the events in the same global (timestamp, id) order <see cref="ReadEventsAsync"/> gives —
     /// a group is a run of consecutive blocks, so walking groups is walking blocks.
     ///
-    /// <para><b>Why the plan is asked late.</b> The caller's answer for a group can cost as much
-    /// as a posting list per row of it, and a reader that stops early — a page of fifty rows off
-    /// the newest end of the file — never reaches most groups. Asked up front, the answer for
-    /// every one of them is built to be thrown away; asked here, a group the read does not reach
-    /// costs its plan nothing. The same holds between files: nothing is asked of a segment whose
-    /// read never starts.</para>
-    ///
-    /// <para><b>Why per group and not one list for the file.</b> The index is per group, so its
-    /// answers are: "none of this group", "all of it", "these rows". One candidate list for the
-    /// whole file can carry only the third, so the other two had to be spelled in it — a whole
-    /// group as every ordinal it holds, four bytes a row to say "all" — and one group the index
-    /// knew nothing about sent the entire file to a full scan, its narrowed groups included.</para>
+    /// <para><b>Why a group at a time.</b> The index is per group, so its answers are: "none of
+    /// this group", "all of it", "these pages of it". A reader that stops early — a page of fifty
+    /// rows off the newest end of the file — never reaches most groups, and a plan asked here is
+    /// asked about none of those; it may also let go of each answer as it gives it.</para>
     ///
     /// <para>Requires <see cref="GroupsCoverBlocks"/>, without which walking the groups is not
-    /// walking the file. Each group's candidates are ordinals of THAT group, ascending (checked,
-    /// and sorted into a copy when they are not — see <see cref="InWalkOrder"/>), and the
-    /// caller's own per-row checks decide, as they always do.</para>
+    /// walking the file. The caller's own per-row checks decide, as they always do.</para>
     /// </summary>
     public IAsyncEnumerable<LogEvent> ReadGroupsAsync(
         ISegmentGroupPlan plan,
@@ -616,7 +599,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <summary>
     /// <see cref="ReadGroupsAsync(ISegmentGroupPlan, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// with <paramref name="rowFilter"/> asked about each page that is read, as
-    /// <see cref="ReadEventsAsync(uint[], PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// <see cref="ReadEventsAsync(PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// asks it: of the rows the plan leaves, those the filter rules out are not built.
     /// </summary>
     public IAsyncEnumerable<LogEvent> ReadGroupsAsync(
@@ -631,7 +614,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <summary>
     /// <see cref="ReadGroupsAsync(ISegmentGroupPlan, PageRowFilter, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// with the rows <paramref name="rowFilter"/> vouches for offered to <paramref name="sink"/>,
-    /// as <see cref="ReadEventsAsync(uint[], PageRowFilter, PageRowSink, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
+    /// as <see cref="ReadEventsAsync(PageRowFilter, PageRowSink, DateTimeOffset?, DateTimeOffset?, bool, CancellationToken)"/>
     /// offers them: of the rows the plan leaves, those the sink takes are not built.
     /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadGroupsAsync(
@@ -667,15 +650,6 @@ public sealed partial class SegmentReader : ISegmentReader
                 var read = plan.Read(g);
                 if (read.IsSkip) continue;
 
-                ReadOnlyMemory<uint>? cands = null;
-                if (read.IsNamed)
-                {
-                    // A group whose rows are named and that names none has nothing to read. Unlike the
-                    // file-wide overload, where an empty list is read as "no list".
-                    if (read.Candidates.IsEmpty) continue;
-                    cands = InWalkOrder(read.Candidates);
-                }
-
                 int firstBlock = _groups[g].FirstBlock, blocks = _groups[g].BlockCount;
                 for (int bi = 0; bi < blocks; bi++)
                 {
@@ -685,7 +659,7 @@ public sealed partial class SegmentReader : ISegmentReader
                     // A page the plan leaves out is not opened: not read off the file, not counted.
                     if (read.IsPaged && !read.Opens(idx - firstBlock)) { Interlocked.Increment(ref PagesLeftOut); continue; }
 
-                    if (BlockEvents(idx, cands, fromTicks, toTicks, reversed, dedup, session, rowFilter, sink) is not { } events) continue;
+                    if (BlockEvents(idx, fromTicks, toTicks, reversed, dedup, session, rowFilter, sink) is not { } events) continue;
                     foreach (var evt in events)
                     {
                         long ts = evt.Timestamp.UtcTicks;
@@ -705,61 +679,15 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
-    /// The candidate list as the block walk needs it.
-    ///
-    /// <para>Posting-list offsets are file ordinals, so we can skip
-    /// whole blocks with no candidate and, inside a touched block, materialise ONLY the
-    /// candidate rows — the dominant query-path saving (no Dictionary/string per
-    /// rejected event). Candidates may arrive unsorted (trigram set → array).</para>
-    ///
-    /// <para>ASCENDING CANDIDATES ARE REQUIRED, not merely tidy. Everything downstream — the
-    /// LowerBound block window and the walk of a page's rows in ReadBlock —
-    /// assumes them, so one out-of-order pair makes the cursor step past a candidate and
-    /// drop a row the caller's index proved matches. The caller still makes no ordering
-    /// promise, so the check stays; what is gone is paying a clone and an O(n log n) sort
-    /// to learn what a single pass can prove. QueryExecutor's narrowing now merges sorted
-    /// posting lists rather than draining a HashSet, so the ordered case is the norm and
-    /// costs one scan; anything else is copied and sorted exactly as before, because the
-    /// list belongs to the caller and must not be mutated.</para>
-    ///
-    /// <para>READ-ONLY MEMORY from here to the row walk, and that is the point of the type: a
-    /// list handed to <see cref="ReadGroupsAsync"/> may be the very array an index cache keeps
-    /// for every later query of the same filter — handed over uncopied, so that a page does not
-    /// pay four bytes for each row its group lists. Nothing below can write to it.</para>
-    /// </summary>
-    private static ReadOnlyMemory<uint> InWalkOrder(ReadOnlyMemory<uint> candidateOffsets)
-    {
-        if (IsNonDescending(candidateOffsets.Span)) return candidateOffsets;
-
-        uint[] sorted = candidateOffsets.ToArray();
-        Array.Sort(sorted);
-        return sorted;
-    }
-
-    /// <summary>
-    /// The events of block <paramref name="idx"/> a read wants — all of them, or the candidate
-    /// rows when <paramref name="cands"/> names any — or null when the zone map or the
-    /// candidates say the block holds none. The one place both reads decide that.
+    /// The events of block <paramref name="idx"/> a read wants, or null when the zone map says
+    /// the block holds none. The one place both reads decide that.
     /// </summary>
     private IEnumerable<LogEvent>? BlockEvents(
-        int idx, ReadOnlyMemory<uint>? cands, long fromTicks, long toTicks, bool reversed, BlockStringDedup dedup,
+        int idx, long fromTicks, long toTicks, bool reversed, BlockStringDedup dedup,
         PageSession session, PageRowFilter? rowFilter, PageRowSink? sink = null)
-    {
-        if (SkipByWindow(idx, fromTicks, toTicks)) return null;
-        if (cands is not { } named)
-            return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, null, 0, fromTicks, toTicks, rowFilter, sink);
-
-        uint first    = _blockOrdinals[idx];
-        uint next     = idx + 1 < _blocks.Length ? _blockOrdinals[idx + 1] : Info.EventCount;
-        var  all      = named.Span;
-        int candStart = LowerBound(all, first);
-        int candEnd   = LowerBound(all, next);
-        if (candStart == candEnd) return null;   // no candidate rows in this block
-
-        // The block's own candidates, and none of the rest of the list.
-        return ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, named.Slice(candStart, candEnd - candStart), first,
-                         fromTicks, toTicks, rowFilter, sink);
-    }
+        => SkipByWindow(idx, fromTicks, toTicks)
+            ? null
+            : ReadBlock(_blocks[idx].FileOffset, reversed, dedup, session, fromTicks, toTicks, rowFilter, sink);
 
     /// <summary>
     /// True when block <paramref name="idx"/> provably holds nothing in [from, to], using
@@ -782,31 +710,6 @@ public sealed partial class SegmentReader : ISegmentReader
     {
         if (_blocks[idx].MinTs > toTicks) return true;
         return idx + 1 < _blocks.Length && _blocks[idx + 1].MinTs < fromTicks;
-    }
-
-    /// <summary>
-    /// True when <paramref name="a"/> is already in the order the candidate walk needs.
-    /// Non-DESCENDING, not strictly ascending: a repeated ordinal is harmless — the walk's
-    /// cursor steps past both copies on the next row — and rejecting it would cost a sort for
-    /// nothing.
-    /// </summary>
-    private static bool IsNonDescending(ReadOnlySpan<uint> a)
-    {
-        for (int i = 1; i < a.Length; i++)
-            if (a[i] < a[i - 1]) return false;
-        return true;
-    }
-
-    /// <summary>First index in ascending <paramref name="a"/> whose value is ≥ <paramref name="key"/>.</summary>
-    private static int LowerBound(ReadOnlySpan<uint> a, uint key)
-    {
-        int lo = 0, hi = a.Length;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >> 1;
-            if (a[mid] < key) lo = mid + 1; else hi = mid;
-        }
-        return lo;
     }
 
     // ── Header-only aggregation ─────────────────────────────────────────────────
@@ -924,7 +827,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <summary>
     /// Collapses repeated template / service strings inside ONE read. A block holds a couple
     /// of thousand rows drawn from a vocabulary of a few dozen templates, and the decoder used
-    /// to run <c>Encoding.UTF8.GetString</c> per row per column — two strings per candidate,
+    /// to run <c>Encoding.UTF8.GetString</c> per row per column — two strings a row,
     /// nearly all of them equal to one already on the heap and most of them belonging to rows
     /// the filter then rejected.
     ///
@@ -967,7 +870,6 @@ public sealed partial class SegmentReader : ISegmentReader
 
     private IEnumerable<LogEvent> ReadBlock(
         long blockOffset, bool reversed, BlockStringDedup? dedup, PageSession session,
-        ReadOnlyMemory<uint>? cands = null, uint firstOrdinal = 0,
         long fromTicks = long.MinValue, long toTicks = long.MaxValue, PageRowFilter? rowFilter = null,
         PageRowSink? sink = null)
     {
@@ -990,21 +892,11 @@ public sealed partial class SegmentReader : ISegmentReader
         {
             ulong[]? left = rowFilter is null
                 ? null
-                : NarrowPage(blockOffset, session, rowFilter, sink, rows, cands, firstOrdinal, fromTicks, toTicks);
+                : NarrowPage(blockOffset, session, rowFilter, sink, rows, fromTicks, toTicks);
             if (sink is { Full: true }) yield break;
-            int count = cands is { } listed ? listed.Length : rows;
-            int last  = -1;
-            for (int k = 0; k < count; k++)
+            for (int k = 0; k < rows; k++)
             {
-                int row = reversed ? count - 1 - k : k;
-                if (cands is { } named)
-                {
-                    // The candidates are the block's own, so each is a row of it; one named
-                    // twice is read once.
-                    uint ordinal = named.Span[row] - firstOrdinal;
-                    if (ordinal >= (uint)rows || (int)ordinal == last) continue;
-                    row = last = (int)ordinal;
-                }
+                int row = reversed ? rows - 1 - k : k;
                 if (left is not null && (left[row >> 6] & (1UL << (row & 63))) == 0) continue;
 
                 if (PageRow(blockOffset, session, row, dedup, fromTicks, toTicks) is not { } ev) continue;
@@ -1199,35 +1091,6 @@ public sealed partial class SegmentReader : ISegmentReader
     public PooledSection RentTrigramIndexBytes(int group = 0)  => RentSection(_groups[group].TrigramOffset);
     public PooledSection RentBloomFilterBytes(int group = 0)   => RentSection(_groups[group].BloomOffset);
 
-    /// <summary>
-    /// <paramref name="length"/> bytes of group <paramref name="group"/>'s inverted section,
-    /// starting <paramref name="offset"/> bytes into it: ONE posting list, for a caller that
-    /// already knows where it lies.
-    ///
-    /// <para>The whole-section rent above copies every posting list a group has out of the
-    /// mapping — megabytes for a prop-dense group — and a reader that is after one list it
-    /// located earlier (it walked the section once, to count the list) would pay that a second
-    /// time to decode a few kilobytes. This copies those kilobytes.</para>
-    ///
-    /// <para>The range is checked against the section's own length: it comes from a walk of
-    /// these bytes, remembered across queries, and a range the section cannot hold says the
-    /// bytes behind the path are not the ones that were walked.</para>
-    /// </summary>
-    public PooledSection RentInvertedIndexBytes(int group, int offset, int length)
-    {
-        long section = _groups[group].InvertedOffset;
-        uint held    = section > 0 ? (uint)ReadInt32At(section) : 0;
-        if (offset < 0 || length < 0 || (ulong)offset + (ulong)length > held)
-            throw new InvalidDataException(
-                $"Bytes [{offset}, {(long)offset + length}) are outside the {held}-byte inverted section of group {group} in {Info.FilePath}");
-        if (length == 0) return default;
-
-        var data = ArrayPool<byte>.Shared.Rent(length);
-        _view.ReadArray(section + 4 + offset, data, 0, length);
-        Interlocked.Increment(ref PooledSliceRents);
-        return new PooledSection(data, length);
-    }
-
     private byte[] ReadSection(long offset)
     {
         if (offset <= 0) return [];
@@ -1253,16 +1116,6 @@ public sealed partial class SegmentReader : ISegmentReader
     internal static long PooledSectionRents;
 
     /// <summary>
-    /// Pieces of a section rented by any reader in this process
-    /// (<see cref="RentInvertedIndexBytes(int, int, int)"/>), counted apart from
-    /// <see cref="PooledSectionRents"/> so that "how many times was a section read" keeps meaning
-    /// whole sections — and so that a test can say a posting list was fetched by itself, which no
-    /// other instrument shows. The same caveats: process-wide, attributable only with the
-    /// assembly's parallelisation switched off.
-    /// </summary>
-    internal static long PooledSliceRents;
-
-    /// <summary>
     /// Blocks decompressed and decoded for an event read (<see cref="ReadEventsAsync"/>,
     /// <see cref="ReadGroupsAsync"/>) by any reader in this process — what a scan pays in. A
     /// DIAGNOSTIC in the spirit of <see cref="PooledSectionRents"/>, with its caveats, and for a
@@ -1280,18 +1133,18 @@ public sealed partial class SegmentReader : ISegmentReader
     internal static long PagesOpened;
 
     /// <summary>
-    /// Rows an event read made into <see cref="LogEvent"/>s, by any reader in this process: every
-    /// row of a block read whole, only the candidate rows of a block read by its names. The same
-    /// kind of DIAGNOSTIC as <see cref="BlocksDecoded"/>, for the claim it cannot state where a
-    /// group is one block: that a group whose rows the index NAMED was read by those names and
-    /// not whole. Both reads return the same rows — the scan rejects what the names left out —
-    /// so nothing but this count tells them apart.
+    /// Rows an event read made into <see cref="LogEvent"/>s, by any reader in this process: of a
+    /// page it opened, the rows inside the window that its row filter did not rule out and its
+    /// sink did not take. The same kind of DIAGNOSTIC as <see cref="BlocksDecoded"/>, for the
+    /// claim that one cannot state: that a row was answered for off its columns and never built.
+    /// A read that built it and rejected it returns the same rows, so nothing but this count
+    /// tells the two apart.
     /// </summary>
     internal static long RowsMaterialised;
 
     /// <summary>
     /// Rows a <see cref="PageRowFilter"/> ruled out, of the rows an event read wanted of the pages
-    /// it opened (its candidates, inside its window), by any reader
+    /// it opened (those inside its window), by any reader
     /// in this process. The same kind of DIAGNOSTIC as <see cref="RowsMaterialised"/>, which it is
     /// the other half of: a row counted here was not built.
     /// </summary>
@@ -1366,8 +1219,7 @@ public sealed partial class SegmentReader : ISegmentReader
 /// sections built over exactly those blocks' events.
 ///
 /// <para><paramref name="FirstOrdinal"/> and <paramref name="EventCount"/> delimit the group's
-/// rows in FILE ordinals — the same space posting lists use — so a candidate array needs no
-/// rebasing when it crosses a group boundary. <paramref name="MinTs"/>/<paramref name="MaxTs"/>
+/// rows in FILE ordinals, the place of a row in the whole file. <paramref name="MinTs"/>/<paramref name="MaxTs"/>
 /// bound the group's events exactly, making the directory a coarse time zone map above the
 /// block-level one: a windowed query drops a whole group's index sections without reading
 /// them.</para>

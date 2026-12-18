@@ -28,7 +28,7 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     /// <summary><see cref="PageFilterTests.Store"/>, its segments indexed by pages.</summary>
     public sealed class Store : PageFilterTests.Store
     {
-        private protected override SegmentIndexSinkFactory Sink => static (_, _) => new PageIndexBuilder();
+        private protected override SegmentIndexSinkFactory Sink => static () => new PageIndexBuilder();
     }
 
     private Task<List<LogEvent>> RunAsync(string? filter, bool forward) =>
@@ -437,7 +437,7 @@ public sealed class PageIndexShallowQueryTests(PageIndexShallowQueryTests.Store 
     /// <summary><see cref="PageFilterTests.Store"/>, its segments indexed by pages and flattened to no depth.</summary>
     public sealed class Store : PageFilterTests.Store
     {
-        private protected override SegmentIndexSinkFactory Sink => static (_, _) => new PageIndexBuilder(maxFlattenDepth: 0);
+        private protected override SegmentIndexSinkFactory Sink => static () => new PageIndexBuilder(maxFlattenDepth: 0);
     }
 
     // Values the fixture holds one map level down, and nowhere at the top: http → method, Elapsed → ms.

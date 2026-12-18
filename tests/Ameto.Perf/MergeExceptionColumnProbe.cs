@@ -57,7 +57,7 @@ public sealed class MergeExceptionColumnProbe : IAsyncLifetime
         {
             _allowIndexlessMerge = !withSink,
         };
-        if (withSink) _engine.IndexSinkFactory = static (_, _) => new Ameto.Indexing.PageIndexBuilder();
+        if (withSink) _engine.IndexSinkFactory = static () => new Ameto.Indexing.PageIndexBuilder();
     }
 
     public async Task DisposeAsync()
