@@ -52,10 +52,11 @@ public sealed class PageIndexTests
     /// <summary>The pages a question leaves, in order; every page when the index has nothing to say.</summary>
     private static int[] Pages(
         byte[] section, int pages,
-        (string, object?)[]? equal = null, string[]? texts = null, LogLevel[]? levels = null, object? template = null)
+        (string, object?)[]? equal = null, string[]? texts = null, LogLevel[]? levels = null, object? template = null,
+        string[]?[]? through = null)
     {
         Assert.True(PageIndexSection.TryOpen(section, pages, out var index));
-        var question = Ask(index.Shape, equal, texts, levels, template);
+        var question = Ask(index.Shape, equal, texts, levels, template, through);
 
         var bits = new ulong[(pages + 63) >> 6];
         int left = question.AsksNothing ? pages : index.Narrow(question, bits);
@@ -68,14 +69,15 @@ public sealed class PageIndexTests
 
     private static PageIndexQuestion Ask(
         PageIndexShape shape,
-        (string, object?)[]? equal = null, string[]? texts = null, LogLevel[]? levels = null, object? template = null)
+        (string, object?)[]? equal = null, string[]? texts = null, LogLevel[]? levels = null, object? template = null,
+        string[]?[]? through = null)
     {
         (string, object?)[][]? levelHints = levels is null
             ? null
             : [.. levels.Select(l => new (string, object?)[] { (ClefFields.Level, l.ToSeqString()) })];
         return PageIndexQuestion.Build(
             shape, equal ?? [], template is not null, template, levelHints,
-            [.. (texts ?? []).Select(t => (string.Empty, t))]);
+            [.. (texts ?? []).Select(t => (string.Empty, t))], through);
     }
 
     private static readonly Row[][] Three =
@@ -474,12 +476,120 @@ public sealed class PageIndexTests
         // The header's eight, and the fixture's: User, Status, Path, Cached, Note, Order → Total,
         // Order → Currency, and the key spelled "Order.Total".
         Assert.Equal(16, index.Buckets);
+        // And seven properties: the six keys of the rows' own maps and the one spelled with a dot.
+        Assert.Equal(7, index.Names);
         Assert.True(index.Knows(PageIndexFormat.Bucket("User"u8)));
         Assert.True(index.Knows(PageIndexFormat.Bucket("Order\u0001Currency"u8)));
         Assert.True(index.Knows(PageIndexFormat.Bucket("Order.Total"u8)));
         Assert.False(index.Knows(PageIndexFormat.Bucket("Tenant"u8)));
         Assert.False(index.Knows(PageIndexFormat.Bucket("user"u8)));
         Assert.False(index.Knows(PageIndexFormat.Bucket("Order"u8)));
+    }
+
+    /// <summary>
+    /// A property no row of the group has is in no page. A value is read through a key of the
+    /// event's own map, the section lists every such key its rows have, and a question that says
+    /// which keys an equality is read through is answered by them where the bucket is unknown.
+    /// One that does not say — a field of the header is read off no map — is told nothing, as
+    /// before.
+    /// </summary>
+    [Fact]
+    public void A_property_no_row_of_the_group_has_is_in_no_page()
+    {
+        byte[] section = Build(Three);
+        Assert.Equal([], Pages(section, 3, equal: [("Tenant", "acme")], through: [["Tenant"]]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Tenant", "acme")], through: [null]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Tenant", "acme")], through: [[]]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Tenant", "acme")]));
+
+        // One key of an equality's is enough, the first or a later one: Order is a property of
+        // the group, and so is the key spelled "Order.Total".
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Order" + Sep + "Region", "kz")], through: [["Order", "Order.Region"]]));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Region" + Sep + "Code", "kz")], through: [["Region", "Order.Total"]]));
+        Assert.Equal([], Pages(section, 3, equal: [("Region" + Sep + "Code", "kz")], through: [["Region", "Region.Code"]]));
+
+        // A name is a key whole and as it is spelled: not a part of one, not another casing, not
+        // a key that lies under one.
+        Assert.Equal([], Pages(section, 3, equal: [("user", "alice")], through: [["user"]]));
+        Assert.Equal([], Pages(section, 3, equal: [("Use", "alice")], through: [["Use"]]));
+        Assert.Equal([], Pages(section, 3, equal: [("Total", "15")], through: [["Total"]]));
+        Assert.Equal([], Pages(section, 3, equal: [("Currency", "KZT")], through: [["Currency"]]));
+
+        // One equality no row can meet answers for the filter, wherever it stands in it.
+        Assert.Equal([], Pages(section, 3, equal: [("User", "bob"), ("Tenant", "acme")], through: [["User"], ["Tenant"]]));
+        Assert.Equal([], Pages(section, 3, equal: [("Tenant", "acme"), ("User", "bob")], through: [["Tenant"], ["User"]]));
+        Assert.Equal([1], Pages(section, 3, equal: [("User", "bob"), ("Tenant", "acme")], through: [["User"], null]));
+        Assert.Equal([], Pages(section, 3, equal: [("Tenant", "acme")], texts: ["settlement failed"], through: [["Tenant"]]));
+
+        // A bucket the group knows is asked as it was: the keys are not looked at.
+        Assert.Equal([1], Pages(section, 3, equal: [("User", "bob")], through: [["Nobody"]]));
+    }
+
+    /// <summary>
+    /// A property is listed whatever is under it. A value of which nothing is filed — an empty
+    /// map, a map below the depth the section was flattened to, an empty list, a map whose keys
+    /// are numbers — is read through its key like any other, and may be what a filter the walk
+    /// does not follow reaches. Its bucket is unknown and its name is not: of such a property
+    /// the group says nothing.
+    /// </summary>
+    [Fact]
+    public void A_property_is_listed_whatever_is_under_it()
+    {
+        byte[] numbered = [0x81, 0x01, 0xA1, (byte)'x'];   // { 1: "x" }
+        byte[] none     = [0x90];                          // []
+        Row[][] rows =
+        [[
+            new(Props(("Empty", Props()), ("Deep", Props(("B", Props(("C", "v"))))), ("None", none),
+                      ("Numbered", numbered), ("Nil", null), ("Plain", "x"))),
+        ]];
+        byte[] section = Build(rows, depth: 1);
+        Assert.True(PageIndexSection.TryOpen(section, 1, out var index));
+
+        string[] keys = ["Empty", "Deep", "None", "Numbered", "Nil", "Plain"];
+        Assert.Equal(keys.Length, index.Names);
+        foreach (string key in keys)
+            Assert.True(index.Has(PageIndexFormat.Name(System.Text.Encoding.UTF8.GetBytes(key))), key);
+        Assert.False(index.Has(PageIndexFormat.Name("B"u8)));
+        Assert.False(index.Has(PageIndexFormat.Name("Deep\u0001B"u8)));
+        Assert.False(index.Has(PageIndexFormat.Name("plain"u8)));
+        Assert.False(index.Has(PageIndexFormat.Name("@service"u8)));
+
+        // Listed is not known: of the six, two filed a value — the nil and the text.
+        Assert.Equal(8 + 2, index.Buckets);
+        Assert.False(index.Knows(PageIndexFormat.Bucket("Empty"u8)));
+        Assert.False(index.Knows(PageIndexFormat.Bucket("Deep"u8)));
+        Assert.False(index.Knows(PageIndexFormat.Bucket("Deep\u0001B\u0001C"u8)));
+
+        Assert.Equal([0], Pages(section, 1, equal: [("Deep" + Sep + "B" + Sep + "C", "v")], through: [["Deep", "Deep.B.C"]]));
+        Assert.Equal([0], Pages(section, 1, equal: [("Empty" + Sep + "X", "v")], through: [["Empty", "Empty.X"]]));
+        Assert.Equal([0], Pages(section, 1, equal: [("None", "v")], through: [["None"]]));
+        Assert.Equal([0], Pages(section, 1, equal: [("Numbered" + Sep + "1", "x")], through: [["Numbered", "Numbered.1"]]));
+        Assert.Equal([], Pages(section, 1, equal: [("Gone" + Sep + "B", "v")], through: [["Gone", "Gone.B"]]));
+    }
+
+    /// <summary>
+    /// A key that is not UTF-8 is listed in the spelling a filter can ask for it in — each bad
+    /// sequence one U+FFFD, as its bucket is — and a group with no row at all lists none.
+    /// </summary>
+    [Fact]
+    public void A_key_is_listed_as_a_filter_spells_it()
+    {
+        byte[] props = [0x81, 0xA2, (byte)'a', 0xFF, 0xA1, (byte)'v'];   // { "a\xFF": "v" }
+        Row[][] one = [[new(props)]];
+        byte[] section = Build(one);
+        Assert.True(PageIndexSection.TryOpen(section, 1, out var index));
+        Assert.Equal(1, index.Names);
+        Assert.True(index.Has(PageIndexFormat.Name("a\uFFFD"u8)));
+        Assert.False(index.Has(PageIndexFormat.Name([(byte)'a', 0xFF])));
+        Assert.Equal([0], Pages(section, 1, equal: [("a\uFFFD", "v")], through: [["a\uFFFD"]]));
+        Assert.Equal([], Pages(section, 1, equal: [("a\uFFFD", "w")], through: [["a\uFFFD"]]));
+
+        Row[][] bare = [[new()]];
+        Assert.True(PageIndexSection.TryOpen(Build(bare), 1, out var empty));
+        Assert.Equal(0, empty.Names);
+        Assert.False(empty.Has(0));
+        Assert.Equal([], Pages(Build(bare), 1, equal: [("User", "alice")], through: [["User"]]));
+        Assert.Equal([0], Pages(Build(bare), 1, equal: [("User", "alice")]));
     }
 
     /// <summary>
@@ -610,6 +720,9 @@ public sealed class PageIndexTests
         // Cut inside the directory, and inside the list of buckets after it.
         Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 - 2), 3, out _));
         Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 + 4 + 5 * 8), 3, out _));
+        // And inside the list of properties after that: sixteen buckets, then seven names.
+        Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 + 4 + 16 * 8 + 2), 3, out _));
+        Assert.False(PageIndexSection.TryOpen(section.AsSpan(0, 24 + 3 * 12 + 4 + 16 * 8 + 4 + 3 * 8), 3, out _));
         Assert.False(PageIndexSection.TryOpen(default, 0, out _));
         Assert.False(PageIndexSection.TryOpen([.. section, 0], 3, out _));
 
@@ -749,6 +862,13 @@ public sealed class PageIndexTests
         Assert.Equal([0], Pages(section, 2, equal: [("Code", "ala")]));
         Assert.Equal([0, 1], Pages(section, 2, equal: [("City", "алматы")]));
         Assert.Equal([0, 1], Pages(section, 2, texts: ["алматы"]));
+
+        // An equality that is not asked takes its keys with it, and the one after it is read
+        // through its own: City is a property of the group, Region and Area are not.
+        Assert.Equal([0, 1], Pages(section, 2, equal: [("Region", "алматы"), ("City" + Sep + "Name", "x")],
+                                   through: [["Region"], ["City", "City.Name"]]));
+        Assert.Equal([], Pages(section, 2, equal: [("Region", "алматы"), ("Area" + Sep + "Name", "x")],
+                               through: [["City"], ["Area", "Area.Name"]]));
     }
 
     // ── A filter's bits ──────────────────────────────────────────────────────────

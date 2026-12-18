@@ -93,6 +93,14 @@ public abstract unsafe class IndexWalk
     /// </summary>
     protected abstract void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised);
 
+    /// <summary>
+    /// A key of the event's own map of properties — every one that is a string, before its value
+    /// is read and whatever the value turns out to be: a scalar filed under the key, a map, a
+    /// list, or something of which nothing is filed at all. Until the next call every flattened
+    /// key the walk files is this key or lies under it.
+    /// </summary>
+    protected virtual void TopLevelKey(ReadOnlySpan<byte> key) { }
+
     // ── Per-event header fields ────────────────────────────────────────────────
 
     private static readonly byte[][] LevelUtf8 = BuildLevelTable();
@@ -371,6 +379,7 @@ public abstract unsafe class IndexWalk
             ReadOnlySpan<byte> keyUtf8 = ReadStr(ref reader);
             EnsureKey(prefixLen + keyUtf8.Length + 1);
             keyUtf8.CopyTo(_key.AsSpan(prefixLen));
+            if (prefixLen == 0) TopLevelKey(_key.AsSpan(0, keyUtf8.Length));
             WalkValue(ref reader, prefixLen + keyUtf8.Length, offset, depth, nesting, element: false);
         }
     }

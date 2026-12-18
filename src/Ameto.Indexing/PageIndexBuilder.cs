@@ -33,6 +33,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
     // The page being filled.
     private Set64 _terms, _trigrams, _grams;
     private Set64 _buckets;                    // of the whole group: every bucket a value was filed in
+    private Set64 _names;                      // of the whole group: every key of an event's own map
+    private ulong _topBucket;                  // the key the walk is under, hashed,
+    private int   _topLength = -1;             // and its length: see TopLevelKey
     private int   _rows;
     private int   _once;                       // what this page has been given already: see the Once* bits
     private const int OnceException = 1, OnceTrue = 2, OnceFalse = 4;
@@ -101,6 +104,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         _buckets.Add(PageIndexFormat.Bucket("@tr"u8));
         _buckets.Add(PageIndexFormat.Bucket("@sp"u8));
         _buckets.Add(PageIndexFormat.Bucket("@service"u8));
+
+        _names = new Set64(64);
     }
 
     /// <summary>Pages ended so far.</summary>
@@ -186,13 +191,15 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         int directory = _pages * PageIndexFormat.DirectoryEntry;
         int known     = _buckets.Count;
         int buckets   = checked(4 + known * PageIndexFormat.BucketEntry);
-        int length    = checked(PageIndexFormat.HeaderSize + directory + buckets + _filtersLength + 4);
+        int named     = _names.Count;
+        int names     = checked(4 + named * PageIndexFormat.NameEntry);
+        int length    = checked(PageIndexFormat.HeaderSize + directory + buckets + names + _filtersLength + 4);
 
-        byte[]  head   = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory + buckets);
-        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(known);
+        byte[]  head   = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory + buckets + names);
+        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(Math.Max(known, named));
         try
         {
-            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory + buckets);
+            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory + buckets + names);
             BinaryPrimitives.WriteUInt32LittleEndian(span, (uint)length);
 
             var h = span.Slice(4, PageIndexFormat.HeaderSize);
@@ -219,6 +226,13 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
             BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)known);
             for (int i = 0; i < known; i++)
                 BinaryPrimitives.WriteUInt64LittleEndian(b[(4 + i * PageIndexFormat.BucketEntry)..], sorted[i]);
+
+            _names.CopyTo(sorted);
+            Array.Sort(sorted, 0, named);
+            var p = b[buckets..];
+            BinaryPrimitives.WriteUInt32LittleEndian(p, (uint)named);
+            for (int i = 0; i < named; i++)
+                BinaryPrimitives.WriteUInt64LittleEndian(p[(4 + i * PageIndexFormat.NameEntry)..], sorted[i]);
 
             uint crc = Crc32c.Append(0, span[4..]);
             crc = Crc32c.Append(crc, _filters.AsSpan(0, _filtersLength));
@@ -359,10 +373,32 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
     /// and is asked for in that spelling — so that is the spelling hashed here. No client library
     /// writes such a key; the two checks before the slow path are what every other key costs.
     /// </summary>
-    private static ulong BucketOf(ReadOnlySpan<byte> flatKey)
+    private static ulong Hashed(ReadOnlySpan<byte> flatKey)
     {
         if (Ascii.IsValid(flatKey) || Utf8.IsValid(flatKey)) return PageIndexFormat.Bucket(flatKey);
         return PageIndexFormat.Bucket(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(flatKey)));
+    }
+
+    /// <summary>
+    /// The bucket of a flattened key the walk files a value under. A key of the event's own map
+    /// was hashed when the walk came to it (<see cref="TopLevelKey"/>), and a value filed under
+    /// that very key — a scalar, or the elements of a list — takes the hash from there.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ulong BucketOf(ReadOnlySpan<byte> flatKey) =>
+        flatKey.Length == _topLength ? _topBucket : Hashed(flatKey);
+
+    /// <summary>
+    /// A key of the event's own map: a property the group has, whatever is filed under it
+    /// (<see cref="PageIndexFormat.Name"/>). Its hash is kept for <see cref="BucketOf"/>: until
+    /// the walk comes to the next such key, a flattened key of this one's length IS this key —
+    /// any other lies under it, and is longer by a separator and a key of its own.
+    /// </summary>
+    protected override void TopLevelKey(ReadOnlySpan<byte> key)
+    {
+        _topBucket = Hashed(key);
+        _topLength = key.Length;
+        _names.Add(_topBucket);
     }
 
     // ── Folding, and cutting text into grams ───────────────────────────────────
@@ -444,6 +480,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink
         _disposed = true;
         _terms.Release();
         _buckets.Release();
+        _names.Release();
         _trigrams.Release();
         _grams.Release();
         ArrayPool<byte>.Shared.Return(_filters);

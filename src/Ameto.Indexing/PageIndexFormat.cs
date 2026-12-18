@@ -77,6 +77,7 @@ public sealed record PageIndexOptions
 ///   directory, 12 bytes a page
 ///     u32 bytes of its term filter   u32 of its trigram filter   u32 of its gram filter
 ///   buckets: u32 count, then u64 a bucket, ascending
+///   properties: u32 count, then u64 a property's name, ascending
 ///   the filters, page after page, in that order
 ///   u32 CRC-32C of everything before it
 /// </code>
@@ -107,14 +108,24 @@ public sealed record PageIndexOptions
 /// and every way a filter can name a value otherwise than the walk files it — a path the group
 /// was not flattened down to, a list read through a key. The list is exact, not a filter: a
 /// bucket taken for known by mistake would turn "cannot say" into "no".</para>
+///
+/// <para>A PROPERTY NO ROW OF THE GROUP HAS IS IN NO PAGE. Beside its buckets a section lists the
+/// name of every property a row of the group has: the keys of the events' own maps, whatever
+/// their values are and whether anything was filed under them. A value is read through one of
+/// those keys or it is not read, so an equality on a property whose key no row has holds for no
+/// row of the group — and that is the one thing said where a bucket is unknown. It is what a
+/// group is asked first when it has no row of the kind the filter is after: without it every
+/// page of such a group was read to find that out. Where a row does have the key and the bucket
+/// is unknown all the same, the rule above stands.</para>
 /// </summary>
 internal static class PageIndexFormat
 {
     public const uint Magic          = 0x58495041;   // "APIX"
-    public const byte Version        = 1;
+    public const byte Version        = 2;
     public const int  HeaderSize     = 24;
     public const int  DirectoryEntry = 12;
     public const int  BucketEntry    = 8;
+    public const int  NameEntry      = 8;
 
     public const int MinGramLength = 4;
     public const int MaxGramLength = 8;
@@ -213,6 +224,13 @@ internal static class PageIndexFormat
 
     /// <summary>A bucket's name, as the UTF-8 the scan's decoded key encodes to.</summary>
     public static ulong Bucket(ReadOnlySpan<byte> bucketUtf8) => Bytes(bucketUtf8, 0x5041474549445831UL);
+
+    /// <summary>
+    /// A property's name: a key of an event's own map, as the UTF-8 a filter's spelling of it
+    /// encodes to. The bucket of a value filed under the key itself, so a builder hashes the key
+    /// once for both.
+    /// </summary>
+    public static ulong Name(ReadOnlySpan<byte> keyUtf8) => Bucket(keyUtf8);
 
     /// <summary>A value: the UTF-8 of its case-folded text.</summary>
     public static ulong Value(ReadOnlySpan<byte> foldedUtf8) => Bytes(foldedUtf8, 0x76616C7565763031UL);

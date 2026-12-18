@@ -1433,6 +1433,11 @@ public sealed class QueryExecutor : IQueryExecutor
     /// list's elements under the list's own name — so the bucket such a path spells,
     /// <c>Items.0</c>, is the one a MAP with that key is filed in, and a page of lists would be
     /// ruled out by it.</para>
+    ///
+    /// <para>With each equality on a client's property go the keys of an event's own map its value
+    /// can be read through (<see cref="TopLevelKeys"/>): a group that knows no bucket of the
+    /// equality is asked whether any of its rows has such a key, and one where none has holds no
+    /// row for the filter (<see cref="PageIndexSection.Has"/>).</para>
     /// </summary>
     internal sealed class PageQuestions(CompiledFilter filter, (string, object?)[][]? levelHints)
     {
@@ -1451,8 +1456,9 @@ public sealed class QueryExecutor : IQueryExecutor
                 && atDepth.TryGetIndexHint(out string property, out template)
                 && property.Length == 0;
 
+            var equalities = WithoutPositions(atDepth.GetInvertedHints());
             var made = PageIndexQuestion.Build(
-                shape, WithoutPositions(atDepth.GetInvertedHints()), hasTemplate, template, levelHints, atDepth.GetTrigramHints());
+                shape, equalities, hasTemplate, template, levelHints, atDepth.GetTrigramHints(), ReachedThrough(equalities));
             Volatile.Write(ref _last, made);
             return made;
         }
@@ -1476,6 +1482,40 @@ public sealed class QueryExecutor : IQueryExecutor
                 }
             }
             return kept ?? equalities;
+        }
+
+        /// <summary>For each equality, <see cref="TopLevelKeys"/> of its hint; null when none of them has any.</summary>
+        private static string[]?[]? ReachedThrough(IReadOnlyList<(string property, object? value)> equalities)
+        {
+            string[]?[]? keys = null;
+            for (int i = 0; i < equalities.Count; i++)
+            {
+                if (TopLevelKeys(equalities[i].property) is not { } of) continue;
+                keys ??= new string[]?[equalities.Count];
+                keys[i] = of;
+            }
+            return keys;
+        }
+
+        /// <summary>
+        /// The keys of an event's own map through which the evaluator reads the property a hint is
+        /// for (<c>FilterEvaluator.GetValue</c>): the path's first key, under which the rest of it
+        /// is walked, and the whole path spelled with its dots, which is how ONE key of that name
+        /// is read. Null for a field of the header, which is read off no map.
+        ///
+        /// <para>A hint's key is the path without its subscripts (<c>CompiledFilter</c>'s
+        /// flattened key). A subscript is never the first key the evaluator walks from, and a path
+        /// with one has no reading as a single key — so what is named here is everything the path
+        /// with its subscripts is read through, and one key more at the most. A key too many costs
+        /// a group that has it a read; a key too few would cost the rows that are read through
+        /// it.</para>
+        /// </summary>
+        internal static string[]? TopLevelKeys(string hintKey)
+        {
+            if (hintKey.Length == 0 || BuiltinFields.IsIndexBucket(hintKey)) return null;
+
+            int sep = hintKey.IndexOf(PropertyPath.Separator);
+            return sep < 0 ? [hintKey] : [hintKey[..sep], hintKey.Replace(PropertyPath.Separator, '.')];
         }
 
         /// <summary>True when a key after the first reads as a position: the first is a property's name, and meets no list.</summary>

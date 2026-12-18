@@ -33,21 +33,25 @@ public readonly record struct PageIndexShape(
 /// whose comparer equates a non-ASCII character with an ASCII one — the rule
 /// <c>SegmentBloomFilter.MightContain</c> keeps for the row index's bloom. And an equality is put
 /// to a section only when the section knows one of the buckets it names
-/// (<see cref="PageIndexSection.Knows"/>). A question that asks nothing leaves every page to be
-/// read.</para>
+/// (<see cref="PageIndexSection.Knows"/>). Where it knows none, the property itself is asked for
+/// (<see cref="PageIndexSection.Has"/>): a section none of whose rows has the property holds no
+/// row for the equality, and one that has it says nothing. A question that asks nothing leaves
+/// every page to be read.</para>
 /// </summary>
 public sealed class PageIndexQuestion
 {
     private readonly ulong[][] _anyOf;       // an equality's terms: one of them in the page
     private readonly ulong[][] _buckets;     // the buckets those terms are under, equality by equality
+    private readonly ulong[][] _names;       // the properties its value is read through; none: not to be asked for
     private readonly ulong[]   _trigrams;
     private readonly ulong[]   _grams;
 
-    private PageIndexQuestion(PageIndexShape shape, ulong[][] anyOf, ulong[][] buckets, ulong[] trigrams, ulong[] grams)
+    private PageIndexQuestion(PageIndexShape shape, ulong[][] anyOf, ulong[][] buckets, ulong[][] names, ulong[] trigrams, ulong[] grams)
     {
         Shape     = shape;
         _anyOf    = anyOf;
         _buckets  = buckets;
+        _names    = names;
         _trigrams = trigrams;
         _grams    = grams;
     }
@@ -57,6 +61,13 @@ public sealed class PageIndexQuestion
 
     /// <summary>The buckets equality <paramref name="equality"/> may be filed in.</summary>
     internal ReadOnlySpan<ulong> BucketsOf(int equality) => _buckets[equality];
+
+    /// <summary>
+    /// The properties equality <paramref name="equality"/>'s value is read through
+    /// (<c>PageIndexFormat.Name</c>): a row that meets it has one of them. Empty where that cannot
+    /// be said, and then a section that knows none of the equality's buckets says nothing.
+    /// </summary>
+    internal ReadOnlySpan<ulong> NamesOf(int equality) => _names[equality];
 
     /// <summary>True when a text is asked for: text is under no bucket, and is asked of every section.</summary>
     internal bool AsksText => _trigrams.Length != 0 || _grams.Length != 0;
@@ -78,17 +89,25 @@ public sealed class PageIndexQuestion
     /// <param name="template">The template asked for.</param>
     /// <param name="levels">The level set of the query, one array per level with the level's hint first; null for none.</param>
     /// <param name="texts">The texts the filter requires (<c>CompiledFilter.GetTrigramHints</c>).</param>
+    /// <param name="reachedThrough">
+    /// For each of <paramref name="equalities"/>, the keys of an event's own map its value can be
+    /// read through — EVERY one of them: a group none of whose rows has any is taken to hold no
+    /// row for the equality. Null where that cannot be said (a field of the header is read off
+    /// no map), and for the whole list when it can be said of none.
+    /// </param>
     public static PageIndexQuestion Build(
         PageIndexShape shape,
         IReadOnlyList<(string property, object? value)> equalities,
         bool hasTemplate, object? template,
         (string, object?)[][]? levels,
-        IReadOnlyList<(string property, string text)> texts)
+        IReadOnlyList<(string property, string text)> texts,
+        IReadOnlyList<string[]?>? reachedThrough = null)
     {
-        if (CaseFold.HostDisagreesOnAscii) return new PageIndexQuestion(shape, [], [], [], []);
+        if (CaseFold.HostDisagreesOnAscii) return new PageIndexQuestion(shape, [], [], [], [], []);
 
         var anyOf   = new List<ulong[]>(equalities.Count + 2);
         var under   = new List<ulong[]>(equalities.Count + 2);
+        var through = new List<ulong[]>(equalities.Count + 2);
         var terms   = new List<ulong>(16);
         var buckets = new List<ulong>(4);
         IndexValueForms.Buffer buffer = default;
@@ -103,6 +122,7 @@ public sealed class PageIndexQuestion
             {
                 anyOf.Add(terms.ToArray());
                 under.Add(buckets.ToArray());
+                through.Add(NamesOf(reachedThrough?[i]));
             }
         }
 
@@ -117,6 +137,7 @@ public sealed class PageIndexQuestion
             {
                 anyOf.Add(terms.ToArray());
                 under.Add(buckets.ToArray());
+                through.Add([]);
             }
         }
 
@@ -135,6 +156,7 @@ public sealed class PageIndexQuestion
             {
                 anyOf.Add(terms.ToArray());
                 under.Add(buckets.ToArray());
+                through.Add([]);
             }
         }
 
@@ -144,7 +166,17 @@ public sealed class PageIndexQuestion
             AddText(trigrams, grams, shape, texts[i].text);
 
         ulong[] t = [.. trigrams], g = [.. grams];
-        return new PageIndexQuestion(shape, anyOf.ToArray(), under.ToArray(), t, g);
+        return new PageIndexQuestion(shape, anyOf.ToArray(), under.ToArray(), through.ToArray(), t, g);
+    }
+
+    /// <summary>The names of the keys given, hashed as the builder hashes a key of an event's own map.</summary>
+    private static ulong[] NamesOf(string[]? keys)
+    {
+        if (keys is null || keys.Length == 0) return [];
+
+        var names = new ulong[keys.Length];
+        for (int i = 0; i < keys.Length; i++) names[i] = BucketOf(keys[i]);   // PageIndexFormat.Name is the key's bucket
+        return names;
     }
 
     /// <summary>
@@ -280,15 +312,17 @@ public readonly ref struct PageIndexSection
 {
     private readonly ReadOnlySpan<byte> _bytes;
     private readonly int _termProbes, _trigramProbes, _gramProbes;
-    private readonly int _bucketsAt, _buckets, _filtersAt;
+    private readonly int _bucketsAt, _buckets, _namesAt, _names, _filtersAt;
 
     private PageIndexSection(ReadOnlySpan<byte> bytes, PageIndexShape shape, int pages,
                              int termProbes, int trigramProbes, int gramProbes,
-                             int bucketsAt, int buckets, int filtersAt)
+                             int bucketsAt, int buckets, int namesAt, int names, int filtersAt)
     {
         _bytes         = bytes;
         _bucketsAt     = bucketsAt;
         _buckets       = buckets;
+        _namesAt       = namesAt;
+        _names         = names;
         _filtersAt     = filtersAt;
         Shape          = shape;
         Pages          = pages;
@@ -337,7 +371,10 @@ public readonly ref struct PageIndexSection
         long bucketsAt = PageIndexFormat.HeaderSize + directory;
         if (section.Length - 4 < bucketsAt + 4) return false;
         uint buckets   = BinaryPrimitives.ReadUInt32LittleEndian(section[(int)bucketsAt..]);
-        long filtersAt = bucketsAt + 4 + (long)buckets * PageIndexFormat.BucketEntry;
+        long namesAt   = bucketsAt + 4 + (long)buckets * PageIndexFormat.BucketEntry;
+        if (section.Length - 4 < namesAt + 4) return false;
+        uint names     = BinaryPrimitives.ReadUInt32LittleEndian(section[(int)namesAt..]);
+        long filtersAt = namesAt + 4 + (long)names * PageIndexFormat.NameEntry;
         long filters   = section.Length - filtersAt - 4;
         if (filters < 0) return false;
 
@@ -352,7 +389,7 @@ public readonly ref struct PageIndexSection
             BinaryPrimitives.ReadUInt64LittleEndian(section[16..]), gramLength, gramWindow,
             HasTrigrams: trigramProbes != 0, HasGrams: gramProbes != 0, Depth: section[10]);
         opened = new PageIndexSection(section, shape, (int)pages, termProbes, trigramProbes, gramProbes,
-                                      (int)bucketsAt + 4, (int)buckets, (int)filtersAt);
+                                      (int)bucketsAt + 4, (int)buckets, (int)namesAt + 4, (int)names, (int)filtersAt);
         return true;
     }
 
@@ -372,22 +409,35 @@ public readonly ref struct PageIndexSection
     /// it does not know is one the section can say nothing about — not one whose values are
     /// absent.
     /// </summary>
-    public bool Knows(ulong bucket)
-    {
-        var list = _bytes.Slice(_bucketsAt, _buckets * PageIndexFormat.BucketEntry);
-        int lo = 0, hi = _buckets - 1;
-        while (lo <= hi)
-        {
-            int   mid = (int)(((uint)lo + (uint)hi) >> 1);
-            ulong at  = BinaryPrimitives.ReadUInt64LittleEndian(list[(mid * PageIndexFormat.BucketEntry)..]);
-            if (at == bucket) return true;
-            if (at < bucket) lo = mid + 1; else hi = mid - 1;
-        }
-        return false;
-    }
+    public bool Knows(ulong bucket) => Lists(_bytes.Slice(_bucketsAt, _buckets * PageIndexFormat.BucketEntry), bucket);
 
     /// <summary>The buckets the section lists — what a probe weighs.</summary>
     public int Buckets => _buckets;
+
+    /// <summary>
+    /// Whether a row of the group has a property of this name (<c>PageIndexFormat.Name</c> of a
+    /// key of the event's own map) — whatever its value, and whether anything was filed under
+    /// it. Exact, as <see cref="Knows"/> is: a property taken for absent by mistake would cost
+    /// the rows that have it.
+    /// </summary>
+    public bool Has(ulong name) => Lists(_bytes.Slice(_namesAt, _names * PageIndexFormat.NameEntry), name);
+
+    /// <summary>The properties the section lists.</summary>
+    public int Names => _names;
+
+    /// <summary>Whether an ascending list of 64-bit numbers holds <paramref name="wanted"/>.</summary>
+    private static bool Lists(ReadOnlySpan<byte> list, ulong wanted)
+    {
+        int lo = 0, hi = (list.Length >> 3) - 1;
+        while (lo <= hi)
+        {
+            int   mid = (int)(((uint)lo + (uint)hi) >> 1);
+            ulong at  = BinaryPrimitives.ReadUInt64LittleEndian(list[(mid << 3)..]);
+            if (at == wanted) return true;
+            if (at < wanted) lo = mid + 1; else hi = mid - 1;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Sets in <paramref name="pages"/> — zeroed, one bit a page, in the group's block order — the
@@ -400,6 +450,9 @@ public readonly ref struct PageIndexSection
             throw new ArgumentException("The question was built for sections of another shape.", nameof(question));
 
         // An equality is put to the pages only when the group knows a bucket it may be filed in.
+        // Where it knows none, the property is asked for: the value is read through one of a
+        // few keys, and a group none of whose rows has any of them holds no row for the
+        // equality — nor, then, for the filter that requires it.
         int equalities = question.Equalities;
         Span<bool> asked = equalities <= 64 ? stackalloc bool[64] : new bool[equalities];
         asked = asked[..equalities];
@@ -409,6 +462,12 @@ public readonly ref struct PageIndexSection
             bool known   = false;
             for (int b = 0; b < buckets.Length && !known; b++) known = Knows(buckets[b]);
             asked[i] = known;
+            if (known) continue;
+
+            var  names = question.NamesOf(i);
+            bool has   = names.IsEmpty;
+            for (int n = 0; n < names.Length && !has; n++) has = Has(names[n]);
+            if (!has) return 0;
         }
 
         var directory = _bytes.Slice(PageIndexFormat.HeaderSize, Pages * PageIndexFormat.DirectoryEntry);

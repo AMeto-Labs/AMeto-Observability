@@ -166,6 +166,7 @@ public static class BuiltinFields
     private static readonly string?[] InvertedKeys = BuildInvertedKeys();
     private static readonly bool[]    BloomFlags   = BuildFlags(static e => e.BloomIndexed);
     private static readonly bool[]    TrigramFlags = BuildFlags(static e => e.TrigramIndexed);
+    private static readonly FrozenSet<string> IndexBuckets = BuildIndexBuckets();
 
     private static FrozenDictionary<string, BuiltinField> BuildAliasMap()
     {
@@ -174,6 +175,14 @@ public static class BuiltinFields
             foreach (var alias in entry.Aliases)
                 map[alias] = entry.Field;
         return map.ToFrozenDictionary(StringComparer.Ordinal);
+    }
+
+    private static FrozenSet<string> BuildIndexBuckets()
+    {
+        var buckets = new HashSet<string>(StringComparer.Ordinal) { ClefFields.ExceptionExists };
+        foreach (var entry in Table)
+            if (entry.InvertedKey is { } key) buckets.Add(key);
+        return buckets.ToFrozenSet(StringComparer.Ordinal);
     }
 
     private static string?[] BuildInvertedKeys()
@@ -204,6 +213,13 @@ public static class BuiltinFields
     /// when the field is stored in no bucket (⇒ emit no hint and let the scan decide).
     /// </summary>
     public static string? InvertedKey(BuiltinField field) => InvertedKeys[(int)field];
+
+    /// <summary>
+    /// True for a hint key that names a field of the header and not a property a client sent:
+    /// every bucket of this table (<see cref="InvertedKey"/>), and the marker of an exception's
+    /// presence, whose hint is built apart from it. Such a key is read off no map of properties.
+    /// </summary>
+    public static bool IsIndexBucket(string hintKey) => IndexBuckets.Contains(hintKey);
 
     /// <summary>True when the field's VALUE is added to the segment bloom filter.</summary>
     public static bool IsBloomIndexed(BuiltinField field) => BloomFlags[(int)field];
