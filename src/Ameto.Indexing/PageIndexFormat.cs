@@ -268,6 +268,46 @@ internal static class PageIndexFormat
         return Mix(h);
     }
 
+    /// <summary>
+    /// <see cref="Bytes"/> of bytes that come a part at a time, their count known beforehand: the
+    /// number <see cref="Bytes"/> gives for the same bytes given whole, however they are parted.
+    /// It is how a builder hashes a text too long to hold folded in one piece.
+    /// </summary>
+    public struct ByteHash
+    {
+        private ulong _h, _word;
+        private int   _held;   // bytes of _word not mixed in yet: fewer than eight
+
+        internal ByteHash(long length, ulong seed) => _h = seed ^ ((ulong)length * K1);
+
+        public void Append(ReadOnlySpan<byte> s)
+        {
+            if (_held != 0)
+            {
+                while (_held < 8 && !s.IsEmpty)
+                {
+                    _word |= (ulong)s[0] << (_held << 3);
+                    _held++;
+                    s = s[1..];
+                }
+                if (_held < 8) return;
+                _h    = Mix(_h ^ _word) + K1;
+                _word = 0;
+                _held = 0;
+            }
+            while (s.Length >= 8)
+            {
+                _h = Mix(_h ^ BinaryPrimitives.ReadUInt64LittleEndian(s)) + K1;
+                s  = s[8..];
+            }
+            for (int i = 0; i < s.Length; i++) _word |= (ulong)s[i] << (i << 3);
+            _held = s.Length;
+        }
+
+        /// <summary>The hash of everything appended, which must be as many bytes as were announced.</summary>
+        public readonly ulong Finish() => Mix(_held == 0 ? _h : Mix(_h ^ _word) + K1);
+    }
+
     /// <summary>A bucket's name, as the UTF-8 the scan's decoded key encodes to.</summary>
     public static ulong Bucket(ReadOnlySpan<byte> bucketUtf8) => Bytes(bucketUtf8, 0x5041474549445831UL);
 
@@ -279,7 +319,12 @@ internal static class PageIndexFormat
     public static ulong Name(ReadOnlySpan<byte> keyUtf8) => Bucket(keyUtf8);
 
     /// <summary>A value: the UTF-8 of its case-folded text.</summary>
-    public static ulong Value(ReadOnlySpan<byte> foldedUtf8) => Bytes(foldedUtf8, 0x76616C7565763031UL);
+    public static ulong Value(ReadOnlySpan<byte> foldedUtf8) => Bytes(foldedUtf8, ValueSeed);
+
+    /// <summary><see cref="Value"/> of a folded text of <paramref name="foldedLength"/> bytes that is given a part at a time.</summary>
+    public static ByteHash ValueOf(long foldedLength) => new(foldedLength, ValueSeed);
+
+    private const ulong ValueSeed = 0x76616C7565763031UL;
 
     /// <summary>
     /// The term (bucket, value). Apart from the value's own hash so that one pass over a value's
