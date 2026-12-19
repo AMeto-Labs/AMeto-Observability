@@ -388,6 +388,9 @@ public readonly ref struct PageIndexSection
             (gramLength is < PageIndexFormat.MinGramLength or > PageIndexFormat.MaxGramLength ||
              gramWindow is < 1 or > PageIndexFormat.MaxGramWindow)) return false;
 
+        // A flag this build does not know changes what the lists mean: the section is not used.
+        if ((section[11] & ~(PageIndexFormat.BucketsCut | PageIndexFormat.NamesCut)) != 0) return false;
+
         uint pages = BinaryPrimitives.ReadUInt32LittleEndian(section[12..]);
         if (pages != (uint)expectedPages) return false;
 
@@ -460,10 +463,23 @@ public readonly ref struct PageIndexSection
     }
 
     /// <summary>
+    /// Whether the bucket list holds every bucket a row of the group filed a value in. A list cut
+    /// short (<see cref="PageIndexFormat.MaxListed"/>) holds the first the group met.
+    /// </summary>
+    public bool ListsEveryBucket => (_bytes[11] & PageIndexFormat.BucketsCut) == 0;
+
+    /// <summary>
+    /// Whether the property list holds every property a row of the group has. Of a property a
+    /// list cut short does not hold, nothing is known: <see cref="Has"/> answers no for it, and
+    /// no is then not an answer — <see cref="Narrow"/> does not take it for one.
+    /// </summary>
+    public bool ListsEveryName => (_bytes[11] & PageIndexFormat.NamesCut) == 0;
+
+    /// <summary>
     /// Whether a row of the group filed a value under <paramref name="bucket"/>
-    /// (<c>PageIndexFormat.Bucket</c> of its name). Exact: the section lists its buckets. A bucket
-    /// it does not know is one the section can say nothing about — not one whose values are
-    /// absent.
+    /// (<c>PageIndexFormat.Bucket</c> of its name). Exact where it says yes: the section lists
+    /// its buckets. A bucket it does not know is one the section can say nothing about — not one
+    /// whose values are absent — whether the list is whole or was cut short.
     /// </summary>
     public bool Knows(ulong bucket) => Lists(_bytes.Slice(_bucketsAt, _buckets * PageIndexFormat.BucketEntry), bucket);
 
@@ -473,8 +489,8 @@ public readonly ref struct PageIndexSection
     /// <summary>
     /// Whether a row of the group has a property of this name (<c>PageIndexFormat.Name</c> of a
     /// key of the event's own map) — whatever its value, and whether anything was filed under
-    /// it. Exact, as <see cref="Knows"/> is: a property taken for absent by mistake would cost
-    /// the rows that have it.
+    /// it. Exact where the list is whole (<see cref="ListsEveryName"/>): a property taken for
+    /// absent by mistake would cost the rows that have it.
     /// </summary>
     public bool Has(ulong name) => Lists(_bytes.Slice(_namesAt, _names * PageIndexFormat.NameEntry), name);
 
@@ -508,7 +524,8 @@ public readonly ref struct PageIndexSection
         // An equality is put to the pages only when the group knows a bucket it may be filed in.
         // Where it knows none, the property is asked for: the value is read through one of a
         // few keys, and a group none of whose rows has any of them holds no row for the
-        // equality — nor, then, for the filter that requires it.
+        // equality — nor, then, for the filter that requires it. A property list that was cut
+        // short cannot say that of a key it does not hold, and such a group is read.
         int equalities = question.Equalities;
         Span<bool> asked = equalities <= 64 ? stackalloc bool[64] : new bool[equalities];
         asked = asked[..equalities];
@@ -521,7 +538,7 @@ public readonly ref struct PageIndexSection
             if (known) continue;
 
             var  names = question.NamesOf(i);
-            bool has   = names.IsEmpty;
+            bool has   = names.IsEmpty || !ListsEveryName;
             for (int n = 0; n < names.Length && !has; n++) has = Has(names[n]);
             if (!has) return 0;
         }

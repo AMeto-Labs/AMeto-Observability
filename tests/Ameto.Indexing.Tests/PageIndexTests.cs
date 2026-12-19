@@ -645,6 +645,152 @@ public sealed class PageIndexTests
         Assert.Equal([1], Pages(section, 3, equal: [("User", "bob")], through: [["Nobody"]]));
     }
 
+    /// <summary>One row for each of <paramref name="count"/> properties no other row has: P0, P1, … with the values v0, v1, …</summary>
+    private static Row[] RowsOfTheirOwnProperties(int from, int count)
+    {
+        var rows = new Row[count];
+        for (int r = 0; r < count; r++) rows[r] = new Row(Props(("P" + (from + r), "v" + (from + r))));
+        return rows;
+    }
+
+    /// <summary>
+    /// THE TWO LISTS ARE BOUNDED. A group whose rows each bring a property of their own has as
+    /// many names as rows; its lists hold the first <see cref="PageIndexFormat.MaxListed"/> and the
+    /// section says each was cut short. What a cut list holds is asked as ever. What it does not
+    /// hold is not ruled out by it, either way: a property the group has beyond the list is
+    /// found, since nothing is known of its bucket and every page is read; and a property no row
+    /// has, which a whole list would have answered with no page at all, is no longer one the
+    /// group can deny.
+    /// </summary>
+    [Fact]
+    public void A_group_of_more_properties_than_a_list_holds_says_so_and_rules_nothing_out_by_what_it_left_out()
+    {
+        const int perPage = PageIndexFormat.MaxListed / 2 + 8;   // three pages: one and a half lists' worth
+        byte[] section = Build(
+        [
+            RowsOfTheirOwnProperties(0, perPage), RowsOfTheirOwnProperties(perPage, perPage), RowsOfTheirOwnProperties(2 * perPage, perPage),
+        ]);
+        Assert.True(PageIndexSection.TryOpen(section, 3, out var index));
+        Assert.False(index.ListsEveryBucket);
+        Assert.False(index.ListsEveryName);
+        Assert.Equal(PageIndexFormat.MaxListed, index.Buckets);
+        Assert.Equal(PageIndexFormat.MaxListed, index.Names);
+
+        // A property the lists hold: its bucket is known, and the pages are asked.
+        Assert.Equal([0], Pages(section, 3, equal: [("P0", "v0")], through: [["P0"]]));
+        Assert.Equal([1], Pages(section, 3, equal: [("P" + perPage, "v" + perPage)], through: [["P" + perPage]]));
+
+        // One the lists left out, in the last page: no page is ruled out, its own least of all.
+        string beyond = "P" + (3 * perPage - 1);
+        Assert.False(index.Knows(PageIndexFormat.Bucket(System.Text.Encoding.UTF8.GetBytes(beyond))));
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [(beyond, "v" + (3 * perPage - 1))], through: [[beyond]]));
+
+        // One no row has: a whole list says so and the group is not read; a cut one cannot.
+        Assert.Equal([0, 1, 2], Pages(section, 3, equal: [("Tenant", "acme")], through: [["Tenant"]]));
+        // Beside an equality the pages can be asked, it takes no page away either.
+        Assert.Equal([0], Pages(section, 3, equal: [("P0", "v0"), ("Tenant", "acme")], through: [["P0"], ["Tenant"]]));
+    }
+
+    /// <summary>
+    /// A list is cut short by the first entry it has no room for, and by nothing before it: a
+    /// list exactly full holds everything, and a property met again changes nothing. The bucket
+    /// list starts with the eight buckets of the header's fields, so it is full eight properties
+    /// before the property list is.
+    /// </summary>
+    [Theory]
+    [InlineData(PageIndexFormat.MaxListed - 8, false, false)]
+    [InlineData(PageIndexFormat.MaxListed - 7, true, false)]
+    [InlineData(PageIndexFormat.MaxListed, true, false)]
+    [InlineData(PageIndexFormat.MaxListed + 1, true, true)]
+    public void A_list_is_cut_short_by_the_first_entry_it_has_no_room_for(int properties, bool bucketsCut, bool namesCut)
+    {
+        // The last row has a property the group has met: the first row's.
+        byte[] section = Build([[.. RowsOfTheirOwnProperties(0, properties), new Row(Props(("P0", "v0")))]]);
+        Assert.True(PageIndexSection.TryOpen(section, 1, out var index));
+
+        Assert.Equal(!bucketsCut, index.ListsEveryBucket);
+        Assert.Equal(!namesCut, index.ListsEveryName);
+        Assert.Equal(Math.Min(properties + 8, PageIndexFormat.MaxListed), index.Buckets);
+        Assert.Equal(Math.Min(properties, PageIndexFormat.MaxListed), index.Names);
+
+        // A property no row has is denied by a whole property list, whatever became of the bucket list.
+        Assert.Equal(namesCut ? [0] : [], Pages(section, 1, equal: [("Tenant", "acme")], through: [["Tenant"]]));
+    }
+
+    /// <summary>
+    /// A page taken from another group brings that group's lists, and what those lists say of
+    /// themselves: taken from a group whose lists were cut short, it makes its new group's cut
+    /// short too, though the new group has room — the page's rows may have what was left out.
+    /// And lists that were whole are cut short where they no longer fit together.
+    /// </summary>
+    [Fact]
+    public void A_page_taken_from_another_group_brings_what_its_lists_left_out()
+    {
+        byte[] cut   = Build([RowsOfTheirOwnProperties(0, PageIndexFormat.MaxListed + 1)]);
+        byte[] whole = Build([RowsOfTheirOwnProperties(0, PageIndexFormat.MaxListed - 8)]);
+        byte[] other = Build([[new Row(Props(("Tenant", "acme")))]]);
+
+        using (var builder = new PageIndexBuilder())
+        {
+            Assert.True(builder.Accepts(cut, 1));
+            builder.AddPage(cut, 1, 0);
+            Assert.True(PageIndexSection.TryOpen(builder.Serialise(), 1, out var taken));
+            Assert.False(taken.ListsEveryBucket);
+            Assert.False(taken.ListsEveryName);
+        }
+
+        using (var builder = new PageIndexBuilder())
+        {
+            builder.AddPage(other, 1, 0);
+            builder.AddPage(cut, 1, 0);
+            byte[] section = builder.Serialise();
+            Assert.True(PageIndexSection.TryOpen(section, 2, out var taken));
+            Assert.False(taken.ListsEveryBucket);
+            Assert.False(taken.ListsEveryName);
+            // Tenant came first and is listed; a property of the cut group's that is not listed is not denied.
+            Assert.Equal([0], Pages(section, 2, equal: [("Tenant", "acme")], through: [["Tenant"]]));
+            Assert.Equal([0, 1], Pages(section, 2, equal: [("Nobody", "x")], through: [["Nobody"]]));
+        }
+
+        // Two whole lists that do not fit into one: the bucket list is full with the first group's,
+        // and the second group's one bucket is the entry it has no room for.
+        using (var builder = new PageIndexBuilder())
+        {
+            builder.AddPage(whole, 1, 0);
+            builder.AddPage(other, 1, 0);
+            byte[] section = builder.Serialise();
+            Assert.True(PageIndexSection.TryOpen(section, 2, out var taken));
+            Assert.False(taken.ListsEveryBucket);
+            Assert.True(taken.ListsEveryName);
+            Assert.Equal(PageIndexFormat.MaxListed, taken.Buckets);
+            Assert.Equal(PageIndexFormat.MaxListed - 7, taken.Names);
+            // Tenant's bucket is not listed, so its value is not asked of the pages; its name is, so the group is read.
+            Assert.Equal([0, 1], Pages(section, 2, equal: [("Tenant", "acme")], through: [["Tenant"]]));
+            Assert.Equal([], Pages(section, 2, equal: [("Nobody", "x")], through: [["Nobody"]]));
+        }
+    }
+
+    /// <summary>
+    /// A flag this build does not know says the lists mean something it cannot tell: such a
+    /// section is not used, and its pages are read. The two it knows are read as they are.
+    /// </summary>
+    [Theory]
+    [InlineData((byte)0, true)]
+    [InlineData(PageIndexFormat.BucketsCut, true)]
+    [InlineData(PageIndexFormat.NamesCut, true)]
+    [InlineData((byte)(PageIndexFormat.BucketsCut | PageIndexFormat.NamesCut), true)]
+    [InlineData((byte)4, false)]
+    [InlineData((byte)(0x80 | PageIndexFormat.NamesCut), false)]
+    public void A_section_with_a_flag_this_build_does_not_know_is_not_used(byte flags, bool used)
+    {
+        byte[] section = Build(Three);
+        section[11] = flags;
+        Assert.Equal(used, PageIndexSection.TryOpen(section, 3, out var index, checksum: false));
+        if (!used) return;
+        Assert.Equal((flags & PageIndexFormat.BucketsCut) == 0, index.ListsEveryBucket);
+        Assert.Equal((flags & PageIndexFormat.NamesCut) == 0, index.ListsEveryName);
+    }
+
     /// <summary>
     /// A property is listed whatever is under it. A value of which nothing is filed — an empty
     /// map, a map below the depth the section was flattened to, an empty list, a map whose keys

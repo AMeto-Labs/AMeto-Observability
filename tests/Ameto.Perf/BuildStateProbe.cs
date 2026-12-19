@@ -18,10 +18,11 @@ namespace Ameto.Perf;
 /// <para>Read at every page end, every 1 024th row, every row of 64 KB or more and every group
 /// seal, after a full blocking collection: what is HELD, not what was allocated. Two figures
 /// come of a reading (see <see cref="Heap"/>). What the build has IN USE is the one a price is
-/// held to: it is the same whatever ran before in the process. The live heap over the baseline
-/// is printed beside it: it has, on top, the buffers the build handed back to the array pool
-/// and the pool still keeps, and it moves by tens of MB with what earlier work left in the pool
-/// and with how soon the runtime trims it.</para>
+/// held to: it is the same whatever ran before in the process. Beside it is printed what the
+/// build left IDLE in the array pool at the most: buffers it handed back, which the pool keeps
+/// until the runtime trims it. That is memory too, and no price covers it; the live heap, which
+/// has both, moves by tens of MB with what earlier work left in the pool and with how soon it
+/// is trimmed.</para>
 ///
 /// <para>The figures are a process's, so nothing else may run beside a reading: the assembly
 /// runs its classes one at a time (AssemblyInfo.cs).</para>
@@ -29,17 +30,18 @@ namespace Ameto.Perf;
 /// <para><b>What the prices cover, and what they do not.</b> A case marked covered asserts that the
 /// price is at least 1.1 times what the build held: the price is the worst shape's, and the
 /// probe watches that it covers the shape, not how closely. A case not marked is one the price
-/// does NOT cover today; its figure is printed and nothing is asserted. Those cases are a list of
-/// what is to be bounded before this format is released, each by its own change, which then
-/// marks it covered:</para>
+/// does NOT cover today; its figure is printed and nothing is asserted. Those cases are what is
+/// to be bounded before this format is released, by a change that then marks them covered:</para>
 /// <list type="bullet">
 /// <item>a merge of many sources of a wide schema (64 of them have 254 MB in use against 96 MB),
 /// and of sources whose pages are one large value each (2 of 4 MB pages: 157 MB): a merge holds
-/// an unpacked page of every source at once;</item>
-/// <item>a merge of sources whose rows bring property names no other row has (8 have 100 MB in
-/// use): the page index's lists of a group's buckets and names are bounded by nothing but the
-/// group's size. A flush of such a tier has 75 MB in use, which the flush price covers.</item>
+/// an unpacked page of every source at once.</item>
 /// </list>
+///
+/// <para>Closed since: rows that each bring property names no other row has. The page index's
+/// lists of a group's buckets and names grew with them (a flush had 75 MB in use and left 62 MB
+/// idle in the pool, a merge of 8 such sources had 100 MB) until the lists were bounded
+/// (<c>PageIndexFormat.MaxListed</c>): 15 MB and 40 MB now.</para>
 /// </summary>
 public sealed class BuildStateProbe : IDisposable
 {
@@ -111,7 +113,7 @@ public sealed class BuildStateProbe : IDisposable
         long   price = StorageEngine.FlushBuildBytes(tierBytes);
         _out.WriteLine(
             $"  {rows,-22} | tier {tierMb,3} MB | {atOnce} at once | {r.EventsPerTier,9:N0} events a tier | " +
-            $"a flush holds {held / MB,6:F1} MB ({r.Live / atOnce / MB,6:F1} MB with what the pool keeps idle) | " +
+            $"a flush holds {held / MB,6:F1} MB and leaves up to {r.Idle / atOnce / MB,5:F1} MB idle in the pool | " +
             $"priced {price / MB,6:F1} MB = {price / (double)Math.Max(1, held),5:F1}x{r.Unsized}");
 
         Assert.True(held * Margin <= price,
@@ -119,7 +121,7 @@ public sealed class BuildStateProbe : IDisposable
             $"{price / MB:F1} MB: under {Margin}x of what it costs");
     }
 
-    private readonly record struct FlushResult(int EventsPerTier, long InUse, long Live, string Unsized);
+    private readonly record struct FlushResult(int EventsPerTier, long InUse, long Idle, string Unsized);
 
     private FlushResult Flush(StringInternPool pool, Rows rows, long tierBytes, int tiers, int events, string name)
     {
@@ -158,7 +160,7 @@ public sealed class BuildStateProbe : IDisposable
             foreach (var th in threads) th.Join();
             foreach (var ex in failed) if (ex is not null) throw new InvalidOperationException("a flush failed", ex);
 
-            return new FlushResult(hot[0].Count, heap.InUse, heap.Live, heap.Unsized);
+            return new FlushResult(hot[0].Count, heap.InUse, heap.Idle, heap.Unsized);
         }
         finally
         {
@@ -182,7 +184,7 @@ public sealed class BuildStateProbe : IDisposable
     [InlineData(Shape.Wide,    8, 40_960, false,    0, true)]
     [InlineData(Shape.Fat,     8,      4, true,  4096, true)]    // pages of 4 MB, every one moved
     [InlineData(Shape.Wide,   64,  5_120, false,    0, false)]
-    [InlineData(Shape.Unique,  8, 40_960, false,    0, false)]
+    [InlineData(Shape.Unique,  8, 40_960, false,    0, true)]
     [InlineData(Shape.Fat,     2,      4, false, 4096, false)]   // the same pages, every one unpacked
     public void WhatAMergeHolds(Shape shape, int sources, int perSource, bool disjoint, int propertyKb, bool covered)
     {
@@ -205,7 +207,7 @@ public sealed class BuildStateProbe : IDisposable
             $"  {rows,-22} | {sources,2} sources of {perSource,6:N0} rows ({sourceBytes / MB / sources,6:F2} MB, {sourcePages / (double)sources,4:F1} pages each, " +
             $"largest page {largestPage / MB,5:F2} MB) | {(disjoint ? "one after another" : "interleaved      ")} | " +
             $"{r.Groups} group(s), {r.Pages} pages ({r.Moved} moved) | holds {r.InUse / MB,6:F1} MB = {r.InUse / MB / sources,5:F2} MB a source " +
-            $"({r.Live / MB,6:F1} MB with what the pool keeps idle) | " +
+            $"and leaves up to {r.Idle / MB,5:F1} MB idle in the pool | " +
             $"priced {price / MB,5:F1} MB{(covered ? "" : ": NOT COVERED, to be bounded before this format is released")}{r.Unsized}");
 
         Assert.Equal(sources * perSource, r.Events);
@@ -215,7 +217,7 @@ public sealed class BuildStateProbe : IDisposable
                 $"{price / MB:F1} MB: under {Margin}x of what it costs");
     }
 
-    private readonly record struct MergeResult(int Events, int Groups, int Pages, long Moved, long InUse, long Live, string Unsized);
+    private readonly record struct MergeResult(int Events, int Groups, int Pages, long Moved, long InUse, long Idle, string Unsized);
 
     private MergeResult Merge(List<string> paths, string name)
     {
@@ -239,7 +241,7 @@ public sealed class BuildStateProbe : IDisposable
             heap.Sample();
         }
         return new MergeResult((int)info.EventCount, groups, pages,
-                               Interlocked.Read(ref SegmentWriter.PagesCopied) - movedBefore, heap.InUse, heap.Live, heap.Unsized);
+                               Interlocked.Read(ref SegmentWriter.PagesCopied) - movedBefore, heap.InUse, heap.Idle, heap.Unsized);
     }
 
     /// <summary>
@@ -294,8 +296,8 @@ public sealed class BuildStateProbe : IDisposable
     // ── What is measured, and on what ────────────────────────────────
 
     /// <summary>
-    /// What a build holds, at its highest reading: the live heap over a baseline, and that less what
-    /// the shared array pools hold idle, which is what the build has IN USE.
+    /// What a build holds, at its highest reading: the live heap over a baseline less what the
+    /// shared array pools hold idle, which is what the build has IN USE, and that idle part apart.
     ///
     /// <para>The pools are why the second figure is the one a price is held to. A buffer a build has
     /// handed back stays in the pool, and in the live heap, until the runtime trims the pool: at the
@@ -363,7 +365,7 @@ public sealed class BuildStateProbe : IDisposable
         private long _idle;      // what the pools hold idle, against what they held at the baseline
         private long _unsized;   // elements that went through a pool whose element this probe has no size for
         private long _inUse;
-        private long _live;
+        private long _idlePeak;
         private volatile bool _on;
 
         public static Heap Start()
@@ -375,7 +377,9 @@ public sealed class BuildStateProbe : IDisposable
         }
 
         public long InUse => Volatile.Read(ref _inUse);
-        public long Live  => Volatile.Read(ref _live);
+
+        /// <summary>The most the pools held idle over what they held at the baseline: what the build handed back and they kept.</summary>
+        public long Idle  => Volatile.Read(ref _idlePeak);
 
         /// <summary>Said beside a figure that left something out: a pool of an element type not listed above was used.</summary>
         public string Unsized => Interlocked.Read(ref _unsized) is var n && n >= 65_536
@@ -392,7 +396,7 @@ public sealed class BuildStateProbe : IDisposable
                 long idle = Interlocked.Read(ref _idle);
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
                 long live = GC.GetTotalMemory(forceFullCollection: false) - _baseline;
-                if (live > _live) Volatile.Write(ref _live, live);
+                if (idle > _idlePeak) Volatile.Write(ref _idlePeak, idle);
                 if (live - idle > _inUse) Volatile.Write(ref _inUse, live - idle);
             }
         }

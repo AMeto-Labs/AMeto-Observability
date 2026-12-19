@@ -488,13 +488,13 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// <para>It is the price of the WORST tier measured, not of the usual one
     /// (<c>tests/Ameto.Perf/BuildStateProbe</c>: what a flush has in use while it writes, apart from
     /// the buffers the array pool keeps idle). A tier of ordinary rows has 4 to 7 MB in use and one
-    /// of a wide schema 15 MB. A tier whose every row brings property names no other row has has 75
-    /// to 80 MB — the page index keeps a list of every bucket and every name its group has met, and
-    /// only the group's size bounds the two — and leaves nearly as much idle in the pool, the arrays
-    /// the lists outgrew. A tier with one event of 15 MB has 135 MB: a large value is held several
-    /// times over while its page is put together and indexed, about 6.5 times for an exception and
-    /// 15 to 18 times for a property. The price covers that by a factor of 1.3, and does not cover
-    /// an event much above 15 MB. Of the events the default limits admit, the largest has 55 MB.</para>
+    /// of a wide schema 15 MB, and so has one whose every row brings property names no other row
+    /// has (15 to 20 MB: the lists the page index keeps of a group's buckets and names are bounded,
+    /// <c>PageIndexFormat.MaxListed</c>). A tier with one event of 15 MB has 135 MB: a large value
+    /// is held several times over while its page is put together and indexed, about 6.5 times for
+    /// an exception and 15 to 18 times for a property. The price covers that by a factor of 1.3,
+    /// and does not cover an event much above 15 MB. Of the events the default limits admit, the
+    /// largest has 55 MB.</para>
     ///
     /// <para>The figure itself was set for the index that named rows, which held 1.35 KB an event
     /// whatever the rows were. It stands while a large value is not bounded by construction: what
@@ -518,11 +518,11 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     ///
     /// <para>THE PRICE DOES NOT COVER EVERY MERGE. A merge holds an unpacked page of each of its
     /// sources at once, and the planner bounds how many sources there are and what they weigh, not
-    /// what that comes to: sixty-four sources of a wide schema have 254 MB in use, eight whose rows
-    /// bring names of their own 100 MB, two whose pages are one 4 MB value each 157 MB. The probe
-    /// lists them as not covered. The figure was set for the index that named rows (about 1.5 bytes of
-    /// its state per byte of group payload, measured then), under a reader whose sources held a
-    /// block of 64 KB each; it stands until a merge's sources are bounded by what they hold.</para>
+    /// what that comes to: sixty-four sources of a wide schema have 254 MB in use, and two whose
+    /// pages are one 4 MB value each 157 MB. The probe lists them as not covered. The figure was
+    /// set for the index that named rows (about 1.5 bytes of its state per byte of group payload,
+    /// measured then), under a reader whose sources held a block of 64 KB each; it stands until
+    /// a merge's sources are bounded by what they hold.</para>
     /// </summary>
     private const double MergeBuildBytesPerGroupByte = 1.5;
 

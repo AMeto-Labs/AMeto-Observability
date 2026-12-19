@@ -72,7 +72,8 @@ public sealed record PageIndexOptions
 ///   header, 24 bytes, little-endian
 ///     u32 magic "APIX"   u8 version
 ///     u8 term probes     u8 trigram probes (0: no such filter)   u8 gram probes (0: no such filter)
-///     u8 gram length     u8 gram window    u8 depth the properties were flattened to (255: none was walked)   u8 0
+///     u8 gram length     u8 gram window    u8 depth the properties were flattened to (255: none was walked)
+///     u8 flags: 1 the bucket list was cut short, 2 the property list was (MaxListed)
 ///     u32 page count     u64 fingerprint of the case-fold table the text was folded with
 ///   directory, 12 bytes a page
 ///     u32 bytes of its term filter   u32 of its trigram filter   u32 of its gram filter
@@ -148,6 +149,26 @@ internal static class PageIndexFormat
     public const int  DirectoryEntry = 12;
     public const int  BucketEntry    = 8;
     public const int  NameEntry      = 8;
+
+    /// <summary>
+    /// How many entries a section's bucket list holds at most, and its property list. A group
+    /// whose rows have more — rows that each bring names no other row has — lists the first it
+    /// met and says in its header that the list was cut short (<see cref="BucketsCut"/>,
+    /// <see cref="NamesCut"/>). Of what a cut list does not hold the section says nothing:
+    /// neither that a value was filed there, nor that no row has the property.
+    ///
+    /// <para>Without the bound a group of such rows kept, while it was built, sixteen bytes for
+    /// every name of every row in each list (75 MB for a tier of 131 072 rows of eight names
+    /// each) and wrote eight of them. Far above what a schema has: a tier of twenty thousand
+    /// property names lists them all.</para>
+    /// </summary>
+    public const int  MaxListed  = 65_536;
+
+    /// <summary>Header byte 11: the bucket list does not hold every bucket a row of the group filed a value in.</summary>
+    public const byte BucketsCut = 1;
+
+    /// <summary>Header byte 11: the property list does not hold every property a row of the group has.</summary>
+    public const byte NamesCut   = 2;
 
     public const int MinGramLength = 4;
     public const int MaxGramLength = 8;

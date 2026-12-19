@@ -18,7 +18,10 @@ namespace Ameto.Indexing;
 /// A page that ends turns its sets into three Bloom filters sized for exactly what they hold,
 /// and the sets are emptied. So build memory does not grow with the group, and a filter is never
 /// asked to hold more than it was sized for: there is no forecast to get wrong. Beside them it
-/// keeps the group's buckets — one hash for every distinct property name, not for every row.</para>
+/// keeps the group's buckets and the names of its properties — one hash for every distinct
+/// name, not for every row, and no more of them than <see cref="PageIndexFormat.MaxListed"/>:
+/// a group whose rows each bring names of their own has as many names as rows, and a list that
+/// is full says so in the section instead of growing with them.</para>
 ///
 /// <para>The terms are <see cref="IndexWalk"/>'s. This class
 /// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
@@ -35,6 +38,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     private Set64 _terms, _trigrams, _grams;
     private Set64 _buckets;                    // of the whole group: every bucket a value was filed in
     private Set64 _names;                      // of the whole group: every key of an event's own map
+    private bool  _bucketsCut, _namesCut;      // a list met an entry it had no room for: PageIndexFormat.MaxListed
     private ulong _topBucket;                  // the key the walk is under, hashed,
     private int   _topLength = -1;             // and its length: see TopLevelKey
     private int   _rows;
@@ -199,7 +203,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// group's next page: its three filters as they are, which is what this builder would make
     /// of the page's rows again.
     ///
-    /// <para>WITH THE PAGE COME THE LISTS OF THE GROUP IT WAS IN, whole: the buckets that group
+    /// <para>WITH THE PAGE COME THE LISTS OF THE GROUP IT WAS IN, as far as this group's have room: the buckets that group
     /// knew and the properties its rows had, some of them for the sake of pages that did not come
     /// along. That is more than the rows here account for, and it is safe both ways. A property
     /// listed with no row to show for it only keeps a group from being dropped. A bucket listed
@@ -220,12 +224,16 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         var filters = from.FiltersOf(page, out int terms, out int trigrams, out int grams);
         filters.CopyTo(NextPage(terms, trigrams, grams));
 
+        // A list that was cut short where the page comes from is cut short here: the page's rows
+        // may have what it left out.
+        _bucketsCut |= !from.ListsEveryBucket;
+        _namesCut   |= !from.ListsEveryName;
         var buckets = from.BucketList;
         for (int i = 0; i < buckets.Length; i += PageIndexFormat.BucketEntry)
-            _buckets.Add(BinaryPrimitives.ReadUInt64LittleEndian(buckets[i..]));
+            Known(BinaryPrimitives.ReadUInt64LittleEndian(buckets[i..]));
         var names = from.NameList;
         for (int i = 0; i < names.Length; i += PageIndexFormat.NameEntry)
-            _names.Add(BinaryPrimitives.ReadUInt64LittleEndian(names[i..]));
+            Named(BinaryPrimitives.ReadUInt64LittleEndian(names[i..]));
     }
 
     /// <summary>
@@ -267,7 +275,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             h[8] = (byte)_options.GramLength;
             h[9] = (byte)_options.GramWindow;
             h[10] = PageIndexFormat.DepthByte(MaxFlattenDepth);
-            h[11] = 0;
+            h[11] = (byte)((_bucketsCut ? PageIndexFormat.BucketsCut : 0) | (_namesCut ? PageIndexFormat.NamesCut : 0));
             BinaryPrimitives.WriteUInt32LittleEndian(h[12..], (uint)_pages);
             BinaryPrimitives.WriteUInt64LittleEndian(h[16..], CaseFold.Fingerprint);
 
@@ -355,7 +363,24 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     private void Keyed(ulong bucket, ulong value)
     {
         _terms.Add(PageIndexFormat.Term(bucket, value));
-        _buckets.Add(bucket);
+        Known(bucket);
+    }
+
+    /// <summary>
+    /// A bucket the group knows, while its list has room. One it has no room for is a bucket the
+    /// section will not list though a value was filed there: the list is cut short, and says so.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Known(ulong bucket)
+    {
+        if (!_buckets.TryAdd(bucket, PageIndexFormat.MaxListed)) _bucketsCut = true;
+    }
+
+    /// <summary>A property the group has, while its list has room: as <see cref="Known"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Named(ulong name)
+    {
+        if (!_names.TryAdd(name, PageIndexFormat.MaxListed)) _namesCut = true;
     }
 
     protected override void FileId(uint offset, ReadOnlySpan<byte> bucket, Span<byte> hex)
@@ -455,7 +480,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     {
         _topBucket = Hashed(key);
         _topLength = key.Length;
-        _names.Add(_topBucket);
+        Named(_topBucket);
     }
 
     // ── Folding, and cutting text into grams ───────────────────────────────────
@@ -585,6 +610,36 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             }
             slots[i] = hash;
             if (++_count * 2 > mask) Grow();
+        }
+
+        /// <summary>
+        /// As <see cref="Add"/> while the set holds fewer than <paramref name="limit"/>: false for a
+        /// hash it neither holds nor has room for, and the set is as it was.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryAdd(ulong hash, int limit)
+        {
+            if (hash == 0)
+            {
+                if (!_zero && Count >= limit) return false;
+                _zero = true;
+                return true;
+            }
+
+            ulong[] slots = _slots;
+            int     mask  = _mask;
+            int     i     = (int)(hash >> 32) & mask;
+            while (true)
+            {
+                ulong held = slots[i];
+                if (held == hash) return true;
+                if (held == 0) break;
+                i = (i + 1) & mask;
+            }
+            if (Count >= limit) return false;
+            slots[i] = hash;
+            if (++_count * 2 > mask) Grow();
+            return true;
         }
 
         private void Grow()
