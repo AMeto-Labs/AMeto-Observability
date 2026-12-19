@@ -47,12 +47,11 @@ public sealed class SegmentWriter : IDisposable
 {
     private const uint   MagicHeader = 0x52_44_4C_47; // "RDLG"
     private const uint   MagicFooter = 0x52_44_46_54; // "RDFT"
-    // v7: INDEX GROUPS. The three index sections are no longer one-per-file; the file is cut
-    // into groups of blocks, each carrying its own inverted/trigram/bloom section and its own
-    // time bounds. This decouples INDEX granularity from FILE granularity, which is what makes
-    // a day-scale segment possible at all: the trigram accumulator costs ~7.6 B per posting and
-    // scales with indexed text bytes, so one day of one level would need ~610 MB of managed
-    // build state, and one bloom over 24 h is saturated enough to prune nothing.
+    // v7: INDEX GROUPS. The index is no longer one per file; the file is cut into groups of
+    // blocks, each carrying its own index section and its own time bounds. This decouples INDEX
+    // granularity from FILE granularity, which is what makes a day-scale segment possible at
+    // all: what a build holds for an index grows with what the index covers, and one index over
+    // a day of one level would be held whole while the day is written.
     // v6: the block index carries the block's MIN TIMESTAMP in the slot v5 spent on
     // FirstEventId — which was written by every flush and read by nothing. That makes the
     // block index a time zone map, so a windowed query seeks to its blocks instead of
@@ -178,14 +177,13 @@ public sealed class SegmentWriter : IDisposable
     /// <summary>
     /// Uncompressed block bytes a group accumulates before it is sealed and its indexes built.
     ///
-    /// <para>Set to the default hot-tier size deliberately. <c>StorageEngine</c> budgets
-    /// <c>IndexBuildBytesPerEvent = 1400</c> managed bytes per in-flight event and sizes flush
-    /// concurrency so that a 64 MB tier (~131 k events ⇒ ~184 MB of accumulators) fits three
-    /// deep inside <c>FlushManagedBudgetBytes</c>. Sealing on the same quantity means the peak
-    /// index-build state of a DAY-scale segment equals that of one of today's flushes — the
-    /// budget that is already measured and already enforced. A larger group would silently
-    /// break that ceiling; a smaller one would only cost extra sections and per-group bloom
-    /// overhead for no reduction the flush path can spend.</para>
+    /// <para>Set to the default hot-tier size deliberately. What a build holds for its index is a
+    /// GROUP's — the filters of the group's pages and the lists of the buckets and names its rows
+    /// have — and all of it goes when the group is sealed. Sealing at a tier's worth means a
+    /// DAY-scale segment's build holds for its index what one flush of a full tier does, which is
+    /// what <c>StorageEngine</c> prices a flush slot by (<c>StorageEngine.FlushBuildBytes</c>). A
+    /// larger group would hold more than that price; a smaller one costs a section more for every
+    /// cut, and a query a section more to open.</para>
     /// </summary>
     public const long DefaultGroupPayloadBudgetBytes = 64L * 1024 * 1024;
 

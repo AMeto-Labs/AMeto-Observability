@@ -481,24 +481,54 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     // ── Flush memory budgets (see the constructor for how these combine) ───────
 
     /// <summary>
-    /// Managed bytes one in-flight index build retains per event. Measured on the flush
-    /// path by <c>tests/Ameto.Perf/IndexBuildRetentionProbe</c>: 147 MB of accumulators +
-    /// 28 MB of serialised blobs for a 130k-event trace-carrying tier ≈ 1.35 KB/event;
-    /// 123 MB for the same tier without trace ids ≈ 0.95 KB/event. Budget the worse case.
+    /// Managed bytes one flush's build is priced at, per event its tier can hold
+    /// (<see cref="FlushBuildBytes"/>): 175 MB (of 1 048 576 bytes) for the default 64 MB tier of
+    /// 131 072 events.
+    ///
+    /// <para>It is the price of the WORST tier measured, not of the usual one
+    /// (<c>tests/Ameto.Perf/BuildStateProbe</c>: what a flush has in use while it writes, apart from
+    /// the buffers the array pool keeps idle). A tier of ordinary rows has 4 to 7 MB in use and one
+    /// of a wide schema 15 MB. A tier whose every row brings property names no other row has has 75
+    /// to 80 MB — the page index keeps a list of every bucket and every name its group has met, and
+    /// only the group's size bounds the two — and leaves nearly as much idle in the pool, the arrays
+    /// the lists outgrew. A tier with one event of 15 MB has 135 MB: a large value is held several
+    /// times over while its page is put together and indexed, about 6.5 times for an exception and
+    /// 15 to 18 times for a property. The price covers that by a factor of 1.3, and does not cover
+    /// an event much above 15 MB. Of the events the default limits admit, the largest has 55 MB.</para>
+    ///
+    /// <para>The figure itself was set for the index that named rows, which held 1.35 KB an event
+    /// whatever the rows were. It stands while a large value is not bounded by construction: what
+    /// the usual tier would allow, a price twenty times lower, that one does not.</para>
     /// </summary>
     private const long IndexBuildBytesPerEvent = 1_400;
 
+    /// <summary>What one flush's build is priced at for a tier of <paramref name="tierBytes"/> (<c>HotTier.MaxSizeBytes</c>): see <see cref="IndexBuildBytesPerEvent"/>.</summary>
+    internal static long FlushBuildBytes(long tierBytes) =>
+        Math.Max(1L, (long)HotTierSegment.EventCapacityFor(Math.Max(1, tierBytes)) * IndexBuildBytesPerEvent);
+
     /// <summary>
-    /// Managed index-build state ONE MERGE holds per byte of its group payload budget.
+    /// Managed bytes ONE MERGE's build is priced at, per byte of its group payload budget
+    /// (<see cref="MergeBuildBytes"/>): 96 MB for the default 64 MB group.
     ///
-    /// <para>A merge takes the same flush slot as an ingest flush (see <c>MergeToCold</c>)
-    /// but is not sized by the tier: its writer forecasts a group from the GROUP PAYLOAD BUDGET,
-    /// and its source hint is every source segment's event count, so the tier-shaped figure above
-    /// does not bound it. MEASURED (<c>tests/Ameto.Perf/IndexBuildPoolProbe</c>, prop-dense
-    /// trace-carrying events): 30 MB held for 16 MB groups and 90 MB for 64 MB ones — about
-    /// 1.5 bytes of build state per byte of group payload.</para>
+    /// <para>A merge takes the same flush slot as an ingest flush (see <c>MergeToCold</c>) but is
+    /// not sized by the tier: its writer seals a group at the GROUP PAYLOAD BUDGET, and the page
+    /// index's state is a group's. MEASURED (<c>tests/Ameto.Perf/BuildStateProbe</c>, 64 MB groups,
+    /// what a merge has in use): eight sources of ordinary rows 9 MB and sixty-four 34 MB; eight of
+    /// a wide schema 52 MB.</para>
+    ///
+    /// <para>THE PRICE DOES NOT COVER EVERY MERGE. A merge holds an unpacked page of each of its
+    /// sources at once, and the planner bounds how many sources there are and what they weigh, not
+    /// what that comes to: sixty-four sources of a wide schema have 254 MB in use, eight whose rows
+    /// bring names of their own 100 MB, two whose pages are one 4 MB value each 157 MB. The probe
+    /// lists them as not covered. The figure was set for the index that named rows (about 1.5 bytes of
+    /// its state per byte of group payload, measured then), under a reader whose sources held a
+    /// block of 64 KB each; it stands until a merge's sources are bounded by what they hold.</para>
     /// </summary>
     private const double MergeBuildBytesPerGroupByte = 1.5;
+
+    /// <summary>What one merge's build is priced at when it writes groups of <paramref name="groupPayloadBudgetBytes"/>: see <see cref="MergeBuildBytesPerGroupByte"/>.</summary>
+    internal static long MergeBuildBytes(long groupPayloadBudgetBytes) =>
+        Math.Max(1L, (long)(groupPayloadBudgetBytes * MergeBuildBytesPerGroupByte));
 
     /// <summary>
     /// Share of the managed build budget one merge's GROUP may be worth — a quarter, so that at
@@ -948,10 +978,9 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // ── Flush RAM budgets ────────────────────────────────────────────────────
         // A flush costs memory in two separate places, and each needs its own bound:
         //
-        //   managed — the index build (inverted + trigram + bloom accumulators, then the
-        //             serialised blobs). Measured at ~1.15 KB/event for trace-carrying
-        //             events, ~0.8 KB/event without trace ids
-        //             (tests/Ameto.Perf/IndexBuildRetentionProbe). One of these is live
+        //   managed — the build: the pages being put together and the page index of the group
+        //             being written. Priced per event of the tier, at the worst tier measured
+        //             (FlushBuildBytes; tests/Ameto.Perf/BuildStateProbe). One of these is live
         //             per CONCURRENT flush, so it scales with _flushConcurrency.
         //   native  — the frozen tier itself, held until its cold segment is written.
         //             Scales with _flushSlots.
@@ -964,7 +993,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // managed budget affords.
         long tierFootprint  = HotTierSegment.NativeBytesFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
         int  eventCapacity  = HotTierSegment.EventCapacityFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
-        long perFlushManaged = Math.Max(1L, (long)eventCapacity * IndexBuildBytesPerEvent);
+        long perFlushManaged = FlushBuildBytes(_options.HotTier.MaxSizeBytes);
 
         // The OTHER workload this semaphore admits. A merge runs the same index build through the
         // same slot, but its size comes from the group payload budget rather than from the tier:
@@ -977,7 +1006,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             _budgets.ManagedBuildBytes / MergeGroupBudgetDivisor,
             MinGroupPayloadBudgetBytes,
             SegmentWriter.DefaultGroupPayloadBudgetBytes);
-        long perMergeManaged = Math.Max(1L, (long)(_groupPayloadBudgetBytes * MergeBuildBytesPerGroupByte));
+        long perMergeManaged = MergeBuildBytes(_groupPayloadBudgetBytes);
         long perBuildManaged = Math.Max(perFlushManaged, perMergeManaged);
 
         int widthByMemory = (int)Math.Clamp(_budgets.ManagedBuildBytes / perBuildManaged, 1, 64);
