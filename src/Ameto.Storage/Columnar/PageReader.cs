@@ -198,7 +198,7 @@ internal sealed class PageReader : IDisposable
         if (BinaryPrimitives.ReadUInt32LittleEndian(span) != PageFormat.Magic) throw new InvalidDataException("A page does not start with its mark.");
         if (span[4] != PageFormat.Version) throw new InvalidDataException($"A page is of version {span[4]}; this build reads version {PageFormat.Version}.");
 
-        int  chunkCount = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(6));
+        int  chunkCount = PageFormat.ChunkCountOf(span);
         uint rows       = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(8));
         uint directory  = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(12));
         if (rows == 0 || rows > PageFormat.MaxRows) throw new InvalidDataException($"A page says it holds {rows} rows.");

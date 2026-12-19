@@ -33,10 +33,19 @@ namespace Ameto.Perf;
 /// does NOT cover today; its figure is printed and nothing is asserted. Those cases are what is
 /// to be bounded before this format is released, by a change that then marks them covered:</para>
 /// <list type="bullet">
-/// <item>a merge of many sources of a wide schema (64 of them have 254 MB in use against 96 MB),
-/// and of sources whose pages are one large value each (2 of 4 MB pages: 157 MB): a merge holds
-/// an unpacked page of every source at once.</item>
+/// <item>a merge that unpacks pages of one large value each (2 sources of 4 MB pages: 157 MB):
+/// what its sources hold is priced, and it is the WRITER that holds the rest, several copies of
+/// the value at once.</item>
 /// </list>
+///
+/// <para>Closed since: a merge of many sources. It held an unpacked page of every source at
+/// once, whatever their number (64 of a wide schema: 254 MB against a price of 96). A source is
+/// now read when the merge comes to its rows and gives back what it held after its last, a
+/// source is priced by its largest page and its widest (<c>StorageEngine.MergeSourceBytes</c>,
+/// held to what <see cref="WhatASourceHolds"/> reads), and the planner takes no run whose
+/// sources would hold more together than a merge may. <see cref="WhatAMergeHolds"/> merges the
+/// run the planner takes of the sources it is given, and holds it to the writer's part and
+/// that run's sources.</para>
 ///
 /// <para>Closed since: rows that each bring property names no other row has. The page index's
 /// lists of a group's buckets and names grew with them (a flush had 75 MB in use and left 62 MB
@@ -176,48 +185,142 @@ public sealed class BuildStateProbe : IDisposable
     /// or lie one source after another (every page is moved). A source of 40 960 or 5 120 rows is
     /// cut into pages of the default size; a source of large events is a page an event.
     /// <paramref name="covered"/>: whether the price covers the case today (see the class).
+    ///
+    /// <para>WHAT IS MERGED is the run the planner takes of these sources where a merge may hold
+    /// what it may on a host with room (<see cref="SourcesBudget"/>): all of them, or as many as
+    /// can be held together (<paramref name="taken"/>, which the planner is held to). THE PRICE is
+    /// the writer's part and what that run's sources hold, each by its largest page and its
+    /// widest — never more than a build permit stands for, which is how the run was chosen.</para>
     /// </summary>
     [Theory]
-    [InlineData(Shape.Thin,    8, 40_960, false,    0, true)]    // MergeMinSources, full pages
-    [InlineData(Shape.Thin,    8, 40_960, true,     0, true)]
-    [InlineData(Shape.Thin,   64,  5_120, false,    0, true)]    // as many rows from eight times the sources
-    [InlineData(Shape.Wide,    8, 40_960, false,    0, true)]
-    [InlineData(Shape.Fat,     8,      4, true,  4096, true)]    // pages of 4 MB, every one moved
-    [InlineData(Shape.Wide,   64,  5_120, false,    0, false)]
-    [InlineData(Shape.Unique,  8, 40_960, false,    0, true)]
-    [InlineData(Shape.Fat,     2,      4, false, 4096, false)]   // the same pages, every one unpacked
-    public void WhatAMergeHolds(Shape shape, int sources, int perSource, bool disjoint, int propertyKb, bool covered)
+    [InlineData(Shape.Thin,    8, 40_960, false,    0,  8, true)]    // MergeMinSources, full pages
+    [InlineData(Shape.Thin,    8, 40_960, true,     0,  8, true)]
+    [InlineData(Shape.Thin,   64,  5_120, false,    0, 55, true)]    // as many rows from eight times the sources
+    [InlineData(Shape.Wide,    8, 40_960, false,    0,  8, true)]
+    [InlineData(Shape.Fat,     8,      4, true,  4096,  8, true)]    // pages of 4 MB, every one moved
+    [InlineData(Shape.Wide,   64,  5_120, false,    0, 21, true)]    // was 254 MB in use, all 64 held at once
+    [InlineData(Shape.Unique,  8, 40_960, false,    0,  8, true)]
+    [InlineData(Shape.Fat,     2,      4, false, 4096,  2, false)]   // the same pages, every one unpacked
+    public void WhatAMergeHolds(Shape shape, int sources, int perSource, bool disjoint, int propertyKb, int taken, bool covered)
     {
         var rows = new Rows(shape, propertyKb * 1024);
         Merge(WriteSources("warm", new Rows(Shape.Thin), 2, 500, disjoint), "warm");
 
-        var  paths = WriteSources("measured", rows, sources, perSource, disjoint);
-        long sourceBytes = 0, sourcePages = 0, largestPage = 0;
-        foreach (string p in paths)
+        var given = new List<SegmentInfo>(sources);
+        foreach (string p in WriteSources("measured", rows, sources, perSource, disjoint))
         {
             using var reader = SegmentReader.Open(p, computeUncompressedBytes: true);
-            sourceBytes += reader.Info.UncompressedBytes;
-            sourcePages += reader.BlockCount;
-            for (int b = 0; b < reader.BlockCount; b++) largestPage = Math.Max(largestPage, reader.StagedBytesOfBlock(b));
+            given.Add(reader.Info);
+        }
+        given.Sort(static (a, b) => a.MinTimestampTicks.CompareTo(b.MinTimestampTicks));
+
+        // The run of a bucket that is closed, as the engine chooses it: no fan-in to wait for, and
+        // the one bound that cuts these sources is what a merge may hold of them.
+        var run = StorageEngine.SelectMergeRun(given, StorageEngine.MergeSealedMinSources, long.MaxValue / 4, long.MaxValue / 8, SourcesBudget);
+        Assert.NotNull(run);
+        Assert.Equal(taken, run.Count);
+
+        long sourceBytes = 0, largestPage = 0, events = 0;
+        var  paths = new List<string>(run.Count);
+        foreach (var s in run)
+        {
+            paths.Add(s.FilePath);
+            sourceBytes += s.UncompressedBytes;
+            events      += s.EventCount;
+            largestPage  = Math.Max(largestPage, s.LargestPageStagedBytes);
         }
 
-        var  r     = Merge(paths, "merged");
-        long price = StorageEngine.MergeBuildBytes(SegmentWriter.DefaultGroupPayloadBudgetBytes);
+        var  r       = Merge(paths, "merged");
+        long writer  = StorageEngine.MergeWriterBytes(SegmentWriter.DefaultGroupPayloadBudgetBytes);
+        long ofThem  = StorageEngine.MergeRunSourceBytes(run);
+        long price   = writer + ofThem;
         _out.WriteLine(
-            $"  {rows,-22} | {sources,2} sources of {perSource,6:N0} rows ({sourceBytes / MB / sources,6:F2} MB, {sourcePages / (double)sources,4:F1} pages each, " +
+            $"  {rows,-22} | {taken,2} of {sources,2} sources of {perSource,6:N0} rows ({sourceBytes / MB / taken,6:F2} MB each, " +
             $"largest page {largestPage / MB,5:F2} MB) | {(disjoint ? "one after another" : "interleaved      ")} | " +
-            $"{r.Groups} group(s), {r.Pages} pages ({r.Moved} moved) | holds {r.InUse / MB,6:F1} MB = {r.InUse / MB / sources,5:F2} MB a source " +
+            $"{r.Groups} group(s), {r.Pages} pages ({r.Moved} moved), {r.Held,2} sources held at once | holds {r.InUse / MB,6:F1} MB " +
             $"and leaves up to {r.Idle / MB,5:F1} MB idle in the pool | " +
-            $"priced {price / MB,5:F1} MB{(covered ? "" : ": NOT COVERED, to be bounded before this format is released")}{r.Unsized}");
+            $"priced {price / MB,5:F1} MB = {writer / MB:F0} the writer + {ofThem / MB,5:F1} the sources" +
+            $"{(covered ? "" : ": NOT COVERED, to be bounded before this format is released")}{r.Unsized}");
 
-        Assert.Equal(sources * perSource, r.Events);
+        Assert.Equal(events, r.Events);
+        // The run was chosen to hold no more of its sources than a merge may, and a merge may hold
+        // what a build permit stands for, less the writer's part.
+        Assert.True(ofThem <= SourcesBudget, $"the run's sources are priced {ofThem / MB:F1} MB, over the {SourcesBudget / MB:F1} MB a merge may hold");
+        Assert.Equal(disjoint ? 1 : taken, r.Held);
         if (covered)
             Assert.True(r.InUse * Margin <= price,
-                $"a merge of {sources} sources of {rows} held {r.InUse / MB:F1} MB, and StorageEngine prices it at " +
+                $"a merge of {taken} sources of {rows} held {r.InUse / MB:F1} MB, and StorageEngine prices it at " +
                 $"{price / MB:F1} MB: under {Margin}x of what it costs");
     }
 
-    private readonly record struct MergeResult(int Events, int Groups, int Pages, long Moved, long InUse, long Idle, string Unsized);
+    /// <summary>
+    /// What a merge may hold of its sources on a host with room, with the tier and the groups as
+    /// they ship: a build permit is a flush's 175 MB there, and the writer's part of a merge is
+    /// 32 MB of it.
+    /// </summary>
+    private static readonly long SourcesBudget = StorageEngine.MergeSourcesBudget(
+        Math.Max(StorageEngine.FlushBuildBytes(DefaultTier), StorageEngine.MergeBuildBytes(SegmentWriter.DefaultGroupPayloadBudgetBytes)),
+        long.MaxValue, SegmentWriter.DefaultGroupPayloadBudgetBytes);
+
+    private readonly record struct MergeResult(int Events, int Groups, int Pages, long Moved, int Held, long InUse, long Idle, string Unsized);
+
+    // ── What a merge's sources hold ───────────────────────────────────────
+
+    /// <summary>
+    /// Sources whose rows interleave, read as a merge reads them and with no writer: what is in
+    /// use is theirs alone, a page in hand of every one. THE PRICE of a source
+    /// (<c>StorageEngine.MergeSourceBytes</c>) is by its largest page and its widest, and is held
+    /// here to every shape: rows of a few properties, of two thousand, a page that is one large
+    /// property (which a source holds four and a half times over: packed, unpacked, and rebuilt
+    /// into a buffer that grew by doubling), a page that is one large exception.
+    /// </summary>
+    [Theory]
+    [InlineData(Shape.Thin,   8, 40_960,    0,    0)]
+    [InlineData(Shape.Thin,  32,  1_000,    0,    0)]    // files of a quarter of a page
+    [InlineData(Shape.Wide,   8, 40_960,    0,    0)]
+    [InlineData(Shape.Unique, 8, 40_960,    0,    0)]
+    [InlineData(Shape.Fat,    4,      4, 1024,    0)]
+    [InlineData(Shape.Fat,    2,      4, 4096,    0)]
+    [InlineData(Shape.Fat,    2,      4, 4300,    0)]    // just over a size the pool has arrays of
+    [InlineData(Shape.Fat,    2,      4,   64, 4096)]
+    [InlineData(Shape.Fat,    2,      4,   64, 8192)]
+    public void WhatASourceHolds(Shape shape, int sources, int perSource, int propertyKb, int exceptionKb)
+    {
+        var rows = new Rows(shape, propertyKb * 1024, exceptionKb * 1024);
+        Read(WriteSources("warm", new Rows(Shape.Thin), 2, 500, disjoint: false), out _);
+
+        var  paths = WriteSources("read", rows, sources, perSource, disjoint: false);
+        long largest = 0, widest = 0, payload = 0, price = 0;
+        foreach (string p in paths)
+        {
+            using var reader = SegmentReader.Open(p, computeUncompressedBytes: true);
+            largest = Math.Max(largest, reader.Info.LargestPageStagedBytes);
+            widest  = Math.Max(widest, reader.Info.WidestPageChunks);
+            payload += reader.Info.UncompressedBytes;
+            price   += StorageEngine.MergeSourceBytes(reader.Info);
+        }
+
+        var (inUse, idle, unsized) = Read(paths, out int held);
+        _out.WriteLine(
+            $"  {rows,-22} | {sources,2} sources of {perSource,6:N0} rows ({payload / MB / sources,6:F2} MB each) | largest page {largest / 1024.0,8:F0} KB, " +
+            $"widest {widest,5} chunks | {held,2} held at once | a source holds {inUse / MB / held,6:F2} MB " +
+            $"= {inUse / (double)held / largest,5:F2} of its largest page, priced {price / MB / sources,6:F2} MB; up to {idle / MB,5:F1} MB idle in the pool{unsized}");
+
+        Assert.Equal(sources, held);
+        Assert.True(inUse * Margin <= price,
+            $"{sources} sources of {rows} held {inUse / MB:F2} MB, and StorageEngine prices them at {price / MB:F2} MB: under {Margin}x of what they cost");
+    }
+
+    /// <summary>Reads <paramref name="paths"/> as a merge does, row by row and with no writer: what is held is the sources' alone.</summary>
+    private (long InUse, long Idle, string Unsized) Read(List<string> paths, out int heldAtOnce)
+    {
+        using var heap   = Heap.Start();
+        using var source = MergingSegmentEventSource.Open(paths);
+        for (int n = 0; source.TryReadNext(out var ev); n++)
+            if ((n & 1023) == 0 || ev.Properties.Length + ev.ExceptionPayload.Length >= 64 * 1024) heap.Sample();
+        heldAtOnce = source.MostSourcesHeldAtOnce;
+        return (heap.InUse, heap.Idle, heap.Unsized);
+    }
 
     private MergeResult Merge(List<string> paths, string name)
     {
@@ -227,6 +330,7 @@ public sealed class BuildStateProbe : IDisposable
         long movedBefore = Interlocked.Read(ref SegmentWriter.PagesCopied);
         using var heap   = Heap.Start();
         SegmentInfo info;
+        int held;
         using (var source = MergingSegmentEventSource.Open(paths))
         // As StorageEngine.MergeToCold: the merge's own compression level.
         using (var writer = new SegmentWriter(merged, SegmentWriter.DefaultGroupPayloadBudgetBytes, SegmentCompression.High))
@@ -239,9 +343,10 @@ public sealed class BuildStateProbe : IDisposable
             heap.Sample();
             info = writer.Finalise(new NodeId(0), new SegmentId(1UL));
             heap.Sample();
+            held = source.MostSourcesHeldAtOnce;
         }
         return new MergeResult((int)info.EventCount, groups, pages,
-                               Interlocked.Read(ref SegmentWriter.PagesCopied) - movedBefore, heap.InUse, heap.Idle, heap.Unsized);
+                               Interlocked.Read(ref SegmentWriter.PagesCopied) - movedBefore, held, heap.InUse, heap.Idle, heap.Unsized);
     }
 
     /// <summary>

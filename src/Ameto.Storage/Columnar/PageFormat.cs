@@ -55,6 +55,12 @@ internal static class PageFormat
     public const byte Version    = 1;
     public const int  HeaderSize = 32;
 
+    /// <summary>How many chunks the page that starts at the first byte of <paramref name="page"/> lists: its header's third field.</summary>
+    public static int ChunkCountOf(ReadOnlySpan<byte> page) => BinaryPrimitives.ReadUInt16LittleEndian(page.Slice(ChunkCountOffset));
+
+    /// <summary>Where a page's header has its chunk count, a u16.</summary>
+    public const int  ChunkCountOffset = 6;
+
     /// <summary>The most rows a page may say it has; a writer cuts far earlier.</summary>
     public const int MaxRows = 1 << 20;
 

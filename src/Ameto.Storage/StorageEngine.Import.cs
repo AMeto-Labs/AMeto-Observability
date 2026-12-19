@@ -101,7 +101,7 @@ public sealed partial class StorageEngine
             AdvanceSegmentIdFloor(staged.Id.Value + 1);
 
         bool inPlace = string.Equals(stagedPath, finalPath, StringComparison.OrdinalIgnoreCase);
-        var  info    = inPlace ? staged : AtPath(staged, finalPath);
+        var  info    = inPlace ? staged : staged.At(finalPath);
 
         // First segment under a key keeps it. The assignment this replaces warned about the clash
         // and then performed it anyway, which is the same eviction the key change removed, in the
@@ -430,18 +430,4 @@ public sealed partial class StorageEngine
             "no longer served, expired or merged, and its bytes stay on disk until it is " +
             "re-pushed by its owner or removed.",
             written.FilePath, SegmentKey.Of(written), existing.FilePath, written.NodeId);
-
-    /// <summary>The same segment, described at the path it is about to occupy.</summary>
-    private static SegmentInfo AtPath(SegmentInfo info, string filePath) => new()
-    {
-        Id                = info.Id,
-        NodeId            = info.NodeId,
-        FilePath          = filePath,
-        MinTimestampTicks = info.MinTimestampTicks,
-        MaxTimestampTicks = info.MaxTimestampTicks,
-        EventCount        = info.EventCount,
-        MinLevel          = info.MinLevel,
-        CompressedBytes   = info.CompressedBytes,
-        UncompressedBytes = info.UncompressedBytes,
-    };
 }

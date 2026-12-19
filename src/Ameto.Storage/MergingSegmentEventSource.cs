@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Text;
 using Ameto.Core;
 using Ameto.Storage.Columnar;
@@ -9,9 +10,10 @@ namespace Ameto.Storage;
 /// <summary>
 /// A cursor over ONE .seg file's events in file order, decoding a single block at a time.
 ///
-/// <para>Owns its <see cref="SegmentReader"/> and one pooled block buffer. The current row's
-/// properties are handed out as a span INTO that buffer, so they are valid exactly until
-/// <see cref="MoveNext"/> — which is the lifetime <see cref="ISegmentEventSource"/> promises.</para>
+/// <para>Owns its <see cref="SegmentReader"/> and, from the reading of its first block until its
+/// last row is passed, one pooled block buffer with the page unpacked from it. The current row's
+/// properties are handed out as a span into a buffer of the cursor's, so they are valid exactly
+/// until the cursor moves — which is the lifetime <see cref="ISegmentEventSource"/> promises.</para>
 /// </summary>
 internal sealed class SegmentEventCursor : IDisposable
 {
@@ -26,12 +28,21 @@ internal sealed class SegmentEventCursor : IDisposable
     private int               _row        = -1;
     private int               _rowCount;
 
-    // The block is a page, read through its own reader, and the current row's properties are
-    // rebuilt into a buffer that lives as long as the row does.
-    private readonly PageReader  _page  = new();
-    private readonly PooledBytes _props = new(4096);
+    // Whether the block the cursor is at has been read. Until it is, the cursor's key is where
+    // the file's block index says the block starts, which no row of the block sorts before.
+    private bool              _opened;
 
-    /// <summary>Sort key of the current row — read eagerly so the heap never materialises a row.</summary>
+    // The block is a page, read through its own reader, and the current row's properties are
+    // rebuilt into a buffer that lives as long as the row does. Both are made when the file's
+    // first block is read and given back, with the block's buffer, when its last row is passed:
+    // a cursor holds nothing of its file before its turn comes, and nothing after.
+    private PageReader?  _page;
+    private PooledBytes? _props;
+
+    /// <summary>
+    /// Sort key of the current row — read eagerly so the heap never materialises a row. Before the
+    /// cursor's block is read (<see cref="Opened"/>) it is a key no row of the block sorts before.
+    /// </summary>
     public long  TsTicks { get; private set; }
     public ulong Id      { get; private set; }
 
@@ -44,31 +55,119 @@ internal sealed class SegmentEventCursor : IDisposable
 
     public string FilePath => _reader.Info.FilePath;
 
-    /// <summary>Advances to the next row, loading blocks as needed. False when the file is drained.</summary>
+    /// <summary>Advances to the next row, reading blocks as needed. False when the file is drained.</summary>
     public bool MoveNext()
     {
-        while (true)
+        if (_blockIndex < 0)
         {
-            if (_blockIndex >= 0 && _row + 1 < _rowCount)
-            {
-                _row++;
-                try
-                {
-                    TsTicks = _page.Timestamps[_row];
-                    Id      = unchecked((ulong)_page.Ids[_row]);
-                }
-                catch (InvalidDataException e) { throw Damaged(e); }
-                return true;
-            }
-            if (_blockIndex + 1 >= _reader.BlockCount) return false;
-
-            _blockIndex++;
-            _blockLen = _reader.ReadBlockInto(_blockIndex, ref _block);
-            try { _page.Open(_block.AsMemory(0, _blockLen)); }
-            catch (InvalidDataException e) { throw Damaged(e); }
-            _rowCount = _page.RowCount;
-            _row = -1;
+            if (!Start()) return false;
         }
+        else if (_opened)
+        {
+            if (!Step()) return false;
+        }
+        else if (_blockIndex >= _reader.BlockCount) return false;   // drained, and asked again
+
+        if (!_opened) Open();
+        return true;
+    }
+
+    // ── Read when its turn comes ─────────────────────────────────────────
+    //
+    // A merge of many files does not read them all at once: a file's rows are not needed until
+    // every row before them has gone, and where a block starts is in the file's block index. So
+    // a cursor stands BEFORE a block, keyed by that start, until the merge comes to it; only
+    // then is the block read, and the key becomes its first row's. What a merge holds is then a
+    // page of each file whose rows lie around the row in hand, not a page of every file.
+
+    /// <summary>Whether the block the cursor is at has been read, so that <see cref="TsTicks"/> and <see cref="Id"/> are a row's.</summary>
+    public bool Opened => _opened;
+
+    /// <summary>Whether the cursor holds a page of its file: from its first block's reading until its last row is passed.</summary>
+    public bool Holds => _page is not null;
+
+    /// <summary>Puts the cursor before its file's first block, which is not read. False for a file with no block.</summary>
+    public bool Start()
+    {
+        if (_reader.BlockCount == 0) return false;
+        Before(0);
+        return true;
+    }
+
+    private void Before(int block)
+    {
+        _blockIndex = block;
+        _opened     = false;
+        _row        = -1;
+        _rowCount   = 0;
+        TsTicks     = _reader.MinTimestampOfBlock(block);
+        Id          = 0;
+    }
+
+    /// <summary>Reads the block the cursor stands before, and stands on its first row.</summary>
+    public void Open()
+    {
+        long from = TsTicks;
+        _blockLen = _reader.ReadBlockInto(_blockIndex, ref _block);
+        _page  ??= new PageReader();
+        _props ??= new PooledBytes(4096);
+        try
+        {
+            _page.Open(_block.AsMemory(0, _blockLen));
+            _rowCount = _page.RowCount;
+            _row      = 0;
+            TsTicks   = _page.Timestamps[0];
+            Id        = unchecked((ulong)_page.Ids[0]);
+        }
+        catch (InvalidDataException e) { throw Damaged(e); }
+
+        // The key the cursor had until now is what placed it among the others. A row before it
+        // would have been owed already, and handed out late.
+        if (TsTicks < from)
+            throw new InvalidDataException(
+                $"Block {_blockIndex} of {FilePath} has a row at {TsTicks}, before {from}, where the file's block index says the block starts");
+        _opened = true;
+    }
+
+    /// <summary>
+    /// Passes the current row. True while the file has more: the cursor is then on the next row of
+    /// its page, or before the next block, which is not read (<see cref="Opened"/>). False once the
+    /// last row is passed, and what the cursor held of the file is given back.
+    /// </summary>
+    public bool Step()
+    {
+        Debug.Assert(_opened, "a row is passed, and no block was read");
+        if (_row + 1 < _rowCount)
+        {
+            _row++;
+            try
+            {
+                TsTicks = _page!.Timestamps[_row];
+                Id      = unchecked((ulong)_page.Ids[_row]);
+            }
+            catch (InvalidDataException e) { throw Damaged(e); }
+            return true;
+        }
+        if (_blockIndex + 1 < _reader.BlockCount)
+        {
+            Before(_blockIndex + 1);
+            return true;
+        }
+        Release();
+        _blockIndex = _reader.BlockCount;   // past the last: there is no block to stand before
+        return false;
+    }
+
+    /// <summary>Gives back the block's buffer and everything the page was unpacked into.</summary>
+    private void Release()
+    {
+        if (_block.Length > 0) { ArrayPool<byte>.Shared.Return(_block); _block = []; }
+        _blockLen = 0;
+        _page?.Dispose();  _page  = null;
+        _props?.Dispose(); _props = null;
+        _opened   = false;
+        _row      = -1;
+        _rowCount = 0;
     }
 
     private InvalidDataException Damaged(InvalidDataException inner) =>
@@ -98,7 +197,7 @@ internal sealed class SegmentEventCursor : IDisposable
     /// Whether the current row is the first of a page that can be handed over as it is stored:
     /// its frame holds the page and nothing after it.
     /// </summary>
-    public bool AtPageStart => _row == 0 && _page.PageLength == _blockLen;
+    public bool AtPageStart => _opened && _row == 0 && _page!.PageLength == _blockLen;
 
     /// <summary>Rows of the page the current row is in.</summary>
     public int PageRows => _rowCount;
@@ -114,7 +213,7 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         get
         {
-            try { return _page.Timestamps[_rowCount - 1]; }
+            try { return _page!.Timestamps[_rowCount - 1]; }
             catch (InvalidDataException e) { throw Damaged(e); }
         }
     }
@@ -124,7 +223,7 @@ internal sealed class SegmentEventCursor : IDisposable
     {
         get
         {
-            try { return unchecked((ulong)_page.Ids[_rowCount - 1]); }
+            try { return unchecked((ulong)_page!.Ids[_rowCount - 1]); }
             catch (InvalidDataException e) { throw Damaged(e); }
         }
     }
@@ -177,7 +276,7 @@ internal sealed class SegmentEventCursor : IDisposable
     /// </summary>
     public ReadyPage TakePage(IReadyPageSink? sink, SegmentCountsBuilder? counts)
     {
-        var page = _page;
+        var page = _page!;
         try
         {
             page.CheckStreams();
@@ -216,7 +315,7 @@ internal sealed class SegmentEventCursor : IDisposable
     public void SkipPage() => _row = _rowCount - 1;
 
     /// <summary>Materialises the current row. Valid until the next <see cref="MoveNext"/>.</summary>
-    public SegmentEventRef Current => CurrentOfPage(_page, _props);
+    public SegmentEventRef Current => CurrentOfPage(_page!, _props!);
 
     /// <summary>
     /// Entries the shared dedup table may hold before it is emptied. Matches
@@ -275,9 +374,7 @@ internal sealed class SegmentEventCursor : IDisposable
 
     public void Dispose()
     {
-        if (_block.Length > 0) { ArrayPool<byte>.Shared.Return(_block); _block = []; }
-        _page.Dispose();
-        _props.Dispose();
+        Release();
         _reader.Dispose();
     }
 }
@@ -411,8 +508,12 @@ internal interface IReadyPageSource
 /// <c>List&lt;RawSegmentEvent&gt;</c>, copy that into a <see cref="HotTierSegment"/> and index the
 /// result as one batch — peak ≈ 3× the batch, hence the 32 MB / 100k-event caps and the co-fit
 /// gate that excluded dense segments from compaction altogether. Here the resident set is one
-/// decompressed block PER SOURCE (~64 KB each) plus the writer's own block; the merged file can
-/// be a day long and nothing grows with it.</para>
+/// unpacked page of each source WHOSE ROWS LIE AROUND THE ROW IN HAND, plus the writer's own: a
+/// source is read when the merge comes to its rows and gives back what it held after its last
+/// (<see cref="SegmentEventCursor"/>). What a merge holds is so counted by how many of its files
+/// lie over one another in time (<see cref="MostSourcesHeldAtOnce"/>), not by how many there
+/// are, and the planner bounds exactly that (<c>StorageEngine.MergeSourceBytes</c>); the merged
+/// file can be a day long and nothing grows with it.</para>
 ///
 /// <para>Sources must already be sorted by (timestamp, id) — every .seg is, because
 /// <see cref="SegmentWriter"/> only ever writes in that order. The heap therefore produces a
@@ -428,6 +529,15 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
     private          int                  _heapCount;
     private          bool                 _advancePending;
     private          bool                 _pageTaken;   // what is pending is a whole page of the top cursor, not one row
+    private          int                  _holding, _mostHolding;
+
+    /// <summary>
+    /// The most sources that held a page of their file at one time. A source holds one from the
+    /// reading of its first block until its last row is passed, so this is how many of the files
+    /// lie over one another in time at the most — which is what a merge's memory is counted by,
+    /// not how many files it has.
+    /// </summary>
+    internal int MostSourcesHeldAtOnce => _mostHolding;
 
     internal MergingSegmentEventSource(IReadOnlyList<SegmentReader> readers)
     {
@@ -437,30 +547,24 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
         // which is what makes that sentence true rather than merely intended.
         var dedup = new Dictionary<string, string>(Utf8StringComparer.Instance);
 
-        // Every cursor exists before any I/O happens, so a corrupt first block leaves a fully
-        // formed object for Dispose to clean up — no reader is orphaned on a failed open.
         _cursors = new SegmentEventCursor[readers.Count];
         _heap    = new int[readers.Count];
         for (int i = 0; i < readers.Count; i++)
             _cursors[i] = new SegmentEventCursor(readers[i], dedup);
 
-        try
-        {
-            for (int i = 0; i < readers.Count; i++)
-                if (_cursors[i].MoveNext()) _heap[_heapCount++] = i;
-            for (int i = _heapCount / 2 - 1; i >= 0; i--) SiftDown(i);
-        }
-        catch
-        {
-            Dispose();
-            throw;
-        }
+        // No file is read here. Each source stands before its first block, keyed by where its
+        // block index says that block starts, and is read when the merge comes to it (Settle).
+        for (int i = 0; i < readers.Count; i++)
+            if (_cursors[i].Start()) _heap[_heapCount++] = i;
+        for (int i = _heapCount / 2 - 1; i >= 0; i--) SiftDown(i);
     }
 
     /// <summary>
     /// Opens every source file and merges them; throws (having closed whatever it opened) if any
-    /// file cannot be read. The engine's own merge opens its sources during PLANNING instead, so
-    /// an unreadable one can be skip-listed before a manifest is written.
+    /// file cannot be opened. The engine's own merge opens its sources during PLANNING instead, so
+    /// an unreadable one can be skip-listed before a manifest is written. Opening a file reads
+    /// its header and its block index, and none of its blocks: a block that does not read is
+    /// found when the merge comes to it.
     /// </summary>
     public static MergingSegmentEventSource Open(IReadOnlyList<string> filePaths)
     {
@@ -493,17 +597,41 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
             _pageTaken = false;
             top.SkipPage();
         }
-        if (top.MoveNext()) SiftDown(0);
+        if (top.Step()) SiftDown(0);
         else
         {
+            _holding--;
             _heap[0] = _heap[--_heapCount];
             if (_heapCount > 0) SiftDown(0);
         }
+        Settle();
+    }
+
+    /// <summary>
+    /// Reads the block of the source on top, while that source stands before one. Its key was
+    /// where the block starts and becomes its first row's, which is that or later, so the source
+    /// may sink and leave another on top: until the one on top has a row. The others are not
+    /// read: a key that is not after any row of the block is enough to keep a source below.
+    /// </summary>
+    private void Settle()
+    {
+        while (_heapCount > 0 && !_cursors[_heap[0]].Opened) Read(0);
+    }
+
+    /// <summary>Reads the block the source in <paramref name="slot"/> of the heap stands before, and puts the source where its first row's key belongs.</summary>
+    private void Read(int slot)
+    {
+        var  c    = _cursors[_heap[slot]];
+        bool held = c.Holds;
+        c.Open();
+        if (!held && ++_holding > _mostHolding) _mostHolding = _holding;
+        SiftDown(slot);
     }
 
     bool IReadyPageSource.TryPeekPage(out PageAhead page)
     {
         Advance();
+        Settle();
         page = default;
         if (_heapCount == 0) return false;
 
@@ -511,25 +639,49 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
         var c   = _cursors[top];
         if (!c.AtPageStart) return false;
 
-        // Every row of the page before the next row of every other source. Of a heap, the two
-        // under its top are the smallest of the rest.
-        if (_heapCount > 1 && !PageEndsBefore(top, _heap[1])) return false;
-        if (_heapCount > 2 && !PageEndsBefore(top, _heap[2])) return false;
+        if (!PageEndsBeforeTheRest(top)) return false;
 
         page = new PageAhead(c.PageRows, c.PageStagedBytes, c.PackedHard);
         return true;
     }
 
-    /// <summary>Whether the last row of cursor <paramref name="a"/>'s page sorts before cursor <paramref name="b"/>'s current row, in the order of <see cref="Less"/>.</summary>
-    private bool PageEndsBefore(int a, int b)
+    /// <summary>
+    /// Whether the last row of cursor <paramref name="top"/>'s page sorts before the next row of
+    /// every other source, in the order of <see cref="Less"/>. Of a heap, the two under its top
+    /// are the smallest of the rest.
+    ///
+    /// <para>One of them may stand before a block it has not read. Its key is where that block
+    /// starts, which is not after its next row: a page that ends before that time ends before
+    /// the row, and the source stays unread while the page is moved — which is how sources that
+    /// follow one another are merged with one of them in hand. Only a page that ends AT that
+    /// time needs the row's id, and the block is read for it.</para>
+    /// </summary>
+    private bool PageEndsBeforeTheRest(int top)
     {
-        var ca = _cursors[a];
-        var cb = _cursors[b];
-        long ts = ca.PageLastTs;
-        if (ts != cb.TsTicks) return ts < cb.TsTicks;
-        ulong id = ca.PageLastId;
-        if (id != cb.Id) return id < cb.Id;
-        return a < b;
+        var   page = _cursors[top];
+        long  ts   = page.PageLastTs;
+        for (int slot = 1; slot <= 2 && slot < _heapCount; )
+        {
+            int b    = _heap[slot];
+            var next = _cursors[b];
+            if (ts != next.TsTicks)
+            {
+                if (ts > next.TsTicks) return false;
+                slot++;
+                continue;
+            }
+            if (!next.Opened)
+            {
+                // Its key rises to its first row's, so the two under the top may be others now.
+                Read(slot);
+                slot = 1;
+                continue;
+            }
+            ulong id = page.PageLastId;
+            if (id != next.Id ? id > next.Id : top > b) return false;
+            slot++;
+        }
+        return true;
     }
 
     bool IReadyPageSource.IndexGoesTo(IReadyPageSink sink) => _cursors[_heap[0]].IndexGoesTo(sink);
@@ -545,6 +697,7 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
     public bool TryReadNext(out SegmentEventRef ev)
     {
         Advance();
+        Settle();
 
         if (_heapCount == 0) { ev = default; return false; }
 

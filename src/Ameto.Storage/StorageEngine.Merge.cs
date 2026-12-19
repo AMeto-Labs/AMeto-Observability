@@ -219,8 +219,10 @@ public sealed partial class StorageEngine
     /// exhaustion after every single flush.</para>
     /// </summary>
     internal const int MergeSealedMinSources = 2;
-    // Each source contributes one open reader and one decompressed block (~64 KB) for the
-    // length of the merge — the k-way merge's only per-source cost, ~36 MB at this cap.
+    // A bound on the COUNT alone: each source is an open reader, a mapped view and its block
+    // index, for the length of the merge. What the sources hold of their pages is bounded apart
+    // (SelectMergeRun, _mergeSourcesBudgetBytes): a source has a page in hand only while its rows
+    // lie around the row being merged, so 512 files that follow one another hold one page.
     private const int MergeMaxSources = 512;
     /// <summary>
     /// Events per merged file. Interruptibility is handled by the writer's per-block
@@ -333,8 +335,14 @@ public sealed partial class StorageEngine
     ///
     /// <para>Chosen from CATALOG METADATA alone; no file is opened, let alone decoded, until
     /// the merge itself streams it.</para>
+    ///
+    /// <para><paramref name="sourcesBudget"/> is what a merge may hold of its sources and
+    /// <paramref name="unfit"/> takes the files that cannot be merged for it, as
+    /// <see cref="SelectMergeRun"/> has them. The engine passes its own
+    /// (<see cref="_mergeSourcesBudgetBytes"/>); they are arguments so that a probe can ask what
+    /// would be merged without the bound, and see that on its shape the answer is the same.</para>
     /// </summary>
-    private List<SegmentInfo>? SelectMergeBatch()
+    internal List<SegmentInfo>? SelectMergeBatch(long sourcesBudget, List<SegmentInfo>? unfit)
     {
         var  policy  = _retentionStore.GetPolicy();
         long now     = DateTimeOffset.UtcNow.UtcTicks;
@@ -418,7 +426,7 @@ public sealed partial class StorageEngine
             // picked oldest-first.
             list.Sort(static (a, b) => a.MinTimestampTicks.CompareTo(b.MinTimestampTicks));
 
-            var run = SelectMergeRun(list, MinSourcesFor(key, policy, now), target, maximal);
+            var run = SelectMergeRun(list, MinSourcesFor(key, policy, now), target, maximal, sourcesBudget, unfit);
             if (run is not null) return run;
         }
 
@@ -432,7 +440,7 @@ public sealed partial class StorageEngine
             var list = buckets[key];        // already sorted by Min above
             if (list.Count < 2) continue;
 
-            var run = SelectMergeTierRun(list, MinSourcesFor(key, policy, now), target, maximal);
+            var run = SelectMergeTierRun(list, MinSourcesFor(key, policy, now), target, maximal, sourcesBudget, unfit);
             if (run is not null) return run;
         }
         return null;
@@ -474,9 +482,21 @@ public sealed partial class StorageEngine
     ///       segments, 0 merges). A run that fills the target produces a MAXIMAL file, which is
     ///       the last rewrite those bytes will ever get — always worth doing.</item>
     /// </list>
+    ///
+    /// <para>WHAT THE SOURCES HOLD bounds a run as well (<paramref name="sourcesBudget"/>,
+    /// <see cref="MergeSourceBytes"/>). A merge has a page in hand of each file whose rows lie
+    /// around the row being merged: of a file from its first row to its last. So a run stops at
+    /// the first file whose rows begin while files already in it, holding more together with it
+    /// than a merge may, have not ended. Files that follow one another never stop a run this way,
+    /// however many and however heavy. A run stopped so is merged BELOW the fanout: more files
+    /// would not make it larger, the next one being the one it cannot hold. Two files that
+    /// cannot be held together are no run at all, here, at selection, where it costs the pass
+    /// nothing; they are reported in <paramref name="unfit"/>, a pair at a time (a file that
+    /// does not fit by itself as a pair with itself), for the engine to say so once.</para>
     /// </summary>
     internal static List<SegmentInfo>? SelectMergeRun(
-        List<SegmentInfo> byTime, int minSources, long target, long maximal)
+        List<SegmentInfo> byTime, int minSources, long target, long maximal,
+        long sourcesBudget = long.MaxValue, List<SegmentInfo>? unfit = null)
     {
         // ONE scratch list for the whole scan. Every start index has to be tried — a run that
         // stops at j says nothing about the starts inside (start, j): with payloads [1, 4, 16]
@@ -498,6 +518,8 @@ public sealed partial class StorageEngine
         {
             run.Clear();
             long payload = 0, events = 0, runMin = long.MaxValue, runMax = 0;
+            long held    = 0;       // what the run's sources hold, were every one of them held at once
+            bool stopped = false;   // at a file the run's sources cannot be held with
 
             for (int i = start; i < byTime.Count && run.Count < MergeMaxSources; i++)
             {
@@ -508,18 +530,104 @@ public sealed partial class StorageEngine
                                       payload + p > target ||
                                       events + s.EventCount > MergeMaxEvents)) break;
 
+                // Every source at once is the most a run can hold, and where that fits nothing
+                // more is asked. Where it does not, only the files still being read when this
+                // one's rows begin are held with it.
+                long own = MergeSourceBytes(s);
+                if (held + own > sourcesBudget && HeldWhenItBegins(run, s) + own > sourcesBudget)
+                {
+                    stopped = run.Count > 0;
+                    if (run.Count < 2 && unfit is not null)
+                    {
+                        unfit.Add(run.Count == 0 ? s : run[0]);
+                        unfit.Add(s);
+                    }
+                    break;
+                }
+
                 run.Add(s);
                 payload += p;
                 events  += s.EventCount;
+                held    += own;
                 runMin = lo; runMax = hi;
             }
 
             if (run.Count < 2) continue;
             if (payload - runMax < runMax / MergeGrowthFactor) continue;
-            if (run.Count < minSources && payload < maximal) continue;
+            if (run.Count < minSources && payload < maximal && !stopped) continue;
             return run;
         }
         return null;
+    }
+
+    /// <summary>
+    /// Says, once a file in the life of the process, which files the selection just made found it
+    /// cannot merge with the file beside them (<see cref="_mergeUnfit"/>). Such files are not a
+    /// fault and nothing is wrong with them: they are served and expire as every file does, and
+    /// stay as many as they are. An operator who sees the file count of a level not coming down
+    /// has the reason here, and what would change it.
+    /// </summary>
+    private void WarnOfFilesNotMergedTogether()
+    {
+        for (int i = 0; i + 1 < _mergeUnfit.Count; i += 2)
+        {
+            var a = _mergeUnfit[i];
+            var b = _mergeUnfit[i + 1];
+            if (!_mergeUnfitWarned.Add(SegmentKey.Of(a))) continue;
+
+            const double Mb = 1024 * 1024;
+            if (ReferenceEquals(a, b))
+                _logger.LogWarning(
+                    "Merge: {File} is left as it is. A merge would hold {Need:F0} MB of it at a time (its largest page stands for " +
+                    "{Page:F1} MB of rows, its widest has {Chunks} columns), and may hold {Budget:F0} MB of its sources on this node. " +
+                    "The file is served and expires as any other; a larger memory limit lets it merge.",
+                    Path.GetFileName(a.FilePath), MergeSourceBytes(a) / Mb, a.LargestPageStagedBytes / Mb, a.WidestPageChunks,
+                    _mergeSourcesBudgetBytes / Mb);
+            else
+                _logger.LogWarning(
+                    "Merge: {File} is not merged with {Other}, whose rows lie over its own in time. A merge would hold " +
+                    "{Need:F0} MB of the two at once (their largest pages stand for {Page:F1} MB and {OtherPage:F1} MB of rows, " +
+                    "their widest have {Chunks} and {OtherChunks} columns), and may hold {Budget:F0} MB of its sources on this node. " +
+                    "Both are served and expire as any other file; a larger memory limit lets them merge.",
+                    Path.GetFileName(a.FilePath), Path.GetFileName(b.FilePath),
+                    (MergeSourceBytes(a) + MergeSourceBytes(b)) / Mb, a.LargestPageStagedBytes / Mb, b.LargestPageStagedBytes / Mb,
+                    a.WidestPageChunks, b.WidestPageChunks, _mergeSourcesBudgetBytes / Mb);
+        }
+        _mergeUnfit.Clear();
+    }
+
+    /// <summary>
+    /// What the sources of <paramref name="run"/> hold when the rows of <paramref name="next"/>
+    /// begin: the price of each whose rows have not ended by then. A file that ends at the very
+    /// tick the next begins counts: its last row may sort after the other's first.
+    /// <paramref name="run"/> is in the order of its files' first rows, and <paramref name="next"/>
+    /// begins no earlier than any of them — which is what makes the files still being read then
+    /// the only ones ever held together with it.
+    /// </summary>
+    private static long HeldWhenItBegins(List<SegmentInfo> run, SegmentInfo next)
+    {
+        long held = 0;
+        for (int k = 0; k < run.Count; k++)
+            if (run[k].MaxTimestampTicks >= next.MinTimestampTicks) held += MergeSourceBytes(run[k]);
+        return held;
+    }
+
+    /// <summary>
+    /// What the sources of a merge of <paramref name="byTime"/> hold at the most at one time, by
+    /// <see cref="MergeSourceBytes"/>: the files in the order of their first rows, as the planner
+    /// has them. What <see cref="SelectMergeRun"/> keeps within its budget, said of a whole run.
+    /// </summary>
+    internal static long MergeRunSourceBytes(List<SegmentInfo> byTime)
+    {
+        long most = 0;
+        var  run  = new List<SegmentInfo>(byTime.Count);
+        foreach (var s in byTime)
+        {
+            long held = HeldWhenItBegins(run, s) + MergeSourceBytes(s);
+            if (held > most) most = held;
+            run.Add(s);
+        }
+        return most;
     }
 
     /// <summary>
@@ -544,7 +652,8 @@ public sealed partial class StorageEngine
     /// up, is never a partner for it.</para>
     /// </summary>
     internal static List<SegmentInfo>? SelectMergeTierRun(
-        List<SegmentInfo> byTime, int minSources, long target, long maximal)
+        List<SegmentInfo> byTime, int minSources, long target, long maximal,
+        long sourcesBudget = long.MaxValue, List<SegmentInfo>? unfit = null)
     {
         int lowest = int.MaxValue, highest = int.MinValue;
         foreach (var s in byTime)
@@ -564,7 +673,7 @@ public sealed partial class StorageEngine
             if (tier.Count < 2) continue;
 
             // byTime is ordered by Min, so tier is too: the run is still oldest-first.
-            var run = SelectMergeRun(tier, minSources, target, maximal);
+            var run = SelectMergeRun(tier, minSources, target, maximal, sourcesBudget, unfit);
             if (run is not null) return run;
         }
         return null;
@@ -682,6 +791,9 @@ public sealed partial class StorageEngine
         foreach (var stale in _mergeSkip)
             if (!_segments.ContainsKey(stale))
                 _mergeSkip.Remove(stale);
+        foreach (var stale in _mergeUnfitWarned)
+            if (!_segments.ContainsKey(stale))
+                _mergeUnfitWarned.Remove(stale);
 
         List<SegmentInfo>?   consumed = null;
         List<SegmentReader>? readers  = null;
@@ -690,7 +802,9 @@ public sealed partial class StorageEngine
             ct.ThrowIfCancellationRequested();
 
             // Recomputed per attempt: _mergeSkip may have grown.
-            var sources = SelectMergeBatch();
+            _mergeUnfit.Clear();
+            var sources = SelectMergeBatch(_mergeSourcesBudgetBytes, _mergeUnfit);
+            WarnOfFilesNotMergedTogether();
             if (sources is null) return false;
 
             // Open every source BEFORE anything is written. An unreadable file is skip-listed
@@ -1273,18 +1387,7 @@ public sealed partial class StorageEngine
 
             ct.ThrowIfCancellationRequested();
             File.Move(tmpPath, segPath, overwrite: false);
-            return new SegmentInfo
-            {
-                Id                = info.Id,
-                NodeId            = info.NodeId,
-                FilePath          = segPath,
-                MinTimestampTicks = info.MinTimestampTicks,
-                MaxTimestampTicks = info.MaxTimestampTicks,
-                EventCount        = info.EventCount,
-                MinLevel          = info.MinLevel,
-                CompressedBytes   = info.CompressedBytes,
-                UncompressedBytes = info.UncompressedBytes,
-            };
+            return info.At(segPath);
         }
         catch
         {

@@ -165,6 +165,9 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
 
         Assert.Equal(pageFirst ? 2 : 0, moved.Copied);
         AssertSameRows(built, moved);
+        // The second file is read while the first still has its page in hand: its first row's id
+        // is what settles the tie.
+        Assert.Equal(2, moved.Held);
     }
 
     /// <summary>
@@ -555,6 +558,207 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         Assert.Equal(copied, SegmentWriter.PagesCopied);
     }
 
+    // ── A source is read when the merge comes to it ─────────────────────────
+    //
+    // A merge of many files does not hold a page of each. Where a block starts is in its file's
+    // block index, so a source waits unread until every row before that has gone, and gives back
+    // what it held when its last row is passed. What a merge holds is then a page of each file
+    // whose rows lie around the row in hand — and that number, not the number of files, is what
+    // the engine plans a merge's memory by (StorageEngine.MergeSourceBytes).
+
+    /// <summary>
+    /// Six files one after another are merged with one of them in hand, whether their pages are
+    /// moved or every row is built again, and in whatever order the files are named.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void FilesThatFollowOneAnotherAreHeldOneAtATime(bool copies, bool namedBackwards)
+    {
+        var sources = new string[6];
+        for (int s = 0; s < sources.Length; s++) sources[s] = Write($"s{s}.seg", Run(s * 1_000, 330));
+        var built = Merge("built.seg", sources, copies: false);
+        if (namedBackwards) Array.Reverse(sources);
+
+        var merged = Merge("merged.seg", sources, copies);
+
+        Assert.Equal(1, merged.Held);
+        Assert.Equal(6u * 330, merged.Info.EventCount);
+        AssertSameRows(built, merged);
+    }
+
+    /// <summary>
+    /// Six files, each running into the next and into no other: two are held at a time, the one
+    /// that is ending and the one that has begun. A file whose last row has gone is not held
+    /// while the third is read.
+    /// </summary>
+    [Fact]
+    public void OfFilesThatRunIntoOneAnotherOnlyThoseStillBeingReadAreHeld()
+    {
+        // File k has rows from second 200k to 200k + 299: the next begins a hundred seconds
+        // before it ends, the one after that a hundred seconds after.
+        var sources = new string[6];
+        for (int s = 0; s < sources.Length; s++) sources[s] = Write($"s{s}.seg", Run(s * 200, 300, firstTick: s));
+
+        var merged = Merge("merged.seg", sources);
+
+        Assert.Equal(2, merged.Held);
+        AssertSameRows(Merge("built.seg", sources, copies: false), merged);
+    }
+
+    /// <summary>Files whose rows all lie over one another are all held: there is no row of one that the others' rows are not around.</summary>
+    [Fact]
+    public void FilesThatAllLieOverOneAnotherAreAllHeld()
+    {
+        var sources = new string[5];
+        for (int s = 0; s < sources.Length; s++) sources[s] = Write($"s{s}.seg", Run(0, 250, firstTick: s));
+
+        var merged = Merge("merged.seg", sources);
+
+        Assert.Equal(5, merged.Held);
+        Assert.Equal(0, merged.Copied);
+        Assert.Equal(5u * 250, merged.Info.EventCount);
+    }
+
+    /// <summary>
+    /// What a file says of its pages — the largest, by its staged rows, and the widest, by its
+    /// chunks — is what a merge of it is planned by, and a file says it of the pages it took as
+    /// they were as it does of those it built: here every page of the merged file is a moved
+    /// one.
+    /// </summary>
+    [Fact]
+    public void AFileOfMovedPagesSaysWhatItsPagesAre()
+    {
+        // Whole pages and nothing else: every page of the merged file is one it took.
+        string a = Write("a.seg", Run(0, 300)), b = Write("b.seg", Run(1_000, 200));
+        var moved = Merge("moved.seg", [a, b]);
+        Assert.Equal(5, moved.Copied);
+        Assert.Equal([100, 100, 100, 100, 100], PagesOf(moved.Path));
+
+        int largest = 0, widest = 0;
+        foreach (string source in (string[])[a, b])
+        {
+            using var reader = SegmentReader.Open(source, computeUncompressedBytes: true);
+            largest = Math.Max(largest, reader.Info.LargestPageStagedBytes);
+            widest  = Math.Max(widest, reader.Info.WidestPageChunks);
+        }
+        Assert.True(largest > 0 && widest > 0);
+        Assert.Equal(largest, moved.Info.LargestPageStagedBytes);
+        Assert.Equal(widest, moved.Info.WidestPageChunks);
+
+        using var walked = SegmentReader.Open(moved.Path, computeUncompressedBytes: true);
+        Assert.Equal(largest, walked.Info.LargestPageStagedBytes);
+        Assert.Equal(widest, walked.Info.WidestPageChunks);
+    }
+
+    /// <summary>
+    /// The cursor of one file, step by step. Before its first block is read it holds nothing and
+    /// its key is where the block index says the block starts, with the smallest id there is.
+    /// Reading the block makes the key its first row's. At a page's end it stands before the
+    /// next block, unread, and keeps what it has for it. After the last row it holds nothing.
+    /// </summary>
+    [Fact]
+    public void ASourceHoldsNothingBeforeItsFirstBlockIsReadAndNothingAfterItsLastRow()
+    {
+        var rows = Run(0, 250);                       // pages of 100, 100 and 50
+        using var cursor = new SegmentEventCursor(
+            SegmentReader.Open(Write("a.seg", rows)), new Dictionary<string, string>(Utf8StringComparer.Instance));
+
+        Assert.True(cursor.Start());
+        int[] pages = [100, 100, 50];
+        int   at    = 0;
+        for (int p = 0; p < pages.Length; p++)
+        {
+            Assert.False(cursor.Opened);
+            Assert.Equal(p > 0, cursor.Holds);
+            Assert.Equal(rows[at].Ts, cursor.TsTicks);
+            Assert.Equal(0UL, cursor.Id);
+
+            cursor.Open();
+            for (int r = 0; r < pages[p]; r++, at++)
+            {
+                Assert.True(cursor.Opened);
+                Assert.True(cursor.Holds);
+                Assert.Equal(rows[at].Ts, cursor.TsTicks);
+                Assert.Equal(rows[at].Id, cursor.Id);
+                Assert.Equal(rows[at].Id, cursor.Current.Id);
+                Assert.Equal(at + 1 < rows.Count, cursor.Step());
+            }
+        }
+        Assert.Equal(rows.Count, at);
+        Assert.False(cursor.Opened);
+        Assert.False(cursor.Holds);
+        Assert.False(cursor.MoveNext());
+    }
+
+    /// <summary>
+    /// A block that does not read is found when the merge comes to it, not when the merge is
+    /// opened: every row before it has been handed out by then. (The engine treats the two
+    /// alike: nothing is published, and the sources stay as they are.)
+    /// </summary>
+    [Fact]
+    public void ABlockThatDoesNotReadIsFoundWhenTheMergeComesToIt()
+    {
+        string a = Write("a.seg", Run(0, 250)), b = Write("b.seg", Run(1_000, 250));
+        long first = BlockOffsets(b)[0];
+        Patch(b, first + 8, [0xFF, 0xFF, 0xFF, 0xFF]);           // the page's mark
+
+        using var source = MergingSegmentEventSource.Open([b, a]);
+        int read = 0;
+        var thrown = Assert.Throws<InvalidDataException>(() =>
+        {
+            while (source.TryReadNext(out _)) read++;
+        });
+        Assert.Equal(250, read);
+        Assert.Contains("b.seg", thrown.Message);
+        Assert.Equal(1, source.MostSourcesHeldAtOnce);
+    }
+
+    /// <summary>
+    /// A source waits where its block index says its next block starts. An index that puts a
+    /// block later than its first row would have that row handed out after rows it belongs
+    /// before, so such a file is refused as damaged the moment the block is read.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ABlockThatStartsBeforeItsIndexSaysIsRefused(int block)
+    {
+        var    rows = Run(0, 250);
+        string a    = Write("a.seg", rows), other = Write("o.seg", Run(0, 250, firstTick: 5));
+
+        // One tick later than the block's first row is enough.
+        var later = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(later, rows[block * PageRows].Ts + 1);
+        Patch(a, BlockIndexOffset(a) + 4 + block * 20 + 8, later);
+
+        using var source = MergingSegmentEventSource.Open([a, other]);
+        var thrown = Assert.Throws<InvalidDataException>(() =>
+        {
+            while (source.TryReadNext(out _)) { }
+        });
+        Assert.Contains("block index", thrown.Message);
+        Assert.Contains("a.seg", thrown.Message);
+
+        // And one that puts it EARLIER only has the file read sooner than it had to be.
+        string early = Write("e.seg", rows);
+        BinaryPrimitives.WriteInt64LittleEndian(later, rows[block * PageRows].Ts - TimeSpan.TicksPerHour);
+        Patch(early, BlockIndexOffset(early) + 4 + block * 20 + 8, later);
+        Assert.Equal(RowsOf(Write("whole.seg", rows)), RowsOf(early));
+    }
+
+    /// <summary>Where a file's block index begins: a count, then twenty bytes a block (its offset, its first timestamp, its first row's ordinal).</summary>
+    private static long BlockIndexOffset(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var br = new BinaryReader(fs);
+        fs.Seek(-44, SeekOrigin.End);
+        br.ReadInt64(); br.ReadInt64(); br.ReadInt64();
+        return br.ReadInt64();
+    }
+
     // ── Fixture ─────────────────────────────────────────────────────────────
 
     private sealed record Row(
@@ -632,7 +836,8 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         return path;
     }
 
-    private sealed record Merged(string Path, SegmentInfo Info, long Copied, long Stretched);
+    /// <param name="Held">The most sources the merge held a page of at one time.</param>
+    private sealed record Merged(string Path, SegmentInfo Info, long Copied, long Stretched, int Held);
 
     private Merged Merge(string name, string[] sources, bool copies = true, SegmentCompression packed = SegmentCompression.High,
                          SegmentIndexSinkFactory? sink = null, long budget = SegmentWriter.DefaultGroupPayloadBudgetBytes,
@@ -648,7 +853,8 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         };
         writer.WriteEvents(source, sink, ct);
         var info = writer.Finalise(new NodeId(0), new SegmentId(_nextId++));
-        return new Merged(path, info, SegmentWriter.PagesCopied - copied, SegmentWriter.PagesStretched - stretched);
+        return new Merged(path, info, SegmentWriter.PagesCopied - copied, SegmentWriter.PagesStretched - stretched,
+                          source.MostSourcesHeldAtOnce);
     }
 
     private static List<Stored> RowsOf(string path)

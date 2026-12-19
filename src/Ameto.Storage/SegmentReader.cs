@@ -359,6 +359,7 @@ public sealed partial class SegmentReader : ISegmentReader
         // segment's candidacy would flip across a restart. Opt-in (see Open):
         // only catalog-building opens pay the block walk.
         long uncompressedBytes = fileSize;
+        int  largestStaged = 0, widestChunks = 0;   // of the pages: what SegmentInfo says of them, learnt on the same walk
         if (computeUncompressedBytes)
         {
             uncompressedBytes = 0;
@@ -372,6 +373,10 @@ public sealed partial class SegmentReader : ISegmentReader
                 // healthy number the merge planner then sized batches by.
                 ValidateBlockFrame(filePath, blockOffset, u, c);
                 uncompressedBytes += (uint)u;
+                if (u > largestStaged) largestStaged = u;
+                // In the frame's first bytes, which the check above found inside the file.
+                int chunks = (ushort)ReadInt16At(blockOffset + 8 + PageFormat.ChunkCountOffset);
+                if (chunks > widestChunks) widestChunks = chunks;
             }
         }
 
@@ -386,6 +391,8 @@ public sealed partial class SegmentReader : ISegmentReader
             MinLevel          = (LogLevel)minLevel,
             CompressedBytes   = fileSize,
             UncompressedBytes = uncompressedBytes,
+            LargestPageStagedBytes = largestStaged,
+            WidestPageChunks       = widestChunks,
         };
     }
 
@@ -942,6 +949,9 @@ public sealed partial class SegmentReader : ISegmentReader
     /// and what a probe sets a group's terms against.
     /// </summary>
     internal int StagedBytesOfBlock(int block) => ReadInt32At(_blocks[block].FileOffset);
+
+    /// <summary>The smallest timestamp of <paramref name="block"/>'s rows, as the file's block index has it: no row of the block is read for it.</summary>
+    internal long MinTimestampOfBlock(int block) => _blocks[block].MinTs;
 
     /// <summary>
     /// The stored block sizes are STRUCTURE and are validated as such, before either is

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Ameto.Core;
+using Ameto.Storage.Columnar;
 
 namespace Ameto.Storage;
 
@@ -410,6 +411,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// <summary>Test hook: shrinks the index-group budget so a small segment still spans several groups.</summary>
     internal long _groupPayloadBudgetBytes = SegmentWriter.DefaultGroupPayloadBudgetBytes;
     /// <summary>
+    /// What a merge may hold of its sources (<see cref="MergeSourcesBudget"/>), which the planner
+    /// takes no run above. Set once, by the constructor; a test lowers it to meet the bound with
+    /// small files.
+    /// </summary>
+    internal long _mergeSourcesBudgetBytes = long.MaxValue;
+    /// <summary>
     /// Test hook: called with the level whose segment has just been MOVED into place — the exact
     /// seam at which a crash can split a multi-level flush. Throwing from it reproduces a kill
     /// between two <c>File.Move</c>s without needing a second process.
@@ -512,24 +519,73 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// (<see cref="MergeBuildBytes"/>): 96 MB for the default 64 MB group.
     ///
     /// <para>A merge takes the same flush slot as an ingest flush (see <c>MergeToCold</c>) but is
-    /// not sized by the tier: its writer seals a group at the GROUP PAYLOAD BUDGET, and the page
-    /// index's state is a group's. MEASURED (<c>tests/Ameto.Perf/BuildStateProbe</c>, 64 MB groups,
-    /// what a merge has in use): eight sources of ordinary rows 9 MB and sixty-four 34 MB; eight of
-    /// a wide schema 52 MB.</para>
+    /// not sized by the tier, and it has two parts. Its WRITER seals a group at the group payload
+    /// budget, and the page index's state is a group's: a third of the price
+    /// (<see cref="MergeWriterBytes"/>). Its SOURCES hold a page each of the files whose rows lie
+    /// around the row in hand, and the planner takes no run that would hold more than a merge is
+    /// given for them (<see cref="MergeSourcesBudget"/>): a group's worth at the least, the other
+    /// two thirds.</para>
     ///
-    /// <para>THE PRICE DOES NOT COVER EVERY MERGE. A merge holds an unpacked page of each of its
-    /// sources at once, and the planner bounds how many sources there are and what they weigh, not
-    /// what that comes to: sixty-four sources of a wide schema have 254 MB in use, and two whose
-    /// pages are one 4 MB value each 157 MB. The probe lists them as not covered. The figure was
-    /// set for the index that named rows (about 1.5 bytes of its state per byte of group payload,
-    /// measured then), under a reader whose sources held a block of 64 KB each; it stands until
-    /// a merge's sources are bounded by what they hold.</para>
+    /// <para>MEASURED (<c>tests/Ameto.Perf/BuildStateProbe</c>, 64 MB groups, in use): the writer
+    /// has 5 MB of ordinary rows and 18 to 23 MB of a wide schema, or of rows that each bring
+    /// property names no other row has. THE WRITER'S PART DOES NOT COVER A PAGE THAT IS ONE LARGE
+    /// VALUE: the page index walks a 4 MB property with 120 MB in hand, and the probe lists that
+    /// merge as not covered. The figure itself was set for the index that named rows (about 1.5
+    /// bytes of its state per byte of group payload, measured then).</para>
     /// </summary>
     private const double MergeBuildBytesPerGroupByte = 1.5;
 
     /// <summary>What one merge's build is priced at when it writes groups of <paramref name="groupPayloadBudgetBytes"/>: see <see cref="MergeBuildBytesPerGroupByte"/>.</summary>
     internal static long MergeBuildBytes(long groupPayloadBudgetBytes) =>
         Math.Max(1L, (long)(groupPayloadBudgetBytes * MergeBuildBytesPerGroupByte));
+
+    /// <summary>The writer's part of <see cref="MergeBuildBytes"/>: half a group's payload budget.</summary>
+    internal static long MergeWriterBytes(long groupPayloadBudgetBytes) => Math.Max(1L, groupPayloadBudgetBytes / 2);
+
+    /// <summary>
+    /// What a merge may hold of its SOURCES on this node: what one build permit stands for, less
+    /// the writer's part.
+    ///
+    /// <para>A merge runs under one permit of the flush width, and a permit stands for the dearer
+    /// of a flush and a merge (<paramref name="perBuildManaged"/>) — so a merge may hold that much
+    /// and the ceiling the width was sized for still holds. Where the whole managed build share
+    /// (<paramref name="managedBuildBytes"/>) is less than a build is priced at, the share is the
+    /// bound: the width is one there, and a merge has the share to itself. Never less than a
+    /// merge's own price, which the group budget was scaled to fit.</para>
+    /// </summary>
+    internal static long MergeSourcesBudget(long perBuildManaged, long managedBuildBytes, long groupPayloadBudgetBytes)
+    {
+        long permit = Math.Max(MergeBuildBytes(groupPayloadBudgetBytes), Math.Min(perBuildManaged, managedBuildBytes));
+        return permit - MergeWriterBytes(groupPayloadBudgetBytes);
+    }
+
+    /// <summary>
+    /// What a merge holds of ONE source while it has a page of that file in hand: the page as it
+    /// is stored, and what it is unpacked into. A source holds that from the reading of its first
+    /// block until its last row is passed (<see cref="SegmentEventCursor"/>), so a merge holds it
+    /// of the files whose rows lie over one another in time, not of every file it has.
+    ///
+    /// <para>MEASURED (<c>BuildStateProbe.WhatASourceHolds</c>, in use). Pages of ordinary rows:
+    /// 0.9 of what the page stands for, 0.45 MB of a full one. A page that is one property value:
+    /// 4.5 times — the block as stored, the buffer it is unpacked through, the column and the row
+    /// put together again, each an array of the pool's next size up. One that is one exception:
+    /// 2.5 times. And beside the values 1.1 to 1.8 KB a column, 4.2 MB of a page of 2 048.</para>
+    ///
+    /// <para>The price is the worst of each: five times the file's largest page, 2 KB a chunk of
+    /// its widest, and the 64 KB of buffers a page reader starts with. The worst and not the usual
+    /// because a file says how large its largest page is and not what is in it: a page of ordinary
+    /// rows with one long text column is unpacked the way one large value is. A file that does not
+    /// say (<see cref="SegmentInfo.LargestPageStagedBytes"/> zero) is priced as a full page of
+    /// the usual size; every way a file enters the catalog has it say.</para>
+    /// </summary>
+    internal static long MergeSourceBytes(SegmentInfo source) =>
+        MergeSourceBaseBytes
+        + (long)MergeSourceBytesPerPageByte * (source.LargestPageStagedBytes > 0 ? source.LargestPageStagedBytes : PageBuilder.DefaultMaxBytes)
+        + (long)MergeSourceBytesPerChunk * source.WidestPageChunks;
+
+    private const int MergeSourceBaseBytes        = 64 * 1024;
+    private const int MergeSourceBytesPerPageByte = 5;
+    private const int MergeSourceBytesPerChunk    = 2 * 1024;
 
     /// <summary>
     /// Share of the managed build budget one merge's GROUP may be worth — a quarter, so that at
@@ -656,6 +712,15 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
     /// <summary>Deferred passes before an anchor is treated as broken rather than blinking.</summary>
     private const int MergeDeferEscalationPasses = 3;
+
+    /// <summary>
+    /// Files the planner found it cannot merge with the file beside them, as pairs: what a pass's
+    /// selection reports (<see cref="SelectMergeRun"/>), and the files a Warning has been written
+    /// of, so that each is named once in the life of the process. Both are the maintenance
+    /// thread's alone, as <see cref="_mergeDeferStrikes"/> is.
+    /// </summary>
+    private readonly List<SegmentInfo>   _mergeUnfit       = new();
+    internal readonly HashSet<SegmentKey> _mergeUnfitWarned = new();   // internal for its test, as _mergeSkip is
 
     /// <summary>
     /// Merge outputs, by path, whose manifest is kept because a source it lists may still be on
@@ -1009,6 +1074,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             SegmentWriter.DefaultGroupPayloadBudgetBytes);
         long perMergeManaged = MergeBuildBytes(_groupPayloadBudgetBytes);
         long perBuildManaged = Math.Max(perFlushManaged, perMergeManaged);
+        _mergeSourcesBudgetBytes = MergeSourcesBudget(perBuildManaged, _budgets.ManagedBuildBytes, _groupPayloadBudgetBytes);
 
         int widthByMemory = (int)Math.Clamp(_budgets.ManagedBuildBytes / perBuildManaged, 1, 64);
         int flushWidth = _options.HotTier.FlushConcurrency > 0

@@ -1698,18 +1698,7 @@ public sealed partial class StorageEngine
             // point at the final segment file so subsequent queries can
             // open it. Without this, queries silently fail (file not
             // found) until the next restart re-scans the segment dir.
-            return new SegmentInfo
-            {
-                Id                = info.Id,
-                NodeId            = info.NodeId,
-                FilePath          = segPath,
-                MinTimestampTicks = info.MinTimestampTicks,
-                MaxTimestampTicks = info.MaxTimestampTicks,
-                EventCount        = info.EventCount,
-                MinLevel          = info.MinLevel,
-                CompressedBytes   = info.CompressedBytes,
-                UncompressedBytes = info.UncompressedBytes,
-            };
+            return info.At(segPath);
         }
         catch
         {

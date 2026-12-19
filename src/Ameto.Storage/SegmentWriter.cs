@@ -289,6 +289,8 @@ public sealed class SegmentWriter : IDisposable
     // to prop-dense segments whose payload re-packs to far more than their file
     // size (the compaction poison-anchor bug).
     private long     _uncompressedBytes;
+    // The largest of the pages put into the file, built here or moved, and the widest: see SegmentInfo.
+    private int      _largestPageStaged, _widestPageChunks;
     private long     _minTimestamp = long.MaxValue;
     private long     _maxTimestamp = long.MinValue;
     private LogLevel _minLevel     = LogLevel.Fatal;
@@ -639,6 +641,7 @@ public sealed class SegmentWriter : IDisposable
         if (page.MinTimestamp < _groupMinTs) _groupMinTs = page.MinTimestamp;
         if (page.MaxTimestamp > _groupMaxTs) _groupMaxTs = page.MaxTimestamp;
 
+        NotePage(page.StagedBytes, page.Stored);
         _bw.Write((uint)page.StagedBytes);
         _bw.Write((uint)page.Stored.Length);
         _bw.Write(page.Stored);
@@ -838,6 +841,8 @@ public sealed class SegmentWriter : IDisposable
             MinLevel          = _minLevel,
             CompressedBytes   = totalSize,
             UncompressedBytes = _uncompressedBytes,
+            LargestPageStagedBytes = _largestPageStaged,
+            WidestPageChunks       = _widestPageChunks,
         };
     }
 
@@ -878,6 +883,13 @@ public sealed class SegmentWriter : IDisposable
         _stagedBytes += rowCost;
     }
 
+    private void NotePage(int stagedBytes, ReadOnlySpan<byte> stored)
+    {
+        if (stagedBytes > _largestPageStaged) _largestPageStaged = stagedBytes;
+        int chunks = PageFormat.ChunkCountOf(stored);
+        if (chunks > _widestPageChunks) _widestPageChunks = chunks;
+    }
+
     /// <summary>Packs the staged page, frames and writes it, then resets staging.</summary>
     private void EmitBlock()
     {
@@ -900,6 +912,7 @@ public sealed class SegmentWriter : IDisposable
         if (_blockMinTs < _groupMinTs) _groupMinTs = _blockMinTs;
         if (_blockMaxTs > _groupMaxTs) _groupMaxTs = _blockMaxTs;
 
+        NotePage(_stagedBytes, _pageBytes.Written);
         _bw.Write((uint)_stagedBytes);
         _bw.Write((uint)pageLength);
         _bw.Write(_pageBytes.Written);
