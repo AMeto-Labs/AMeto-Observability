@@ -587,6 +587,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         Assert.Equal(1, merged.Held);
         Assert.Equal(6u * 330, merged.Info.EventCount);
         AssertSameRows(built, merged);
+        AssertInOrder(merged.Path);
     }
 
     /// <summary>
@@ -606,6 +607,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
 
         Assert.Equal(2, merged.Held);
         AssertSameRows(Merge("built.seg", sources, copies: false), merged);
+        Assert.Equal(6 * 300, AssertInOrder(merged.Path).Count);
     }
 
     /// <summary>Files whose rows all lie over one another are all held: there is no row of one that the others' rows are not around.</summary>
@@ -620,6 +622,41 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         Assert.Equal(5, merged.Held);
         Assert.Equal(0, merged.Copied);
         Assert.Equal(5u * 250, merged.Info.EventCount);
+        Assert.Equal(5 * 250, AssertInOrder(merged.Path).Count);
+    }
+
+    /// <summary>
+    /// A source waits under a key that is only where its block starts, with the smallest id
+    /// there is, and that key is what brings it to the top. Its first row may belong further
+    /// down: another source has a row at that very tick with a smaller id. Read, the source
+    /// goes where the row belongs, and the other's row is handed out first — at a file's first
+    /// block, and at a block in the middle of one, against a row in the middle of a page.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASourceReadWhenItsTurnComesGoesWhereItsFirstRowBelongs(bool copies)
+    {
+        // a and b begin at the same tick, and a, named first, has the larger id there.
+        var a = Run(0, 250);
+        var b = Run(0, 100);
+        // c has a row in the middle of its first page at the tick a's SECOND block begins, and
+        // there too a has the larger id.
+        var c = Run(50, 250, firstTick: 0);
+        Assert.Equal(a[0].Ts, b[0].Ts);
+        Assert.Equal(a[PageRows].Ts, c[50].Ts);
+        a[0]        = a[0] with { Id = 5_000_000UL };
+        a[PageRows] = a[PageRows] with { Id = 5_000_001UL };
+
+        var merged = Merge("merged.seg", [Write("a.seg", a), Write("b.seg", b), Write("c.seg", c)], copies);
+
+        var rows = AssertInOrder(merged.Path);
+        Assert.Equal(600, rows.Count);
+
+        // The two rows that were given the large ids are the second at their ticks.
+        int first = rows.FindIndex(r => r.Id == 5_000_000UL), second = rows.FindIndex(r => r.Id == 5_000_001UL);
+        Assert.Equal(b[0].Id, rows[first - 1].Id);
+        Assert.Equal(c[50].Id, rows[second - 1].Id);
     }
 
     /// <summary>
@@ -742,11 +779,50 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         Assert.Contains("block index", thrown.Message);
         Assert.Contains("a.seg", thrown.Message);
 
-        // And one that puts it EARLIER only has the file read sooner than it had to be.
+        // Refused, the block is not read: the cursor still stands before it, and asked again it
+        // refuses again — it has not taken the row's time for the time it waited under.
+        using (var cursor = new SegmentEventCursor(SegmentReader.Open(a), new Dictionary<string, string>(Utf8StringComparer.Instance)))
+        {
+            for (int i = 0; i < block * PageRows; i++) Assert.True(cursor.MoveNext());
+            Assert.Throws<InvalidDataException>(() => cursor.MoveNext());
+            Assert.False(cursor.Opened);
+            Assert.Throws<InvalidDataException>(() => cursor.MoveNext());
+            Assert.False(cursor.Opened);
+        }
+
+        // And one that puts it EARLIER only has the file read sooner than it had to be: merged
+        // with the other file, the rows are the same and in the same order.
         string early = Write("e.seg", rows);
         BinaryPrimitives.WriteInt64LittleEndian(later, rows[block * PageRows].Ts - TimeSpan.TicksPerHour);
         Patch(early, BlockIndexOffset(early) + 4 + block * 20 + 8, later);
-        Assert.Equal(RowsOf(Write("whole.seg", rows)), RowsOf(early));
+
+        var want = AssertInOrder(Merge("want.seg", [Write("whole.seg", rows), other], copies: false).Path);
+        var got  = Merge("got.seg", [early, other], copies: false);
+        Assert.Equal(500, want.Count);
+        Assert.Equal(want, AssertInOrder(got.Path));
+        Assert.Equal(2, got.Held);
+    }
+
+    /// <summary>
+    /// What a file says of its widest page is read from the pages' headers ahead of their
+    /// checksums. A torn count is held to what a page may have: taken as it stands it would
+    /// price the file out of every merge (65 535 chunks are 128 MB), and it is a merge, reading
+    /// the page, that finds the file damaged.
+    /// </summary>
+    [Fact]
+    public void ATornChunkCountIsNotTakenForAPageWiderThanPagesAre()
+    {
+        string a = Write("a.seg", Run(0, 250));
+        int honest;
+        using (var reader = SegmentReader.Open(a, computeUncompressedBytes: true)) honest = reader.Info.WidestPageChunks;
+        Assert.InRange(honest, 1, 64);
+
+        Patch(a, BlockOffsets(a)[1] + 8 + Columnar.PageFormat.ChunkCountOffset, [0xFF, 0xFF]);
+
+        using (var reader = SegmentReader.Open(a, computeUncompressedBytes: true))
+            Assert.Equal(Columnar.PageFormat.MaxChunks, reader.Info.WidestPageChunks);
+        Assert.Equal(14 + 2_048, Columnar.PageFormat.MaxChunks);
+        Assert.Throws<InvalidDataException>(() => RowsOf(a));
     }
 
     /// <summary>Where a file's block index begins: a count, then twenty bytes a block (its offset, its first timestamp, its first row's ordinal).</summary>
@@ -885,6 +961,16 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
     /// The two files hold the same rows in the same order, with every field and payload; their
     /// headers say the same of them; and their counts summaries are the same bytes.
     /// </summary>
+    /// <summary>The rows of <paramref name="path"/>, after seeing that each sorts after the one before it by time and then by id.</summary>
+    private static List<Stored> AssertInOrder(string path)
+    {
+        var rows = RowsOf(path);
+        for (int i = 1; i < rows.Count; i++)
+            Assert.True(rows[i - 1].Ts < rows[i].Ts || (rows[i - 1].Ts == rows[i].Ts && rows[i - 1].Id < rows[i].Id),
+                        $"row {i} ({rows[i].Ts}, {rows[i].Id}) comes after ({rows[i - 1].Ts}, {rows[i - 1].Id})");
+        return rows;
+    }
+
     private static void AssertSameRows(Merged built, Merged moved)
     {
         var want = RowsOf(built.Path);

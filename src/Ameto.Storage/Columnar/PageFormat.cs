@@ -61,6 +61,14 @@ internal static class PageFormat
     /// <summary>Where a page's header has its chunk count, a u16.</summary>
     public const int  ChunkCountOffset = 6;
 
+    /// <summary>
+    /// The most chunks a page a writer makes lists: one of each kind, and of
+    /// <see cref="ChunkKind.Property"/> a column at the most each (<see cref="PageBuilder.MaxColumns"/>).
+    /// A count read ahead of the page's checksum is held to this, so that a torn one is not taken
+    /// for a page wider than pages are.
+    /// </summary>
+    public const int  MaxChunks = (int)ChunkKind.Property - 1 + PageBuilder.MaxColumns;
+
     /// <summary>The most rows a page may say it has; a writer cuts far earlier.</summary>
     public const int MaxRows = 1 << 20;
 

@@ -374,8 +374,11 @@ public sealed partial class SegmentReader : ISegmentReader
                 ValidateBlockFrame(filePath, blockOffset, u, c);
                 uncompressedBytes += (uint)u;
                 if (u > largestStaged) largestStaged = u;
-                // In the frame's first bytes, which the check above found inside the file.
-                int chunks = (ushort)ReadInt16At(blockOffset + 8 + PageFormat.ChunkCountOffset);
+                // In the frame's first bytes, which the check above found inside the file — and
+                // read ahead of the page's checksum, which only reading the page verifies: a
+                // torn count is held to what a page may have, or the file would be priced out
+                // of every merge, and it is a merge that would find it damaged.
+                int chunks = Math.Min((int)(ushort)ReadInt16At(blockOffset + 8 + PageFormat.ChunkCountOffset), PageFormat.MaxChunks);
                 if (chunks > widestChunks) widestChunks = chunks;
             }
         }
@@ -978,7 +981,8 @@ public sealed partial class SegmentReader : ISegmentReader
     /// <para>This is what lets compaction read a segment as a STREAM: <see cref="ReadAllRaw"/>
     /// materialises every event of the file (plus a <c>byte[]</c> per properties payload) before
     /// the caller sees the first one, so a merge's peak was ~3× its batch and the batch had to be
-    /// capped at 32 MB. One block at a time is ~64 KB, whatever the segment's size.</para>
+    /// capped at 32 MB. One block at a time is a page — half a megabyte of rows as a rule, and as
+    /// much as its largest row where one is larger — whatever the segment's size.</para>
     /// </summary>
     /// <summary>
     /// Test seam for the grow path's rent. The rent-before-return ordering below is a real

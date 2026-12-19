@@ -110,18 +110,20 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
 
         // Written by a flush.
-        var a = await FlushAsync(old, 1_500, TimeSpan.TicksPerSecond);
-        var b = await FlushAsync(old + 2_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond, wide: true);
+        var a = await FlushAsync(old, 1_500, TimeSpan.TicksPerSecond, wide: true);
+        var b = await FlushAsync(old + 2_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond);
         AssertSaysWhatItsFileDoes(a);
         AssertSaysWhatItsFileDoes(b);
-        Assert.True(b.WidestPageChunks > a.WidestPageChunks,
-                    $"the file of rows with more properties has pages of {b.WidestPageChunks} chunks, the other's have {a.WidestPageChunks}");
+        Assert.True(a.WidestPageChunks > b.WidestPageChunks,
+                    $"the file of rows with more properties has pages of {a.WidestPageChunks} chunks, the other's have {b.WidestPageChunks}");
 
-        // Written by a merge: the largest and the widest of what went in.
+        // Written by a merge: the widest of what went in, which is not the page written last —
+        // the rows with more properties are the earlier ones.
         Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         var merged = Assert.Single(_engine.ListSegments());
         AssertSaysWhatItsFileDoes(merged);
-        Assert.Equal(b.WidestPageChunks, merged.WidestPageChunks);
+        Assert.Equal(a.WidestPageChunks, merged.WidestPageChunks);
+        Assert.True(ChunksOfLastPage(merged) < merged.WidestPageChunks);
 
         // Taken from a peer.
         string peerPath = Path.Combine(_dir, "segments", "7-1.seg");
@@ -146,6 +148,21 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
             var was = s.NodeId.Value == 7 ? peer : merged;
             Assert.Equal(was.LargestPageStagedBytes, s.LargestPageStagedBytes);
             Assert.Equal(was.WidestPageChunks, s.WidestPageChunks);
+        }
+    }
+
+    private static int ChunksOfLastPage(SegmentInfo entry)
+    {
+        using var reader = SegmentReader.Open(entry.FilePath);
+        byte[] block = [];
+        try
+        {
+            int length = reader.ReadBlockInto(reader.BlockCount - 1, ref block);
+            return Columnar.PageFormat.ChunkCountOf(block.AsSpan(0, length));
+        }
+        finally
+        {
+            if (block.Length > 0) ArrayPool<byte>.Shared.Return(block);
         }
     }
 
@@ -239,6 +256,53 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         Assert.Empty(_engine._mergeDeferStrikes);
     }
 
+    /// <summary>
+    /// The same bound where the engine falls back to a run inside one SIZE TIER. Small files and
+    /// large ones by turns, all lying over one another: no two neighbours in time may share a
+    /// run, so the only run is the four small files — and on a node where a merge may hold two
+    /// of them, it is two.
+    /// </summary>
+    [Fact]
+    public async Task ARunInsideASizeTierIsBoundedByWhatAMergeMayHoldToo()
+    {
+        const int Small = 300, Large = 3_000, Pairs = 4;
+        const long Span = 3_000 * TimeSpan.TicksPerSecond;
+        long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
+        var small = new List<SegmentInfo>();
+        for (int k = 0; k < 2 * Pairs; k++)
+        {
+            int  rows = (k & 1) == 0 ? Small : Large;
+            var  file = await FlushAsync(old + k * TimeSpan.TicksPerSecond, rows, Span / rows);
+            if ((k & 1) == 0) small.Add(file);
+        }
+
+        long price  = _engine.ListSegments().Max(StorageEngine.MergeSourceBytes);
+        long budget = 2 * price + price / 2;
+        _engine._mergeSourcesBudgetBytes = budget;
+
+        // Without the bound: the four small files, which are not neighbours in time.
+        Assert.Equal(small.Select(static s => s.FilePath), _engine.SelectMergeBatch(long.MaxValue, null)!.Select(static s => s.FilePath));
+        // With it: the first two of them.
+        Assert.Equal(small.Take(2).Select(static s => s.FilePath), _engine.SelectMergeBatch(budget, null)!.Select(static s => s.FilePath));
+
+        int merges = 0;
+        while (_engine.SelectMergeBatch(budget, null) is { } run)
+        {
+            Assert.True(StorageEngine.MergeRunSourceBytes(run) <= budget,
+                        $"a run of {run.Count} would hold {StorageEngine.MergeRunSourceBytes(run)} B, and a merge may hold {budget}");
+            Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+            Assert.True(++merges < 20, "the bucket is merged without end");
+        }
+        Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+
+        var left = _engine.ListSegments();
+        _out.WriteLine($"{2 * Pairs} files -> {left.Count} in {merges} merges");
+        Assert.True(merges >= 2 && left.Count < 2 * Pairs);
+        Assert.Equal(Pairs * (Small + Large), RowsOnceEach(left));
+        Assert.Empty(_engine._mergeSkip);
+        Assert.Empty(_engine._mergeDeferStrikes);
+    }
+
     // ── Files that cannot be merged ────────────────────────────────────────
 
     /// <summary>
@@ -255,8 +319,8 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         long first  = MergeBucketGrid.SealedBucketStart(LogLevel.Information, bucketsSpanned: 2);
         long second = first + width;
 
-        var a = await FlushAsync(first, 1_500, 2 * TimeSpan.TicksPerSecond);
-        var b = await FlushAsync(first + TimeSpan.TicksPerSecond, 1_500, 2 * TimeSpan.TicksPerSecond);
+        var a = await FlushAsync(first + 10 * TimeSpan.TicksPerSecond, 1_500, 2 * TimeSpan.TicksPerSecond);
+        var b = await FlushAsync(first + 11 * TimeSpan.TicksPerSecond, 1_500, 2 * TimeSpan.TicksPerSecond);
         for (int f = 0; f < 3; f++)
             await FlushAsync(second + f * 3_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond);
 
@@ -281,18 +345,31 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         for (int pass = 0; pass < 5; pass++)   // more than the passes after which a bucket that keeps being deferred is skipped
             Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         Assert.Single(Warnings());
-        Assert.Equal([SegmentKey.Of(a)], _engine._mergeUnfitWarned);
+        Assert.Equal(2, _engine._mergeUnfitWarned.Count);
+        Assert.Contains(SegmentKey.Of(a), _engine._mergeUnfitWarned);
+        Assert.Contains(SegmentKey.Of(b), _engine._mergeUnfitWarned);
         Assert.Empty(_engine._mergeSkip);
         Assert.Empty(_engine._mergeDeferStrikes);
         Assert.Equal(3, _engine.ListSegments().Count);
 
-        // Room for the two: they are merged, and the file that was reported is forgotten with them.
-        _engine._mergeSourcesBudgetBytes = 2 * price;
+        // Two more files come late, over both: one beginning before them, one between the two.
+        // The first is the first of a pair now, with a file that has been named; the second is
+        // the second of a pair with the one named file and the first of a pair with the other.
+        // A file that stays is named once, though the file beside it be a new one each time.
+        await FlushAsync(first, 1_500, 2 * TimeSpan.TicksPerSecond);
+        await FlushAsync(first + 10 * TimeSpan.TicksPerSecond + TimeSpan.TicksPerSecond / 2, 1_500, 2 * TimeSpan.TicksPerSecond);
+        Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+        Assert.Single(Warnings());
+        Assert.Equal(5, _engine.ListSegments().Count);
+
+        // Room for the four: they are merged, and the files that were named are forgotten with
+        // them.
+        _engine._mergeSourcesBudgetBytes = 4 * price + price / 2;
         Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         var left = _engine.ListSegments();
         Assert.Equal(2, left.Count);
-        Assert.Equal(7_500, RowsOnceEach(left));
+        Assert.Equal(10_500, RowsOnceEach(left));
         Assert.Empty(_engine._mergeUnfitWarned);
         Assert.Single(Warnings());
     }
@@ -315,14 +392,86 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
             Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
 
         var said = Warnings();
-        Assert.NotEmpty(said);
+        Assert.Equal(3, said.Count);
         Assert.All(said, static line => Assert.Contains("is left as it is", line));
-        Assert.Equal(_engine._mergeUnfitWarned.Count, said.Count);
-        foreach (var key in _engine._mergeUnfitWarned)
-            Assert.Single(said, line => line.Contains(Path.GetFileName(files.Single(f => SegmentKey.Of(f) == key).FilePath)));
+        foreach (var file in files)
+            Assert.Single(said, line => line.Contains(Path.GetFileName(file.FilePath)));
+        Assert.Equal(3, _engine._mergeUnfitWarned.Count);
         Assert.Equal(3, _engine.ListSegments().Count);
         Assert.Empty(_engine._mergeSkip);
         Assert.Empty(_engine._mergeDeferStrikes);
+    }
+
+    /// <summary>
+    /// Such a file is not in the way of the files around it. Two ordinary files with one between
+    /// them in time that a merge could not hold: the two are merged as if it were not there, as
+    /// they are around a file that is already as large as files get, and it is said once that
+    /// the one stays.
+    /// </summary>
+    [Fact]
+    public async Task AFileAMergeCouldNotHoldAloneIsNotInTheWayOfTheFilesAroundIt()
+    {
+        long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
+        var x     = await FlushAsync(old, 1_500, TimeSpan.TicksPerSecond);
+        var heavy = await FlushAsync(old + 3_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond, wide: true);
+        var y     = await FlushAsync(old + 6_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond);
+
+        // What a merge may hold being exactly such a file, the three are a run: they follow one
+        // another, and it is held alone.
+        Assert.Equal(3, _engine.SelectMergeBatch(StorageEngine.MergeSourceBytes(heavy), null)!.Count);
+
+        // Wider pages are dearer, and a merge here may hold just less than one such file.
+        long budget = StorageEngine.MergeSourceBytes(heavy) - 1;
+        Assert.True(StorageEngine.MergeSourceBytes(x) <= budget && StorageEngine.MergeSourceBytes(y) <= budget);
+        _engine._mergeSourcesBudgetBytes = budget;
+
+        Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+        Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+
+        var left = _engine.ListSegments();
+        Assert.Equal(2, left.Count);
+        Assert.Contains(left, s => s.FilePath == heavy.FilePath);
+        var merged = left.Single(s => s.FilePath != heavy.FilePath);
+        Assert.Equal(3_000u, merged.EventCount);
+        Assert.Equal(x.MinTimestampTicks, merged.MinTimestampTicks);
+        Assert.Equal(y.MaxTimestampTicks, merged.MaxTimestampTicks);
+        Assert.Equal(4_500, RowsOnceEach(left));
+
+        string said = Assert.Single(Warnings());
+        Assert.Contains("is left as it is", said);
+        Assert.Contains(Path.GetFileName(heavy.FilePath), said);
+        Assert.Equal([SegmentKey.Of(heavy)], _engine._mergeUnfitWarned);
+    }
+
+    /// <summary>
+    /// A catalog entry may be there ahead of the walk of its file's pages: an import that finds
+    /// its file already in place registers what it read without one, and walks the file
+    /// afterwards. Such an entry says nothing of its pages, and is not planned until it does —
+    /// what a merge would hold of the file is not known. The files around it are.
+    /// </summary>
+    [Fact]
+    public async Task AnEntryRegisteredAheadOfItsWalkIsNotPlannedUntilItSaysWhatItsPagesAre()
+    {
+        long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
+        var files = new List<SegmentInfo>();
+        for (int f = 0; f < 3; f++)
+            files.Add(await FlushAsync(old + f * 3_000 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond));
+        Assert.Equal(files.Select(static s => s.FilePath), _engine.SelectMergeBatch(long.MaxValue, null)!.Select(static s => s.FilePath));
+
+        // The middle one, as an import leaves it: everything but what the walk learns.
+        var walked = files[1];
+        var bare   = new SegmentInfo
+        {
+            Id = walked.Id, NodeId = walked.NodeId, FilePath = walked.FilePath, EventCount = walked.EventCount, MinLevel = walked.MinLevel,
+            MinTimestampTicks = walked.MinTimestampTicks, MaxTimestampTicks = walked.MaxTimestampTicks,
+            CompressedBytes = walked.CompressedBytes, UncompressedBytes = walked.CompressedBytes,
+        };
+        Assert.True(_engine._segments.TryUpdate(SegmentKey.Of(walked), bare, walked));
+        Assert.Equal([files[0].FilePath, files[2].FilePath], _engine.SelectMergeBatch(long.MaxValue, null)!.Select(static s => s.FilePath));
+
+        // The walk done, the entry is the file's own again, and planned.
+        Assert.True(_engine._segments.TryUpdate(SegmentKey.Of(walked), walked, bare));
+        Assert.Equal(files.Select(static s => s.FilePath), _engine.SelectMergeBatch(long.MaxValue, null)!.Select(static s => s.FilePath));
     }
 
     // ── Fixture ────────────────────────────────────────────────────────────

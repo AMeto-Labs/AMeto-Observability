@@ -319,12 +319,35 @@ public sealed class MergeRunPlannerTests
         Assert.Null(StorageEngine.SelectMergeRun(pair, StorageEngine.MergeSealedMinSources, Target, Maximal, One - 1, unfit));
         Assert.Equal([0UL, 0UL], unfit.Select(s => s.Id.Value));
 
-        // A heavy file between light ones: the light ones before it are a run, and it is reported
-        // with the one it could not join; a run of three does not report the file it stopped at.
+        // Three that lie over one another where two may be held: the first two are a run, and
+        // nothing is reported of the third — it fits, only not with these two.
+        List<SegmentInfo> three = [Lying(0, 0, 100), Lying(1, 10, 100), Lying(2, 20, 100)];
+        unfit.Clear();
+        Assert.Equal([0, 1], Ids(StorageEngine.SelectMergeRun(three, StorageEngine.MergeSealedMinSources, Target, Maximal, 2 * One, unfit)));
+        Assert.Empty(unfit);
+    }
+
+    /// <summary>
+    /// A file a merge could not hold even by itself is reported BY ITSELF, whatever stands
+    /// before it: not as a pair with the file before it, which it does not lie over and which
+    /// has no part in it. After a run of two as after a run of one; the run of two is merged.
+    /// </summary>
+    [Fact]
+    public void AFileTooHeavyByItselfIsReportedByItself_NotWithTheFileBeforeIt()
+    {
+        var unfit = new List<SegmentInfo>();
+
+        // One ordinary file, then the heavy one an hour later.
+        List<SegmentInfo> apart = [Lying(0, 0, 10), Lying(1, 60, 120, pageBytes: 4 * Page)];
+        Assert.True(StorageEngine.MergeSourceBytes(apart[1]) > 2 * One);
+        Assert.Null(StorageEngine.SelectMergeRun(apart, StorageEngine.MergeSealedMinSources, Target, Maximal, 2 * One, unfit));
+        Assert.Equal([1UL, 1UL], unfit.Select(s => s.Id.Value));
+
+        // Two ordinary files that lie over one another, the heavy one over both, another after.
         List<SegmentInfo> mixed = [Lying(0, 0, 100), Lying(1, 10, 100), Lying(2, 20, 100, pageBytes: 4 * Page), Lying(3, 30, 100)];
         unfit.Clear();
         Assert.Equal([0, 1], Ids(StorageEngine.SelectMergeRun(mixed, StorageEngine.MergeSealedMinSources, Target, Maximal, 2 * One, unfit)));
-        Assert.Empty(unfit);
+        Assert.Equal([2UL, 2UL], unfit.Select(s => s.Id.Value));
     }
 
     /// <summary>

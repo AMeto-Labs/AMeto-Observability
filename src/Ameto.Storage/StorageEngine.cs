@@ -575,8 +575,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// its widest, and the 64 KB of buffers a page reader starts with. The worst and not the usual
     /// because a file says how large its largest page is and not what is in it: a page of ordinary
     /// rows with one long text column is unpacked the way one large value is. A file that does not
-    /// say (<see cref="SegmentInfo.LargestPageStagedBytes"/> zero) is priced as a full page of
-    /// the usual size; every way a file enters the catalog has it say.</para>
+    /// say (<see cref="SegmentInfo.LargestPageStagedBytes"/> zero) is priced here as a full page
+    /// of the usual size, and the engine does not plan it until it says
+    /// (<see cref="SelectMergeBatch"/>): every way a file enters the catalog has it say, but for
+    /// an import that finds its file already in place and registers it ahead of the walk.</para>
     /// </summary>
     internal static long MergeSourceBytes(SegmentInfo source) =>
         MergeSourceBaseBytes
@@ -714,10 +716,11 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     private const int MergeDeferEscalationPasses = 3;
 
     /// <summary>
-    /// Files the planner found it cannot merge with the file beside them, as pairs: what a pass's
-    /// selection reports (<see cref="SelectMergeRun"/>), and the files a Warning has been written
-    /// of, so that each is named once in the life of the process. Both are the maintenance
-    /// thread's alone, as <see cref="_mergeDeferStrikes"/> is.
+    /// Files the planner found it cannot merge, as pairs — with the file beside them, or with
+    /// themselves, for one that does not fit alone: what a pass's selection reports
+    /// (<see cref="SelectMergeBatch"/>, <see cref="SelectMergeRun"/>), and the files a Warning has
+    /// named, so that each is named once in the life of the process. Both are touched only
+    /// under the merge gate, as <see cref="_mergeDeferStrikes"/> is.
     /// </summary>
     private readonly List<SegmentInfo>   _mergeUnfit       = new();
     internal readonly HashSet<SegmentKey> _mergeUnfitWarned = new();   // internal for its test, as _mergeSkip is
@@ -773,7 +776,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     // served, never expired and never compacted — disk held for the life of the install, with
     // nothing logged. LoadSegmentCatalog re-ran the same collision on every restart in
     // directory-enumeration order, so which of the two survived could change from boot to boot.
-    private readonly SegmentCatalog _segments = new();
+    internal readonly SegmentCatalog _segments = new();   // internal for the test of an entry registered ahead of its walk, as _mergeSkip is
     /// <summary>
     /// The background catalog scan the constructor starts, and the record of how it ended — its
     /// state is what every reader goes by:

@@ -107,26 +107,31 @@ internal sealed class SegmentEventCursor : IDisposable
     /// <summary>Reads the block the cursor stands before, and stands on its first row.</summary>
     public void Open()
     {
-        long from = TsTicks;
         _blockLen = _reader.ReadBlockInto(_blockIndex, ref _block);
         _page  ??= new PageReader();
         _props ??= new PooledBytes(4096);
+        long  first;
+        ulong firstId;
         try
         {
             _page.Open(_block.AsMemory(0, _blockLen));
-            _rowCount = _page.RowCount;
-            _row      = 0;
-            TsTicks   = _page.Timestamps[0];
-            Id        = unchecked((ulong)_page.Ids[0]);
+            first   = _page.Timestamps[0];
+            firstId = unchecked((ulong)_page.Ids[0]);
         }
         catch (InvalidDataException e) { throw Damaged(e); }
 
-        // The key the cursor had until now is what placed it among the others. A row before it
-        // would have been owed already, and handed out late.
-        if (TsTicks < from)
+        // The key the cursor has until now is what placed it among the others. A row before it
+        // would have been owed already, and handed out late. Refused before the key is touched:
+        // the cursor still stands before the block, and reading it again refuses it again.
+        if (first < TsTicks)
             throw new InvalidDataException(
-                $"Block {_blockIndex} of {FilePath} has a row at {TsTicks}, before {from}, where the file's block index says the block starts");
-        _opened = true;
+                $"Block {_blockIndex} of {FilePath} has a row at {first}, before {TsTicks}, where the file's block index says the block starts");
+
+        _rowCount = _page.RowCount;
+        _row      = 0;
+        TsTicks   = first;
+        Id        = firstId;
+        _opened   = true;
     }
 
     /// <summary>

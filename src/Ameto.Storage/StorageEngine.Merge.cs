@@ -397,6 +397,21 @@ public sealed partial class StorageEngine
             // A maximal segment is done — it is the OUTPUT of this policy, not an input to it.
             if (SegmentPayloadBytes(s) >= maximal) continue;
 
+            // Nor is a file whose pages nobody has walked: what a merge would hold of it is not
+            // known. An import that finds its file already in place registers it ahead of that
+            // walk (ImportSegment), and the entry says so by a zero; it is planned once it says.
+            if (s.LargestPageStagedBytes == 0) continue;
+
+            // Nor one a merge could not hold even by itself. It is left as it is, said once, and
+            // — as with a maximal file — it is not among the candidates rather than a wall between
+            // them: the files on either side of it are merged as if it were not there.
+            if (MergeSourceBytes(s) > sourcesBudget)
+            {
+                unfit?.Add(s);
+                unfit?.Add(s);
+                continue;
+            }
+
             long width = MergeBucketTicks(policy.GetTtl(s.MinLevel));
             long start = s.MaxTimestampTicks / width * width;
 
@@ -491,8 +506,10 @@ public sealed partial class StorageEngine
     /// however many and however heavy. A run stopped so is merged BELOW the fanout: more files
     /// would not make it larger, the next one being the one it cannot hold. Two files that
     /// cannot be held together are no run at all, here, at selection, where it costs the pass
-    /// nothing; they are reported in <paramref name="unfit"/>, a pair at a time (a file that
-    /// does not fit by itself as a pair with itself), for the engine to say so once.</para>
+    /// nothing; they are reported in <paramref name="unfit"/>, a pair at a time, for the engine
+    /// to say so once. A file that does not fit even by itself is reported as a pair with
+    /// itself, whatever stood before it; the engine does not offer such a file at all
+    /// (<see cref="SelectMergeBatch"/>), so that it is not in the way of the files around it.</para>
     /// </summary>
     internal static List<SegmentInfo>? SelectMergeRun(
         List<SegmentInfo> byTime, int minSources, long target, long maximal,
@@ -537,10 +554,14 @@ public sealed partial class StorageEngine
                 if (held + own > sourcesBudget && HeldWhenItBegins(run, s) + own > sourcesBudget)
                 {
                     stopped = run.Count > 0;
-                    if (run.Count < 2 && unfit is not null)
+                    if (unfit is not null)
                     {
-                        unfit.Add(run.Count == 0 ? s : run[0]);
-                        unfit.Add(s);
+                        // Said of the file the bound is about. One a merge could not hold even by
+                        // itself, whatever the run before it is; or, of a run of one, the two that
+                        // cannot be held together — they lie over one another, or the second would
+                        // have fitted. A run of two or more that stops here is merged.
+                        if (own > sourcesBudget)      { unfit.Add(s);      unfit.Add(s); }
+                        else if (run.Count == 1)      { unfit.Add(run[0]); unfit.Add(s); }
                     }
                     break;
                 }
@@ -573,7 +594,12 @@ public sealed partial class StorageEngine
         {
             var a = _mergeUnfit[i];
             var b = _mergeUnfit[i + 1];
-            if (!_mergeUnfitWarned.Add(SegmentKey.Of(a))) continue;
+            // Neither has been named: a file that stays is so named once, though the file
+            // beside it be a new one after every merge.
+            SegmentKey ka = SegmentKey.Of(a), kb = SegmentKey.Of(b);
+            if (_mergeUnfitWarned.Contains(ka) || _mergeUnfitWarned.Contains(kb)) continue;
+            _mergeUnfitWarned.Add(ka);
+            _mergeUnfitWarned.Add(kb);
 
             const double Mb = 1024 * 1024;
             if (ReferenceEquals(a, b))
@@ -1304,8 +1330,10 @@ public sealed partial class StorageEngine
     ///
     /// <para>Nothing between the source blocks and the output block is retained: the writer
     /// pulls one event at a time, copies it into the open block and pushes it into the open
-    /// index group's sink. Peak is one decompressed block per source plus one index group —
-    /// flat in the merged segment's size, which is the whole point.</para>
+    /// index group's sink. Peak is one unpacked page of each source whose rows lie around the
+    /// row in hand, plus one index group — flat in the merged segment's size, which is the
+    /// whole point, and bounded by the planner where the sources lie over one another
+    /// (<see cref="MergeSourceBytes"/>).</para>
     ///
     /// <para>A page that needs no merging is not pulled apart at all
     /// (<see cref="SegmentWriter.CopiesReadyPages"/>): one that a merge packed before, full
