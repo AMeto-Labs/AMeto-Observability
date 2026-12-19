@@ -101,20 +101,23 @@ public sealed record PageIndexOptions
 /// filter itself. The pages of a section are the blocks of its group, in order: a section whose
 /// page count is not its group's block count describes something else and is not used.</para>
 ///
-/// <para>A BUCKET THE GROUP DOES NOT KNOW SAYS NOTHING. The buckets are the exact list of every
-/// bucket a row of the group filed a value in (the header's own always among them). A term that
+/// <para>A BUCKET THE GROUP DOES NOT KNOW SAYS NOTHING. The buckets are an exact list of the
+/// buckets a row of the group filed a value in (the header's own always among them): of every
+/// one, unless the header says the list was cut short (<see cref="MaxListed"/>). A term that
 /// no page holds proves the VALUE absent only where its bucket is in that list; a question about
 /// a bucket outside it is a question the index cannot answer, and it is not asked. That rule
 /// ("property unknown to this group") is what stands between a query
 /// and every way a filter can name a value otherwise than the walk files it — a path the group
 /// was not flattened down to, a list read through a key. The list is exact, not a filter: a
-/// bucket taken for known by mistake would turn "cannot say" into "no".</para>
+/// bucket taken for known by mistake would turn "cannot say" into "no". One left out of a list
+/// that was cut short is only unknown, which is the side this rule is safe on.</para>
 ///
 /// <para>A PROPERTY NO ROW OF THE GROUP HAS IS IN NO PAGE. Beside its buckets a section lists the
-/// name of every property a row of the group has: the keys of the events' own maps, whatever
-/// their values are and whether anything was filed under them. A value is read through one of
-/// those keys or it is not read, so an equality on a property whose key no row has holds for no
-/// row of the group — and that is the one thing said where a bucket is unknown. It is what a
+/// names of the properties its rows have: the keys of the events' own maps, whatever their
+/// values are and whether anything was filed under them. A value is read through one of those
+/// keys or it is not read, so an equality on a property whose key no row has holds for no row
+/// of the group — and that is the one thing said where a bucket is unknown. It is said only by
+/// a list that holds every name: one the header marks as cut short denies nothing. It is what a
 /// group is asked first when it has no row of the kind the filter is after: without it every
 /// page of such a group was read to find that out. Where a row does have the key and the bucket
 /// is unknown all the same, the rule above stands.</para>

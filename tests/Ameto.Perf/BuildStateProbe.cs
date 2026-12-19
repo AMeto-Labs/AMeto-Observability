@@ -299,7 +299,7 @@ public sealed class BuildStateProbe : IDisposable
     /// What a build holds, at its highest reading: the live heap over a baseline less what the
     /// shared array pools hold idle, which is what the build has IN USE, and that idle part apart.
     ///
-    /// <para>The pools are why the second figure is the one a price is held to. A buffer a build has
+    /// <para>The pools are why what is IN USE is the figure a price is held to. A buffer a build has
     /// handed back stays in the pool, and in the live heap, until the runtime trims the pool: at the
     /// next collection where memory is short, after half a minute where it is not. A buffer an
     /// earlier build left in the pool is in the baseline, and leaves it when one of this build's

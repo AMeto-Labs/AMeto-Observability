@@ -489,8 +489,9 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// (<c>tests/Ameto.Perf/BuildStateProbe</c>: what a flush has in use while it writes, apart from
     /// the buffers the array pool keeps idle). A tier of ordinary rows has 4 to 7 MB in use and one
     /// of a wide schema 15 MB, and so has one whose every row brings property names no other row
-    /// has (15 to 20 MB: the lists the page index keeps of a group's buckets and names are bounded,
-    /// <c>PageIndexFormat.MaxListed</c>). A tier with one event of 15 MB has 135 MB: a large value
+    /// has (20 MB where the tier is 256 MB: the lists the page index keeps of a group's buckets
+    /// and names are bounded, <c>PageIndexFormat.MaxListed</c>). A tier with one event of 15 MB has
+    /// 135 MB: a large value
     /// is held several times over while its page is put together and indexed, about 6.5 times for
     /// an exception and 15 to 18 times for a property. The price covers that by a factor of 1.3,
     /// and does not cover an event much above 15 MB. Of the events the default limits admit, the

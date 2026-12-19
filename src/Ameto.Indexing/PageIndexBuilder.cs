@@ -21,7 +21,7 @@ namespace Ameto.Indexing;
 /// keeps the group's buckets and the names of its properties — one hash for every distinct
 /// name, not for every row, and no more of them than <see cref="PageIndexFormat.MaxListed"/>:
 /// a group whose rows each bring names of their own has as many names as rows, and a list that
-/// is full says so in the section instead of growing with them.</para>
+/// met a name it had no room for says so in the section instead of growing with them.</para>
 ///
 /// <para>The terms are <see cref="IndexWalk"/>'s. This class
 /// only decides what a term becomes: a (bucket, value) under its folded spelling, and — for text a
@@ -36,8 +36,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     // The page being filled.
     private Set64 _terms, _trigrams, _grams;
-    private Set64 _buckets;                    // of the whole group: every bucket a value was filed in
-    private Set64 _names;                      // of the whole group: every key of an event's own map
+    private Set64 _buckets;                    // of the whole group: the buckets values were filed in, as many as a list holds
+    private Set64 _names;                      // of the whole group: the keys of the events' own maps, likewise
     private bool  _bucketsCut, _namesCut;      // a list met an entry it had no room for: PageIndexFormat.MaxListed
     private ulong _topBucket;                  // the key the walk is under, hashed,
     private int   _topLength = -1;             // and its length: see TopLevelKey
@@ -638,7 +638,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             }
             if (Count >= limit) return false;
             slots[i] = hash;
-            if (++_count * 2 > mask) Grow();
+            // Not for the entry that fills the set to its limit: nothing would be put into the room.
+            if (++_count * 2 > mask && Count < limit) Grow();
             return true;
         }
 

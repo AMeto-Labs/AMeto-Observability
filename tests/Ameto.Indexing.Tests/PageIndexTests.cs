@@ -747,6 +747,8 @@ public sealed class PageIndexTests
             Assert.True(PageIndexSection.TryOpen(section, 2, out var taken));
             Assert.False(taken.ListsEveryBucket);
             Assert.False(taken.ListsEveryName);
+            Assert.Equal(PageIndexFormat.MaxListed, taken.Buckets);
+            Assert.Equal(PageIndexFormat.MaxListed, taken.Names);
             // Tenant came first and is listed; a property of the cut group's that is not listed is not denied.
             Assert.Equal([0], Pages(section, 2, equal: [("Tenant", "acme")], through: [["Tenant"]]));
             Assert.Equal([0, 1], Pages(section, 2, equal: [("Nobody", "x")], through: [["Nobody"]]));
@@ -767,6 +769,22 @@ public sealed class PageIndexTests
             // Tenant's bucket is not listed, so its value is not asked of the pages; its name is, so the group is read.
             Assert.Equal([0, 1], Pages(section, 2, equal: [("Tenant", "acme")], through: [["Tenant"]]));
             Assert.Equal([], Pages(section, 2, equal: [("Nobody", "x")], through: [["Nobody"]]));
+        }
+
+        // And two whole lists of properties: the second group's sixteen find room for eight. The
+        // list was cut short here, by a page that was taken, and by no group it came from; it
+        // says so, and not one of the sixteen is denied, listed or left out.
+        byte[] more = Build([RowsOfTheirOwnProperties(PageIndexFormat.MaxListed, 16)]);
+        using (var builder = new PageIndexBuilder())
+        {
+            builder.AddPage(whole, 1, 0);
+            builder.AddPage(more, 1, 0);
+            byte[] section = builder.Serialise();
+            Assert.True(PageIndexSection.TryOpen(section, 2, out var taken));
+            Assert.False(taken.ListsEveryName);
+            Assert.Equal(PageIndexFormat.MaxListed, taken.Names);
+            for (int p = PageIndexFormat.MaxListed; p < PageIndexFormat.MaxListed + 16; p++)
+                Assert.Equal([0, 1], Pages(section, 2, equal: [("P" + p, "v" + p)], through: [["P" + p]]));
         }
     }
 
