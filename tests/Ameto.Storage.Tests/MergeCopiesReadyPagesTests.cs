@@ -701,7 +701,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
     {
         var rows = Run(0, 250);                       // pages of 100, 100 and 50
         using var cursor = new SegmentEventCursor(
-            SegmentReader.Open(Write("a.seg", rows)), new Dictionary<string, string>(Utf8StringComparer.Instance));
+            SegmentReader.Open(Write("a.seg", rows)), new Utf8StringTable());
 
         Assert.True(cursor.Start());
         int[] pages = [100, 100, 50];
@@ -781,7 +781,7 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
 
         // Refused, the block is not read: the cursor still stands before it, and asked again it
         // refuses again — it has not taken the row's time for the time it waited under.
-        using (var cursor = new SegmentEventCursor(SegmentReader.Open(a), new Dictionary<string, string>(Utf8StringComparer.Instance)))
+        using (var cursor = new SegmentEventCursor(SegmentReader.Open(a), new Utf8StringTable()))
         {
             for (int i = 0; i < block * PageRows; i++) Assert.True(cursor.MoveNext());
             Assert.Throws<InvalidDataException>(() => cursor.MoveNext());

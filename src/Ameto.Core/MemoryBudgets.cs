@@ -148,12 +148,16 @@ public readonly struct MemoryBudgets
     //   * builds  0.30 -> 0.25 (115 -> 96 MB on the stand). A peak of peaks: the budget is what
     //     ALL concurrent flushes may hold AT ONCE, and StorageEngine derives its flush WIDTH
     //     from it, so a smaller share costs a simultaneous flush rather than a smaller flush.
-    //     Which is also the hard floor under this share, and it is closer than it looks: the
-    //     stand's 16 MB tier costs 43.75 MB of index-build state, so anything below 0.228 of a
-    //     384 MB heap limit takes that host from two concurrent builds to ONE and halves its
-    //     flush throughput. 0.25 keeps two with ~10 % to spare (a third would need 0.342), and
+    //     Which is also the hard floor under this share. The dearer build on the stand is a
+    //     merge, priced at 20 MB and a group's worth, and a group there is a quarter of this
+    //     share (StorageEngine.MergeBuildBytes: 44 MB of 96; a flush of its 16 MB tier is 29).
+    //     Two builds at once so need 80 MB, 0.21 of a 384 MB heap limit, and anything below
+    //     takes that host from two concurrent builds to ONE and halves its flush throughput.
+    //     0.25 keeps two with 16 MB to spare (a third would need 288 MB: a group grows with
+    //     the share to its 64 MB, and a merge with it to 96), and
     //     StorageEngineBudgetWiringTests is what fails when a later cut forgets this — as this
-    //     very re-cut did at 0.22, before that test caught it.
+    //     very re-cut did at 0.22, when the dearer build was a flush priced at 43.75 MB and
+    //     the floor was 0.228.
     //   * buffers 0.10 -> 0.05 (38 -> 19 MB). The furthest of all of them from a resting level:
     //     it bounds what is PARKED between requests and never what is live, so a body over the
     //     pool's reach is still read — just allocated and dropped. What a smaller share changes

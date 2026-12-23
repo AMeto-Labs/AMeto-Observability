@@ -10,12 +10,17 @@ namespace Ameto.Storage;
 public sealed partial class SegmentReader
 {
     /// <summary>
-    /// The most a page's frame may say it stands for: a page is cut at no more than
-    /// <see cref="SegmentWriter.MaxPageBytes"/> of staged rows, and the row that crosses the line is
-    /// at most one hot-tier chunk. Twice the chunk is a ceiling no written page reaches and no torn
-    /// word survives, as for the blocks before it.
+    /// The most a page's frame may say it stands for: <see cref="SegmentWriter.MaxRowBytes"/>. A
+    /// page of several rows is cut at no more than <see cref="SegmentWriter.MaxPageBytes"/>, and a
+    /// row larger than that is a page of its own, as large as a row may be. No written page passes
+    /// it and no torn word survives it, as for the blocks before it.
+    ///
+    /// <para>It was 20 MB — a page's worth and two hot-tier chunks, which counted a row's
+    /// properties and one more part of that size. A row has two: its message template and its
+    /// exception. With all three at their most a row is 24 MB, its page was written, and nothing
+    /// opened it again.</para>
     /// </summary>
-    private const long MaxPageStagedBytes = SegmentWriter.MaxPageBytes + 2 * HotTierSegment.ChunkPayloadBytes;
+    internal const long MaxPageStagedBytes = SegmentWriter.MaxRowBytes;
 
     private void ValidatePageFrame(string filePath, long blockOffset, int stagedBytes, int pageLength)
     {
@@ -132,7 +137,7 @@ public sealed partial class SegmentReader
     /// is not wanted costs one comparison and none of the other columns.
     /// </summary>
     private LogEvent? PageRow(
-        long blockOffset, PageSession session, int i, BlockStringDedup? dedup, long fromTicks, long toTicks)
+        long blockOffset, PageSession session, int i, Utf8StringTable? dedup, long fromTicks, long toTicks)
     {
         try
         {

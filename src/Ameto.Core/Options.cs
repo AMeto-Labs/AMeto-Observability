@@ -153,6 +153,32 @@ public sealed class IngestionOptions
     public int MaxEventPayloadBytes { get; init; } = 64 * 1024;
 
     /// <summary>
+    /// Max bytes of one event's message template as it is stored (UTF-8): the text of its
+    /// message, where the client sent no template apart from it. An event with a longer one is
+    /// refused — counted in <c>ingestRefusedTooLarge</c> of <c>/api/diagnostics</c> — while the
+    /// rest of its batch still ingests. Never more than 8 MB, whatever is configured; zero or
+    /// below is 8 MB. Default: 1 MB.
+    ///
+    /// <para>With <see cref="MaxEventPayloadBytes"/> and <see cref="MaxEventExceptionBytes"/> this
+    /// is the largest event the server admits, and every flush is given memory for one such
+    /// event: eight bytes for each of its bytes past the first megabyte
+    /// (<c>StorageEngine.LargePageBuildBytes</c>) — 8.5 MB at the defaults, 120 MB with both text
+    /// limits at their most. On a small host that decides how many flushes run at once and how
+    /// much text the tiers waiting for a flush may hold; where one flush no longer fits the
+    /// memory given to flushes, the server says so as it starts.</para>
+    /// </summary>
+    public int MaxEventMessageBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// Max bytes of one event's exception as it is stored: its type, message and stack trace, and
+    /// those of its inner exceptions. An event with a longer one is refused as one with a longer
+    /// message template is (<see cref="MaxEventMessageBytes"/>, which also says what the limit is
+    /// for). Never more than 8 MB, whatever is configured; zero or below is 8 MB. Default: 1 MB —
+    /// a stack trace of some ten thousand frames.
+    /// </summary>
+    public int MaxEventExceptionBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
     /// Max HTTP body for the OTLP ingest endpoints (<c>/v1/*</c>, <c>/otlp/v1/*</c>, gRPC), and the
     /// max INFLATED size of a gzip-compressed one — a bomb is refused on bytes already written,
     /// never after it has been inflated. Larger → 413 (gRPC: RESOURCE_EXHAUSTED).

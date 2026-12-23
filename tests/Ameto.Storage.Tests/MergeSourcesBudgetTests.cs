@@ -66,34 +66,73 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
     // ── What a merge may hold ──────────────────────────────────────────────
 
     /// <summary>
-    /// What a merge may hold of its sources is the node's: what one build permit stands for,
-    /// less the writer's part. On a host with room a permit is a flush of the default tier,
-    /// 175 MB, and the writer's part of a merge into 64 MB groups is 32. In a 512 MB container
-    /// the whole share of the builds is 96 MB and the groups are 24 MB, so the writer's part is
-    /// 12. (<c>MergeRunPlannerTests</c> hold the function to its word; this is that the engine
-    /// asks it, with its own figures.)
+    /// What a merge may hold beyond its writer's part is the node's: what one build permit stands
+    /// for, less that part. With the limits as they ship a permit is a merge's own price: 96 MB
+    /// in the default 64 MB groups on a host with room, 32 of it the writer's; 44 MB in the 24 MB
+    /// groups of a 512 MB container, 20 of it the writer's. With both text limits at their most a
+    /// flush is priced for an event of 16 MB, and so is the merge that has to read it again: on a
+    /// host with room a permit is that merge's, and in the container it is the whole share of the
+    /// builds, 96 MB, which no build is given more than. (<c>MergeRunPlannerTests</c> hold the
+    /// functions to their word; this is that the engine asks them, with its own figures.)
+    ///
+    /// <para>And a file with the largest page the limits admit can be merged wherever the share
+    /// has room for the merge that takes it: what a flush is let write, a merge can read again.</para>
     /// </summary>
     [Theory]
-    [InlineData(64 * 1024, 64 * 1024, 143)]
-    [InlineData(384, 512, 84)]
-    public async Task WhatAMergeMayHoldOfItsSourcesIsTheNodes(int heapLimitMb, int hostMb, int expectedMb)
+    [InlineData(64 * 1024, 64 * 1024, 1, 1, 64)]     // one build at a time: a merge's own 96 less its writer's 32
+    [InlineData(64 * 1024, 64 * 1024, 1, 6, 391)]    // six: 576 less five flushes of 30.5 less 32
+    [InlineData(384, 512, 1, 1, 24)]                 // a 512 MB container: 44 less 20
+    [InlineData(384, 512, 1, 2, 37)]                 // two there: 88 less a flush less 20
+    [InlineData(384, 512, 1, 8, 24)]                 // a width the share has no room for: one permit's worth
+    [InlineData(64 * 1024, 64 * 1024, 8, 1, 204)]    // limits at their most
+    [InlineData(64 * 1024, 64 * 1024, 8, 2, 299)]
+    [InlineData(384, 512, 8, 1, 76)]                 // where no build fits the share, the share less the writer's part
+    [InlineData(384, 512, 8, 2, 76)]
+    public async Task WhatAMergeMayHoldBeyondItsWriterIsTheNodes(int heapLimitMb, int hostMb, int textLimitMb, int width, int expectedMb)
     {
         const long Mb = 1L << 20;
-        var options = new ServerOptions { DataDirectory = Path.Combine(_dir, "sized") };
+        var options = new ServerOptions
+        {
+            DataDirectory = Path.Combine(_dir, "sized"),
+            HotTier       = new HotTierOptions { FlushConcurrency = width },   // not this machine's cores
+            Ingestion     = new IngestionOptions
+            {
+                MaxEventMessageBytes   = (int)(textLimitMb * Mb),
+                MaxEventExceptionBytes = (int)(textLimitMb * Mb),
+            },
+        };
         Directory.CreateDirectory(options.DataDirectory);
+        var budgets = MemoryBudgets.Derive(managedLimitBytes: heapLimitMb * Mb, physicalLimitBytes: hostMb * Mb);
         await using var engine = new StorageEngine(
             Options.Create(options),
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance,
-            MemoryBudgets.Derive(managedLimitBytes: heapLimitMb * Mb, physicalLimitBytes: hostMb * Mb),
+            budgets,
             Timeout.InfiniteTimeSpan);
 
-        Assert.Equal(expectedMb * Mb, engine._mergeSourcesBudgetBytes);
-        Assert.Equal(
-            StorageEngine.MergeSourcesBudget(
-                Math.Max(StorageEngine.FlushBuildBytes(options.HotTier.MaxSizeBytes), StorageEngine.MergeBuildBytes(engine._groupPayloadBudgetBytes)),
-                MemoryBudgets.Derive(heapLimitMb * Mb, hostMb * Mb).ManagedBuildBytes, engine._groupPayloadBudgetBytes),
-            engine._mergeSourcesBudgetBytes);
+        long group = engine._groupPayloadBudgetBytes;
+        long page  = StorageEngine.LargestPageBytes(options.Ingestion);
+        long flush = StorageEngine.FlushBuildBytes(options.HotTier.MaxSizeBytes, page);
+        long merge = Math.Min(StorageEngine.MergeBuildBytes(group, page),
+                              Math.Max(StorageEngine.MergeBuildBytes(group), budgets.ManagedBuildBytes));
+
+        Assert.Equal(expectedMb, engine._mergeSourcesBudgetBytes / Mb);
+        Assert.Equal(width, engine.FlushWidth);
+        Assert.Equal(StorageEngine.MergeSourcesBudget(Math.Max(flush, merge), flush, width, budgets.ManagedBuildBytes, group),
+                     engine._mergeSourcesBudgetBytes);
+        // What the flushes beside a merge and the merge hold together is no more than the builds were given.
+        long given = Math.Max(Math.Max(flush, merge), Math.Min(width * Math.Max(flush, merge), budgets.ManagedBuildBytes));
+        if (width * Math.Max(flush, merge) <= budgets.ManagedBuildBytes)
+            Assert.True((width - 1) * flush + StorageEngine.MergeWriterBytes(group) + engine._mergeSourcesBudgetBytes <= given);
+
+        var largest = new SegmentInfo
+        {
+            Id = new SegmentId(1), NodeId = new NodeId(0), FilePath = "largest", EventCount = 1, MinLevel = LogLevel.Information,
+            MinTimestampTicks = 0, MaxTimestampTicks = 1, CompressedBytes = 1, UncompressedBytes = 1,
+            LargestPageStagedBytes = (int)page, WidestPageChunks = Ameto.Storage.Columnar.PageFormat.MaxChunks,
+        };
+        bool room = StorageEngine.MergeBuildBytes(group, page) <= budgets.ManagedBuildBytes;
+        Assert.Equal(room, StorageEngine.MergeAloneBytes(largest) <= engine._mergeSourcesBudgetBytes);
     }
 
     // ── What a file says of its pages ──────────────────────────────────────
@@ -337,6 +376,10 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
 
         string said = Assert.Single(Warnings());
         Assert.Contains("is not merged with", said);
+        // The two lie over one another: a merge would have a page of each in hand.
+        double together = (StorageEngine.MergeSourceBytes(a) + StorageEngine.MergeSourceBytes(b)) / (1024.0 * 1024);
+        Assert.Contains($"A merge would hold {together:F0} MB for the two", said);
+        Assert.NotEqual($"{together:F0}", $"{together / 2:F0}");   // or the figure of one file would read the same
         Assert.Contains(Path.GetFileName(a.FilePath), said);
         Assert.Contains(Path.GetFileName(b.FilePath), said);
         _out.WriteLine(said);
@@ -444,6 +487,47 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// Nor is a file whose pages a merge could have in hand, and not with what its WRITER holds more
+    /// for a page that large (<c>StorageEngine.MergeAloneBytes</c>): one event of 2 MB, a page of
+    /// its own, after one ordinary file and before two. It is not among the candidates either:
+    /// the three are one run and ONE pass merges them. Were it a candidate, the run that begins
+    /// before it would stop at it, a run of one; the pass would merge the two after it, and the
+    /// first would wait for a later pass to step over the file between.
+    /// </summary>
+    [Fact]
+    public async Task AFileAMergeCouldReadAndNotWriteIsNotInTheWayEither()
+    {
+        long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
+        var x     = await FlushAsync(old, 1_500, TimeSpan.TicksPerSecond);
+        var large = await FlushLargeAsync(old + 2_000 * TimeSpan.TicksPerSecond, 2 << 20);
+        var y     = await FlushAsync(old + 2_500 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond);
+        var z     = await FlushAsync(old + 4_500 * TimeSpan.TicksPerSecond, 1_500, TimeSpan.TicksPerSecond);
+
+        Assert.True(large.LargestPageStagedBytes > 2 << 20, $"the file's largest page is {large.LargestPageStagedBytes} B: not the event of 2 MB");
+        long budget = StorageEngine.MergeAloneBytes(large) - 1;
+        Assert.True(StorageEngine.MergeSourceBytes(large) <= budget, "the file is too heavy to read: the test is of one too heavy to write");
+        Assert.True(new[] { x, y, z }.All(f => StorageEngine.MergeSourceBytes(f) <= budget));
+        _engine._mergeSourcesBudgetBytes = budget;
+
+        // One pass, and the three are one file.
+        Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+        var left = _engine.ListSegments();
+        Assert.Equal(2, left.Count);
+        Assert.Contains(left, s => s.FilePath == large.FilePath);
+        var merged = left.Single(s => s.FilePath != large.FilePath);
+        Assert.Equal(4_500u, merged.EventCount);
+        Assert.Equal(x.MinTimestampTicks, merged.MinTimestampTicks);
+        Assert.Equal(z.MaxTimestampTicks, merged.MaxTimestampTicks);
+        Assert.Equal(4_501, RowsOnceEach(left));
+        Assert.False(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+
+        string said = Assert.Single(Warnings());
+        Assert.Contains("is left as it is", said);
+        Assert.Contains(Path.GetFileName(large.FilePath), said);
+        Assert.Equal([SegmentKey.Of(large)], _engine._mergeUnfitWarned);
+    }
+
+    /// <summary>
     /// A catalog entry may be there ahead of the walk of its file's pages: an import that finds
     /// its file already in place registers what it read without one, and walks the file
     /// afterwards. Such an entry says nothing of its pages, and is not planned until it does —
@@ -490,6 +574,26 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
                 MessageTemplatePoolIndex = tmpl,
                 ServiceNamePoolIndex     = svc,
             }, Props(_n++, wide)));
+        await _engine.FlushHotTierAsync();
+        return _engine.ListSegments().Single(s => !had.Contains(s.FilePath));
+    }
+
+    /// <summary>A file of one event whose one property is <paramref name="bytes"/> long: a page of its own, that large.</summary>
+    private async Task<SegmentInfo> FlushLargeAsync(long ticks, int bytes)
+    {
+        var had = new HashSet<string>(_engine.ListSegments().Select(static s => s.FilePath));
+        var buf = new ArrayBufferWriter<byte>(bytes + 16);
+        var w   = new MessagePackWriter(buf);
+        w.WriteMapHeader(1);
+        w.Write("Blob"); w.Write(new string('b', bytes));
+        w.Flush();
+        Assert.True(_engine.TryWrite(new LogEventHeader
+        {
+            TimestampUtcTicks        = ticks,
+            Level                    = LogLevel.Information,
+            MessageTemplatePoolIndex = _engine.TemplatePool.Intern("order {OrderId} of {Customer}"),
+            ServiceNamePoolIndex     = _engine.TemplatePool.Intern("Svc.Orders"),
+        }, buf.WrittenSpan));
         await _engine.FlushHotTierAsync();
         return _engine.ListSegments().Single(s => !had.Contains(s.FilePath));
     }

@@ -196,15 +196,19 @@ Ameto:
     MaxSizeBytes: 67108864   # 64 MB
     MaxAge: "00:05:00"       # 5 minutes — TimeSpan format (hh:mm:ss)
 
-    # Concurrent cold-segment flushes (index build + compress + write). 0 = auto:
-    # the smaller of (cores / 2) and what the 640 MB index-build budget affords —
-    # at the default tier that is 3. Raise for more flush throughput at the cost of
-    # peak RAM (~175 MB per concurrent flush); lower on memory-constrained hosts.
+    # Concurrent builds of cold segments: the flushes, and the one merge (index build
+    # + compress + write). 0 = auto: the smaller of (cores / 2) and what the memory
+    # for builds affords, between 1 and 8. A build is priced at the dearer of a flush
+    # (~30 MB as the limits ship) and a merge (96 MB on a host with room, 44 MB in a
+    # 512 MB container), so the 640 MB a host with room has for builds affords 6, and
+    # the 96 MB of a 512 MB container 2. Raise for more flush throughput at the cost
+    # of peak RAM; lower on memory-constrained hosts.
     #
-    # The budget is a TARGET, not a guarantee. One flush must always be able to run,
-    # so if a single tier's index build already exceeds the budget (a large
-    # MaxSizeBytes), the engine runs above it and logs a warning at startup. The
-    # effective ceilings are printed on the "Flush budgets:" line either way.
+    # The budget is a TARGET, not a guarantee. One build must always be able to run,
+    # so if one build alone exceeds the budget — the limits on an event's size raised
+    # (Ingestion.MaxEvent*Bytes below), or a very large MaxSizeBytes — the engine runs
+    # above it and logs a warning at startup. The effective ceilings are printed on
+    # the "Flush budgets:" line either way.
     FlushConcurrency: 0
 
     # A log request is answered only once its events are in the hot tier AND its WAL, so
@@ -225,6 +229,13 @@ Ameto:
   Ingestion:
     MaxBatchBytes: 4194304        # 4 MB  — max POST /api/events body (larger → 413)
     MaxEventPayloadBytes: 65536   # 64 KB — max properties per event (larger events dropped + logged)
+    MaxEventMessageBytes: 1048576    # 1 MB — max message template per event, as stored (UTF-8)
+    MaxEventExceptionBytes: 1048576  # 1 MB — max exception per event, as stored
+    #                             # An event over either is refused (ingestRefusedTooLarge in
+    #                             # /api/diagnostics); the rest of its batch ingests. Neither is
+    #                             # ever more than 8 MB. Every flush is given memory for the largest
+    #                             # event the three limits admit together, about eight times its
+    #                             # size: raise them only for events that really are that large.
     MaxOtlpBatchBytes: 8388608    # 8 MB  — max OTLP /otlp/v1/* body (larger → 413)
     # MaxOtlpMetricPoints:        # unset (or 0 or below) = request-body share / 128 B: ~157 000 data
     #                             # points in a 512 MB container, never below 131 040 (the share is

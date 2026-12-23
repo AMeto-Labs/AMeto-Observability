@@ -222,6 +222,14 @@ internal sealed class PageBuilder : IDisposable
         _stagedBytes += 40 + properties.Length + ev.ExceptionPayload.Length + ev.MessageTemplate.Length;
     }
 
+    /// <summary>
+    /// A template or a service name of more characters is a text of its row's own: its string is
+    /// not kept to be known again by reference, here or by the writer that feeds the page — in a
+    /// merge that string is two bytes a character of a message of megabytes, and nothing else
+    /// holds it once its row is staged. Such a text is known again by its bytes, as any is.
+    /// </summary>
+    internal const int LongTextChars = 1 << 16;
+
     private static void AddText(StringColumnBuilder column, Dictionary<string, int> codes, string? text, ReadOnlySpan<byte> utf8)
     {
         if (utf8.IsEmpty)
@@ -239,7 +247,7 @@ internal sealed class PageBuilder : IDisposable
         }
 
         int code = column.Add(utf8);
-        if (code >= 0 && codes.Count < StringColumnBuilder.MaxDictionary) codes[text!] = code;
+        if (code >= 0 && text!.Length <= LongTextChars && codes.Count < StringColumnBuilder.MaxDictionary) codes[text] = code;
     }
 
     // ── Pulling one event's map apart ────────────────────────────────────────

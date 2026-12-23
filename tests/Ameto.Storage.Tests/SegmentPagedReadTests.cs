@@ -133,9 +133,12 @@ public sealed class SegmentPagedReadTests : IDisposable
             firstBlock = BlockOffsets(path)[0];
         }
 
-        // The most a frame may say its page stands for: the largest cut and twice the largest
-        // row a hot tier holds. That much still reads; one byte more is a torn frame.
-        long most = SegmentWriter.MaxPageBytes + 2 * HotTierSegment.ChunkPayloadBytes;
+        // The most a frame may say its page stands for is the most ONE ROW may be, which is a page of
+        // its own: the properties a tier's chunk holds, a template and an exception of 8 MB each, and
+        // the largest cut over that — 28 MB. That much still reads; one byte more is a torn frame.
+        // (It was 20 MB, the cut and two chunks: a row of all three parts at their most did not read back.)
+        const long most = 28L * 1024 * 1024;
+        Assert.Equal(most, SegmentWriter.MaxRowBytes);
         Patch(path, firstBlock, BitConverter.GetBytes(checked((int)most)));
         using (var atTheLimit = SegmentReader.Open(path))
             await foreach (var _ in atTheLimit.ReadEventsAsync(null, null)) { }

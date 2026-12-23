@@ -405,7 +405,7 @@ public sealed partial class StorageEngine
             // Nor one a merge could not hold even by itself. It is left as it is, said once, and
             // — as with a maximal file — it is not among the candidates rather than a wall between
             // them: the files on either side of it are merged as if it were not there.
-            if (MergeSourceBytes(s) > sourcesBudget)
+            if (MergeAloneBytes(s) > sourcesBudget)
             {
                 unfit?.Add(s);
                 unfit?.Add(s);
@@ -536,7 +536,9 @@ public sealed partial class StorageEngine
             run.Clear();
             long payload = 0, events = 0, runMin = long.MaxValue, runMax = 0;
             long held    = 0;       // what the run's sources hold, were every one of them held at once
-            bool stopped = false;   // at a file the run's sources cannot be held with
+            long most    = -1;      // what they hold at the most at one time: worked out from the first file that needs it
+            int  page    = 0;       // the largest page among them, which the writer holds more for
+            bool stopped = false;   // at a file the run cannot be held with
 
             for (int i = start; i < byTime.Count && run.Count < MergeMaxSources; i++)
             {
@@ -547,21 +549,31 @@ public sealed partial class StorageEngine
                                       payload + p > target ||
                                       events + s.EventCount > MergeMaxEvents)) break;
 
-                // Every source at once is the most a run can hold, and where that fits nothing
-                // more is asked. Where it does not, only the files still being read when this
-                // one's rows begin are held with it.
-                long own = MergeSourceBytes(s);
-                if (held + own > sourcesBudget && HeldWhenItBegins(run, s) + own > sourcesBudget)
+                // Every source at once, with what the writer holds more for the run's largest
+                // page (MergeRunBytes), is the most a run can hold, and where that fits nothing
+                // more is asked. Where it does not, the sources are counted as they are held:
+                // with a file, only the files still being read when its rows begin.
+                long own  = MergeSourceBytes(s);
+                long more = LargePageBuildBytes(Math.Max(page, s.LargestPageStagedBytes));
+                bool fits = held + own + more <= sourcesBudget;
+                if (!fits || most >= 0)
+                {
+                    if (most < 0) most = MergeRunSourceBytes(run);
+                    long together = Math.Max(most, HeldWhenItBegins(run, run.Count, s));
+                    fits = together + more <= sourcesBudget;
+                    if (fits) most = together;
+                }
+                if (!fits)
                 {
                     stopped = run.Count > 0;
                     if (unfit is not null)
                     {
-                        // Said of the file the bound is about. One a merge could not hold even by
+                        // Said of the file the bound is about. One a merge could not take even by
                         // itself, whatever the run before it is; or, of a run of one, the two that
-                        // cannot be held together — they lie over one another, or the second would
-                        // have fitted. A run of two or more that stops here is merged.
-                        if (own > sourcesBudget)      { unfit.Add(s);      unfit.Add(s); }
-                        else if (run.Count == 1)      { unfit.Add(run[0]); unfit.Add(s); }
+                        // cannot be merged together — the second would have fitted by itself. A
+                        // run of two or more that stops here is merged.
+                        if (MergeAloneBytes(s) > sourcesBudget) { unfit.Add(s);      unfit.Add(s); }
+                        else if (run.Count == 1)                { unfit.Add(run[0]); unfit.Add(s); }
                     }
                     break;
                 }
@@ -570,6 +582,7 @@ public sealed partial class StorageEngine
                 payload += p;
                 events  += s.EventCount;
                 held    += own;
+                page     = Math.Max(page, s.LargestPageStagedBytes);
                 runMin = lo; runMax = hi;
             }
 
@@ -604,19 +617,19 @@ public sealed partial class StorageEngine
             const double Mb = 1024 * 1024;
             if (ReferenceEquals(a, b))
                 _logger.LogWarning(
-                    "Merge: {File} is left as it is. A merge would hold {Need:F0} MB of it at a time (its largest page stands for " +
-                    "{Page:F1} MB of rows, its widest has {Chunks} columns), and may hold {Budget:F0} MB of its sources on this node. " +
-                    "The file is served and expires as any other; a larger memory limit lets it merge.",
-                    Path.GetFileName(a.FilePath), MergeSourceBytes(a) / Mb, a.LargestPageStagedBytes / Mb, a.WidestPageChunks,
+                    "Merge: {File} is left as it is. A merge would hold {Need:F0} MB for it at a time (its largest page stands for " +
+                    "{Page:F1} MB of rows, its widest has {Chunks} columns), and may hold {Budget:F0} MB beyond its writer's own " +
+                    "part on this node. The file is served and expires as any other; a larger memory limit lets it merge.",
+                    Path.GetFileName(a.FilePath), MergeAloneBytes(a) / Mb, a.LargestPageStagedBytes / Mb, a.WidestPageChunks,
                     _mergeSourcesBudgetBytes / Mb);
             else
                 _logger.LogWarning(
-                    "Merge: {File} is not merged with {Other}, whose rows lie over its own in time. A merge would hold " +
-                    "{Need:F0} MB of the two at once (their largest pages stand for {Page:F1} MB and {OtherPage:F1} MB of rows, " +
-                    "their widest have {Chunks} and {OtherChunks} columns), and may hold {Budget:F0} MB of its sources on this node. " +
+                    "Merge: {File} is not merged with {Other}. A merge would hold {Need:F0} MB for the two (their largest pages " +
+                    "stand for {Page:F1} MB and {OtherPage:F1} MB of rows, their widest have {Chunks} and {OtherChunks} columns), " +
+                    "and may hold {Budget:F0} MB beyond its writer's own part on this node. " +
                     "Both are served and expire as any other file; a larger memory limit lets them merge.",
                     Path.GetFileName(a.FilePath), Path.GetFileName(b.FilePath),
-                    (MergeSourceBytes(a) + MergeSourceBytes(b)) / Mb, a.LargestPageStagedBytes / Mb, b.LargestPageStagedBytes / Mb,
+                    MergeRunBytes([a, b]) / Mb, a.LargestPageStagedBytes / Mb, b.LargestPageStagedBytes / Mb,
                     a.WidestPageChunks, b.WidestPageChunks, _mergeSourcesBudgetBytes / Mb);
         }
         _mergeUnfit.Clear();
@@ -624,36 +637,60 @@ public sealed partial class StorageEngine
 
     /// <summary>
     /// What the sources of <paramref name="run"/> hold when the rows of <paramref name="next"/>
-    /// begin: the price of each whose rows have not ended by then. A file that ends at the very
-    /// tick the next begins counts: its last row may sort after the other's first.
-    /// <paramref name="run"/> is in the order of its files' first rows, and <paramref name="next"/>
-    /// begins no earlier than any of them — which is what makes the files still being read then
-    /// the only ones ever held together with it.
+    /// begin, <paramref name="next"/> with them: the price of each whose rows have not ended by
+    /// then. A file that ends at the very tick the next begins counts: its last row may sort
+    /// after the other's first. <paramref name="run"/> is in the order of its files' first rows
+    /// (its first <paramref name="count"/> are looked at), and <paramref name="next"/> begins no
+    /// earlier than any of them — which is what makes the files still being read then the only
+    /// ones ever held together with it.
     /// </summary>
-    private static long HeldWhenItBegins(List<SegmentInfo> run, SegmentInfo next)
+    private static long HeldWhenItBegins(List<SegmentInfo> run, int count, SegmentInfo next)
     {
-        long held = 0;
-        for (int k = 0; k < run.Count; k++)
+        long held = MergeSourceBytes(next);
+        for (int k = 0; k < count; k++)
             if (run[k].MaxTimestampTicks >= next.MinTimestampTicks) held += MergeSourceBytes(run[k]);
         return held;
     }
 
     /// <summary>
     /// What the sources of a merge of <paramref name="byTime"/> hold at the most at one time, by
-    /// <see cref="MergeSourceBytes"/>: the files in the order of their first rows, as the planner
-    /// has them. What <see cref="SelectMergeRun"/> keeps within its budget, said of a whole run.
+    /// <see cref="MergeSourceBytes(SegmentInfo)"/>: the files in the order of their first rows, as
+    /// the planner has them. The sources held together are the most when some file's rows begin,
+    /// so it is looked for there.
     /// </summary>
     internal static long MergeRunSourceBytes(List<SegmentInfo> byTime)
     {
         long most = 0;
-        var  run  = new List<SegmentInfo>(byTime.Count);
-        foreach (var s in byTime)
-        {
-            long held = HeldWhenItBegins(run, s) + MergeSourceBytes(s);
-            if (held > most) most = held;
-            run.Add(s);
-        }
+        for (int i = 0; i < byTime.Count; i++)
+            most = Math.Max(most, HeldWhenItBegins(byTime, i, byTime[i]));
         return most;
+    }
+
+    /// <summary>
+    /// What a merge needs beyond its writer's part to take <paramref name="source"/> at all: a
+    /// page of it in hand, and what its writer holds more for the file's largest page
+    /// (<see cref="LargePageBuildBytes"/>).
+    /// </summary>
+    internal static long MergeAloneBytes(SegmentInfo source) =>
+        MergeSourceBytes(source) + LargePageBuildBytes(source.LargestPageStagedBytes);
+
+    /// <summary>
+    /// What a merge of <paramref name="byTime"/> — the files in the order of their first rows —
+    /// holds at the most beyond its writer's part: its sources at the time they hold the most
+    /// (<see cref="MergeRunSourceBytes"/>), and what its writer holds more for the largest page
+    /// among them (<see cref="LargePageBuildBytes"/>). What <see cref="SelectMergeRun"/> keeps
+    /// within its budget, said of a whole run.
+    ///
+    /// <para>The two are added though they need not fall together: a writer has a large row in
+    /// hand from the moment its source gives it until the page it made is written, and by then
+    /// that source may be done and the next begun. So the largest page is the run's, not that
+    /// of the files being read at one time.</para>
+    /// </summary>
+    internal static long MergeRunBytes(List<SegmentInfo> byTime)
+    {
+        int page = 0;
+        foreach (var s in byTime) page = Math.Max(page, s.LargestPageStagedBytes);
+        return MergeRunSourceBytes(byTime) + LargePageBuildBytes(page);
     }
 
     /// <summary>

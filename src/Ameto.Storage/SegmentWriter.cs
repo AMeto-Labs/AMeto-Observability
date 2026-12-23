@@ -100,6 +100,22 @@ public sealed class SegmentWriter : IDisposable
     internal const int MaxPageBytes = 4 * 1024 * 1024;
 
     /// <summary>
+    /// The most ONE ROW may be staged at, and so the most a page may: a row that does not fit the
+    /// page in hand is a page of its own, whatever its size. It is what the engine's door admits
+    /// at its most — the properties a hot-tier chunk holds, and a message template and an
+    /// exception of a block of the exception arena each (<c>StorageEngine.MaxEventTextBytes</c>)
+    /// — and <see cref="MaxPageBytes"/> over that for the little else a row has: its fixed columns
+    /// and the name of its service. 28 MB.
+    ///
+    /// <para>A reader holds a page's frame to this (<c>SegmentReader.ValidatePageFrame</c>), so a
+    /// row past it must not reach a writer: a page no reader opens takes its file with it at
+    /// the next start, and every other event of the file. The door refuses such an event, and a
+    /// replay of a log an older release wrote leaves it out and says so
+    /// (<c>StorageEngine.FitsARow</c>).</para>
+    /// </summary>
+    internal const long MaxRowBytes = MaxPageBytes + HotTierSegment.ChunkPayloadBytes + 2L * HotTierSegment.ExceptionBlockBytes;
+
+    /// <summary>
     /// Staged bytes at which this writer cuts a page before it has <see cref="PageRows"/> rows.
     /// See <see cref="PageRows"/>: of the two, this is the one that bounds memory.
     /// </summary>
@@ -186,6 +202,24 @@ public sealed class SegmentWriter : IDisposable
     /// cut, and a query a section more to open.</para>
     /// </summary>
     public const long DefaultGroupPayloadBudgetBytes = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// The page index a group is sealed at, whatever payload it has: 7.5 MB of its pages' filters
+    /// (<see cref="ISegmentIndexSink.HeldBytes"/>).
+    ///
+    /// <para>A group's index is kept whole until the group is sealed, and a search reads it whole.
+    /// For ordinary rows it is a twentieth of the rows' size and a group is sealed by its payload
+    /// long before. For text in which nothing repeats — encoded bodies, lists of ids — a page's
+    /// filters are nearly the size of the page, so a 64 MB group held up to 60 MB of them, in a
+    /// buffer that grew by doubling: three times what a flush is priced at, whatever the events'
+    /// size. Sealed here, a group's filters fit the 8 MB array the pool has (the bound leaves
+    /// room for the last page's, 480 KB at the most), in the builder and in a search alike; such
+    /// a file has more groups, each with a section of its own, and the same index in all.</para>
+    /// </summary>
+    public const long DefaultGroupIndexBudgetBytes = 7L * 1024 * 1024 + 512 * 1024;
+
+    /// <summary><see cref="DefaultGroupIndexBudgetBytes"/>, or what a test sets in its place to meet the bound with small files.</summary>
+    internal long GroupIndexBudgetBytes { get; init; } = DefaultGroupIndexBudgetBytes;
 
     /// <summary>
     /// Bytes ONE row is counted as before a single byte of that row's CONTENT: what the v7 block
@@ -519,9 +553,9 @@ public sealed class SegmentWriter : IDisposable
             // A MISS IS ALWAYS POSSIBLE and costs only what the old code paid unconditionally
             // (one transcode), which is why the memo needs no fallback. Two sources of misses
             // are expected rather than pathological: a template built by interpolation is a
-            // distinct string per event, and MergingSegmentEventSource's dedup table EMPTIES
-            // itself at 65 536 entries (see MaxDedupEntries), so a merge whose vocabulary
-            // exceeds that hands out fresh instances for values it had already collapsed.
+            // distinct string per event, and a merge's table of strings EMPTIES itself when it
+            // is full and keeps no long text (Utf8StringTable), so a merge whose vocabulary
+            // exceeds it hands out fresh instances for values it had already collapsed.
             ReadOnlySpan<byte> tmplUtf8 = _tmplUtf8.Encode(ev.MessageTemplate);
             ReadOnlySpan<byte> svcUtf8  = _svcUtf8.Encode(ev.ServiceName);
             // Exact for the exception too: its bytes are copied straight through on every path.
@@ -687,8 +721,12 @@ public sealed class SegmentWriter : IDisposable
         return _sink ??= _sinkFactory();
     }
 
-    /// <summary>Is the open group finished: is its payload budget spent? Asked between two pages.</summary>
-    private bool GroupIsFull() => _groupPayloadBytes >= _groupBudget;
+    /// <summary>
+    /// Is the open group finished: is its payload budget spent, or does its index hold as much
+    /// as a group's may (<see cref="DefaultGroupIndexBudgetBytes"/>)? Asked between two pages.
+    /// </summary>
+    private bool GroupIsFull() =>
+        _groupPayloadBytes >= _groupBudget || (_sink is { } sink && sink.HeldBytes >= GroupIndexBudgetBytes);
 
     /// <summary>Serialises the open group's index sections, writes them, then closes the group.</summary>
     private void SealGroup()
@@ -857,6 +895,8 @@ public sealed class SegmentWriter : IDisposable
 
     // UTF-8 of the last distinct template / service name — see the call site in WriteEvents.
     private readonly Utf8Memo _tmplUtf8 = new();
+    /// <summary>Test seam: what the memo of a row's template holds of buffer now (<see cref="Utf8Memo"/>).</summary>
+    internal int TemplateMemoBytes => _tmplUtf8.BufferBytes;
     private readonly Utf8Memo _svcUtf8  = new();
 
     private int  _stagedCount;
@@ -936,6 +976,13 @@ public sealed class SegmentWriter : IDisposable
     /// the merge's dedup table does the same across its source files, so consecutive events
     /// overwhelmingly carry the same instance. A miss costs one transcode — what the caller paid
     /// unconditionally before, twice over, since it counted the bytes and then encoded them.</para>
+    ///
+    /// <para>A LONG text (<see cref="PageBuilder.LongTextChars"/>) is a message of megabytes, and
+    /// the memo holds no more of it than its bytes while its row is staged: it is counted before
+    /// it is encoded (room for the worst spelling is three bytes a character — 24 MB held for a
+    /// template of 8 MB for as long as the writer lived), the string itself is not remembered
+    /// (in a merge nothing else holds it once its row is passed), and its buffer goes with the
+    /// next text that is not long.</para>
     /// </summary>
     private sealed class Utf8Memo
     {
@@ -943,15 +990,23 @@ public sealed class SegmentWriter : IDisposable
         private byte[]  _bytes = [];
         private int     _length;
 
+        /// <summary>The size of the buffer held now.</summary>
+        public int BufferBytes => _bytes.Length;
+
+        /// <summary>The bytes a buffer may keep between texts: room for the longest text that is not long.</summary>
+        private static readonly int KeptBytes = Encoding.UTF8.GetMaxByteCount(PageBuilder.LongTextChars);
+
         public ReadOnlySpan<byte> Encode(string? value)
         {
             if (string.IsNullOrEmpty(value)) return default;
             if (ReferenceEquals(value, _value)) return _bytes.AsSpan(0, _length);
 
-            int max = Encoding.UTF8.GetMaxByteCount(value.Length);
-            if (_bytes.Length < max) _bytes = new byte[Math.Max(max, 256)];
+            bool  isLong = value.Length > PageBuilder.LongTextChars;
+            int   room   = isLong ? Encoding.UTF8.GetByteCount(value) : Encoding.UTF8.GetMaxByteCount(value.Length);
+            if (_bytes.Length < room || (!isLong && _bytes.Length > KeptBytes))
+                _bytes = new byte[Math.Max(room, 256)];
             _length = Encoding.UTF8.GetBytes(value.AsSpan(), _bytes);
-            _value  = value;
+            _value  = isLong ? null : value;
             return _bytes.AsSpan(0, _length);
         }
     }

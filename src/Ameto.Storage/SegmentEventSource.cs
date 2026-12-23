@@ -132,6 +132,16 @@ public interface ISegmentIndexSink : IDisposable
     void EndPage() { }
 
     /// <summary>
+    /// The bytes of index this sink holds for the open group that grow with the group's PAGES,
+    /// as of the last <see cref="EndPage"/> or page taken ready. The writer seals a group whose
+    /// sink holds as much as a group's index may (<c>SegmentWriter.GroupIndexBudgetBytes</c>),
+    /// whatever payload the group has: what a build holds for its index is then bounded by
+    /// what is written, not by what the rows are like. A sink that keeps nothing by the page
+    /// says none, hence the default.
+    /// </summary>
+    long HeldBytes => 0;
+
+    /// <summary>
     /// Writes the group's three sections to <paramref name="destination"/> at its current
     /// position — each as <c>uint32 length</c> + bytes (<see cref="WriteFramed"/>), the framing
     /// the segment reader expects — and reports where each one starts. Called once, after the

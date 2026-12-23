@@ -291,6 +291,7 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
     {
         public void Add(uint fileOrdinal, in SegmentEventRef ev) => inner.Add(fileOrdinal, in ev);
         public void EndPage() => inner.EndPage();
+        public long HeldBytes => inner.HeldBytes;
 
         public bool Accepts(ReadOnlySpan<byte> section, int pages) => inner.Accepts(section, pages);
         public void AddPage(ReadOnlySpan<byte> section, int pages, int page) => inner.AddPage(section, pages, page);

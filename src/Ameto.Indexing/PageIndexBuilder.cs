@@ -229,6 +229,14 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         if (_templatesUsed) { _templates.AsSpan().Clear();  _templatesUsed = false; }
     }
 
+    /// <summary>
+    /// The filters of the pages already ended, end to end: the one thing here that grows with the
+    /// group's pages (its two lists are bounded, <see cref="PageIndexFormat.MaxListed"/>). A page
+    /// of ordinary rows adds a twentieth of its rows' size, a page of text in which nothing
+    /// repeats nearly its size (<see cref="PageEntries"/> entries a filter, 480 KB together).
+    /// </summary>
+    public long HeldBytes => _filtersLength;
+
     /// <summary>Room for the three filters of the group's next page, which it becomes: their sizes are filed here.</summary>
     private Span<byte> NextPage(int terms, int trigrams, int grams)
     {

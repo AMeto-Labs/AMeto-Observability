@@ -27,16 +27,18 @@ namespace Ameto.Perf;
 /// <para>The figures are a process's, so nothing else may run beside a reading: the assembly
 /// runs its classes one at a time (AssemblyInfo.cs).</para>
 ///
-/// <para><b>What the prices cover, and what they do not.</b> A case marked covered asserts that the
-/// price is at least 1.1 times what the build held: the price is the worst shape's, and the
-/// probe watches that it covers the shape, not how closely. A case not marked is one the price
-/// does NOT cover today; its figure is printed and nothing is asserted. Those cases are what is
-/// to be bounded before this format is released, by a change that then marks them covered:</para>
-/// <list type="bullet">
-/// <item>a merge that unpacks pages of one large value each (2 sources of 4 MB pages: 157 MB):
-/// what its sources hold is priced, and it is the WRITER that holds the rest, several copies of
-/// the value at once.</item>
-/// </list>
+/// <para><b>What the prices cover.</b> Every case asserts that its price is at least 1.1 times
+/// what the build held: the price is the worst shape's, and the probe watches that it covers
+/// the shape, not how closely. A flush is priced for limits that admit its largest event and no
+/// more (<c>StorageEngine.LargestPageBytes</c>); a merge for the run the planner takes, by its
+/// sources and its largest page (<c>StorageEngine.MergeRunBytes</c>).</para>
+///
+/// <para>Closed since: a large value. The page index folded and cut a text whole, in scratch of
+/// eleven to twenty-two times its length, and kept a set of every gram of a page (a flush with
+/// one property of 7.5 MB: 115 MB; a merge of 2 sources of 4 MB pages: 157 MB). A text is now
+/// cut a window at a time and a page's entries are bounded (<c>PageIndexBuilder</c>), what is
+/// left is the page's own copies of the value, and a writer is priced for them
+/// (<c>StorageEngine.LargePageBuildBytes</c>): 36 MB and 67 MB.</para>
 ///
 /// <para>Closed since: a merge of many sources. It held an unpacked page of every source at
 /// once, whatever their number (64 of a wide schema: 254 MB against a price of 96). A source is
@@ -87,31 +89,71 @@ public sealed class BuildStateProbe : IDisposable
         Wide,
         /// <summary>Eight properties a row whose names no other row has.</summary>
         Unique,
-        /// <summary>A large event: one property of so many KB, and an exception of so many.</summary>
+        /// <summary>The eight properties of <see cref="Thin"/> and a MESSAGE of its own on every row — a rendered line of a plain-text log, of 160 characters or of so many KB.</summary>
+        Line,
+        /// <summary>The eight properties of <see cref="Thin"/> and a body of 330 characters of short tokens drawn at random (so that a tier is full of them by its events and by its payload at once): every term of it, every trigram and every gram is new to its page.</summary>
+        Dense,
+        /// <summary>A large event: one property of so many KB, an exception and a message template of so many, their text words that repeat.</summary>
         Fat,
+        /// <summary>The same event, its text characters drawn at random: no two grams of it alike, and little for a compressor.</summary>
+        Blob,
+        /// <summary>The same event, its property an array of numbers, no two alike.</summary>
+        Numbers,
+        /// <summary>The same event, its property a NAME of so many KB with a number under it.</summary>
+        Key,
     }
 
     // ── A flush ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// One flush of a full tier, or several at once on threads of their own. The last two rows are
-    /// the largest events the default limits admit (<c>Ingestion.MaxEventPayloadBytes</c> of
-    /// properties, and an exception the size of an OTLP request) and the worst tier measured: one
-    /// event with the properties' limit raised as far as it goes, which is why the flush price is
-    /// what it is.
+    /// One flush of a full tier, or several at once on threads of their own. THE PRICE is the
+    /// engine's for a tier of that size where the limits admit the rows' largest event and no
+    /// more (<c>StorageEngine.FlushBuildBytes</c>): for rows of the usual size that is the base
+    /// price alone, and a large event is held to the base and what a page of its size adds.
+    ///
+    /// <para>The large events are the ladder the price was set by: a property, an exception and
+    /// a message template of one to eight megabytes — as words, which repeat; as text in which
+    /// nothing repeats; as an array of numbers no two alike; as a property whose NAME is that
+    /// long — at sizes under and just over one the pool has arrays of. A tier of large events
+    /// is a few events: it is full when its one chunk of payload is.</para>
     /// </summary>
     [Theory]
-    [InlineData(Shape.Thin,    64, 4,    0,    0)]
-    [InlineData(Shape.Wide,    64, 4,    0,    0)]
-    [InlineData(Shape.Unique,  64, 1,    0,    0)]
-    [InlineData(Shape.Thin,   256, 1,    0,    0)]   // a tier four times the default
-    [InlineData(Shape.Unique, 256, 1,    0,    0)]
-    [InlineData(Shape.Fat,     64, 1,   64, 8192)]
-    [InlineData(Shape.Fat,     64, 1, 7680, 7680)]
-    public void WhatAFlushHolds(Shape shape, int tierMb, int atOnce, int propertyKb, int exceptionKb)
+    [InlineData(Shape.Thin,     64, 4,    0,    0,    0)]
+    [InlineData(Shape.Wide,     64, 4,    0,    0,    0)]
+    [InlineData(Shape.Unique,   64, 1,    0,    0,    0)]
+    [InlineData(Shape.Thin,    256, 1,    0,    0,    0)]   // a tier four times the default
+    [InlineData(Shape.Unique,  256, 1,    0,    0,    0)]
+    [InlineData(Shape.Dense,    64, 1,    0,    0,    0)]   // text in which nothing repeats, a full tier of it
+    [InlineData(Shape.Line,     64, 1,    0,    0,    0)]   // a message of its own on every row, of 160 characters
+    [InlineData(Shape.Line,     64, 1,    0,    0,    1)]   // and of a kilobyte
+    [InlineData(Shape.Blob,     64, 1,   64,    0,    0)]   // the properties' limit as it ships, of text in which nothing repeats
+    [InlineData(Shape.Blob,     64, 1,  512,    0,    0)]
+    [InlineData(Shape.Fat,      16, 1,   64, 1024, 1024)]   // the largest event the limits admit as they ship
+    [InlineData(Shape.Blob,     16, 1,   64, 1024, 1024)]
+    [InlineData(Shape.Fat,      16, 1, 1024,    0,    0)]
+    [InlineData(Shape.Blob,     16, 1, 2048,    0,    0)]
+    [InlineData(Shape.Fat,      16, 1, 4096,    0,    0)]
+    [InlineData(Shape.Blob,     16, 1, 4096,    0,    0)]
+    [InlineData(Shape.Numbers,  16, 1, 4096,    0,    0)]
+    [InlineData(Shape.Key,      16, 1, 4096,    0,    0)]
+    [InlineData(Shape.Blob,     16, 1, 4300,    0,    0)]   // just over a size the pool has arrays of
+    [InlineData(Shape.Blob,     16, 1, 7680,    0,    0)]
+    [InlineData(Shape.Numbers,  16, 1, 7680,    0,    0)]
+    [InlineData(Shape.Fat,      16, 1,   64, 4096,    0)]
+    [InlineData(Shape.Blob,     16, 1,   64, 8191,    0)]
+    [InlineData(Shape.Fat,      64, 1,   64, 8192,    0)]   // an exception of a whole block of a tier's arena
+    [InlineData(Shape.Blob,     16, 1,   64, 8192,    0)]
+    [InlineData(Shape.Fat,      16, 1,   64,    0, 1024)]
+    [InlineData(Shape.Blob,     16, 1,   64,    0, 4096)]
+    [InlineData(Shape.Fat,      16, 1,   64,    0, 8192)]
+    [InlineData(Shape.Blob,     16, 1,   64,    0, 8192)]
+    [InlineData(Shape.Fat,      64, 1, 7680, 7680,    0)]
+    [InlineData(Shape.Blob,     16, 1, 7680, 7680,    0)]
+    [InlineData(Shape.Blob,     16, 1, 7680, 8192, 8192)]   // every limit at its most
+    public void WhatAFlushHolds(Shape shape, int tierMb, int atOnce, int propertyKb, int exceptionKb, int templateKb)
     {
         long tierBytes = tierMb * 1024L * 1024;
-        var  rows      = new Rows(shape, propertyKb * 1024, exceptionKb * 1024);
+        var  rows      = RowsOf(shape, propertyKb, exceptionKb, templateKb);
         var  pool      = new StringInternPool();
 
         // The JIT, on a tier too small to leave the pool the buffers of a full one.
@@ -119,7 +161,7 @@ public sealed class BuildStateProbe : IDisposable
 
         var    r     = Flush(pool, rows, tierBytes, atOnce, int.MaxValue, "measured");
         long   held  = r.InUse / atOnce;
-        long   price = StorageEngine.FlushBuildBytes(tierBytes);
+        long   price = StorageEngine.FlushBuildBytes(tierBytes, rows.LargestPageBytes);
         _out.WriteLine(
             $"  {rows,-22} | tier {tierMb,3} MB | {atOnce} at once | {r.EventsPerTier,9:N0} events a tier | " +
             $"a flush holds {held / MB,6:F1} MB and leaves up to {r.Idle / atOnce / MB,5:F1} MB idle in the pool | " +
@@ -169,7 +211,19 @@ public sealed class BuildStateProbe : IDisposable
             foreach (var th in threads) th.Join();
             foreach (var ex in failed) if (ex is not null) throw new InvalidOperationException("a flush failed", ex);
 
-            return new FlushResult(hot[0].Count, heap.InUse, heap.Idle, heap.Unsized);
+            var result = new FlushResult(hot[0].Count, heap.InUse, heap.Idle, heap.Unsized);
+
+            // What was measured is a flush that wrote a file a reader opens, with the tier's rows in it: a
+            // tier that took no event, or a page no reader accepts, would be a price for nothing.
+            Assert.True(result.EventsPerTier > 0, $"a tier of {rows} took no event");
+            for (int t = 0; t < tiers; t++)
+            {
+                int read = 0;
+                using var source = MergingSegmentEventSource.Open([Path.Combine(sub, $"flush-{t}.seg")]);
+                while (source.TryReadNext(out _)) read++;
+                Assert.Equal(hot[t].Count, read);
+            }
+            return result;
         }
         finally
         {
@@ -184,26 +238,39 @@ public sealed class BuildStateProbe : IDisposable
     /// page of a source can be moved into the output as it is: each is unpacked and packed anew)
     /// or lie one source after another (every page is moved). A source of 40 960 or 5 120 rows is
     /// cut into pages of the default size; a source of large events is a page an event.
-    /// <paramref name="covered"/>: whether the price covers the case today (see the class).
     ///
     /// <para>WHAT IS MERGED is the run the planner takes of these sources where a merge may hold
-    /// what it may on a host with room (<see cref="SourcesBudget"/>): all of them, or as many as
-    /// can be held together (<paramref name="taken"/>, which the planner is held to). THE PRICE is
-    /// the writer's part and what that run's sources hold, each by its largest page and its
-    /// widest — never more than a build permit stands for, which is how the run was chosen.</para>
+    /// what it may on a host with room whose limits admit the rows' largest event
+    /// (<see cref="SourcesBudget"/>): all of them, or as many as can be held together
+    /// (<paramref name="taken"/>, which the planner is held to). THE PRICE is the writer's part,
+    /// what that run's sources hold, each by its largest page and its widest, and what the
+    /// writer holds more for the run's largest page — never more than a build permit stands
+    /// for, which is how the run was chosen.</para>
     /// </summary>
     [Theory]
-    [InlineData(Shape.Thin,    8, 40_960, false,    0,  8, true)]    // MergeMinSources, full pages
-    [InlineData(Shape.Thin,    8, 40_960, true,     0,  8, true)]
-    [InlineData(Shape.Thin,   64,  5_120, false,    0, 55, true)]    // as many rows from eight times the sources
-    [InlineData(Shape.Wide,    8, 40_960, false,    0,  8, true)]
-    [InlineData(Shape.Fat,     8,      4, true,  4096,  8, true)]    // pages of 4 MB, every one moved
-    [InlineData(Shape.Wide,   64,  5_120, false,    0, 21, true)]    // was 254 MB in use, all 64 held at once
-    [InlineData(Shape.Unique,  8, 40_960, false,    0,  8, true)]
-    [InlineData(Shape.Fat,     2,      4, false, 4096,  2, false)]   // the same pages, every one unpacked
-    public void WhatAMergeHolds(Shape shape, int sources, int perSource, bool disjoint, int propertyKb, int taken, bool covered)
+    [InlineData(Shape.Thin,     8, 40_960, false,    0,    0,    0,  8)]    // MergeMinSources, full pages
+    [InlineData(Shape.Thin,     8, 40_960, true,     0,    0,    0,  8)]
+    [InlineData(Shape.Thin,    64,  5_120, false,    0,    0,    0, 64)]    // as many rows from eight times the sources
+    [InlineData(Shape.Wide,     8, 40_960, false,    0,    0,    0,  8)]
+    [InlineData(Shape.Fat,      8,      4, true,  4096,    0,    0,  8)]    // pages of 4 MB, every one moved
+    [InlineData(Shape.Wide,    64,  5_120, false,    0,    0,    0, 64)]    // was 254 MB in use, all 64 held at once
+    [InlineData(Shape.Unique,   8, 40_960, false,    0,    0,    0,  8)]
+    [InlineData(Shape.Dense,    8, 40_960, false,    0,    0,    0,  8)]    // text in which nothing repeats
+    [InlineData(Shape.Line,     8, 40_960, false,    0,    0,    0,  8)]    // a message of its own on every row
+    [InlineData(Shape.Line,     8, 20_000, false,    0,    0,    1,  8)]    // of a kilobyte: the table of strings held 130 MB of them
+    [InlineData(Shape.Fat,      2,      4, false, 4096,    0,    0,  2)]    // pages of 4 MB, every one unpacked: was 157 MB
+    [InlineData(Shape.Blob,     2,      4, false, 4096,    0,    0,  2)]
+    [InlineData(Shape.Numbers,  2,      4, false, 4096,    0,    0,  2)]
+    [InlineData(Shape.Blob,     2,      4, false, 4300,    0,    0,  2)]    // just over a size the pool has arrays of
+    [InlineData(Shape.Blob,     2,      2, false, 7680,    0,    0,  2)]
+    [InlineData(Shape.Blob,     2,      2, false,   64, 7680,    0,  2)]
+    [InlineData(Shape.Fat,      2,      2, false,   64,    0, 7680,  2)]    // a message of megabytes: a string of twice its bytes for every row read
+    [InlineData(Shape.Blob,     2,      2, false,   64,    0, 7680,  2)]
+    [InlineData(Shape.Blob,     2,    130, false,  256,    0,    0,  2)]    // a whole group of text in which nothing repeats
+    public void WhatAMergeHolds(Shape shape, int sources, int perSource, bool disjoint, int propertyKb, int exceptionKb, int templateKb, int taken)
     {
-        var rows = new Rows(shape, propertyKb * 1024);
+        var  rows   = RowsOf(shape, propertyKb, exceptionKb, templateKb);
+        long budget = SourcesBudget(rows.LargestPageBytes);
         Merge(WriteSources("warm", new Rows(Shape.Thin), 2, 500, disjoint), "warm");
 
         var given = new List<SegmentInfo>(sources);
@@ -216,9 +283,8 @@ public sealed class BuildStateProbe : IDisposable
 
         // The run of a bucket that is closed, as the engine chooses it: no fan-in to wait for, and
         // the one bound that cuts these sources is what a merge may hold of them.
-        var run = StorageEngine.SelectMergeRun(given, StorageEngine.MergeSealedMinSources, long.MaxValue / 4, long.MaxValue / 8, SourcesBudget);
+        var run = StorageEngine.SelectMergeRun(given, StorageEngine.MergeSealedMinSources, long.MaxValue / 4, long.MaxValue / 8, budget);
         Assert.NotNull(run);
-        Assert.Equal(taken, run.Count);
 
         long sourceBytes = 0, largestPage = 0, events = 0;
         var  paths = new List<string>(run.Count);
@@ -233,34 +299,45 @@ public sealed class BuildStateProbe : IDisposable
         var  r       = Merge(paths, "merged");
         long writer  = StorageEngine.MergeWriterBytes(SegmentWriter.DefaultGroupPayloadBudgetBytes);
         long ofThem  = StorageEngine.MergeRunSourceBytes(run);
-        long price   = writer + ofThem;
+        long ofPage  = StorageEngine.MergeRunBytes(run) - ofThem;
+        long price   = writer + ofThem + ofPage;
         _out.WriteLine(
             $"  {rows,-22} | {taken,2} of {sources,2} sources of {perSource,6:N0} rows ({sourceBytes / MB / taken,6:F2} MB each, " +
             $"largest page {largestPage / MB,5:F2} MB) | {(disjoint ? "one after another" : "interleaved      ")} | " +
             $"{r.Groups} group(s), {r.Pages} pages ({r.Moved} moved), {r.Held,2} sources held at once | holds {r.InUse / MB,6:F1} MB " +
             $"and leaves up to {r.Idle / MB,5:F1} MB idle in the pool | " +
-            $"priced {price / MB,5:F1} MB = {writer / MB:F0} the writer + {ofThem / MB,5:F1} the sources" +
-            $"{(covered ? "" : ": NOT COVERED, to be bounded before this format is released")}{r.Unsized}");
+            $"priced {price / MB,5:F1} MB = {writer / MB:F0} the writer + {ofThem / MB,5:F1} the sources + {ofPage / MB,4:F1} the largest page, " +
+            $"of {budget / MB:F0} MB a merge may hold beyond its writer's part{r.Unsized}");
 
+        Assert.Equal(taken, run.Count);
         Assert.Equal(events, r.Events);
-        // The run was chosen to hold no more of its sources than a merge may, and a merge may hold
-        // what a build permit stands for, less the writer's part.
-        Assert.True(ofThem <= SourcesBudget, $"the run's sources are priced {ofThem / MB:F1} MB, over the {SourcesBudget / MB:F1} MB a merge may hold");
+        // The run was chosen to hold no more than a merge may beyond its writer's part, and a
+        // merge may hold what a build permit stands for, less that part.
+        Assert.True(ofThem + ofPage <= budget, $"the run is priced {(ofThem + ofPage) / MB:F1} MB, over the {budget / MB:F1} MB a merge may hold");
         Assert.Equal(disjoint ? 1 : taken, r.Held);
-        if (covered)
-            Assert.True(r.InUse * Margin <= price,
-                $"a merge of {taken} sources of {rows} held {r.InUse / MB:F1} MB, and StorageEngine prices it at " +
-                $"{price / MB:F1} MB: under {Margin}x of what it costs");
+        Assert.True(r.InUse * Margin <= price,
+            $"a merge of {taken} sources of {rows} held {r.InUse / MB:F1} MB, and StorageEngine prices it at " +
+            $"{price / MB:F1} MB: under {Margin}x of what it costs");
     }
 
     /// <summary>
-    /// What a merge may hold of its sources on a host with room, with the tier and the groups as
-    /// they ship: a build permit is a flush's 175 MB there, and the writer's part of a merge is
-    /// 32 MB of it.
+    /// What a merge may hold beyond its writer's part on a host with room and cores to spare,
+    /// with the tier and the groups as they ship, where the limits admit a page of
+    /// <paramref name="largestPageBytes"/> — as the engine's constructor has it: a build permit is
+    /// the dearer of a flush and a merge, there are as many as the share has room for (eight at
+    /// the most), and the merge has what they stand for together less the flushes beside it.
+    /// With pages of the usual size that is six permits of 96 MB less five flushes and the
+    /// writer's 32 MB.
     /// </summary>
-    private static readonly long SourcesBudget = StorageEngine.MergeSourcesBudget(
-        Math.Max(StorageEngine.FlushBuildBytes(DefaultTier), StorageEngine.MergeBuildBytes(SegmentWriter.DefaultGroupPayloadBudgetBytes)),
-        long.MaxValue, SegmentWriter.DefaultGroupPayloadBudgetBytes);
+    private static long SourcesBudget(long largestPageBytes)
+    {
+        long group = SegmentWriter.DefaultGroupPayloadBudgetBytes;
+        long share = MemoryBudgets.Derive(64L << 30).ManagedBuildBytes;
+        long flush = StorageEngine.FlushBuildBytes(DefaultTier, largestPageBytes);
+        long build = Math.Max(flush, StorageEngine.MergeBuildBytes(group, largestPageBytes));
+        int  width = (int)Math.Clamp(share / build, 1, 8);
+        return StorageEngine.MergeSourcesBudget(build, flush, width, share, group);
+    }
 
     private readonly record struct MergeResult(int Events, int Groups, int Pages, long Moved, int Held, long InUse, long Idle, string Unsized);
 
@@ -561,6 +638,8 @@ public sealed class BuildStateProbe : IDisposable
             inner.EndPage();
         }
 
+        public long HeldBytes => inner.HeldBytes;
+
         public bool Accepts(ReadOnlySpan<byte> section, int pages) => inner.Accepts(section, pages);
 
         public void AddPage(ReadOnlySpan<byte> section, int pages, int page)
@@ -580,19 +659,34 @@ public sealed class BuildStateProbe : IDisposable
         public void Dispose() => inner.Dispose();
     }
 
-    /// <summary>The rows a tier is filled with: a shape, and for <see cref="Shape.Fat"/> the bytes of its property and of its exception.</summary>
-    private readonly record struct Rows(Shape Shape, int PropertyBytes = 0, int ExceptionBytes = 0)
+    /// <summary>The rows of a case: sizes in KB, and a line of 160 characters where no size is given for it.</summary>
+    private static Rows RowsOf(Shape shape, int propertyKb, int exceptionKb, int templateKb) =>
+        new(shape, propertyKb * 1024, exceptionKb * 1024, shape == Shape.Line && templateKb == 0 ? 160 : templateKb * 1024);
+
+    /// <summary>The rows a tier is filled with: a shape, and for a large event the bytes of its property, of its exception and of its message template.</summary>
+    private readonly record struct Rows(Shape Shape, int PropertyBytes = 0, int ExceptionBytes = 0, int TemplateBytes = 0)
     {
-        public override string ToString() => Shape == Shape.Fat
-            ? $"Fat {PropertyBytes / 1024} KB + {ExceptionBytes / 1024} KB"
+        public bool Large => Shape is Shape.Fat or Shape.Blob or Shape.Numbers or Shape.Key;
+
+        /// <summary>The largest page limits admit that admit these rows and no more: a page of the usual size, for rows of the usual size.</summary>
+        public long LargestPageBytes => StorageEngine.LargestPageBytes(new IngestionOptions
+        {
+            MaxEventPayloadBytes   = Math.Max(1, PropertyBytes),
+            MaxEventMessageBytes   = Math.Max(1, TemplateBytes),
+            MaxEventExceptionBytes = Math.Max(1, ExceptionBytes),
+        });
+
+        public override string ToString() =>
+            Large               ? $"{Shape} {PropertyBytes / 1024} KB + {ExceptionBytes / 1024} KB + {TemplateBytes / 1024} KB"
+            : Shape == Shape.Line ? $"Line of {TemplateBytes} characters"
             : Shape.ToString();
     }
 
     /// <summary>
     /// A tier as the engine makes it, written until it refuses a row or <paramref name="events"/>
-    /// are in. The text of a large event is words drawn at random: the page index keeps a set of
-    /// the grams of a page's text, and text that repeats itself would cost it less than a body or
-    /// an encoded blob does.
+    /// are in. The text of a large event is words drawn at random (<see cref="Shape.Fat"/>) or
+    /// characters drawn at random (<see cref="Shape.Blob"/>): the page index keeps a set of the
+    /// grams of a page's text, and words that repeat cost it less than an encoded body does.
     /// </summary>
     private static HotTierSegment FullTier(StringInternPool pool, int seed, Rows rows, int events, long tierBytes,
                                            long firstMs = 0, long stepMs = 1)
@@ -615,6 +709,7 @@ public sealed class BuildStateProbe : IDisposable
         {
             buf.ResetWrittenCount();
             exception.ResetWrittenCount();
+            string? template = null;   // one of the event's own, where the rows have one
             var w = new MessagePackWriter(buf);
             switch (rows.Shape)
             {
@@ -637,21 +732,42 @@ public sealed class BuildStateProbe : IDisposable
                     }
                     break;
 
-                case Shape.Fat:
+                case Shape.Numbers:
                     w.WriteMapHeader(2);
                     w.Write("RequestId"); w.Write("0HN" + rng.Next().ToString("x"));
-                    w.Write("body");      w.Write(Text(text, rng, words, rows.PropertyBytes));
+                    w.Write("body");
+                    int numbers = rows.PropertyBytes / 5;   // five bytes each as they are packed
+                    w.WriteArrayHeader(numbers);
+                    for (int n = 0; n < numbers; n++) w.Write(100_000 + i * 2_000_000 + n);
+                    break;
+
+                case Shape.Key:
+                    w.WriteMapHeader(2);
+                    w.Write("RequestId"); w.Write("0HN" + rng.Next().ToString("x"));
+                    w.Write(Blob(text, rng, rows.PropertyBytes)); w.Write(i);
+                    break;
+
+                case Shape.Fat:
+                case Shape.Blob:
+                    bool blob = rows.Shape == Shape.Blob;
+                    w.WriteMapHeader(2);
+                    w.Write("RequestId"); w.Write("0HN" + rng.Next().ToString("x"));
+                    w.Write("body");      w.Write(blob ? Blob(text, rng, rows.PropertyBytes) : Text(text, rng, words, rows.PropertyBytes));
+                    if (rows.TemplateBytes > 0)
+                        template = blob ? Blob(text, rng, rows.TemplateBytes) : Text(text, rng, words, rows.TemplateBytes);
                     if (rows.ExceptionBytes == 0) break;
+                    // Words in the stack, as a stack is; the text in which nothing repeats is the message.
                     var x = new MessagePackWriter(exception);
                     x.WriteMapHeader(3);
                     x.Write("type"); x.Write("System.InvalidOperationException");
-                    x.Write("msg");  x.Write("the request could not be read");
-                    x.Write("stk");  x.Write(Text(text, rng, words, rows.ExceptionBytes));
+                    x.Write("msg");  x.Write(blob ? Blob(text, rng, rows.ExceptionBytes) : "the request could not be read");
+                    x.Write("stk");  x.Write(blob ? "   at A.B()" : Text(text, rng, words, rows.ExceptionBytes));
                     x.Flush();
                     break;
 
                 default:
-                    w.WriteMapHeader(8);
+                    w.WriteMapHeader(rows.Shape == Shape.Dense ? 9 : 8);
+                    if (rows.Shape == Shape.Dense) { w.Write("body"); w.Write(Tokens(text, rng, 330)); }
                     w.Write("orderId");          w.Write(rng.Next(0, 10_000_000));
                     w.Write("customerId");       w.Write("cust-" + rng.Next(0, 100_000));
                     w.Write("http.method");      w.Write(methods[rng.Next(methods.Length)]);
@@ -663,20 +779,23 @@ public sealed class BuildStateProbe : IDisposable
                     break;
             }
             w.Flush();
+            if (rows.Shape == Shape.Line)
+                template = "request " + seed + "/" + i + " " + Text(text, rng, words, rows.TemplateBytes - 24);
 
             var h = new LogEventHeader
             {
                 Id                       = new EventId((uint)seed, (uint)i).RawValue,
                 TimestampUtcTicks        = baseTicks + (firstMs + i * stepMs) * TimeSpan.TicksPerMillisecond,
                 Level                    = LogLevel.Information,
-                MessageTemplatePoolIndex = tmplIdx,
+                MessageTemplatePoolIndex = template is null ? tmplIdx : -1,
                 ServiceNamePoolIndex     = svcIdx,
                 TraceIdHi                = (ulong)rng.NextInt64(),
                 TraceIdLo                = (ulong)rng.NextInt64(),
                 SpanId                   = (ulong)rng.NextInt64(),
             };
             // Refused: full, where the engine swaps the tier.
-            if (!hot.TryWrite(h, buf.WrittenSpan, exception: exception.WrittenSpan)) break;
+            if (!hot.TryWrite(h, buf.WrittenSpan, template, exception.WrittenSpan,
+                              ownManagedBytes: HotTierSegment.ManagedBytesOf(template))) break;
         }
         hot.Freeze();
         return hot;
@@ -686,6 +805,28 @@ public sealed class BuildStateProbe : IDisposable
     {
         into.Clear();
         while (into.Length < length) into.Append(words[rng.Next(words.Length)]).Append(' ');
+        return into.ToString();
+    }
+
+    /// <summary>Text of <paramref name="length"/> characters drawn at random from sixty-four: an encoded body.</summary>
+    private static string Blob(System.Text.StringBuilder into, Random rng, int length)
+    {
+        const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        into.Clear();
+        while (into.Length < length) into.Append(Alphabet[rng.Next(Alphabet.Length)]);
+        return into.ToString();
+    }
+
+    /// <summary>Tokens of five characters drawn at random from sixty-four, a space between: <paramref name="length"/> characters of them.</summary>
+    private static string Tokens(System.Text.StringBuilder into, Random rng, int length)
+    {
+        const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        into.Clear();
+        while (into.Length < length)
+        {
+            for (int c = 0; c < 5; c++) into.Append(Alphabet[rng.Next(Alphabet.Length)]);
+            into.Append(' ');
+        }
         return into.ToString();
     }
 

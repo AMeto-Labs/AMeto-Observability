@@ -1037,7 +1037,8 @@ public sealed partial class StorageEngine
         // bound costs nothing the events themselves do not.
         using var recoveredHot = CreateRecoveryTier(reader.DataBytes);
         int count = 0, replayed = 0, withoutTemplate = 0;
-        var undecoded = new UndecodedExceptions();
+        var undecoded  = new UndecodedExceptions();
+        var pastLimits = new PastTheLimits();
         do
         {
             count++;
@@ -1089,6 +1090,8 @@ public sealed partial class StorageEngine
             // The template's text — the entry's own, or its row, the string force-interned above —
             // attached to the hot tier so the recovery flush persists @mt correctly.
             string tmpl = record.Template ?? rowTemplate ?? string.Empty;
+            // An event of another day's limits: left out where no page could hold it, counted where it is kept.
+            if (!pastLimits.Take(_largestPageBytes, record.Payload.Length, tmpl, record.Exception.Length, record.Service)) continue;
             // A service logged outside a full pool comes back by the text its entry carries, kept
             // beside the event with no pool index — as the unpooled template is, and for the same reason.
             if (recoveredHot.TryWrite(header, record.Payload, tmpl, record.Exception, record.Service))
@@ -1098,6 +1101,7 @@ public sealed partial class StorageEngine
         AfterWalReplayReadForTest.Value?.Invoke(walFile);
         reader.Dispose();   // the tier holds its own copy now; the mapping goes before the flush
         undecoded.Report(_logger, walFile);
+        pastLimits.Report(_logger, walFile, _largestPageBytes);
 
         // Counted, not assumed: a v6 log carries the text of every template no row can hold — one
         // outside a saturated pool, one too long for a row — and those events replay with it. Only
@@ -1110,9 +1114,9 @@ public sealed partial class StorageEngine
               + "events — a power loss before the pool was fsynced, or a torn tail. {Without} of its {Count} "
               + "event(s) replay without a template",
                 walFile, pool.Count, withoutTemplate, count);
-        if (replayed < count)
+        if (replayed + pastLimits.LeftOut < count)
             _logger.LogError("WAL recovery: {Refused} of {Count} event(s) in {File} did not fit the recovery tier and were not replayed",
-                count - replayed, count, walFile);
+                count - replayed - pastLimits.LeftOut, count, walFile);
         _logger.LogInformation("WAL recovery: replayed {Count} events from {File}", replayed, walFile);
 
         // Flush recovered events to cold segments (no index — acceptable for crash recovery),

@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
-using System.Text;
 using Microsoft.Win32.SafeHandles;
 using Ameto.Core;
 using Ameto.Core.Serialization;
@@ -524,10 +523,12 @@ public sealed partial class SegmentReader : ISegmentReader
         long fromTicks = from?.UtcTicks ?? long.MinValue;
         long toTicks   = to?.UtcTicks   ?? long.MaxValue;
 
-        // One vocabulary table for the whole read — blocks of one segment share their
+        // One table of strings for the whole read — blocks of one segment share their
         // templates and service names, so the table is what makes string allocation
-        // proportional to DISTINCT values instead of to rows. See BlockStringDedup.
-        var dedup = new BlockStringDedup();
+        // proportional to DISTINCT values instead of to rows. This read's own, not the
+        // reader's: a reader is shared between a query's prefilter and its scan, and a table
+        // two enumerations shared would need a lock on the hottest loop of the decoder.
+        var dedup = new Utf8StringTable();
         // A page reader is not shared between reads as this segment reader is: one for this
         // enumeration, handed back when it ends or is abandoned.
         var session = PageSession.Rent();
@@ -621,7 +622,7 @@ public sealed partial class SegmentReader : ISegmentReader
         long toTicks   = to?.UtcTicks   ?? long.MaxValue;
 
         // One table for the whole read, as in ReadEventsAsync: the groups of a file share a vocabulary.
-        var dedup   = new BlockStringDedup();
+        var dedup   = new Utf8StringTable();
         var session = PageSession.Rent();
         try
         {
@@ -668,7 +669,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// the block holds none. The one place both reads decide that.
     /// </summary>
     private IEnumerable<LogEvent>? BlockEvents(
-        int idx, long fromTicks, long toTicks, bool reversed, BlockStringDedup dedup,
+        int idx, long fromTicks, long toTicks, bool reversed, Utf8StringTable dedup,
         PageSession session, PageRowFilter? rowFilter, PageRowSink? sink = null)
         => SkipByWindow(idx, fromTicks, toTicks)
             ? null
@@ -809,52 +810,8 @@ public sealed partial class SegmentReader : ISegmentReader
 
     // ── Block reading ─────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Collapses repeated template / service strings inside ONE read. A block holds a couple
-    /// of thousand rows drawn from a vocabulary of a few dozen templates, and the decoder used
-    /// to run <c>Encoding.UTF8.GetString</c> per row per column — two strings a row,
-    /// nearly all of them equal to one already on the heap and most of them belonging to rows
-    /// the filter then rejected.
-    ///
-    /// <para>Probed BY UTF-8 through <see cref="Utf8StringComparer"/>, straight off the block
-    /// buffer, so a repeat costs a hash of bytes that are already there and builds nothing.
-    /// The merge's <c>SegmentEventCursor._stringDedup</c> is the same table for the same
-    /// reason and carries the measurement, including why the insert goes through the string
-    /// key rather than the alternate lookup.</para>
-    ///
-    /// <para>Scoped to one <see cref="ReadEventsAsync"/> enumeration, not to the reader: a
-    /// reader is now shared between a query's prefilter and its scan, and a table shared by
-    /// two concurrent enumerations would need a lock on the hottest loop in the decoder to buy
-    /// a dedup window nothing uses — segments are scanned by one iterator each.</para>
-    /// </summary>
-    private sealed class BlockStringDedup
-    {
-        /// <summary>The same ceiling as the merge's <c>SegmentEventCursor.MaxDedupEntries</c>,
-        /// for the same reason: past it the values are not a vocabulary any more (a template
-        /// built by interpolation is distinct per event), and dedup is a pure allocation
-        /// optimisation, so the table simply empties and refills with what it is seeing
-        /// now.</summary>
-        private const int MaxEntries = 65_536;
-
-        private readonly Dictionary<string, string> _byString = new(Utf8StringComparer.Instance);
-        private readonly Dictionary<string, string>.AlternateLookup<ReadOnlySpan<byte>> _byUtf8;
-
-        public BlockStringDedup() => _byUtf8 = _byString.GetAlternateLookup<ReadOnlySpan<byte>>();
-
-        public string? Get(ReadOnlySpan<byte> utf8)
-        {
-            if (utf8.IsEmpty) return null;
-            if (_byUtf8.TryGetValue(utf8, out var pooled)) return pooled;
-            if (_byString.Count >= MaxEntries) _byString.Clear();
-
-            string created = Encoding.UTF8.GetString(utf8);
-            _byString[created] = created;
-            return created;
-        }
-    }
-
     private IEnumerable<LogEvent> ReadBlock(
-        long blockOffset, bool reversed, BlockStringDedup? dedup, PageSession session,
+        long blockOffset, bool reversed, Utf8StringTable? dedup, PageSession session,
         long fromTicks = long.MinValue, long toTicks = long.MaxValue, PageRowFilter? rowFilter = null,
         PageRowSink? sink = null)
     {

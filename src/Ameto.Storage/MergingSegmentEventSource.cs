@@ -17,10 +17,9 @@ namespace Ameto.Storage;
 /// </summary>
 internal sealed class SegmentEventCursor : IDisposable
 {
-    private readonly SegmentReader              _reader;
-    private readonly Dictionary<string, string> _stringDedup;
-    /// <summary>The dedup table probed by UTF-8 bytes — see <see cref="Dedup"/>.</summary>
-    private readonly Dictionary<string, string>.AlternateLookup<ReadOnlySpan<byte>> _dedupByUtf8;
+    private readonly SegmentReader   _reader;
+    /// <summary>One instance of a template or a service name for all the merge's sources: the merge's, not this cursor's.</summary>
+    private readonly Utf8StringTable _strings;
 
     private byte[]            _block = [];
     private int               _blockLen;
@@ -46,11 +45,10 @@ internal sealed class SegmentEventCursor : IDisposable
     public long  TsTicks { get; private set; }
     public ulong Id      { get; private set; }
 
-    public SegmentEventCursor(SegmentReader reader, Dictionary<string, string> stringDedup)
+    public SegmentEventCursor(SegmentReader reader, Utf8StringTable strings)
     {
-        _reader      = reader;
-        _stringDedup = stringDedup;
-        _dedupByUtf8 = stringDedup.GetAlternateLookup<ReadOnlySpan<byte>>();
+        _reader  = reader;
+        _strings = strings;
     }
 
     public string FilePath => _reader.Info.FilePath;
@@ -185,8 +183,8 @@ internal sealed class SegmentEventCursor : IDisposable
         {
             int i = _row;
             page.TryGetTraceId(i, out ulong trHi, out ulong trLo);
-            string  template = Dedup(page.Template(i)) ?? string.Empty;
-            string? service  = Dedup(page.Service(i));
+            string  template = _strings.Get(page.Template(i)) ?? string.Empty;
+            string? service  = _strings.Get(page.Service(i));
 
             props.Clear();
             page.WriteProperties(i, props);
@@ -322,61 +320,6 @@ internal sealed class SegmentEventCursor : IDisposable
     /// <summary>Materialises the current row. Valid until the next <see cref="MoveNext"/>.</summary>
     public SegmentEventRef Current => CurrentOfPage(_page!, _props!);
 
-    /// <summary>
-    /// Entries the shared dedup table may hold before it is emptied. Matches
-    /// <see cref="StringInternPool"/>'s ceiling, and for the same reason: past it the values are
-    /// not a vocabulary any more.
-    /// </summary>
-    private const int MaxDedupEntries = 65_536;
-
-    /// <summary>
-    /// Collapses repeated template / service strings across blocks AND across the merge's source
-    /// files. A day's segments share a handful of templates between them, so a merged file's
-    /// distinct vocabulary is a rounding error against its event count.
-    ///
-    /// <para>The lookup is BY UTF-8, straight off the block where the value already lies. This
-    /// used to decode first and deduplicate the result, which ran Encoding.UTF8.GetString for
-    /// every string of every event and then handed the fresh instance to the GC the moment the
-    /// table produced the one already on the heap — two strings per merged event, eight million
-    /// Gen0 strings across a four-million-event file, not one of them ever read. Probing through
-    /// an alternate comparer over the byte spelling builds a string once per DISTINCT value,
-    /// which is what deduplicating was always supposed to mean.</para>
-    ///
-    /// <para>BOUNDED, because the table is otherwise the one thing in the merge that is not
-    /// O(block + group): it retains an entry per DISTINCT template for the whole merge, and a
-    /// template built by interpolation is distinct per event — the shape
-    /// <see cref="StringInternPool"/>'s exhaustion warning exists for. At ~240 B an entry that
-    /// extrapolates to the better part of a gigabyte across a full-sized merged file, which
-    /// would silently reintroduce the memory ceiling the streaming merge removed. Dedup is a
-    /// pure allocation optimisation — nothing is correct or incorrect about the result — so the
-    /// table is simply emptied at the cap and refills with whatever the merge is seeing now.
-    /// The dictionary keeps its buckets; what is released is the strings, which are the bulk.</para>
-    /// </summary>
-    private string? Dedup(ReadOnlySpan<byte> utf8)
-    {
-        if (utf8.IsEmpty) return null;
-        if (_dedupByUtf8.TryGetValue(utf8, out var pooled)) return pooled;
-        if (_stringDedup.Count >= MaxDedupEntries) _stringDedup.Clear();
-
-        // Inserted through the STRING key, deliberately, so the entry holds one instance.
-        // Going in through _dedupByUtf8[utf8] looks like it saves work — the bucket is found
-        // by hashing the bytes where they lie — but the alternate lookup has no key to store,
-        // so it asks the comparer for one: IAlternateEqualityComparer.Create runs
-        // Encoding.UTF8.GetString a SECOND time and the entry ends up as two distinct strings
-        // with identical content, the created one as the value and the comparer's as the key.
-        // Filling the table to MaxDedupEntries with 44-char interpolated templates measured
-        // 18.49 MB retained that way against 10.50 MB this way, and 33.35 MB allocated
-        // against 25.35 MB. Per distinct value, not per event — but the table retains every
-        // entry until the cap empties it, so the duplicate is retained too.
-        //
-        // The string key costs one transcode to hash, into the comparer's 512-byte stack
-        // scratch — no allocation, and templates and service names sit far inside it. Identity
-        // is unaffected: `created` is both what the table keeps and what the caller is handed.
-        string created = Encoding.UTF8.GetString(utf8);
-        _stringDedup[created] = created;
-        return created;
-    }
-
     public void Dispose()
     {
         Release();
@@ -397,8 +340,7 @@ internal sealed class SegmentEventCursor : IDisposable
 /// transcode, because <see cref="Create"/> is how the alternate obtains a key to store and it
 /// transcodes as well — into a second heap string the entry then retains. A stack scratch buffer
 /// once per distinct value is the cheaper half of that trade; the measurement is on
-/// <c>SegmentEventCursor</c>'s <c>_stringDedup</c> insert (18.49 MB retained the other way
-/// against 10.50 MB this way), which is a private member and so is named rather than linked.</para>
+/// <see cref="Utf8StringTable"/> (18.49 MB retained the other way against 10.50 MB this way).</para>
 /// </summary>
 internal sealed class Utf8StringComparer : IEqualityComparer<string>,
                                            IAlternateEqualityComparer<ReadOnlySpan<byte>, string>
@@ -546,16 +488,15 @@ public sealed class MergingSegmentEventSource : ISegmentEventSource, IReadyPageS
 
     internal MergingSegmentEventSource(IReadOnlyList<SegmentReader> readers)
     {
-        // One dedup table for the whole merge: templates and service names repeat across every
-        // source file, so sharing it is what keeps string allocation proportional to distinct
-        // values instead of to events. Keyed for probing BY UTF-8 (see SegmentEventCursor.Dedup),
-        // which is what makes that sentence true rather than merely intended.
-        var dedup = new Dictionary<string, string>(Utf8StringComparer.Instance);
+        // One table of strings for the whole merge: templates and service names repeat across
+        // every source file, so sharing it is what keeps string allocation proportional to
+        // distinct values instead of to events (see Utf8StringTable, and what bounds it).
+        var strings = new Utf8StringTable();
 
         _cursors = new SegmentEventCursor[readers.Count];
         _heap    = new int[readers.Count];
         for (int i = 0; i < readers.Count; i++)
-            _cursors[i] = new SegmentEventCursor(readers[i], dedup);
+            _cursors[i] = new SegmentEventCursor(readers[i], strings);
 
         // No file is read here. Each source stands before its first block, keyed by where its
         // block index says that block starts, and is read when the merge comes to it (Settle).

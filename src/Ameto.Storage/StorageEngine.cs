@@ -411,11 +411,20 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// <summary>Test hook: shrinks the index-group budget so a small segment still spans several groups.</summary>
     internal long _groupPayloadBudgetBytes = SegmentWriter.DefaultGroupPayloadBudgetBytes;
     /// <summary>
-    /// What a merge may hold of its sources (<see cref="MergeSourcesBudget"/>), which the planner
-    /// takes no run above. Set once, by the constructor; a test lowers it to meet the bound with
-    /// small files.
+    /// What a merge may hold beyond its writer's part (<see cref="MergeSourcesBudget"/>), which the
+    /// planner takes no run above. Set once, by the constructor; a test lowers it to meet the
+    /// bound with small files.
     /// </summary>
     internal long _mergeSourcesBudgetBytes = long.MaxValue;
+    /// <summary>
+    /// The longest message template and the longest exception an event is admitted with
+    /// (<see cref="MaxMessageBytes"/>, <see cref="MaxExceptionBytes"/>). A live event with a longer one is
+    /// refused as one whose properties do not fit a chunk is; a replay of a log written under a
+    /// higher limit is taken as it is.
+    /// </summary>
+    private readonly int _maxMessageBytes, _maxExceptionBytes;
+    /// <summary>The largest page the limits in force admit (<see cref="LargestPageBytes"/>): what every flush is priced for.</summary>
+    private readonly long _largestPageBytes;
     /// <summary>
     /// Test hook: called with the level whose segment has just been MOVED into place — the exact
     /// seam at which a crash can split a multi-level flush. Throwing from it reproduces a kill
@@ -488,74 +497,186 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     // ── Flush memory budgets (see the constructor for how these combine) ───────
 
     /// <summary>
-    /// Managed bytes one flush's build is priced at, per event its tier can hold
-    /// (<see cref="FlushBuildBytes"/>): 175 MB (of 1 048 576 bytes) for the default 64 MB tier of
-    /// 131 072 events.
+    /// Managed bytes one flush's build is priced at whatever its tier's rows are
+    /// (<see cref="FlushBuildBytes"/>): 20 MB, and <see cref="FlushBuildBytesPerEvent"/> bytes for
+    /// every event the tier can hold — 22 MB for the default 64 MB tier of 131 072 events.
     ///
-    /// <para>It is the price of the WORST tier measured, not of the usual one
-    /// (<c>tests/Ameto.Perf/BuildStateProbe</c>: what a flush has in use while it writes, apart from
-    /// the buffers the array pool keeps idle). A tier of ordinary rows has 4 to 7 MB in use and one
-    /// of a wide schema 15 MB, and so has one whose every row brings property names no other row
-    /// has (20 MB where the tier is 256 MB: the lists the page index keeps of a group's buckets
-    /// and names are bounded, <c>PageIndexFormat.MaxListed</c>). A tier with one event of 15 MB has
-    /// 135 MB: a large value
-    /// is held several times over while its page is put together and indexed, about 6.5 times for
-    /// an exception and 15 to 18 times for a property. The price covers that by a factor of 1.3,
-    /// and does not cover an event much above 15 MB. Of the events the default limits admit, the
-    /// largest has 55 MB.</para>
+    /// <para>MEASURED (<c>tests/Ameto.Perf/BuildStateProbe</c>: what a flush has in use while it
+    /// writes, apart from the buffers the array pool keeps idle). What a flush holds is a PAGE's
+    /// and a group's, not a tier's: the columns of the page being put together, the three sets
+    /// of entries the page index keeps of it, the filters of the group's pages and the lists of
+    /// its buckets and names. A tier of ordinary rows has 4 MB in use; one of a wide schema, two
+    /// thousand columns a page, 15 MB; one whose every row brings property names no other row
+    /// has, 13 MB; one of text in which nothing repeats, 10 MB. Beside that a flush keeps its
+    /// events in order, 9 to 14 bytes an event: where the tier is 256 MB the same rows have 7 and
+    /// 18 MB.</para>
     ///
-    /// <para>The figure itself was set for the index that named rows, which held 1.35 KB an event
-    /// whatever the rows were. It stands while a large value is not bounded by construction: what
-    /// the usual tier would allow, a price twenty times lower, that one does not.</para>
+    /// <para>The price was 1 400 bytes an event, 175 MB for the default tier: what the index that
+    /// named rows held, and it stood for as long as a large value was bounded by nothing — a tier
+    /// with one event of 15 MB had 135 MB in use. A large value is bounded now and priced by
+    /// itself (<see cref="LargePageBuildBytes"/>).</para>
     /// </summary>
-    private const long IndexBuildBytesPerEvent = 1_400;
+    private const long FlushBuildBaseBytes = 20L * 1024 * 1024;
 
-    /// <summary>What one flush's build is priced at for a tier of <paramref name="tierBytes"/> (<c>HotTier.MaxSizeBytes</c>): see <see cref="IndexBuildBytesPerEvent"/>.</summary>
-    internal static long FlushBuildBytes(long tierBytes) =>
-        Math.Max(1L, (long)HotTierSegment.EventCapacityFor(Math.Max(1, tierBytes)) * IndexBuildBytesPerEvent);
+    /// <summary>What a flush is priced at for keeping one event of its tier in order: see <see cref="FlushBuildBaseBytes"/>.</summary>
+    private const int FlushBuildBytesPerEvent = 16;
 
     /// <summary>
-    /// Managed bytes ONE MERGE's build is priced at, per byte of its group payload budget
-    /// (<see cref="MergeBuildBytes"/>): 96 MB for the default 64 MB group.
+    /// Managed bytes a build's writer is priced at, more, for a PAGE LARGER THAN PAGES ARE CUT,
+    /// per byte of it past <see cref="LargePageFreeBytes"/> (<see cref="LargePageBuildBytes"/>).
+    ///
+    /// <para>A page that is one large row holds it four times while it is put together: in the
+    /// set of its column's values, in the column's encoded stream, in what the compressor gives
+    /// back, and in the page. Each is an array of the pool, which has arrays of powers of two, so
+    /// a value just over one size takes twice its length in each: eight times its length at the
+    /// most. MEASURED, in use: an exception of 8 MB and a byte, 53 MB (6.6 times); a property of
+    /// 4 MB, 31 MB; of 7.5 MB, 36 MB; a property and an exception of 7.5 MB each, 60 MB.</para>
+    ///
+    /// <para>The page index holds nothing by the row's length: a text longer than a window is
+    /// folded and cut a window at a time, and the entries a page's filters are made of are
+    /// bounded (<c>PageIndexBuilder.TextWindow</c>, <c>PageIndexBuilder.PageEntries</c>). Before
+    /// that it held a text eleven to twenty-two times over, and a property of 7.5 MB cost a flush
+    /// 115 MB.</para>
+    /// </summary>
+    private const int LargePageBuildBytesPerByte = 8;
+
+    /// <summary>
+    /// The page a build's base price covers whatever is in it: twice the size pages are cut at.
+    /// A flush cuts a page at <see cref="PageBuilder.DefaultMaxBytes"/> and a merge may write one
+    /// half as large again, to end where a page of a source ends; a page of 1 MB that is one
+    /// value has 12 MB in use.
+    /// </summary>
+    private const long LargePageFreeBytes = 2L * PageBuilder.DefaultMaxBytes;
+
+    /// <summary>
+    /// What a build's writer is priced at, more, for a page of <paramref name="pageBytes"/> staged
+    /// bytes: nothing for a page the base price covers (<see cref="LargePageFreeBytes"/>), and
+    /// <see cref="LargePageBuildBytesPerByte"/> bytes for each byte past that. Only a page that is
+    /// one row is as large: a row that does not fit the page in hand is a page of its own.
+    /// </summary>
+    internal static long LargePageBuildBytes(long pageBytes) =>
+        LargePageBuildBytesPerByte * Math.Max(0L, pageBytes - LargePageFreeBytes);
+
+    /// <summary>The most either text limit of an event may be set to: what a block of a tier's exception arena holds, 8 MB.</summary>
+    internal const int MaxEventTextBytes = HotTierSegment.ExceptionBlockBytes;
+
+    /// <summary>The longest message template an event is admitted with: <c>Ingestion.MaxEventMessageBytes</c>, at most <see cref="MaxEventTextBytes"/>.</summary>
+    internal static int MaxMessageBytes(IngestionOptions ingestion) => TextLimit(ingestion.MaxEventMessageBytes);
+
+    /// <summary>The longest exception an event is admitted with: <c>Ingestion.MaxEventExceptionBytes</c>, at most <see cref="MaxEventTextBytes"/>.</summary>
+    internal static int MaxExceptionBytes(IngestionOptions ingestion) => TextLimit(ingestion.MaxEventExceptionBytes);
+
+    /// <summary>A text limit as it is applied: the most where none is set (zero or below), and never above the most.</summary>
+    private static int TextLimit(int configured) =>
+        configured > 0 ? Math.Min(configured, MaxEventTextBytes) : MaxEventTextBytes;
+
+    /// <summary>What a row is counted as beside its properties, template and exception: its fixed columns, and a service name of the longest ingestion keeps (1 KB).</summary>
+    private const int RowOverheadBytes = 2 * 1024;
+
+    /// <summary>
+    /// The largest page the limits admit, which is the largest ROW they admit: its properties
+    /// (<c>Ingestion.MaxEventPayloadBytes</c>, at most a chunk of a tier), its message template
+    /// (<see cref="MaxMessageBytes"/>), its exception (<see cref="MaxExceptionBytes"/>), and the
+    /// little every row has (<see cref="RowOverheadBytes"/>). No less than the size pages are cut
+    /// at.
+    ///
+    /// <para>The properties' limit is the endpoint's: it drops a larger event before its batch
+    /// comes to the engine, whose own door holds properties to a chunk. So this is the largest
+    /// row of a client's; a caller that writes to the engine itself is priced as if it kept to
+    /// the setting (the server's own writers do: an audit line is a few hundred bytes).</para>
+    /// </summary>
+    internal static long LargestPageBytes(IngestionOptions ingestion) =>
+        Math.Max(
+            PageBuilder.DefaultMaxBytes,
+            RowOverheadBytes
+            + Math.Min(Math.Max(0L, ingestion.MaxEventPayloadBytes), HotTierSegment.ChunkPayloadBytes)
+            + MaxMessageBytes(ingestion)
+            + MaxExceptionBytes(ingestion));
+
+    /// <summary>
+    /// What one flush's build is priced at for a tier of <paramref name="tierBytes"/>
+    /// (<c>HotTier.MaxSizeBytes</c>) whose largest page may be <paramref name="largestPageBytes"/>
+    /// (<see cref="LargestPageBytes"/>): <see cref="FlushBuildBaseBytes"/>, the events' order, and
+    /// <see cref="LargePageBuildBytes"/>. A flush cannot know what its tier will bring, so it is
+    /// priced for the largest row the limits admit; a merge is planned by the largest page its
+    /// sources have (<see cref="MergeRunBytes"/>).
+    /// </summary>
+    internal static long FlushBuildBytes(long tierBytes, long largestPageBytes) =>
+        FlushBuildBaseBytes
+        + (long)HotTierSegment.EventCapacityFor(Math.Max(1, tierBytes)) * FlushBuildBytesPerEvent
+        + LargePageBuildBytes(largestPageBytes);
+
+    /// <summary>
+    /// Managed bytes ONE MERGE's build is priced at, at the least: its writer's part and a
+    /// group's worth for its sources — 96 MB for the default 64 MB group.
     ///
     /// <para>A merge takes the same flush slot as an ingest flush (see <c>MergeToCold</c>) but is
-    /// not sized by the tier, and it has two parts. Its WRITER seals a group at the group payload
-    /// budget, and the page index's state is a group's: a third of the price
-    /// (<see cref="MergeWriterBytes"/>). Its SOURCES hold a page each of the files whose rows lie
-    /// around the row in hand, and the planner takes no run that would hold more than a merge is
-    /// given for them (<see cref="MergeSourcesBudget"/>): a group's worth at the least, the other
-    /// two thirds.</para>
+    /// not sized by the tier, and it has two parts. Its WRITER holds what a flush's does — a
+    /// page's columns and the page index's sets, a group's filters and lists — and seals a group
+    /// at the group payload budget (<see cref="MergeWriterBytes"/>). Its SOURCES hold a page each
+    /// of the files whose rows lie around the row in hand. The planner takes no run that would
+    /// hold more than a merge is given beyond its writer's part
+    /// (<see cref="MergeSourcesBudget"/>): a group's worth at the least.</para>
     ///
     /// <para>MEASURED (<c>tests/Ameto.Perf/BuildStateProbe</c>, 64 MB groups, in use): the writer
-    /// has 5 MB of ordinary rows and 18 to 23 MB of a wide schema, or of rows that each bring
-    /// property names no other row has. THE WRITER'S PART DOES NOT COVER A PAGE THAT IS ONE LARGE
-    /// VALUE: the page index walks a 4 MB property with 120 MB in hand, and the probe lists that
-    /// merge as not covered. The figure itself was set for the index that named rows (about 1.5
-    /// bytes of its state per byte of group payload, measured then).</para>
+    /// has 5 MB of ordinary rows and 16 to 18 MB of a wide schema, or of rows that each bring
+    /// property names no other row has. That is a page's, whatever the group: half a group's
+    /// budget prices it where groups are 64 MB, and on a small host, where they are 24 MB or 8,
+    /// the floor does (<see cref="FlushBuildBaseBytes"/>; it was 12 MB there, under what a wide
+    /// schema's writer holds). A PAGE THAT IS ONE LARGE ROW is priced by the run that has it
+    /// (<see cref="MergeRunBytes"/>): its writer holds the row as a flush's does.</para>
     /// </summary>
-    private const double MergeBuildBytesPerGroupByte = 1.5;
-
-    /// <summary>What one merge's build is priced at when it writes groups of <paramref name="groupPayloadBudgetBytes"/>: see <see cref="MergeBuildBytesPerGroupByte"/>.</summary>
     internal static long MergeBuildBytes(long groupPayloadBudgetBytes) =>
-        Math.Max(1L, (long)(groupPayloadBudgetBytes * MergeBuildBytesPerGroupByte));
-
-    /// <summary>The writer's part of <see cref="MergeBuildBytes"/>: half a group's payload budget.</summary>
-    internal static long MergeWriterBytes(long groupPayloadBudgetBytes) => Math.Max(1L, groupPayloadBudgetBytes / 2);
+        MergeWriterBytes(groupPayloadBudgetBytes) + Math.Max(1L, groupPayloadBudgetBytes);
 
     /// <summary>
-    /// What a merge may hold of its SOURCES on this node: what one build permit stands for, less
-    /// the writer's part.
+    /// What one merge's build is priced at on a node whose limits admit a page of
+    /// <paramref name="largestPageBytes"/> (<see cref="LargestPageBytes"/>): no less than
+    /// <see cref="MergeBuildBytes(long)"/>, and enough to take a file that has such a page — a
+    /// page of it in hand, as wide as a page can be, and what the writer holds more for it
+    /// (<see cref="MergeAloneBytes"/>). So that what a flush is let write, a merge can read
+    /// again: the file would otherwise stay as its flush wrote it for good.
     ///
-    /// <para>A merge runs under one permit of the flush width, and a permit stands for the dearer
-    /// of a flush and a merge (<paramref name="perBuildManaged"/>) — so a merge may hold that much
-    /// and the ceiling the width was sized for still holds. Where the whole managed build share
-    /// (<paramref name="managedBuildBytes"/>) is less than a build is priced at, the share is the
-    /// bound: the width is one there, and a merge has the share to itself. Never less than a
-    /// merge's own price, which the group budget was scaled to fit.</para>
+    /// <para>The constructor gives a merge no more than the managed build share where the share
+    /// is less than this. The planner then leaves such a file as it is, and says so
+    /// (<see cref="SelectMergeRun"/>): a merge never holds what it was not given.</para>
     /// </summary>
-    internal static long MergeSourcesBudget(long perBuildManaged, long managedBuildBytes, long groupPayloadBudgetBytes)
+    internal static long MergeBuildBytes(long groupPayloadBudgetBytes, long largestPageBytes) =>
+        MergeWriterBytes(groupPayloadBudgetBytes)
+        + Math.Max(
+            Math.Max(1L, groupPayloadBudgetBytes),
+            MergeSourceBytes(largestPageBytes, PageFormat.MaxChunks) + LargePageBuildBytes(largestPageBytes));
+
+    /// <summary>The writer's part of <see cref="MergeBuildBytes(long)"/>: half a group's payload budget, and no less than a flush's base.</summary>
+    internal static long MergeWriterBytes(long groupPayloadBudgetBytes) =>
+        Math.Max(FlushBuildBaseBytes, groupPayloadBudgetBytes / 2);
+
+    /// <summary>
+    /// What a merge may hold beyond its writer's part on this node — its SOURCES, and what its
+    /// writer holds more for a page larger than pages are cut (<see cref="MergeRunBytes"/>).
+    ///
+    /// <para>ONE merge runs at a time, under one permit of the flush width, and the builds beside
+    /// it are flushes: a tier's, a retried one, a despill. A permit stands for the dearer of a
+    /// flush and a merge (<paramref name="perBuildManaged"/>), so what the permits stand for
+    /// together, less what the flushes beside a merge are priced at
+    /// (<paramref name="perFlushManaged"/> each), is the merge's — and the ceiling the width was
+    /// sized for still holds. With a width of one that is one permit's worth. With more, and a
+    /// merge dearer than a flush, it is more: on a host with room, as the limits ship, six
+    /// permits of 96 MB less five flushes of 30.5 MB.</para>
+    ///
+    /// <para>Where the whole managed build share (<paramref name="managedBuildBytes"/>) is less
+    /// than a build is priced at, the share is the bound: the width is one there, and a merge
+    /// has the share to itself. Where the width was SET past what the share has room for
+    /// (<c>HotTier.FlushConcurrency</c>), a merge has one permit's worth and no more. Never less
+    /// than a merge's least price, which the group budget was scaled to fit.</para>
+    /// </summary>
+    internal static long MergeSourcesBudget(long perBuildManaged, long perFlushManaged, int width,
+                                            long managedBuildBytes, long groupPayloadBudgetBytes)
     {
-        long permit = Math.Max(MergeBuildBytes(groupPayloadBudgetBytes), Math.Min(perBuildManaged, managedBuildBytes));
+        long mine = Math.Min(perBuildManaged, managedBuildBytes);
+        if (width > 1 && width * perBuildManaged <= managedBuildBytes)
+            mine = width * perBuildManaged - (width - 1) * Math.Min(perFlushManaged, perBuildManaged);
+        long permit = Math.Max(MergeBuildBytes(groupPayloadBudgetBytes), mine);
         return permit - MergeWriterBytes(groupPayloadBudgetBytes);
     }
 
@@ -581,19 +702,26 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// an import that finds its file already in place and registers it ahead of the walk.</para>
     /// </summary>
     internal static long MergeSourceBytes(SegmentInfo source) =>
+        MergeSourceBytes(
+            source.LargestPageStagedBytes > 0 ? source.LargestPageStagedBytes : PageBuilder.DefaultMaxBytes,
+            source.WidestPageChunks);
+
+    /// <summary><see cref="MergeSourceBytes(SegmentInfo)"/> of a file whose largest page is <paramref name="largestPageBytes"/> staged and whose widest has <paramref name="widestPageChunks"/> chunks.</summary>
+    internal static long MergeSourceBytes(long largestPageBytes, int widestPageChunks) =>
         MergeSourceBaseBytes
-        + (long)MergeSourceBytesPerPageByte * (source.LargestPageStagedBytes > 0 ? source.LargestPageStagedBytes : PageBuilder.DefaultMaxBytes)
-        + (long)MergeSourceBytesPerChunk * source.WidestPageChunks;
+        + MergeSourceBytesPerPageByte * largestPageBytes
+        + (long)MergeSourceBytesPerChunk * widestPageChunks;
 
     private const int MergeSourceBaseBytes        = 64 * 1024;
     private const int MergeSourceBytesPerPageByte = 5;
     private const int MergeSourceBytesPerChunk    = 2 * 1024;
 
     /// <summary>
-    /// Share of the managed build budget one merge's GROUP may be worth — a quarter, so that at
-    /// the ratio above a merge build costs about a third of the budget and stays inside the slot
-    /// the admission arithmetic priced. The default 64 MB group is the ceiling, so a host with
-    /// room merges exactly as it always did.
+    /// Share of the managed build budget one merge's GROUP may be worth — a quarter, so that a
+    /// merge at its least price (<see cref="MergeBuildBytes(long)"/>: its group, and its writer's
+    /// part) costs under half the budget and stays inside the slot the admission arithmetic
+    /// priced. The default 64 MB group is the ceiling, so a host with room merges exactly as it
+    /// always did.
     /// </summary>
     private const int MergeGroupBudgetDivisor = 4;
 
@@ -1048,9 +1176,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // A flush costs memory in two separate places, and each needs its own bound:
         //
         //   managed — the build: the pages being put together and the page index of the group
-        //             being written. Priced per event of the tier, at the worst tier measured
-        //             (FlushBuildBytes; tests/Ameto.Perf/BuildStateProbe). One of these is live
-        //             per CONCURRENT flush, so it scales with _flushConcurrency.
+        //             being written. Priced at the worst rows measured, and for the largest
+        //             event the limits admit (FlushBuildBytes; tests/Ameto.Perf/BuildStateProbe).
+        //             One of these is live per CONCURRENT flush, so it scales with
+        //             _flushConcurrency.
         //   native  — the frozen tier itself, held until its cold segment is written.
         //             Scales with _flushSlots.
         //
@@ -1062,7 +1191,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // managed budget affords.
         long tierFootprint  = HotTierSegment.NativeBytesFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
         int  eventCapacity  = HotTierSegment.EventCapacityFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
-        long perFlushManaged = FlushBuildBytes(_options.HotTier.MaxSizeBytes);
+        long largestPage      = LargestPageBytes(_options.Ingestion);
+        _largestPageBytes     = largestPage;
+        long largePageManaged = LargePageBuildBytes(largestPage);
+        long perFlushManaged  = FlushBuildBytes(_options.HotTier.MaxSizeBytes, largestPage);
+        _maxMessageBytes      = MaxMessageBytes(_options.Ingestion);
+        _maxExceptionBytes    = MaxExceptionBytes(_options.Ingestion);
 
         // The OTHER workload this semaphore admits. A merge runs the same index build through the
         // same slot, but its size comes from the group payload budget rather than from the tier:
@@ -1075,15 +1209,24 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             _budgets.ManagedBuildBytes / MergeGroupBudgetDivisor,
             MinGroupPayloadBudgetBytes,
             SegmentWriter.DefaultGroupPayloadBudgetBytes);
-        long perMergeManaged = MergeBuildBytes(_groupPayloadBudgetBytes);
+        // A merge is priced to take a file with the largest page the limits admit, and for no
+        // more than the whole share: where the share is less, the planner leaves such a file
+        // as it is (SelectMergeRun), and a merge still holds no more than it was given.
+        long perMergeManaged = Math.Min(
+            MergeBuildBytes(_groupPayloadBudgetBytes, largestPage),
+            Math.Max(MergeBuildBytes(_groupPayloadBudgetBytes), _budgets.ManagedBuildBytes));
         long perBuildManaged = Math.Max(perFlushManaged, perMergeManaged);
-        _mergeSourcesBudgetBytes = MergeSourcesBudget(perBuildManaged, _budgets.ManagedBuildBytes, _groupPayloadBudgetBytes);
 
         int widthByMemory = (int)Math.Clamp(_budgets.ManagedBuildBytes / perBuildManaged, 1, 64);
         int flushWidth = _options.HotTier.FlushConcurrency > 0
             ? Math.Min(_options.HotTier.FlushConcurrency, 64)
             : Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 8);
         _flushConcurrency = new SemaphoreSlim(flushWidth);
+        // One merge at a time, beside flushes: what the permits stand for together, less the
+        // flushes beside it, is the merge's (MergeSourcesBudget).
+        _mergeSourcesBudgetBytes = MergeSourcesBudget(perBuildManaged, perFlushManaged, flushWidth,
+                                                      _budgets.ManagedBuildBytes, _groupPayloadBudgetBytes);
+        long mergeMost = _mergeSourcesBudgetBytes + MergeWriterBytes(_groupPayloadBudgetBytes);
 
         // In-flight tier cap: bound the frozen-tier backlog by REAL native footprint.
         // The previous 1.4 × MaxSizeBytes estimate under-counted by up to 17x on small
@@ -1104,12 +1247,14 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
         _logger.LogInformation(
             "Flush budgets: width={Width} (×{PerBuild} MB managed = {ManagedCeiling} MB; " +
-            "a flush holds {PerFlush} MB, a merge {PerMerge} MB in {GroupBudget} MB groups), " +
+            "a flush holds {PerFlush} MB, {LargePage} MB of it for the largest event the limits admit ({LargestEvent} KB), " +
+            "a merge {PerMerge} MB in {GroupBudget} MB groups and {MergeMost} MB at the most), " +
             "slots={Slots} (×{Tier} MB native = {NativeCeiling} MB), frozen text≤{FrozenText} MB, tier={Events} events / {Payload} MB payload; " +
             "derived from a {ManagedLimit} MB managed-heap limit and {PhysicalLimit} MB physical: " +
             "managed≤{ManagedBudget} MB, native≤{NativeBudget} MB ({Source})",
             flushWidth, perBuildManaged / 1048576, managedCeiling / 1048576,
-            perFlushManaged / 1048576, perMergeManaged / 1048576, _groupPayloadBudgetBytes / 1048576,
+            perFlushManaged / 1048576, largePageManaged / 1048576, largestPage / 1024,
+            perMergeManaged / 1048576, _groupPayloadBudgetBytes / 1048576, mergeMost / 1048576,
             flushSlots, tierFootprint / 1048576, nativeCeiling / 1048576, _frozenTextBudgetBytes / 1048576,
             eventCapacity, _options.HotTier.MaxSizeBytes / 1048576,
             _budgets.ManagedLimitBytes / 1048576,
@@ -1125,12 +1270,18 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // read like one.
         if (perBuildManaged > _budgets.ManagedBuildBytes || tierFootprint > _budgets.NativeTierBytes)
             _logger.LogWarning(
-                "A single build of a {Payload} MB tier ({PerFlush} MB managed + {Tier} MB native) does not fit " +
+                "A single build of a {Payload} MB tier ({PerBuild} MB managed + {Tier} MB native) does not fit " +
                 "the flush budget ({ManagedBudget} MB managed / {NativeBudget} MB native). One flush must always " +
-                "be allowed to run, so these budgets cannot be honoured at this tier size — peak RAM will exceed " +
-                "them. Lower HotTier.MaxSizeBytes to bring the peak down.",
+                "be allowed to run, so these budgets cannot be honoured — peak RAM will exceed them. Of the " +
+                "managed part {LargePage} MB is for the largest event the limits admit ({Properties} KB of " +
+                "properties, {Message} KB of message template, {Exception} KB of exception): lower " +
+                "Ingestion.MaxEventMessageBytes, Ingestion.MaxEventExceptionBytes or Ingestion.MaxEventPayloadBytes " +
+                "to bring that down, and HotTier.MaxSizeBytes for the native part.",
                 _options.HotTier.MaxSizeBytes / 1048576, perBuildManaged / 1048576, tierFootprint / 1048576,
-                _budgets.ManagedBuildBytes / 1048576, _budgets.NativeTierBytes / 1048576);
+                _budgets.ManagedBuildBytes / 1048576, _budgets.NativeTierBytes / 1048576,
+                largePageManaged / 1048576,
+                Math.Min(Math.Max(0L, _options.Ingestion.MaxEventPayloadBytes), HotTierSegment.ChunkPayloadBytes) / 1024,
+                _maxMessageBytes / 1024, _maxExceptionBytes / 1024);
         _idGen    = new EventIdGenerator(_options.NodeId);
         _dataDir  = _options.DataDirectory;
         _walDir   = Path.Combine(_dataDir, "wal");

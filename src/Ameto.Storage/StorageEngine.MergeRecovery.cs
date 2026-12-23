@@ -796,7 +796,7 @@ public sealed partial class StorageEngine
         var  reader   = SegmentReader.Open(output, computeUncompressedBytes: true);
         var  info     = reader.Info;
         long rows     = 0;
-        using (var cursor = new SegmentEventCursor(reader, new Dictionary<string, string>(Utf8StringComparer.Instance)))
+        using (var cursor = new SegmentEventCursor(reader, new Utf8StringTable()))
         {
             while (cursor.MoveNext())
             {
