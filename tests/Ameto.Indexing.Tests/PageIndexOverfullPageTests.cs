@@ -130,6 +130,43 @@ public sealed class PageIndexOverfullPageTests
     }
 
     /// <summary>
+    /// The two filters of text, each three times as full as it is sized for: past the bound, and
+    /// not so full that it says yes to everything, so what is asked of it is answered by its
+    /// bits. Every text of the page's rows finds the page, and of texts no row has, few do. (In
+    /// the test above the filters of text are sixty times overfull and would pass anything.)
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ATextFilterPastItsBoundFindsEveryTextOfItsRows_AndRefusesMostOthers(bool trigrams)
+    {
+        var rng   = new Random(23);
+        var texts = Enumerable.Range(0, 400).Select(_ => Signs(rng, 60)).ToArray();
+        Row[][] pages = [[.. texts.Select(t => new Row(Props(("Body", t))))]];
+
+        // The entries of the one filter, counted in a filter of eight bytes an entry.
+        var counted = trigrams ? new PageIndexOptions { TrigramBits = 64, GramBits = 0 } : new PageIndexOptions { TrigramBits = 0, GramBits = 64 };
+        var sizes   = Sizes(Build(pages, counted, int.MaxValue, out _), 1, 0);
+        int entries = (trigrams ? sizes.Trigrams : sizes.Grams) / 8;
+        Assert.True(entries > 3_000, $"{entries} entries: the page was to have thousands");
+
+        var options = trigrams ? new PageIndexOptions { GramBits = 0 } : new PageIndexOptions { TrigramBits = 0 };
+        int most    = entries / 3;
+        byte[] bounded = Build(pages, options, most, out int overfull);
+        Assert.Equal(1, overfull);
+        sizes = Sizes(bounded, 1, 0);
+        Assert.Equal(PageIndexFormat.FilterBytes(most, trigrams ? options.TrigramBits : options.GramBits), trigrams ? sizes.Trigrams : sizes.Grams);
+
+        Assert.True(PageIndexSection.TryOpen(bounded, 1, out var index));
+        for (int i = 0; i < texts.Length; i++)
+            Assert.Equal([0], Held(index, 1, text: texts[i].Substring(i % 20, 40)));
+
+        int passed = 0;
+        for (int i = 0; i < 400; i++) passed += Held(index, 1, text: Signs(rng, 40)).Count;
+        Assert.True(passed < 40, $"{passed} of 400 texts no row has passed a filter three times overfull: it refuses next to nothing");
+    }
+
+    /// <summary>
     /// The bound as a build has it, on the two rows that had no bound before: a body of two
     /// megabytes of text that does not repeat itself, and an array of two hundred thousand
     /// numbers. The filters of their pages are the size 131 072 entries have — some 160 KB and
@@ -167,6 +204,8 @@ public sealed class PageIndexOverfullPageTests
         Assert.True(PageIndexSection.TryOpen(section, 3, out var index));
         Assert.Equal([0], Held(index, 3, text: body[^60..]));
         Assert.Equal([0], Held(index, 3, text: body.Substring(1_000_000, 40)));
+        Assert.Equal([0], Held(index, 3, text: body.Substring(1_000, 40)));   // kept exactly before the bound, and carried into the filter
+        Assert.Equal([0], Held(index, 3, text: body[..60]));
         Assert.Equal([1], Held(index, 3, equal: [("Numbers", 1_000_000 + 199_999)]));
         Assert.Equal([1], Held(index, 3, equal: [("Numbers", 1_000_000 + 150_000)]));
         Assert.Equal([1, 2], Held(index, 3, equal: [("Numbers", 1_000_000 + 2)]));
@@ -192,6 +231,11 @@ public sealed class PageIndexOverfullPageTests
 
         Assert.Equal(0, builder.OverfullPages);
         Assert.True(Filters(from, 1, 0).SequenceEqual(Filters(taken, 1, 0)));
+
+        // Which is what a builder makes of the page's rows again.
+        byte[] again = Build(pages, PageIndexOptions.Default, 100, out overfull);
+        Assert.Equal(1, overfull);
+        Assert.True(Filters(again, 1, 0).SequenceEqual(Filters(taken, 1, 0)));
     }
 
     // ── Fixture ──────────────────────────────────────────────────────────────
@@ -252,6 +296,14 @@ public sealed class PageIndexOverfullPageTests
     {
         var text = new StringBuilder(length);
         while (text.Length < length) text.Append((char)('a' + rng.Next(26)));
+        return text.ToString();
+    }
+
+    /// <summary>Signs of a script with thousands of them: no trigram and no gram of such a text is met twice.</summary>
+    private static string Signs(Random rng, int length)
+    {
+        var text = new StringBuilder(length);
+        while (text.Length < length) text.Append((char)(0x4E00 + rng.Next(4096)));
         return text.ToString();
     }
 

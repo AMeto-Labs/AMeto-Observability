@@ -411,8 +411,9 @@ public sealed class ExceptionInfo
     /// rather than throwing. The spans alias <paramref name="payload"/>, which is a
     /// <see cref="ReadOnlyMemory{T}"/> only because <see cref="MessagePackReader"/> has no span
     /// constructor — a caller holding a span pins it and wraps it, without a copy — and they are the
-    /// bytes as stored: a client's ill-formed UTF-8 comes back as it is, and the index builder
-    /// re-encodes it as the tree's string would be (U+FFFD) before it files a term.</para>
+    /// bytes as stored: a client's ill-formed UTF-8 comes back as it is. The index builder files
+    /// it as it is too: the fold a term is hashed from reads each invalid sequence as U+FFFD,
+    /// which is how the tree's string reads it and how a question about it is spelled.</para>
     /// </summary>
     public static bool TryReadIndexFields(ReadOnlyMemory<byte> payload,
         out ReadOnlySpan<byte> type, out ReadOnlySpan<byte> message, out ReadOnlySpan<byte> innerType)

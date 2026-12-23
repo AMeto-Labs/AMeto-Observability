@@ -59,12 +59,15 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     /// <summary>
     /// The most entries of a page that one of its filters is sized for, and the most a builder
-    /// keeps of them to count (<see cref="Entries"/>): 2 MB a filter. A page of the usual size does
-    /// not reach it — it is closed at 512 KB of rows, and text in which no two grams are alike
-    /// keeps two grams in nine, 116 thousand. A page past it holds one row of megabytes: an
-    /// array of a million numbers, a body of text that does not repeat itself. Kept exactly, its
-    /// entries took four to eight times the value's own size, and its filters a third of it in
-    /// the file.
+    /// keeps of them to count (<see cref="Entries"/>): 2 MB a filter. A page of the usual size
+    /// reaches it in one case only. It is closed at 512 KB of rows; text in which no two grams
+    /// are alike keeps two grams in nine, 116 thousand, and text in an alphabet has far fewer
+    /// trigrams than letters. The case is text in a script of thousands of signs — Chinese,
+    /// Japanese — that does not repeat itself: three bytes a sign, 170 thousand signs in such
+    /// a page, and as many trigrams. Every other page past the bound holds one row of megabytes:
+    /// an array of a million numbers, a body of text that does not repeat itself. Kept exactly,
+    /// its entries took four to eight times the value's own size, and its filters a third of it
+    /// in the file.
     ///
     /// <para>Such a page's filter is the size of one with this many entries and is given all the
     /// page has. So it is never wrong about what the page holds, and is wrong more often about
@@ -78,7 +81,10 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     internal int MaxPageEntries { get => _maxEntries; init => _maxEntries = Math.Max(1, value); }
     private readonly int _maxEntries = PageEntries;
 
-    /// <summary>Pages this builder ended with more entries than a filter is sized for (<see cref="PageEntries"/>): in any of the three.</summary>
+    /// <summary>
+    /// Pages this builder ended with more entries than a filter is sized for (<see cref="PageEntries"/>):
+    /// in any of the three. Counted for the process too (<see cref="IndexCounters.OverfullPages"/>).
+    /// </summary>
     public int OverfullPages { get; private set; }
 
     // The page being filled.
@@ -114,6 +120,16 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     private readonly byte[]    _memoLength = new byte[MemoSlots];
     private readonly string?[] _templates  = new string?[TemplateSlots];   // by reference: templates are pooled
     private const int TemplateSlots = 256;
+
+    /// <summary>
+    /// A template of more characters is not remembered. It is never the same string twice: the
+    /// pool a flush reads its templates from takes none longer than a third of this
+    /// (<see cref="StringInternPool.DefaultMaxPooledTextChars"/>), and a merge's table of strings
+    /// none of more bytes. A slot would only hold its string — two bytes a character of a message
+    /// of megabytes — until the page ends, and in a merge nothing else holds it once its row is
+    /// staged.
+    /// </summary>
+    internal const int RememberedTemplateChars = 3 * StringInternPool.DefaultMaxPooledTextChars;
     private bool _memoUsed, _templatesUsed;
 
     private long _malformedExceptions;
@@ -192,7 +208,11 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         int terms    = _terms.FilterBytes(_options.TermBits);
         int trigrams = _trigrams.FilterBytes(_options.TrigramBits);
         int grams    = _grams.FilterBytes(_options.GramBits);
-        if (_terms.Overfull || _trigrams.Overfull || _grams.Overfull) OverfullPages++;
+        if (_terms.Overfull || _trigrams.Overfull || _grams.Overfull)
+        {
+            OverfullPages++;
+            _counters?.NoteOverfullPage();
+        }
 
         var page = NextPage(terms, trigrams, grams);
         page.Clear();
@@ -297,6 +317,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         ObjectDisposedException.ThrowIf(_disposed, this);
         EndPage();
         _written = true;
+        if (_bucketsCut || _namesCut) _counters?.NoteCutLists();
 
         trigramOffset  = 0;
         bloomOffset    = 0;
@@ -397,8 +418,11 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     {
         int slot = RuntimeHelpers.GetHashCode(template) & (TemplateSlots - 1);
         if (ReferenceEquals(_templates[slot], template)) return;
-        _templates[slot] = template;
-        _templatesUsed   = true;
+        if (template.Length <= RememberedTemplateChars)
+        {
+            _templates[slot] = template;
+            _templatesUsed   = true;
+        }
 
         if (template.Length > _window)
         {
@@ -457,6 +481,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     protected override void FileText(uint offset, ReadOnlySpan<byte> utf8)
     {
+        // With neither text filter there is nothing a text is folded for.
+        if ((_trigramProbes | _gramProbes) == 0) return;
         if (utf8.Length > _window)
         {
             LargeText(utf8, hash: false, cut: true);
@@ -779,9 +805,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// count when the page ends. An entry past <see cref="PageEntries"/> ends the counting: the
     /// filter is made then, in the size that many entries have, the entries kept so far are set
     /// in it, and every later one is set as it comes. So what a page holds for a filter is
-    /// bounded whatever its rows are.
+    /// bounded whatever its rows are. (Internal for its tests: PageIndexEntriesTests.)
     /// </summary>
-    private struct Entries
+    internal struct Entries
     {
         private Set64  _set;
         private byte[] _bits;    // the filter itself, once the entries are no longer kept: pooled
@@ -854,9 +880,10 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// The distinct 64-bit hashes of one page: open addressing over a pooled array, zero for an
     /// empty slot (a hash that is zero is kept apart). Kept exactly, where a filter could have
     /// been set as the hashes came, because a filter's size is the count of what it holds — and
-    /// that is known only once the page has ended.
+    /// that is known only once the page has ended. (Internal for its tests, which ask it of the
+    /// one hash nothing written into a row reaches: zero.)
     /// </summary>
-    private struct Set64
+    internal struct Set64
     {
         private ulong[] _slots;
         private int     _mask, _count;

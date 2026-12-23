@@ -232,6 +232,13 @@ public static class DiagnosticsEndpointMapper
                 // means a producer writes maps the index cannot read. Counted at a row's flush
                 // and again at each merge that indexes its page anew, since the process started.
                 indexMalformedExceptionPayloads = indexing.Counters.MalformedExceptionPayloads,
+                // The two places an index is bounded and says less than it might: pages with
+                // more entries than their filters are sized for (an event of megabytes, as a
+                // rule), and groups whose rows bring more property names than a list holds.
+                // Nothing is lost and nothing is logged; a search reads such pages and groups
+                // more often than it need, and a count that grows says the events are coming.
+                indexOverfullPages              = indexing.Counters.OverfullPages,
+                indexGroupsWithCutLists         = indexing.Counters.GroupsWithCutLists,
 
                 // ── Metrics: the EFFECTIVE budgets ─────────────────────────────
                 // What the engine enforces after the explicit-value, floor and budget rules — the

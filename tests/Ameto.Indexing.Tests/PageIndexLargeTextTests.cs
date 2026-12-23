@@ -87,6 +87,42 @@ public sealed class PageIndexLargeTextTests
     }
 
     /// <summary>
+    /// The lengths at which a text first has a second window, and the second first has more than
+    /// what the first left it (<c>GramWindow + GramLength - 2</c> characters): every length from
+    /// two under a window to three past that, and the same around two windows. A page a row,
+    /// so that a text's entries are a filter of their own; one byte a character and two, a
+    /// value, an exception's message and a template.
+    /// </summary>
+    [Theory]
+    [InlineData(128, 5,  8)]
+    [InlineData(128, 8, 64)]
+    [InlineData(128, 4,  1)]
+    public void ATextJustLongerThanAWindowLeavesWhatItWouldHaveLeftWhole(int window, int gramLength, int gramWindow)
+    {
+        var options = new PageIndexOptions { GramLength = gramLength, GramWindow = gramWindow };
+        int overlap = gramWindow + gramLength - 2;
+        var rng     = new Random(window + gramWindow);
+        var pages   = new List<Row[]>();
+        foreach (int windows in (int[])[1, 2])
+            for (int length = windows * window - 2; length <= windows * window + overlap + 3; length++)
+            {
+                pages.Add([new Row(Props(("Body", Letters(rng, length))))]);
+                pages.Add([new Row(Props(("Body", Cyrillic(rng, (length + 1) / 2))))]);   // as many bytes, or one more
+                pages.Add([new Row(Exception: ExceptionShapes.MapBytes(("type", "T"), ("msg", Letters(rng, length))))]);
+                pages.Add([new Row(Template: Letters(rng, length))]);
+            }
+
+        byte[] whole  = Build([.. pages], options, int.MaxValue);
+        byte[] parted = Build([.. pages], options, window);
+        Assert.True(PageIndexSection.TryOpen(whole, pages.Count, out var a));
+        Assert.True(PageIndexSection.TryOpen(parted, pages.Count, out var b));
+        for (int p = 0; p < pages.Count; p++)
+            Assert.True(a.FiltersOf(p, out _, out _, out _).SequenceEqual(b.FiltersOf(p, out _, out _, out _)),
+                        $"page {p} (a text of about {(p / 4 < overlap + 6 ? window : 2 * window) - 2 + p / 4 % (overlap + 6)}): a window of {window} left other filters than the text whole");
+        Assert.True(whole.AsSpan().SequenceEqual(parted));
+    }
+
+    /// <summary>
     /// And what it leaves answers a question: a text that lies across the end of a window is found
     /// in its page and in no other, and a long value asked for whole is found by its hash.
     /// </summary>
@@ -148,6 +184,13 @@ public sealed class PageIndexLargeTextTests
     // ── What the builder holds for a long text ───────────────────────────────
 
     /// <summary>
+    /// What indexing one long text may allocate: the builder's own tables and a window's scratch,
+    /// whatever the text's length. Read at 250 to 340 KB for the texts below; a scratch that
+    /// grew with the text would be megabytes — a quarter of the shortest of them is 1 MB.
+    /// </summary>
+    private const int WindowScratch = 768 * 1024;
+
+    /// <summary>
     /// A text of megabytes is indexed in scratch of a window. Folding and cutting it whole took a
     /// unit a character and eight bytes a gram — eleven times the text allocated for one value,
     /// and twice that when the next was a byte longer. The text repeats itself, so the page's own
@@ -167,9 +210,9 @@ public sealed class PageIndexLargeTextTests
 
         Index(props, error);   // the JIT, and the pools' first arrays
 
-        var readings = AllocationWindows.Measure(Bytes / 2, _ => Index(props, error));
-        Assert.True(readings.Fewest < Bytes / 2,
-                    $"indexing a value and an exception message of {props.Length:N0} bytes allocated {readings} B: more than a window's scratch");
+        var readings = AllocationWindows.Measure(WindowScratch, _ => Index(props, error));
+        Assert.True(readings.Fewest < WindowScratch,
+                    $"indexing a value and an exception message of {props.Length:N0} bytes allocated {readings}: more than a window's scratch");
 
         static void Index(byte[] props, byte[] error)
         {
@@ -191,9 +234,9 @@ public sealed class PageIndexLargeTextTests
 
         Index(template);
 
-        var readings = AllocationWindows.Measure(Units / 2, _ => Index(template));
-        Assert.True(readings.Fewest < Units / 2,
-                    $"indexing a template of {template.Length:N0} units allocated {readings} B: more than a window's scratch");
+        var readings = AllocationWindows.Measure(WindowScratch, _ => Index(template));
+        Assert.True(readings.Fewest < WindowScratch,
+                    $"indexing a template of {template.Length:N0} units allocated {readings}: more than a window's scratch");
 
         static void Index(string template)
         {
@@ -267,6 +310,14 @@ public sealed class PageIndexLargeTextTests
     {
         var text = new StringBuilder(length);
         while (text.Length < length) text.Append((char)(rng.Next(8) == 0 ? ' ' : (rng.Next(2) == 0 ? 'a' : 'A') + rng.Next(26)));
+        return text.ToString();
+    }
+
+    /// <summary>Letters of two bytes each.</summary>
+    private static string Cyrillic(Random rng, int length)
+    {
+        var text = new StringBuilder(length);
+        while (text.Length < length) text.Append((char)('а' + rng.Next(32)));
         return text.ToString();
     }
 

@@ -216,6 +216,8 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
                      "ingestBufferPooledBytes", "ingestBufferBudgetBytes",
                      // Index build: rows written without their @x.* terms.
                      "indexMalformedExceptionPayloads",
+                     // Pages whose rows had more entries than a page's filters are sized for, and groups whose lists were cut.
+                     "indexOverfullPages", "indexGroupsWithCutLists",
                      // Inside logsStorageBytes, and the one part of it retention will never free.
                      "logsQuarantinedBytes",
                      // Inside it too: logs of an older segment format, which retention frees by itself.
