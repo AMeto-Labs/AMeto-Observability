@@ -10,6 +10,19 @@ import { EventsSectionComponent } from './sections/events-section/events-section
 import { RetentionSectionComponent } from './sections/retention-section/retention-section';
 import { UsersSectionComponent } from './sections/users-section/users-section';
 import { ApiKeysSectionComponent } from './sections/api-keys-section/api-keys-section';
+import { AuthService } from '../../core/services/auth.service';
+
+/** What `GET /api/storage-limit` answers on a server whose limit is on. */
+const STORAGE_LIMIT = {
+  enabled: true, maxLogBytes: 200 * 1024 ** 3, minFreeBytes: 20 * 1024 ** 3, logBytes: 1024 ** 3,
+  disk: { path: '/data', totalBytes: 512 * 1024 ** 3, freeBytes: 500 * 1024 ** 3, logsBytes: 1024 ** 3,
+          tracesBytes: 0, metricsBytes: 0, databaseBytes: 0, otherBytes: 11 * 1024 ** 3 },
+  lastRemoval: null, shortened: [], unkept: null,
+};
+const POLICY = {
+  verboseDays: 3, debugDays: 5, informationDays: 14, warningDays: 30,
+  errorDays: 60, fatalDays: 90, metricsDays: 30, tracesDays: 7,
+};
 
 /**
  * A settings page nobody has typed into must not claim unsaved changes.
@@ -52,13 +65,73 @@ describe('Settings — a section that was never touched is not dirty', () => {
     // own doing rather than the user's.
     const http = TestBed.inject(HttpTestingController);
     const req = http.expectOne(r => r.url.includes('retention'));
-    req.flush({
-      verboseDays: 3, debugDays: 5, informationDays: 14, warningDays: 30,
-      errorDays: 60, fatalDays: 90, metricsDays: 30, tracesDays: 7,
-    });
+    req.flush(POLICY);
+    // The tab's second card loads its own limit, and shows it as loaded: not an edit either.
+    http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
     await f.whenStable();
 
     expect(dirty.dirtyTabsList()).toEqual([]);
+    http.verify();
+  });
+
+  it('retention section: an edit in either card is the tab\'s, and one card being clean does not clear the other\'s', async () => {
+    // An administrator: the limit card lets nobody else change it. The service reads the role as it is made.
+    localStorage.setItem('rd_role', 'admin');
+    expect(TestBed.inject(AuthService).isAdmin()).toBe(true);
+    const f = TestBed.createComponent(RetentionSectionComponent);
+    await f.whenStable();
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(r => r.url.includes('retention')).flush(POLICY);
+    http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
+    await f.whenStable();
+    const el = f.nativeElement as HTMLElement;
+    const limitSwitch = el.querySelector<HTMLButtonElement>('app-storage-limit-card .sl-sw')!;
+    const days = el.querySelector<HTMLInputElement>('.retention-grid .days-input')!;
+    const setDays = async (value: string) => {
+      days.value = value;
+      days.dispatchEvent(new Event('input'));
+      await f.whenStable();
+    };
+
+    // The limit card alone.
+    limitSwitch.click();
+    await f.whenStable();
+    expect(dirty.dirtyTabsList()).toEqual(['retention']);
+
+    // Both; then the policy card goes back to what is saved, and the limit card's edit still stands.
+    await setDays('4');
+    expect(dirty.dirtyTabsList()).toEqual(['retention']);
+    await setDays('3');
+    expect(dirty.dirtyTabsList()).toEqual(['retention']);
+
+    // The limit card goes back too.
+    limitSwitch.click();
+    await f.whenStable();
+    expect(dirty.dirtyTabsList()).toEqual([]);
+
+    // And the policy card alone.
+    await setDays('4');
+    expect(dirty.dirtyTabsList()).toEqual(['retention']);
+  });
+
+  it('retention section: the eight windows are two columns of four, levels first', async () => {
+    const f = TestBed.createComponent(RetentionSectionComponent);
+    await f.whenStable();
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(r => r.url.includes('retention')).flush(POLICY);
+    http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
+    await f.whenStable();
+    const el = f.nativeElement as HTMLElement;
+
+    const rows = [...el.querySelectorAll('.retention-grid .level-row')];
+    expect(rows.map(r => r.querySelector('.level-label')!.textContent!.trim()))
+      .toEqual(['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal', 'Metrics', 'Traces']);
+    expect(rows.map(r => r.querySelector<HTMLInputElement>('.days-input')!.value))
+      .toEqual(['3', '5', '14', '30', '60', '90', '30', '7']);
+    expect(rows.every(r => r.querySelector('.dot') !== null)).toBe(true);
+    // The tab's cards, in the order of the page.
+    expect([...el.querySelectorAll('.section__title')].map(t => t.textContent!.trim()))
+      .toEqual(['Retention policy', 'Storage limit']);
   });
 
   it('users section: mounting, with both loads landing, reports nothing dirty', async () => {

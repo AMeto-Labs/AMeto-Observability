@@ -5,6 +5,7 @@ import {
   effect,
   inject,
   signal,
+  viewChild,
   OnInit,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
@@ -13,17 +14,17 @@ import { SectionComponent } from '../../../../shared/components/ui';
 import { ApiService } from '../../../../core/services/api.service';
 import { RetentionDto, RetentionRunResult } from '../../../../core/models/retention.model';
 import { SettingsDirtyService } from '../../settings-dirty.service';
+import { StorageLimitCardComponent } from './storage-limit-card/storage-limit-card';
 
 interface DayField {
   key: keyof RetentionDto;
   label: string;
-  dotClass?: string;
-  icon?: string;
+  dotClass: string;
 }
 
 @Component({
   selector: 'app-retention-section',
-  imports: [LucideAngularModule, FormsModule, SectionComponent],
+  imports: [LucideAngularModule, FormsModule, SectionComponent, StorageLimitCardComponent],
   templateUrl: './retention-section.html',
   styleUrl: './retention-section.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -61,8 +62,8 @@ export class RetentionSectionComponent implements OnInit {
     { key: 'warningDays',     label: 'Warning',     dotClass: 'dot-w' },
     { key: 'errorDays',       label: 'Error',       dotClass: 'dot-e' },
     { key: 'fatalDays',       label: 'Fatal',       dotClass: 'dot-f' },
-    { key: 'metricsDays',     label: 'Metrics',     icon: 'chart-bar' },
-    { key: 'tracesDays',      label: 'Traces',      icon: 'git-branch' },
+    { key: 'metricsDays',     label: 'Metrics',     dotClass: 'dot-metrics' },
+    { key: 'tracesDays',      label: 'Traces',      dotClass: 'dot-traces' },
   ];
 
   /** Map field key → its signal for template binding. */
@@ -85,8 +86,13 @@ export class RetentionSectionComponent implements OnInit {
     );
   });
 
+  /** The tab's other card; its unsaved edits are the tab's too. */
+  private readonly limitCard = viewChild(StorageLimitCardComponent);
+
   constructor() {
-    effect(() => this.dirtyService.mark('retention', this.dirty()));
+    // One flag for the tab, whichever of its cards has an edit: each card marking the tab for
+    // itself would have the last one to speak clear what another had set.
+    effect(() => this.dirtyService.mark('retention', this.dirty() || !!this.limitCard()?.dirty()));
   }
 
   ngOnInit(): void {

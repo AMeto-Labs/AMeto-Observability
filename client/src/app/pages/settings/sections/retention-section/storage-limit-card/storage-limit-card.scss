@@ -1,0 +1,275 @@
+.sublabel {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+
+  &.err {
+    color: var(--error);
+  }
+}
+
+.hint {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* ── The switch: the one the AI / MCP section uses, 28 × 16 ─────────────── */
+.sw-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sw-label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+}
+
+.sl-sw {
+  position: relative;
+  flex-shrink: 0;
+  width: 28px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  transition: background .12s, border-color .12s;
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: left .12s, background .12s;
+  }
+
+  &[aria-checked='true'] {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
+  &[aria-checked='true']::after {
+    left: 14px;
+    background: var(--text-on-accent);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: .5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* ── The two sizes ──────────────────────────────────────────────────────── */
+.sizes {
+  display: grid;
+  grid-template-columns: 210px 72px auto;
+  align-items: center;
+  justify-content: start;
+  gap: 8px;
+  font-size: var(--fs-sm);
+
+  label {
+    color: var(--text-secondary);
+  }
+}
+
+.size-input {
+  width: 72px;
+  height: var(--ctl-h);
+  padding: 0 8px;
+  background: var(--bg-main);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: right;
+  outline: none;
+  /* The arrows of a number input take a third of 72 px and step by one gigabyte nobody means. */
+  appearance: textfield;
+
+  &::-webkit-outer-spin-button,
+  &::-webkit-inner-spin-button {
+    appearance: none;
+    margin: 0;
+  }
+
+  &:focus {
+    border-color: var(--accent);
+  }
+
+  &:disabled {
+    opacity: .6;
+  }
+}
+
+.unit {
+  color: var(--text-muted);
+}
+
+/* ── What keeping the limit cost, and a limit that cannot be kept ───────── */
+.banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 800px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-base);
+
+  lucide-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--accent);
+  }
+
+  &.err {
+    border-color: color-mix(in srgb, var(--error) 40%, transparent);
+    background: var(--error-soft);
+
+    lucide-icon {
+      color: var(--error);
+    }
+  }
+}
+
+/* ── The meters ─────────────────────────────────────────────────────────── */
+.meters {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 800px;
+  margin-top: 2px;
+
+  &:empty {
+    display: none;
+  }
+}
+
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-dense);
+  color: var(--text-primary);
+
+  b {
+    font-weight: var(--fw-medium);
+    overflow-wrap: anywhere;
+  }
+}
+
+.track {
+  position: relative;
+  display: flex;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg-card);
+
+  i {
+    display: block;
+    height: 100%;
+  }
+
+  .fill {
+    border-radius: 4px 0 0 4px;
+    background: var(--accent);
+
+    &.whole {
+      border-radius: 4px;
+    }
+  }
+
+  .over {
+    border-radius: 0 4px 4px 0;
+    background: var(--error);
+  }
+
+  .mark {
+    position: absolute;
+    top: -3px;
+    bottom: -3px;
+    width: 1px;
+    background: var(--text-primary);
+  }
+
+  &.stacked {
+    overflow: hidden;
+  }
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  i {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14);
+  }
+
+  b {
+    font-weight: var(--fw-medium);
+    color: var(--text-primary);
+  }
+}
+
+.p-logs    { background: var(--accent); }
+.p-traces  { background: var(--svc-color); }
+.p-metrics { background: var(--info); }
+.p-db      { background: var(--success); }
+.p-other   { background: var(--text-muted); }
+.p-free    { background: var(--bg-elevated); }
+
+/* ── Footer ─────────────────────────────────────────────────────────────── */
+.card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.save-error {
+  font-size: var(--fs-xs);
+  color: var(--error);
+}

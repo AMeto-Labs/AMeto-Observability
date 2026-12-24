@@ -10,6 +10,7 @@ import {
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
+import { StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import { CompareTracesDto, LatencyServiceDto, SpanDto, SpanQueryParams, TraceQueryRequest, TraceRowDto, TraceStatsDto } from '../models/span.model';
@@ -435,6 +436,14 @@ export class ApiService {
 
   runRetention(): Observable<RetentionRunResult> {
     return this.http.post<RetentionRunResult>('/api/retention/run', null);
+  }
+
+  getStorageLimit(): Observable<StorageLimitStatus> {
+    return this.http.get<StorageLimitStatus>('/api/storage-limit');
+  }
+
+  putStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitStatus> {
+    return this.http.put<StorageLimitStatus>('/api/storage-limit', limit);
   }
 
   getDiagnostics(): Observable<DiagnosticsDto> {

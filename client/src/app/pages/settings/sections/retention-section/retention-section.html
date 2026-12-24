@@ -1,23 +1,14 @@
 <app-section title="Retention policy">
-  <span class="sublabel">
-    How long events are kept per log level, 1 to 36 500 days; 36 500 (100 years) keeps data indefinitely.
-    The retention worker runs every hour. Changes take effect on the next run.
-  </span>
+  <span class="sublabel">1–36 500 days. The worker runs every hour.</span>
 
   @if (loading()) {
     <span class="sublabel">Loading…</span>
   } @else {
     <div class="retention-grid">
       @for (f of fields; track f.key) {
-        <div class="level-label">
-          @if (f.dotClass) {
-            <div class="dot" [class]="f.dotClass"></div>
-          } @else if (f.icon) {
-            <lucide-icon [name]="f.icon" [size]="12" style="margin-right:4px" />
-          }
-          {{ f.label }}
-        </div>
-        <div class="days-control">
+        <label class="level-row">
+          <span class="dot" [class]="f.dotClass"></span>
+          <span class="level-label">{{ f.label }}</span>
           <input
             class="days-input"
             type="number"
@@ -28,7 +19,7 @@
             [title]="f.label + ' retention days'"
           />
           <span class="days-unit">days</span>
-        </div>
+        </label>
       }
     </div>
 
@@ -57,3 +48,5 @@
     </div>
   }
 </app-section>
+
+<app-storage-limit-card />
