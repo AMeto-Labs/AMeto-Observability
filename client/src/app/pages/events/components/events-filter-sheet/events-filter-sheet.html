@@ -1,7 +1,7 @@
 <app-bottom-sheet label="Log filters" (closed)="close()">
   <div class="bs-head">
     <h2 class="bs-title">Filters</h2>
-    <span class="bs-note">{{ store.isAggregation() ? 'Aggregation' : fmtCount(store.totalCount()) + ' events loaded' }}</span>
+    <span class="bs-note">{{ store.isAggregation() ? 'Aggregation' : fmtCount(store.loadedCount()) + ' events loaded' }}</span>
   </div>
 
   <div class="bs-scroll fs-body">

@@ -68,6 +68,7 @@ describe('Events live tail — one publication per frame, newest first', () => {
       // The store reaches for these on the paths a restart travels; none is under test.
       streamEvents: () => NEVER,
       aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };

@@ -3,6 +3,7 @@ import { LucideAngularModule } from 'lucide-angular';
 
 import { LEVELS } from '../../../core/models/event.model';
 import { OverlayPanelRef } from '../../../shared/services/overlay';
+import { fmtShort } from '../store/events-volume.util';
 
 /** Input handed to the levels dropdown via {@link OverlayPanelRef.data}. */
 export interface LevelsDropdownData {
@@ -94,8 +95,6 @@ export class LevelsDropdownComponent {
     this.ref.close(new Set(this.pending()));
   }
 
-  fmtCount(n: number | undefined): string {
-    if (!n) return '0';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
-  }
+  /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
+  readonly fmtCount = fmtShort;
 }

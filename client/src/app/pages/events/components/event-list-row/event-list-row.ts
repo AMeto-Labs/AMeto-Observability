@@ -50,6 +50,8 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
     '[class.ev-phone]':       'phone()',
     '[class.ev-dateless]':    'dateless()',
     '[class.ev-touch]':       'touch()',
+    '[class.ev-marked]':      'mark() !== null',
+    '[class.ev-anchor]':      'anchor()',
   },
 })
 export class EventListRowComponent {
@@ -67,6 +69,14 @@ export class EventListRowComponent {
   readonly dateless = input<boolean>(false);
   /** A touch screen: a long press opens the message actions; the right-click menu is not offered. */
   readonly touch = input<boolean>(false);
+  /**
+   * A look-around's dot after the level badge: true where the row matches the filter that is set
+   * aside, false where it does not — the place is kept, so the columns stay in line — and null
+   * outside a look-around, where there is no such column.
+   */
+  readonly mark = input<boolean | null>(null);
+  /** The event a look-around is around: drawn as the selected row is, with an `anchor` tag. */
+  readonly anchor = input<boolean>(false);
 
   // ── Outputs ───────────────────────────────────────────────────────────
   /** Row clicked — parent opens the detail drawer for this event. */

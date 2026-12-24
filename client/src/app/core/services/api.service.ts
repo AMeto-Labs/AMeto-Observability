@@ -1,7 +1,9 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, filter, map } from 'rxjs';
-import { EventDto, EventQueryParams, StatsDto, EventCountsDto, AggregationDto } from '../models/event.model';
+import {
+  EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto,
+} from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
   AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
@@ -286,6 +288,26 @@ export class ApiService {
     if (params.bucket) p.set('bucket', String(params.bucket));
     if (params.service) p.set('service', params.service);
     return this.http.get<EventCountsDto>(`/api/events/counts?${p.toString()}`);
+  }
+
+  /**
+   * Counts the events a filter matches, by time bucket and level (the chart above the log list).
+   * Emits every frame the server sends — each is the whole answer so far, newest buckets first —
+   * and completes on `done`. A count the server stopped at its budget still completes: its last
+   * frame carries `partial`. One that could not start at all errors with the reason.
+   */
+  streamEventCounts(params: { filter?: string; from?: string; to?: string; bucket?: number }): Observable<EventCountsFrameDto> {
+    const p = new URLSearchParams();
+    if (params.filter) p.set('filter', params.filter);
+    if (params.from) p.set('from', params.from);
+    if (params.to) p.set('to', params.to);
+    if (params.bucket) p.set('bucket', String(params.bucket));
+    return this.rowsOnly(this.streamJson<EventCountsFrameDto>('/api/events/counts/stream', p, {
+      queryErrorMessage:  'The count failed',
+      connectionMessage:  'The connection was lost',
+      explainSilentFailure: report =>
+        this.explainQueryFailure(params, 'The connection was lost', report),
+    }));
   }
 
   /**

@@ -15,6 +15,7 @@ import {
 } from '../../../../shared/components/date-range-dropdown/date-range-dropdown';
 import { EventsStore } from '../../store/events.store';
 import { LOGS_QUICK_RANGES, PRESET_LABELS } from '../../store/events-filter.util';
+import { fmtShort } from '../../store/events-volume.util';
 
 /**
  * Filter options bar: date-range / levels / services dropdown triggers, the
@@ -53,10 +54,8 @@ export class EventsFilterBarComponent {
   readonly datePresets = LOGS_QUICK_RANGES.map(value => ({ label: PRESET_LABELS[value], value }));
   readonly pageSizeOptions = [50, 100, 150, 300, 500];
 
-  fmtCount(n: number | undefined): string {
-    if (!n) return '0';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
-  }
+  /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
+  readonly fmtCount = fmtShort;
 
   isLevelActive(level: string): boolean {
     return this.store.activeLevels().has(level);
@@ -81,7 +80,7 @@ export class EventsFilterBarComponent {
     this.levelsDropdownOpen.set(true);
     this.levelsRef = this.dropdown.open<LevelsDropdownComponent, LevelsDropdownResult, LevelsDropdownData>(
       LevelsDropdownComponent,
-      { origin, data: { active: this.store.activeLevels(), counts: this.store.levelCounts(), total: this.store.totalCount() } },
+      { origin, data: { active: this.store.activeLevels(), counts: this.store.levelCounts(), total: this.store.allLevelsCount() } },
     );
     const result = await this.levelsRef.closed;
     this.levelsDropdownOpen.set(false);
@@ -100,7 +99,7 @@ export class EventsFilterBarComponent {
         selected: this.store.selectedServices(),
         services: this.store.availableServices(),
         counts: this.store.serviceCounts(),
-        total: this.store.totalCount(),
+        total: this.store.loadedCount(),   // the services are counted over the rows on the page
       } },
     );
     const result = await this.servicesRef.closed;

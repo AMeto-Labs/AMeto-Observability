@@ -528,6 +528,10 @@
     }
     @if (menuType() === 'timestamp') {
       <div class="ctx-label">{{ event()['@t'] | date: 'yyyy-MM-dd HH:mm:ss.SSS' }}</div>
+      @if (surrounding()) {
+        <button class="accent" (click)="lookAround()"><lucide-icon name="crosshair" [size]="13" />Surrounding events</button>
+        <hr />
+      }
       <div class="ctx-label">Seek window (±)</div>
       <button (click)="seek(5)"><lucide-icon name="clock" [size]="13" />± 5 seconds</button>
       <button (click)="seek(30)"><lucide-icon name="clock" [size]="13" />± 30 seconds</button>

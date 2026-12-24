@@ -444,6 +444,86 @@ export function setLevelsClause(expr: string, levels: Set<string>): string {
   return stripped.trim() ? `${clause} and ${stripped.trim()}` : clause;
 }
 
+/** A filter with its level picks set aside — see {@link splitLevels}. */
+export interface LevelSplit {
+  /** The filter without the conjuncts that were set aside; '' when it held nothing else. */
+  rest: string;
+  /** The levels those conjuncts admit between them, as LEVELS spells them; null when none was set aside. */
+  levels: string[] | null;
+}
+
+/**
+ * The levels one conjunct admits when it is a plain test of `@l` against level names —
+ * `@l = 'Error'`, `@l <> 'Debug'`, `@l in ['Error', 'Fatal']`, `@l not in […]`, inside any
+ * parentheses — or null for anything else. The names are the server's six, in any case: it
+ * compares them without case and knows no alias in a comparison (`@l = 'Info'` matches nothing),
+ * so a clause naming anything else is left for the server to read.
+ */
+function plainLevelTest(conjunct: string): Set<string> | null {
+  const lexed = lex(conjunct);
+  if (lexed.open) return null;
+  const t = unwrapped(lexed.tokens);
+  if (t[0]?.kind !== 'ident' || t[0].text !== '@l') return null;
+
+  const canonical = (k: number): string | null =>
+    t[k]?.kind === 'string'
+      ? (LEVELS as readonly string[]).find(l => l.toLowerCase() === t[k].text.toLowerCase()) ?? null
+      : null;
+  const except = (names: Set<string>) => new Set((LEVELS as readonly string[]).filter(l => !names.has(l)));
+
+  if (t[1]?.kind === 'op' && (t[1].text === '=' || t[1].text === '<>' || t[1].text === '!=')) {
+    const name = canonical(2);
+    if (name === null || t.length !== 3) return null;
+    return t[1].text === '=' ? new Set([name]) : except(new Set([name]));
+  }
+
+  let p = 1;
+  const word = (k: number, w: string) => t[k]?.kind === 'ident' && t[k].text.toLowerCase() === w;
+  const negated = word(p, 'not');
+  if (negated) p++;
+  if (!word(p, 'in') || !isPunct(t[p + 1], '[')) return null;
+  const names = new Set<string>();
+  for (p += 2; ; ) {
+    const name = canonical(p);
+    if (name === null) break;
+    names.add(name);
+    p++;
+    if (!isPunct(t[p], ',')) break;
+    p++;                                                      // the parser takes a trailing comma
+  }
+  if (names.size === 0 || !isPunct(t[p], ']') || p + 1 !== t.length) return null;
+  return negated ? except(names) : names;
+}
+
+/**
+ * Sets a filter's level picks aside: its top-level AND conjuncts that are plain tests of `@l`
+ * ({@link plainLevelTest}) are taken out, and the levels they admit between them are returned
+ * beside what is left. What is left is still the user's filter, word for word, and still tests
+ * whatever else it tested — a level under a `not` or in an `or`, the `Level` spelling, a bare
+ * level name — so asking the server for `rest` and keeping the series of `levels` is the same
+ * question as the whole filter, asked in a way that also answers it for every other level.
+ *
+ * <p>A filter with a top-level `or` has no conjunct that constrains every row, and one with no
+ * plain level test has nothing to set aside: both come back whole, with `levels` null.</p>
+ */
+export function splitLevels(expr: string): LevelSplit {
+  const conjuncts = topLevelConjuncts(expr);
+  if (conjuncts === null) return { rest: expr.trim(), levels: null };
+
+  const tests: Set<string>[] = [];
+  const kept: string[] = [];
+  for (const conjunct of conjuncts) {
+    const admits = plainLevelTest(conjunct);
+    if (admits === null) kept.push(conjunct); else tests.push(admits);
+  }
+  if (tests.length === 0) return { rest: expr.trim(), levels: null };
+  // Two picks are both conditions: what they admit between them is what every one of them does.
+  return {
+    rest: kept.join(' and '),
+    levels: (LEVELS as readonly string[]).filter(l => tests.every(t => t.has(l))),
+  };
+}
+
 /**
  * `s` as a string literal the server's lexer reads back as `s`. It ends a string at a lone quote
  * and takes a backslash as an escape of the character after it, so `'O'Brien'` was the name `O`

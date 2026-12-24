@@ -89,6 +89,29 @@ export interface EventCountsDto {
   levels?: EventCountLevel[];
 }
 
+/**
+ * One frame of GET /api/events/counts/stream: the events a FILTER matches, by time bucket and
+ * level, as far as they are counted. Every frame is the whole answer so far; the last one before
+ * the stream ends is the answer.
+ */
+export interface EventCountsFrameDto {
+  bucketSeconds: number;
+  /** Bucket start timestamps (unix milliseconds). The first holds the window's start, the last its end. */
+  buckets: number[];
+  /**
+   * The start (unix milliseconds) of the oldest bucket that is counted. Every bucket from it on is
+   * final; every bucket before it holds zeros that are not a count yet — or, in a frame that
+   * carries `partial`, never will be.
+   */
+  countedFrom: number;
+  /** The events counted so far. */
+  total: number;
+  /** Only the levels that have an event so far. */
+  levels: EventCountLevel[];
+  /** Why the count stopped before the start of the window; the frame is then the last one. */
+  partial?: string;
+}
+
 /** One row of an aggregation table (GET /api/events/aggregate). */
 export interface AggregationRowDto {
   /** Group key values, aligned with `keyColumns`. Null = the event carried no such value. */

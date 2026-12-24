@@ -47,7 +47,7 @@
   <div class="sep-v"></div>
   <div class="lc-chips">
     <button class="lc-chip lc-all" [class.active]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
-      ALL <span class="lc-num">{{ fmtCount(store.totalCount()) }}</span>
+      ALL <span class="lc-num">{{ fmtCount(store.allLevelsCount()) }}</span>
     </button>
     @for (lvl of levelItems; track lvl.key) {
       <button

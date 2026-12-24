@@ -212,6 +212,10 @@ export class EventDetailComponent {
   touch = input<boolean>(false);
   filterSelected = output<string>();
   seekRequested  = output<{ from: Date; to: Date }>();
+  /** Offers "Surrounding events" in the Timestamp menu. Off where the host has no list to show them in. */
+  surrounding = input<boolean>(false);
+  /** "Surrounding events" was picked for this event. */
+  surroundingRequested = output<void>();
   /** Bind a timestamp to one side of the parent time-range inputs. */
   timeRangeBound = output<{ side: 'from' | 'to'; date: Date }>();
   /** Header close button — the parent hides the drawer. */
@@ -846,6 +850,11 @@ export class EventDetailComponent {
 
   findTo(): void {
     this.seekRequested.emit({ from: new Date(0), to: new Date(this.event()['@t']) });
+    this.menuType.set(null);
+  }
+
+  lookAround(): void {
+    this.surroundingRequested.emit();
     this.menuType.set(null);
   }
 

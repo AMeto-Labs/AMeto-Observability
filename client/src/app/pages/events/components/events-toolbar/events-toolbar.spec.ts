@@ -27,7 +27,7 @@ describe('the Logs toolbar', () => {
       live: signal(false), toggleLive: vi.fn(), isAggregation: signal(false),
       signalsPanelOpen: signal(false), toggleSignalsPanel: vi.fn(), openFilterSheet: vi.fn(),
       restrictionCount: signal(0), allLevelsActive: signal(true), toggleAllLevels: vi.fn(), toggleLevel: vi.fn(),
-      activeLevels: signal(new Set<string>()), levelCounts: signal<Record<string, number>>({}), totalCount: signal(0),
+      activeLevels: signal(new Set<string>()), levelCounts: signal<Record<string, number>>({}), totalCount: signal(0), allLevelsCount: signal(0), around: signal(null),
       timePreset: signal('1d'),
       // Counted: the real one walks the properties of every loaded event.
       knownPropPaths: vi.fn(() => ['RequestPath', 'Elapsed']),
