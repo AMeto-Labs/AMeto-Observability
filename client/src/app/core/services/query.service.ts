@@ -2,7 +2,7 @@ import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable, catchError, map, throwError } from 'rxjs';
 
-import { QueryFieldsDto, QueryTableDto, SavedQueryDto } from '../models/query.model';
+import { QueryField, QueryFieldsDto, QuerySourceName, QueryTableDto, SavedQueryDto } from '../models/query.model';
 import { parseExactJson } from '../../shared/utils/exact-json';
 
 /** The Query page's side of the API: running a query, the fields there are, the queries kept by name. */
@@ -24,8 +24,8 @@ export class QueryService {
     );
   }
 
-  fields(): Observable<QueryFieldsDto> {
-    return this.http.get<QueryFieldsDto>('/api/query/fields');
+  fields(of: QuerySourceName): Observable<readonly QueryField[]> {
+    return this.http.get<QueryFieldsDto>(`/api/query/fields?source=${of}`).pipe(map(found => found.fields.map(f => ({ ...f, of }))));
   }
 
   saved(): Observable<SavedQueryDto[]> {

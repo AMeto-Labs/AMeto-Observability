@@ -1,0 +1,304 @@
+using System.Buffers;
+using MessagePack;
+using Microsoft.Extensions.Logging.Abstractions;
+using Ameto.Query;
+using Ameto.Query.Filtering;
+using Ameto.Server;
+using Ameto.Testing;
+using Ameto.Tracing;
+using Ameto.Tracing.Storage;
+
+namespace Ameto.Integration.Tests;
+
+/// <summary>
+/// <c>from spans</c> over the trace store itself, both tiers: a filter finds there what it finds in a list of the same spans,
+/// a page at a time, and what could not be read is said.
+/// </summary>
+public sealed class TraceSpanSourceTests : IDisposable
+{
+    private const long Ms = 1_000_000L;
+
+    private static readonly DateTimeOffset Base     = new(2026, 9, 1, 12, 0, 0, TimeSpan.Zero);
+    private static readonly long           BaseNano = Base.ToUnixTimeMilliseconds() * Ms;
+
+    private readonly string                   _dir = Path.Combine(Path.GetTempPath(), "ameto-spansource-" + Guid.NewGuid().ToString("N"));
+    private readonly List<TraceStorageEngine> _engines = [];
+
+    public TraceSpanSourceTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        foreach (var e in _engines) e.Dispose();
+        TestDataDirectory.Delete(_dir);
+    }
+
+    private TraceStorageEngine Engine(string name)
+    {
+        var e = new TraceStorageEngine(Path.Combine(_dir, name), NullLogger<TraceStorageEngine>.Instance);
+        _engines.Add(e);
+        return e;
+    }
+
+    private static void Flush(TraceStorageEngine e)
+    {
+        e.FlushHotTier();
+        e.WaitForFlushForTest();
+    }
+
+    // ── The corpus ────────────────────────────────────────────────────────────
+
+    private static readonly string[] Services = ["shop", "Shop", "pay", "", "stock"];
+
+    /// <summary>A span of every kind there is, some at one instant, their durations not whole milliseconds.</summary>
+    private static SpanIngestItem Item(int i)
+    {
+        var random = new Random(i);
+        var buffer = new ArrayBufferWriter<byte>();
+        var w      = new MessagePackWriter(buffer);
+        int left   = i % 7 == 0 ? 0 : 3;
+        w.WriteMapHeader(left);
+        if (left > 0)
+        {
+            w.Write("http.route");       w.Write("/r" + i % 13);
+            w.Write("http.status_code"); if (i % 3 == 0) w.Write("500"); else w.Write(200 + i % 5);
+            w.Write("cache.hit");        w.Write(i % 2 == 0);
+        }
+        w.Flush();
+        return new SpanIngestItem
+        {
+            TraceId = new TraceId(0xA0, (ulong)(i / 5 + 1)), SpanId = new SpanId((ulong)(i + 1)),
+            ParentSpanId      = i % 5 == 0 ? default : new SpanId((ulong)(i / 5 * 5 + 1)),
+            StartTimeUnixNano = BaseNano + i / 3 * 7 * Ms / 2 + (i % 3 == 0 ? 137 : 0),
+            DurationNanos     = i % 11 == 0 ? 500 * Ms : random.NextInt64(2_000 * Ms),
+            Name = i % 4 == 0 ? "GET /r" + i % 13 : "db.query", ServiceName = Services[i % Services.Length],
+            Kind = (SpanKind)(i % 6), Status = (SpanStatusCode)(i % 3), AttributesBytes = buffer.WrittenSpan.ToArray(),
+        };
+    }
+
+    private static SpanEvent Row(SpanIngestItem s) => TraceSpanSource.RowOf(new SpanRecord
+    {
+        TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = s.StartTimeUnixNano,
+        DurationNanos = s.DurationNanos, Name = s.Name, ServiceName = s.ServiceName, Kind = s.Kind, Status = s.Status,
+        AttributesBytes = s.AttributesBytes,
+    }, new SpanEvent());
+
+    private static string Text(SpanEvent s) =>
+        $"{s.TraceIdLo}/{s.SpanId}<{s.ParentSpanId} {s.Timestamp.UtcTicks} {s.DurationNanos} {s.MessageTemplate} {s.ServiceName} {s.Status} {s.Kind} " +
+        $"{FilterEvaluator.ReadProperty(s, "http.route")} {FilterEvaluator.ReadProperty(s, "http.status_code")}";
+
+    private static CompiledFilter Filter(string? where)
+    {
+        string? text = where is null ? null : AggregationParser.ParseStatement("from spans where " + where).FilterText;
+        return FilterScan.PrepareAsync(null!, text, null, null, source: QuerySource.Spans).GetAwaiter().GetResult().Filter;   // no subquery: nothing is asked
+    }
+
+    private static async Task<(List<SpanEvent> Spans, string? Partial)> ScanAsync(
+        ITraceProvider store, string? where, DateTimeOffset? from = null, DateTimeOffset? to = null, int count = int.MaxValue,
+        int page = TraceSpanSource.PageSpans, CancellationToken ct = default)
+    {
+        var report = new SpanScanReport();
+        var spans  = new List<SpanEvent>();
+        await foreach (var span in new TraceSpanSource(store, page).ScanAsync(Filter(where), from, to, count, report, ct)) spans.Add(span);
+        return (spans, report.PartialReason);
+    }
+
+    // ── A filter finds what it finds ──────────────────────────────────────────
+
+    public static TheoryData<string?> Filters =>
+    [
+        null,
+        "@service = 'shop'",
+        "@service = 'SHOP' and @status = 'error'",
+        "@service = 'nobody'",
+        "@status = 'Ok'",
+        "@status = 'Broken'",
+        "@duration = 500",
+        "@duration > 500",
+        "@duration >= 500 and @duration < 1200.25",
+        "@parent = null",
+        "@parent = null and @service = 'stock' and @duration > 100",
+        "not has(@parent) and @status != 'Ok'",
+        "@name = 'DB.QUERY' and @kind = 'Client'",
+        "@name like 'GET /r1%'",
+        "http.route = '/r3'",
+        "http.status_code = 500",
+        "http.status_code >= 203",
+        "cache.hit = true and @status = 'Error'",
+        "http.route = '/r3' or @status = 'Error'",
+        "not (@service = 'shop')",
+        "has(http.route) and not has(@service)",
+        "query",
+        "@tr = '00000000000000a00000000000000007'",
+        "@tr = '00000000000000A00000000000000007' and @parent != null",
+        "@tr = '00000000000000a0000000000000ffff'",
+        "@tr in ['00000000000000a00000000000000007', '00000000000000a00000000000000009']",
+        "@sp = '0000000000000010'",
+        "@t >= '2026-09-01T12:00:00.4Z' and @t < '2026-09-01T12:00:00.9Z'",
+        "@t < '2026-09-01T12:00:00.0035Z'",
+        "@t = '2026-09-01T12:00:00.0000001Z'",
+    ];
+
+    [Theory]
+    [MemberData(nameof(Filters))]
+    public async Task The_store_finds_what_the_filter_does(string? where)
+    {
+        const int Count = 1_500;
+        var e     = Engine("all");
+        var items = Enumerable.Range(0, Count).Select(Item).ToArray();
+        // One segment, a second one over the same time, and the rest unflushed.
+        foreach (var item in items.Where(static (_, i) => i % 3 == 0)) e.WriteSpan(item);
+        Flush(e);
+        foreach (var item in items.Where(static (_, i) => i % 3 == 1)) e.WriteSpan(item);
+        Flush(e);
+        foreach (var item in items.Where(static (_, i) => i % 3 == 2)) e.WriteSpan(item);
+
+        var filter = Filter(where);
+        foreach (var (from, to) in new (DateTimeOffset?, DateTimeOffset?)[]
+                 {
+                     (null, null),
+                     (Base.AddMilliseconds(200), Base.AddMilliseconds(1_000)),
+                     (Base.AddTicks(1), Base.AddTicks(1)),
+                     (Base.AddDays(1), null),
+                 })
+        {
+            var expected = items.Select(Row)
+                .Where(s => (from is null || s.Timestamp >= from) && (to is null || s.Timestamp <= to) && filter.Matches(s))
+                .Select(Text).Order(StringComparer.Ordinal).ToArray();
+
+            foreach (int page in new[] { 7, 100, TraceSpanSource.PageSpans })
+            {
+                var (spans, partial) = await ScanAsync(e, where, from, to, page: page);
+                Assert.Equal(expected, spans.Select(Text).Order(StringComparer.Ordinal));
+                Assert.Null(partial);
+                for (int i = 1; i < spans.Count; i++) Assert.True(spans[i].Timestamp <= spans[i - 1].Timestamp, "newest first");
+            }
+        }
+        if (where is null) Assert.Equal(Count, (await ScanAsync(e, null)).Spans.Count);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(10)]
+    [InlineData(250)]
+    public async Task It_stops_at_as_many_as_are_asked_for(int count)
+    {
+        var e = Engine("count");
+        for (int i = 0; i < 300; i++) e.WriteSpan(Item(i));
+        var all = (await ScanAsync(e, null)).Spans;
+        foreach (int page in new[] { 7, 100 })
+        {
+            // Which of the spans of one instant are the last to get in is not said.
+            var some = (await ScanAsync(e, null, count: count, page: page)).Spans;
+            Assert.Equal(all[..count].ConvertAll(static s => s.Timestamp), some.ConvertAll(static s => s.Timestamp));
+            Assert.Equal(count, some.Select(static s => s.SpanId).Distinct().Count());
+        }
+    }
+
+    // ── What is not all there ─────────────────────────────────────────────────
+
+    [Fact]
+    public async Task More_spans_at_an_instant_than_two_pages_are_said_and_passed()
+    {
+        var e = Engine("instant");
+        SpanIngestItem At(int i, long nano) => new()
+        {
+            TraceId = new TraceId(1, 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = nano, DurationNanos = 1, Name = "a", ServiceName = "s",
+        };
+        for (int i = 0; i < 5; i++)   e.WriteSpan(At(i, BaseNano + i));
+        for (int i = 5; i < 105; i++) e.WriteSpan(At(i, BaseNano + 1_000 * Ms));
+        for (int i = 105; i < 108; i++) e.WriteSpan(At(i, BaseNano + 2_000 * Ms + i));
+
+        var (spans, partial) = await ScanAsync(e, null, page: 10);
+        Assert.Contains("more spans start at one instant", partial);
+        Assert.Equal(5, spans.Count(static s => s.SpanId <= 5));   // those below it are here
+        Assert.Equal(3, spans.Count(static s => s.SpanId > 105));
+        Assert.Equal(spans.Count, spans.Select(static s => s.SpanId).Distinct().Count());
+        Assert.InRange(spans.Count, 8 + 10, 8 + 20);
+
+        (spans, partial) = await ScanAsync(e, null);
+        Assert.Equal((108, null), (spans.Count, partial));
+    }
+
+    [Fact]
+    public async Task A_file_that_cannot_be_read_is_said_when_the_query_comes_to_it()
+    {
+        var e = Engine("faults");
+        for (int i = 0; i < 20; i++) e.WriteSpan(Item(i));
+        Flush(e);
+        var old = Assert.Single(e.ColdSegmentsForTest);
+        for (int i = 3_000; i < 3_020; i++) e.WriteSpan(Item(i));
+
+        e._scanSegmentOpeningForTest = s => { if (ReferenceEquals(s, old)) throw new UnauthorizedAccessException("held"); };
+        var (spans, partial) = await ScanAsync(e, null);
+        Assert.Equal(20, spans.Count);
+        Assert.Contains("could not be opened just now", partial);
+
+        e._scanSegmentOpeningForTest = s => { if (ReferenceEquals(s, old)) throw new InvalidDataException("damaged"); };
+        (spans, partial) = await ScanAsync(e, null);
+        Assert.Equal(20, spans.Count);
+        Assert.Contains("cannot be read", partial);
+
+        // The newest ten are all here, whatever is the matter with what is older.
+        (spans, partial) = await ScanAsync(e, null, count: 10, page: 10);
+        Assert.Equal((10, null), (spans.Count, partial));
+    }
+
+    [Fact]
+    public async Task Out_of_time_it_ends_with_what_it_has()
+    {
+        var e = Engine("time");
+        for (int i = 0; i < 100; i++) e.WriteSpan(Item(i));
+
+        using var spent = new CancellationTokenSource();
+        await spent.CancelAsync();
+        foreach (string? where in new[] { null, "@tr = '00000000000000a00000000000000007'" })
+            Assert.Empty((await ScanAsync(e, where, ct: spent.Token)).Spans);
+
+        using var time = new CancellationTokenSource();
+        int taken = 0;
+        await foreach (var _ in new TraceSpanSource(e, 10).ScanAsync(Filter(null), null, null, int.MaxValue, new SpanScanReport(), time.Token))
+            if (++taken == 5) await time.CancelAsync();
+        Assert.InRange(taken, 5, 30);   // the page it was in, and no other
+    }
+
+    /// <summary>A store that has shut down answers every read with nothing, which must not look like an answer (#95).</summary>
+    [Fact]
+    public async Task A_store_that_has_shut_down_is_said()
+    {
+        var e = Engine("closed");
+        e.LoadColdSegments();
+        Assert.Null(QueryEndpointMapper.Closed(QuerySource.Spans, null!, e));
+        await e.DisposeAsync();
+        Assert.NotNull(QueryEndpointMapper.Closed(QuerySource.Spans, null!, e));
+        Assert.Null(QueryEndpointMapper.Closed(QuerySource.Spans, null!, null));
+    }
+
+    // ── What it costs ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A scan asks its filter about every span, and there may be millions: one that does not match costs no object of its own.
+    /// The text of an attribute compared is made anew for each, as it is for an event.
+    /// </summary>
+    [Theory]
+    [InlineData("@name = 'nothing' and has(http.route)", 4)]
+    [InlineData("@tr = '00000000000000a10000000000000007' or @tr = '00000000000000a10000000000000009'", 4)]
+    [InlineData("http.route = '/nowhere'", 40)]
+    public async Task A_span_that_does_not_match_allocates_next_to_nothing(string where, int most)
+    {
+        const int Count = 40_000;
+        var e = Engine("alloc-" + where.Length);
+        for (int i = 0; i < Count; i++) e.WriteSpan(Item(i));
+        Flush(e);
+        Assert.Empty((await ScanAsync(e, where)).Spans);   // warm
+
+        long fewest = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            var scan = ScanAsync(e, where);
+            Assert.True(scan.IsCompletedSuccessfully);     // on this thread, all of it
+            fewest = Math.Min(fewest, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        Assert.True(fewest < (long)most * Count, $"{fewest} bytes over {Count} spans");
+    }
+}

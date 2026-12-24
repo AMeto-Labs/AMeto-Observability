@@ -6,7 +6,7 @@ namespace Ameto.Query;
 /// <summary>What a column of a <see cref="QueryTable"/> is.</summary>
 public enum TableColumnRole
 {
-    /// <summary>A field of an event.</summary>
+    /// <summary>A field of an event or a span.</summary>
     Field,
     /// <summary>What the rows are grouped by.</summary>
     Key,
@@ -19,7 +19,7 @@ public readonly record struct TableColumn(string Name, TableColumnRole Role);
 /// <summary>The one shape every query answers with, whichever kind it is.</summary>
 public sealed class QueryTable
 {
-    /// <summary>True when a row is a group of events, false when it is one event.</summary>
+    /// <summary>True when a row is a group of events or spans, false when it is one of them.</summary>
     public required bool Grouped { get; init; }
 
     public required IReadOnlyList<TableColumn> Columns { get; init; }
@@ -47,12 +47,14 @@ public sealed class QueryTable
 /// and puts the result into one shape.
 /// </summary>
 /// <param name="headerScan">See <see cref="AggregationExecutor"/>: the road through the headers alone.</param>
-public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.StorageEngine? headerScan = null)
+/// <param name="spans">Where spans come from. Without it a query that reads them (<see cref="QueryStatement.Reads"/>) is not one to run here.</param>
+public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.StorageEngine? headerScan = null, ISpanSource? spans = null)
 {
     public async Task<QueryTable> ExecuteAsync(
         QueryStatement statement, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, CancellationToken ct = default)
     {
-        var scan = await FilterScan.PrepareAsync(executor, statement.FilterText, fromUtc, toUtc, ct).ConfigureAwait(false);
+        var scan = await FilterScan.PrepareAsync(
+            executor, statement.FilterText, fromUtc, toUtc, ct, source: statement.Source, spans: spans).ConfigureAwait(false);
 
         if (statement.Rows is { } rows)
         {

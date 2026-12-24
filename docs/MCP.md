@@ -185,6 +185,8 @@ limit 20
 - **What it takes** is what `GET /api/query` takes, but for `select *`: the fields are named, and
   `logs_search` shows whole events. Every condition in it — the `where`, one inside an aggregate, one
   of a subquery — is held to what a filter here is, and all of them together to 24 plain words.
+- **It reads the log events.** A query `from spans`, of its own or in a subquery, is refused with the name
+  of the tools that read the traces: `traces_search`, `traces_overview` and `traces_get`.
 - **A subquery reads the profile's services alone**, as the query around it does: a trace is not found
   by an event the profile does not see.
 - **A row that shows an event counts as one**: rows of events, and groups with `first`, `last` or

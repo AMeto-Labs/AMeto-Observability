@@ -1,8 +1,11 @@
-import { QueryField } from '../../../core/models/query.model';
+import { QueryField, QuerySourceName } from '../../../core/models/query.model';
 import { jvLiteral } from '../../../shared/components/json-viewer/json-viewer.actions';
 import { DocNode, readDocument } from '../../../shared/utils/document-tree';
 import { same } from './query-source';
-import { FUNCTIONS } from './query-text';
+import { FUNCTIONS, sourcesAt } from './query-text';
+
+/** The fields there are to ask for, by what has them; null for what the reader may not see. */
+export type KnownFields = Readonly<Record<QuerySourceName, readonly QueryField[] | null>>;
 
 export interface Suggestion {
   readonly text: string;
@@ -20,28 +23,46 @@ export interface Suggestions {
   readonly done: boolean;
 }
 
-/** The fields every event has, first in every list. */
-export const BUILT_IN: readonly QueryField[] = [
-  { path: '@t',       type: 'time',  share: 1, document: null, samples: null },
-  { path: '@tr',      type: 'trace', share: 1, document: null, samples: null },
-  { path: '@service', type: 'text',  share: 1, document: null, samples: null },
-  { path: '@l',       type: 'level', share: 1, document: null, samples: null },
-  { path: '@mt',      type: 'text',  share: 1, document: null, samples: null },
-  { path: '@x',       type: 'text',  share: 1, document: null, samples: null },
-];
+const own = (path: string, type: QueryField['type']): QueryField => ({ path, type, share: 1, document: null, samples: null });
+const T = own('@t', 'time'), TR = own('@tr', 'trace'), SP = own('@sp', 'span'), SERVICE = own('@service', 'text');
 
-const WORDS = ['select', 'from events', 'where', 'group by', 'order by', 'limit', 'as', 'and', 'or', 'not', 'in', 'like', 'is null', 'is not null', 'desc', 'asc', 'null'];
-const WHOLE_WORDS = new Set(WORDS.flatMap(w => w.split(' ')));
+/** The fields every event has, and those every span has: first in every list. */
+const BUILT_IN: Readonly<Record<QuerySourceName, readonly QueryField[]>> = {
+  events: [T, TR, SERVICE, own('@l', 'level'), own('@mt', 'text'), own('@x', 'text')],
+  spans:  [T, TR, SERVICE, own('@name', 'text'), own('@duration', 'ms'), own('@status', 'status'), own('@kind', 'text'), SP, own('@parent', 'span')],
+};
+
+const SOURCES: readonly QuerySourceName[] = ['events', 'spans'];
+
+const WORDS = ['select', 'where', 'group by', 'order by', 'limit', 'as', 'and', 'or', 'not', 'in', 'like', 'is null', 'is not null', 'desc', 'asc', 'null'];
+const WHOLE_WORDS = new Set([...WORDS.flatMap(w => w.split(' ')), 'from', ...SOURCES]);
 const MAX_ITEMS = 40;
 
 const PATH = String.raw`((?:[^\s,'()\[\]]|\['(?:[^'\\]|\\.|'')*'\])+)`;
 const IN_XPATH = new RegExp(String.raw`fromXml\(\s*${PATH}\s*,\s*('?[^']*)$`, 'i');
 const IN_JSON  = new RegExp(String.raw`(fromJson\(\s*${PATH}\s*\))((?:\.|\[)[^\s,()]*)$`, 'i');
+/** After `from`, and after a source and its comma. */
+const IN_FROM  = /(?:^|[\s)*\]'])from\s+((?:\w+\s*,\s*)*)(\w*)$/i;
 /** A name being typed, with the path before it. */
 const NAME     = /(?:[@A-Za-z_\u0080-\uffff\d.]|\['(?:[^'\\]|\\.|'')*'\]|\['(?:[^'\\]|\\.|'')*'?)+$/;
 
-export function suggest(text: string, caret: number, fields: readonly QueryField[]): Suggestions | null {
+/** What a query reads: what it names, and where it names nothing the events, or all that its reader may see. */
+export const readBy = (named: readonly QuerySourceName[], known: KnownFields): readonly QuerySourceName[] =>
+  named.length ? named : [known.events ? 'events' : 'spans'];
+
+/** The fields of what is read, those of every row first; a name that both sources have is one field. */
+export function fieldsOf(known: KnownFields, read: readonly QuerySourceName[]): { readonly own: readonly QueryField[]; readonly logged: readonly QueryField[] } {
+  const once = (all: readonly QueryField[]) => {
+    const names = new Set<string>();
+    return read.length < 2 ? all : all.filter(f => !names.has(f.path) && names.add(f.path));
+  };
+  return { own: once(read.flatMap(s => BUILT_IN[s])), logged: once(read.flatMap(s => known[s] ?? [])) };
+}
+
+export function suggest(text: string, caret: number, known: KnownFields): Suggestions | null {
   const before = text.slice(0, caret);
+  // As the text will be with a name at the caret: in `Body.| from spans` the word after the dot is not its last part.
+  const { own, logged: fields } = fieldsOf(known, readBy(sourcesAt(`${before}x${text.slice(caret)}`, caret), known));
 
   const xpath = IN_XPATH.exec(before);
   if (xpath) {
@@ -59,12 +80,19 @@ export function suggest(text: string, caret: number, fields: readonly QueryField
   // A name after `as` is the writer's own.
   if (insideString(before) || /(?:^|[\s)\]'])as\s+[^\s,()]*$/i.test(before)) return null;
 
+  const seen = SOURCES.filter(s => known[s]);
+  const from = IN_FROM.exec(before);
+  if (from) {
+    const named = from[1].toLowerCase().split(/[\s,]+/);
+    return offer(seen.filter(s => !named.includes(s)).map(s => ({ text: s, badge: null, note: '' })), from[2], caret - from[2].length, caret);
+  }
+
   const typed = NAME.exec(before)?.[0] ?? '';
   if (/^\d/.test(typed)) return null;
   return offer([
-    ...[...BUILT_IN, ...fields].map(f => ({ text: f.path, badge: f.document, note: f.document ? shareOf(f) : f.type })),
+    ...[...own, ...fields].map(f => ({ text: f.path, badge: f.document, note: f.document ? shareOf(f) : f.type })),
     ...FUNCTIONS.map(f => ({ text: `${f}(`, badge: null, note: 'function' })),
-    ...WORDS.map(w => ({ text: w, badge: null, note: '' })),
+    ...[WORDS[0], ...seen.map(s => `from ${s}`), ...WORDS.slice(1)].map(w => ({ text: w, badge: null, note: '' })),
   ], typed, caret - typed.length, caret);
 }
 
@@ -73,7 +101,7 @@ const fieldOf = (fields: readonly QueryField[], path: string) =>
 
 export function shareOf(field: QueryField): string {
   const percent = field.share * 100;
-  return `${percent > 0 && percent < 1 ? '<1' : Math.round(percent)}% of events`;
+  return `${percent > 0 && percent < 1 ? '<1' : Math.round(percent)}% of ${field.of ?? 'events'}`;
 }
 
 /** Those that start with what is typed, then those that have it somewhere; what is written out already has nothing to add. */

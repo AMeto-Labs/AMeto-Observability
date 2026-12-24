@@ -92,6 +92,9 @@ internal static class AuthServiceExtensions
     public const string PolicyViewTraces  = Ameto.Core.ViewPolicies.Traces;
     public const string PolicyViewStats   = Ameto.Core.ViewPolicies.Stats;
 
+    /// <summary>The query console, for whoever may see the logs or the traces: which of them a query reads is known when it is read.</summary>
+    public const string PolicyQuery       = "Query";
+
     /// <summary>
     /// Registers JWT Bearer authentication, OAuth providers (optional),
     /// authorization policies and all auth-related services into DI.
@@ -282,6 +285,9 @@ internal static class AuthServiceExtensions
                 .RequireAssertion(static c => c.User.HasView(ViewPermissions.Traces)));
             o.AddPolicy(PolicyViewStats, p => p.AddAuthenticationSchemes(readSchemes).RequireAuthenticatedUser()
                 .RequireAssertion(static c => c.User.HasView(ViewPermissions.Stats)));
+
+            o.AddPolicy(PolicyQuery, p => p.AddAuthenticationSchemes(readSchemes).RequireAuthenticatedUser()
+                .RequireAssertion(static c => c.User.MayQuery()));
 
             // Default policy requires at least viewer
             o.DefaultPolicy = o.GetPolicy(PolicyViewer)!;

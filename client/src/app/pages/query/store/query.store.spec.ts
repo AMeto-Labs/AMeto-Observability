@@ -1,10 +1,12 @@
 import { provideZonelessChangeDetection } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
-import { Subject, of, throwError } from 'rxjs';
+import { Observable, Subject, of, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
+import { ViewPermission } from '../../../core/models/auth.model';
+import { QueryField, QuerySourceName, QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
+import { AuthService } from '../../../core/services/auth.service';
 import { QueryService } from '../../../core/services/query.service';
 import { SearchHistoryService } from '../../../core/services/search-history.service';
 import { QueryStore } from './query.store';
@@ -18,7 +20,8 @@ const saved = (id: string, name: string, query: string): SavedQueryDto => ({ id,
 describe('the Query page store', () => {
   afterEach(() => TestBed.resetTestingModule());
 
-  function open(address: Record<string, string> = {}, mine: SavedQueryDto[] = []) {
+  const ALL = ViewPermission.Logs | ViewPermission.Traces;
+  function open(address: Record<string, string> = {}, mine: SavedQueryDto[] = [], may: ViewPermission = ALL) {
     const asked: { q: string; from: string; to?: string; answer: Subject<QueryTableDto>; stopped: boolean }[] = [];
     const api = {
       run: vi.fn((q: string, from: string, to?: string) => {
@@ -26,7 +29,7 @@ describe('the Query page store', () => {
         asked.push(one);
         return one.answer.pipe();
       }),
-      fields: () => of({ events: 0, fields: [] }),
+      fields: vi.fn((source: QuerySourceName): Observable<readonly QueryField[]> => of([{ path: `of ${source}`, type: 'text', share: 1, document: null, samples: null }])),
       saved:  () => of(mine),
       create: vi.fn((name: string, query: string) => of(saved('new', name, query))),
       update: vi.fn((id: string, name: string, query: string) => of(saved(id, name, query))),
@@ -39,6 +42,7 @@ describe('the Query page store', () => {
         provideZonelessChangeDetection(), QueryStore,
         { provide: QueryService, useValue: api },
         { provide: SearchHistoryService, useValue: { forScope: () => history } },
+        { provide: AuthService, useValue: { can: (scope: ViewPermission) => (may & scope) === scope } },
         { provide: Router, useValue: { navigate } },
         { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap(address) } } },
       ],
@@ -114,6 +118,45 @@ describe('the Query page store', () => {
     expect(store.open()?.name).toBe('Beta');
     api.create.mockReturnValueOnce(throwError(() => new Error("You already have a query called 'Beta'.")));
     await expect(store.saveAs('Beta')).rejects.toThrow('already have');
+  });
+
+  it('reads the fields of a source when a query first names it', () => {
+    const { store, api } = open();
+    TestBed.tick();
+    expect(api.fields.mock.calls).toEqual([['events']]);
+    expect(store.fields().logged.map(f => f.path)).toEqual(['of events']);
+
+    store.setText('from events where @tr in (select @tr from spans where @status = 1)');
+    TestBed.tick();
+    expect(api.fields.mock.calls).toEqual([['events'], ['spans']]);
+    // Those of the subquery are for the suggestions; the list is of the rows.
+    expect(store.fields().logged.map(f => f.path)).toEqual(['of events']);
+    store.setText('from spans, events');
+    TestBed.tick();
+    expect(store.fields().logged.map(f => f.path)).toEqual(['of spans', 'of events']);
+    expect([api.fields.mock.calls.length, store.fieldsState()]).toEqual([2, 'ready']);
+  });
+
+  it('asks again for fields that could not be read only when it is told to', () => {
+    const { store, api } = open({ q: 'from spans' });
+    api.fields.mockReturnValueOnce(throwError(() => new Error('busy')));
+    TestBed.tick();
+    expect([store.fieldsState(), api.fields.mock.calls.length]).toEqual(['failed', 1]);
+    store.setText('from spans limit 1');
+    TestBed.tick();
+    expect(api.fields).toHaveBeenCalledTimes(1);
+    store.loadFields();
+    expect([store.fieldsState(), api.fields.mock.calls.length]).toEqual(['ready', 2]);
+  });
+
+  it('starts from what its user may see, and asks for nothing else', () => {
+    const { store, api } = open({}, [], ViewPermission.Traces);
+    TestBed.tick();
+    expect(store.text()).toContain('from spans');
+    expect([store.known().events, api.fields.mock.calls]).toEqual([null, [['spans']]]);
+    store.setText('from events');
+    TestBed.tick();
+    expect([store.fieldsState(), api.fields.mock.calls.length]).toEqual(['ready', 1]);
   });
 
   it('forgets a query that was removed, and leaves its text', async () => {

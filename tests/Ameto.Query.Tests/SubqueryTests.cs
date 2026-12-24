@@ -411,7 +411,7 @@ public sealed class SubqueryTests : IDisposable
     [InlineData("@tr in (select @tr where A = 1", "Expected ')' at the end of 'in (select …)'")]
     [InlineData("@tr in (select @tr where )", "'where' needs a filter expression")]
     [InlineData("@tr in (select @tr) and A = 1", "Expected 'where' at pos 18")]
-    [InlineData("@tr in (select @tr from spans where A = 1)", "cannot be queried yet")]
+    [InlineData("@tr in (select @tr from metrics where A = 1)", "cannot be queried yet")]
     [InlineData("@tr in (select @tr from logs where A = 1)", "Unknown source 'logs'")]
     [InlineData("@tr in (select Items[%].id where A = 1)", "[%]")]
     [InlineData("Items[%].id in (select @tr where A = 1)", "without [%]")]

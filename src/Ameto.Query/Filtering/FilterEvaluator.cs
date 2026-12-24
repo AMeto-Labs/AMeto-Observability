@@ -290,6 +290,8 @@ public static class FilterEvaluator
 
     private static object? GetValue(LogEvent ev, string prop)
     {
+        if (ev is SpanEvent span && span.TryReadField(prop, out object? own)) return own;
+
         // Built-in CLEF fields. Which spellings count as built-in lives in BuiltinFields —
         // the same table CompiledFilter consults to learn which index bucket a field is
         // written to, so an alias accepted here can never be hinted under a name the index
@@ -391,7 +393,8 @@ public static class FilterEvaluator
     private static bool CanProbeUserValue(LogEvent ev, string prop)
         => !ev.PropertiesMaterialised
         && !ev.RawProperties.IsEmpty
-        && prop.IndexOf(PropertyPath.Separator) < 0;
+        && prop.IndexOf(PropertyPath.Separator) < 0
+        && !(ev is SpanEvent && SpanFields.IsOwn(prop));
 
     /// <summary>The dotted name read as ONE key, when the grammar allows that reading.</summary>
     private static object? ReadFlatKeyOrNull(LogEvent ev, string prop) =>

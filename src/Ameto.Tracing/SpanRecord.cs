@@ -28,6 +28,9 @@ public readonly struct TraceId : IEquatable<TraceId>
     /// </summary>
     public ulong High => _hi;
 
+    /// <summary>The low 64 bits: with <see cref="High"/>, the whole id.</summary>
+    public ulong Low => _lo;
+
     /// <summary>
     /// A total order over trace ids. The ordering itself means nothing — it exists so a
     /// sort that ties on timestamp has a deterministic winner, which is what keeps a

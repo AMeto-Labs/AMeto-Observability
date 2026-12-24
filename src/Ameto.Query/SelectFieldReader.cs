@@ -76,7 +76,8 @@ internal sealed class SelectFieldReader : IDisposable
         if (column.Kind == SelectColumnKind.Property && BuiltinFields.TryResolve(column.Property, out var field))
         {
             if (field == BuiltinField.Timestamp) return SortKey.Of(_event.Timestamp.UtcTicks);
-            if (field == BuiltinField.Level)     return SortKey.Of((long)_event.Level);   // Error after Warning, not before Information
+            if (field == BuiltinField.Level && _event is not SpanEvent)
+                return SortKey.Of((long)_event.Level);   // Error after Warning, not before Information
         }
         return SortKey.Of(Read(column));
     }

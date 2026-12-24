@@ -28,7 +28,7 @@ export const routes: Routes = [
       },
       {
         path: 'query',
-        canActivate: [permGuard(ViewPermission.Logs)],
+        canActivate: [permGuard(ViewPermission.Logs, ViewPermission.Traces)],
         loadComponent: () => import('./pages/query/query').then(m => m.QueryComponent),
       },
       {
