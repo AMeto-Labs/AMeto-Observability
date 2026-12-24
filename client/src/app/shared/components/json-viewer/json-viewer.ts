@@ -5,6 +5,9 @@ import {
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
 
+import { PropDocument, propDocument } from '../../utils/document-tree';
+import { DocumentViewComponent } from '../document-view/document-view';
+
 import {
   JsonViewerActions, jvJoinKey, jvJoinIndex,
 } from './json-viewer.actions';
@@ -12,6 +15,8 @@ import {
 interface Entry {
   key: string;
   value: unknown;
+  /** The JSON or XML document its text is, when it is a whole one (or one too large to read unasked). */
+  doc: PropDocument | null;
 }
 
 /** True for a value that should get its own expandable node (non-empty object/array). */
@@ -83,7 +88,7 @@ function highlightJsonLine(json: string): string {
 @Component({
   selector: 'app-json-viewer',
   standalone: true,
-  imports: [LucideAngularModule],
+  imports: [LucideAngularModule, DocumentViewComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { class: 'jv', '[class.jv--one-line]': 'oneLine()' },
   template: `
@@ -116,7 +121,7 @@ function highlightJsonLine(json: string): string {
         @if (expanded()) {
           <span class="jv-children">
             @for (entry of entries(); track entry.key) {
-              <span class="jv-row" [class.jv-row--hit]="rowMatches(entry)">
+              <span class="jv-row" [class.jv-row--hit]="rowMatches(entry)" [class.jv-row--doc]="!!entry.doc">
                 <!-- The row's menu leads it, before the key, as in the Properties list: every
                      child has one, leaf or container (whose own viewer then shows none). -->
                 @if (actions) {
@@ -128,7 +133,9 @@ function highlightJsonLine(json: string): string {
                 @if (!isArray()) {
                   <span class="jv-key" [innerHTML]="hl(entry.key)"></span><span class="jv-colon">: </span>
                 }
-                @if (isContainerLeaf(entry.value)) {
+                @if (entry.doc; as doc) {
+                  <app-document-view class="jv-doc" [text]="$any(entry.value)" [path]="childPath(entry)" [doc]="doc" />
+                } @else if (isContainerLeaf(entry.value)) {
                   <span [class]="leafClass(entry.value)" [innerHTML]="hl(leafText(entry.value))"></span>
                 } @else {
                   <app-json-viewer [value]="entry.value" [path]="childPath(entry)" [rootMenu]="false"
@@ -236,7 +243,7 @@ export class JsonViewerComponent {
   }
 
   /** Full path of an entry, accounting for array-index vs object-key notation. */
-  childPath(entry: Entry): string {
+  childPath(entry: Pick<Entry, 'key'>): string {
     return this.isArray()
       ? jvJoinIndex(this.path(), Number(entry.key))
       : jvJoinKey(this.path(), entry.key);
@@ -256,12 +263,18 @@ export class JsonViewerComponent {
 
   readonly entries = computed<Entry[]>(() => {
     const v = this.value();
-    if (Array.isArray(v)) return v.map((item, i) => ({ key: String(i), value: item }));
+    if (Array.isArray(v)) return v.map((item, i) => this.entry(String(i), item));
     if (v && typeof v === 'object') {
-      return Object.entries(v as Record<string, unknown>).map(([key, value]) => ({ key, value }));
+      return Object.entries(v as Record<string, unknown>).map(([key, value]) => this.entry(key, value));
     }
     return [];
   });
+
+  private entry(key: string, value: unknown): Entry {
+    // While a search is on, a document stays the text it is, so that what is found in it is seen.
+    const doc = this.searchTerm().trim() ? null : propDocument(value, this.childPath({ key }));
+    return { key, value, doc: doc?.state === 'broken' ? null : doc };
+  }
 
   /** Single-line, length-capped JSON preview for the collapsed state. */
   readonly preview = computed(() => {

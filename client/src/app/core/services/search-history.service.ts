@@ -21,7 +21,7 @@ export interface ScopedSearchHistory {
  * fire-and-forget the request; the panel calls {@link ScopedSearchHistory.load} on
  * open to reconcile.
  *
- * State is kept **per scope** because this is one root singleton serving three
+ * State is kept **per scope** because this is one root singleton serving several
  * pages: with a single pair of signals, a Traces panel opening would overwrite the
  * signals the Events panel was showing, and a Metrics `record` would push a PromQL
  * expression into the logs list — the histories silently merged in the UI even

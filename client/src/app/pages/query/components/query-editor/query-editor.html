@@ -1,0 +1,29 @@
+<div #scroll class="qe-scroll" (scroll)="scrolled.set({ top: scroll.scrollTop, left: scroll.scrollLeft })">
+  <div class="qe-body">
+    <div class="qe-lines" aria-hidden="true">@for (n of lines(); track n) {<span>{{ n }}</span>}</div>
+    <div class="qe-text">
+      <pre class="qe-paint" aria-hidden="true">@for (p of pieces(); track p.at) {<span [attr.data-kind]="p.kind" [class.wrong]="p.wrong">{{ p.text }}</span>}<span> </span></pre>
+      <textarea #area class="qe-area"
+        aria-label="Query" aria-autocomplete="list" [attr.aria-expanded]="!!offered()" aria-controls="qe-list"
+        [attr.aria-activedescendant]="offered() && chosen() >= 0 ? 'qe-' + chosen() : null"
+        spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"
+        placeholder="select … from events where …"
+        (input)="typed($event)" (keydown)="keydown($event)" (click)="close()" (blur)="blur($event)"></textarea>
+    </div>
+  </div>
+</div>
+@if (offered(); as o) {
+  @if (place(); as at) {
+    <div #list id="qe-list" class="qe-list" role="listbox" aria-label="Suggestions"
+         [style.--line]="at.line" [style.--column]="at.column" [style.--top]="scrolled().top + 'px'" [style.--left]="scrolled().left + 'px'" (mousedown)="$event.preventDefault()">
+      @for (item of o.items; track item.text; let i = $index) {
+        <div class="qe-item" role="option" [id]="'qe-' + i" [attr.aria-selected]="i === chosen()"
+             (mouseenter)="chosen.set(i)" (click)="accept(i)">
+          <span class="qe-name">{{ item.text }}</span>
+          @if (item.badge) { <span class="qe-badge" [attr.data-format]="item.badge">{{ item.badge }}</span> }
+          <span class="qe-note">{{ item.note }}</span>
+        </div>
+      }
+    </div>
+  }
+}

@@ -34,6 +34,7 @@ export class NavComponent {
 
   private readonly mainItems: NavItem[] = [
     { path: '/events',  icon: 'list',       label: 'Logs',    perm: ViewPermission.Logs,    bar: true },
+    { path: '/query',   icon: 'terminal',   label: 'Query',   perm: ViewPermission.Logs },
     { path: '/stats',   icon: 'chart-pie',  label: 'Stats',   perm: ViewPermission.Stats },
     { path: '/traces',  icon: 'activity',   label: 'Traces',  perm: ViewPermission.Traces,  bar: true },
     { path: '/metrics', icon: 'chart-bar',  label: 'Metrics', perm: ViewPermission.Metrics, bar: true },
@@ -49,7 +50,7 @@ export class NavComponent {
   /** Phone only: the rail has never listed Nodes; the bar's More sheet does (design, phone frames). */
   private readonly nodesItem: NavItem = { path: '/nodes', icon: 'network', label: 'Nodes' };
 
-  /** The More sheet (phone): what the bar has no room for — Stats, then the rail's bottom group. */
+  /** The More sheet (phone): what the bar has no room for — Query and Stats, then the rail's bottom group. */
   readonly moreItems = computed<NavItem[]>(() => [
     ...this.visibleItems().filter(i => !i.bar),
     this.nodesItem,

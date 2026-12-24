@@ -24,7 +24,7 @@ describe('the Logs toolbar', () => {
       filter: signal("@l = 'Error'"),
       setFilterInput: vi.fn((v: string) => store.filterInput.set(v)),
       applyFilter: vi.fn(), search: vi.fn(), canSearch: signal(true), resetAll: vi.fn(),
-      live: signal(false), toggleLive: vi.fn(), isAggregation: signal(false),
+      live: signal(false), toggleLive: vi.fn(), isAggregation: signal(false), tailless: signal(null),
       signalsPanelOpen: signal(false), toggleSignalsPanel: vi.fn(), openFilterSheet: vi.fn(),
       restrictionCount: signal(0), allLevelsActive: signal(true), toggleAllLevels: vi.fn(), toggleLevel: vi.fn(),
       activeLevels: signal(new Set<string>()), levelCounts: signal<Record<string, number>>({}), totalCount: signal(0),

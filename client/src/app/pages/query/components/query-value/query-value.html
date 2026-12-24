@@ -1,0 +1,85 @@
+<header class="qv-head">
+  @if (viewport.phone()) {
+    <button type="button" class="qv-icon" aria-label="Back to the rows" (click)="closed.emit()"><lucide-icon name="arrow-left" [size]="16" /></button>
+    <div class="qv-title"><span class="qv-name">{{ open().column }}</span><span class="qv-row">{{ under() }}</span></div>
+  } @else {
+    <span class="qv-name" [title]="path()">{{ open().column }}</span>
+    @if (badge(); as b) { <span class="qv-badge" [attr.data-format]="b">{{ b }}</span> }
+    <span class="qv-row">row {{ open().row }}</span>
+    <span class="qv-grow"></span>
+    @if (badge()) { <ng-container [ngTemplateOutlet]="switch" /> }
+  }
+  <button type="button" class="qv-icon" aria-label="Copy the value" title="Copy" (click)="copy()">
+    <lucide-icon [name]="copied() ? 'check' : 'copy'" [size]="viewport.phone() ? 16 : 13" />
+  </button>
+  @if (!viewport.phone()) {
+    <button type="button" class="qv-icon" aria-label="Close" title="Close" (click)="closed.emit()"><lucide-icon name="x" [size]="13" /></button>
+  }
+</header>
+
+<ng-template #switch>
+  <div class="qv-seg" role="group" aria-label="View">
+    <button type="button" [class.on]="mode() === 'tree'" [attr.aria-pressed]="mode() === 'tree'" (click)="setMode('tree')">Tree</button>
+    <button type="button" [class.on]="mode() === 'text'" [attr.aria-pressed]="mode() === 'text'" (click)="setMode('text')">Text</button>
+  </div>
+</ng-template>
+
+<div class="qv-body">
+  @if (viewport.phone() && badge(); as b) {
+    <div class="qv-bar"><span class="qv-badge" [attr.data-format]="b">{{ b }}</span><span class="qv-grow"></span><ng-container [ngTemplateOutlet]="switch" /></div>
+  }
+  @if (doc(); as d) {
+    <app-document-view [text]="text()" [path]="path()" [doc]="d" [head]="false" menuIcon="ellipsis-vertical" />
+  } @else if (open().value === null) {
+    <p class="qv-none">There is no value here: the event has no such field, or the document no such path.</p>
+  } @else {
+    <pre class="qv-text">{{ text() }}</pre>
+    @if (also(); as a) { <p class="qv-none">{{ a }} in your time zone</p> }
+  }
+</div>
+
+@if (open().traceId; as trace) {
+  <footer class="qv-foot">
+    <button type="button" class="btn" (click)="showEvents.emit(trace)"><lucide-icon name="list" [size]="12" />Events of this trace</button>
+    @if (traces()) {
+      <button type="button" class="btn" (click)="showTrace.emit(trace)"><lucide-icon name="activity" [size]="12" />Open trace</button>
+    }
+  </footer>
+}
+
+<ng-template #menu>
+  <div class="qv-menu" role="menu">
+    @if (target()) {
+      <button type="button" role="menuitem" class="lead" (click)="act('column')"><lucide-icon name="plus" [size]="12" />Add as a column</button>
+      @if (narrowable()) {
+        <button type="button" role="menuitem" (click)="act('rows')"><lucide-icon name="list-filter" [size]="12" />Only rows with this value</button>
+      }
+    }
+    <button type="button" role="menuitem" (click)="act('value')"><lucide-icon name="copy" [size]="12" />Copy value</button>
+    <button type="button" role="menuitem" (click)="act('path')"><lucide-icon name="copy" [size]="12" />Copy path</button>
+  </div>
+</ng-template>
+
+@if (viewport.phone() && node(); as n) {
+  <app-bottom-sheet [label]="'Actions for ' + n.path" (closed)="closeMenu()">
+    <div class="bs-head bs-head--kv">
+      <span class="bs-key bs-key--code">{{ n.path }}</span>
+      <span class="bs-value">{{ n.rawValue }}</span>
+    </div>
+    <div class="bs-list">
+      @if (target(); as t) {
+        <button type="button" class="bs-act bs-act--lead" (click)="act('column')">
+          <lucide-icon name="plus" [size]="16" /><span class="bs-act-t"><span class="bs-act-a">Add as a column</span></span>
+        </button>
+        @if (narrowable()) {
+          <button type="button" class="bs-act" (click)="act('rows')">
+            <lucide-icon name="list-filter" [size]="16" /><span class="bs-act-t"><span class="bs-act-a">Only rows with this value</span><span class="bs-act-b">{{ t.condition }}</span></span>
+          </button>
+        }
+      }
+      <button type="button" class="bs-act" (click)="act('value')"><lucide-icon name="copy" [size]="16" /><span class="bs-act-t"><span class="bs-act-a">Copy value</span></span></button>
+      <button type="button" class="bs-act" (click)="act('path')"><lucide-icon name="copy" [size]="16" /><span class="bs-act-t"><span class="bs-act-a">Copy path</span></span></button>
+    </div>
+    <div class="bs-cancel-wrap"><button type="button" class="bs-cancel" (click)="closeMenu()">Cancel</button></div>
+  </app-bottom-sheet>
+}

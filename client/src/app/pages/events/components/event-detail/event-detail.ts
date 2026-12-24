@@ -20,6 +20,9 @@ import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
 import { JsonViewerComponent } from '../../../../shared/components/json-viewer/json-viewer';
+import { DocumentViewComponent } from '../../../../shared/components/document-view/document-view';
+import { DocTarget, PropDocument, propDocument } from '../../../../shared/utils/document-tree';
+import { jvJoinKey } from '../../../../shared/components/json-viewer/json-viewer.actions';
 import { MetricSparkComponent } from '../../../../shared/components/metric-spark/metric-spark';
 import { ModalComponent } from '../../../../shared/components/ui';
 import { PropertyMenuComponent } from '../../../../shared/components/property-menu/property-menu';
@@ -28,7 +31,9 @@ import {
 } from '../../../../shared/components/json-viewer/json-viewer.actions';
 import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services/overlay';
 import { appPath } from '../../../../shared/utils/app-url';
+import { fmtDateInput } from '../../../../shared/utils/time-range';
 import { tqlString } from '../../../../shared/utils/traceql';
+import { queryForField } from '../../../query/util/query-text';
 import { composeFilter } from '../../store/events-filter.util';
 
 export interface PropEntry {
@@ -42,6 +47,10 @@ export interface PropEntry {
   raw: unknown;
   /** True when the value is a non-empty object/array (rendered as an expandable JSON viewer) */
   isStructured: boolean;
+  /** The JSON or XML document the text is, when it is one */
+  doc?: PropDocument | null;
+  /** For the menu of a node inside a document: what writes its conditions; null when no filter reaches it */
+  node?: DocTarget | null;
 }
 
 function formatInline(v: unknown): string {
@@ -58,24 +67,6 @@ function formatFullValue(v: unknown): string {
   if (typeof v === 'string')  return v;
   if (typeof v === 'object')  { try { return JSON.stringify(v, null, 2); } catch { return String(v); } }
   return String(v);
-}
-
-/** Safe identifier as accepted by the server-side lexer (letter/digit/_/@). */
-const IDENT_RE = /^[A-Za-z_@][A-Za-z0-9_@]*$/;
-
-/**
- * Append a child segment to a property path, using bracket notation when the
- * segment contains characters the filter lexer cannot consume as an identifier
- * (hyphens, spaces, slashes, etc.).
- *   joinPath('Headers', 'Foo')               → 'Headers.Foo'
- *   joinPath('Headers', 'Api-Request-Id')    → "Headers['Api-Request-Id']"
- *   joinPath('',        'My-Top')            → "['My-Top']"
- */
-function joinPath(prefix: string, key: string): string {
-  if (IDENT_RE.test(key))
-    return prefix ? `${prefix}.${key}` : key;
-  const escaped = key.replace(/'/g, "\\'");
-  return `${prefix}['${escaped}']`;
 }
 
 /** Top-level keys promoted to dedicated rows in the detail panel — skip in the generic props list. */
@@ -103,12 +94,14 @@ export function buildProps(obj: Record<string, unknown>, service?: string): Prop
     if (PROMOTED_KEYS.has(k)) continue;
     if (SERVICE_COPY_KEYS.has(k) && service !== undefined && v === service) continue;
     const structured = v !== null && typeof v === 'object' && Object.keys(v as object).length > 0;
+    const path = jvJoinKey('', k);
     out.push({
-      path: joinPath('', k),
+      path,
       label: k,
       value: structured ? '' : formatInline(v),
       raw: v,
       isStructured: structured,
+      doc: propDocument(v, path),
     });
   }
   return out;
@@ -189,7 +182,7 @@ function wfFmtMs(ms: number): string {
   selector: 'app-event-detail',
   imports: [
     LucideAngularModule, NgTemplateOutlet, DatePipe, JsonViewerComponent, MetricSparkComponent,
-    ModalComponent, PropertyMenuComponent, BottomSheetComponent,
+    ModalComponent, PropertyMenuComponent, BottomSheetComponent, DocumentViewComponent,
   ],
   providers: [JsonViewerActions],
   templateUrl: './event-detail.html',
@@ -275,10 +268,15 @@ export class EventDetailComponent {
     this.jvActions.menu.pipe(takeUntilDestroyed()).subscribe(req => this.openPropMenuFor({
       path: req.path,
       label: req.path,
-      value: req.isContainer ? '' : formatInline(req.rawValue),
+      value: req.isContainer && !req.doc ? '' : formatInline(req.rawValue),
       raw: req.rawValue,
-      isStructured: req.isContainer,
+      isStructured: req.isContainer && !req.doc,
+      node: req.doc?.target,
     }, req.origin, req.x, req.y));
+    this.jvActions.full.pipe(takeUntilDestroyed()).subscribe(document => {
+      this.valueModal.set(document);
+      this.valueModalOpen.set(true);
+    });
 
     // The detail now shows one event at a time via a required input. Reset all
     // local UI state (tab, open menu, fetched-trace/metric caches) whenever the
@@ -705,11 +703,13 @@ export class EventDetailComponent {
 
   /**
    * The property's condition: `path = value` / `path <> value` for a value; for an object or
-   * array, which no literal can equal, `has(path)` / `not has(path)`.
+   * array, which no literal can equal, `has(path)` / `not has(path)`. A node of a document
+   * writes its own; '' for one no filter reaches.
    */
   private propPredicate(neq: boolean): string {
     const m = this.propMenu();
-    if (!m) return '';
+    if (!m || m.entry.node === null) return '';
+    if (m.entry.node) return m.entry.node.condition(neq);
     if (m.entry.isStructured) return `${neq ? 'not ' : ''}has(${m.entry.path})`;
     return `${m.entry.path} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`;
   }
@@ -726,19 +726,52 @@ export class EventDetailComponent {
   /** The ⋮ of the phone's rows; the drawer's rows keep their filter glyph. */
   menuIcon = computed(() => this.phone() ? 'ellipsis-vertical' : 'list-filter');
 
-  /** The value's path with every array index as `[%]` — null when there is none, or for an
-   *  object / array, which has no equality to ask of each element. */
-  propWildcard = computed<string | null>(() => {
+  /** The value's condition asked of any element: its path with every array index as `[%]`, or
+   *  what a node of a document writes for the element that repeats. Null when nothing repeats,
+   *  and for an object / array, which has no equality to ask of each element. */
+  private anyPredicate(neq: boolean): string | null {
     const m = this.propMenu();
-    return m && !m.entry.isStructured ? jvWildcard(m.entry.path) : null;
-  });
+    if (!m || m.entry.isStructured) return null;
+    if (m.entry.node !== undefined) return m.entry.node?.any?.(neq) ?? null;
+    const wild = jvWildcard(m.entry.path);
+    return wild && `${wild} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`;
+  }
+  propWildcard = computed(() => this.anyPredicate(false));
+
+  /** Whether the menu may offer the whole traces of the value: this event has one, and the value a condition. */
+  propTraceable = computed(() => !!this.traceId() && !!this.propCondition());
+
+  /** Replace the query with every event of the traces that have an event with this value. */
+  propWholeTraces(): void {
+    const pred = this.propPredicate(false);
+    if (pred) this.filterSelected.emit(`@tr in (select @tr where ${pred})`);
+    this.propMenu.set(null);
+  }
 
   /** Replace the query with the value's condition asked of any element: `items[%].id = 5`. */
   propAnyElement(neq: boolean): void {
-    const m = this.propMenu();
-    const wild = this.propWildcard();
-    if (m && wild) this.filterSelected.emit(`${wild} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`);
+    const pred = this.anyPredicate(neq);
+    if (pred) this.filterSelected.emit(pred);
     this.propMenu.set(null);
+  }
+
+  /**
+   * The Query page with the property as a column, of the events that have it: what its values are is
+   * asked there, not which event has this one. The window is the page's own while the event is in it.
+   */
+  propOpenInQuery(): void {
+    const m = this.propMenu();
+    this.propMenu.set(null);
+    if (!m || m.entry.node === null) return;
+    const at     = Date.parse(this.event()['@t']);
+    const halfDay = 12 * 3_600_000;
+    const params = new URLSearchParams({ q: queryForField(m.entry.node?.expr ?? m.entry.path, m.entry.label) });
+    if (Date.now() - at > 2 * halfDay) {
+      params.set('preset', 'custom');
+      params.set('from', fmtDateInput(new Date(at - halfDay)));
+      params.set('to',   fmtDateInput(new Date(at + halfDay)));
+    }
+    window.open(appPath(`/query?${params}`), '_blank');
   }
 
   /** Opens the full-value modal for the active scalar property — the row clamps

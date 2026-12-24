@@ -14,8 +14,9 @@ const VIEWPORT_MARGIN = 8;
  *   Copy: Value · Key · Condition (= / ≠)
  *   Find: Search by key · And expression · Or expression — each with = / ≠;
  *         Any element, for a key inside an array
+ *   Whole traces: every event of the traces that have an event with this value — in the logs
  *   Seek window: ± 5 / 15 / 30 s — for a date value
- *   Open: Full value · the cross-signal jump (“Find in logs” / “Find in traces”)
+ *   Open: Full value · in the Query page · the cross-signal jump (“Find in logs” / “Find in traces”)
  *
  * Purely presentational: renders fixed at (x, y) and emits intents; the host
  * page supplies the filter semantics (CLEF expressions vs TraceQL) and closes
@@ -53,6 +54,12 @@ export class PropertyMenuComponent {
   /** Show "Any element" in Find — the key is inside an array (`items[0].id`), so it can be
    *  asked of every element (`items[%].id`) as well as this one. */
   readonly wildcard = input<boolean>(false);
+  /** Show "All events of traces with this value" — for an event that has a trace. */
+  readonly traceable = input<boolean>(false);
+  /** Show "Open in Query" — the key can stand as a column of a query. */
+  readonly queryable = input<boolean>(false);
+  /** What the key is called: a node of a document has a path, not a key. */
+  readonly keyLabel = input<string>('Key');
 
   /** Open the host's full-value modal — the row clamps to one line, this shows all of it. */
   readonly viewValue = output<void>();
@@ -71,6 +78,10 @@ export class PropertyMenuComponent {
   /** Replace the query with the condition asked of every array element (payload: neq). */
   readonly anyElement = output<boolean>();
   readonly cross = output<void>();
+  /** Replace the query with the subquery that finds the traces of this value. */
+  readonly wholeTraces = output<void>();
+  /** Open the Query page with the key as a column. */
+  readonly openInQuery = output<void>();
 
   private readonly menu = viewChild.required<ElementRef<HTMLElement>>('menu');
 
