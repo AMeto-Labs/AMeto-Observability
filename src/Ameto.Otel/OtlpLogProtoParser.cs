@@ -347,7 +347,7 @@ public static class OtlpLogProtoParser
         ReadOnlySpan<byte> template = ReadBodyString(body);
         ReadOnlySpan<byte> rec      = st.RecBuf.WrittenSpan;
         int cutFrom = 0, cutTo = 0;
-        if (OtlpMessageTemplate.TryTake(st.RecBuf.WrittenMemory, attrCount, out var taken))
+        if (OtlpMessageTemplate.TryTake(st.RecBuf.WrittenMemory, attrCount, template, out var taken))
         {
             template = rec.Slice(taken.TextStart, taken.TextLength);
             cutFrom  = taken.PairStart;

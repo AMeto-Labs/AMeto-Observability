@@ -71,7 +71,7 @@ public static class OtlpLogMapper
 
         // The template a sender carried beside a rendered body: it is the event's template, and the
         // attribute it came in leaves the property map — one copy, as with the service below.
-        int templateAttr = TemplateAttribute(rec.Attributes);
+        int templateAttr = TemplateAttribute(rec.Attributes, mt);
         if (templateAttr >= 0) mt = rec.Attributes![templateAttr].Value!.StringValue!;
 
         // Extract first-class correlation fields directly
@@ -123,18 +123,27 @@ public static class OtlpLogMapper
     /// object model — the parsers ask it of the bytes they wrote, and are pinned to this.
     ///
     /// <para>The FIRST attribute named <c>{OriginalFormat}</c> decides. It is the template when it is
-    /// a non-empty string and every hole in it names one of the record's attributes. A hole is what
-    /// the page's renderer takes for one: a <c>{</c>, the first <c>}</c> after it, and at least one
-    /// character between; its name is the text before the first <c>:</c> or <c>,</c>, trimmed, without
-    /// one leading <c>@</c> or <c>$</c>.</para>
+    /// a non-empty string, every hole in it names one — and only one — of the record's attributes,
+    /// and its text outside the holes is the body's: the body begins with what stands before the
+    /// first hole, ends with what stands after the last and holds the pieces between in their order
+    /// (with no hole, the template is the body). A record with no string body, or an empty one, is
+    /// not compared. A hole is what the page's renderer takes for one: a <c>{</c>, the first
+    /// <c>}</c> after it, and at least one character between; its name is the text before the first
+    /// <c>:</c> or <c>,</c>, trimmed, without one leading <c>@</c> or <c>$</c> — and a name that has
+    /// more for the page to trim (a white space that is not ASCII, at either end) is no name to
+    /// look up.</para>
     /// </summary>
-    private static int TemplateAttribute(List<OtlpKeyValue>? attrs)
+    /// <param name="body">The record's body when it is a string.</param>
+    private static int TemplateAttribute(List<OtlpKeyValue>? attrs, string body)
     {
         if (attrs is null) return -1;
-        int at = attrs.FindIndex(static kv => kv.Key == OtlpMessageTemplate.KeyText);
-        if (at < 0 || attrs[at].Value?.StringValue is not { Length: > 0 } template) return -1;
+        int index = attrs.FindIndex(static kv => kv.Key == OtlpMessageTemplate.KeyText);
+        if (index < 0 || attrs[index].Value?.StringValue is not { Length: > 0 } template) return -1;
 
-        int holes = 0;
+        bool compare = body.Length != 0;
+        int  holes   = 0;
+        int  text    = 0;   // where the template's text after the last hole begins
+        int  read    = 0;   // how much of the body the text before it has taken
         for (int open = template.IndexOf('{'); open >= 0;)
         {
             int close = template.IndexOf('}', open + 1);
@@ -147,12 +156,31 @@ public static class OtlpLogMapper
             if (++holes > OtlpMessageTemplate.MaxHoles) return -1;
 
             string name = template[(open + 1)..close].Split(':')[0].Split(',')[0].Trim(' ', '\t', '\n', '\v', '\f', '\r');
+            if (name.Length != 0 && (IsWideSpace(name[0]) || IsWideSpace(name[^1]))) return -1;
             if (name.StartsWith('@') || name.StartsWith('$')) name = name[1..];
-            if (!attrs.Exists(kv => kv.Key == name)) return -1;
+            if (attrs.Count(kv => kv.Key == name) != 1) return -1;
+
+            if (compare)
+            {
+                string piece = template[text..open];
+                int found = holes == 1 ? (body.StartsWith(piece, StringComparison.Ordinal) ? 0 : -1)
+                                       : body.IndexOf(piece, read, StringComparison.Ordinal);
+                if (found < 0) return -1;
+                read = found + piece.Length;
+            }
+            text = close + 1;
             open = template.IndexOf('{', close + 1);
         }
-        return at;
+        if (compare)
+        {
+            string tail = template[text..];
+            if (holes == 0 ? body != template : body.Length - read < tail.Length || !body.EndsWith(tail, StringComparison.Ordinal)) return -1;
+        }
+        return index;
     }
+
+    /// <summary>A white space the page's trim takes and the trim above does not: every one that is not ASCII.</summary>
+    private static bool IsWideSpace(char c) => c >= 0x80 && (char.IsWhiteSpace(c) || c == '\uFEFF');
 
     // ── Serialization ─────────────────────────────────────────────────────────
 

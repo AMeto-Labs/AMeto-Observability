@@ -500,7 +500,7 @@ public static class OtlpLogStreamParser
         // came, the attribute in its map — one that does not is refused above, as it always was.
         ReadOnlySpan<byte> rec = recBuf.WrittenSpan;
         int cutFrom = 0, cutTo = 0;
-        if (OtlpMessageTemplate.TryTake(recBuf.WrittenMemory, attrCount, out var taken))
+        if (OtlpMessageTemplate.TryTake(recBuf.WrittenMemory, attrCount, template, out var taken))
         {
             template = rec.Slice(taken.TextStart, taken.TextLength);
             cutFrom  = taken.PairStart;

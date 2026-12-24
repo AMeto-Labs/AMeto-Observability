@@ -18,7 +18,7 @@ namespace Ameto.Perf;
 /// A record that carries its message template beside a rendered body, in the attribute
 /// <c>{OriginalFormat}</c>, is stored under that template — on the JSON road, the protobuf road and
 /// in the mapper both are pinned to — and keeps its body where the template could not be rendered
-/// back from the record's attributes.
+/// back from the record's attributes, or says another text than the body does.
 ///
 /// <para>Every shape is read four ways (JSON and protobuf, each with the body before the attributes
 /// and after them) and compared with the mapper: the template, and the property map byte for byte.</para>
@@ -64,7 +64,7 @@ public sealed class OtlpLogTemplateAttributeTests
     [Fact]
     public void The_attributes_come_in_any_order_and_one_fills_every_hole_of_its_name()
     {
-        Check(new Shape(Rendered, [S("B", "2"), Template("{A} then {B} then {A}"), S("C", "3"), S("A", "1")]),
+        Check(new Shape("1 then 2 then 1", [S("B", "2"), Template("{A} then {B} then {A}"), S("C", "3"), S("A", "1")]),
             "{A} then {B} then {A}", "B", "C", "A");
 
         // …but not a hole of another name.
@@ -72,12 +72,91 @@ public sealed class OtlpLogTemplateAttributeTests
             Rendered, "B", "B", Key);
     }
 
-    [Theory]
-    [InlineData("Application started")]
-    [InlineData("another text than the body's")]
-    public void A_text_with_no_hole_is_taken_as_it_is(string template)
+    [Fact]
+    public void A_text_with_no_hole_that_is_the_body_is_taken_as_it_is()
     {
-        Check(new Shape("Application started", [Template(template)]), template);
+        Check(new Shape("Application started", [Template("Application started")]), "Application started");
+    }
+
+    [Theory]
+    [InlineData("another text than the body's")]
+    [InlineData("Application starte")]       // cut short on its way
+    [InlineData("pplication started")]
+    [InlineData("Application started ")]
+    [InlineData("application started")]
+    public void A_text_with_no_hole_that_is_not_the_body_leaves_the_body_the_template(string template)
+    {
+        Check(new Shape("Application started", [Template(template)]), "Application started", Key);
+    }
+
+    /// <summary>
+    /// The body is kept nowhere once the template is taken, so the template is taken only when its
+    /// text outside the holes is the body's: what stands before the first hole begins the body, what
+    /// stands after the last ends it, and the pieces between are there in their order.
+    /// </summary>
+    [Theory]
+    [InlineData("Payment 42 taken from account 7", "Payment {Id} taken from account {Account}", true)]
+    [InlineData("42", "{Id}", true)]
+    [InlineData("42 retries", "{Id} retries", true)]
+    [InlineData("retries: 42", "retries: {Id}", true)]
+    [InlineData("427", "{Id}{Account}", true)]                        // nothing between two holes
+    [InlineData("Item  done", "Item {Id} done", true)]                // a value written as nothing
+    [InlineData("say done done", "say {Id} done", true)]              // a value that holds the text after it
+    [InlineData("a1b2b3c", "a{Id}b{Account}c", true)]                 // …or the piece between: taken where it first comes
+    [InlineData("x then x", "{Id} then {Id}", true)]                  // one name in two holes, one attribute
+    [InlineData("Оплата 42 принята", "Оплата {Id} принята", true)]
+    // Cut short on its way — an attribute's length is limited where a body's is not.
+    [InlineData("Payment 42 taken from account 7 after 3 retries", "Payment {Id} taken from acc", false)]
+    [InlineData("Payment 42 taken from account 7", "Payment {Id} taken from account {Acc", false)]   // a hole cut in half is text
+    [InlineData("Payment 42 taken from account 7", "Payment {Id} taken from account ", false)]
+    // Another text.
+    [InlineData("Payment 42 taken", "payment {Id} taken", false)]
+    [InlineData("Payment 42 taken", "Payment {Id} taken ", false)]
+    [InlineData("Payment 42", "Payment {Id} taken", false)]
+    [InlineData("Payment taken 42", "Payment {Id} taken", false)]
+    [InlineData("A payment 42 taken", "payment {Id} taken", false)]   // the first piece begins the body, it is not only in it
+    [InlineData("ab", "ab{Id}b", false)]                              // the end is not what the beginning took
+    [InlineData("1b2a3", "{Id}a{Account}b{Id}", false)]               // the pieces in another order
+    [InlineData("1a2", "{Id}a{Account}b{Id}", false)]
+    // A doubled brace is one brace in the body, and no escape to the page: the body stays.
+    [InlineData("Done } 42", "Done }} {Id}", false)]
+    [InlineData("Total 42 {", "Total {Id} {{", false)]
+    public void A_template_is_taken_when_its_text_outside_the_holes_is_the_bodys(string body, string template, bool taken)
+    {
+        var shape = new Shape(body, [S("Id", "42"), Template(template), S("Account", "7")]);
+        if (taken) Check(shape, template, "Id", "Account");
+        else       Check(shape, body, "Id", Key, "Account");
+    }
+
+    [Fact]
+    public void A_record_with_no_text_of_its_own_has_nothing_to_disagree_with()
+    {
+        Check(new Shape("", [Template("Hello {Name}"), S("Name", "x")]), "Hello {Name}", "Name");
+        Check(new Shape("", [Template("no hole at all")]), "no hole at all");
+    }
+
+    [Fact]
+    public void A_name_two_attributes_carry_fills_no_hole()
+    {
+        // A scope's value beside the message's own: the page would show the last, whichever the body had.
+        Check(new Shape("Item 7 done", [S("Id", "7"), Template("Item {Id} done"), S("Id", "3")]),
+            "Item 7 done", "Id", Key, "Id");
+
+        // One name in two holes, each with a value of its own.
+        Check(new Shape("1 then 2", [S("Id", "1"), S("Id", "2"), Template("{Id} then {Id}")]),
+            "1 then 2", "Id", "Id", Key);
+
+        // The second of the name comes after every hole is filled: it is asked after all the same.
+        Check(new Shape("7 of 9", [S("Id", "7"), S("Of", "9"), Template("{Id} of {Of}"), S("Of", "8")]),
+            "7 of 9", "Id", "Of", Key, "Of");
+
+        // A name no hole has may come as often as it likes…
+        Check(new Shape("Item 7 done", [S("Tag", "a"), S("Id", "7"), S("Tag", "b"), Template("Item {Id} done")]),
+            "Item {Id} done", "Tag", "Id", "Tag");
+
+        // …and the resource's attribute of a hole's name is not the record's: the page reads the record's, the later.
+        Check(new Shape("Item 7 done", [S("Id", "7"), Template("Item {Id} done")], Resource: [S("Id", "3")]),
+            "Item {Id} done", "Id", "Id");
     }
 
     [Fact]
@@ -92,7 +171,7 @@ public sealed class OtlpLogTemplateAttributeTests
     public void The_first_one_decides()
     {
         // The first is a template: taken, and the second stays where it was.
-        Check(new Shape(Rendered, [Template("Hello {Name}"), S("Name", "x"), Template("Another")]),
+        Check(new Shape("Hello x", [Template("Hello {Name}"), S("Name", "x"), Template("Another")]),
             "Hello {Name}", "Name", Key);
 
         // The first is not: the second, a good one, is not asked.
@@ -126,7 +205,19 @@ public sealed class OtlpLogTemplateAttributeTests
     [InlineData("{Name }{Other}", "Name", false)]
     [InlineData("{Other}{Name}", "Name", false)]
     [InlineData("{:x}", "Name", false)]
-    [InlineData("{Name\u00A0}", "Name", false)]   // a space of more than one byte stays in the name
+    [InlineData("{Name\u00A0}", "Name", false)]   // a space of more than one byte stays in the name…
+    [InlineData("{Name\u00A0}", "Name\u00A0", false)]          // …and the page trims it: the sender's attribute is not the one it looks up
+    [InlineData("{\u00A0Name}", "\u00A0Name", false)]
+    [InlineData("{\uFEFFName}", "\uFEFFName", false)]
+    [InlineData("{\u2003Name\u2003}", "\u2003Name\u2003", false)]
+    [InlineData("{Name\u2028}", "Name\u2028", false)]
+    [InlineData("{Name\u00A0:x}", "Name\u00A0", false)]
+    [InlineData("{ Name\u00A0 }", "Name\u00A0", false)]
+    [InlineData("{Name\u0085}", "Name\u0085", false)]          // one the page does not trim: the body all the same
+    [InlineData("{Na\u00A0me}", "Na\u00A0me", true)]           // inside a name it is of the name
+    [InlineData("{@\u00A0Name}", "\u00A0Name", true)]          // after a prefix nothing is trimmed, here or there
+    [InlineData("{Имя\u00A0}", "Имя\u00A0", false)]
+    [InlineData("{\u00A0}", "\u00A0", false)]
     // What is a hole at all: a brace, the first closing one after it, something between.
     [InlineData("{}", "Name", true)]
     [InlineData("{} {Name}", "Name", true)]
@@ -143,9 +234,10 @@ public sealed class OtlpLogTemplateAttributeTests
     [InlineData("{Na{me}", "Na{me", true)]
     public void A_hole_is_what_the_pages_renderer_takes_for_one(string template, string attribute, bool taken)
     {
-        var shape = new Shape(Rendered, [S(attribute, "v"), Template(template)]);
+        // No body: the holes alone are asked about, with no text to compare the template's with.
+        var shape = new Shape(null, [S(attribute, "v"), Template(template)]);
         if (taken) Check(shape, template, attribute);
-        else       Check(shape, Rendered, attribute, Key);
+        else       Check(shape, string.Empty, attribute, Key);
     }
 
     [Fact]
@@ -171,7 +263,7 @@ public sealed class OtlpLogTemplateAttributeTests
         Check(new Shape(Rendered, [S("note", "°" + Key), S("Name", "x")]), Rendered, "note", "Name");
 
         // One behind such a value is found, and it alone leaves the map.
-        Check(new Shape(Rendered, [nested, S("note", "°" + Key), Template("Hello {Name}"), S("Name", "x")]),
+        Check(new Shape("Hello x", [nested, S("note", "°" + Key), Template("Hello {Name}"), S("Name", "x")]),
             "Hello {Name}", "ctx", "note", "Name");
     }
 
@@ -191,9 +283,10 @@ public sealed class OtlpLogTemplateAttributeTests
         var attributes  = Enumerable.Range(0, holes).Where(i => i != unfilled).Select(static i => S($"P{i}", "v")).ToList();
         string[] names  = [.. attributes.Select(static a => a.Name)];
         attributes.Insert(attributes.Count / 2, Template(template));
+        string body = string.Concat(Enumerable.Repeat("v ", holes));
 
-        if (taken) Check(new Shape(Rendered, [.. attributes]), template, names);
-        else       Check(new Shape(Rendered, [.. attributes]), Rendered, [.. attributes.Select(static a => a.Name)]);
+        if (taken) Check(new Shape(body, [.. attributes]), template, names);
+        else       Check(new Shape(body, [.. attributes]), body, [.. attributes.Select(static a => a.Name)]);
     }
 
     [Fact]
@@ -225,13 +318,17 @@ public sealed class OtlpLogTemplateAttributeTests
         w.Write("Name"); w.Write("v");
         w.Flush();
 
-        Assert.True(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 4, out var taken));
-        Assert.Equal((start, end), (taken.PairStart, taken.PairEnd));
-        Assert.Equal("Hello {Name}", Encoding.UTF8.GetString(buffer.WrittenSpan.Slice(taken.TextStart, taken.TextLength)));
+        foreach (byte[] body in new[] { Array.Empty<byte>(), "Hello v"u8.ToArray() })
+        {
+            Assert.True(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 4, body, out var taken));
+            Assert.Equal((start, end), (taken.PairStart, taken.PairEnd));
+            Assert.Equal("Hello {Name}", Encoding.UTF8.GetString(buffer.WrittenSpan.Slice(taken.TextStart, taken.TextLength)));
+        }
+        Assert.False(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 4, "Bye v"u8, out _));
 
         // The pairs counted stop short of the one that fills the hole: not taken.
-        Assert.False(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 3, out _));
-        Assert.False(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 0, out _));
+        Assert.False(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 3, default, out _));
+        Assert.False(OtlpMessageTemplate.TryTake(buffer.WrittenMemory, 0, default, out _));
     }
 
     // ── What each road has of its own ───────────────────────────────────────────
@@ -241,7 +338,7 @@ public sealed class OtlpLogTemplateAttributeTests
     {
         const string json = """
             {"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1783953780000000000","severityNumber":9,
-              "body":{"stringValue":"Say \"hi\" twice"},
+              "body":{"stringValue":"Say \"hi\" twice\n\u0414\u0430"},
               "attributes":[
                 {"key":"Word","value":{"stringValue":"hi"}},
                 {"value":{"stringValue":"Say \"{Word}\" twice\n\u0414\u0430"},"key":"\u007bOriginalFormat\u007d"}
@@ -262,7 +359,7 @@ public sealed class OtlpLogTemplateAttributeTests
     public void A_template_of_bytes_that_are_not_text_is_taken_as_it_is_stored()
     {
         byte[] raw   = [.. "Hi "u8, 0xFF, .. " {Name}"u8];
-        byte[] proto = Proto(new Shape(Rendered, [new Attr(Key, raw), S("Name", "x")]));
+        byte[] proto = Proto(new Shape(null, [new Attr(Key, raw), S("Name", "x")]));
 
         var reference = Assert.Single(OtlpLogMapper.Map(OtlpProtoDecoder.DecodeLogs(proto, proto.Length), NodeId.Local.Value));
         Assert.Equal("Hi \uFFFD {Name}", reference.MessageTemplate);
@@ -282,7 +379,8 @@ public sealed class OtlpLogTemplateAttributeTests
     [InlineData(true)]
     public void A_record_past_the_map_limit_is_refused_as_before(bool protobuf)
     {
-        var shape = new Shape(Rendered, [Template("Hello {Name}"), S("Name", new string('x', 100))]);
+        string body = "Hello " + new string('x', 100);
+        var shape = new Shape(body, [Template("Hello {Name}"), S("Name", new string('x', 100))]);
         int whole = WholeMapBytes(shape);
 
         var fits = new LimitedSink(whole);
@@ -294,7 +392,7 @@ public sealed class OtlpLogTemplateAttributeTests
         var over = new LimitedSink(whole - 1);
         Assert.Equal((0, 1), Parse(shape, protobuf, over));
         Assert.Empty(over.Records);
-        Assert.Equal((Rendered, (long)whole), Assert.Single(over.Oversized));
+        Assert.Equal((body, (long)whole), Assert.Single(over.Oversized));
     }
 
     [Theory]
@@ -302,11 +400,17 @@ public sealed class OtlpLogTemplateAttributeTests
     [InlineData(true)]
     public void Taking_a_template_allocates_nothing(bool protobuf)
     {
-        // Each kind of record the rule tells apart: taken, kept for an unfilled hole, and without the attribute.
+        // Each kind of record the rule tells apart: taken, kept for an unfilled hole, for a name that
+        // comes twice, for a hole's name the page trims further and for a text that is not the body's —
+        // and without the attribute.
         Shape[] shapes =
         [
             new("User alice signed in from 10.0.0.7", [S("UserName", "alice"), Template("User {UserName} signed in from {Ip}"), S("Ip", "10.0.0.7")], SpanId: "b7ad6b7169203300"),
             new("User bob signed in", [S("UserName", "bob"), Template("User {UserName} signed in from {Ip}")]),
+            new("User dan signed in", [S("UserName", "dan"), Template("User {UserName} signed in"), S("UserName", "eve")]),
+            new("User fay signed in", [S("UserName\u00A0", "fay"), Template("User {UserName\u00A0} signed in")]),
+            new("User gil signed in from 10.0.0.9 at night", [S("UserName", "gil"), Template("User {UserName} signed in from {Ip}"), S("Ip", "10.0.0.9")]),
+            new("Started", [Template("Started")]),
             new("Plain", [S("UserName", "carol"), new Attr("ctx", new Attr[] { Template("x {y}") })]),
         ];
         byte[][] bodies = [.. shapes.Select(s => protobuf ? Proto(s) : Json(s))];
