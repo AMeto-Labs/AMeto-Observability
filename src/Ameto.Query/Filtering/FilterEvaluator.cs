@@ -298,6 +298,8 @@ public static class FilterEvaluator
 
     private static object? GetValue(LogEvent ev, string prop)
     {
+        if (ev is SpanEvent span && span.TryReadField(prop, out object? own)) return own;
+
         // Built-in CLEF fields. Which spellings count as built-in lives in BuiltinFields —
         // the same table CompiledFilter consults to learn which index bucket a field is
         // written to, so an alias accepted here can never be hinted under a name the index
@@ -399,7 +401,8 @@ public static class FilterEvaluator
     private static bool CanProbeUserValue(LogEvent ev, string prop)
         => !ev.PropertiesMaterialised
         && !ev.RawProperties.IsEmpty
-        && prop.IndexOf(PropertyPath.Separator) < 0;
+        && prop.IndexOf(PropertyPath.Separator) < 0
+        && !(ev is SpanEvent && SpanFields.IsOwn(prop));
 
     /// <summary>The dotted name read as ONE key, when the grammar allows that reading.</summary>
     private static object? ReadFlatKeyOrNull(LogEvent ev, string prop) =>
@@ -433,8 +436,9 @@ public static class FilterEvaluator
     /// Reads one resolved built-in field off the event. A switch over the enum compiles to a
     /// jump table, so the per-event cost is the frozen-dictionary probe in
     /// <see cref="BuiltinFields.TryResolve"/> plus one indirect branch — no allocation.
+    /// A field of the events alone is null on a span, whichever road asks for it.
     /// </summary>
-    private static object? ReadBuiltin(LogEvent ev, BuiltinField field) => field switch
+    private static object? ReadBuiltin(LogEvent ev, BuiltinField field) => ev is SpanEvent && !SpanFields.Shares(field) ? null : field switch
     {
         BuiltinField.Level                 => ev.Level.ToSeqString(),
         BuiltinField.MessageTemplate       => ev.MessageTemplate,

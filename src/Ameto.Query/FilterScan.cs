@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Ameto.Core;
 using Ameto.Query.Filtering;
 
@@ -35,12 +36,19 @@ public sealed class FilterScan : IQueryExecutor
     public const long MaxValueBytes = 8L * 1024 * 1024;
 
     private readonly IQueryExecutor _executor;
+    private readonly ISpanSource?   _spans;
+    private readonly QuerySource    _source;
+    private readonly SpanScanReport _report = new();
+    private readonly string?        _missing;
 
     /// <summary>The filter, ready to be asked of an event.</summary>
     public CompiledFilter Filter { get; }
 
-    /// <summary>Why the answer is only a part of it, or null. Set when a subquery's values are not all here.</summary>
-    public string? PartialReason { get; private init; }
+    /// <summary>
+    /// Why the answer is only a part of it, or null: a subquery's values are not all here, or — known once the scan has run —
+    /// some of the spans could not be read.
+    /// </summary>
+    public string? PartialReason => _missing ?? _report.PartialReason;
 
     /// <summary>A subquery found nothing, and without it no event matches: there is nothing to scan for.</summary>
     public bool MatchesNothing { get; }
@@ -49,11 +57,24 @@ public sealed class FilterScan : IQueryExecutor
     public static bool HasSubquery(string? filter) =>
         !string.IsNullOrWhiteSpace(filter) && Find(FilterParser.ParseWithSubqueries(filter)).Count > 0;
 
+    /// <summary>What the subqueries of a filter read, those inside one another too; 0 when it has none.</summary>
+    public static QuerySource SourcesOf(string? filter) =>
+        string.IsNullOrWhiteSpace(filter) ? 0 : SourcesOf(FilterParser.ParseWithSubqueries(filter));
+
+    internal static QuerySource SourcesOf(FilterNode root)
+    {
+        QuerySource all = 0;
+        foreach (var subquery in Find(root)) all |= subquery.Source | SourcesOf(subquery.Where);
+        return all;
+    }
+
     /// <summary>
     /// Runs the subqueries of a filter. Without any this is the filter compiled, and its scan is the
     /// executor's own. Throws <see cref="FormatException"/> for a filter that does not parse.
     /// </summary>
     /// <param name="scanBudget">Events one subquery may read, as <see cref="AggregationExecutor.MaxScanned"/>.</param>
+    /// <param name="source">What the filter is asked of, and what a subquery reads that does not say.</param>
+    /// <param name="spans">Where spans come from; needed when anything here reads them.</param>
     public static async ValueTask<FilterScan> PrepareAsync(
         IQueryExecutor    executor,
         string?           filter,
@@ -62,22 +83,73 @@ public sealed class FilterScan : IQueryExecutor
         CancellationToken ct         = default,
         int               scanBudget = AggregationExecutor.MaxScanned,
         int               maxValues  = MaxValues,
-        long              valueBudget = MaxValueBytes)
+        long              valueBudget = MaxValueBytes,
+        QuerySource       source      = QuerySource.Events,
+        ISpanSource?      spans       = null)
     {
-        var resolver = new Resolver(executor, fromUtc, toUtc, scanBudget, maxValues, valueBudget);
-        var root     = await resolver.ResolveAsync(FilterParser.ParseWithSubqueries(filter), ct).ConfigureAwait(false);
-        return new FilterScan(executor, filter, root, nothing: resolver.Unanswerable) { PartialReason = resolver.Reason };
+        var resolver = new Resolver(executor, spans, fromUtc, toUtc, scanBudget, maxValues, valueBudget);
+        var root     = await resolver.ResolveAsync(FilterParser.ParseWithSubqueries(filter, source), ct).ConfigureAwait(false);
+        return new FilterScan(executor, spans, source, filter, root, nothing: resolver.Unanswerable, resolver.Reason);
     }
 
-    private FilterScan(IQueryExecutor executor, string? text, FilterNode root, bool nothing)
+    private FilterScan(
+        IQueryExecutor executor, ISpanSource? spans, QuerySource source, string? text, FilterNode root, bool nothing, string? missing = null)
     {
         _executor      = executor;
+        _spans         = spans;
+        _source        = source;
+        _missing       = missing;
         Filter         = CompiledFilter.OfTree(text, root);
         MatchesNothing = nothing || HasEmptySet(root);
     }
 
-    public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) =>
-        MatchesNothing ? Nothing() : _executor.ExecuteAsync(new QueryRequest
+    public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default)
+    {
+        if (MatchesNothing) return Nothing();
+        return _source switch
+        {
+            QuerySource.Events => Events(request, ct),
+            QuerySource.Spans  => Spans(request, ct),
+            _                  => NewestFirst(Events(request, ct), Spans(request, ct), ct),
+        };
+    }
+
+    private IAsyncEnumerable<SpanEvent> Spans(QueryRequest request, CancellationToken ct)
+    {
+        if (_spans is null) throw new InvalidOperationException("The query reads spans, and nothing here has them.");
+        if (request.Direction != QueryDirection.Backward) throw new NotSupportedException("Spans are read newest first.");
+        return _spans.ScanAsync(Filter, request.FromUtc, request.ToUtc, request.Count, _report, ct);
+    }
+
+    /// <summary>The rows of two scans that are each newest first, as one that is.</summary>
+    private static async IAsyncEnumerable<LogEvent> NewestFirst(
+        IAsyncEnumerable<LogEvent> events, IAsyncEnumerable<SpanEvent> spans, [EnumeratorCancellation] CancellationToken ct)
+    {
+        await using var ofEvents = events.GetAsyncEnumerator(ct);
+        await using var ofSpans  = spans.GetAsyncEnumerator(ct);
+        bool hasEvent = await ofEvents.MoveNextAsync().ConfigureAwait(false);
+        bool hasSpan  = await ofSpans.MoveNextAsync().ConfigureAwait(false);
+        while (hasEvent || hasSpan)
+        {
+            // A scan that ran out of time ends without a word. What the other still has is older than what this one
+            // did not get to, and beside a gap it would read as the whole.
+            if ((!hasEvent || !hasSpan) && ct.IsCancellationRequested) yield break;
+
+            if (hasEvent && (!hasSpan || ofEvents.Current.Timestamp >= ofSpans.Current.Timestamp))
+            {
+                yield return ofEvents.Current;
+                hasEvent = await ofEvents.MoveNextAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                yield return ofSpans.Current;
+                hasSpan = await ofSpans.MoveNextAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private IAsyncEnumerable<LogEvent> Events(QueryRequest request, CancellationToken ct) =>
+        _executor.ExecuteAsync(new QueryRequest
         {
             Filter              = Filter.Expression,
             Prepared            = Filter,
@@ -135,7 +207,7 @@ public sealed class FilterScan : IQueryExecutor
 
     /// <summary>Puts the answer of every subquery in its place, the inner ones first.</summary>
     private sealed class Resolver(
-        IQueryExecutor executor, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int scanBudget, int maxValues, long valueBudget)
+        IQueryExecutor executor, ISpanSource? spans, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int scanBudget, int maxValues, long valueBudget)
     {
         private long _bytes;    // of the values of every subquery so far: they are all held until the scan ends
 
@@ -185,7 +257,7 @@ public sealed class FilterScan : IQueryExecutor
         {
             var values = new List<string>();
             var seen   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var inner  = new FilterScan(executor, "subquery", where, nothing: false);
+            var inner  = new FilterScan(executor, spans, subquery.Source, "subquery", where, nothing: false);
             long scanned = 0;
             var request  = new QueryRequest
             {
@@ -198,7 +270,7 @@ public sealed class FilterScan : IQueryExecutor
                 {
                     if (scanned == scanBudget)
                     {
-                        Reason ??= string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched the subquery — narrow the window or its filter");
+                        Reason ??= string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(subquery.Source)} matched the subquery — narrow the window or its filter");
                         break;
                     }
                     scanned++;
@@ -207,6 +279,7 @@ public sealed class FilterScan : IQueryExecutor
             }
             catch (OperationCanceledException) { /* said below, like a scan that stops without a word */ }
             if (ct.IsCancellationRequested) Reason ??= "the query ran out of time in its subquery — narrow the window or the filter";
+            Reason ??= inner.PartialReason;
             return values;
 
             bool Take(object? value)

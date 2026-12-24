@@ -2,9 +2,8 @@ import {
   ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, output, signal, untracked, viewChild,
 } from '@angular/core';
 
-import { QueryField } from '../../../../core/models/query.model';
 import { tokenize } from '../../util/query-text';
-import { Suggestions, suggest } from '../../util/query-suggest';
+import { KnownFields, Suggestions, suggest } from '../../util/query-suggest';
 
 interface Piece {
   readonly at: number;
@@ -26,7 +25,7 @@ interface Piece {
 })
 export class QueryEditorComponent {
   readonly text = input.required<string>();
-  readonly fields = input<readonly QueryField[]>([]);
+  readonly fields = input<KnownFields>({ events: [], spans: [] });
   readonly mistake = input<{ start: number; end: number } | null>(null);
   readonly textChange = output<string>();
   readonly run = output<void>();

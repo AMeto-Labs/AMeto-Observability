@@ -94,12 +94,40 @@ public struct LogEventHeader
 /// Note: there is no rendered-message field. The UI renders the human-readable
 /// message on the fly from <see cref="MessageTemplate"/> + <see cref="Properties"/>.
 /// </summary>
-public sealed class LogEvent
+public class LogEvent
 {
-    public required EventId Id                           { get; init; }
-    public required DateTimeOffset Timestamp             { get; init; }
+    // Written by the initialisers and by Refill alone.
+    private EventId        _id;
+    private DateTimeOffset _timestamp;
+    private string         _messageTemplate = string.Empty;
+    private ulong          _traceIdHi;
+    private ulong          _traceIdLo;
+    private ulong          _spanId;
+    private string?        _serviceName;
+
+    public required EventId Id                           { get => _id;              init => _id              = value; }
+    public required DateTimeOffset Timestamp             { get => _timestamp;       init => _timestamp       = value; }
     public required LogLevel Level                       { get; init; }
-    public required string MessageTemplate               { get; init; }
+    public required string MessageTemplate               { get => _messageTemplate; init => _messageTemplate = value; }
+
+    /// <summary>
+    /// Makes this another row: for a kind of row a scan reads one after another through one object, asking its filter about
+    /// each before it is known whether the row is wanted. A row handed on is one of its own.
+    /// </summary>
+    protected void Refill(
+        EventId id, DateTimeOffset timestamp, string messageTemplate, ulong traceIdHi, ulong traceIdLo, ulong spanId,
+        string? serviceName, ReadOnlyMemory<byte> rawProperties)
+    {
+        _id              = id;
+        _timestamp       = timestamp;
+        _messageTemplate = messageTemplate;
+        _traceIdHi       = traceIdHi;
+        _traceIdLo       = traceIdLo;
+        _spanId          = spanId;
+        _serviceName     = serviceName;
+        _rawProperties   = rawProperties;
+        _properties      = null;   // the last row's, if anything decoded them
+    }
 
     private ExceptionInfo? _exception;
 
@@ -283,16 +311,16 @@ public sealed class LogEvent
     }
 
     /// <summary>High 64 bits of the 128-bit distributed TraceId (0 when absent).</summary>
-    public ulong TraceIdHi   { get; init; }
+    public ulong TraceIdHi   { get => _traceIdHi; init => _traceIdHi = value; }
 
     /// <summary>Low 64 bits of the 128-bit distributed TraceId (0 when absent).</summary>
-    public ulong TraceIdLo   { get; init; }
+    public ulong TraceIdLo   { get => _traceIdLo; init => _traceIdLo = value; }
 
     /// <summary>64-bit SpanId (0 when absent).</summary>
-    public ulong SpanId      { get; init; }
+    public ulong SpanId      { get => _spanId; init => _spanId = value; }
 
     /// <summary>Service name — the event's <c>@service</c> (from CLEF <c>@service</c> or <c>service.name</c>, or the OTLP resource attribute <c>service.name</c>).</summary>
-    public string? ServiceName { get; init; }
+    public string? ServiceName { get => _serviceName; init => _serviceName = value; }
 }
 
 /// <summary>

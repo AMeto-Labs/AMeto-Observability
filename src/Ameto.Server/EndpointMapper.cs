@@ -3,8 +3,11 @@ using System.Text.Json;
 using Ameto.Core;
 using Ameto.Ingestion;
 using Ameto.Query;
+using Ameto.Query.Filtering;
 using Ameto.Server.Auth;
 using Ameto.Storage;
+using Ameto.Tracing;
+using Microsoft.AspNetCore.Mvc;
 
 namespace Ameto.Server;
 
@@ -88,6 +91,7 @@ public static class EndpointMapper
             HttpContext           ctx,
             IQueryExecutor        executor,
             StorageEngine         storage,
+            [FromServices] ITraceProvider? traces,
             QueryGuard            guard,
             ILoggerFactory        loggerFactory,
             string?               filter   = null,
@@ -109,6 +113,10 @@ public static class EndpointMapper
 
             if (!TryCompileFilter(filter, out string? filterError, subqueries: true))
                 return Results.BadRequest(new { error = filterError });
+
+            // The rows are events, and a subquery may be asked of the spans: that takes the right to them too.
+            var alsoReads = FilterScan.SourcesOf(filter);
+            if (QueryEndpointMapper.Refusal(ctx.User, alsoReads, traces) is { } notTheirs) return notTheirs;
 
             // afterId is the raw 64-bit Snowflake EventId; combined with afterTs it forms
             // the (ts, id) cursor used by the keyset pagination in QueryExecutor.
@@ -155,7 +163,7 @@ public static class EndpointMapper
             {
                 // AND AFTER THE QUEUE: a search that waited for its slot while the store closed
                 // would otherwise open a 200 stream and fail inside it.
-                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
+                if (QueryEndpointMapper.Closed(QuerySource.Events | alsoReads, storage, traces) is { } closed) return closed;
 
                 ctx.Response.ContentType = "text/event-stream";
                 ctx.Response.Headers.CacheControl = "no-cache";
@@ -183,9 +191,16 @@ public static class EndpointMapper
                     // under the same budget. What it could not find in full is said after the rows.
                     IQueryExecutor source  = executor;
                     string?        missing = null;
-                    if (FilterScan.HasSubquery(filter))
+                    if (alsoReads != 0)
                     {
-                        var scan = await FilterScan.PrepareAsync(executor, filter, fromUtc, toUtc, deadline.Token);
+                        var scan = await FilterScan.PrepareAsync(
+                            executor, filter, fromUtc, toUtc, deadline.Token, spans: QueryEndpointMapper.SpansOf(traces));
+                        // A trace store that closed under the subquery found nothing and does not say so: "not in" that is everything.
+                        if (QueryEndpointMapper.Closed(alsoReads & QuerySource.Spans, storage, traces) is not null)
+                        {
+                            await SafeErrorAsync(sse, QueryEndpointMapper.ClosedTracesMessage, ctx);
+                            return Results.Empty;
+                        }
                         source  = scan;
                         missing = scan.PartialReason;
                     }
@@ -318,6 +333,8 @@ public static class EndpointMapper
         // stream could not hand it. Any other HTTP client just reads the 400 directly.
         // live=true asks for the live tail, which takes no subquery where a search does.
         app.MapGet("/api/events/validate", (
+            HttpContext ctx,
+            [FromServices] ITraceProvider? traces,
             string? filter = null,
             string? from   = null,
             string? to     = null,
@@ -327,7 +344,7 @@ public static class EndpointMapper
                 return Results.BadRequest(new { error = windowError });
             if (!TryCompileFilter(filter, out string? filterError, subqueries: !live))
                 return Results.BadRequest(new { error = filterError });
-            return Results.Ok(new { ok = true });
+            return QueryEndpointMapper.Refusal(ctx.User, FilterScan.SourcesOf(filter), traces) ?? Results.Ok(new { ok = true });
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
 
         // ── Distinct property names: GET /api/events/props ───────────────────

@@ -1,20 +1,29 @@
-import { computed, inject } from '@angular/core';
+import { computed, effect, inject, untracked } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { patchState, signalStore, withComputed, withHooks, withMethods, withProps, withState } from '@ngrx/signals';
 import { Subscription } from 'rxjs';
 
-import { QueryField, QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
+import { ViewPermission } from '../../../core/models/auth.model';
+import { QueryField, QuerySourceName, QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
+import { AuthService } from '../../../core/services/auth.service';
 import { QueryService } from '../../../core/services/query.service';
 import { SearchHistoryService } from '../../../core/services/search-history.service';
 import {
   DEFAULT_PRESET, QUICK_RANGE_LABELS, TimePreset, customRangeLabel, endOfMinuteIso, isQuickRange, parseCustomDate, quickRangeStart,
 } from '../../../shared/utils/time-range';
-import { mistakeAt } from '../util/query-text';
+import { KnownFields, fieldsOf, readBy } from '../util/query-suggest';
+import { mistakeAt, sourcesIn, sourcesOf } from '../util/query-text';
 
 export type AnswerTab = 'table' | 'chart' | 'json';
 
 /** A cell of the answer, by its place in it. */
 export interface PickedCell { readonly row: number; readonly column: number }
+
+interface FoundFields {
+  readonly fields: readonly QueryField[];
+  readonly state: 'none' | 'loading' | 'ready' | 'failed';
+}
+const NONE_YET: FoundFields = { fields: [], state: 'none' };
 
 interface QueryState {
   text: string;
@@ -35,14 +44,16 @@ interface QueryState {
   mistake: { start: number; end: number; text: string } | null;
   tab: AnswerTab;
   picked: PickedCell | null;
-  fields: readonly QueryField[];
-  fieldsState: 'loading' | 'ready' | 'failed';
+  /** The fields that are there, by what has them; read when a query first names it. */
+  found: Readonly<Record<QuerySourceName, FoundFields>>;
   saved: readonly SavedQueryDto[];
   /** The saved query in the editor, or one it was made from. */
   openId: string | null;
 }
 
 export const FIRST_QUERY = "select @t, @service, @mt\nfrom events\nwhere @l = 'Error'\norder by @t desc\nlimit 100";
+/** For who may see the traces and not the logs. */
+const FIRST_OF_SPANS = "select @t, @service, @name, @duration\nfrom spans\nwhere @status = 'Error'\norder by @t desc\nlimit 100";
 
 /**
  * The Query page (design canvas, «Консоль запросов»): the text, the answer of its last run, and the
@@ -53,7 +64,35 @@ export const QueryStore = signalStore(
     text: '', preset: DEFAULT_PRESET, customFrom: '', customTo: '',
     running: false, startedAt: 0, answer: null, answeredText: '', took: 0, error: null, mistake: null,
     tab: 'table', picked: null,
-    fields: [], fieldsState: 'loading', saved: [], openId: null,
+    found: { events: NONE_YET, spans: NONE_YET }, saved: [], openId: null,
+  }),
+  withProps(() => ({
+    history: inject(SearchHistoryService).forScope('query'),
+    auth: inject(AuthService),
+  })),
+  withComputed(store => ({
+    /** The fields by what has them; null for what the user may not see. */
+    known: computed<KnownFields>(() => ({
+      events: store.auth.can(ViewPermission.Logs)   ? store.found().events.fields : null,
+      spans:  store.auth.can(ViewPermission.Traces) ? store.found().spans.fields  : null,
+    })),
+  })),
+  withComputed(store => {
+    const reads = computed(() => readBy(sourcesOf(store.text()), store.known()));
+    return {
+      /** What the query in the editor reads its rows from. */
+      reads,
+      /** The fields those rows have, and whether they are all known. */
+      fields: computed(() => fieldsOf(store.known(), reads())),
+      fieldsState: computed(() => {
+        const statesOf = (sources: readonly QuerySourceName[]) => sources.filter(s => store.known()[s]).map(s => store.found()[s].state);
+        // Those of a subquery are asked for again here too: there is no other place that says they are missing.
+        if (statesOf([...reads(), ...sourcesIn(store.text())]).includes('failed')) return 'failed';
+        return statesOf(reads()).some(s => s !== 'ready') ? 'loading' : 'ready';
+      }),
+      /** What the rows of the answer were read from. */
+      answered: computed(() => readBy(sourcesOf(store.answeredText()), store.known())),
+    };
   }),
   withComputed(store => ({
     open:  computed(() => store.saved().find(s => s.id === store.openId()) ?? null),
@@ -73,7 +112,6 @@ export const QueryStore = signalStore(
   withComputed(store => ({
     changed: computed(() => { const open = store.open(); return !!open && open.query !== store.text().trim(); }),
   })),
-  withProps(() => ({ history: inject(SearchHistoryService).forScope('query') })),
   withMethods(store => {
     const api    = inject(QueryService);
     const router = inject(Router);
@@ -159,12 +197,22 @@ export const QueryStore = signalStore(
       setTab(tab: AnswerTab): void { patchState(store, { tab }); },
       pick(picked: PickedCell | null): void { patchState(store, { picked }); },
 
-      loadFields(): void {
-        patchState(store, { fieldsState: 'loading' });
-        api.fields().subscribe({
-          next:  f => patchState(store, { fields: f.fields, fieldsState: 'ready' }),
-          error: () => patchState(store, { fieldsState: 'failed' }),
-        });
+      /**
+       * Reads the fields of what the text names, its subqueries too, where that has not been done. Those that could not be
+       * read are asked for again only when the user says so: a letter typed is no reason to, and neither is their failure.
+       */
+      loadFields(again = false): void {
+        const named = new Set([...store.reads(), ...sourcesIn(store.text())]);
+        for (const of of named) {
+          const state = store.found()[of].state;
+          if (!store.known()[of] || !(state === 'none' || again && state === 'failed')) continue;
+          const set = (found: FoundFields) => patchState(store, { found: { ...store.found(), [of]: found } });
+          set({ fields: [], state: 'loading' });
+          api.fields(of).subscribe({
+            next:  fields => set({ fields, state: 'ready' }),
+            error: () => set({ fields: [], state: 'failed' }),
+          });
+        }
       },
       loadSaved(): void {
         api.saved().subscribe({
@@ -201,7 +249,7 @@ export const QueryStore = signalStore(
         const preset = q.get('preset');
         const custom = preset === 'custom' && !!parseCustomDate(q.get('from') ?? '');
         patchState(store, {
-          text:       q.get('q') ?? FIRST_QUERY,
+          text:       q.get('q') ?? (store.known().events ? FIRST_QUERY : FIRST_OF_SPANS),
           preset:     custom ? 'custom' : isQuickRange(preset) ? preset : DEFAULT_PRESET,
           customFrom: custom ? q.get('from')! : '',
           customTo:   custom ? q.get('to') ?? '' : '',
@@ -215,8 +263,12 @@ export const QueryStore = signalStore(
     onInit(store) {
       store.restore();
       store.loadSaved();
-      store.loadFields();
       store.history.load();
+      effect(() => {
+        store.reads();
+        store.text();
+        untracked(() => store.loadFields());
+      });
     },
     onDestroy(store) { store.cancel(); },
   }),

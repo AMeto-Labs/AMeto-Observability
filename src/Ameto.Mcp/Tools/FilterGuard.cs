@@ -174,7 +174,18 @@ internal static class FilterGuard
 
     /// <summary>What the parser says of a mistake, with the tool that answers in the place of the server's own endpoint.</summary>
     internal static string Said(Exception e) =>
-        e.Message.Replace(AggregationParser.AskConsole, $"{BuiltInTools.Query} answers it, where the profile has that tool.", StringComparison.Ordinal);
+        e.Message
+            .Replace(AggregationParser.AskConsole, $"{BuiltInTools.Query} answers it, where the profile has that tool.", StringComparison.Ordinal)
+            .Replace(AggregationParser.AskForSpans, AskForSpans, StringComparison.Ordinal);
+
+    private const string AskForSpans =
+        $"{BuiltInTools.TracesSearch} finds spans and {BuiltInTools.TracesFields} lists what they carry, where the profile has those tools.";
+
+    /// <summary>
+    /// Said of a query that reads spans, itself or in a subquery: a profile is given the logs and the traces apart, and what
+    /// is hidden in the attributes of a span is for the trace tools to say.
+    /// </summary>
+    internal const string EventsOnly = $"The log tools read from events. {AskForSpans}";
 
     /// <summary>
     /// How deep <see cref="Write"/> nests a tree: a level for each <c>not</c>, and for each
@@ -593,6 +604,7 @@ internal static class FilterGuard
         /// </summary>
         private FilterNode? Subquery(InSubqueryNode subquery)
         {
+            if (subquery.Source != QuerySource.Events) return Refuse(Prepared.Unreadable(EventsOnly));
             if (scope is null)
                 return Refuse(Prepared.Unreadable(
                     $"in (select …) is answered by {BuiltInTools.Query}, where the profile has that tool: select @t, @service, @mt from events where @tr in (select @tr where @l = 'Error') limit 50."));
@@ -604,7 +616,7 @@ internal static class FilterGuard
                 return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
 
             return Visit(subquery.Where) is { } where
-                ? new InSubqueryNode(subquery.Property, subquery.Selected, new AndNode(where, scope))
+                ? new InSubqueryNode(subquery.Property, subquery.Selected, new AndNode(where, scope), subquery.Source)
                 : null;
         }
 
@@ -839,7 +851,7 @@ internal static class FilterGuard
                 WritePath(sb, subquery.Property, bracketed);
                 sb.Append(" in (select ");
                 WritePath(sb, subquery.Selected, bracketed);
-                sb.Append(" where ");
+                sb.Append(" from ").Append(QuerySources.Written(subquery.Source)).Append(" where ");
                 Write(sb, subquery.Where, bracketed);
                 sb.Append(')');
                 break;
@@ -1165,7 +1177,7 @@ internal static class FilterGuard
                 break;
 
             case InSubqueryNode subquery:
-                Text(Text(sb.Append("inSelect("), subquery.Property), subquery.Selected);
+                Text(Text(sb.Append("inSelect(").Append(subquery.Source).Append(','), subquery.Property), subquery.Selected);
                 Describe(sb, subquery.Where, values);
                 sb.Append(')');
                 break;

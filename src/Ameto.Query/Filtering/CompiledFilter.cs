@@ -303,6 +303,9 @@ public sealed class CompiledFilter : IPreparedFilter
 
     public bool IsMatchAll => _root is MatchAllNode;
 
+    /// <summary>The condition as it is asked, for a reader of its own hints (<see cref="SpanBounds"/>).</summary>
+    internal FilterNode Root => _root;
+
     public bool Matches(LogEvent ev) => FilterEvaluator.Matches(_root, ev);
 
     // ── Index hints ───────────────────────────────────────────────────────────

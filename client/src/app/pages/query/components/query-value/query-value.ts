@@ -48,8 +48,11 @@ export interface NodeRequest {
 })
 export class QueryValueComponent {
   readonly open = input.required<OpenValue>();
-  /** Whether the reader may see traces. */
+  /** Whether the reader may see the logs, and the traces. */
+  readonly logs = input<boolean>(true);
   readonly traces = input<boolean>(true);
+  /** What a row was read from: an `event`, a `span`. */
+  readonly of = input('event');
   /** Whether "only rows with this value" can be written for this query. */
   readonly narrowable = input<boolean>(true);
   readonly closed = output<void>();

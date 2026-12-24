@@ -1,3 +1,4 @@
+import { QuerySourceName } from '../../../core/models/query.model';
 import { jvLiteral } from '../../../shared/components/json-viewer/json-viewer.actions';
 
 /**
@@ -18,7 +19,7 @@ const KEYWORDS = new Set([
   'and', 'or', 'not', 'in', 'like', 'is', 'null', 'true', 'false',
 ]);
 
-export const AGGREGATES = ['count', 'sum', 'min', 'max', 'avg', 'first', 'last', 'list'] as const;
+export const AGGREGATES = ['count', 'sum', 'min', 'max', 'avg', 'p50', 'p90', 'p95', 'p99', 'first', 'last', 'list'] as const;
 
 /** Spelled as the documentation spells them. */
 export const FUNCTIONS = [
@@ -127,6 +128,60 @@ export function clausesOf(text: string): Clauses {
   return clauses;
 }
 
+/** What a query reads from, or a subquery: from its parenthesis to the one that closes it. */
+interface Scope {
+  readonly outer: Scope | null;
+  /** Not so for the parenthesis of a function or of a condition. */
+  readonly isQuery: boolean;
+  readonly start: number;
+  end: number;
+  /** Null for a parenthesis that is no query, and for a query that does not say: it reads what the one around it does. */
+  from: QuerySourceName[] | null;
+}
+
+const SOURCE_NAMES: ReadonlyMap<string, QuerySourceName> = new Map([['events', 'events'], ['stream', 'events'], ['spans', 'spans']]);
+
+function scopesOf(text: string): Scope[] {
+  const solid = tokenize(text).filter(t => t.kind !== 'space');
+  const scopes: Scope[] = [{ outer: null, isQuery: true, start: 0, end: text.length, from: null }];
+  let scope = scopes[0];
+  for (let i = 0; i < solid.length; i++) {
+    const t = solid[i];
+    if (t.text === '(') {
+      scopes.push(scope = { outer: scope, isQuery: solid[i + 1]?.text.toLowerCase() === 'select', start: t.at + 1, end: text.length, from: null });
+    } else if (t.text === ')' && scope.outer) {
+      scope.end = t.at;
+      scope = scope.outer;
+    } else if (t.kind === 'keyword' && t.text.toLowerCase() === 'from') {
+      // Of the query it stands in, though a function before it is not closed yet: `select max( from spans`.
+      let query = scope;
+      while (!query.isQuery) query = query.outer!;
+      if (query.from) continue;
+      const from: QuerySourceName[] = [];
+      for (let name; (name = SOURCE_NAMES.get(solid[i + 1]?.text.toLowerCase() ?? '')); i++) {
+        if (!from.includes(name)) from.push(name);
+        if (solid[++i + 1]?.text !== ',') break;
+      }
+      if (from.length) query.from = from;
+    }
+  }
+  return scopes;
+}
+
+/** What the query reads from at a place of its text: a subquery has a source of its own. Empty where the text does not say. */
+export function sourcesAt(text: string, at: number): readonly QuerySourceName[] {
+  // The last to start is the innermost.
+  let scope: Scope | null = scopesOf(text).filter(s => s.start <= at && at <= s.end).at(-1)!;
+  while (scope && !scope.from) scope = scope.outer;
+  return scope?.from ?? [];
+}
+
+/** What the query itself reads from, whose rows are the answer. */
+export const sourcesOf = (text: string): readonly QuerySourceName[] => scopesOf(text)[0].from ?? [];
+
+/** Everything the query names, its subqueries too. */
+export const sourcesIn = (text: string): readonly QuerySourceName[] => scopesOf(text).flatMap(s => s.from ?? []);
+
 /** One column of a select list. */
 export interface SelectItem {
   /** Without its `as name`. */
@@ -173,7 +228,7 @@ export interface AggregateCall {
 }
 
 export function aggregateCall(expr: string): AggregateCall | null {
-  const m = /^\s*([a-z]+)\s*\(([\s\S]*)\)\s*$/i.exec(expr);
+  const m = /^\s*([a-z]+\d*)\s*\(([\s\S]*)\)\s*$/i.exec(expr);
   if (!m || !(AGGREGATES as readonly string[]).includes(m[1].toLowerCase())) return null;
   const where = clausesOf(m[2]).where;
   return {

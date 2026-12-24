@@ -5,7 +5,7 @@ using Ameto.Query.Filtering;
 
 namespace Ameto.Server;
 
-/// <summary>A field of the logs as the Query page lists and suggests it.</summary>
+/// <summary>A field of the logs, or an attribute of the spans, as the Query page lists and suggests it.</summary>
 /// <param name="Path">As a query writes it: <c>@Properties['1'].Order.Amount</c>.</param>
 /// <param name="Type">What most of its values are: text, number, bool, list or time.</param>
 /// <param name="Share">The part of the events sampled that have it, 0 to 1.</param>
@@ -20,7 +20,7 @@ internal sealed record QueryField(string Path, string Type, double Share, string
 /// The fields the newest events have, with what they hold. Fed one event at a time and bounded whatever
 /// the events are: a property named by a value (a dictionary keyed by id) must not make a list of thousands.
 /// </summary>
-internal sealed class QueryFieldSample
+internal sealed class QueryFieldSample(QuerySource source = QuerySource.Events)
 {
     public const int MaxFields = 400;
 
@@ -129,7 +129,7 @@ internal sealed class QueryFieldSample
             if (BuiltinFields.TryResolve(path, out _)) continue;
             string? document = Math.Max(seen.Xml, seen.Json) * 2 <= seen.Texts ? null : seen.Xml >= seen.Json ? "xml" : "json";
             list.Add(new QueryField(
-                Spell(path),
+                source == QuerySource.Spans && IsReadBare(path) ? path : Spell(path),
                 TypeOf(seen),
                 Math.Round((double)seen.Events / Math.Max(_events, 1), 4),
                 document,
@@ -152,6 +152,16 @@ internal sealed class QueryFieldSample
             else                  text.Append(text.Length > 0 ? "" : PropertyPath.PropertiesWord).Append("['").Append(part.Replace("\\", "\\\\").Replace("'", "''")).Append("']");
         }
         return text.ToString();
+    }
+
+    /// <summary>
+    /// Whether an attribute may be written with its dots alone, as everyone writes it: <c>http.route</c>. Read as a way down, it
+    /// comes to the attribute of that name where there is no such way.
+    /// </summary>
+    private bool IsReadBare(string path)
+    {
+        string[] parts = path.Split('.');
+        return parts.Length > 1 && !_fields.ContainsKey(parts[0]) && Array.TrueForAll(parts, IsBareName);
     }
 
     /// <summary>Whether a name may stand without its brackets; the parser is asked, which knows its own words.</summary>

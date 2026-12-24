@@ -51,6 +51,7 @@ select @t, @service, Elapsed from events where @l = 'Error' order by Elapsed des
 select * from events where has(UserId)
 from events where has(UserId)                      # the same: 'select *' can be left out
 select @l, count(*) from events group by @l        # an aggregation, see below
+from spans where @duration > 500                   # the spans of the traces, see below
 ```
 
 The clauses, in this order: `select <columns>`, `from <source>`, `where <filter>`,
@@ -63,9 +64,9 @@ The clauses, in this order: `select <columns>`, `from <source>`, `where <filter>
 `from events where` in front: `value is null` alone is three words to search for there, as it was
 before a query had this test.
 
-**`from`.** The source is `events`, or `stream`, which is the same. Without `from` a query reads
-the events. `spans` and `metrics` are known names that cannot be queried yet, and are refused
-as such. A filter may start with `from events where …` too, wherever a filter goes; it is the
+**`from`.** The source is `events`, or `stream`, which is the same; `spans`, the spans of the traces;
+or both, `from events, spans`. Without `from` a query reads the events. `metrics` is a known name that
+cannot be queried yet, and is refused as such. A filter may start with `from events where …` too, wherever a filter goes; it is the
 same filter.
 
 **`select`.** Up to 32 columns: a property (`Elapsed`, `Order.Amount`, `@Properties['1'].ServiceId`), a
@@ -108,9 +109,9 @@ It is a filter, so the Logs page takes it as well, and shows **every** event of 
 property will do in place of `@tr`, and the two need not be the same:
 `RequestId in (select CorrelationId where @l = 'Error')`.
 
-- The subquery is `select <one property> [from events] where <filter>`, with `not in` as well. It
-  reads the same time window as the query around it, so a trace is found when the event it is found
-  by is inside the window.
+- The subquery is `select <one property> [from events | from spans] where <filter>`, with `not in` as
+  well; `from events, spans` reads both. Without `from` it reads what the query around it does. It reads
+  the same time window, so a trace is found when the event it is found by is inside the window.
 - It may hold a subquery of its own. One filter has 8 at most.
 - It uses at most 10,000 values, the newest, and the values of all the subqueries of a filter may take
   8 MB. The answer says so when there were more. A `not in` that does not have all of them shows
@@ -150,6 +151,77 @@ limit 100
 - `min` and `max` take a text, or a time, where a group has no number, and a number wins over a text.
   (`GET /api/events/aggregate` has numbers only, and `null` there.)
 - The groups may take 16 MB in all while they are put together. Beyond that the answer is partial.
+- `p50(P)`, `p90(P)`, `p95(P)` and `p99(P)` are percentiles: `p95(Elapsed)` is the number that 95 % of the
+  group's numbers do not exceed. Of up to 64 numbers it is exact, and of more it is within 1 % of the exact
+  one. It is always one of the numbers that are there.
+
+### Spans: `from spans`
+
+A span of a trace is a row as an event is, and everything above holds for it.
+
+```
+select @service, @name, @duration, http.route
+from spans
+where @status = 'Error' and @duration > 500
+order by @duration desc
+limit 20
+
+select @service, @name, count(*) as calls, p95(@duration) as p95, count(where @status = 'Error') as errors
+from spans
+group by @service, @name
+order by p95 desc
+```
+
+| Field | Description |
+|-------|-------------|
+| `@name` | What the span did: `GET /orders/{id}`. |
+| `@duration` | How long it took, a number of milliseconds with their fraction: `1200.5`. |
+| `@status` | `Unset`, `Ok` or `Error`. |
+| `@kind` | `Server`, `Client`, `Internal`, `Producer`, `Consumer` or `Unspecified`. |
+| `@parent` | The `@sp` of the span it was called from; `null` for the first span of a trace. |
+| `@t`, `@tr`, `@sp`, `@service` | As an event has them. `@t` is when the span started. |
+
+- An attribute goes by its own name, as a property does: `http.route`, `db.system`,
+  `['messaging.system']`. `Name` and `Duration` without the `@` are attributes too. The words that mean a
+  field of an event — `Timestamp`, `TraceId`, `SpanId`, `ServiceName`, `Level`, `Message`, `Id` and the like —
+  mean it here as well, so there is no way to an attribute that is called just that.
+- A field only the events have (`@l`, `@mt`, `@x`, `@id`) is refused, with the field of a span that says it.
+- `select *` has `@t`, `@service`, `@name`, `@duration` and `@status`, then `@kind`, `@tr`, `@sp` and
+  `@parent` where a row has them, and the attributes.
+- Plain words are looked for in the span's name and in its attributes: `from spans where checkout`.
+- The time window is that of the spans' start.
+- `@tr = '…'` reads that trace alone. Conditions on `@service`, `@status` and `@duration`, and
+  `@parent = null`, joined to the rest by `and`, let the store pass over what cannot match.
+- The Query page and `GET /api/query` answer a query of the spans. A live tail, an alert rule,
+  `GET /api/events/aggregate` and the MCP tools do not.
+
+### The events and the spans together: `from events, spans`
+
+Both are rows of one table, one after another by time; it is not a join. A field that a row does not have is
+`null` there. So a trace is one row, with what the log says of it and how long it took:
+
+```
+select @tr,
+       max(@duration)               as ms,
+       first(Body where has(Url))   as request,
+       count(where @l = 'Error')    as errors
+from events, spans
+where @tr in (select @tr from spans where @duration > 1000)
+group by @tr
+```
+
+`count(*)` counts both, `count(@mt)` the events and `count(@name)` the spans. `select *` has `@t` and
+`@service`, and of the other fields those that one of the rows has.
+
+A subquery may read the other source, either way, and the Logs page takes such a filter too: the events of
+the traces that were slow, or the spans of those that logged an error.
+
+```
+@tr in (select @tr from spans where @duration > 1000)
+from spans where @tr in (select @tr from events where @l = 'Error')
+```
+
+Whoever reads a source needs the right to it, the logs or the traces, in a subquery as well.
 
 ## Aggregation
 
@@ -164,7 +236,7 @@ select count(*) group by @service as service, @l as level
 ```
 
 Aggregates: `count(*)`, `count(P)` (events that carry `P`), `sum(P)`, `min(P)`, `max(P)`,
-`avg(P)`. Clauses: `where <filter>`, `group by <property>[, …]`, `limit <n>`, and `as <name>`
+`avg(P)`. (The percentiles are a query's, and `GET /api/query` answers them.) Clauses: `where <filter>`, `group by <property>[, …]`, `limit <n>`, and `as <name>`
 after any column. Rows come back largest-first by the first value column.
 
 A few things it says out loud rather than guessing:
@@ -178,7 +250,7 @@ A few things it says out loud rather than guessing:
   floors, not totals.
 - `groupsFound` counts the groups that existed, which can exceed the rows a `limit` returned.
 
-`count`, `min`, `max`, `sum`, `avg`, `first`, `last`, `list`, `select`, `from`, `where`, `group`,
+`count`, `min`, `max`, `sum`, `avg`, `p50`, `p90`, `p95`, `p99`, `first`, `last`, `list`, `select`, `from`, `where`, `group`,
 `order`, `by`, `asc`, `desc`, `as` and `limit` are recognised by position, not reserved — a property may
 still be called `Count` or `Limit`.
 
@@ -651,4 +723,7 @@ contains(@x, 'SqlException')
 
 # Everything that happened in the traces that had an error
 @tr in (select @tr where @l = 'Error')
+
+# Everything that was logged in the traces that took more than a second
+@tr in (select @tr from spans where @parent = null and @duration > 1000)
 ```

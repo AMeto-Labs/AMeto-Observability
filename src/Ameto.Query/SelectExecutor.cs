@@ -65,6 +65,12 @@ public sealed class SelectExecutor(
         CancellationToken ct = default)
     {
         bool sorted = !IsTimeOrder(query.OrderBy, out var direction);
+        if (direction == QueryDirection.Forward && query.Source != QuerySource.Events)
+        {
+            // Spans are read newest first and no other way.
+            sorted    = true;
+            direction = QueryDirection.Backward;
+        }
         var request = new QueryRequest
         {
             Filter    = query.FilterText,
@@ -102,9 +108,9 @@ public sealed class SelectExecutor(
         catch (OperationCanceledException) { cancelled = true; }
 
         string? reason =
-            cancelled && sorted ? string.Create(CultureInfo.InvariantCulture, $"the query ran out of time, and only {scanned:N0} events were put in order — narrow the window or the filter") :
+            cancelled && sorted ? string.Create(CultureInfo.InvariantCulture, $"the query ran out of time, and only {scanned:N0} {QuerySources.NameOf(query.Source)} were put in order — narrow the window or the filter") :
             cancelled           ? "the query ran out of time — narrow the window or the filter" :
-            hitScanCap          ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched, and only that many were put in order — narrow the window or the filter") :
+            hitScanCap          ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched, and only that many were put in order — narrow the window or the filter") :
             rows.Full           ? string.Create(CultureInfo.InvariantCulture, $"the rows take more than {answerBudget / (1024 * 1024d):0.#} MB — select fewer fields or set a smaller limit") :
             null;
 
@@ -157,14 +163,28 @@ public sealed class SelectExecutor(
     /// </summary>
     private sealed class RowSet(SelectQuery query, bool sorted, long budget)
     {
-        private static readonly SelectColumn[] StarColumns =
-            [.. new[] { "@t", "@l", "@service", "@mt", "@x", "@tr", "@sp" }.Select(static name =>
-                new SelectColumn { Kind = SelectColumnKind.Property, Property = name, Alias = name })];
+        /// <summary>The columns of <c>select *</c> before the properties, and how many of the first are shown even when no row has a value.</summary>
+        private static (SelectColumn[] Columns, int AlwaysShown) StarOf(QuerySource source) => source switch
+        {
+            QuerySource.Events => EventStar,
+            QuerySource.Spans  => SpanStar,
+            _                  => BothStar,
+        };
 
-        /// <summary>Of <see cref="StarColumns"/>, the ones shown even when no row has a value.</summary>
-        private const int AlwaysShown = 4;
+        private static readonly (SelectColumn[], int)
+            EventStar = (Star("@t", "@l", "@service", "@mt", "@x", "@tr", "@sp"), 4),
+            SpanStar  = (Star("@t", "@service", "@name", "@duration", "@status", "@kind", "@tr", "@sp", "@parent"), 5),
+            BothStar  = (Star("@t", "@service", "@l", "@mt", "@x", "@name", "@duration", "@status", "@kind", "@tr", "@sp", "@parent"), 2);
 
-        private readonly IReadOnlyList<SelectColumn> _columns = query.IsStar ? StarColumns : query.Columns;
+        private static SelectColumn[] Star(params ReadOnlySpan<string> names)
+        {
+            var columns = new SelectColumn[names.Length];
+            for (int i = 0; i < names.Length; i++)
+                columns[i] = new SelectColumn { Kind = SelectColumnKind.Property, Property = names[i], Alias = names[i] };
+            return columns;
+        }
+
+        private readonly IReadOnlyList<SelectColumn> _columns = query.IsStar ? StarOf(query.Source).Columns : query.Columns;
         private readonly List<Row> _inOrder = [];
         private readonly PriorityQueue<Row, Row> _heap = new(new LastFirst(query.OrderBy));
         private readonly SortKey[] _keys = new SortKey[query.OrderBy.Count];
@@ -260,11 +280,12 @@ public sealed class SelectExecutor(
 
             // The table's columns are what its rows have: the event's own fields first, then the
             // properties in the order they turn up.
-            var own = new List<int>(StarColumns.Length);
-            for (int i = 0; i < StarColumns.Length; i++)
-                if (i < AlwaysShown || rows.Exists(r => r.Cells[i] is not null)) own.Add(i);
+            var (star, always) = StarOf(query.Source);
+            var own = new List<int>(star.Length);
+            for (int i = 0; i < star.Length; i++)
+                if (i < always || rows.Exists(r => r.Cells[i] is not null)) own.Add(i);
 
-            var names   = own.ConvertAll(static i => StarColumns[i].Alias);
+            var names   = own.ConvertAll(i => star[i].Alias);
             var columns = new Dictionary<string, int>(StringComparer.Ordinal);
             var omitted = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in rows)

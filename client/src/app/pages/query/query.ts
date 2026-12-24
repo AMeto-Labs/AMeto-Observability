@@ -56,7 +56,11 @@ export class QueryComponent {
   private readonly container = inject(ViewContainerRef);
   private readonly editor = viewChild.required(QueryEditorComponent);
 
+  protected readonly seesLogs   = computed(() => this.auth.can(ViewPermission.Logs));
   protected readonly seesTraces = computed(() => this.auth.can(ViewPermission.Traces));
+  /** What the rows of the answer are: `event`, `span`, `event or span`. */
+  protected readonly one  = computed(() => this.store.answered().map(s => s.slice(0, -1)).join(' or '));
+  protected readonly many = computed(() => this.store.answered().join(' and '));
   protected readonly count = computed(() => { const a = this.store.answer(); return a ? countOf(a) : ''; });
   protected readonly took  = computed(() => { const ms = this.store.took(); return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`; });
   /** The answer is of another text than the one in the editor. */

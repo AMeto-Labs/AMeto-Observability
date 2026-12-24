@@ -513,17 +513,17 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
     }
 
     /// <summary>
-    /// The values no sum, minimum, maximum or average of a table is made of (<see cref="MaskingPolicy.AdmitsToAggregate"/>):
+    /// The values no sum, minimum, maximum, average or percentile of a table is made of (<see cref="MaskingPolicy.AdmitsToAggregate"/>):
     /// one that silently lacks some of its values is a wrong one that looks right.
     /// </summary>
     internal static void AppendLeftOut(StringBuilder sb, MaskStats leftOut)
     {
         if (leftOut.Total > 0)
             sb.Append("note: ").Append(leftOut.Total).Append(leftOut.Total == 1 ? " value was" : " values were")
-              .Append(" left out of sum, min, max and avg: by their digits they are card numbers or IINs, which an answer does not carry. count() counts them.\n");
+              .Append(" left out of sum, min, max, avg and percentiles: by their digits they are card numbers or IINs, which an answer does not carry. count() counts them.\n");
         if (leftOut.NumbersInText > 0)
             sb.Append("note: ").Append(leftOut.NumbersInText).Append(leftOut.NumbersInText == 1 ? " value was" : " values were")
-              .Append(" left out of sum, min, max and avg: numbers stored as text, more often identifiers than measurements. count() counts them, " +
+              .Append(" left out of sum, min, max, avg and percentiles: numbers stored as text, more often identifiers than measurements. count() counts them, " +
                       "and an administrator lets them in with a 'keep' rule on the field.\n");
     }
 

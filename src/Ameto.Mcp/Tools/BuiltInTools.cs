@@ -93,7 +93,8 @@ public static class BuiltInTools
             "from events where @l = 'Error' order by StatusCode desc limit 20. " +
             "Or one row per group, with values picked from its events: select @tr, first(RequestBody where has(RequestUrl)) as request, max(Elapsed) as ms, count(*) " +
             "from events where @tr in (select @tr where ['1'].ServiceId = 9) group by @tr — every event of the traces that have such an event, a row for each trace. " +
-            "Picks: first(P), last(P) by time, list(P), beside count, sum, min, max and avg; each may say of which events: count(where @l = 'Error'). " +
+            "Picks: first(P), last(P) by time, list(P), beside count, sum, min, max, avg and the percentiles p50, p90, p95 and p99 (to about 1 %); " +
+            "each may say of which events: count(where @l = 'Error'). " +
             "Use it for one value out of a JSON or XML body, for several values of one trace side by side, and for events found by other events; " +
             "to read events as they are, logs_search is shorter.",
             Schema($$"""
@@ -224,7 +225,7 @@ public static class BuiltInTools
           tokens       a token (h:…) stands only as the value in =, != or in: with a property marked "= only", or for a card number, IIN or email the unmarked one it was in
           aggregation  select count(*) where @l = 'Error' group by @service limit 20   (logs_aggregate)
           table        select @t, UserId, fromJson(Body).order.id as orderId from events where @l = 'Error' order by @t limit 20   (logs_query)
-          per group    select @tr, first(Body where has(Url)) as request, list(@service), max(Elapsed) from events group by @tr   (logs_query)
+          per group    select @tr, first(Body where has(Url)) as request, list(@service), p95(Elapsed) from events group by @tr   (logs_query)
           subquery     @tr in (select @tr where ['1'].ServiceId = 9)   (only in logs_query: every event of the traces that have one like this)
           missing      UserId = null   UserId != null   (in logs_query also: UserId is null, UserId is not null)
           strings are in single quotes; a quote inside one is doubled: 'can''t'

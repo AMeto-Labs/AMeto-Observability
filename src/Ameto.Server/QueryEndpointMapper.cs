@@ -1,9 +1,13 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Security.Claims;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Query;
 using Ameto.Query.Filtering;
 using Ameto.Server.Auth;
 using Ameto.Storage;
+using Ameto.Tracing;
+using Microsoft.AspNetCore.Mvc;
 
 namespace Ameto.Server;
 
@@ -14,6 +18,9 @@ namespace Ameto.Server;
 /// event, a group of events or the total of them, so that a client draws, exports and charts all three
 /// with the same code. <c>GET /api/events/aggregate</c> keeps its narrower shape for the clients that
 /// have it.</para>
+///
+/// <para>A query reads the logs, the traces or both, in its <c>from</c> and in every subquery, and the caller needs the right to
+/// each (<see cref="Refusal"/>).</para>
 /// </summary>
 public static class QueryEndpointMapper
 {
@@ -27,6 +34,7 @@ public static class QueryEndpointMapper
             HttpContext    ctx,
             IQueryExecutor executor,
             StorageEngine  storage,
+            [FromServices] ITraceProvider? traces,
             QueryGuard     guard,
             ILoggerFactory loggerFactory,
             string?        q    = null,
@@ -42,6 +50,7 @@ public static class QueryEndpointMapper
             {
                 return Results.BadRequest(new { error = $"Invalid query: {ex.Message}" });
             }
+            if (Refusal(ctx.User, statement.Reads, traces) is { } refused) return refused;
 
             QueryGuard.Lease? lease;
             QueryGuard.Claim? claim = null;
@@ -59,12 +68,14 @@ public static class QueryEndpointMapper
 
             using (lease)
             {
-                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;   // #95, after the queue
+                if (Closed(statement.Reads, storage, traces) is { } closed) return closed;   // #95, after the queue
                 using var deadline = guard.StartDeadline(ctx.RequestAborted);
                 try
                 {
-                    var table = await new StatementExecutor(executor, storage)
+                    var table = await new StatementExecutor(executor, storage, SpansOf(traces))
                         .ExecuteAsync(statement, fromBound, toBound, deadline.Token);
+                    // A trace store that closes under a read answers it with what it had, and says nothing.
+                    if (Closed(statement.Reads, storage, traces) is { } closing) return closing;
                     // Written after the slot is given back: a slow reader of a finished answer holds none.
                     return new TableResult(table, fromBound, toBound);
                 }
@@ -79,14 +90,24 @@ public static class QueryEndpointMapper
                         statusCode: StatusCodes.Status500InternalServerError);
                 }
             }
-        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
+        }).RequireAuthorization(AuthServiceExtensions.PolicyQuery);
 
         // ── The fields there are to ask for ───────────────────────────────────
-        // Those of the newest events of the last day, with a type, how many events have each, and for a
-        // text that holds JSON or XML a few of those documents. The Query page lists and suggests them.
+        // Those of the newest events of the last day — or, with source=spans, of the newest spans — with a type, how many
+        // of them have each, and for a text that holds JSON or XML a few of those documents. The Query page lists and
+        // suggests them.
         app.MapGet("/api/query/fields", async (
-            HttpContext ctx, IQueryExecutor executor, StorageEngine storage, QueryGuard guard) =>
+            HttpContext ctx, IQueryExecutor executor, StorageEngine storage, [FromServices] ITraceProvider? traces, QueryGuard guard, string? source = null) =>
         {
+            QuerySource? of = source?.ToLowerInvariant() switch
+            {
+                null or "events" => QuerySource.Events,
+                "spans"          => QuerySource.Spans,
+                _                => null,
+            };
+            if (of is not { } reads) return Results.BadRequest(new { error = "'source' is events or spans." });
+            if (Refusal(ctx.User, reads, traces) is { } refused) return refused;
+
             QueryGuard.Lease? lease;
             QueryGuard.Claim? claim = null;
             try { lease = await guard.TryEnterAsync(ctx.RequestAborted, out claim); }
@@ -100,28 +121,64 @@ public static class QueryEndpointMapper
 
             using (lease)
             {
-                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
+                if (Closed(reads, storage, traces) is { } closed) return closed;
                 using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                var sample = new QueryFieldSample();
+                var sample = new QueryFieldSample(reads);
+                var since  = DateTimeOffset.UtcNow.AddDays(-1);
                 try
                 {
-                    var newest = new QueryRequest
+                    if (reads == QuerySource.Spans)
                     {
-                        FromUtc   = DateTimeOffset.UtcNow.AddDays(-1),
-                        Count     = FieldSampleEvents,
-                        Direction = QueryDirection.Backward,
-                    };
-                    await foreach (var ev in executor.ExecuteAsync(newest, deadline.Token)) sample.Add(ev);
+                        var all = SpansOf(traces)!.ScanAsync(
+                            CompiledFilter.Compile(null), since, null, FieldSample, new SpanScanReport(), deadline.Token);
+                        await foreach (var span in all) sample.Add(span);
+                    }
+                    else
+                    {
+                        var newest = new QueryRequest { FromUtc = since, Count = FieldSample, Direction = QueryDirection.Backward };
+                        await foreach (var ev in executor.ExecuteAsync(newest, deadline.Token)) sample.Add(ev);
+                    }
                 }
                 catch (OperationCanceledException) when (deadline.TimedOut) { }   // what was read by then is a sample too
                 catch (OperationCanceledException) { return Results.Empty; }
                 catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage)) { return LogStoreGate.Closed; }
                 return Results.Ok(new { events = sample.Events, fields = sample.ToList() });
             }
-        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
+        }).RequireAuthorization(AuthServiceExtensions.PolicyQuery);
     }
 
-    private const int FieldSampleEvents = 2_000;
+    private const int FieldSample = 2_000;
+
+    /// <summary>
+    /// The answer to a query that reads what its caller may not see, or spans where there are none to come: with
+    /// <c>Ameto:Tracing:Enabled</c> off there is no trace store. Null when all of it is there and theirs to read.
+    /// </summary>
+    internal static IResult? Refusal(ClaimsPrincipal user, QuerySource reads, ITraceProvider? traces)
+    {
+        string? what =
+            reads.HasFlag(QuerySource.Events) && !user.HasView(ViewPermissions.Logs)   ? "log events, and you have no access to the logs" :
+            reads.HasFlag(QuerySource.Spans)  && !user.HasView(ViewPermissions.Traces) ? "spans, and you have no access to the traces" :
+            null;
+        if (what is not null) return Results.Json(new { error = $"The query reads {what}." }, statusCode: StatusCodes.Status403Forbidden);
+        return reads.HasFlag(QuerySource.Spans) && traces is null
+            ? Results.BadRequest(new { error = "The query reads spans, and tracing is turned off on this server." })
+            : null;
+    }
+
+    /// <summary>The spans a query reads; null with tracing off.</summary>
+    [return: NotNullIfNotNull(nameof(traces))]
+    internal static ISpanSource? SpansOf(ITraceProvider? traces) => traces is null ? null : new TraceSpanSource(traces);
+
+    /// <summary>The answer when a store the query reads has shut down (#95), or null.</summary>
+    internal static IResult? Closed(QuerySource reads, StorageEngine storage, ITraceProvider? traces) =>
+        reads.HasFlag(QuerySource.Events) && LogStoreGate.IsClosed(storage) ? LogStoreGate.Closed :
+        reads.HasFlag(QuerySource.Spans)  && traces is not null && LogStoreGate.IsClosed(traces) ? ClosedTraces : null;
+
+    internal const string ClosedTracesMessage =
+        "The trace store has shut down and cannot answer. Traces are available again once the server has restarted.";
+
+    private static readonly IResult ClosedTraces = Results.Json(
+        new { error = ClosedTracesMessage }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     /// <summary>
     /// The table as JSON, written straight to the response. No DTO: a cell is whatever the event had
