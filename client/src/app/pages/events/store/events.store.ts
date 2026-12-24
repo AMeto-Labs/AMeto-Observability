@@ -845,13 +845,13 @@ export const EventsStore = signalStore(
     }
 
     /**
-     * The level and service pickers rewrite the filter STRING by regex — `setLevelsClause`
+     * The level and service pickers rewrite the filter STRING — `setLevelsClause`
      * splices `@l = 'Error' and ` onto the front of whatever is there. Against a `select …`
      * query that produces a sentence in neither language, so every route into them stops here,
      * not only the toolbar buttons the template disables.
      */
     /**
-     * The level and service pickers rewrite the filter STRING by regex, and they rewrite the
+     * The level and service pickers rewrite the filter STRING, and they rewrite the
      * DRAFT — so the question is what the draft is, not what was last applied. Reading the
      * applied query let a chip clicked while an aggregation was half-typed splice
      * `@l = 'Error' and ` onto the front of it and send that, un-asked.
