@@ -107,7 +107,7 @@ public static class EndpointMapper
             if (!TryParseWindow(from, to, out var fromUtc, out var toUtc, out string? windowError))
                 return Results.BadRequest(new { error = windowError });
 
-            if (!TryCompileFilter(filter, out string? filterError))
+            if (!TryCompileFilter(filter, out string? filterError, subqueries: true))
                 return Results.BadRequest(new { error = filterError });
 
             // afterId is the raw 64-bit Snowflake EventId; combined with afterTs it forms
@@ -178,7 +178,18 @@ public static class EndpointMapper
                     // of finding it rather than at `done`. The terminal frame below puts whatever
                     // is still buffered on the wire with it, which is why there is no explicit
                     // flush here — every exit from this block except a client disconnect writes one.
-                    await sse.WriteLogEventsAsync(executor.ExecuteAsync(request, deadline.Token), deadline.Token);
+                    //
+                    // A filter with `in (select …)` in it asks the events a question of its own first,
+                    // under the same budget. What it could not find in full is said after the rows.
+                    IQueryExecutor source  = executor;
+                    string?        missing = null;
+                    if (FilterScan.HasSubquery(filter))
+                    {
+                        var scan = await FilterScan.PrepareAsync(executor, filter, fromUtc, toUtc, deadline.Token);
+                        source  = scan;
+                        missing = scan.PartialReason;
+                    }
+                    await sse.WriteLogEventsAsync(source.ExecuteAsync(request, deadline.Token), deadline.Token);
 
                     // CHECKED AFTER THE LOOP, not only in a catch filter: the executor turns
                     // cancellation into a normal end-of-stream on its hot paths (a
@@ -186,8 +197,9 @@ public static class EndpointMapper
                     // while rows are actually flowing raises nothing at all — and writing
                     // `done` there would report a truncated result as a complete one, which
                     // is the exact failure this budget exists to make visible.
-                    if (deadline.TimedOut) await TimedOutAsync(sse, guard, ctx);
-                    else                   await sse.WriteDoneAsync(ctx.RequestAborted);
+                    if (deadline.TimedOut)      await TimedOutAsync(sse, guard, ctx);
+                    else if (missing is not null) await SafeErrorAsync(sse, $"Results shown are partial: {missing}.", ctx);
+                    else                        await sse.WriteDoneAsync(ctx.RequestAborted);
                 }
                 catch (OperationCanceledException) when (deadline.TimedOut)
                 {
@@ -304,14 +316,16 @@ public static class EndpointMapper
         // return is invisible to the one client that most needs the message. The UI asks
         // here when a stream dies before delivering anything, and gets the diagnostic the
         // stream could not hand it. Any other HTTP client just reads the 400 directly.
+        // live=true asks for the live tail, which takes no subquery where a search does.
         app.MapGet("/api/events/validate", (
             string? filter = null,
             string? from   = null,
-            string? to     = null) =>
+            string? to     = null,
+            bool    live   = false) =>
         {
             if (!TryParseWindow(from, to, out _, out _, out string? windowError))
                 return Results.BadRequest(new { error = windowError });
-            if (!TryCompileFilter(filter, out string? filterError))
+            if (!TryCompileFilter(filter, out string? filterError, subqueries: !live))
                 return Results.BadRequest(new { error = filterError });
             return Results.Ok(new { ok = true });
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
@@ -1032,7 +1046,7 @@ public static class EndpointMapper
     /// threw straight out of the handler, which — after the SSE headers had been flushed —
     /// the client saw as a stream that stopped for no reason.
     /// </summary>
-    private static bool TryParseWindow(
+    internal static bool TryParseWindow(
         string? from, string? to,
         out DateTimeOffset? fromUtc, out DateTimeOffset? toUtc, out string? error)
     {
@@ -1090,7 +1104,11 @@ public static class EndpointMapper
     /// discarded — the executor compiles it again — which costs one parse of a short string
     /// per query and buys the client an answer it can act on.
     /// </summary>
-    private static bool TryCompileFilter(string? filter, out string? error)
+    /// <param name="subqueries">
+    /// Whether the caller runs the filter through <see cref="FilterScan"/>. Without it a subquery is
+    /// refused here, in the parser's words.
+    /// </param>
+    private static bool TryCompileFilter(string? filter, out string? error, bool subqueries = false)
     {
         error = null;
         if (string.IsNullOrWhiteSpace(filter)) return true;
@@ -1114,7 +1132,7 @@ public static class EndpointMapper
 
         try
         {
-            Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+            if (!subqueries || !FilterScan.HasSubquery(filter)) Ameto.Query.Filtering.CompiledFilter.Compile(filter);
             return true;
         }
         catch (Exception ex)
@@ -1148,7 +1166,7 @@ public static class EndpointMapper
             ctx);
 
     /// <summary>503 with Retry-After: the server is at its search limit right now.</summary>
-    private static IResult Refused(HttpContext ctx)
+    internal static IResult Refused(HttpContext ctx)
     {
         ctx.Response.Headers.RetryAfter = "5";
         return Results.Json(
@@ -1157,7 +1175,7 @@ public static class EndpointMapper
     }
 
     /// <summary>Log category for query-path failures reported to clients only in summary.</summary>
-    private const string QueryLogCategory = "Ameto.Server.Query";
+    internal const string QueryLogCategory = "Ameto.Server.Query";
 
     /// <summary>
     /// Consecutive refused polls after which a live tail stops pretending. A refusal costs
@@ -1192,7 +1210,7 @@ public static class EndpointMapper
     private static readonly TimeSpan WideCountsWindow = TimeSpan.FromDays(7);
 
     /// <summary>504 for the non-streaming endpoints, which cannot report a partial answer.</summary>
-    private static IResult TimedOutJson(QueryGuard guard) =>
+    internal static IResult TimedOutJson(QueryGuard guard) =>
         Results.Json(
             new { error = $"The query exceeded its {guard.Timeout.TotalSeconds:0}s budget. Narrow the time range." },
             statusCode: StatusCodes.Status504GatewayTimeout);

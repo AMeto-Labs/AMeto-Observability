@@ -1,0 +1,254 @@
+using System.Collections;
+using System.Globalization;
+using Ameto.Core;
+using Ameto.Query.Filtering;
+
+namespace Ameto.Query;
+
+/// <summary>
+/// A filter with its subqueries answered, and the scan it then drives:
+/// <c>@tr in (select @tr where ['1'].ServiceId = 9)</c> is every event of the traces that have such an
+/// event, whichever of their events it is.
+///
+/// <para>The inner query runs once, over the same window as the outer one, and leaves a set of values,
+/// which is a predicate over ONE scan. A single value is written into the filter as an equality instead,
+/// so that the index answers it. Several are not looked up one by one: measured on 80 000 events with
+/// bodies of 1.5 KB, a lookup of a trace costs 8 to 15 ms and the whole scan about 130, so that ten of them
+/// are no faster and sixty are five times slower.</para>
+///
+/// <para>An <see cref="IQueryExecutor"/>, so that whatever runs a query over events runs one with a
+/// subquery in it without knowing. The filter is this object's own: <see cref="QueryRequest.Filter"/>
+/// and <see cref="QueryRequest.Prepared"/> of a request put to it are not read.</para>
+/// </summary>
+public sealed class FilterScan : IQueryExecutor
+{
+    /// <summary>
+    /// Values one subquery may give. The newest ones are kept, and an answer made with some of them
+    /// says so (<see cref="PartialReason"/>).
+    /// </summary>
+    public const int MaxValues = 10_000;
+
+    /// <summary>
+    /// Memory the values of all the subqueries of a filter may take together, about. A trace id is
+    /// small, but the property may as well be a body of a megabyte.
+    /// </summary>
+    public const long MaxValueBytes = 8L * 1024 * 1024;
+
+    private readonly IQueryExecutor _executor;
+
+    /// <summary>The filter, ready to be asked of an event.</summary>
+    public CompiledFilter Filter { get; }
+
+    /// <summary>Why the answer is only a part of it, or null. Set when a subquery's values are not all here.</summary>
+    public string? PartialReason { get; private init; }
+
+    /// <summary>A subquery found nothing, and without it no event matches: there is nothing to scan for.</summary>
+    public bool MatchesNothing { get; }
+
+    /// <summary>Whether a filter's text asks for a subquery, which is when there is anything here to do.</summary>
+    public static bool HasSubquery(string? filter) =>
+        !string.IsNullOrWhiteSpace(filter) && Find(FilterParser.ParseWithSubqueries(filter)).Count > 0;
+
+    /// <summary>
+    /// Runs the subqueries of a filter. Without any this is the filter compiled, and its scan is the
+    /// executor's own. Throws <see cref="FormatException"/> for a filter that does not parse.
+    /// </summary>
+    /// <param name="scanBudget">Events one subquery may read, as <see cref="AggregationExecutor.MaxScanned"/>.</param>
+    public static async ValueTask<FilterScan> PrepareAsync(
+        IQueryExecutor    executor,
+        string?           filter,
+        DateTimeOffset?   fromUtc,
+        DateTimeOffset?   toUtc,
+        CancellationToken ct         = default,
+        int               scanBudget = AggregationExecutor.MaxScanned,
+        int               maxValues  = MaxValues,
+        long              valueBudget = MaxValueBytes)
+    {
+        var resolver = new Resolver(executor, fromUtc, toUtc, scanBudget, maxValues, valueBudget);
+        var root     = await resolver.ResolveAsync(FilterParser.ParseWithSubqueries(filter), ct).ConfigureAwait(false);
+        return new FilterScan(executor, filter, root, nothing: resolver.Unanswerable) { PartialReason = resolver.Reason };
+    }
+
+    private FilterScan(IQueryExecutor executor, string? text, FilterNode root, bool nothing)
+    {
+        _executor      = executor;
+        Filter         = CompiledFilter.OfTree(text, root);
+        MatchesNothing = nothing || HasEmptySet(root);
+    }
+
+    public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) =>
+        MatchesNothing ? Nothing() : _executor.ExecuteAsync(new QueryRequest
+        {
+            Filter              = Filter.Expression,
+            Prepared            = Filter,
+            FromUtc             = request.FromUtc,
+            ToUtc               = request.ToUtc,
+            Count               = request.Count,
+            Direction           = request.Direction,
+            AfterEventId        = request.AfterEventId,
+            AfterTimestampTicks = request.AfterTimestampTicks,
+            Levels              = request.Levels,
+        }, ct);
+
+    private static async IAsyncEnumerable<LogEvent> Nothing()
+    {
+        await Task.CompletedTask;
+        yield break;
+    }
+
+    // ── The tree ──────────────────────────────────────────────────────────────
+
+    private static List<InSubqueryNode> Find(FilterNode root)
+    {
+        var found = new List<InSubqueryNode>();
+        var left  = new Stack<FilterNode>();
+        left.Push(root);
+        while (left.TryPop(out var node))
+            switch (node)
+            {
+                case AndNode and:            left.Push(and.Right); left.Push(and.Left); break;
+                case OrNode or:              left.Push(or.Right);  left.Push(or.Left);  break;
+                case NotNode not:            left.Push(not.Operand); break;
+                case InSubqueryNode subquery: found.Add(subquery); break;
+            }
+        return found;
+    }
+
+    /// <summary>Whether every match would have to be in a set that holds nothing.</summary>
+    private static bool HasEmptySet(FilterNode node) => node switch
+    {
+        AndNode and   => HasEmptySet(and.Left) || HasEmptySet(and.Right),
+        InSetNode set => set.Values.Count == 0,
+        _             => false,
+    };
+
+    /// <summary>
+    /// What stands for a subquery that found these values. One value is compared as the filter would
+    /// have compared it written out: a trace id by `=`, which reads it as the number it is, and
+    /// anything else by `in`, as `=` takes a text that looks like a number for one.
+    /// </summary>
+    private static FilterNode Answer(InSubqueryNode subquery, List<string> values) =>
+        values.Count != 1 ? new InSetNode(subquery.Property, values)
+        : BuiltinFields.TryResolve(subquery.Property, out var field) && field == BuiltinField.TraceId
+            ? new CompareNode(subquery.Property, CompareOp.Eq, values[0])
+        : new InNode(subquery.Property, [values[0]]);
+
+    /// <summary>Puts the answer of every subquery in its place, the inner ones first.</summary>
+    private sealed class Resolver(
+        IQueryExecutor executor, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int scanBudget, int maxValues, long valueBudget)
+    {
+        private long _bytes;    // of the values of every subquery so far: they are all held until the scan ends
+
+        public string? Reason { get; private set; }
+
+        /// <summary>
+        /// Values are missing where their absence would ADD events (under a <c>not</c>): what such a
+        /// filter finds is not a part of the answer but something else, and nothing is shown instead.
+        /// </summary>
+        public bool Unanswerable { get; private set; }
+
+        public async ValueTask<FilterNode> ResolveAsync(FilterNode root, CancellationToken ct)
+        {
+            root = ChainBalancer.Balance(root);     // what follows recurses over it
+            var subqueries = Find(root);
+            if (subqueries.Count == 0) return root;
+
+            var answers = new Dictionary<FilterNode, (FilterNode Answer, bool Complete)>(ReferenceEqualityComparer.Instance);
+            foreach (var subquery in subqueries)
+            {
+                string? before = Reason;
+                Reason = null;
+                var where  = await ResolveAsync(subquery.Where, ct).ConfigureAwait(false);
+                var values = await ValuesAsync(subquery, where, ct).ConfigureAwait(false);
+                answers.Add(subquery, (Answer(subquery, values), Reason is null));
+                Reason = before ?? Reason;
+            }
+            return Place(root, answers, negated: false);
+        }
+
+        private FilterNode Place(FilterNode node, Dictionary<FilterNode, (FilterNode Answer, bool Complete)> answers, bool negated)
+        {
+            switch (node)
+            {
+                case AndNode and: return new AndNode(Place(and.Left, answers, negated), Place(and.Right, answers, negated));
+                case OrNode or:   return new OrNode(Place(or.Left, answers, negated), Place(or.Right, answers, negated));
+                case NotNode not: return new NotNode(Place(not.Operand, answers, !negated));
+                case InSubqueryNode:
+                    var (answer, complete) = answers[node];
+                    if (negated && !complete) Unanswerable = true;
+                    return answer;
+                default: return node;
+            }
+        }
+
+        private async ValueTask<List<string>> ValuesAsync(InSubqueryNode subquery, FilterNode where, CancellationToken ct)
+        {
+            var values = new List<string>();
+            var seen   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var inner  = new FilterScan(executor, "subquery", where, nothing: false);
+            long scanned = 0;
+            var request  = new QueryRequest
+            {
+                FromUtc = fromUtc, ToUtc = toUtc, Direction = QueryDirection.Backward,
+                Count   = scanBudget + 1,    // one more, to see that there was more (see AggregationExecutor)
+            };
+            try
+            {
+                await foreach (var ev in inner.ExecuteAsync(request, ct).ConfigureAwait(false))
+                {
+                    if (scanned == scanBudget)
+                    {
+                        Reason ??= string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched the subquery — narrow the window or its filter");
+                        break;
+                    }
+                    scanned++;
+                    if (!Take(FilterEvaluator.ReadProperty(ev, subquery.Selected))) break;
+                }
+            }
+            catch (OperationCanceledException) { /* said below, like a scan that stops without a word */ }
+            if (ct.IsCancellationRequested) Reason ??= "the query ran out of time in its subquery — narrow the window or the filter";
+            return values;
+
+            bool Take(object? value)
+            {
+                if (value is IList list and not byte[])
+                {
+                    foreach (object? item in list)
+                        if (item is not null && !Take(item)) return false;
+                    return true;
+                }
+                if (TextOf(value) is not { } text || seen.Contains(text)) return true;
+                if (values.Count == maxValues)
+                {
+                    Reason ??= string.Create(CultureInfo.InvariantCulture, $"the subquery has more than {maxValues:N0} values, and only the newest of them were used — narrow the window or its filter");
+                    return false;
+                }
+                // The text, and its places in the list and in the set the filter asks.
+                long bytes = 80 + 2L * text.Length;
+                if (_bytes + bytes > valueBudget)
+                {
+                    Reason ??= string.Create(CultureInfo.InvariantCulture, $"the values of the subquery take more than {valueBudget / (1024 * 1024d):0.#} MB, and only the newest of them were used — narrow the window or its filter");
+                    return false;
+                }
+                _bytes += bytes;
+                seen.Add(text);
+                values.Add(text);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A value as the one text it is grouped and compared by, or null for what is no single value: a
+    /// map, an array, bytes.
+    /// </summary>
+    internal static string? TextOf(object? value) => value switch
+    {
+        null          => null,
+        string s      => s,
+        bool b        => b ? "true" : "false",
+        IEnumerable   => null,
+        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+        _             => value.ToString(),
+    };
+}

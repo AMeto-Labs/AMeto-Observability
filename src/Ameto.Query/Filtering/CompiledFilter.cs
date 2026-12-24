@@ -79,6 +79,13 @@ public sealed class CompiledFilter : IPreparedFilter
         new(expression, FilterParser.Parse(expression), FullIndexDepth);
 
     /// <summary>
+    /// A filter over a tree that no text parses to: one whose subqueries have been answered
+    /// (<see cref="FilterScan"/>). <paramref name="expression"/> is the text a request carries beside
+    /// it, which is what makes an executor trust it (see <see cref="IPreparedFilter"/>).
+    /// </summary>
+    internal static CompiledFilter OfTree(string? expression, FilterNode root) => new(expression, root, FullIndexDepth);
+
+    /// <summary>
     /// <see cref="Compile(string?)"/> for an index flattened <paramref name="indexDepth"/> deep —
     /// the same filter <see cref="ForIndexDepth"/> would give, compiled once instead of twice.
     /// What a server whose depth is not the default compiles a request's filter with.

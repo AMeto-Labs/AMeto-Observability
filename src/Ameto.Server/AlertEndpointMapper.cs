@@ -337,10 +337,10 @@ public static class AlertEndpointMapper
                         (AggregateKind.Count, _)    => nameof(AlertMeasureKind.CountOf),
                         _                           => a.Kind.ToString(),
                     },
-                    property = a.Property is null ? null : PropertyPath.ToDisplay(a.Property),
+                    property = a.Property is null ? null : AlertLogQuery.RuleText(a.Property),
                     column   = a.Alias,
                 }).ToArray(),
-                groupBy  = q.Keys.Select(k => PropertyPath.ToDisplay(k.Property)).ToArray(),
+                groupBy  = q.Keys.Select(k => AlertLogQuery.RuleText(k.Property)).ToArray(),
             });
         });
 

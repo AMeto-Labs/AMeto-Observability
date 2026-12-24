@@ -305,6 +305,35 @@ public sealed class McpFilterGuardTests
     }
 
     /// <summary>
+    /// <c>@Properties['Card']</c> is <c>Card</c> to the rules. A property that is itself called <c>@Properties</c> is
+    /// written back in its brackets, which is what the writer's own check that a text reads back is for: bare,
+    /// <c>@Properties.Customer.Card</c> is <c>Customer.Card</c>, a hidden field where the one judged was not.
+    /// </summary>
+    [Fact]
+    public void APropertySaidWithTheWord_IsJudgedAsItself_AndTheWordIsNeverWritten()
+    {
+        var vault  = new TokenVault();
+        var policy = Policy(McpMaskingMode.Standard, vault, Rule("Customer.Card", MaskAction.Hash), Rule("1.Card", MaskAction.Hash));
+
+        foreach (string path in (string[])["@Properties['Customer'].Card", "@Properties[Customer].Card", "@Properties.Customer.Card", "@properties[Customer][Card]",
+                                           "@Properties['1'].Card", "@Properties[1].Card", "@Properties.1.Card"])
+        {
+            Assert.Contains("hidden field", FilterGuard.Prepare($"{path} like '4%'", policy, vault).Error);
+            Assert.Contains("hidden field", FilterGuard.Prepare($"ci_contains({path}, '4')", policy, vault).Error);
+            Assert.Null(FilterGuard.Prepare($"has({path})", policy, vault).Error);
+        }
+
+        foreach (string path in (string[])["['@Properties'].Customer.Card", "['@properties'].Customer.Card", "@Properties['@Properties'].Customer.Card"])
+        {
+            var prepared = FilterGuard.Prepare($"{path} like '4%'", policy, vault);
+            Assert.Null(prepared.Error);   // another property, and no rule names it
+            string written = FilterGuard.Write(prepared.Node!);
+            Assert.Equal(FilterGuard.Describe(prepared.Node!), FilterGuard.Describe(FilterParser.Parse(written)));
+            Assert.NotEqual(FilterGuard.Describe(FilterParser.Parse("Customer.Card like '4%'")), FilterGuard.Describe(FilterParser.Parse(written)));
+        }
+    }
+
+    /// <summary>
     /// <c>[%]</c>, any element, is a position to the rules: <c>Items[%].Sku</c> is refused, and let through, where
     /// <c>Items[0].Sku</c> is, in every form of condition that takes it — and what runs reads back as what was judged.
     /// </summary>
@@ -1386,6 +1415,7 @@ public sealed class McpFilterGuardTests
             if (t == typeof(CompareOp))  return CompareOp.Eq;
             if (t == typeof(LogLevel))   return LogLevel.Error;
             if (t == typeof(IReadOnlyList<CoalesceArgNode>)) return (CoalesceArgNode[])[new CoalescePropertyArgNode("Visible"), new CoalesceLiteralArgNode("x")];
+            if (t == typeof(IReadOnlyList<string>)) return (string[])["value"];
             if (t == typeof(IReadOnlyList<ConcatArgNode>))   return (ConcatArgNode[])[new ConcatPropertyArgNode("Visible"), new ConcatLiteralArgNode("x")];
             if (t.IsEnum)                return Enum.GetValues(t).GetValue(0);
             if (Nullable.GetUnderlyingType(t) is not null) return null;
@@ -1549,6 +1579,28 @@ public sealed class McpFilterGuardTests
 
         Assert.Contains("takes a number", PublishedToolBinder.Bind(tool, Json("""{"min":"NaN"}""")).Error);
         Assert.Contains("takes a number", PublishedToolBinder.Bind(tool, Json("""{"min":"Infinity"}""")).Error);
+    }
+
+    /// <summary>
+    /// `UserId is not null` is a test beside a comparison and four words without one: called without its optional
+    /// parameter, the tool would quietly become a search for the words.
+    /// </summary>
+    [Fact]
+    public void AToolWhoseNullTestWouldBecomeWords_IsNotSaved()
+    {
+        var tool = new McpPublishedTool
+        {
+            Id = "t", Name = "orders_of", Description = "d",
+            Filter = "UserId is not null and Region = {region}", Parameters = [new() { Name = "region" }],
+        };
+        var problem = PublishedToolBinder.Validate(tool, []);
+        Assert.Contains("a search for these words", problem?.Error);
+        Assert.Equal("filter", problem?.Field);
+
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "UserId != null and Region = {region}" }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "from events where UserId is not null and Region = {region}" }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Parameters = [new() { Name = "region", Required = true }] }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "timeout expired and Region = {region}" }, []));
     }
 
     [Fact]

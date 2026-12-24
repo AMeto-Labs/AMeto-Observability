@@ -432,6 +432,7 @@ app.MapAuthEndpoints();
 app.MapAuthSessionEndpoints();
 app.MapSearchHistoryEndpoints();
 app.MapAmetoEndpoints();
+app.MapQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();

@@ -240,7 +240,7 @@ export class ApiService {
    * @returns a canceller for the in-flight request, so a torn-down stream leaves nothing running.
    */
   private explainQueryFailure(
-    params: { filter?: string; from?: string; to?: string },
+    params: { filter?: string; from?: string; to?: string; live?: boolean },
     connectionMessage: string,
     report: (message: string) => void,
   ): () => void {
@@ -250,6 +250,7 @@ export class ApiService {
     if (params.filter) p.set('filter', params.filter);
     if (params.from)   p.set('from', params.from);
     if (params.to)     p.set('to', params.to);
+    if (params.live)   p.set('live', 'true');   // the tail refuses filters a search takes
 
     const busy = 'The server is busy or unreachable. Try again in a moment.';
     const sub = this.http.get(`/api/events/validate?${p.toString()}`).subscribe({
@@ -444,7 +445,7 @@ export class ApiService {
       queryErrorMessage:  'Live tail stopped',
       connectionMessage:  'SSE connection lost',
       explainSilentFailure: report =>
-        this.explainQueryFailure({ filter }, 'SSE connection lost', report),
+        this.explainQueryFailure({ filter, live: true }, 'SSE connection lost', report),
     }));
   }
 

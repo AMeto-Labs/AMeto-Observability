@@ -29,6 +29,7 @@ import {
 import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services/overlay';
 import { appPath } from '../../../../shared/utils/app-url';
 import { tqlString } from '../../../../shared/utils/traceql';
+import { composeFilter } from '../../store/events-filter.util';
 
 export interface PropEntry {
   /** Full dot-path usable in filter expressions, e.g. "Payload.Customer.Id" */
@@ -781,8 +782,7 @@ export class EventDetailComponent {
   propCompose(joiner: 'and' | 'or', neq: boolean): void {
     const pred = this.propPredicate(neq);
     if (!pred) { this.propMenu.set(null); return; }
-    const cur = this.currentFilter().trim();
-    this.filterSelected.emit(cur ? `(${cur}) ${joiner} ${pred}` : pred);
+    this.filterSelected.emit(composeFilter(this.currentFilter(), joiner, pred));
     this.propMenu.set(null);
   }
 

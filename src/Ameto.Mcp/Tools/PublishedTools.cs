@@ -219,6 +219,9 @@ internal static partial class PublishedToolBinder
     [GeneratedRegex(@"^[a-z][a-z0-9_]{2,63}$", RegexOptions.CultureInvariant)]
     private static partial Regex ToolName();
 
+    [GeneratedRegex(@"\bis\s+(not\s+)?null\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex NullTest();
+
     /// <summary>What is wrong with the definition, and which field it is about; null when nothing is.</summary>
     public static (string Error, string Field)? Validate(McpPublishedTool tool, IEnumerable<McpPublishedTool> others)
     {
@@ -274,6 +277,7 @@ internal static partial class PublishedToolBinder
 
         // The filter has to be one the engine accepts, both with every parameter given and with
         // only the required ones.
+        bool isExpression = false;
         foreach (bool everything in (ReadOnlySpan<bool>)[true, false])
         {
             string? bound = template.Bind(name =>
@@ -291,6 +295,13 @@ internal static partial class PublishedToolBinder
             {
                 if (AggregationParser.TryParse(bound, out _)) return ("A tool's filter selects events; it cannot be a 'select …' aggregation.", "filter");
                 CompiledFilter.Compile(bound);
+                // `UserId is null` is a test beside a comparison, and three words to search for once an optional
+                // parameter has taken the comparison with it.
+                bool words = FilterParser.Parse(bound) is FreeTextNode;
+                if (everything) isExpression = !words;
+                else if (words && isExpression && NullTest().IsMatch(bound))
+                    return ($"With its optional parameters left out the filter is '{bound}', which is a search for these words. " +
+                            "Write the test as '= null' or '!= null'.", "filter");
             }
             catch (Exception e)
             {

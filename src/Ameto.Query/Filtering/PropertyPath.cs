@@ -32,6 +32,19 @@ public static class PropertyPath
     /// </summary>
     public const string AnyElement = "\u0002%";
 
+    /// <summary>
+    /// The event's properties, said by name: <c>@Properties['1'].ServiceId</c> is the path <c>['1'].ServiceId</c>. The
+    /// parser takes it off where it reads a path, so nothing after it — the evaluator, the index hints, the rules on
+    /// hidden fields — has a second spelling of a property to know.
+    /// </summary>
+    public const string PropertiesWord = "@Properties";
+
+    /// <summary>
+    /// True for a first name that is <see cref="PropertiesWord"/>. A property that is itself called so is written in
+    /// brackets, <c>['@Properties'].X</c>: bare, the word is taken off and the path is <c>X</c>.
+    /// </summary>
+    public static bool IsPropertiesWord(ReadOnlySpan<char> name) => name.Equals(PropertiesWord, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>True when the path is nested (contains more than one segment).</summary>
     public static bool IsNested(string path) => path.IndexOf(Separator) >= 0;
 
@@ -124,6 +137,23 @@ public static class PropertyPath
             if (IsIndexSegment(seg))      sb.Append('[').Append(SegmentValue(seg)).Append(']');
             else if (sb.Length > 0)       sb.Append('.').Append(seg);
             else                          sb.Append(seg);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// The path in the spelling that takes any name: <c>@Properties['1'].ServiceId</c>, with the names that may stand bare
+    /// after a dot left so.
+    /// </summary>
+    public static string ToNamed(string path)
+    {
+        var sb = new System.Text.StringBuilder(PropertiesWord, path.Length + 24);
+        foreach (string segment in path.Split(Separator))
+        {
+            if (IsIndexSegment(segment)) sb.Append('[').Append(SegmentValue(segment)).Append(']');
+            else if (segment.Length > 0 && (char.IsLetter(segment[0]) || segment[0] == '_') && segment.All(static c => c == '_' || char.IsLetterOrDigit(c)))
+                sb.Append('.').Append(segment);
+            else sb.Append("['").Append(segment.Replace("\\", "\\\\").Replace("'", "\\'")).Append("']");
         }
         return sb.ToString();
     }
