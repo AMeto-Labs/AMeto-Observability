@@ -1,0 +1,65 @@
+import { TestBed } from '@angular/core/testing';
+import { provideZonelessChangeDetection } from '@angular/core';
+import { provideRouter } from '@angular/router';
+import { NEVER, Observable, concat, from, of, throwError } from 'rxjs';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { EventsStore } from './store/events.store';
+import { ApiService } from '../../core/services/api.service';
+import { EventDto, EventQueryParams } from '../../core/models/event.model';
+
+/**
+ * A search may end in an error after its rows: the server ran out of time, or a subquery had more
+ * values than it may use. The second says so after EVERY page, so a full page must not end the list.
+ */
+describe('Events store — a page that ends in an error', () => {
+  const Reason = 'Results shown are partial: the subquery has more than 10,000 values.';
+  let store: InstanceType<typeof EventsStore>;
+  let pages: number[];
+  let searches: EventQueryParams[];
+
+  beforeEach(() => {
+    pages = [];
+    searches = [];
+    let id = 0;
+    const page = (count: number): Observable<EventDto> => concat(
+      from(Array.from({ length: count }, () => {
+        id++;
+        return { id: `e${id}`, '@t': new Date(Date.UTC(2026, 0, 1) - id * 1000).toISOString() } as unknown as EventDto;
+      })),
+      throwError(() => new Error(Reason)));
+    const api: Partial<ApiService> = {
+      streamEvents: ((q: EventQueryParams) => { searches.push(q); return page(pages.shift() ?? 0); }) as ApiService['streamEvents'],
+      streamLive: () => NEVER,
+      streamEventCounts: () => NEVER,
+      aggregate: () => NEVER,
+      getServiceNames: () => of([]),
+      recordSearch: () => of(undefined as void),
+    };
+    TestBed.configureTestingModule({
+      providers: [provideZonelessChangeDetection(), provideRouter([]), { provide: ApiService, useValue: api }, EventsStore],
+    });
+    store = TestBed.inject(EventsStore);
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    localStorage.clear();
+  });
+
+  it('goes on after a full page, keeps the reason, and stops at a short one', () => {
+    const size = store.pageSize();
+    pages = [size, size, 3];
+
+    store.loadEvents();
+    expect([store.events().length, store.hasMore(), store.loading()]).toEqual([size, true, false]);
+
+    store.loadMore();
+    expect([store.events().length, store.hasMore(), store.loadingMore()]).toEqual([2 * size, true, false]);
+    expect(searches[1].afterId).toBe(`e${size}`);
+
+    store.loadMore();
+    expect([store.events().length, store.hasMore()]).toEqual([2 * size + 3, false]);
+    expect(store.error()).toBe(Reason);
+  });
+});

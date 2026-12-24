@@ -1,0 +1,287 @@
+using System.Text.Json;
+using System.Xml.Linq;
+using System.Xml.XPath;
+using Ameto.Core;
+using Ameto.Query.Filtering;
+
+namespace Ameto.Query;
+
+/// <summary>
+/// Reads the values a query selects or orders by off one event at a time.
+///
+/// <para>A property is read as a predicate reads it (<see cref="FilterEvaluator.ReadProperty"/>), and
+/// a document inside one by the same readers and the same rules the <c>fromJson</c> and
+/// <c>fromXml</c> predicates use, so a column never shows a value a filter on it would not find.
+/// What differs is a CONTAINER: a predicate has no use for an object or an element with children, and
+/// a column shows it whole.</para>
+///
+/// <para>A document is parsed once per event however many columns ask of it. Not thread-safe: one
+/// query, one reader.</para>
+/// </summary>
+internal sealed class SelectFieldReader : IDisposable
+{
+    private readonly List<(string Property, JsonDocument? Document)> _json = new(2);
+    private readonly List<(string Property, XPathNavigator? Document)> _xml = new(2);
+    private readonly Dictionary<string, XPathExpression> _xpaths = new(StringComparer.Ordinal);
+    private LogEvent _event = null!;
+
+    /// <summary>Moves on to the next event. What was read off the last one stays valid.</summary>
+    public void MoveTo(LogEvent ev)
+    {
+        Forget();
+        _event = ev;
+    }
+
+    public void Dispose() => Forget();
+
+    private void Forget()
+    {
+        foreach (var (_, document) in _json) document?.Dispose();
+        _json.Clear();
+        _xml.Clear();
+    }
+
+    /// <summary>
+    /// The value of a column, or null where the event has none: a string, a number, a bool, a map or
+    /// an array of them, or a <see cref="JsonElement"/> of its own for a piece of a JSON document.
+    /// </summary>
+    public object? Read(SelectColumn column) => column.Kind switch
+    {
+        SelectColumnKind.Json => ReadJson(column),
+        SelectColumnKind.Xml  => ReadXml(column),
+        _                     => ReadProperty(column.Property),
+    };
+
+    private object? ReadProperty(string property)
+    {
+        object? value = FilterEvaluator.ReadProperty(_event, property);
+        // An event id is past what a browser's number holds exactly, so it goes out as text here as
+        // it does in an event's own JSON.
+        return value is ulong id && BuiltinFields.TryResolve(property, out var field) && field == BuiltinField.EventId
+            ? id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : value;
+    }
+
+    /// <summary>What the event is ordered by. Two built-in fields are ordered by what they mean, not by their text.</summary>
+    public SortKey ReadSortKey(SelectColumn column)
+    {
+        if (column.Kind == SelectColumnKind.Property && BuiltinFields.TryResolve(column.Property, out var field))
+        {
+            if (field == BuiltinField.Timestamp) return SortKey.Of(_event.Timestamp.UtcTicks);
+            if (field == BuiltinField.Level)     return SortKey.Of((long)_event.Level);   // Error after Warning, not before Information
+        }
+        return SortKey.Of(Read(column));
+    }
+
+    // ── JSON ──────────────────────────────────────────────────────────────────
+
+    private object? ReadJson(SelectColumn column)
+    {
+        int seen = 0;
+        for (int i = 0; i < _json.Count; i++)
+        {
+            if (!string.Equals(_json[i].Property, column.Property, StringComparison.Ordinal)) continue;
+            seen++;
+            if (_json[i].Document is { } document && TryFind(document, column.JsonPath, out object? value)) return value;
+        }
+        if (seen > 0) return null;
+
+        ForEachText(column.Property, text =>
+        {
+            JsonDocument? document = null;
+            if (FilterEvaluator.LooksLikeJson(text))
+            {
+                try { document = JsonDocument.Parse(text); }
+                catch (Exception e) when (e is not OutOfMemoryException) { /* not JSON after all */ }
+            }
+            _json.Add((column.Property, document));
+        });
+        if (_json.Count == 0 || _json[^1].Property != column.Property) _json.Add((column.Property, null));
+        return ReadJson(column);
+    }
+
+    private static bool TryFind(JsonDocument document, string[] path, out object? value)
+    {
+        value = null;
+        if (FilterEvaluator.WalkJsonElementPath(document.RootElement, path) is not { } found) return false;
+        try
+        {
+            value = found.ValueKind switch
+            {
+                JsonValueKind.String => found.GetString(),
+                JsonValueKind.True   => true,
+                JsonValueKind.False  => false,
+                JsonValueKind.Null   => null,
+                JsonValueKind.Number when found.TryGetInt64(out long integer) => integer,
+                // A copy of its own: the document it stands in goes back to the pool with the next
+                // event. A number that is no integer keeps its digits as they were written.
+                _ => found.Clone(),
+            };
+            return true;
+        }
+        catch (InvalidOperationException) { return false; }   // half a surrogate pair is no text
+    }
+
+    // ── XML ───────────────────────────────────────────────────────────────────
+
+    private object? ReadXml(SelectColumn column)
+    {
+        int seen = 0;
+        for (int i = 0; i < _xml.Count; i++)
+        {
+            if (!string.Equals(_xml[i].Property, column.Property, StringComparison.Ordinal)) continue;
+            seen++;
+            if (_xml[i].Document is { } document && TryFind(document, column.XPath, out object? value)) return value;
+        }
+        if (seen > 0) return null;
+
+        ForEachText(column.Property, text =>
+        {
+            XPathNavigator? document = null;
+            // Looked at before it is parsed: ordering by a field reads every event in the window.
+            if (DepthBoundXmlReader.MayBeXml(text))
+            {
+                try
+                {
+                    using var reader = new DepthBoundXmlReader(text);
+                    document = XDocument.Load(reader).CreateNavigator();
+                }
+                catch (Exception e) when (e is not OutOfMemoryException) { /* not XML after all */ }
+            }
+            _xml.Add((column.Property, document));
+        });
+        if (_xml.Count == 0 || _xml[^1].Property != column.Property) _xml.Add((column.Property, null));
+        return ReadXml(column);
+    }
+
+    private bool TryFind(XPathNavigator document, string xpath, out object? value)
+    {
+        value = null;
+        try
+        {
+            if (!_xpaths.TryGetValue(xpath, out var expression))
+                _xpaths.Add(xpath, expression = XPathExpression.Compile(xpath));
+
+            object result = document.Evaluate(expression);
+            if (result is not XPathNodeIterator nodes)
+            {
+                value = result;   // count(//item), string(//code), boolean(//error)
+                return true;
+            }
+            if (!nodes.MoveNext() || nodes.Current is not { } node) return false;
+
+            value = node.UnderlyingObject switch
+            {
+                XElement { HasElements: true } element => element.ToString(SaveOptions.DisableFormatting),
+                XDocument whole                        => whole.ToString(SaveOptions.DisableFormatting),
+                _                                      => node.Value,
+            };
+            return true;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
+    /// <summary>The texts of a property: the one it holds, or each one of an array, as a predicate matches any of them.</summary>
+    private void ForEachText(string property, Action<string> read)
+    {
+        switch (FilterEvaluator.ReadProperty(_event, property))
+        {
+            case string text: read(text); break;
+            case object?[] array:
+                foreach (object? item in array)
+                    if (item is string text) read(text);
+                break;
+        }
+    }
+}
+
+/// <summary>
+/// A value as <c>order by</c> compares it: numbers first, by magnitude; then text, without regard to
+/// case; then what has no order, maps and arrays; and last of all no value.
+///
+/// <para>Text that reads as a number IS one, as it is to a predicate: an amount is logged as
+/// <c>"10.000000"</c> as often as not, and ordered as text it would stand before <c>"9.50"</c>.</para>
+/// </summary>
+internal readonly struct SortKey
+{
+    private enum Rank : byte { Number, Text, Unordered, Nothing }
+
+    private readonly Rank    _rank;
+    private readonly double  _number;
+    private readonly Int128  _whole;    // settles what one double stands for: order numbers past 2^53
+    private readonly string? _text;
+
+    private SortKey(Rank rank, double number = 0, Int128 whole = default, string? text = null)
+    {
+        _rank   = rank;
+        _number = number;
+        _whole  = whole;
+        _text   = text;
+    }
+
+    public static SortKey Of(long value) => new(Rank.Number, value, value);
+
+    public static SortKey Of(object? value)
+    {
+        switch (value)
+        {
+            case null: return new(Rank.Nothing);
+            case bool b: return new(Rank.Text, text: b ? "true" : "false");
+            case JsonElement { ValueKind: JsonValueKind.Number } number: value = number.GetRawText(); break;
+        }
+
+        if (Ameto.Indexing.IndexValueForms.TryReadDouble(value, out double d) && !double.IsNaN(d)
+            && (value is not string || double.IsFinite(d)))
+        {
+            Ameto.Indexing.IndexValueForms.TryReadInteger(value, out Int128 whole);
+            return new(Rank.Number, d, whole);
+        }
+        return value is string s ? new(Rank.Text, text: s) : new(Rank.Unordered);
+    }
+
+    public bool IsNumber => _rank == Rank.Number;
+
+    /// <summary>The text compared, for a key that is one: what the key keeps in memory.</summary>
+    public string? Text => _text;
+
+    /// <summary>A number or a text: something there is a least and a greatest of.</summary>
+    public bool HasOrder => _rank < Rank.Unordered;
+
+    public bool TryGetNumber(out double number)
+    {
+        number = _number;
+        return IsNumber;
+    }
+
+    /// <summary>The number as a value of a table: an integer whole, where it is one a <c>long</c> holds.</summary>
+    public object? ToNumber() =>
+        !IsNumber                                                                          ? null
+        : _whole != 0 && _whole >= long.MinValue && _whole <= long.MaxValue || _number == 0 ? (long)_whole
+        : _number;
+
+    /// <summary>Which of the two comes first. What has no order comes after what has, in either direction.</summary>
+    public static int Compare(in SortKey a, in SortKey b, bool descending)
+    {
+        if (a._rank != b._rank)
+        {
+            int byRank = a._rank.CompareTo(b._rank);
+            return descending && a._rank < Rank.Unordered && b._rank < Rank.Unordered ? -byRank : byRank;
+        }
+
+        int order;
+        switch (a._rank)
+        {
+            case Rank.Number:
+                order = a._number.CompareTo(b._number);
+                if (order == 0) order = a._whole.CompareTo(b._whole);
+                break;
+            case Rank.Text:
+                order = string.Compare(a._text, b._text, StringComparison.OrdinalIgnoreCase);
+                if (order == 0) order = string.CompareOrdinal(a._text, b._text);
+                break;
+            default:
+                return 0;
+        }
+        return descending ? -order : order;
+    }
+}

@@ -569,6 +569,19 @@ public static class AlertLogQuery
         catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
     }
 
+    /// <summary>
+    /// A property the page's parser has read, as a rule keeps it: the name a person knows it by where that reads back as the
+    /// same property, and otherwise with each name in brackets — <c>1.ServiceId</c> is no property, and
+    /// <c>@Properties['1'].ServiceId</c> is.
+    /// </summary>
+    public static string RuleText(string property)
+    {
+        string plain = PropertyPath.ToDisplay(property);
+        if (string.Equals(OneKeyPath(plain), property, StringComparison.Ordinal)) return plain;
+        string named = PropertyPath.ToNamed(property);
+        return string.Equals(OneKeyPath(named), property, StringComparison.Ordinal) ? named : plain;
+    }
+
     /// <summary>Whether <c>select {aggregate} where {filter}</c> parses with the whole filter as its where-clause.</summary>
     private static bool WhereClauseHolds(string aggregate, string filter)
     {

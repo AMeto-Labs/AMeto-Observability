@@ -285,6 +285,48 @@ function isServiceClause(conjunct: string): boolean {
   return serviceSelection(conjunct) !== null || LEGACY_SERVICE_OR_CLAUSE.test(conjunct);
 }
 
+/**
+ * `from events where ` at the front of a filter, and the filter after it. The server reads the two
+ * as one filter, so the text stays as the user typed it; a clause the page adds goes AFTER the
+ * `where`, as in front of it the whole would be read as neither.
+ */
+function splitSource(expr: string): [source: string, filter: string] {
+  const source = /^\s*from\s+(?:events|stream)\s+where\s+(?=\S)/i.exec(expr)?.[0] ?? '';
+  return [source, expr.slice(source.length)];
+}
+
+/** A filter the page made, behind the source its text began with — which needs a condition to stand. */
+const withSource = (source: string, filter: string) => (filter.trim() ? source + filter : '');
+
+/**
+ * `expr` with the inside of every `in (select …)` taken out, and the function that puts them back.
+ * What a subquery asks is asked of other events than the ones shown: `@tr in (select @tr where
+ * @l = 'Error')` is every event of the traces that had an error, and read as a selection of the
+ * Error level it would hide all but the errors.
+ */
+function withoutSubqueries(expr: string): { text: string; restore: (text: string) => string } {
+  const { tokens } = lex(expr);
+  const isWord = (t: Token | undefined, word: string) => t?.kind === 'ident' && t.text.toLowerCase() === word;
+  const taken: string[] = [];
+  let text = '';
+  let from = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isWord(tokens[i], 'in') || !isPunct(tokens[i + 1], '(') || !isWord(tokens[i + 2], 'select')) continue;
+    const start = tokens[i + 1].end;
+    let depth = 1;
+    for (i += 2; i < tokens.length; i++) {
+      if (isPunct(tokens[i], '(')) depth++;
+      else if (isPunct(tokens[i], ')') && --depth === 0) break;
+    }
+    const end = i < tokens.length ? tokens[i].start : expr.length;   // one not closed yet runs to the end
+    text += `${expr.slice(from, start)}\u0002${taken.length}\u0002`;
+    taken.push(expr.slice(start, end));
+    from = end;
+  }
+  text += expr.slice(from);
+  return { text, restore: t => t.replace(/\u0002(\d+)\u0002/g, (_, n: string) => taken[+n]) };
+}
+
 /** Milliseconds between .NET DateTime min (0001-01-01 UTC) and Unix epoch (1970-01-01 UTC). */
 const DOTNET_TICKS_UNIX_EPOCH_MS = 62_135_596_800_000;
 
@@ -389,7 +431,8 @@ export function stripFilterClause(expr: string, pattern: RegExp): string {
 }
 
 /** Active log levels in a filter expression. Full set when there's no `@l` clause. */
-export function parseLevelsFromFilter(expr: string): Set<string> {
+export function parseLevelsFromFilter(filter: string): Set<string> {
+  const expr = withoutSubqueries(filter).text;
   // `@l not in ['A', 'B']` ⇒ every level except the listed ones.
   const notInMatch = expr.match(/@l\s+not\s+in\s*\[([^\]]+)\]/i);
   if (notInMatch) {
@@ -421,7 +464,7 @@ export function parseLevelsFromFilter(expr: string): Set<string> {
  * when the clause sits under a `not` or beside a top-level `or`, where it selects nothing.
  */
 export function parseServicesFromFilter(expr: string): Set<string> {
-  for (const conjunct of topLevelConjuncts(expr) ?? []) {
+  for (const conjunct of topLevelConjuncts(splitSource(expr)[1]) ?? []) {
     const names = serviceSelection(conjunct);
     if (names) return new Set(names);
   }
@@ -430,8 +473,10 @@ export function parseServicesFromFilter(expr: string): Set<string> {
 
 /** Rewrites the `@l` clause of `expr` for the given active `levels` (empty clause = all levels). */
 export function setLevelsClause(expr: string, levels: Set<string>): string {
-  const stripped = stripFilterClause(expr, LEVEL_CLAUSE_RE);
-  if (levels.size === LEVELS.length) return stripped;
+  const [source, filter] = splitSource(expr);
+  const { text, restore } = withoutSubqueries(filter);
+  const stripped = restore(stripFilterClause(text, LEVEL_CLAUSE_RE));
+  if (levels.size === LEVELS.length) return withSource(source, stripped);
   let clause: string;
   if (levels.size === 1) {
     clause = `@l = '${[...levels][0]}'`;
@@ -441,7 +486,7 @@ export function setLevelsClause(expr: string, levels: Set<string>): string {
   } else {
     clause = `@l in [${[...levels].map((l) => `'${l}'`).join(', ')}]`;
   }
-  return stripped.trim() ? `${clause} and ${stripped.trim()}` : clause;
+  return withSource(source, stripped.trim() ? `${clause} and ${stripped.trim()}` : clause);
 }
 
 /** A filter with its level picks set aside — see {@link splitLevels}. */
@@ -544,9 +589,14 @@ export function findLikeFilter(mt: string | undefined): string {
  * the exclusion alone when there is no filter.
  */
 export function excludeLikeFilter(mt: string | undefined, current: string): string {
-  const cur = current.trim();
-  const pred = `@mt <> ${quoted(mt ?? '')}`;
-  return cur ? `(${cur}) and ${pred}` : pred;
+  return composeFilter(current, 'and', `@mt <> ${quoted(mt ?? '')}`);
+}
+
+/** `(current) and condition`, the `from events where` of the current filter staying in front of the parentheses. */
+export function composeFilter(current: string, joiner: 'and' | 'or', condition: string): string {
+  const [source, filter] = splitSource(current);
+  const cur = filter.trim();
+  return cur ? `${source}(${cur}) ${joiner} ${condition}` : condition;
 }
 
 /**
@@ -558,6 +608,11 @@ export function excludeLikeFilter(mt: string | undefined, current: string): stri
  * all of it. Placed after any `@l` clause, before the rest of the user's expression.
  */
 export function setServicesClause(expr: string, svcs: Set<string>): string {
+  const [source, filter] = splitSource(expr);
+  return withSource(source, servicesClause(filter, svcs));
+}
+
+function servicesClause(expr: string, svcs: Set<string>): string {
   const conjuncts = topLevelConjuncts(expr);
   const stripped = conjuncts
     ? conjuncts.filter(c => !isServiceClause(c)).join(' and ')

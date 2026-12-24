@@ -9,7 +9,8 @@ namespace Ameto.Query.Filtering;
 ///
 /// <para>A wrapper, as <see cref="XmlReaderSettings"/> has no such setting and the tree is built by a library that reads
 /// to the end. What the settings do have: white space between elements is left out, as <c>XDocument.Parse</c> leaves it,
-/// and a DTD is passed over, so a document with a DOCTYPE is read and no entity of its own is expanded.</para>
+/// and a DTD is passed over, so a document with a DOCTYPE is read and no entity of its own is expanded. A line break or a
+/// byte order mark before the document is left out too: a declaration after either would otherwise be a mistake in it.</para>
 /// </summary>
 internal sealed class DepthBoundXmlReader(string xml) : XmlReader
 {
@@ -18,7 +19,12 @@ internal sealed class DepthBoundXmlReader(string xml) : XmlReader
 
     private static readonly XmlReaderSettings _settings = new() { IgnoreWhitespace = true, DtdProcessing = DtdProcessing.Ignore };
 
-    private readonly XmlReader _reader = Create(new StringReader(xml), _settings);
+    private readonly XmlReader _reader = Create(new StringReader(xml[Start(xml)..]), _settings);
+
+    private static int Start(string xml) => Math.Max(xml.AsSpan().IndexOfAnyExcept(" \t\r\n\uFEFF"), 0);
+
+    /// <summary>Whether a text may be a document: finding out by exception that it is none costs more than reading one.</summary>
+    internal static bool MayBeXml(string text) => text.Length > 0 && text[Start(text)] == '<';
 
     public override bool Read()
     {

@@ -304,7 +304,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `filter` | string | *(match all)* | Seq Filter Expression. |
+| `filter` | string | *(match all)* | Seq Filter Expression. It may hold a subquery, `@tr in (select @tr where …)` (see `FILTER_EXPRESSIONS.md`); when the subquery had more values than it may use, a `query-error` frame that says so comes after the rows in place of `done`. |
 | `from` | ISO-8601 | *(unbounded)* | Start of time range (inclusive). |
 | `to` | ISO-8601 | *(unbounded)* | End of time range (inclusive). |
 | `count` | int | `500` | Max events to return (1–10 000). |
@@ -334,13 +334,45 @@ Event JSON:
 
 **Property values JSON cannot hold.** A property that is NaN or ±Infinity is answered as the string `"NaN"`, `"Infinity"` or `"-Infinity"`. (One such event used to end the list it was on with a `query-error`.) Maps and arrays are read 64 deep: one nested further is answered as `null`, and as `"<null>"` inside an array, and filters see it the same way. The event is stored as it was sent. With the event and its `props` around them that is 66 levels of JSON in a list, and one more for each array the answer holds its events in; many JSON readers stop at 64 unless told otherwise (`MaxDepth` of `System.Text.Json`), so a client that reads events with values nested that deep raises its limit.
 
+### `GET /api/query`
+
+Runs a query of any kind, and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
+
+**Auth:** JWT Bearer.
+
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `q` | string | *(required)* | The query, e.g. `select @t, @mt from events where @l = 'Error' limit 20`. |
+| `from` | ISO-8601 | a day before `to` | Start of time range (inclusive). |
+| `to` | ISO-8601 | now | End of time range (inclusive). |
+
+```json
+{
+  "from": "2026-05-19T10:00:00.0000000+00:00",
+  "to":   "2026-05-20T10:00:00.0000000+00:00",
+  "kind": "groups",
+  "columns": [ { "name": "@tr", "role": "key" }, { "name": "code", "role": "value" } ],
+  "rows": [ [ "4bf92f3577b34da6a3ce929d0e0e4736", "00" ] ],
+  "scanned": 4,
+  "more": false,
+  "groupsFound": 1,
+  "partial": false
+}
+```
+
+- `kind` is `rows` when a row is an event, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`.
+- A cell is the value as the event has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
+- `more` is true when `limit` left rows out. `groupsFound` is there for groups, `omittedColumns` when `select *` had more properties than it shows, `partialReason` when `partial` is true.
+
+**Errors:** `400` with `error` naming the mistake and its position; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
+
 ### `GET /api/events/live` (SSE live tail)
 
 **Auth:** JWT Bearer (or `?access_token=`).
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `filter` | string | *(match all)* | Filter expression applied to new events. |
+| `filter` | string | *(match all)* | Filter expression applied to new events. A subquery is refused: it is a question to all the events, and the tail sees one at a time. |
 | `from` | ISO-8601 | now | Tail start time. |
 
 Streams matching events continuously. Sends `: keepalive` comments every 250 ms when idle to keep the connection open.

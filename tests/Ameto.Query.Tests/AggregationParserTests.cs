@@ -44,6 +44,8 @@ public sealed class AggregationParserTests
     [InlineData("select count(*)")]
     [InlineData("SELECT Count(*) group by @l")]
     [InlineData("select avg(Elapsed) where @l = 'Error'")]
+    [InlineData("select @l, count(*) group by @l")]
+    [InlineData("select @l, count(*) from events group by @l")]
     public void An_unmistakable_aggregation_is_claimed(string text)
     {
         Assert.True(AggregationParser.LooksLikeAggregation(text));
@@ -57,6 +59,8 @@ public sealed class AggregationParserTests
     [InlineData("@l = 'Error'",       "start with 'select'")]
     [InlineData("select the plan",    "count, sum, min, max or avg")]
     [InlineData("select nonsense(x)", "count, sum, min, max or avg")]
+    [InlineData("select count",       "'count' needs its argument in parentheses at pos 12")]
+    [InlineData("select sum(fromJson)", "Expected property name at pos 11")]
     public void The_endpoint_entry_point_names_what_is_wrong(string text, string expected)
         => Assert.Contains(expected, Rejects(text).Message, StringComparison.OrdinalIgnoreCase);
 
@@ -191,7 +195,7 @@ public sealed class AggregationParserTests
     [InlineData("select count(*) limit -3",    "positive whole number")]
     [InlineData("select count(*) where",       "needs a filter expression")]
     [InlineData("select count(*) as",          "name after 'as'")]
-    [InlineData("select count(*) rubbish",     "expected 'where', 'group by' or 'limit'")]
+    [InlineData("select count(*) rubbish",     "expected 'from', 'where', 'group by', 'order by' or 'limit'")]
     public void A_malformed_aggregation_says_what_is_wrong(string text, string expected)
         => Assert.Contains(expected, Rejects(text).Message, StringComparison.OrdinalIgnoreCase);
 
@@ -203,6 +207,8 @@ public sealed class AggregationParserTests
     [InlineData("select count(*) where Limit = 10",            "Limit = 10")]
     [InlineData("select count(*) where Limit = 10 limit 5",    "Limit = 10")]
     [InlineData("select count(*) where ['group'] = 'a'",       "['group'] = 'a'")]
+    [InlineData("select count(*) where failed to order by date",            "failed to order by date")]   // a search, as before there was such a clause
+    [InlineData("select count(*) where failed to order by date group by A", "failed to order by date")]
     public void A_clause_word_is_only_a_clause_where_it_can_be_one(string text, string expectedFilter)
         => Assert.Equal(expectedFilter, Parse(text).FilterText);
 
@@ -241,6 +247,41 @@ public sealed class AggregationParserTests
         string manyKeys = "select count(*) group by " +
                           string.Join(", ", Enumerable.Range(0, AggregationParser.MaxGroupKeys + 1).Select(i => $"K{i}"));
         Assert.Contains("keys can be grouped by", Rejects(manyKeys).Message);
+    }
+
+    [Theory]
+    [InlineData("select sum(Where['x'])",       "Where.x",    null)]
+    [InlineData("select sum(Where)",            "Where",      null)]
+    [InlineData("select count(Where['x'])",     "Where.x",    null)]
+    [InlineData("select max(Where.x where A = 1)",       "Where.x", "A = 1")]
+    [InlineData("select count(where ['1'].Id = 9)",      null,      "['1'].Id = 9")]
+    [InlineData("select count(where Where = 9)",         null,      "Where = 9")]
+    public void Where_inside_an_aggregate_is_a_property_or_a_condition(string text, string? property, string? condition)
+    {
+        var statement = AggregationParser.ParseStatement(text);
+        var (field, where) = statement.Groups is { } groups
+            ? (groups.Values[0].Field?.Property, groups.Values[0].Where?.Expression)
+            : (statement.Aggregation!.Aggregates[0].Property, null);
+        Assert.Equal((property, condition), (field is null ? null : PropertyPath.ToDisplay(field), where));
+    }
+
+    /// <summary>
+    /// A condition inside an aggregate was itself looked at as a query, with aggregates and conditions
+    /// of its own: some 14 KB of text ran the stack out, which ends the process.
+    /// </summary>
+    [Theory]
+    [InlineData("select a,max(b where ")]
+    [InlineData("select max(b where ")]
+    public void Conditions_do_not_nest(string level)
+    {
+        string deep = string.Concat(Enumerable.Repeat(level, 20_000)) + "x" + new string(')', 20_000);
+        foreach (Action parse in new Action[]
+                 {
+                     () => CompiledFilter.Compile(deep),
+                     () => AggregationParser.LooksLikeAggregation(deep),
+                     () => AggregationParser.ParseStatement(deep),
+                 })
+            if (Record.Exception(parse) is { } refused) Assert.IsType<FormatException>(refused);
     }
 
     [Fact]

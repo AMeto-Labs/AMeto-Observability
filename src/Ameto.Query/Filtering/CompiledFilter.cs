@@ -80,6 +80,13 @@ public sealed class CompiledFilter : IPreparedFilter
         new(expression, FilterParser.Parse(expression), FullIndexDepth);
 
     /// <summary>
+    /// A filter over a tree that no text parses to: one whose subqueries have been answered
+    /// (<see cref="FilterScan"/>). <paramref name="expression"/> is the text a request carries beside
+    /// it, which is what makes an executor trust it (see <see cref="IPreparedFilter"/>).
+    /// </summary>
+    internal static CompiledFilter OfTree(string? expression, FilterNode root) => new(expression, root, FullIndexDepth);
+
+    /// <summary>
     /// This filter as asked of an index that flattened nested properties only
     /// <paramref name="depth"/> map levels below the top (<c>Indexing.MaxPropertyFlattenDepth</c>,
     /// which <c>IndexWalk</c> stops at): the same predicate — <see cref="Matches"/> and

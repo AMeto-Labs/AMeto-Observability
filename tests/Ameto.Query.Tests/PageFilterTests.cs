@@ -362,11 +362,29 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         "Tags[%] = 'alpha' and Row > 100", "Elapsed[%] > 999999 or Path[%] = '/x'", "Tags[%] = 'beta' and Path = '/api/a'",
     ];
 
+    /// <summary>
+    /// The spellings the query language has beside a filter's own: the source said first, a test
+    /// for nothing, a property said by name. Each is read into a tree of the nodes above before any
+    /// page is asked, so the pages answer for it as they answer for those — held to the evaluator
+    /// here with the rest.
+    /// </summary>
+    internal static readonly string[] QueryLanguageFilters =
+    [
+        "from events where Elapsed is null", "from events where Elapsed is not null", "from events where Missing is null",
+        "from events where Path is not null and Elapsed is null", "from events where not (Ok is null)",
+        "from events where http.status is null", "from events where @service is not null",
+        "from events where Elapsed is not null and Elapsed > 4500", "Elapsed > 100 and Path is null",
+        "@Properties['Elapsed'] > 4500", "@Properties['Path'] = '/api/a'", "@Properties['http.status'] = 500",
+        "@Properties.Elapsed < 300", "from events where @Properties['Missing'] is null",
+        "from events where @Properties['RequestId'] = 'req-00000a01' and Ok is not null",
+    ];
+
     public static TheoryData<string> Filters()
     {
         var data = new TheoryData<string>();
         foreach (string filter in AllFilters) data.Add(filter);
         foreach (string filter in AnyElementFilters) data.Add(filter);
+        foreach (string filter in QueryLanguageFilters) data.Add(filter);
         return data;
     }
 
