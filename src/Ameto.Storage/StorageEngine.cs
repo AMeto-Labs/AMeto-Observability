@@ -1200,6 +1200,13 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     // String intern pool shared with ingestion
     public StringInternPool TemplatePool { get; } = new();
 
+    /// <summary>
+    /// When each message template was first seen (<see cref="TemplateJournal"/>): told by the door
+    /// that takes events in, asked by a read that says which messages are new. Saved on the age
+    /// loop's tick and when the engine closes.
+    /// </summary>
+    public TemplateJournal Templates { get; }
+
     public StorageEngine(IOptions<ServerOptions> options, RetentionStore retentionStore, ILogger<StorageEngine> logger)
         : this(options, retentionStore, logger, MemoryBudgets.Current())
     {
@@ -1372,6 +1379,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
         Directory.CreateDirectory(_walDir);
         Directory.CreateDirectory(_segDir);
+        Templates = TemplateJournal.Open(_dataDir, logger, poolSize: TemplatePool.MaxPoolSize);
 
         // Surface intern-pool saturation: past it, every event stores its own template
         // string instead of a pool index, so per-event memory rises permanently. Either limit

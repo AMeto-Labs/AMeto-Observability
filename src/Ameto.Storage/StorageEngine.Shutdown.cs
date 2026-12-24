@@ -373,6 +373,7 @@ public sealed partial class StorageEngine
                 "Shutdown could not take the hot-tier swap lock within {Budget}s — every hot tier is left " +
                 "allocated rather than freed under a flush that may still be swapping it",
                 _shutdownWaitBudget.TotalSeconds);
+            SaveTemplatesAtClose();
             return;
         }
 
@@ -440,9 +441,18 @@ public sealed partial class StorageEngine
         // Release — a flush left running past the budget, a WaitAsync that read the close flag
         // just before it was set — into an ObjectDisposedException on a pool thread.
         _cts.Dispose();
+        // The door is shut and the loops have ended: what the journal was told since its last tick.
+        SaveTemplatesAtClose();
         // Last: a counting request that outlived the teardown finds a closed store and counts
         // without it; the store's own lock makes that a miss, not a fault.
         _countsStore?.Dispose();
+    }
+
+    /// <summary>The journal's last save. What it throws beyond its file's failures ends nothing of the teardown.</summary>
+    private void SaveTemplatesAtClose()
+    {
+        try { Templates.Save(); }
+        catch (Exception ex) { _logger.LogError(ex, "The message template journal was not saved at shutdown"); }
     }
 
     // ── The teardown's lock sections, each a method of its own (see DisposeCoreAsync's summary):

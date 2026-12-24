@@ -1389,7 +1389,7 @@ public static class EndpointMapper
     /// Whether the caller runs the filter through <see cref="FilterScan"/>. Without it a subquery is
     /// refused here, in the parser's words.
     /// </param>
-    private static bool TryCompileFilter(string? filter, out string? error, bool subqueries = false)
+    internal static bool TryCompileFilter(string? filter, out string? error, bool subqueries = false)
     {
         error = null;
         if (string.IsNullOrWhiteSpace(filter)) return true;

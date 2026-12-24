@@ -433,6 +433,7 @@ app.MapAuthSessionEndpoints();
 app.MapSearchHistoryEndpoints();
 app.MapAmetoEndpoints();
 app.MapQueryEndpoints();
+app.MapEventGroupsEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();

@@ -14,6 +14,17 @@ public sealed partial class StorageEngine
     {
         var maxAge = _options.HotTier.MaxAge;
         using var timer = new PeriodicTimer(maxAge);
+        // The journal's step. Its file's failures are its own and it tries again; whatever else it
+        // throws — no memory for its image — must not cost this tick its flush.
+        void TickTemplates()
+        {
+            try { Templates.Tick(); }
+            catch (Exception ex)
+            {
+                try { _logger.LogError(ex, "The message template journal's step failed — retried next tick"); }
+                catch (Exception) { /* the line is lost; the loop is not */ }
+            }
+        }
         // Round again whatever fails, as the WAL loop (round-5 review L-3, the same here): the line that
         // says a flush failed allocates, and so does the wait, and a throw out of either ended the loop
         // for good — no tier was flushed for its age again until a restart.
@@ -23,6 +34,7 @@ public sealed partial class StorageEngine
             {
                 while (await NextTick(timer, "age", ct))
                 {
+                    TickTemplates();
                     try { _beforeAgeFlushForTest?.Invoke(); await TryFlushAsync(ct); }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                     catch (Exception ex)

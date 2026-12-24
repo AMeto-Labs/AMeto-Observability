@@ -1038,6 +1038,9 @@ public sealed partial class StorageEngine
         using var recoveredHot = CreateRecoveryTier(reader.DataBytes);
         int count = 0, replayed = 0, withoutTemplate = 0, cut = 0;
         Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
+        // The journal of first sights lost what it was told since its last save, and this log holds
+        // those events: each row's earliest, told once the log is read (a row's text is one string).
+        Dictionary<string, long>? firstOfRow = null;
         var undecoded  = new UndecodedExceptions();
         var pastLimits = new PastTheLimits();
         do
@@ -1113,6 +1116,13 @@ public sealed partial class StorageEngine
                 {
                     replayed++;
                     if (wasCut) cut++;   // counted as it is kept, not as it is cut
+                    if (record.Template is not null) Templates.NoteUnpooled(tmpl, record.TimestampTicks);   // as the door told of it
+                    else if (tmpl.Length != 0)
+                    {
+                        firstOfRow ??= new Dictionary<string, long>(ReferenceEqualityComparer.Instance);
+                        ref long first = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(firstOfRow, tmpl, out bool told);
+                        if (!told || record.TimestampTicks < first) first = record.TimestampTicks;
+                    }
                 }
             }
             finally
@@ -1121,6 +1131,8 @@ public sealed partial class StorageEngine
             }
         }
         while (reader.TryReadNext(out record));
+        if (firstOfRow is not null)
+            foreach (var (text, first) in firstOfRow) Templates.Note(TemplateJournal.KeyOf(text.AsSpan()), first);
         AfterWalReplayReadForTest.Value?.Invoke(walFile);
         reader.Dispose();   // the tier holds its own copy now; the mapping goes before the flush
         undecoded.Report(_logger, walFile);
