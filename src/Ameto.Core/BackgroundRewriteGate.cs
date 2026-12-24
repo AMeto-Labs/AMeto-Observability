@@ -11,7 +11,7 @@ namespace Ameto.Core;
 /// stand): the metric rewrite's budget defaults to that same figure
 /// (<c>MetricsOptions.RewriteBudgetBytes</c>). Taking turns is what makes one figure true for both: at
 /// most one of them holds its working set at any moment. A separate share would have had to come out
-/// of the managed shares <c>MetricBudgetWiringTests</c> holds at 0.58, and every one of them already
+/// of the managed shares <c>MetricBudgetWiringTests</c> holds to their total, and every one of them already
 /// sits at a documented floor — the index builds at two concurrent flushes, the parked ingest buffers
 /// at one bucket set, the cache at the stand's recommended 48 MB, the tiers at their flush cadence,
 /// the trace merge at the segment count it buys.</para>

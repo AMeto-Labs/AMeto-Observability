@@ -502,7 +502,8 @@ public sealed partial class StorageEngine
         var    wal  = WriteAheadLog.Open(path, _options.NodeId, new SegmentId(segId), SpillFileCapacityBytes, spill: true);
         Interlocked.Increment(ref _spillFilesOpened);
         long tier = _options.HotTier.MaxSizeBytes;
-        return new SpillTarget(wal, segId, new HotTierAdmission(HotTierSegment.EventCapacityFor(tier), tier));
+        // Its events' own text held to a live tier's bound (TierTextBudget), so the tier its despill makes holds no more.
+        return new SpillTarget(wal, segId, new HotTierAdmission(HotTierSegment.EventCapacityFor(tier), tier, _tierTextBytes));
     }
 
     /// <summary>

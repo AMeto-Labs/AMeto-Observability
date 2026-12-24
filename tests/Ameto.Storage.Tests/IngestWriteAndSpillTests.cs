@@ -4048,6 +4048,216 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         finally { await engine.DisposeAsync(); }
     }
 
+    /// <summary>An engine with the budgets of a host of these limits, and a tier's own text bounded by them.</summary>
+    private static StorageEngine EngineOn(ServerOptions opts, long heapMb, long physicalMb) => new(
+        Microsoft.Extensions.Options.Options.Create(opts),
+        new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+        NullLogger<StorageEngine>.Instance,
+        MemoryBudgets.Derive(managedLimitBytes: heapMb * MB, physicalLimitBytes: physicalMb * MB));
+
+    /// <summary>
+    /// An event with a template of its own — none of the pool's — of <paramref name="chars"/> characters and its
+    /// number, and <paramref name="exception"/> as its @x when one is given.
+    /// </summary>
+    private static LogWriteBatch OwnTextEvent(int i, int chars, byte[]? exception = null)
+    {
+        var batch = new LogWriteBatch();
+        batch.Add(new LogEventHeader
+        {
+            TimestampUtcTicks = T0 + i * TimeSpan.TicksPerMillisecond, Level = LogLevel.Information,
+            MessageTemplatePoolIndex = -1, ServiceNamePoolIndex = -1,
+        }, Props(i), new string((char)('a' + i % 26), chars) + i, exception);
+        return batch;
+    }
+
+    /// <summary>
+    /// Where the heap is small a tier is swapped when the text of its events' own reaches the heap's
+    /// share for it, not the tier's size: in a 512 MB container with its heap at 60 % a 64 MB tier
+    /// holds 18 MB of it, so 700 events of 40 KB of text each (28 MB) go into two tiers, the live
+    /// one never holding more than the share — and every event is there.
+    /// </summary>
+    [Fact]
+    public async Task On_a_small_heap_a_tier_is_swapped_when_its_events_own_text_reaches_the_heaps_share_for_it()
+    {
+        const int Events = 700, Chars = 20_000;
+        var engine = EngineOn(Options(NewDir(), tierBytes: 64 * MB), heapMb: 307, physicalMb: 512);
+        try
+        {
+            long bound = engine.TierTextBytesForTest;
+            Assert.Equal((long)(307 * MB * MemoryBudgets.LogOwnTextFraction), bound);   // 18.4 MB of the tier's 64
+
+            long most = 0;
+            for (int i = 0; i < Events; i++)
+            {
+                using var batch = OwnTextEvent(i, Chars);
+                Assert.Equal(1, (await engine.WriteBatchAsync(batch, HangGuard)).Written);
+                most = Math.Max(most, engine.LiveHotTier.ManagedBytes);
+            }
+            Assert.True(most <= bound, $"the live tier held {most / MB} MB of its events' own text against a bound of {bound / MB} MB");
+            Assert.True(most > bound - 2 * HotTierSegment.ManagedBytesOf(new string('a', Chars + 3)), $"setup: the live tier never came near its bound ({most} B)");
+            await FlushEverythingAsync(engine, ShortGuard);
+
+            int tiers = engine.ListSegments().Count;   // one level: one segment a tier or spilled block
+            Assert.True(tiers >= 2, $"{Events} events with {Events * (long)Chars * 2 / MB} MB of their own went into {tiers} tier(s) bounded at {bound / MB} MB");
+            Assert.Equal(Events, ReadAll(engine).Count);
+        }
+        finally { await engine.DisposeAsync(); }
+    }
+
+    /// <summary>
+    /// A spill block is held to the same bound as a tier, so that the tier its despill reads it into
+    /// holds no more of that text than one that was never spilled: with the one flush slot held, a
+    /// 64 MB tier bounded at 18 MB takes 18 MB, the next as much, and what follows spills — into
+    /// blocks of 18 MB of text each, not of 64. 1 800 events of 40 KB of text are two tiers and two
+    /// blocks.
+    /// </summary>
+    [Fact]
+    public async Task A_spill_block_holds_no_more_of_its_events_own_text_than_a_tier_may()
+    {
+        const int Events = 1_800, Chars = 20_000;
+        var engine = EngineOn(Options(NewDir(), tierBytes: 64 * MB), heapMb: 307, physicalMb: 512);
+        var gate   = HoldFirstFlush(engine);
+        try
+        {
+            Assert.Equal(1, engine.FlushSlots);
+            long bound   = engine.TierTextBytesForTest;
+            long perTier = bound / HotTierSegment.ManagedBytesOf(new string('a', Chars + 4));
+            Assert.InRange(Events, 3 * perTier + 2, 4 * perTier - 2);   // setup: two tiers, one whole block and a part of another
+
+            for (int i = 0; i < Events; i++)
+            {
+                using var batch = OwnTextEvent(i, Chars);
+                Assert.Equal(1, (await engine.WriteBatchAsync(batch, HangGuard)).Written);
+            }
+            Assert.True(engine.IsSpilling, "the events past two tiers of text did not spill while the one flush slot was held");
+
+            gate.Set();
+            await FlushEverythingAsync(engine, HangGuard);
+            Assert.Equal(4, engine.ListSegments().Count);   // one level: one segment a tier or spilled block
+            Assert.Equal(Events, ReadAll(engine).Count);
+        }
+        finally
+        {
+            gate.Set();
+            await engine.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// An event with more text of its own than a tier may hold — a template of 4 M characters, an 8 MB
+    /// string, where the bound is 8 MB, beside an exception of a whole arena block — is written all the
+    /// same: an empty tier takes it, an empty spill block takes the next while the first one's tier is
+    /// flushed, and none waits for room that no flush would make, the frozen tiers' budget of one such
+    /// tier's worth included. Each is there whole, in a segment of its own.
+    /// </summary>
+    [Fact]
+    public async Task Events_with_more_text_of_their_own_than_a_tier_may_hold_are_written_one_a_tier()
+    {
+        const int Events = 4, Chars = 4 * 1024 * 1024;
+        int    trace = HotTierSegment.ExceptionBlockBytes - 64;
+        byte[] exc   = new ExceptionInfo { Type = "E", Message = "m", StackTrace = new string('x', trace) }.ToBytes();
+        var engine = EngineOn(Options(NewDir(), tierBytes: 64 * MB), heapMb: 64, physicalMb: 64);
+        try
+        {
+            Assert.Equal(8 * MB, engine.TierTextBytesForTest);
+            Assert.Equal(8 * MB, engine.FrozenTextBudgetForTest);
+            Assert.True(HotTierSegment.ManagedBytesOf(new string('a', Chars + 1)) > engine.TierTextBytesForTest, "setup: the event's text fits the bound");
+            Assert.InRange(exc.Length, HotTierSegment.ExceptionBlockBytes - 1024, HotTierSegment.ExceptionBlockBytes);   // setup: a whole block, and no more
+
+            for (int i = 0; i < Events; i++)
+            {
+                using var batch = OwnTextEvent(i, Chars, exc);
+                Assert.Equal(1, (await engine.WriteBatchAsync(batch, ShortGuard)).Written);
+            }
+            await FlushEverythingAsync(engine, HangGuard);
+
+            var events = ReadAll(engine);
+            Assert.Equal(Events, events.Count);
+            foreach (var (n, ev) in events)
+            {
+                string number = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                Assert.Equal(Chars + number.Length, ev.Template.Length);
+                Assert.EndsWith(number, ev.Template, StringComparison.Ordinal);
+                Assert.Equal(trace, ev.Exception?.StackTrace?.Length);
+            }
+            Assert.Equal(Events, engine.ListSegments().Count);   // one a tier or a spilled block: no two shared one
+        }
+        finally { await engine.DisposeAsync(); }
+    }
+
+    /// <summary>
+    /// A log holds what the tier that wrote it held, and a restart may bound a tier's own text lower —
+    /// the same data on a host with less memory, under a smaller tier. The log is read whole all the
+    /// same: the tier a replay reads into is sized by its log and counts none of the log's text against
+    /// a bound, so no event of it is refused — 12 MB of text here, where a tier is 8 MB and its text
+    /// bounded at 8. What holds that is the replay's count: it writes its events with no text of their
+    /// own, so no bound on the tier it reads into could refuse one.
+    /// </summary>
+    [Fact]
+    public async Task A_wal_written_under_a_larger_bound_for_its_events_own_text_replays_whole_under_a_smaller_one()
+    {
+        const int Events = 300, Chars = 20_000;          // 12 MB of text in one tier: under 32 MB, over 8
+        string dir  = NewDir();
+        var    opts = Options(dir, tierBytes: 32 * MB);
+        var engine  = EngineOn(opts, heapMb: 64 * 1024, physicalMb: 64 * 1024);
+        try
+        {
+            Assert.Equal(32 * MB, engine.TierTextBytesForTest);
+            for (int i = 0; i < Events; i++)
+            {
+                using var batch = OwnTextEvent(i, Chars);
+                Assert.Equal(1, (await engine.WriteBatchAsync(batch, HangGuard)).Written);
+            }
+            Assert.Equal(Events, engine.LiveHotTier.Count);   // one tier took them all
+            await KillKeepingTheWalAsync(engine, dir);
+        }
+        finally { await engine.DisposeAsync(); }
+
+        await using var restarted = EngineOn(Options(dir, tierBytes: 8 * MB), heapMb: 64, physicalMb: 64);
+        Assert.Equal(8 * MB, restarted.TierTextBytesForTest);
+        await restarted.CatalogLoaded;
+        var events = ReadAll(restarted);
+        Assert.Equal(Events, events.Count);
+        foreach (var (n, ev) in events) Assert.Equal(Chars + n.ToString(System.Globalization.CultureInfo.InvariantCulture).Length, ev.Template.Length);
+    }
+
+    /// <summary>
+    /// The same for a spill file: a block an earlier run left with more text of its events' own than a
+    /// tier may hold now — 12 MB, against a bound of 8 and a frozen-text budget of 8 — is despilled
+    /// whole at the next start. Its tier is sized by the block, and a block that alone is past the
+    /// budget is taken when no frozen tier holds any: it does not wait for room no flush would make.
+    /// As for a log, the despill writes its events with no text of their own; it charges the block's
+    /// text to the frozen tiers' budget once, as a whole.
+    /// </summary>
+    [Fact]
+    public async Task A_spill_block_of_a_larger_bound_for_its_events_own_text_is_despilled_whole_under_a_smaller_one()
+    {
+        const int Events = 300, Chars = 20_000;
+        string dir    = NewDir();
+        var    opts   = Options(dir, tierBytes: 8 * MB);
+        string walDir = Path.Combine(dir, "wal");
+        Directory.CreateDirectory(walDir);
+
+        const ulong Block = 9_000;
+        string spill = Path.Combine(walDir, $"{opts.NodeId.Value}-{Block}{StorageEngine.SpillExtension}");
+        using (var wal = WriteAheadLog.Open(spill, opts.NodeId, new SegmentId(Block), 16 << 20))
+        {
+            for (int i = 0; i < Events; i++)
+                Assert.True(wal.Append(T0 + i * TimeSpan.TicksPerMillisecond, LogLevel.Information, -1,
+                                       new string((char)('a' + i % 26), Chars) + i, Props(i)), $"the block took no event {i}");
+        }
+
+        await using var engine = EngineOn(opts, heapMb: 64, physicalMb: 64);
+        Assert.Equal(8 * MB, engine.TierTextBytesForTest);
+        Assert.True(Events * 2L * Chars > engine.FrozenTextBudgetForTest, "setup: the block's text fits the frozen tiers' budget");
+        await engine.CatalogLoaded;
+        WaitFor(() => engine.DespilledEvents == Events && engine.SpillFilesPending == 0, "the block to be despilled", ShortGuard);
+
+        var events = ReadAll(engine);
+        Assert.Equal(Events, events.Count);
+        foreach (var (n, ev) in events) Assert.Equal(Chars + n.ToString(System.Globalization.CultureInfo.InvariantCulture).Length, ev.Template.Length);
+    }
+
     /// <summary>
     /// The payload limit is HARD for exception bytes, so that a tier whose flush slot is busy REFUSES an
     /// exception-bearing stream past its size and the swap spills it, instead of taking it into the chunk's
