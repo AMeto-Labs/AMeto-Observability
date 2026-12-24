@@ -265,6 +265,8 @@
     padding: 0;
   }
   .d-prop-v app-json-viewer { font-size: var(--fs-sm); line-height: var(--lh-body); }
+  // A document has the whole width under its name; the property's own ⋮ stays by the name.
+  .d-prop.document { grid-template-areas: "k btn" "v v"; }
 
   // ── JSON: the search as a 36px field with the hit count beside it, rows of 28px ───────
   .ev-card--json {
@@ -324,6 +326,8 @@
     .jv-row > .jv-empty { line-height: 28px; }
     .jv-row .jv-head { padding-left: 0; }
     .jv-row--hit { background: var(--accent-soft); }
+    // A document takes the width that is there: its long first line does not widen the tab.
+    .jv-doc { width: 0; min-width: 220px; }
     .jv-children {
       padding-left: 14px;
       margin-left: 0;

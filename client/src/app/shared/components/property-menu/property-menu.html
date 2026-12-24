@@ -8,7 +8,7 @@
       <lucide-icon name="copy" [size]="12" /> Value
     </button>
     <button class="pm-item" (click)="copyKey.emit()">
-      <lucide-icon name="copy" [size]="12" /> Key
+      <lucide-icon name="copy" [size]="12" /> {{ keyLabel() }}
     </button>
     @if (findable()) {
       <div class="pm-row">
@@ -49,6 +49,16 @@
     </div>
   }
 
+  <!-- The other events of the traces -->
+  @if (traceable()) {
+    <div class="pm-group">
+      <div class="pm-section">Whole traces</div>
+      <button class="pm-item" (click)="wholeTraces.emit()" title="Every event of each trace that has an event with this value">
+        <lucide-icon name="activity" [size]="12" /> All events of traces with this value
+      </button>
+    </div>
+  }
+
   <!-- Seek -->
   @if (seekable()) {
     <div class="pm-group">
@@ -64,7 +74,7 @@
   }
 
   <!-- Open -->
-  @if (topValues() || viewable() || crossLabel()) {
+  @if (topValues() || viewable() || queryable() || crossLabel()) {
     <div class="pm-group">
       <div class="pm-section">Open</div>
       @if (topValues()) {
@@ -75,6 +85,11 @@
       @if (viewable()) {
         <button class="pm-item" (click)="viewValue.emit()">
           <lucide-icon name="maximize-2" [size]="12" /> Full value
+        </button>
+      }
+      @if (queryable()) {
+        <button class="pm-item" (click)="openInQuery.emit()" title="A table of {{ propKey() }} in every event that has it">
+          <lucide-icon name="terminal" [size]="12" /> In the Query page
         </button>
       }
       @if (crossLabel(); as label) {

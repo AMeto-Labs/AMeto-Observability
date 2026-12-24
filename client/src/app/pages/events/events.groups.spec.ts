@@ -3,7 +3,7 @@ import { provideZonelessChangeDetection, signal } from '@angular/core';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { NEVER, Subject, of } from 'rxjs';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -373,6 +373,21 @@ async function page(extra: unknown[] = [], dto: EventGroupsDto | null = answer()
 
 /** An element's text, its line breaks and indents as one space. Not `\s`: a count's thin space is of the text. */
 const text = (el: Element | null | undefined) => (el?.textContent ?? '').replace(/[ \t\r\n]+/g, ' ').trim();
+
+/**
+ * A clipboard for one test. What the browser had is put back when the test ends: the specs of a
+ * worker share one navigator, and a property left on it read-only is what the next spec would meet.
+ */
+function clipboardForThisTest() {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const before = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, writable: true, value: { writeText } });
+  onTestFinished(() => {
+    if (before) Object.defineProperty(navigator, 'clipboard', before);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+  return writeText;
+}
 const all = (el: Element, selector: string) => Array.from(el.querySelectorAll<HTMLElement>(selector));
 
 describe('Groups table', () => {
@@ -587,8 +602,7 @@ describe('Groups table', () => {
 
   it('"Copy template" copies the template as it is written', async () => {
     const p = await page();
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const writeText = clipboardForThisTest();
     all(p.el, '.gr-row')[2].click();
     await p.settle();
 

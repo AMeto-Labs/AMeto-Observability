@@ -1,0 +1,225 @@
+:host { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-secondary); }
+
+.q-grow { flex: 1; }
+.q-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.q-changed { flex: none; color: var(--text-muted); }
+
+/* ── Header ─────────────────────────────────────────────────────────────── */
+.q-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.q-title { margin: 0; padding-right: 10px; border-right: 1px solid var(--border); font-size: var(--fs-md); font-weight: var(--fw-semibold); }
+.q-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 420px;
+  height: var(--ctl-h);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  &:hover { background: var(--bg-hover); }
+}
+.q-notice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: var(--fs-xs); }
+.q-ctl { flex: none; color: var(--text-primary); }
+.q-ctl.primary { background: var(--accent); border-color: var(--accent); color: var(--text-on-accent); font-weight: var(--fw-medium); }
+.q-kbd { padding: 0 5px; border-radius: 3px; background: color-mix(in srgb, #000 22%, transparent); font-family: var(--font-ui); font-size: var(--fs-3xs); line-height: 15px; }
+
+/* ── The two columns ────────────────────────────────────────────────────── */
+.q-main { flex: 1; min-height: 0; display: flex; }
+.q-side { flex: none; width: 236px; box-sizing: border-box; }
+.q-work { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+/* As tall as its text, from three lines up to two fifths of the page. */
+.q-editor {
+  flex: none;
+  height: clamp(76px, calc(var(--lines) * 20px + 36px), 40vh);
+  border-bottom: 1px solid var(--border);
+}
+.q-answer { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.q-bar { flex: none; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; }
+.q-tabs {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  button {
+    height: 22px;
+    padding: 0 11px;
+    border: 0;
+    border-left: 1px solid var(--border);
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+    &:first-child { border-left: 0; }
+    &[aria-selected='true'] { background: var(--accent-soft); color: var(--accent); font-weight: var(--fw-medium); }
+  }
+}
+.q-count   { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.q-running { color: var(--accent); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+
+.q-progress {
+  flex: none;
+  position: relative;
+  height: 1px;
+  overflow: hidden;
+  background: var(--border);
+  &.on { height: 2px; }
+  &.on::after { content: ''; position: absolute; inset: 0 auto 0 0; width: 35%; background: var(--accent); animation: q-slide 1.4s ease-in-out infinite; }
+}
+@keyframes q-slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+@media (prefers-reduced-motion: reduce) { .q-progress.on::after { width: 100%; animation: none; } }
+
+.q-say {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 10px 0;
+  padding: 7px 10px;
+  border: 1px solid;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+  lucide-icon { flex: none; display: inline-flex; padding-top: 2px; }
+}
+.q-error { border-color: color-mix(in srgb, var(--error) 55%, transparent); background: var(--error-soft); lucide-icon { color: var(--error); } }
+.q-part  { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); lucide-icon { color: var(--accent); } }
+
+.q-body { flex: 1; min-height: 0; display: flex; &.stale > :not(.q-value) { opacity: .45; } }
+.q-fill { flex: 1; min-width: 0; min-height: 0; }
+.q-value { flex: none; width: min(396px, 45%); border-left: 1px solid var(--border); }
+.q-json { flex: 1; min-width: 0; overflow: auto; padding: 10px; font-family: var(--font-code); }
+app-empty-state { flex: 1; }
+
+.q-foot {
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 24px;
+}
+.q-more { width: 100%; height: 36px; border: 0; background: none; color: var(--accent); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+
+/* ── The menu of the queries kept ───────────────────────────────────────── */
+.q-menu {
+  min-width: 230px;
+  max-width: min(360px, 92vw);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 4px;
+  box-sizing: border-box;
+  background: var(--surface-up);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  /* The menu lies over the page, not in it: the page's own phone rules do not reach it. */
+  &.phone button { height: 44px; }
+  hr { margin: 4px 0; border: 0; border-top: 1px solid var(--border); }
+  button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--fs-sm);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    &:hover:not(:disabled), &:focus-visible { background: var(--bg-hover); }
+    &:disabled { opacity: .45; cursor: default; }
+    &.on { color: var(--accent); }
+    &.danger { color: var(--error); }
+  }
+}
+
+.q-form   { display: flex; flex-direction: column; gap: 8px; min-width: min(360px, 80vw); }
+.q-form-l { font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--text-secondary); }
+.q-form-e { margin: 0; font-size: var(--fs-xs); color: var(--error); }
+.q-form-n { margin: 0; font-size: var(--fs-xs); color: var(--text-muted); }
+.q-form-a { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+/* ── Phone ──────────────────────────────────────────────────────────────── */
+:host(.phone) {
+  .q-head  { height: 48px; padding: 0 12px; }
+  .q-title { border: 0; font-size: var(--fs-lg); }
+  .q-ctl   { height: 32px; font-size: var(--fs-sm); }
+  .q-range { max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+  .q-notice { position: fixed; z-index: 20; left: 12px; right: 12px; bottom: 72px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-up); box-shadow: var(--shadow); white-space: normal; }
+  .q-bar { height: 44px; padding: 0 12px; }
+  .q-tabs button { height: 30px; padding: 0 12px; }
+  .q-csv { width: 32px; padding: 0; justify-content: center; }
+  .q-main { position: relative; }
+  .q-editor { height: clamp(84px, calc(var(--lines) * 24px + 36px), 34vh); }
+  .q-value { position: fixed; inset: 0 0 var(--bottom-nav-h, 0px) 0; z-index: 15; width: auto; border: 0; }
+}
+.q-pick {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 14px 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+.q-cards { flex: 1; min-width: 0; overflow-y: auto; }
+.q-card {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 14px;
+  gap: 6px 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  lucide-icon { color: var(--text-muted); }
+}
+.q-card-head { grid-column: 1 / 3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; &.trace { color: var(--info); font-family: var(--font-code); } }
+.q-card-k { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-size: var(--fs-xs); line-height: 18px; }
+.q-card-v { grid-column: 2 / 4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 18px; &.absent { color: var(--text-muted); } }
+.q-badge {
+  margin-right: 7px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: #5EEAD4;
+  background: color-mix(in srgb, #5EEAD4 14%, transparent);
+  &[data-format='json'] { color: #C4B5FD; background: color-mix(in srgb, #C4B5FD 14%, transparent); }
+}

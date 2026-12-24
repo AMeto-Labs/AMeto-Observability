@@ -14,7 +14,7 @@ import {
   parseLevelsFromFilter, parseServicesFromFilter,
   setLevelsClause, setServicesClause, levelsParam,
   parseCustomDate, fmtDateInput, endOfMinuteIso, presetRange, parsePreset, customRangeLabel,
-  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery, splitLevels, quoted,
+  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery, hasSubquery, splitLevels, quoted,
 } from './events-filter.util';
 import {
   volumeBucketSeconds, zoomMinutes,
@@ -356,6 +356,10 @@ export const EventsStore = signalStore(
      * displayed came from `filter`, so what the controls say about it has to come from `filter`.
      */
     const isAggregation = computed(() => isAggregationQuery(store.filter()));
+    /** Why the applied query has no live tail, or null when it can have one. */
+    const tailless = computed(() =>
+      isAggregation()               ? 'An aggregation is a snapshot of a window — there is nothing for a tail to append' :
+      hasSubquery(store.filter())   ? 'A query with “in (select …)” looks its values up in a window — a live tail has none' : null);
 
     /**
      * Events list — narrowed client-side by quick-search, and by the service selection only while
@@ -560,7 +564,7 @@ export const EventsStore = signalStore(
       allLevelsActive, liveBufferSize,
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
-      isAggregation, restrictionCount,
+      isAggregation, tailless, restrictionCount,
     };
   }),
 
@@ -1107,6 +1111,9 @@ export const EventsStore = signalStore(
         return;
       }
       clearGroups();
+
+      // The other question a tail refuses, asked by "Every event of each trace…": it ends the tail too, and is a search.
+      if (store.live() && hasSubquery(query)) stopLive();
 
       // Reconnect only for what the tail actually carries. It is opened with a filter and a
       // level set and nothing else, so a time-window or page-size change has nothing to apply.
@@ -1730,13 +1737,13 @@ export const EventsStore = signalStore(
     }
 
     /**
-     * The level and service pickers rewrite the filter STRING by regex — `setLevelsClause`
+     * The level and service pickers rewrite the filter STRING — `setLevelsClause`
      * splices `@l = 'Error' and ` onto the front of whatever is there. Against a `select …`
      * query that produces a sentence in neither language, so every route into them stops here,
      * not only the toolbar buttons the template disables.
      */
     /**
-     * The level and service pickers rewrite the filter STRING by regex, and they rewrite the
+     * The level and service pickers rewrite the filter STRING, and they rewrite the
      * DRAFT — so the question is what the draft is, not what was last applied. Reading the
      * applied query let a chip clicked while an aggregation was half-typed splice
      * `@l = 'Error' and ` onto the front of it and send that, un-asked.
@@ -2048,8 +2055,8 @@ export const EventsStore = signalStore(
 
     function toggleLive(): void {
       // An aggregation is a snapshot of a window, not a stream: there is nothing for a tail to
-      // append to a table of totals.
-      if (!store.live() && store.isAggregation()) return;
+      // append to a table of totals. A subquery's values are looked up in a window as well.
+      if (!store.live() && store.tailless()) return;
       if (store.live()) stopLive(); else startLive();
     }
 

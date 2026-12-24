@@ -241,7 +241,7 @@
           </button>
         </div>
         <button class="ev-footer-live" [class.live-on]="store.live()"
-                [disabled]="store.isAggregation()" (click)="jumpToLive()">
+                [disabled]="!!store.tailless()" (click)="jumpToLive()">
           {{ store.live() ? 'Jump to live' : 'Go live' }} <lucide-icon name="arrow-right" [size]="12" />
         </button>
       </div>

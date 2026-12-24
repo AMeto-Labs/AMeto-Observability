@@ -15,8 +15,8 @@
         [class.live-on]="store.live()"
         [attr.aria-checked]="store.live()"
         [attr.aria-label]="store.live() ? 'Live tail, on' : 'Live tail, off'"
-        [disabled]="!store.live() && store.isAggregation()"
-        [title]="!store.live() && store.isAggregation() ? 'An aggregation is a snapshot of a window — there is nothing for a tail to append' : 'Live tail'"
+        [disabled]="!store.live() && !!store.tailless()"
+        [title]="(!store.live() && store.tailless()) || 'Live tail'"
         (click)="store.toggleLive()">
         <span class="live-dot" [class.on]="store.live()"></span>Live
       </button>
@@ -130,9 +130,9 @@
       <button
         class="tb-live-btn"
         [class.live-on]="store.live()"
-        [disabled]="!store.live() && store.isAggregation()"
+        [disabled]="!store.live() && !!store.tailless()"
         (click)="store.toggleLive()"
-        [title]="!store.live() && store.isAggregation() ? 'An aggregation is a snapshot of a window — there is nothing for a tail to append' : 'Live tail'">
+        [title]="(!store.live() && store.tailless()) || 'Live tail'">
         <span class="live-dot" [class.on]="store.live()"></span>
         <span>Live</span>
       </button>

@@ -80,7 +80,48 @@ public static class QueryEndpointMapper
                 }
             }
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
+
+        // ── The fields there are to ask for ───────────────────────────────────
+        // Those of the newest events of the last day, with a type, how many events have each, and for a
+        // text that holds JSON or XML a few of those documents. The Query page lists and suggests them.
+        app.MapGet("/api/query/fields", async (
+            HttpContext ctx, IQueryExecutor executor, StorageEngine storage, QueryGuard guard) =>
+        {
+            QueryGuard.Lease? lease;
+            QueryGuard.Claim? claim = null;
+            try { lease = await guard.TryEnterAsync(ctx.RequestAborted, out claim); }
+            catch (Exception e)
+            {
+                claim?.Abandon();
+                if (e is OperationCanceledException) return Results.Empty;
+                throw;
+            }
+            if (lease is null) return EndpointMapper.Refused(ctx);
+
+            using (lease)
+            {
+                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
+                using var deadline = guard.StartDeadline(ctx.RequestAborted);
+                var sample = new QueryFieldSample();
+                try
+                {
+                    var newest = new QueryRequest
+                    {
+                        FromUtc   = DateTimeOffset.UtcNow.AddDays(-1),
+                        Count     = FieldSampleEvents,
+                        Direction = QueryDirection.Backward,
+                    };
+                    await foreach (var ev in executor.ExecuteAsync(newest, deadline.Token)) sample.Add(ev);
+                }
+                catch (OperationCanceledException) when (deadline.TimedOut) { }   // what was read by then is a sample too
+                catch (OperationCanceledException) { return Results.Empty; }
+                catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage)) { return LogStoreGate.Closed; }
+                return Results.Ok(new { events = sample.Events, fields = sample.ToList() });
+            }
+        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
     }
+
+    private const int FieldSampleEvents = 2_000;
 
     /// <summary>
     /// The table as JSON, written straight to the response. No DTO: a cell is whatever the event had

@@ -331,10 +331,20 @@ internal sealed class AuthStore
     public bool DeleteUser(string id)
     {
         using var conn = _db.Open();
+        using var tx   = conn.BeginTransaction();
         using var cmd  = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM users WHERE id = @id";
+        cmd.Transaction = tx;
         cmd.Parameters.AddWithValue("@id", id);
-        return cmd.ExecuteNonQuery() > 0;
+        // What is kept by user name goes with the account: the next one of that name is another person.
+        cmd.CommandText = """
+            DELETE FROM saved_queries     WHERE username = (SELECT username FROM users WHERE id = @id);
+            DELETE FROM search_history_v2 WHERE username = (SELECT username FROM users WHERE id = @id);
+            """;
+        cmd.ExecuteNonQuery();
+        cmd.CommandText = "DELETE FROM users WHERE id = @id";
+        bool deleted = cmd.ExecuteNonQuery() > 0;
+        tx.Commit();
+        return deleted;
     }
 
     public bool UpdateUserRole(string id, string role)

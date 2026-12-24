@@ -3,7 +3,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { NEVER, Subject, of } from 'rxjs';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 
 import { ApiService } from '../../core/services/api.service';
 import { AggregationDto, EventDto } from '../../core/models/event.model';
@@ -22,6 +22,21 @@ import { EventsStore } from './store/events.store';
 /** A count as the page writes it: grouped by a thin space. */
 const n = (text: string) => text.replace(/ (?=\d{3})/g, '\u202F');
 const text = (el: Element | null | undefined) => (el?.textContent ?? '').replace(/[ \t\r\n]+/g, ' ').trim();
+
+/**
+ * A clipboard for one test. What the browser had is put back when the test ends: the specs of a
+ * worker share one navigator, and a property left on it read-only is what the next spec would meet.
+ */
+function clipboardForThisTest() {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const before = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, writable: true, value: { writeText } });
+  onTestFinished(() => {
+    if (before) Object.defineProperty(navigator, 'clipboard', before);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+  return writeText;
+}
 
 interface AggCall { q: { filter: string; from?: string; to?: string }; out: Subject<AggregationDto> }
 let calls: AggCall[];
@@ -195,8 +210,7 @@ describe('Top values — the view', () => {
   });
 
   it('copies the rows as a table', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const writeText = clipboardForThisTest();
     await answered(answer([['halyk', 3], [null, 1]]));
     const copy = el.querySelector<HTMLButtonElement>('.tv-copy')!;
     expect(copy.getAttribute('aria-label')).toBe('Copy as table');
@@ -490,6 +504,28 @@ describe('Top values — the ways in from the event', () => {
 
     expect(sheetItems()).toContain('Add to filter with OR');
     expect(sheetItems()).not.toContain('Top values');
+  });
+
+  it('is not offered for a node of a JSON or XML document, whose other actions stay', async () => {
+    const c = await detail({ touch: true });
+    const expr = "fromXml(Body, '/Reply/ErrorCode')";
+    const node = { expr, condition: (neq: boolean) => `${expr} ${neq ? '<>' : '='} 13`, any: null };
+    c.propMenu.set({ entry: { path: expr, label: expr, value: '13', raw: '13', isStructured: false, node } });
+    await settle(fixture);
+
+    expect(sheetItems()).toContain('Add to filter with OR');
+    expect(sheetItems()).not.toContain('Top values');
+    expect(c.propCountable()).toBe(false);
+
+    c.propTopValues();                             // nor by a call that got past the menu
+    await settle(fixture);
+    expect(c.topValues()).toBeNull();
+    expect(calls).toHaveLength(0);
+
+    // The value of a property is counted, as before.
+    c.propMenu.set({ entry: prop(c, 'Provider') });
+    await settle(fixture);
+    expect(sheetItems()).toContain('Top values');
   });
 
   it('in the drawer: the view takes the Overview\u2019s place, and "Overview" brings it back', async () => {
