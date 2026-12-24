@@ -204,6 +204,9 @@ public static class DiagnosticsEndpointMapper
                 // climbs together with logsSpilling or ingestNotWritten.
                 ingestRoomWaits          = storage.IngestRoomWaits,
                 ingestRefusedTooLarge    = storage.IngestRefusedTooLarge,
+                // Events stored with a message template or an exception cut to its limit, a mark at
+                // the end of the cut text (Ingestion.MaxEventMessageBytes, MaxEventExceptionBytes).
+                ingestTruncated          = storage.IngestTruncated,
                 ingestWalAppendFailures  = storage.IngestWalAppendFailures,
                 // The spill (HotTier.SpillEnabled): events taken while every flush slot was busy,
                 // into WAL files of their own, written into segments as slots come free. Pending

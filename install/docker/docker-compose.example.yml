@@ -83,9 +83,9 @@ services:
       # Ameto__Ingestion__MaxEventPayloadBytes: "65536"   # default 64 KB — max properties per event
       # Ameto__Ingestion__MaxEventMessageBytes: "1048576"    # default 1 MB — max message template per event (never more than 8 MB)
       # Ameto__Ingestion__MaxEventExceptionBytes: "1048576"  # default 1 MB — max exception per event (never more than 8 MB)
-      #   A larger event is refused and counted (ingestRefusedTooLarge). Every flush is given memory
-      #   for the largest event the three limits admit, about eight times its size: keep them low
-      #   on a small host.
+      #   A longer text is cut to its limit, a mark at its end, and its event is stored (counted in
+      #   ingestTruncated). Every flush is given memory for the largest event the three limits
+      #   admit, about eight times its size: keep them low on a small host.
       # Ameto__Ingestion__MaxOtlpBatchBytes: "8388608"    # default 8 MB — max OTLP body (POST /otlp/v1/*)
       # Log ingest answers once events are in the hot tier and its WAL; with the flush behind
       # and every slot busy it spills to /data/wal/*.spill (durable, searchable once written

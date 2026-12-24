@@ -1532,6 +1532,8 @@ public sealed partial class StorageEngine
         var tier    = CreateRecoveryTier(reader.DataBytes);
         int count   = 0;
         int refused = 0;
+        int cut     = 0;
+        Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
         var undecoded  = new UndecodedExceptions();
         var pastLimits = new PastTheLimits();
         var share     = InternShare.Unlimited;   // no request's; a service's part of the pool holds here too (#138)
@@ -1586,16 +1588,44 @@ public sealed partial class StorageEngine
                     TraceIdLo                = e.TraceIdLo,
                     SpanId                   = e.SpanId,
                 };
-                // An event of another day's limits: left out where no page could hold it (said at the end of the
-                // walk), counted where it is kept.
-                if (!pastLimits.Take(_largestPageBytes, e.Payload.Length, tmpl, e.Exception.Length, svcKept)) { }
-                else if (tier.TryWrite(header, e.Payload, tmpl, e.Exception, svcKept))
+                // A text past the limits in force is cut to them, as the door cuts one (CutToLimits): the door
+                // cut what it spilled, and the limits may have been lowered since. One no cut can read stays
+                // as it is, for the rule below.
+                ReadOnlySpan<byte> exception = e.Exception;
+                byte[]? rented = null;
+                bool    wasCut = false;
+                // The text this event holds of its own is counted as it was logged: the cut of a row's
+                // text is one string for all the row's events (cutRows), and is counted once, as it is
+                // made. Counted for each of them, one string of kilobytes would be a block's worth of
+                // text room.
+                LogEventHeader logged = header;
+                if (exception.Length > _maxExceptionBytes || MessageTooLong(tmpl))
                 {
-                    ownText += OwnManagedBytes(in header, tmpl, svcKept);
-                    NotifyEventWritten(in header, tmpl ?? string.Empty);
+                    // A row's text is one string for every entry that names the row, and so is its cut.
+                    var shared = e.Template is null ? cutRows ??= new Dictionary<string, string>(ReferenceEqualityComparer.Instance) : null;
+                    int cuts = shared?.Count ?? 0;
+                    CutToLimits(ref header, ref tmpl, ref exception, out rented, out int messageWas, out int exceptionWas, shared);
+                    wasCut = (messageWas | exceptionWas) != 0;
+                    if (shared is not null && shared.Count > cuts) ownText += HotTierSegment.ManagedBytesOf(tmpl);
                 }
-                else
-                    refused++;
+                try
+                {
+                    // An event of another day's limits: left out where no page could hold it (said at the end of
+                    // the walk), counted where it is kept.
+                    if (!pastLimits.Take(_largestPageBytes, e.Payload.Length, tmpl, exception.Length, svcKept)) { }
+                    else if (tier.TryWrite(header, e.Payload, tmpl, exception, svcKept))
+                    {
+                        ownText += OwnManagedBytes(in logged, tmpl, svcKept);
+                        NotifyEventWritten(in header, tmpl ?? string.Empty);
+                        if (wasCut) cut++;   // counted as it is kept, not as it is cut
+                    }
+                    else
+                        refused++;
+                }
+                finally
+                {
+                    if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                }
             }
             while (reader.TryReadNext(out e));
         }
@@ -1611,6 +1641,7 @@ public sealed partial class StorageEngine
         {
             undecoded.Report(_logger, file.Path);
             pastLimits.Report(_logger, file.Path, _largestPageBytes);
+            ReportCut(file.Path, cut);
             if (refused > 0)
                 // Cannot happen while the tier is sized from the block (CreateRecoveryTier) and the block
                 // admitted only what a tier takes (HotTierAdmission) — and it would be a loss if it did,
@@ -1635,8 +1666,9 @@ public sealed partial class StorageEngine
     ///
     /// <para>One no page of a segment may hold (<see cref="FitsARow"/>) is LEFT OUT, and that is an
     /// Error: written, its page would be one no reader opens, and the file's other events would go with it
-    /// at the next start. Any other is written whole, as its log promised — and the build that writes it
-    /// may hold more than a build is priced at here, which is priced for the largest event the limits in
+    /// at the next start. Any other is written with its properties whole, as its log promised (a message
+    /// template or an exception past its limit was cut before the event came to this count:
+    /// <see cref="CutToLimits"/>) — and the build that writes it may hold more than a build is priced at here, which is priced for the largest event the limits in
     /// force admit (<see cref="FlushBuildBytes"/>). The startup replay's build runs before any other; a
     /// despill's runs beside them, under one permit like any flush. That is a Warning, with how much more:
     /// it passes with the log, and nothing gives such a build more than its permit.</para>
@@ -1671,13 +1703,40 @@ public sealed partial class StorageEngine
             if (_kept > 0)
                 logger.LogWarning(
                     "Log {File}: {Count} event(s) were admitted under higher limits than this node has now — the largest is " +
-                    "{Largest} KB, where the limits admit {Admitted} KB (Ingestion.MaxEventPayloadBytes, MaxEventMessageBytes, " +
-                    "MaxEventExceptionBytes). They are written whole. The build that writes them may hold up to {More} MB " +
-                    "more than a build is priced at here; that passes once this log is written",
+                    "{Largest} KB, where the limits admit {Admitted} KB in all (Ingestion.MaxEventPayloadBytes, MaxEventMessageBytes, " +
+                    "MaxEventExceptionBytes). Their properties are written whole — a message template or an exception past its " +
+                    "limit is cut to it. The build that writes them may hold up to {More} MB more than a build is priced at here; " +
+                    "that passes once this log is written",
                     file, _kept, _largest / 1024, largestPageBytes / 1024,
                     (LargePageBuildBytes(_largest) - LargePageBuildBytes(largestPageBytes) + 1048575) / 1048576);
         }
     }
+
+    /// <summary>
+    /// The events of one log a walk cut to the limits in force (<see cref="CutToLimits"/>) and kept:
+    /// counted with those the door cuts (<see cref="IngestTruncated"/>), and named once, at the walk's end.
+    ///
+    /// <para>ONCE A LOG, however often it is read. A despill reads its block again after waiting for
+    /// room or after a flush that failed, as often as it fails, and a replay that fails hands its log to
+    /// the despill: the events are the same ones, and are counted and named by the first read that
+    /// finished.</para>
+    /// </summary>
+    private void ReportCut(string file, int count)
+    {
+        if (count <= 0) return;
+        lock (_cutReportedLock)
+            if (!_cutReported.Add(Path.GetFileNameWithoutExtension(file))) return;   // the block's name: a write-ahead log and a spill file of it are one log
+        Interlocked.Add(ref _ingestTruncated, count);
+        _logger.LogWarning(
+            "Log {File}: {Count} event(s) had a message template or an exception longer than this node admits now " +
+            "(Ingestion.MaxEventMessageBytes {MaxMessage} B, Ingestion.MaxEventExceptionBytes {MaxException} B). Each is " +
+            "written with that text cut to its limit, a mark at its end; the rest of the event is as it was logged",
+            file, count, _maxMessageBytes, _maxExceptionBytes);
+    }
+
+    /// <summary>The logs whose cut events have been counted (<see cref="ReportCut"/>), by block name; one entry for each log that had any.</summary>
+    private readonly HashSet<string> _cutReported = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Threading.Lock _cutReportedLock = new();
 
     /// <summary>
     /// The events of one log a walk read without their exception, whose decode failed on bytes that

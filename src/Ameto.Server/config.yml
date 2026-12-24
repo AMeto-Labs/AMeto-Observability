@@ -232,11 +232,13 @@ Ameto:
     MaxEventPayloadBytes: 65536   # 64 KB — max properties per event (larger events dropped + logged)
     MaxEventMessageBytes: 1048576    # 1 MB — max message template per event, as stored (UTF-8)
     MaxEventExceptionBytes: 1048576  # 1 MB — max exception per event, as stored
-    #                             # An event over either is refused (ingestRefusedTooLarge in
-    #                             # /api/diagnostics); the rest of its batch ingests. Neither is
-    #                             # ever more than 8 MB. Every flush is given memory for the largest
-    #                             # event the three limits admit together, about eight times its
-    #                             # size: raise them only for events that really are that large.
+    #                             # A text over its limit is cut to it and its event is stored: the
+    #                             # text ends with "… [truncated by Ameto server: kept N of M B;
+    #                             # limit <the setting>]" (ingestTruncated in /api/diagnostics).
+    #                             # Neither is ever more than 8 MB, or less than 4 KB. Every flush
+    #                             # is given memory for the largest event the three limits admit
+    #                             # together, about eight times its size: raise them only for
+    #                             # events that really are that large.
     MaxOtlpBatchBytes: 8388608    # 8 MB  — max OTLP /otlp/v1/* body (larger → 413)
     # MaxOtlpMetricPoints:        # unset (or 0 or below) = request-body share / 128 B: ~157 000 data
     #                             # points in a 512 MB container, never below 131 040 (the share is

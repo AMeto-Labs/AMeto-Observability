@@ -566,9 +566,26 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// <summary>The longest exception an event is admitted with: <c>Ingestion.MaxEventExceptionBytes</c>, at most <see cref="MaxEventTextBytes"/>.</summary>
     internal static int MaxExceptionBytes(IngestionOptions ingestion) => TextLimit(ingestion.MaxEventExceptionBytes);
 
-    /// <summary>A text limit as it is applied: the most where none is set (zero or below), and never above the most.</summary>
+    /// <summary>
+    /// A text limit as it is applied: the most where none is set (zero or below), never above the most,
+    /// and never below what a cut text needs for its mark (<see cref="EventTextCut.MinLimitBytes"/>, 4 KB).
+    /// </summary>
     private static int TextLimit(int configured) =>
-        configured > 0 ? Math.Min(configured, MaxEventTextBytes) : MaxEventTextBytes;
+        configured > 0 ? Math.Clamp(configured, EventTextCut.MinLimitBytes, MaxEventTextBytes) : MaxEventTextBytes;
+
+    /// <summary>
+    /// Says, as the engine starts, that a text limit is applied as another value than the one it was set
+    /// to — under the least or past the most (<see cref="TextLimit"/>). One that is not set (zero or
+    /// below) is the most, as its documentation says, and nothing is said of it.
+    /// </summary>
+    private void WarnOfATextLimitNotAsSet(string setting, int configured, int applied)
+    {
+        if (configured <= 0 || configured == applied) return;
+        _logger.LogWarning(
+            "{Setting} is set to {Configured} B and is applied as {Applied} B: a text limit is never under {Least} B " +
+            "(the least a cut text and its mark have room in) nor over {Most} B (a block of the hot tier's exception arena)",
+            setting, configured, applied, EventTextCut.MinLimitBytes, MaxEventTextBytes);
+    }
 
     /// <summary>What a row is counted as beside its properties, template and exception: its fixed columns, and a service name of the longest ingestion keeps (1 KB).</summary>
     private const int RowOverheadBytes = 2 * 1024;
@@ -760,8 +777,15 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     /// The most builds a node runs at a time when it is not told a width
     /// (<c>HotTier.FlushConcurrency</c>). Three is what a host with room ran while a flush was
     /// priced at 175 MB (640 MB of builds). A build priced by measurement is a quarter of that,
-    /// and the price alone would have doubled the width; whether more builds at a time are
-    /// better is for a measurement to say, and until one has no node is wider than it was.
+    /// and the price alone would have doubled the width.
+    ///
+    /// <para>MEASURED, three against six on a host of 20 cores: a burst of six million dense events
+    /// taken as fast as eight connections carry them, timed until all of it was in segments, in
+    /// three interleaved pairs. Six wrote 4.4 % and 11.1 % faster in two pairs and 6.7 % slower in
+    /// the third, for 67–137 MB more working set and 14–21 % more CPU; nothing was refused at
+    /// either width. The process used about three cores at six and 2.4 at three: what bounds the
+    /// write of a burst is not the number of builds. So three stays; a node that wants more is
+    /// told so (<c>HotTier.FlushConcurrency</c>).</para>
     /// </summary>
     internal const int MaxDerivedFlushWidth = 3;
 
@@ -1229,6 +1253,8 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         long perFlushManaged  = FlushBuildBytes(_options.HotTier.MaxSizeBytes, largestPage);
         _maxMessageBytes      = MaxMessageBytes(_options.Ingestion);
         _maxExceptionBytes    = MaxExceptionBytes(_options.Ingestion);
+        WarnOfATextLimitNotAsSet("Ingestion.MaxEventMessageBytes", _options.Ingestion.MaxEventMessageBytes, _maxMessageBytes);
+        WarnOfATextLimitNotAsSet("Ingestion.MaxEventExceptionBytes", _options.Ingestion.MaxEventExceptionBytes, _maxExceptionBytes);
 
         // The OTHER workload this semaphore admits. A merge runs the same index build through the
         // same slot, but its size comes from the group payload budget rather than from the tier:

@@ -137,6 +137,10 @@ public sealed class IngestionEndpoint
     /// than counted as a store error.
     /// </summary>
     private readonly int _maxEventPayloadBytes;
+    /// <summary>The longest message template an event is stored with (<see cref="StorageEngine.MessageLimitBytes"/>): a longer one is cut to it as its event is staged.</summary>
+    private readonly int _maxMessageBytes;
+    /// <summary>The longest exception an event is stored with (<see cref="StorageEngine.ExceptionLimitBytes"/>): the engine's door cuts a longer one, and counts its event.</summary>
+    private readonly int _maxExceptionBytes;
 
     /// <summary>How long a batch waits for room in the store. From config.</summary>
     private readonly TimeSpan _backPressureWait;
@@ -164,6 +168,8 @@ public sealed class IngestionEndpoint
         _logger   = logger;
         _maxBatchBytes        = options.Ingestion.MaxBatchBytes;
         _maxEventPayloadBytes = (int)Math.Min(options.Ingestion.MaxEventPayloadBytes, HotTierSegment.ChunkPayloadBytes);
+        _maxMessageBytes      = storage.MessageLimitBytes;
+        _maxExceptionBytes    = storage.ExceptionLimitBytes;
         _backPressureWait     = options.Ingestion.BackPressureWait;
         _maxDecodedBatchBytes = options.Ingestion.EffectiveMaxDecodedLogBatchBytes;
         _decodedInFlightLimit = options.Ingestion.EffectiveMaxDecodedLogBytesInFlight;
@@ -526,6 +532,20 @@ public sealed class IngestionEndpoint
         {
             Interlocked.Add(ref _droppedOversized, droppedAtDoor);
             if (markerCount > 0) LogOversizedDrops(batch, markersWritten);
+        }
+
+        // Message templates cut as their events were staged (CutTemplate) are counted once those events
+        // are in the store — not per attempt, as the drops above are not — and only those the store came
+        // to: the markers come after the client's events, so the first `processed` of the batch are the
+        // client's own as far as the write went. (`processed` counts an event the door refused with
+        // those it wrote. None of the events noted here is one: its properties were within a chunk and
+        // its texts within their limits when it was staged, and such a row fits a page.) Guarded like
+        // every line here.
+        int cut = batch.CutMessagesBefore(processed, out string? cutService, out int cutBytes);
+        if (cut > 0)
+        {
+            try { _storage.NoteCutUpstream(cut, cutService, cutBytes); }
+            catch (Exception) { /* the count is lost; the answer is not */ }
         }
         return new LogIngestResult(ingested, dropped, busy);
     }
@@ -922,6 +942,59 @@ public sealed class IngestionEndpoint
         if (msgpackProps.Length > _maxEventPayloadBytes)
             return StageOversizedCore(batch, tsTicks, level, templateUtf8, msgpackProps.Length, traceHi, traceLo, spanId, serviceUtf8, serviceIdx, service);
 
+        byte[]? cutTemplate = null;
+        int     templateWas = 0;
+        if (templateUtf8.Length > _maxMessageBytes)
+            templateUtf8 = CutTemplate(templateUtf8, out cutTemplate, out templateWas);
+        try
+        {
+            StageWithinLimits(batch, tsTicks, level, templateUtf8, msgpackProps, traceHi, traceLo, spanId, serviceIdx, service);
+            // Noted once the event is staged: the note names its place in the batch.
+            if (cutTemplate is not null) batch.NoteCutMessage(templateWas, service ?? (serviceIdx >= 0 ? _pool.Get(serviceIdx) : null));
+        }
+        finally
+        {
+            if (cutTemplate is not null) ArrayPool<byte>.Shared.Return(cutTemplate);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// A message template longer than its limit (<c>Ingestion.MaxEventMessageBytes</c>), cut to it with a
+    /// mark at its end (<see cref="EventTextCut"/>) — HERE, as bytes, before it is interned or made a
+    /// string of: a template of megabytes would be decoded whole for the engine's door to cut it. The
+    /// text lies in <paramref name="rented"/>, which the caller returns once the event is staged;
+    /// <paramref name="was"/> is the size the mark gives the template. The caller notes the event in
+    /// its batch once it is staged (<see cref="LogIngestBatch.NoteCutMessage"/>), and the answer that
+    /// ends the request counts it (<see cref="EndCommit"/>): the engine's door, given a template
+    /// within its limit, has nothing to cut and counts nothing. The path of an event over its limit,
+    /// not of every event.
+    /// </summary>
+    private ReadOnlySpan<byte> CutTemplate(ReadOnlySpan<byte> templateUtf8, out byte[] rented, out int was)
+    {
+        rented = ArrayPool<byte>.Shared.Rent(_maxMessageBytes);
+        try
+        {
+            int length = EventTextCut.Cut(templateUtf8, _maxMessageBytes, EventTextCut.MessageSetting, rented, out long of);
+            was = (int)Math.Min(of, int.MaxValue);
+            return rented.AsSpan(0, length);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            throw;
+        }
+    }
+
+    /// <summary>The staging of an event whose properties and message template are within their limits: see <see cref="StageRaw"/>.</summary>
+    private void StageWithinLimits(
+        LogIngestBatch batch,
+        long tsTicks, byte level,
+        ReadOnlySpan<byte> templateUtf8,
+        ReadOnlySpan<byte> msgpackProps,
+        ulong traceHi, ulong traceLo, ulong spanId,
+        int serviceIdx, string? service)
+    {
         // Intern hands back the pool's OWN instance, so the tier stores the shared string
         // rather than a per-event duplicate — and one dictionary probe does the work of two.
         int     tmplIdx = _pool.Intern(templateUtf8, out string canonicalTmpl, ref batch.Share, serviceIdx); // -1 when empty, or past the request's share or the service's
@@ -938,7 +1011,6 @@ public sealed class IngestionEndpoint
         if (service is not null)             batch.ChargeString(service);
 
         batch.Add(tsTicks, level, tmplIdx, tmpl, exception: default, msgpackProps, traceHi, traceLo, spanId, serviceIdx, service);
-        return true;
     }
 
     /// <summary>The longest property map an event may have (<c>Ingestion.MaxEventPayloadBytes</c>, at most a hot-tier chunk).</summary>
@@ -1062,15 +1134,35 @@ public sealed class IngestionEndpoint
         // template is counted as that service's (#138).
         int     svcIdx   = _pool.InternService(serviceUtf8, out string svcText, ref batch.Share);   // -1 when empty
         string? service  = svcIdx < 0 && svcText.Length != 0 ? svcText : null;   // see StageRaw: kept past saturation
-        int     tmplIdx  = _pool.Intern(templateUtf8, out string canonical, ref batch.Share, svcIdx); // -1 when empty, or past the request's share or the service's
-        string? tmpl     = canonical.Length != 0 ? canonical : null;   // see StageRaw: kept past saturation, never ""
 
-        // Charged as in StageRaw. The event's @x is bytes in the batch's payload array — charged as
-        // that array grows, like the properties — not a tree of strings decoded for it alone.
-        if (tmplIdx < 0 && tmpl is not null) batch.ChargeString(tmpl);
-        if (service is not null)             batch.ChargeString(service);
+        // A message template past its limit is cut to it before it is interned (CutTemplate). An exception
+        // past its own is bytes in the batch, whatever its length, and the engine's door cuts it — and
+        // counts the event if a text of it was cut, which for an exception past its limit only by what
+        // no reader reads none is. So an event with BOTH past their limits goes to the door as it came:
+        // the door cuts the two and counts the event once, by its template. (Its template is made a
+        // string of whole for that; such an event is rare, and the batch is charged for the string.)
+        byte[]? cutTemplate = null;
+        int     templateWas = 0;
+        if (templateUtf8.Length > _maxMessageBytes && exception.Length <= _maxExceptionBytes)
+            templateUtf8 = CutTemplate(templateUtf8, out cutTemplate, out templateWas);
+        try
+        {
+            int     tmplIdx  = _pool.Intern(templateUtf8, out string canonical, ref batch.Share, svcIdx); // -1 when empty, or past the request's share or the service's
+            string? tmpl     = canonical.Length != 0 ? canonical : null;   // see StageRaw: kept past saturation, never ""
 
-        batch.Add(tsTicks, level, tmplIdx, tmpl, exception, msgpackProps, traceHi, traceLo, spanId, svcIdx, service);
+            // Charged as in StageRaw. The event's @x is bytes in the batch's payload array — charged as
+            // that array grows, like the properties — not a tree of strings decoded for it alone.
+            if (tmplIdx < 0 && tmpl is not null) batch.ChargeString(tmpl);
+            if (service is not null)             batch.ChargeString(service);
+
+            batch.Add(tsTicks, level, tmplIdx, tmpl, exception, msgpackProps, traceHi, traceLo, spanId, svcIdx, service);
+            // Noted once the event is staged: the note names its place in the batch.
+            if (cutTemplate is not null) batch.NoteCutMessage(templateWas, service ?? (svcIdx >= 0 ? _pool.Get(svcIdx) : null));
+        }
+        finally
+        {
+            if (cutTemplate is not null) ArrayPool<byte>.Shared.Return(cutTemplate);
+        }
         return true;
     }
 

@@ -1036,7 +1036,8 @@ public sealed partial class StorageEngine
         // its payloads and its entries: the tier allocates its chunks as events arrive, so the
         // bound costs nothing the events themselves do not.
         using var recoveredHot = CreateRecoveryTier(reader.DataBytes);
-        int count = 0, replayed = 0, withoutTemplate = 0;
+        int count = 0, replayed = 0, withoutTemplate = 0, cut = 0;
+        Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
         var undecoded  = new UndecodedExceptions();
         var pastLimits = new PastTheLimits();
         do
@@ -1089,19 +1090,42 @@ public sealed partial class StorageEngine
             };
             // The template's text — the entry's own, or its row, the string force-interned above —
             // attached to the hot tier so the recovery flush persists @mt correctly.
-            string tmpl = record.Template ?? rowTemplate ?? string.Empty;
-            // An event of another day's limits: left out where no page could hold it, counted where it is kept.
-            if (!pastLimits.Take(_largestPageBytes, record.Payload.Length, tmpl, record.Exception.Length, record.Service)) continue;
-            // A service logged outside a full pool comes back by the text its entry carries, kept
-            // beside the event with no pool index — as the unpooled template is, and for the same reason.
-            if (recoveredHot.TryWrite(header, record.Payload, tmpl, record.Exception, record.Service))
-                replayed++;
+            string? tmpl = record.Template ?? rowTemplate ?? string.Empty;
+            // A text past the limits in force is cut to them, as the door cuts one (CutToLimits): this log
+            // may have been written under other limits. One no cut can read stays as it is, for the rule below.
+            ReadOnlySpan<byte> exception = record.Exception;
+            byte[]? rented = null;
+            bool    wasCut = false;
+            if (exception.Length > _maxExceptionBytes || MessageTooLong(tmpl))
+            {
+                // A row's text is one string for every entry that names the row, and so is its cut.
+                var shared = record.Template is null ? cutRows ??= new Dictionary<string, string>(ReferenceEqualityComparer.Instance) : null;
+                CutToLimits(ref header, ref tmpl, ref exception, out rented, out int messageWas, out int exceptionWas, shared);
+                wasCut = (messageWas | exceptionWas) != 0;
+            }
+            try
+            {
+                // An event of another day's limits: left out where no page could hold it, counted where it is kept.
+                if (!pastLimits.Take(_largestPageBytes, record.Payload.Length, tmpl, exception.Length, record.Service)) continue;
+                // A service logged outside a full pool comes back by the text its entry carries, kept
+                // beside the event with no pool index — as the unpooled template is, and for the same reason.
+                if (recoveredHot.TryWrite(header, record.Payload, tmpl, exception, record.Service))
+                {
+                    replayed++;
+                    if (wasCut) cut++;   // counted as it is kept, not as it is cut
+                }
+            }
+            finally
+            {
+                if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
         }
         while (reader.TryReadNext(out record));
         AfterWalReplayReadForTest.Value?.Invoke(walFile);
         reader.Dispose();   // the tier holds its own copy now; the mapping goes before the flush
         undecoded.Report(_logger, walFile);
         pastLimits.Report(_logger, walFile, _largestPageBytes);
+        ReportCut(walFile, cut);
 
         // Counted, not assumed: a v6 log carries the text of every template no row can hold — one
         // outside a saturated pool, one too long for a row — and those events replay with it. Only

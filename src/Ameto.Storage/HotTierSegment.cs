@@ -307,8 +307,9 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// plain string; see <see cref="ExceptionInfo.Validate"/>), copied into the exception arena and
     /// counted as payload; empty for none. Against the payload limit it counts HARD, as the text does:
     /// an event whose exception would take the tier past it is refused unless the tier is empty. One
-    /// longer than <see cref="ExceptionBlockBytes"/> gets a block of its own (the engine's live path
-    /// refuses it before it gets here; a replay does not).
+    /// longer than <see cref="ExceptionBlockBytes"/> gets a block of its own (none comes from the
+    /// engine, which cuts an exception to its limit — a block at the most — on the live path, at a
+    /// replay and at a despill alike).
     /// <paramref name="service"/>: the event's <c>@service</c> when it has no pool index
     /// (<see cref="LogEventHeader.ServiceNamePoolIndex"/> -1: the pool was full) — kept beside the
     /// header the same way; ignored for an event whose service is pooled.

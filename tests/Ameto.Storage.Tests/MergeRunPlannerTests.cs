@@ -486,8 +486,10 @@ public sealed class MergeRunPlannerTests
         Assert.Equal(8 * Mb, StorageEngine.MaxMessageBytes(new IngestionOptions { MaxEventMessageBytes = -1 }));
         Assert.Equal(24 * Mb + 2 * Kb, StorageEngine.LargestPageBytes(most));
 
+        // And none is under 4 KB: the least a cut text and its mark have room in (EventTextCut.MinLimitBytes).
         var least = new IngestionOptions { MaxEventPayloadBytes = 1024, MaxEventMessageBytes = 1024, MaxEventExceptionBytes = 1024 };
-        Assert.Equal(1024, StorageEngine.MaxExceptionBytes(least));
+        Assert.Equal(4 * Kb, StorageEngine.MaxExceptionBytes(least));
+        Assert.Equal(4 * Kb, StorageEngine.MaxMessageBytes(least));
         Assert.Equal(Page, StorageEngine.LargestPageBytes(least));
     }
 
