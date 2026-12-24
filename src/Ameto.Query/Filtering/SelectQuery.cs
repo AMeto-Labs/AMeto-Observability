@@ -28,6 +28,12 @@ public sealed class SelectColumn
     /// <summary>Column name on the wire: the source spelling, or whatever <c>as</c> renamed it to.</summary>
     public required string Alias { get; init; }
 
+    /// <summary>
+    /// For <see cref="SelectColumnKind.Xml"/>: read a node as a <see cref="FoundInXml"/>, which says where in the document
+    /// it stood. For a caller that judges a value by its place, as <c>//Card</c> does not name one.
+    /// </summary>
+    internal bool WithPlace { get; init; }
+
     /// <summary>Whether the two read the same value, whatever each is called.</summary>
     internal bool ReadsSameAs(SelectColumn other) =>
         Kind == other.Kind

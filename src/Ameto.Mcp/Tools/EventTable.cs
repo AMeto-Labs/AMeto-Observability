@@ -20,7 +20,7 @@ namespace Ameto.Mcp.Tools;
 internal static class EventTable
 {
     private const int MaxColumns   = 14;
-    private const int MaxCell      = 80;
+    internal const int MaxCell     = 80;
     private const int MaxPadding   = 40;
     private const string ExceptionColumn = "@x";
 
@@ -266,7 +266,8 @@ internal static class EventTable
     /// <summary>A value as one table cell: on one line, and no longer than a cell may be.</summary>
     public static string Cell(string value) => OneLine(value, MaxCell);
 
-    private static string OneLine(string value, int max)
+    /// <summary>A value on one line of an answer: a break in it is shown as a sign, so that no value can write a line of its own.</summary>
+    internal static string OneLine(string value, int max)
     {
         bool clean = value.Length <= max;
         for (int i = 0; clean && i < value.Length; i++) clean = value[i] is not ('\n' or '\r' or '\t');

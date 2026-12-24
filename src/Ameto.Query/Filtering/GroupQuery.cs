@@ -77,6 +77,12 @@ public sealed class GroupQuery
 
     public int Limit { get; init; } = AggregationQuery.DefaultLimit;
 
+    /// <summary>See <see cref="AggregationQuery.Admits"/>: the same question, asked by a column of this table.</summary>
+    public Func<GroupValue, object, bool>? Admits { get; init; }
+
+    /// <summary>See <see cref="AggregationQuery.TiesByKey"/>.</summary>
+    public bool TiesByKey { get; init; } = true;
+
     /// <summary>Whether a column takes its value from one event, so that a row reads as something that happened.</summary>
     internal bool PicksEvents
     {

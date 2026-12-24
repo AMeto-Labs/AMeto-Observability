@@ -256,13 +256,13 @@ describe('AI / MCP — a stored value next to what an answer carries', () => {
 });
 
 describe('AI / MCP — signals', () => {
-  /** The server's built-in tools, in its order: five for logs, four for traces. */
+  /** The server's built-in tools, in its order: six for logs, four for traces. */
   const tool = (name: string, signal: 'logs' | 'traces', takesFreeFilter = false): McpBuiltInTool => ({
     name, title: name, description: '', takesFreeFilter, signal, defaultOn: signal === 'logs', available: true, enabled: true,
   });
   const SERVER = [
     tool('logs_overview', 'logs'), tool('logs_search', 'logs', true), tool('logs_aggregate', 'logs', true),
-    tool('logs_context', 'logs'), tool('logs_fields', 'logs'),
+    tool('logs_query', 'logs', true), tool('logs_context', 'logs'), tool('logs_fields', 'logs'),
     tool('traces_overview', 'traces'), tool('traces_search', 'traces', true), tool('traces_get', 'traces'), tool('traces_fields', 'traces'),
   ];
 
@@ -297,7 +297,7 @@ describe('AI / MCP — signals', () => {
   it('lists the tools by signal, those of a later update in their places', () => {
     const entries = toolEntries(SERVER);
     expect(entries.map(e => e.name)).toEqual([
-      'logs_overview', 'logs_search', 'logs_aggregate', 'logs_context', 'logs_fields',
+      'logs_overview', 'logs_search', 'logs_aggregate', 'logs_query', 'logs_context', 'logs_fields',
       'traces_overview', 'traces_search', 'traces_get', 'traces_aggregate', 'traces_fields',
       'metrics_catalog', 'metrics_query',
     ]);
@@ -308,11 +308,11 @@ describe('AI / MCP — signals', () => {
     const later = toolEntries([...SERVER, own]);
     expect(later.filter(e => e.name === 'traces_aggregate')).toEqual([expect.objectContaining({ title: 'The server\'s own', tool: own })]);
     // Grouped by signal whatever order the server lists them in.
-    expect(toolEntries([SERVER[5], SERVER[0]]).map(e => e.name).slice(0, 2)).toEqual(['logs_overview', 'traces_overview']);
+    expect(toolEntries([SERVER[6], SERVER[0]]).map(e => e.name).slice(0, 2)).toEqual(['logs_overview', 'traces_overview']);
   });
 
   it('names the tools a profile\'s Free-form filters switch withdraws, a later update\'s included', () => {
-    expect(freeFilterTools(SERVER)).toEqual(['logs_search', 'logs_aggregate', 'traces_search', 'traces_aggregate', 'metrics_query']);
+    expect(freeFilterTools(SERVER)).toEqual(['logs_search', 'logs_aggregate', 'logs_query', 'traces_search', 'traces_aggregate', 'metrics_query']);
   });
 });
 

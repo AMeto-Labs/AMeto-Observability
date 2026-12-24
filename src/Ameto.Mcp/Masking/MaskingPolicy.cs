@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Query.Filtering;
 using MessagePack;
 
@@ -34,7 +35,24 @@ public sealed class MaskStats
 
     private Dictionary<string, int>? _rules, _strict, _detectors, _ruleHits;
 
+    /// <summary>The count of an answer.</summary>
+    public MaskStats() => Search = new DocumentSearch();
+
+    /// <summary>The count of one event of an answer: the search through documents is the answer's, and bounded for all its events together.</summary>
+    public MaskStats(MaskStats answer) => Search = answer.Search;
+
+    /// <summary>What the search through the documents of the answer has taken so far.</summary>
+    internal DocumentSearch Search { get; }
+
     public int Total { get; private set; }
+
+    /// <summary>
+    /// Numbers stored as texts, which a sum, a minimum, a maximum or an average was not made of. None of them was hidden:
+    /// they are in no other count here.
+    /// </summary>
+    public int NumbersInText { get; private set; }
+
+    internal void AddNumberInText() => NumbersInText++;
 
     /// <summary>Values hidden by a field rule, by the path of the field they were in.</summary>
     public IReadOnlyDictionary<string, int> ByRule => _rules ?? None;
@@ -149,7 +167,7 @@ public sealed class MaskedEvent
 /// still useful: the same customer is the same token in every answer, and the AI can count,
 /// group and search by it (see <see cref="TokenVault"/>).</para>
 /// </summary>
-public sealed class MaskingPolicy
+public sealed partial class MaskingPolicy
 {
     /// <summary>
     /// What the rules do to a value. Ordered so that of two matching rules the greater decides:
@@ -174,12 +192,18 @@ public sealed class MaskingPolicy
         Remove    = 5,
     }
 
-    private sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision);
+    internal sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision);
 
     /// <summary>Nesting past this is hidden whole rather than walked.</summary>
     private const int MaxDepth = 24;
 
     private readonly Rule[]        _rules;
+
+    /// <summary>Whether any rule hides a value: without one there is nothing to look for inside a document.</summary>
+    private readonly bool          _hides;
+
+    /// <summary>The rules with a star in their pattern, which is held against every character of a path.</summary>
+    private readonly int           _starred;
 
     /// <summary>
     /// The rules on a span's name (<see cref="McpMaskRule.SpanName"/>), apart from every other:
@@ -221,6 +245,8 @@ public sealed class MaskingPolicy
         // a rule on it for logs hides that property, whether an earlier build wrote it or this one did.
         bool spans = signal == McpSignals.Traces;
         _rules     = [.. mine.Where(r => !spans || !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
+        _hides     = Array.Exists(_rules, static r => r.Decision > Decision.Keep);
+        _starred   = _rules.Count(static r => r.Pattern.Contains('*'));
         _nameRules = spans
             ? [.. mine.Where(static r => McpMaskRule.IsSpanName(r.Field)).Select(ToRule)]
             : [];
@@ -734,7 +760,7 @@ public sealed class MaskingPolicy
                 // service, gave the last four digits of the cards of all the others.
                 return field.LooseSomewhere && DetectorsFindIn(value) ? TokenOfText(value, isNumber: false) : LastFour(value);
         }
-        return field.KeptEverywhere ? value : MaskText(value, stats);
+        return field.KeptEverywhere ? value : MaskText(MayHide(value) ? WithoutHidden(value, PlaceOf(path, services, stats.Search), stats) : value, stats);
     }
 
     /// <summary>Whether the detectors would hide anything of the text. A text they cannot get through counts: it is not known to be clean.</summary>
@@ -790,14 +816,17 @@ public sealed class MaskingPolicy
     /// measurement, and comes back with its spelling gone. And not a number a search would hide
     /// — a card number, an IIN. Hiding the RESULT is not enough for those: the sum of two IINs
     /// is no IIN, and three sums of pairs are three equations in three unknowns. A value that
-    /// is left out is counted in <paramref name="leftOut"/>, by the detector that knows it.</para>
+    /// is left out is counted in <paramref name="leftOut"/>, by the detector that knows it, or as
+    /// a number in a text.</para>
     /// </summary>
     public bool AdmitsToAggregate(object value, MaskStats? leftOut)
     {
         long whole;
         switch (value)
         {
-            case string:  return false;
+            case string text:
+                if (leftOut is not null && IndexValueForms.TryReadDouble(text, out _)) leftOut.AddNumberInText();
+                return false;
             case long l:  whole = l; break;
             case int i:   whole = i; break;
             case ulong u when u <= long.MaxValue: whole = (long)u; break;
@@ -1076,12 +1105,13 @@ public sealed class MaskingPolicy
     /// <summary>
     /// A string no rule hides. Under a <c>keep</c> on its own path: as stored. Named by no rule
     /// in Strict mode: hidden. Otherwise — Standard mode, or let through by a <c>keep</c> above
-    /// it — looked through by the detectors.
+    /// it — looked through: a document in it by the rules, value by value, and the text by the detectors.
     /// </summary>
     private string Loose(string s, string path, Decision decision, in Ctx c)
     {
         if (decision == Decision.Keep) return s;
-        if (decision == Decision.Open || Mode != McpMaskingMode.Strict) return MaskText(s, c.Stats);
+        if (decision == Decision.Open || Mode != McpMaskingMode.Strict)
+            return MaskText(MayHide(s) ? WithoutHidden(s, Place.InEvent(this, path, c.Service, c.Stats.Search), c.Stats) : s, c.Stats);
         c.Stats.Add(MaskReason.Strict, path);
         return TokenOfText(s, isNumber: false);
     }

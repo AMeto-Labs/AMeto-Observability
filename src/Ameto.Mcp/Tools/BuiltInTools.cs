@@ -29,6 +29,7 @@ public static class BuiltInTools
     public const string Overview  = "logs_overview";
     public const string Search    = "logs_search";
     public const string Aggregate = "logs_aggregate";
+    public const string Query     = "logs_query";
     public const string Context   = "logs_context";
     public const string Fields    = "logs_fields";
 
@@ -82,6 +83,22 @@ public static class BuiltInTools
             Schema($$"""
                 { "type": "object", "required": ["query"], "properties": {
                     "query": { "type": "string", "description": "The select query." },
+                    {{TimeProperties}}
+                } }
+                """))
+            { Signal = McpSignals.Logs, DefaultOn = true, TakesFreeFilter = true },
+
+        new(Query, "Query log events as a table",
+            "Answers with a table of what you select, in two forms. Fields of events: select @t, @service, StatusCode, fromJson(Body).order.id as orderId " +
+            "from events where @l = 'Error' order by StatusCode desc limit 20. " +
+            "Or one row per group, with values picked from its events: select @tr, first(RequestBody where has(RequestUrl)) as request, max(Elapsed) as ms, count(*) " +
+            "from events where @tr in (select @tr where ['1'].ServiceId = 9) group by @tr — every event of the traces that have such an event, a row for each trace. " +
+            "Picks: first(P), last(P) by time, list(P), beside count, sum, min, max and avg; each may say of which events: count(where @l = 'Error'). " +
+            "Use it for one value out of a JSON or XML body, for several values of one trace side by side, and for events found by other events; " +
+            "to read events as they are, logs_search is shorter.",
+            Schema($$"""
+                { "type": "object", "required": ["query"], "properties": {
+                    "query": { "type": "string", "description": "select <fields or picks> from events [where <filter>] [group by <fields>] [order by <column> [desc]] [limit <n>]. Name the fields: select * is not available." },
                     {{TimeProperties}}
                 } }
                 """))
@@ -171,11 +188,13 @@ public static class BuiltInTools
         """
         Ameto log tools. Events are structured: a message template (@mt) with {placeholders}, a level (@l: Verbose, Debug, Information, Warning, Error, Fatal), a service (@service), a timestamp (@t) and properties. Messages are not rendered: read the template next to the property columns.
 
-        Workflow: logs_overview for the shape of a time window, logs_search to read events, logs_aggregate to count and group, logs_context for one event in full and what happened around it, logs_fields for the properties a service logs.
+        Workflow: logs_overview for the shape of a time window, logs_search to read events, logs_aggregate to count and group, logs_query for a table of chosen fields, of values inside JSON and XML bodies and of one row per trace, logs_context for one event in full and what happened around it, logs_fields for the properties a service logs.
 
         Time: 'from' and 'to' take ISO-8601 or relative values (-15m, -2h, -1d, now). The default window is the last hour. All times are UTC.
 
-        Filters use Seq syntax: @l = 'Error', StatusCode >= 500, @service in ['a', 'b'], has(UserId), @mt like '%timeout%', ci_contains(@x.message, 'refused'), Request.Path = '/pay', combined with and / or / not and parentheses. Plain words are looked for in the message template and in the exception, not in property values: to search a property, name it.
+        Filters use Seq syntax: @l = 'Error', StatusCode >= 500, @service in ['a', 'b'], has(UserId), @mt like '%timeout%', ci_contains(@x.message, 'refused'), Request.Path = '/pay', combined with and / or / not and parentheses. Plain words are looked for in the message template and in the exception, not in property values: to search a property, name it. A property whose name is not a plain word is named in brackets: ['1'].ServiceId = 9.
+
+        Documents: a property that holds JSON or XML as text can be asked about inside: fromJson(Body).order.id = 5, fromXml(Body, '/Reply/Code') = 'E42'.
 
         Hidden values: some values are replaced by tokens such as h:91c0e2aa5d17. One value has the same token wherever it is hidden the same way, so tokens can be compared, counted and grouped. To find other events with that value, filter with the token itself: UserId = 'h:91c0e2aa5d17'. A token may only stand as the value in =, != or in, and only with a property that hides the value wherever it is read: one logs_fields marks "= only", or — for a card number, an IIN or an email address a detector hid — the unmarked property it was found in. With a field that shows its values (a built-in field such as @service, a property kept as stored) it would find the value in the open, and is refused. A hidden property can only be tested with =, !=, in or has(). Do not try to work out the value behind a token.
 
@@ -195,12 +214,19 @@ public static class BuiltInTools
                        not (Items[%].Sku = 'A-1')   Items[%].Sku not in ['A-1']   Items[%].Sku not like 'A-%'   (no item: these match with no items too)
                        each condition finds its own item: Items[%].Sku = 'A-1' and Items[%].Qty > 1 can match on two different items
           logic        and  or  not  ( )
+          names        ['1'].ServiceId   @Properties['1'].ServiceId   Request['content-type']   (brackets for a name that is not a plain word)
+          documents    fromJson(Body).order.id = 5   fromJson(Body).items[0].sku in ['A-1']   has(fromJson(Body).error)   (JSON kept as text)
+                       fromXml(Body, '/Reply/Code') = 'E42'   fromXml(Body, '//*[local-name()=''Code'']') = 'E42'   (XML; a plain way down, or a name anywhere)
           built-in     @t  @l  @mt  @service  @tr  @sp  @x.type  @x.message  @x.stack
           functions    has() isDefined() startsWith() contains() endsWith() and their ci_ forms, length(), regexMatch(); no others here
           free text    plain words are looked for in the message template and the exception, not in property values; every word must appear
           hidden       a property marked "= only" takes =, !=, in and has(); so does "= only, no token", shown as stored in some services, but not with a token
           tokens       a token (h:…) stands only as the value in =, != or in: with a property marked "= only", or for a card number, IIN or email the unmarked one it was in
           aggregation  select count(*) where @l = 'Error' group by @service limit 20   (logs_aggregate)
+          table        select @t, UserId, fromJson(Body).order.id as orderId from events where @l = 'Error' order by @t limit 20   (logs_query)
+          per group    select @tr, first(Body where has(Url)) as request, list(@service), max(Elapsed) from events group by @tr   (logs_query)
+          subquery     @tr in (select @tr where ['1'].ServiceId = 9)   (only in logs_query: every event of the traces that have one like this)
+          missing      UserId = null   UserId != null   (in logs_query also: UserId is null, UserId is not null)
           strings are in single quotes; a quote inside one is doubled: 'can''t'
         """;
 

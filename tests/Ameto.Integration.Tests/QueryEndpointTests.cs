@@ -257,13 +257,35 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
         string filter = Uri.EscapeDataString(Subquery);
         Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/api/events/validate?filter=" + filter)).StatusCode);
 
-        foreach (string address in new[] { "/api/events/validate?live=true&filter=" + filter, "/api/events/live?filter=" + filter,
-                                           "/api/events/aggregate?filter=" + Uri.EscapeDataString("select count(*) where ") + filter })
-        {
-            var refused = await _client.GetAsync(address);
-            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
-            Assert.Contains("needs a query of its own", (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
-        }
+        foreach (string address in new[] { "/api/events/validate?live=true&filter=" + filter, "/api/events/live?filter=" + filter })
+            Assert.Contains("needs a query of its own", await RefusalAsync(address));
+    }
+
+    /// <summary>The search box sends a table there, and one with a subquery is refused with the place that answers it.</summary>
+    [Fact]
+    public async Task What_the_aggregation_address_does_not_answer_it_sends_to_the_query_page()
+    {
+        foreach (string query in new[]
+                 {
+                     "select count(*) where " + Subquery,
+                     "select @tr, first(Body where has(Url)) as request, first(fromXml(Body, '/Reply/ErrorCode')) as code from events where "
+                         + Subquery + " group by @tr limit 100",
+                     "select first(Body) from events group by @tr",
+                     "select @t, @mt from events",
+                 })
+            foreach (string address in new[] { "/api/events/aggregate?filter=", "/api/events/validate?filter=" })
+            {
+                if (address.Contains("validate") && query.StartsWith("select count", StringComparison.Ordinal)) continue;
+                string refusal = await RefusalAsync(address + Uri.EscapeDataString(query));
+                Assert.Contains("The Query page answers it (GET /api/query).", refusal);
+            }
+    }
+
+    private async Task<string> RefusalAsync(string address)
+    {
+        var refused = await _client.GetAsync(address);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        return (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString()!;
     }
 
     [Fact]
