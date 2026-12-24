@@ -302,6 +302,7 @@ public static class StorageServiceExtensions
         services.AddSingleton<RetentionStore>();
         services.AddSingleton<StorageLimitStore>();
         services.AddSingleton<ServiceTermsStore>();
+        services.AddSingleton<LogDeletionStore>();
         // The server's engine: its despill waits (bounded) for the indexing layer to wire the index
         // sink, which happens only once the hosted services start — see StorageEngine._indexSinkWait.
         services.AddSingleton(static sp => new StorageEngine(
@@ -312,6 +313,9 @@ public static class StorageServiceExtensions
             indexSinkWait: ServerIndexSinkWait)
         {
             ServiceTermsStore = sp.GetRequiredService<ServiceTermsStore>(),
+            DeletionStore     = sp.GetRequiredService<LogDeletionStore>(),
+            // The query layer's, when there is one: it reads the filter of a deletion a stopped server left unfinished.
+            VeilCompiler      = sp.GetService<IEventVeilCompiler>(),
         });
         services.AddSingleton<ISegmentProvider>(sp => sp.GetRequiredService<StorageEngine>());
         services.AddSingleton<ISegmentManager>(sp => sp.GetRequiredService<StorageEngine>());
@@ -319,6 +323,7 @@ public static class StorageServiceExtensions
         services.AddSingleton(sp => sp.GetRequiredService<StorageEngine>().TemplatePool);
         services.AddHostedService<RetentionBackgroundService>();
         services.AddHostedService<StorageLimitBackgroundService>();
+        services.AddHostedService<LogDeletionBackgroundService>();
         services.AddHostedService<CountsSummaryBackfillService>();
         // Shared so the 30 s attribution line and /api/diagnostics measure the same interval
         // — a CPU percentage only exists between two reads of the process total.

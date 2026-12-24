@@ -518,6 +518,7 @@ public static class EndpointMapper
             var cacheKey = new CountsCacheKey(minB, maxB, bucketSeconds, svcFilter);
             if (cache.TryGet(cacheKey, out var cached))
                 return Results.Json(cached, EventCountsJsonContext.Default.EventCountsResponse);
+            int counting = cache.Generation;   // an answer counted across a clearing of the cache is not kept
 
             // AND AFTER THE READ, before anything is cached: a store that closed during it either
             // threw (its snapshot refuses once the teardown has collected its tiers) or answered
@@ -596,7 +597,7 @@ public static class EndpointMapper
                 Levels        = levelsOut,
             };
 
-            cache.Set(cacheKey, response);
+            cache.Set(cacheKey, response, counting);
             return Results.Json(response, EventCountsJsonContext.Default.EventCountsResponse);
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
 

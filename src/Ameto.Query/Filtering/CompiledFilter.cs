@@ -54,6 +54,7 @@ public sealed class CompiledFilter : IPreparedFilter
         MinTimestampTicks = min;
         MaxTimestampTicks = max;
         ComparesTheTimeToALiteral = HasTimeCompare(root);
+        ReadsTheClock             = HasNowCompare(root);
     }
 
     /// <summary>
@@ -74,6 +75,7 @@ public sealed class CompiledFilter : IPreparedFilter
         MinTimestampTicks = source.MinTimestampTicks;
         MaxTimestampTicks = source.MaxTimestampTicks;
         ComparesTheTimeToALiteral = source.ComparesTheTimeToALiteral;
+        ReadsTheClock             = source.ReadsTheClock;
     }
 
     public static CompiledFilter Compile(string? expression) =>
@@ -191,6 +193,21 @@ public sealed class CompiledFilter : IPreparedFilter
         OrNode o        => HasTimeCompare(o.Left) || HasTimeCompare(o.Right),
         NotNode n       => HasTimeCompare(n.Operand),
         _               => false,
+    };
+
+    /// <summary>
+    /// True when the filter asks what time it is (<c>now()</c>), anywhere in it: the same event
+    /// then matches at one moment and not at another.
+    /// </summary>
+    public bool ReadsTheClock { get; }
+
+    private static bool HasNowCompare(FilterNode node) => node switch
+    {
+        NowCompareNode => true,
+        AndNode a      => HasNowCompare(a.Left) || HasNowCompare(a.Right),
+        OrNode o       => HasNowCompare(o.Left) || HasNowCompare(o.Right),
+        NotNode n      => HasNowCompare(n.Operand),
+        _              => false,
     };
 
     /// <summary>

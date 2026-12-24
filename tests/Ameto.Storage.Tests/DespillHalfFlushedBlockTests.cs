@@ -33,6 +33,34 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     }
 
     /// <summary>
+    /// A deletion's preview counts files, after what the server holds in memory is written to them.
+    /// What waits in a block is in no file yet, and a flush does not put it there: the preview is
+    /// told so at once — it neither counts without those events nor waits out its minute.
+    /// </summary>
+    [Fact]
+    public async Task LogDeletion_preview_is_told_at_once_that_a_block_waits_to_be_despilled()
+    {
+        var opts = Options();
+        var (spill, _) = await HalfDespilledBlockAsync(opts);
+
+        var hold = new TaskCompletionSource();
+        StorageEngine.HoldDespillForTest.Value = hold.Task;
+        await using var run2 = Engine(opts);
+        StorageEngine.HoldDespillForTest.Value = null;
+        await run2.CatalogLoaded;
+        Assert.Equal(1, run2.SpillFilesPending);
+        run2.PreviewDrainWait = HangGuard;
+
+        var asked = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(await run2.DrainToFilesAsync());
+        Assert.True(asked.Elapsed < HangGuard / 2, "the answer waited for the block");
+
+        hold.SetResult();
+        WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+        Assert.True(await run2.DrainToFilesAsync());
+    }
+
+    /// <summary>
     /// The earlier run's level is not merged before the block's despill (round-6 review R5-M2): the merge
     /// planner owns every level of a queued block, those an earlier run published included. It used to
     /// leave them to merges, which a stop before the despill turned into events stored twice (the next

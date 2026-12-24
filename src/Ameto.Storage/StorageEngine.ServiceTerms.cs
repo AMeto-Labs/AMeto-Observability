@@ -126,7 +126,8 @@ public sealed partial class StorageEngine
     }
 
     /// <inheritdoc/>
-    public EventVeil?[]? VeilsOf(IReadOnlyList<SegmentInfo> segments) => ServiceTermVeilsOf(segments, _veilNow());
+    public EventVeil?[]? VeilsOf(IReadOnlyList<SegmentInfo> segments) =>
+        WithDeletionVeils(segments, ServiceTermVeilsOf(segments, _veilNow()));
 
     /// <summary>
     /// The rows of each of <paramref name="segments"/> that are past their term and still in its
@@ -382,6 +383,9 @@ public sealed partial class StorageEngine
                 return ServiceTermRewrite.NotDue;
             }
             if (!MayBeRewritten(seg)) return ServiceTermRewrite.Later;
+            // A deletion by a filter holds it, or its preview: that writes it again first, and the
+            // file it leaves is this pass's to judge like any other.
+            if (IsHeld(seg)) return ServiceTermRewrite.Later;
             _beforeServiceTermRewrite?.Invoke(seg);
 
             SegmentReader reader;

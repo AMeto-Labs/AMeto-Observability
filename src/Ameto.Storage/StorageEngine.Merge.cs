@@ -364,6 +364,9 @@ public sealed partial class StorageEngine
         foreach (var s in catalog)
         {
             if (_mergeSkip.Contains(SegmentKey.Of(s)) || _mergePassDeferred.Contains(SegmentKey.Of(s))) continue;
+            // Not a file a deletion by a filter holds, or its preview: merged, its rows would be in a
+            // file nothing holds, shown again and never removed (see StorageEngine.Deletions).
+            if (IsHeld(s)) continue;
             // Not a level a flush still owns (round-5 H-C, L-19): of a frozen tier's block, swapped or
             // despilled, with or without its retry, or a queued spill's — save the levels an earlier run
             // published, which no despill writes. Such an entry is not the block's publication — the
@@ -975,6 +978,11 @@ public sealed partial class StorageEngine
         public bool NothingDropped;
         /// <summary>It stopped at a source that is damaged: nothing was published, and its sources are as they were.</summary>
         public bool SourcesDamaged;
+        /// <summary>
+        /// It would have left out another number of rows than its drop was told to expect: nothing was
+        /// published, and its sources are as they were. The two numbers, in words.
+        /// </summary>
+        public string? Refused;
     }
 
     /// <summary>
@@ -1103,6 +1111,16 @@ public sealed partial class StorageEngine
             foreach (var r in readers) r.Dispose();
             try { File.Delete(manifestPath); } catch { /* recovery drops it anyway */ }
             throw;
+        }
+        catch (RewriteRefusedException ex)
+        {
+            // Not damage and not the moment: the source reads, and holds another number of rows to
+            // leave out than was counted. Nothing reached segPath; the caller says what becomes of it.
+            ReleaseHeavyPermit();
+            foreach (var r in readers) r.Dispose();
+            if (result is not null) result.Refused = ex.Message;
+            try { File.Delete(manifestPath); } catch { /* recovery drops it anyway */ }
+            return false;
         }
         catch (Exception ex)
         {
@@ -1520,6 +1538,11 @@ public sealed partial class StorageEngine
                 throw new InvalidDataException(drop is null
                     ? $"merge wrote {info.EventCount} events but its sources hold {expectEvents}"
                     : $"rewrite wrote {info.EventCount} events and left out {leftOut} but its source holds {expectEvents}");
+            // A drop that was told how many rows it would leave out leaves out that many, or nothing
+            // is published: the number came from another reading of the file, and the two not agreeing
+            // means one of them is wrong about which events these are.
+            if (drop is { Expected: long counted } && leftOut != counted)
+                throw new RewriteRefusedException($"it holds {leftOut} event(s) to leave out, and {counted} were counted");
             if (drop is not null && (info.EventCount == 0 || leftOut == 0))
             {
                 File.Delete(tmpPath);

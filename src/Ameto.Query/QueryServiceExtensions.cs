@@ -11,6 +11,8 @@ public static class QueryServiceExtensions
     public static IServiceCollection AddAmetoQuery(this IServiceCollection services)
     {
         services.AddSingleton<IQueryExecutor, QueryExecutor>();
+        // The storage layer's way to the veil of a deletion by a filter (see StorageEngine.Deletions).
+        services.AddSingleton<IEventVeilCompiler, FilterVeilCompiler>();
         return services;
     }
 }

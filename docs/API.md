@@ -810,6 +810,112 @@ Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is 
 { "error": "minFreeBytes must be less than the size of the disk, 549755813888 bytes", "field": "minFreeBytes" }
 ```
 
+### Deleting events by a filter: `/api/events/deletions`
+
+Removes the log events a filter matches in a time range. It takes two calls: a preview that counts what would go, and a confirmation that repeats the count. A deletion is of what its preview showed — the confirmation carries no filter of its own. Deleted events cannot be restored.
+
+**Auth:** JWT Bearer, role `admin`, for all three endpoints.
+
+#### `POST /api/events/deletions/preview`
+
+**Body:** the filter, and the range as its two ends or as everything stored.
+```json
+{ "filter": "@service = 'gateway' and @l = 'Debug'", "from": "2026-12-11T00:00:00+00:00", "to": "2026-12-13T14:29:00+00:00" }
+```
+```json
+{ "filter": "@service = 'gateway' and @l = 'Debug'", "allStored": true }
+```
+
+- `filter` is a filter of `GET /api/events`, at most 8000 characters, with these left out: a statement (`select …`), a subquery, and any comparison of the time (`@t`, `now()`) — the range says when. A filter that says nothing — none, a blank, punctuation alone, a lone `*` — is refused: it would match every event of the range.
+- Both ends of the range are included. An end later than now is taken as now: an event that has not arrived yet is not deleted ahead of time.
+
+**Response `200 OK`:**
+```json
+{
+  "preview": 12,
+  "filter": "@service = 'gateway' and @l = 'Debug'",
+  "from": "2026-12-11T00:00:00+00:00",
+  "to": "2026-12-13T14:29:00+00:00",
+  "allStored": false,
+  "events": 1482906,
+  "services": 1,
+  "firstEvent": "2026-12-11T00:00:00.1040000+00:00",
+  "lastEvent": "2026-12-13T14:28:59.9120000+00:00",
+  "files": 31,
+  "bytes": 2576980377,
+  "seconds": 322,
+  "chartFrom": "2026-12-11T00:00:00+00:00",
+  "bucketSeconds": 3749.0,
+  "counts": [ 24110, 25873, 0 ],
+  "samples": [ { "@t": "2026-12-13T14:28:59.9120000+00:00", "@mt": "GET /healthz responded {StatusCode}", "@l": "Debug", "id": "…", "@service": "gateway", "props": { "StatusCode": 200 } } ]
+}
+```
+
+- `events` is how many events match and are shown to a reader now — the number the confirmation repeats. `services` is how many services they are of, `firstEvent` and `lastEvent` their oldest and newest (`null` with none).
+- `files` is the segment files that hold a match, `bytes` their size as stored, and `seconds` a rough time to write them again.
+- `counts` is 60 bars of `bucketSeconds` each from `chartFrom`, over what is stored of the range. `samples` is the four newest matches, as `GET /api/events` returns events.
+- What the server still holds in memory is written to segment files first, and the preview waits for it up to a minute: the count is of everything the server had taken when the preview was asked for. A server that cannot get those events into files in that time — one that is behind with its writing — answers `503` and counts nothing.
+- The server keeps the last preview only, for 15 minutes, and keeps its files out of merges meanwhile. One preview is counted at a time.
+
+**Response `400 Bad Request`:** `{ "error": "…", "field": "filter" }` for a filter that does not parse or is not one a deletion takes, `"field": "range"` for a range that is not its two ends or everything stored. A member the body does not have is refused as well.
+
+**Response `409 Conflict`:** another deletion is still running, or another preview is being counted.
+
+**Response `503 Service Unavailable`:** the server is still reading its log files after a start; it is busy writing the events it holds in memory to files; a merge kept the files for five minutes; it could not read its record of deletions from the database; or it is at its limit of searches (`Retry-After: 5`) — a preview reads as a search does. Try again. **`504 Gateway Timeout`:** the count took longer than ten minutes; narrow the range or the filter.
+
+#### `POST /api/events/deletions`
+
+Confirms the last preview.
+
+**Body:** the preview's number and the count it gave.
+```json
+{ "preview": 12, "events": 1482906 }
+```
+
+From the answer on, the events are in no answer: search, the chart, groups, aggregations, alerts and the MCP tools leave them out. The disk space returns as the files are written again without them, one at a time between merges; `GET /api/events/deletions` says how far that is. A restart goes on from where it stopped, with the events hidden from its first read; a file the server could not open at that start is waited for, not taken for gone.
+
+**Response `200 OK`:** the deletion, as one row of `GET /api/events/deletions`.
+
+**Response `400 Bad Request`:** `events` is not the preview's count (`"field": "events"`), or the preview matched nothing.
+
+**Response `409 Conflict`:** the preview named is not the last one or is older than 15 minutes; a file it counted has since been removed whole (its term, the storage limit); or another deletion is still running. Nothing is deleted: preview again.
+
+What a deletion does not reach:
+
+- An event that arrived after the preview, whatever it matches.
+- A file that cannot be written again — damaged, too large for the server's merge memory, one whose matches no longer add up to what the preview counted, or one the server could not take for 24 hours on end. Its matching events stay hidden and go when the whole file is past its term; the deletion ends as `incomplete`, and the server log names the file.
+- The copies of the events on replication peers, and the files an older release wrote that are kept until their term.
+
+#### `GET /api/events/deletions`
+
+The deletions made, newest first, at most 100.
+
+**Response `200 OK`:**
+```json
+{
+  "deletions": [
+    {
+      "id": 7,
+      "at": "2026-12-13T14:31:00+00:00",
+      "user": "admin",
+      "filter": "@service = 'gateway' and @l = 'Debug'",
+      "from": "2026-12-11T00:00:00+00:00",
+      "to": "2026-12-13T14:29:00+00:00",
+      "allStored": false,
+      "events": 1482906,
+      "filesTotal": 31,
+      "filesDone": 19,
+      "filesLeft": 0,
+      "state": "running",
+      "finishedAt": null
+    }
+  ]
+}
+```
+
+- `state` is `running` while files are being written again, `done` when every file is, `incomplete` when it has written every file it could and `filesLeft` could not be (they stay hidden), and `stopped` for one a restart could not go on with because its filter no longer reads — the events it had not removed are shown again and stay.
+- `from` of a deletion of everything stored is the first moment there is, `0001-01-01T00:00:00+00:00`, with `allStored: true`.
+
 ---
 
 ## Queries

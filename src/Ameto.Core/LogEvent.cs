@@ -99,6 +99,7 @@ public class LogEvent
     // Written by the initialisers and by Refill alone.
     private EventId        _id;
     private DateTimeOffset _timestamp;
+    private LogLevel       _level;
     private string         _messageTemplate = string.Empty;
     private ulong          _traceIdHi;
     private ulong          _traceIdLo;
@@ -107,7 +108,7 @@ public class LogEvent
 
     public required EventId Id                           { get => _id;              init => _id              = value; }
     public required DateTimeOffset Timestamp             { get => _timestamp;       init => _timestamp       = value; }
-    public required LogLevel Level                       { get; init; }
+    public required LogLevel Level                       { get => _level;           init => _level           = value; }
     public required string MessageTemplate               { get => _messageTemplate; init => _messageTemplate = value; }
 
     /// <summary>
@@ -127,6 +128,20 @@ public class LogEvent
         _serviceName     = serviceName;
         _rawProperties   = rawProperties;
         _properties      = null;   // the last row's, if anything decoded them
+    }
+
+    /// <summary>
+    /// As above, for a row whose level and exception change from one row to the next as well: a stored event that is read
+    /// to be asked one question, and is not handed on.
+    /// </summary>
+    protected void Refill(
+        EventId id, DateTimeOffset timestamp, LogLevel level, string messageTemplate, ulong traceIdHi, ulong traceIdLo, ulong spanId,
+        string? serviceName, ReadOnlyMemory<byte> rawProperties, ReadOnlyMemory<byte> rawException)
+    {
+        Refill(id, timestamp, messageTemplate, traceIdHi, traceIdLo, spanId, serviceName, rawProperties);
+        _level        = level;
+        _rawException = rawException;
+        _exception    = null;   // the last row's, if anything read it
     }
 
     private ExceptionInfo? _exception;

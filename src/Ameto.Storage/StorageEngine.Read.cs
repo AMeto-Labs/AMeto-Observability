@@ -158,10 +158,11 @@ public sealed partial class StorageEngine
             var segInfos = GetSegments(fromUtc, toUtc);
             if (segInfos.Count > 0)
             {
-                // A segment that holds events past their service's term (the pass that removes them
-                // has not written the file again yet) is counted row by row, behind its veil: its
-                // catalog count and its summary both count what is no longer to be shown.
-                var veils = ServiceTermVeilsOf(segInfos, _veilNow());
+                // A segment that holds events past their service's term, or events a deletion by a
+                // filter has hidden (the pass that removes them has not written the file again yet),
+                // is counted row by row, behind its veil: its catalog count and its summary both
+                // count what is no longer to be shown.
+                var veils = VeilsOf(segInfos);
                 string? svcFilter = serviceFilter;
                 // Whole-segment counting is only sound when nothing per-service or per-level is
                 // read back out — see the totalsOnly parameter. With a service filter the
@@ -240,8 +241,10 @@ public sealed partial class StorageEngine
                                 using var reader = OpenForHeaderScan(info);
                                 // Here an inside segment on a slot grid has no summary anywhere: one
                                 // written before summaries existed. Its scan yields one, stored.
-                                if (veil is not null)
-                                    reader.AggregateHeaders(local, fromTicks, toTicks, veil);
+                                if (veil is ServiceTermVeil ofTerms)
+                                    reader.AggregateHeaders(local, fromTicks, toTicks, ofTerms);
+                                else if (veil is not null)
+                                    AggregateBehindVeil(reader, local, fromTicks, toTicks, veil);
                                 else if (summarise && canStore)
                                     AggregateAndSummarise(reader, info, local, fromTicks, toTicks);
                                 else

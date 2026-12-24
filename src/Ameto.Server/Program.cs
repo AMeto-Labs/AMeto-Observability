@@ -151,6 +151,9 @@ builder.Services
 // Short-TTL cache for GET /api/events/counts header-scan responses.
 builder.Services.AddSingleton<LogVolumeCountsCache>();
 
+// The preview a deletion of log events by a filter is confirmed against (see LogDeletionEndpointMapper).
+builder.Services.AddSingleton<LogDeletionPreviews>();
+
 // Per-search time budget and concurrency limit (see QueryGuard).
 builder.Services.AddSingleton<QueryGuard>();
 
@@ -438,6 +441,7 @@ app.MapSavedQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();
+app.MapLogDeletionEndpoints();
 app.MapStorageLimitEndpoints();
 app.MapDiagnosticsEndpoints();
 app.MapUpdateEndpoints();

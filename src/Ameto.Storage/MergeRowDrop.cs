@@ -14,6 +14,13 @@ internal abstract class MergeRowDrop
     /// <summary>How many rows <see cref="Take"/> has left out.</summary>
     public long Dropped { get; private set; }
 
+    /// <summary>
+    /// How many rows the merge is to leave out, when another reading of its source has counted
+    /// them: a merge that would leave out another number publishes nothing
+    /// (<see cref="RewriteRefusedException"/>). Null: nothing counted them.
+    /// </summary>
+    public long? Expected { get; init; }
+
     /// <summary>Whether the row is left out. Asked once of every row of every source, in the merge's order.</summary>
     protected abstract bool Drops(in SegmentEventRef ev);
 
@@ -25,6 +32,9 @@ internal abstract class MergeRowDrop
         return true;
     }
 }
+
+/// <summary>A rewrite that would leave out another number of rows than was counted for it. Nothing is published.</summary>
+internal sealed class RewriteRefusedException(string message) : Exception(message);
 
 /// <summary>
 /// A source's rows less the ones a <see cref="MergeRowDrop"/> names.

@@ -99,10 +99,31 @@ public sealed class LogVolumeCountsCache
         return false;
     }
 
-    internal void Set(in CountsCacheKey key, EventCountsResponse payload)
+    private int _generation;
+
+    /// <summary>
+    /// Read before an answer is counted and given to <see cref="Set"/> with it: an answer counted
+    /// before a <see cref="Clear"/> is not kept after it.
+    /// </summary>
+    internal int Generation => Volatile.Read(ref _generation);
+
+    internal void Set(in CountsCacheKey key, EventCountsResponse payload, int generation)
     {
+        if (generation != Volatile.Read(ref _generation)) return;
         if (_entries.Count >= MaxEntries) PruneExpired();
         _entries[key] = new Entry(DateTime.UtcNow.Add(Ttl).Ticks, payload);
+        // Cleared between the look and the store: the entry went in after the clearing.
+        if (generation != Volatile.Read(ref _generation)) _entries.TryRemove(key, out _);
+    }
+
+    /// <summary>
+    /// Forgets every answer, and takes none that is being counted now: what they count has just
+    /// changed (a deletion by a filter hid events).
+    /// </summary>
+    public void Clear()
+    {
+        Interlocked.Increment(ref _generation);
+        _entries.Clear();
     }
 
     private void PruneExpired()

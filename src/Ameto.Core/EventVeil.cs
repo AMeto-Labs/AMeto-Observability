@@ -14,3 +14,15 @@ public abstract class EventVeil
     /// <summary>Whether <paramref name="ev"/> is not to be shown.</summary>
     public abstract bool Hides(LogEvent ev);
 }
+
+/// <summary>
+/// Makes the veil of a filter in a time range. The storage layer keeps a deletion by a filter as
+/// the filter's text, and the query layer is the one that reads filters: this is how the first
+/// asks the second, after a restart, for the veil of a deletion that was not finished.
+/// </summary>
+public interface IEventVeilCompiler
+{
+    /// <summary>The veil of <paramref name="filter"/> from <paramref name="fromTicks"/> to <paramref name="toTicks"/>, both inclusive.</summary>
+    /// <exception cref="FormatException">The filter cannot be read, or is not one a deletion takes.</exception>
+    EventVeil Compile(string filter, long fromTicks, long toTicks);
+}
