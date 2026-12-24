@@ -628,9 +628,8 @@ public sealed partial class StorageEngine
     /// <summary>
     /// Events stored with a message template or an exception cut to its limit: counted, and named at most
     /// once a minute with the count since the last line — nothing of such an event is lost but the end of
-    /// one text, and the text itself says so. Called by the door for an event it cut and wrote, by the
-    /// endpoint for the templates it cut before it staged them (<see cref="NoteCutUpstream"/>), and by a
-    /// replay or a despill at the end of its walk. Takes no lock.
+    /// one text, and the text itself says so. Called by the door for an event it cut and wrote, and by the
+    /// endpoint for the events it cut before it staged them (<see cref="NoteCutUpstream"/>). Takes no lock.
     /// </summary>
     private void NoteCut(long count, string? service, int messageWas, int exceptionWas)
     {
@@ -647,21 +646,23 @@ public sealed partial class StorageEngine
                 "{Count} log event(s) had a message template or an exception longer than its limit since the last such " +
                 "line: each is stored with that text cut to the limit, a mark at its end. The last, from service " +
                 "'{Service}': message template {Message} B (Ingestion.MaxEventMessageBytes admits {MaxMessage}), exception " +
-                "{Exception} B (Ingestion.MaxEventExceptionBytes admits {MaxException}); 0 B is a text the engine did not " +
-                "cut — it was within its limit, or the endpoint that received the event had cut it. Counted in ingestTruncated",
+                "{Exception} B (Ingestion.MaxEventExceptionBytes admits {MaxException}); 0 B is a text that was not cut. " +
+                "Counted in ingestTruncated",
                 since, string.IsNullOrEmpty(service) ? "(none)" : service, messageWas, _maxMessageBytes, exceptionWas, _maxExceptionBytes);
         }
         catch (Exception) { /* counted; the line is lost */ }
     }
 
     /// <summary>
-    /// Message templates the endpoint cut to <see cref="MaxMessageBytes"/> before it staged their events
-    /// — so that a template of megabytes is never made a string of — in a batch that has now been
-    /// written: counted with the door's own (<see cref="IngestTruncated"/>).
+    /// Events of which the endpoint cut a text to its limit before it staged them — so that a template
+    /// of megabytes is never made a string of, nor an exception of megabytes copied for the door to cut
+    /// — in a batch that has now been written: counted with the door's own (<see cref="IngestTruncated"/>).
+    /// <paramref name="lastMessageBytes"/> and <paramref name="lastExceptionBytes"/> are the bytes the
+    /// texts of the last of them had, 0 for one that was not cut.
     /// </summary>
-    public void NoteCutUpstream(int count, string? service, int lastMessageBytes)
+    public void NoteCutUpstream(int count, string? service, int lastMessageBytes, int lastExceptionBytes)
     {
-        if (count > 0) NoteCut(count, service, lastMessageBytes, 0);
+        if (count > 0) NoteCut(count, service, lastMessageBytes, lastExceptionBytes);
     }
 
     /// <summary>The write of an event the door has admitted; the caller holds <see cref="_writerLock"/>.</summary>
@@ -1044,7 +1045,7 @@ public sealed partial class StorageEngine
     /// </summary>
     public int MessageLimitBytes => _maxMessageBytes;
 
-    /// <summary>The longest exception an event is stored with, in bytes (<see cref="MaxExceptionBytes"/> of the options in force); a longer one is cut at the door.</summary>
+    /// <summary>The longest exception an event is stored with, in bytes (<see cref="MaxExceptionBytes"/> of the options in force): what the endpoint cuts a longer one to before it stages its event, and the door one that reaches it longer.</summary>
     public int ExceptionLimitBytes => _maxExceptionBytes;
 
     /// <summary>

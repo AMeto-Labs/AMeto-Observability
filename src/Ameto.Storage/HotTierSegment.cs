@@ -204,8 +204,9 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// one of them until it flushed: <see cref="IsFull"/> counted events and payload bytes only, and the
     /// batch that had been charged for the string let go of it at its commit. 41 requests of a distinct
     /// 4 M-character template ran a 384 MiB heap out with the tier's native memory flat at 9 MiB.
-    /// Counted against the payload limit: a tier holds at most that much of either. (An exception used
-    /// to count here as a tree of strings; it is payload bytes now, counted as such.)
+    /// Counted against a limit of its own (<see cref="_maxManagedBytes"/>): the payload limit, or less
+    /// where the heap is small. (An exception used to count here as a tree of strings; it is payload
+    /// bytes now, counted as such.)
     /// </summary>
     private          long       _managedBytes;
 
@@ -213,6 +214,8 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
     private readonly int  _maxEvents;
     private readonly long _maxPayloadBytes;
+    /// <summary>The most managed text of its events' own the tier takes (<see cref="_managedBytes"/>).</summary>
+    private readonly long _maxManagedBytes;
     private readonly int  _maxChunks;
 
     // ── Write-path state ──────────────────────────────────────────────────────
@@ -246,14 +249,14 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
     /// <summary>
     /// True when the segment is near its event or payload limit — the payload being the properties
-    /// AND the exceptions together — or holds as much managed text of its events' own as its payload
-    /// limit (<see cref="ManagedBytes"/>). Used by <see cref="StorageEngine"/> as a hint to trigger
+    /// AND the exceptions together — or holds as much managed text of its events' own as its limit
+    /// for that (<see cref="ManagedBytes"/>). Used by <see cref="StorageEngine"/> as a hint to trigger
     /// an async flush.
     /// </summary>
     public bool IsFull =>
         _count >= _maxEvents ||
         _payloadBytes >= _maxPayloadBytes ||
-        _managedBytes >= _maxPayloadBytes;
+        _managedBytes >= _maxManagedBytes;
 
     /// <summary>The managed bytes this tier holds that are its events' own (see <see cref="_managedBytes"/>).</summary>
     internal long ManagedBytes => Volatile.Read(ref _managedBytes);
@@ -275,10 +278,15 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
     /// <param name="maxEvents">Maximum number of events before flush is triggered.</param>
     /// <param name="maxPayloadBytes">Maximum total payload bytes (headers not counted).</param>
-    public HotTierSegment(int maxEvents, long maxPayloadBytes)
+    /// <param name="maxManagedBytes">
+    /// Maximum managed text of its events' own (<see cref="ManagedBytes"/>); 0 or below for the payload
+    /// limit. The engine gives a live tier less where the heap is small (<c>StorageEngine.TierTextBudget</c>).
+    /// </param>
+    public HotTierSegment(int maxEvents, long maxPayloadBytes, long maxManagedBytes = 0)
     {
         _maxEvents       = maxEvents;
         _maxPayloadBytes = maxPayloadBytes;
+        _maxManagedBytes = maxManagedBytes > 0 ? maxManagedBytes : maxPayloadBytes;
 
         // How many chunks can we ever allocate? Add 1 for safety margin.
         _maxChunks = (int)Math.Ceiling((double)maxEvents / ChunkEventCapacity) + 1;
@@ -314,7 +322,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// (<see cref="LogEventHeader.ServiceNamePoolIndex"/> -1: the pool was full) — kept beside the
     /// header the same way; ignored for an event whose service is pooled.
     /// <paramref name="ownManagedBytes"/>: the managed bytes of what the event brings that no other event
-    /// shares (<see cref="ManagedBytesOf(string?)"/>): counted against the payload limit, and an event
+    /// shares (<see cref="ManagedBytesOf(string?)"/>): counted against the tier's limit for it, and an event
     /// that would take the tier past it is refused unless the tier is empty (round-5 H-D). The live
     /// write path says it; a replay or a despill says 0, its log bounding what it holds — and its
     /// strings are one per distinct text, shared.
@@ -364,7 +372,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
         // The managed text of its events' own, as the payload: past the limit the event waits for the next
         // tier. An empty tier takes it whatever its size, or an event larger than a tier could never be written.
-        if (ownManagedBytes > 0 && _count > 0 && _managedBytes + ownManagedBytes > _maxPayloadBytes)
+        if (ownManagedBytes > 0 && _count > 0 && _managedBytes + ownManagedBytes > _maxManagedBytes)
             return false;
 
         int payloadLen = propertiesPayload.Length;
@@ -902,6 +910,7 @@ internal struct HotTierAdmission
 {
     private readonly int  _maxEvents;
     private readonly long _maxPayloadBytes;
+    private readonly long _maxManagedBytes;
     private readonly int  _maxChunks;
 
     private int  _count;
@@ -915,10 +924,12 @@ internal struct HotTierAdmission
 
     /// <param name="maxEvents">The tier's event limit, as its constructor takes it.</param>
     /// <param name="maxPayloadBytes">The tier's payload limit, as its constructor takes it.</param>
-    public HotTierAdmission(int maxEvents, long maxPayloadBytes)
+    /// <param name="maxManagedBytes">The tier's limit for its events' own text, as its constructor takes it: 0 or below for the payload limit.</param>
+    public HotTierAdmission(int maxEvents, long maxPayloadBytes, long maxManagedBytes = 0)
     {
         _maxEvents       = maxEvents;
         _maxPayloadBytes = maxPayloadBytes;
+        _maxManagedBytes = maxManagedBytes > 0 ? maxManagedBytes : maxPayloadBytes;
         _maxChunks       = (int)Math.Ceiling((double)maxEvents / HotTierSegment.ChunkEventCapacity) + 1;
     }
 
@@ -949,7 +960,7 @@ internal struct HotTierAdmission
     public bool TryAdmit(int payloadLength, long ownManagedBytes = 0, int exceptionLength = 0)
     {
         if (_count >= _maxEvents) return false;
-        if (ownManagedBytes > 0 && _count > 0 && _managedBytes + ownManagedBytes > _maxPayloadBytes) return false;
+        if (ownManagedBytes > 0 && _count > 0 && _managedBytes + ownManagedBytes > _maxManagedBytes) return false;
         if (exceptionLength > 0 && _count > 0 && _payloadBytes + payloadLength + exceptionLength > _maxPayloadBytes) return false;
 
         int ci = _count / HotTierSegment.ChunkEventCapacity;

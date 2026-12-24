@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Ameto.Core;
 using Ameto.Storage;
+using Ameto.Testing;
 using Xunit;
 
 namespace Ameto.Storage.Tests;
@@ -234,6 +235,61 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
 
         await using var big = NewEngine(MemoryBudgets.Derive(64 * GB));
         Assert.Equal(SegmentWriter.DefaultGroupPayloadBudgetBytes, big._groupPayloadBudgetBytes);
+    }
+
+    // ── The text a tier's events carry of their own ─────────────────────────
+
+    /// <summary>
+    /// In a 512 MB container with its heap at 60 % a tier of 64 MB holds 18 MB of its events' own
+    /// text — the heap's share for it, not its own size — and the frozen tiers as much: one tier's
+    /// worth, which the one build that runs there leaves of the builds' share. So the two are 0.12
+    /// of the heap, and 0.06 beyond the six shares. The startup line says the bound.
+    /// </summary>
+    [Fact]
+    public async Task In_a_512_mb_container_a_tier_holds_the_heaps_share_of_its_events_own_text_and_the_frozen_tiers_as_much()
+    {
+        long heap    = (long)(512 * MB * 0.6);
+        var  budgets = MemoryBudgets.Derive(managedLimitBytes: heap, physicalLimitBytes: 512 * MB);
+        var  log     = new CapturingLogger();
+        try
+        {
+            await using var engine = NewEngine(budgets, log, tierBytes: 64 * MB);
+
+            Assert.Equal(budgets.LogOwnTextBytes, engine.TierTextBytesForTest);
+            Assert.Equal(18, engine.TierTextBytesForTest / MB);
+            Assert.Equal(1, engine.FlushWidth);
+            Assert.Equal(1, engine.FlushSlots);
+            Assert.Equal(engine.TierTextBytesForTest, engine.FrozenTextBudgetForTest);
+
+            string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+            Assert.Contains("frozen text≤18 MB, tier=131072 events / 64 MB payload / 18 MB of its events' own text;", line, StringComparison.Ordinal);
+
+            // The frozen tiers' text is paid for by the builds' share: the one build and it fit the share.
+            var perBuild = System.Text.RegularExpressions.Regex.Match(line, @"width=1 \(×(\d+) MB managed");
+            Assert.True(perBuild.Success, line);
+            long buildMb = long.Parse(perBuild.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            Assert.True((buildMb + 1) * MB + engine.FrozenTextBudgetForTest <= budgets.ManagedBuildBytes,
+                $"a build of {buildMb} MB and {engine.FrozenTextBudgetForTest / MB} MB of frozen text do not fit the builds' {budgets.ManagedBuildBytes / MB} MB");
+        }
+        finally { TestDataDirectory.Delete(_root); }   // the engine is disposed: what it opened there is closed
+    }
+
+    /// <summary>
+    /// The bound is the tier's size or the heap's share, whichever is less: a tier as it ships keeps
+    /// its size from a heap limit of 1 067 MB up, a tier smaller than the share keeps its own, a heap
+    /// under 134 MB leaves a tier 8 MB, and a limit nobody knows bounds nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(64, 1067, 64 * 1024 * 1024L)]
+    [InlineData(64, 1066, 67_066_920L)]              // 6 % of 1 066 MB: 63.96 MB
+    [InlineData(64, 64, 8 * 1024 * 1024L)]
+    [InlineData(4, 64, 4 * 1024 * 1024L)]
+    [InlineData(64, 0, 64 * 1024 * 1024L)]
+    [InlineData(16, 307, 16 * 1024 * 1024L)]
+    public void A_tiers_bound_for_its_events_own_text_is_its_size_or_the_heaps_share(long tierMb, long heapMb, long expected)
+    {
+        var budgets = MemoryBudgets.Derive(managedLimitBytes: heapMb * MB, physicalLimitBytes: Math.Max(heapMb, 512) * MB);
+        Assert.Equal(expected, StorageEngine.TierTextBudget(tierMb * MB, in budgets));
     }
 
     // ── The largest event the limits admit ──────────────────────────────────

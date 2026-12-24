@@ -131,7 +131,7 @@ public readonly struct MemoryBudgets
     // 0.05 + 0.06. Six shares of 0.71 leave a 384 MB heap 0.29 of itself for every query, every
     // ASP.NET request and the slack the GC needs to collect in at all, which is not a heap that
     // can collect. The re-cut made the logs shares 0.25 + 0.12 + 0.05 and the six together 0.58,
-    // leaving 42 % — clear of the 40 % the stand has to keep back.
+    // leaving 42 % (36 % with the live log tier's own text counted beside them: THE SEVENTH, below).
     //
     // THE INDEX CACHE'S SHARE IS THE REGEX CACHE'S NOW. The cache held decoded sections of the
     // index that named rows. That index is gone — a page index is asked from the file's own
@@ -168,6 +168,14 @@ public readonly struct MemoryBudgets
     // FLUSH when it fills, so it is a resting level by construction, and cutting one buys a file
     // per metric name per minute — the cost the write-ahead logs exist to avoid — rather than
     // memory.
+    //
+    // THE SEVENTH: THE LIVE LOG TIER'S OWN TEXT (LogOwnTextFraction, 0.06). Memory the tier holds
+    // whatever the six say — the templates the intern pool did not take — so it is counted with
+    // them and bounded by the heap, not by the tier's size alone (64 MB as a tier ships, whatever
+    // the heap). The six stay 0.58; with the live tier's text the seven are 0.64, and the frozen
+    // tiers' text lies in what the builds leave of their share, or — where they leave less — in a
+    // tier's worth of it for each flush that runs at once. The remainder is 0.36, and
+    // MetricBudgetWiringTests holds that sum.
     //
     // Nothing on a host with room moves, because every one of the six is min(cap, share) and the
     // caps bind well below the sizes that matter: the first fraction to stop binding is the
@@ -233,8 +241,9 @@ public readonly struct MemoryBudgets
     /// resting level. The reasoning is set out in full above the fractions, including the floor
     /// each one stopped at and what became of the index cache's share;
     /// <c>MemoryBudgetTests</c> spells the literals and asserts that nothing on a large host
-    /// moved, and <c>MetricBudgetWiringTests</c> holds the sum at 0.58 so the next share has to
-    /// come out of one of these rather than out of the heap's slack.</para>
+    /// moved, and <c>MetricBudgetWiringTests</c> holds the sum (0.64 with the live log tier's own
+    /// text, <see cref="LogOwnTextFraction"/>) so the next share has to come out of one of these
+    /// rather than out of the heap's slack.</para>
     /// </summary>
     public const double MetricHotTierFraction = 0.05;
 
@@ -258,6 +267,33 @@ public readonly struct MemoryBudgets
     /// automaton beside the ordinary patterns.
     /// </summary>
     public const double RegexCacheFraction = 0.12;
+
+    /// <summary>
+    /// Share of the MANAGED-HEAP limit the live log tier may hold of its events' OWN text: a message
+    /// template or a service the intern pool did not take — past its budget, or longer than a row —
+    /// which the tier keeps as one string an event until its flush. Counted as the heap holds it: two
+    /// bytes a character and the string's header (<c>HotTierSegment.ManagedBytesOf</c>), not its
+    /// UTF-8 length.
+    ///
+    /// <para><b>The seventh share.</b> The tier's size alone (<c>HotTier.MaxSizeBytes</c>, 64 MB as
+    /// it ships) says nothing of the heap, and the frozen tiers hold a tier's worth of that text for
+    /// each flush that runs at once (<c>StorageEngine.FrozenTextBudget</c>), so the bound of both is
+    /// this share: in a 512 MB container with its heap at 60 % — a 307 MB limit — the tier holds
+    /// 18 MB and the frozen tiers 18 MB more, 0.12 of the heap, the second half of it out of what
+    /// the one build there leaves of the builds' share.</para>
+    ///
+    /// <para><b>No ceiling of its own.</b> Its ceiling is the tier's size, a setting
+    /// (<c>HotTier.MaxSizeBytes</c>), and the engine applies it (<c>StorageEngine.TierTextBudget</c>):
+    /// <see cref="LogOwnTextBytes"/> is the share alone, and no bound at all where the limit is
+    /// unknown. A tier as it ships keeps its size from a heap limit of 1 067 MB up — nothing moves
+    /// on a host with room.</para>
+    ///
+    /// <para><b>What it costs a small host:</b> a tier whose events bring text of their own is
+    /// swapped sooner — more and smaller segments, an earlier spill — which is traffic of templates
+    /// too long for the pool, or every template once the pool is full. Traffic whose templates the
+    /// pool holds brings none. An empty tier takes an event whatever its text, so none is refused.</para>
+    /// </summary>
+    public const double LogOwnTextFraction = 0.06;
 
     /// <summary>
     /// A guard for a runtime that does not report <c>GCHighMemPercent</c>. The .NET 10 runtime
@@ -301,10 +337,12 @@ public readonly struct MemoryBudgets
     private const long MinMetricHotTierBytes    =  4L * 1000 * 1000;
     private const long MinTraceHotTierBytes     =  8L * 1024 * 1024;
     private const long MinTraceMergeBytes       = 16L * 1024 * 1024;
+    /// <summary>A heap whose share is under this is too small for a tier of text at all; the tier keeps this much.</summary>
+    private const long MinLogOwnTextBytes       =  8L * 1024 * 1024;
 
     private MemoryBudgets(
         long managedLimit, long physicalLimit, long managed, long native, long ingestBuffers,
-        long metricHotTier, long traceHotTier, long traceMerge, long regexCache)
+        long metricHotTier, long traceHotTier, long traceMerge, long regexCache, long logOwnText)
     {
         ManagedLimitBytes     = managedLimit;
         PhysicalLimitBytes    = physicalLimit;
@@ -315,6 +353,7 @@ public readonly struct MemoryBudgets
         TraceHotTierBytes     = traceHotTier;
         TraceMergeBytes       = traceMerge;
         RegexCacheBytes       = regexCache;
+        LogOwnTextBytes       = logOwnText;
     }
 
     /// <summary>
@@ -355,6 +394,13 @@ public readonly struct MemoryBudgets
     public long RegexCacheBytes { get; }
 
     /// <summary>
+    /// The most managed text of its events' own the live log tier may hold, before the tier's size
+    /// is applied to it: <see cref="LogOwnTextFraction"/> of the heap's limit, and
+    /// <see cref="long.MaxValue"/> — no bound — where the limit is unknown.
+    /// </summary>
+    public long LogOwnTextBytes { get; }
+
+    /// <summary>
     /// True when a share of a limit, not the constant, set a ceiling — what
     /// <c>StorageEngine</c> prints beside the budgets at startup as "host-constrained" rather
     /// than "fixed ceilings".
@@ -371,7 +417,9 @@ public readonly struct MemoryBudgets
     /// line whose reader is an operator asking why this install behaves unlike the last one.</para>
     ///
     /// <para>The ingest buffer pool is deliberately still absent: it bounds what is PARKED rather
-    /// than any ceiling a flush runs into.</para>
+    /// than any ceiling a flush runs into. So is the live tier's own text
+    /// (<see cref="LogOwnTextBytes"/>): it has no constant to be under — its ceiling is the tier's
+    /// size, a setting — and a host small enough to have it cut has its builds cut long before.</para>
     /// </summary>
     public bool IsConstrained =>
         ManagedBuildBytes  < ManagedBuildCapBytes  ||
@@ -408,7 +456,8 @@ public readonly struct MemoryBudgets
             Share(managedBase,  MetricHotTierFraction, MetricHotTierCapBytes, MinMetricHotTierBytes),
             Share(managedBase,  TraceHotTierFraction,  TraceHotTierCapBytes,  MinTraceHotTierBytes),
             Share(managedBase,  TraceMergeFraction,    TraceMergeCapBytes,    MinTraceMergeBytes),
-            Share(managedBase,  RegexCacheFraction,    RegexCacheCapBytes,    MinRegexCacheBytes));
+            Share(managedBase,  RegexCacheFraction,    RegexCacheCapBytes,    MinRegexCacheBytes),
+            Share(managedBase,  LogOwnTextFraction,    long.MaxValue,         MinLogOwnTextBytes));
 
         static long Share(long limit, double fraction, long cap, long floor)
         {

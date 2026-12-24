@@ -54,34 +54,41 @@ public sealed class LogIngestBatch : IOtlpLogSink, LogEventSerializer.IClefBatch
     private bool _sealed;
 
     /// <summary>
-    /// The client's events whose message template the endpoint cut to its limit as it staged them
-    /// (<see cref="IngestionEndpoint"/>, CutTemplate), in the order they were staged: the place of each
-    /// in the batch, its template's bytes before the cut and its service. Null for a batch with none,
-    /// which is nearly every batch. Counted, for those that were written, by the answer that ends the
-    /// request.
+    /// The client's events of which the endpoint cut a text to its limit as it staged them
+    /// (<see cref="IngestionEndpoint"/>, CutTemplate and CutException), in the order they were staged:
+    /// the place of each in the batch, the bytes its message template and its exception had where that
+    /// text was cut (0 for one that was not) and its service. Null for a batch with none, which is
+    /// nearly every batch. Counted, for those that were written, by the answer that ends the request.
     /// </summary>
-    private List<(int At, int Bytes, string? Service)>? _cutMessages;
-
-    /// <summary>Notes that the event just staged — the last of the batch — has had its message template cut from <paramref name="bytes"/>.</summary>
-    internal void NoteCutMessage(int bytes, string? service) => (_cutMessages ??= []).Add((_staged.Count - 1, bytes, service));
+    private List<(int At, int MessageBytes, int ExceptionBytes, string? Service)>? _cuts;
 
     /// <summary>
-    /// How many of the first <paramref name="processed"/> events of the batch had their message template
-    /// cut, and the last of THOSE — its service and its template's bytes before the cut: what the line
-    /// that names the cuts says. An event the store did not come to is neither counted nor named.
+    /// Notes that the event just staged — the last of the batch — has had a text cut: its message
+    /// template from <paramref name="messageBytes"/>, its exception from <paramref name="exceptionBytes"/>
+    /// (0 for a text that was not cut).
     /// </summary>
-    internal int CutMessagesBefore(int processed, out string? lastService, out int lastBytes)
+    internal void NoteCut(int messageBytes, int exceptionBytes, string? service) =>
+        (_cuts ??= []).Add((_staged.Count - 1, messageBytes, exceptionBytes, service));
+
+    /// <summary>
+    /// How many of the first <paramref name="processed"/> events of the batch had a text cut, and the
+    /// last of THOSE — its service and the bytes its texts had before the cut: what the line that names
+    /// the cuts says. An event the store did not come to is neither counted nor named.
+    /// </summary>
+    internal int CutsBefore(int processed, out string? lastService, out int lastMessageBytes, out int lastExceptionBytes)
     {
-        lastService = null;
-        lastBytes   = 0;
-        if (_cutMessages is null) return 0;
+        lastService        = null;
+        lastMessageBytes   = 0;
+        lastExceptionBytes = 0;
+        if (_cuts is null) return 0;
         int n = 0;
-        foreach ((int at, int bytes, string? service) in _cutMessages)
+        foreach ((int at, int messageBytes, int exceptionBytes, string? service) in _cuts)
         {
             if (at >= processed) break;
             n++;
-            lastService = service;
-            lastBytes   = bytes;
+            lastService        = service;
+            lastMessageBytes   = messageBytes;
+            lastExceptionBytes = exceptionBytes;
         }
         return n;
     }

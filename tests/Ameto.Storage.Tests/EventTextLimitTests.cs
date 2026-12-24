@@ -355,29 +355,29 @@ public sealed partial class EventTextLimitTests : IDisposable
     }
 
     /// <summary>
-    /// Message templates an endpoint cut before it staged their events are counted and named with the
-    /// engine's own, once their batch is written: by their number, with the service and the size of
+    /// Events of which an endpoint cut a text before it staged them are counted and named with the
+    /// engine's own, once their batch is written: by their number, with the service and the sizes of
     /// the last. None is nothing counted and nothing said.
     /// </summary>
     [Fact]
-    public async Task TemplatesCutBeforeTheEngineAreCountedAndNamedWithItsOwn()
+    public async Task EventsCutBeforeTheEngineAreCountedAndNamedWithItsOwn()
     {
         var lines = new Lines();
         await using var engine = NewEngine("upstream", new IngestionOptions { MaxEventMessageBytes = 4096, MaxEventExceptionBytes = 8192 }, lines);
 
-        engine.NoteCutUpstream(0, "upstream.svc", 5000);
+        engine.NoteCutUpstream(0, "upstream.svc", 5000, 9000);
         Assert.Equal(0, engine.IngestTruncated);
         Assert.DoesNotContain(lines.Snapshot(), l => l.Message.Contains("cut to the limit"));
 
-        engine.NoteCutUpstream(3, "upstream.svc", 5000);
+        engine.NoteCutUpstream(3, "upstream.svc", 5000, 9000);
         Assert.Equal(3, engine.IngestTruncated);
         var (level, line) = Assert.Single(lines.Snapshot(), l => l.Message.Contains("cut to the limit"));
         Assert.Equal(MsLogLevel.Warning, level);
         Assert.StartsWith("3 log event(s) had a message template or an exception longer than its limit", line);
         Assert.Contains("from service 'upstream.svc'", line);
         Assert.Contains("message template 5000 B (Ingestion.MaxEventMessageBytes admits 4096)", line);
-        Assert.Contains("exception 0 B (Ingestion.MaxEventExceptionBytes admits 8192)", line);
-        Assert.Contains("0 B is a text the engine did not cut — it was within its limit, or the endpoint that received the event had cut it", line);
+        Assert.Contains("exception 9000 B (Ingestion.MaxEventExceptionBytes admits 8192)", line);
+        Assert.Contains("0 B is a text that was not cut", line);
     }
 
     /// <summary>Each of the two limits is said with its own bound: one set under the least is applied as 4 KB, the other, set over the most, as 8 MB.</summary>
