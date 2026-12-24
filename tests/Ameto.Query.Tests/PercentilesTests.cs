@@ -42,7 +42,7 @@ public sealed class PercentilesTests
         foreach (double part in Parts) Assert.Equal(Exact(numbers, part), all.At(part));
     }
 
-    public static TheoryData<string> Shapes => ["latencies", "both signs", "mostly zeros", "tiny", "huge", "whole", "two humps", "rising", "falling"];
+    public static TheoryData<string> Shapes => ["latencies", "both signs", "mostly below zero", "mostly zeros", "tiny", "huge", "whole", "two humps", "rising", "falling"];
 
     private static double[] Shape(string name)
     {
@@ -53,6 +53,7 @@ public sealed class PercentilesTests
             {
                 "latencies"    => Math.Exp(random.NextDouble() * 12 - 3),
                 "both signs"   => (random.NextDouble() - 0.4) * 1000,
+                "mostly below zero" => -Math.Exp(random.NextDouble() * 12 - 3) + (i % 50 == 0 ? 1e6 : 0),
                 "mostly zeros" => random.Next(10) < 6 ? 0 : random.NextDouble() * 50,
                 "tiny"         => random.NextDouble() * 1e-250,
                 "huge"         => random.NextDouble() * 1e300,
@@ -89,6 +90,7 @@ public sealed class PercentilesTests
         var numbers = Enumerable.Range(1, 98).Select(static i => (double)i).Append(1000.5).ToArray();
         Assert.Equal(1000.5, Of(numbers).At(0.99));
         Assert.Equal(1000.5, Of([1000.4, .. numbers[..98], 1000.5]).At(1));
+        Assert.Equal(-1000.5, Of([.. numbers[..98], -1000.4, -1000.5]).At(0.001));
     }
 
     [Fact]

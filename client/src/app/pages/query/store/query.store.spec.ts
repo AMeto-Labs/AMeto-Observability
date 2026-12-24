@@ -145,8 +145,36 @@ describe('the Query page store', () => {
     store.setText('from spans limit 1');
     TestBed.tick();
     expect(api.fields).toHaveBeenCalledTimes(1);
-    store.loadFields();
+    store.loadFields(true);
     expect([store.fieldsState(), api.fields.mock.calls.length]).toEqual(['ready', 2]);
+  });
+
+  it('asks once for fields that cannot be read when the query names what its user may not see too', async () => {
+    for (const [may, q] of [
+      [ViewPermission.Traces, 'from events, spans'], [ViewPermission.Traces, 'from spans where @tr in (select @tr from events where A = 1)'],
+      [ViewPermission.Logs,   'from events where @tr in (select @tr from spans where A = 1)'], [ALL, 'from events, spans'],
+    ] as const) {
+      const { store, api } = open({ q }, [], may);
+      const failures: Subject<readonly QueryField[]>[] = [];
+      api.fields.mockImplementation(() => { const one = new Subject<readonly QueryField[]>(); failures.push(one); return one; });
+      for (let i = 0; i < 10; i++) {
+        TestBed.tick();
+        failures.forEach(f => f.error(new Error('busy')));
+      }
+      expect([store.fieldsState(), failures.length], `${may} ${q}`).toEqual(['failed', may === ALL ? 2 : 1]);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('asks again for the fields of a subquery too', () => {
+    const { store, api } = open({ q: 'from events' });
+    TestBed.tick();
+    api.fields.mockReturnValueOnce(throwError(() => new Error('busy')));
+    store.setText('from events where @tr in (select @tr from spans where A = 1)');
+    TestBed.tick();
+    expect(store.fieldsState()).toBe('failed');
+    store.loadFields(true);
+    expect([store.fieldsState(), api.fields.mock.calls]).toEqual(['ready', [['events'], ['spans'], ['spans']]]);
   });
 
   it('starts from what its user may see, and asks for nothing else', () => {

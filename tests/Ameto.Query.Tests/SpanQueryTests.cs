@@ -190,6 +190,7 @@ public sealed class SpanQueryTests
     [InlineData("select fromXml(@mt, '/a') from spans",              "has no message")]
     [InlineData("select @name from spans where @l = 'Error'",        "has no level: its @status is")]
     [InlineData("from spans where has(@x)",                          "has no exception")]
+    [InlineData("from spans where @l",                               "has no level")]
     [InlineData("from spans where timeout and @l = 'Error'",         "has no level")]
     [InlineData("select count(*) from spans group by @l",            "has no level")]
     [InlineData("select max(@l) from spans",                         "has no level")]
@@ -253,6 +254,9 @@ public sealed class SpanQueryTests
     [InlineData("from spans")]
     [InlineData("from events, spans")]
     [InlineData("from spans to traces")]
+    [InlineData("from events, where timeout")]
+    [InlineData("from events, spans, where timeout")]
+    [InlineData("from spans,")]
     public void Ordinary_words_stay_a_search(string text) => CompiledFilter.Compile(text);
 
     // ── One table of the two ──────────────────────────────────────────────────
@@ -297,6 +301,25 @@ public sealed class SpanQueryTests
     [InlineData("@mt = 'INSERT'",      0)]
     [InlineData("has(@mt)",            4)]
     [InlineData("@id != null",         4)]
+    // However the text of a value is looked into.
+    [InlineData("@l like '%o%'",             4)]
+    [InlineData("@l like 'Info%'",           2)]
+    [InlineData("startsWith(@l, 'Info')",    2)]
+    [InlineData("contains(@l, 'nfo')",       2)]
+    [InlineData("endsWith(@l, 'tion')",      2)]
+    [InlineData("@l in ['Information']",     2)]
+    [InlineData("@l not like 'Info%'",       6)]
+    [InlineData("@mt like '%INS%'",          0)]
+    [InlineData("startsWith(@mt, 'INS')",    0)]
+    [InlineData("contains(@mt, 'NSE')",      0)]
+    [InlineData("endsWith(@mt, 'ERT')",      0)]
+    [InlineData("regexMatch(@mt, 'INSERT')", 0)]
+    [InlineData("length(@mt) > 0",           4)]
+    [InlineData("@id like '%1%'",            1)]
+    [InlineData("@x like '%'",               0)]
+    [InlineData("@x.exists = false",         4)]
+    [InlineData("@name like 'INS%'",         1)]
+    [InlineData("contains(@service, 'sho')", 3)]
     [InlineData("has(@name)",          4)]
     [InlineData("@duration = null",    4)]
     [InlineData("@service = 'gate' or @kind = 'Client'", 5)]
@@ -319,6 +342,29 @@ public sealed class SpanQueryTests
 
         var events = await RunAsync("from events, spans where Reason = 'disk'");
         Assert.Equal(["@t", "@service", "@l", "@mt", "Reason"], events.Columns.Select(static c => c.Name));
+    }
+
+    [Fact]
+    public async Task A_span_without_a_name_has_none() =>
+        Assert.Equal(["2|1"], Rows(await RunAsync("select count(*), count(@name) from spans", [Span(1, 1, "", 1), Span(2, 1, "a", 1)])));
+
+    /// <summary>A level is a word of its own in a search of the events, and spans have none.</summary>
+    [Fact]
+    public async Task A_word_that_is_a_level_is_looked_for_in_the_name() =>
+        Assert.Equal(["on error"], Rows(await RunAsync("select @name from spans where error", [Span(1, 1, "on error", 1), Span(2, 1, "b", 1, "Error")])));
+
+    /// <summary>A scan asks about every span through one row.</summary>
+    [Fact]
+    public void A_row_filled_again_keeps_nothing_of_the_last()
+    {
+        var row = Span(1, 1, "a", 1, attributes: [("A", 1), ("B", 2)]);
+        Assert.Equal(2, row.Properties!.Count);     // decoded, and kept
+
+        var next = Span(2, 2, "b", 2, attributes: [("A", 3)]);
+        row.Fill(0, 2, 7, 0, 0, 5, "b", "", "Ok", "Client", next.RawProperties);
+        Assert.Equal((3L, null), (Convert.ToInt64(FilterEvaluator.ReadProperty(row, "A")), FilterEvaluator.ReadProperty(row, "B")));
+        Assert.Single(row.Properties!);
+        Assert.Equal(("b", null, "Ok"), (row.MessageTemplate, row.ServiceName, row.Status));
     }
 
     // ── From one source into the other ────────────────────────────────────────
@@ -347,6 +393,15 @@ public sealed class SpanQueryTests
     [InlineData("order by @t limit 1",             "POST /orders")]
     public async Task Spans_are_put_in_order(string order, string names) =>
         Assert.Equal(names.Split(','), Rows(await RunAsync("select @name from spans " + order)));
+
+    [Fact]
+    public async Task And_so_are_both_sources_oldest_first()
+    {
+        string[] newest = Rows(await RunAsync("select @t from events, spans")), oldest = Rows(await RunAsync("select @t from events, spans order by @t"));
+        Assert.Equal(8, oldest.Length);
+        Assert.Equal(newest.Reverse(), oldest);
+        Assert.Equal(oldest[..3], Rows(await RunAsync("select @t from events, spans order by @t limit 3")));
+    }
 
     // ── What is not all there ─────────────────────────────────────────────────
 
@@ -412,9 +467,9 @@ public sealed class SpanQueryTests
         SpanEvent[] spans = [.. Enumerable.Range(1, 40).Select(static i => Span(i, 1, i <= 20 ? "a" : "b", i, i % 10 == 0 ? "Error" : "Ok"))];
         var table = await RunAsync(
             "select @name, count(*) as calls, p50(@duration), p90(@duration), p95(@duration) as p95, p99(@duration), " +
-            "p95(@duration where @status = 'Ok') as ok, count(where @status = 'Error') as errors " +
+            "p50(@duration where @status = 'Ok') as ok, count(where @status = 'Error') as errors " +
             "from spans group by @name order by p95 desc", spans);
-        Assert.Equal(["b|20|30|38|39|40|39|2", "a|20|10|18|19|20|19|2"], Rows(table));
+        Assert.Equal(["b|20|30|38|39|40|29|2", "a|20|10|18|19|20|9|2"], Rows(table));
         Assert.Equal(["@name", "calls", "p50(@duration)", "p90(@duration)", "p95", "p99(@duration)", "ok", "errors"], table.Columns.Select(static c => c.Name));
     }
 
@@ -427,6 +482,13 @@ public sealed class SpanQueryTests
     [InlineData("p95(Missing)",                         "null")]
     public async Task Percentiles_are_of_the_numbers_of_events_too(string column, string expected) =>
         Assert.Equal([expected], Rows(await RunAsync($"select {column} from events")));
+
+    [Fact]
+    public async Task Percentiles_are_of_numbers_that_can_be_put_in_order()
+    {
+        SpanEvent[] spans = [.. new[] { 1, 2, double.NaN, double.PositiveInfinity, double.NegativeInfinity }.Select(static (v, i) => Span(i, 1, "a", 1, attributes: [("v", v)]))];
+        Assert.Equal(["1|2|5"], Rows(await RunAsync("select p50(v), p99(v), count(v) from spans", spans)));
+    }
 
     [Theory]
     [InlineData("select p95(*) from events",      "p95")]
@@ -442,7 +504,7 @@ public sealed class SpanQueryTests
         var query  = AggregationParser.ParseStatement("select @name, p95(@duration) from spans group by @name limit 200").Groups!;
         var scan   = await FilterScan.PrepareAsync(new Events([]), null, null, null, default, source: QuerySource.Spans, spans: new Spans(spans));
 
-        var small = await new GroupExecutor(scan, 1_000_000, 100_000).ExecuteAsync(query, null, null);
+        var small = await new GroupExecutor(scan, 1_000_000, 500_000).ExecuteAsync(query, null, null);
         Assert.True(small.Partial);
         var whole = await new GroupExecutor(scan, 1_000_000, 64 << 20).ExecuteAsync(query, null, null);
         Assert.False(whole.Partial);

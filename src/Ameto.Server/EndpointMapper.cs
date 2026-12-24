@@ -195,6 +195,12 @@ public static class EndpointMapper
                     {
                         var scan = await FilterScan.PrepareAsync(
                             executor, filter, fromUtc, toUtc, deadline.Token, spans: QueryEndpointMapper.SpansOf(traces));
+                        // A trace store that closed under the subquery found nothing and does not say so: "not in" that is everything.
+                        if (QueryEndpointMapper.Closed(alsoReads & QuerySource.Spans, storage, traces) is not null)
+                        {
+                            await SafeErrorAsync(sse, QueryEndpointMapper.ClosedTracesMessage, ctx);
+                            return Results.Empty;
+                        }
                         source  = scan;
                         missing = scan.PartialReason;
                     }

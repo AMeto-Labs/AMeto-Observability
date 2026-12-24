@@ -85,8 +85,10 @@ export const QueryStore = signalStore(
       /** The fields those rows have, and whether they are all known. */
       fields: computed(() => fieldsOf(store.known(), reads())),
       fieldsState: computed(() => {
-        const states = reads().filter(s => store.known()[s]).map(s => store.found()[s].state);
-        return states.includes('failed') ? 'failed' : states.some(s => s !== 'ready') ? 'loading' : 'ready';
+        const statesOf = (sources: readonly QuerySourceName[]) => sources.filter(s => store.known()[s]).map(s => store.found()[s].state);
+        // Those of a subquery are asked for again here too: there is no other place that says they are missing.
+        if (statesOf([...reads(), ...sourcesIn(store.text())]).includes('failed')) return 'failed';
+        return statesOf(reads()).some(s => s !== 'ready') ? 'loading' : 'ready';
       }),
       /** What the rows of the answer were read from. */
       answered: computed(() => readBy(sourcesOf(store.answeredText()), store.known())),
@@ -195,12 +197,15 @@ export const QueryStore = signalStore(
       setTab(tab: AnswerTab): void { patchState(store, { tab }); },
       pick(picked: PickedCell | null): void { patchState(store, { picked }); },
 
-      /** Reads the fields of what the text names, its subqueries too, where that has not been done. */
-      loadFields(): void {
+      /**
+       * Reads the fields of what the text names, its subqueries too, where that has not been done. Those that could not be
+       * read are asked for again only when the user says so: a letter typed is no reason to, and neither is their failure.
+       */
+      loadFields(again = false): void {
         const named = new Set([...store.reads(), ...sourcesIn(store.text())]);
         for (const of of named) {
           const state = store.found()[of].state;
-          if (!store.known()[of] || state === 'loading' || state === 'ready') continue;
+          if (!store.known()[of] || !(state === 'none' || again && state === 'failed')) continue;
           const set = (found: FoundFields) => patchState(store, { found: { ...store.found(), [of]: found } });
           set({ fields: [], state: 'loading' });
           api.fields(of).subscribe({
@@ -259,10 +264,10 @@ export const QueryStore = signalStore(
       store.restore();
       store.loadSaved();
       store.history.load();
-      // Those that could not be read wait to be asked for again: a letter typed is no reason to.
       effect(() => {
-        const named = [...store.reads(), ...sourcesIn(store.text())];
-        untracked(() => { if (named.some(s => store.found()[s].state === 'none')) store.loadFields(); });
+        store.reads();
+        store.text();
+        untracked(() => store.loadFields());
       });
     },
     onDestroy(store) { store.cancel(); },

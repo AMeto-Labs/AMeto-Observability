@@ -38,7 +38,7 @@
       [saved]="store.saved()" [openId]="store.openId()" [history]="store.history.recent()"
       [fields]="store.fields()" [fieldsState]="store.fieldsState()" [of]="store.reads().join(' and ')"
       (keep)="askName(null)" (openSaved)="openSaved($event)" (openText)="store.openText($event)"
-      (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields()" />
+      (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields(true)" />
   }
 
   <div class="q-work">

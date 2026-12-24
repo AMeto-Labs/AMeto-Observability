@@ -141,13 +141,19 @@ public static class AggregationParser
         return false;
     }
 
-    /// <summary>Index of the token after the names of sources, with commas between them, that start at <paramref name="i"/>.</summary>
+    /// <summary>
+    /// Index of the token after the names of sources, with commas between them, that start at <paramref name="i"/>. A comma
+    /// with no source after it is not between two of them: <c>from events, where …</c> is words.
+    /// </summary>
     private static int EndOfSources(List<Token> tokens, int i)
     {
-        while (tokens[i].Kind == TokenKind.Ident && QuerySources.TryResolve(tokens[i].Raw, out _))
-            if (tokens[++i].Kind == TokenKind.Comma) i++;
+        while (IsSource(i))
+            if (tokens[++i].Kind == TokenKind.Comma && IsSource(i + 1)) i++;
             else break;
         return i;
+
+        // The end of the text is a token too, so there is one after a comma.
+        bool IsSource(int at) => tokens[at].Kind == TokenKind.Ident && QuerySources.TryResolve(tokens[at].Raw, out _);
     }
 
     private static string Written(List<Token> tokens, int from, int to, string source) =>

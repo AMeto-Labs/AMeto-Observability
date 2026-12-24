@@ -131,32 +131,38 @@ export function clausesOf(text: string): Clauses {
 /** What a query reads from, or a subquery: from its parenthesis to the one that closes it. */
 interface Scope {
   readonly outer: Scope | null;
+  /** Not so for the parenthesis of a function or of a condition. */
+  readonly isQuery: boolean;
   readonly start: number;
   end: number;
   /** Null for a parenthesis that is no query, and for a query that does not say: it reads what the one around it does. */
   from: QuerySourceName[] | null;
 }
 
-const SOURCE_NAMES: Record<string, QuerySourceName> = { events: 'events', stream: 'events', spans: 'spans' };
+const SOURCE_NAMES: ReadonlyMap<string, QuerySourceName> = new Map([['events', 'events'], ['stream', 'events'], ['spans', 'spans']]);
 
 function scopesOf(text: string): Scope[] {
   const solid = tokenize(text).filter(t => t.kind !== 'space');
-  const scopes: Scope[] = [{ outer: null, start: 0, end: text.length, from: null }];
+  const scopes: Scope[] = [{ outer: null, isQuery: true, start: 0, end: text.length, from: null }];
   let scope = scopes[0];
   for (let i = 0; i < solid.length; i++) {
     const t = solid[i];
     if (t.text === '(') {
-      scopes.push(scope = { outer: scope, start: t.at + 1, end: text.length, from: null });
+      scopes.push(scope = { outer: scope, isQuery: solid[i + 1]?.text.toLowerCase() === 'select', start: t.at + 1, end: text.length, from: null });
     } else if (t.text === ')' && scope.outer) {
       scope.end = t.at;
       scope = scope.outer;
-    } else if (t.kind === 'keyword' && t.text.toLowerCase() === 'from' && !scope.from) {
+    } else if (t.kind === 'keyword' && t.text.toLowerCase() === 'from') {
+      // Of the query it stands in, though a function before it is not closed yet: `select max( from spans`.
+      let query = scope;
+      while (!query.isQuery) query = query.outer!;
+      if (query.from) continue;
       const from: QuerySourceName[] = [];
-      for (let name; (name = SOURCE_NAMES[solid[i + 1]?.text.toLowerCase()]); i++) {
-        from.push(name);
+      for (let name; (name = SOURCE_NAMES.get(solid[i + 1]?.text.toLowerCase() ?? '')); i++) {
+        if (!from.includes(name)) from.push(name);
         if (solid[++i + 1]?.text !== ',') break;
       }
-      if (from.length) scope.from = from;
+      if (from.length) query.from = from;
     }
   }
   return scopes;

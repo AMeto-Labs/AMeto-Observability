@@ -1,8 +1,8 @@
 import { QueryField, QuerySourceName } from '../../../core/models/query.model';
 import { jvLiteral } from '../../../shared/components/json-viewer/json-viewer.actions';
 import { DocNode, readDocument } from '../../../shared/utils/document-tree';
-import { same } from './query-source';
-import { FUNCTIONS, sourcesAt } from './query-text';
+import { bare, same } from './query-source';
+import { FUNCTIONS, selectItems, sourcesAt, tokenize } from './query-text';
 
 /** The fields there are to ask for, by what has them; null for what the reader may not see. */
 export type KnownFields = Readonly<Record<QuerySourceName, readonly QueryField[] | null>>;
@@ -50,11 +50,11 @@ const NAME     = /(?:[@A-Za-z_\u0080-\uffff\d.]|\['(?:[^'\\]|\\.|'')*'\]|\['(?:[
 export const readBy = (named: readonly QuerySourceName[], known: KnownFields): readonly QuerySourceName[] =>
   named.length ? named : [known.events ? 'events' : 'spans'];
 
-/** The fields of what is read, those of every row first; a name that both sources have is one field. */
+/** The fields of what is read, those of every row first; a name that both sources have is one field, however each spells it. */
 export function fieldsOf(known: KnownFields, read: readonly QuerySourceName[]): { readonly own: readonly QueryField[]; readonly logged: readonly QueryField[] } {
   const once = (all: readonly QueryField[]) => {
     const names = new Set<string>();
-    return read.length < 2 ? all : all.filter(f => !names.has(f.path) && names.add(f.path));
+    return read.length < 2 ? all : all.filter(f => !names.has(bare(f.path)) && names.add(bare(f.path)));
   };
   return { own: once(read.flatMap(s => BUILT_IN[s])), logged: once(read.flatMap(s => known[s] ?? [])) };
 }
@@ -62,7 +62,8 @@ export function fieldsOf(known: KnownFields, read: readonly QuerySourceName[]): 
 export function suggest(text: string, caret: number, known: KnownFields): Suggestions | null {
   const before = text.slice(0, caret);
   // As the text will be with a name at the caret: in `Body.| from spans` the word after the dot is not its last part.
-  const { own, logged: fields } = fieldsOf(known, readBy(sourcesAt(`${before}x${text.slice(caret)}`, caret), known));
+  const whole = /[\w@\u0080-\uffff]$/.test(before) ? text : `${before}x ${text.slice(caret)}`;
+  const { own, logged: fields } = fieldsOf(known, readBy(sourcesAt(whole, caret), known));
 
   const xpath = IN_XPATH.exec(before);
   if (xpath) {
@@ -82,19 +83,24 @@ export function suggest(text: string, caret: number, known: KnownFields): Sugges
 
   const seen = SOURCES.filter(s => known[s]);
   const from = IN_FROM.exec(before);
-  if (from) {
+  if (from && isFrom(before, from.index + from[0].search(/from/i))) {
     const named = from[1].toLowerCase().split(/[\s,]+/);
     return offer(seen.filter(s => !named.includes(s)).map(s => ({ text: s, badge: null, note: '' })), from[2], caret - from[2].length, caret);
   }
 
   const typed = NAME.exec(before)?.[0] ?? '';
   if (/^\d/.test(typed)) return null;
+  // A column by its name, as in `order by p95`, is written out though a function is called so too.
+  const isColumn = selectItems(text).some(i => i.alias === typed);
   return offer([
     ...[...own, ...fields].map(f => ({ text: f.path, badge: f.document, note: f.document ? shareOf(f) : f.type })),
     ...FUNCTIONS.map(f => ({ text: `${f}(`, badge: null, note: 'function' })),
     ...[WORDS[0], ...seen.map(s => `from ${s}`), ...WORDS.slice(1)].map(w => ({ text: w, badge: null, note: '' })),
-  ], typed, caret - typed.length, caret);
+  ], typed, caret - typed.length, caret, isColumn);
 }
+
+/** Whether the word there opens the clause: a property may be called From. */
+const isFrom = (text: string, at: number) => tokenize(text).find(t => t.at === at)?.kind === 'keyword';
 
 const fieldOf = (fields: readonly QueryField[], path: string) =>
   fields.find(f => same(f.path, path));
@@ -105,11 +111,11 @@ export function shareOf(field: QueryField): string {
 }
 
 /** Those that start with what is typed, then those that have it somewhere; what is written out already has nothing to add. */
-function offer(all: readonly Suggestion[], typed: string, start: number, end: number): Suggestions | null {
+function offer(all: readonly Suggestion[], typed: string, start: number, end: number, isWritten = false): Suggestions | null {
   const wanted = typed.toLowerCase();
   // A word of the language is one in any case, a property only in its own.
   const isWord = WHOLE_WORDS.has(wanted);
-  const isDone = isWord || all.some(s => s.text === typed);
+  const isDone = isWritten || isWord || all.some(s => s.text === typed);
   const starts = all.filter(s => s.text.toLowerCase().startsWith(wanted) && s.text !== typed && !(isWord && s.text === wanted));
   const has    = wanted.length > 1 ? all.filter(s => !s.text.toLowerCase().startsWith(wanted) && s.text.toLowerCase().includes(wanted.replace(/^'/, ''))) : [];
   const items  = [...starts, ...has].slice(0, MAX_ITEMS);

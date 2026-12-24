@@ -7,6 +7,7 @@ using Ameto.Server;
 using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.TraceQL;
 
 namespace Ameto.Integration.Tests;
 
@@ -261,6 +262,23 @@ public sealed class TraceSpanSourceTests : IDisposable
         Assert.InRange(taken, 5, 30);   // the page it was in, and no other
     }
 
+    /// <summary>The store looks at the clock between its blocks alone, and a block of slow questions is minutes.</summary>
+    [Fact]
+    public async Task Out_of_time_no_more_spans_are_asked_about()
+    {
+        var e = Engine("slow");
+        for (int i = 0; i < 400; i++) e.WriteSpan(Item(i));
+        Flush(e);
+        for (int i = 400; i < 800; i++) e.WriteSpan(Item(i));
+
+        using var time = new CancellationTokenSource();
+        int found = 0;
+        var pages = new Pages(e) { Found = () => { if (++found == 20) time.Cancel(); } };
+        await foreach (var _ in new TraceSpanSource(pages).ScanAsync(Filter("@duration >= 0"), null, null, int.MaxValue, new SpanScanReport(), time.Token)) { }
+        Assert.Equal(20, found);
+        Assert.Equal(time.Token, Assert.Single(pages.Scans).Stop);
+    }
+
     /// <summary>A store that has shut down answers every read with nothing, which must not look like an answer (#95).</summary>
     [Fact]
     public async Task A_store_that_has_shut_down_is_said()
@@ -274,6 +292,96 @@ public sealed class TraceSpanSourceTests : IDisposable
     }
 
     // ── What it costs ─────────────────────────────────────────────────────────
+
+    /// <summary>Spans that carry the bodies of requests are read fewer at a time, and none is lost where the page changes.</summary>
+    [Fact]
+    public async Task A_page_is_as_long_as_its_spans_are_small()
+    {
+        Assert.Equal(TraceSpanSource.PageSpans, TraceSpanSource.NextPage(700, TraceSpanSource.PageSpans));
+        Assert.Equal(TraceSpanSource.PageBytes / 20_000, TraceSpanSource.NextPage(20_000, TraceSpanSource.PageSpans));
+        Assert.Equal(TraceSpanSource.ShortestPage, TraceSpanSource.NextPage(4_000_000, TraceSpanSource.PageSpans));
+        Assert.Equal(7, TraceSpanSource.NextPage(4_000_000, 7));
+
+        var e = Engine("heavy");
+        var body = new byte[20_005];
+        (body[0], body[1], body[2]) = (0x81, 0xA1, (byte)'B');      // { "B": bin16 }
+        (body[3], body[4], body[5]) = (0xC5, 19_999 >> 8, 19_999 & 0xFF);
+        for (int i = 0; i < 2_000; i++)
+            e.WriteSpan(new SpanIngestItem
+            {
+                TraceId = new TraceId(1, 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = BaseNano + i, DurationNanos = 1,
+                Name = "a", ServiceName = "s", AttributesBytes = body,
+            });
+        var pages = new Pages(e);
+        Assert.Equal(2_000, (await ScanAsync(pages, null)).Spans.Select(static s => s.SpanId).Distinct().Count());
+        Assert.Equal(TraceSpanSource.FirstPage, pages.Scans[0].Limit);
+        Assert.All(pages.Scans.Skip(1), static scan => Assert.InRange(scan.Limit, 300, 450));
+    }
+
+    /// <summary>What the filter says of the time and of the trace is not left for it to say of every span there is.</summary>
+    [Fact]
+    public async Task The_store_is_asked_for_no_more_than_the_filter_can_find()
+    {
+        var e = Engine("asked");
+        for (int i = 0; i < 100; i++) e.WriteSpan(Item(i));
+
+        var pages = new Pages(e);
+        await ScanAsync(pages, "@t >= '2026-09-01T12:00:00.05Z' and @t < '2026-09-01T12:00:00.08Z'", Base.AddDays(-1), Base.AddDays(1));
+        var scan = Assert.Single(pages.Scans);
+        Assert.InRange(scan.FromNano, BaseNano + 49 * Ms, BaseNano + 50 * Ms);
+        Assert.InRange(scan.ToNano,   BaseNano + 79 * Ms, BaseNano + 80 * Ms + 99);
+
+        pages = new Pages(e);
+        Assert.Equal(5, (await ScanAsync(pages, "@tr = '00000000000000a00000000000000007'")).Spans.Count);
+        Assert.Equal((1, 0), (pages.Traces, pages.Scans.Count));
+
+        pages = new Pages(e);
+        await ScanAsync(pages, null, count: 10);
+        Assert.Equal(10, Assert.Single(pages.Scans).Limit);
+    }
+
+    /// <summary>The store, with what is asked of it written down.</summary>
+    private sealed class Pages(ITraceProvider store) : ITraceProvider
+    {
+        public List<SpanScan> Scans { get; } = [];
+
+        public int Traces { get; private set; }
+
+        /// <summary>Called for every span the filter answers yes about.</summary>
+        public Action? Found { get; init; }
+
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default)
+        {
+            Traces++;
+            return store.GetTraceAsync(traceId, ct);
+        }
+
+        public IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null, SpanStatusCode? status = null,
+            long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null, int limit = 200,
+            IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, CancellationToken ct = default)
+        {
+            Scans.Add(scan);
+            return store.ScanSpansAsync(Found is null ? scan : new SpanScan
+            {
+                FromNano = scan.FromNano, ToNano = scan.ToNano, Limit = scan.Limit, Budget = scan.Budget, Stop = scan.Stop,
+                Predicate = new Told(scan.Predicate, Found),
+            }, floor, ct);
+        }
+
+        private sealed class Told(SpanPredicate inner, Action found) : SpanPredicate
+        {
+            public override bool? Evaluate(SpanRecord span)
+            {
+                bool? answer = inner.Evaluate(span);
+                if (answer == true) found();
+                return answer;
+            }
+        }
+    }
 
     /// <summary>
     /// A scan asks its filter about every span, and there may be millions: one that does not match costs no object of its own.

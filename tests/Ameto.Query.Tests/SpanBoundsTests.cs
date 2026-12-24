@@ -45,6 +45,7 @@ public sealed class SpanBoundsTests
     [InlineData("@service like 'sh%'",                                            "")]
     [InlineData("@service = http.host",                                           "")]     // of two fields nothing is known beforehand
     [InlineData("@duration > http.server.duration",                               "")]
+    [InlineData("@parent = http.parent",                                          "")]
     [InlineData("@duration > '5'",                                                "")]
     [InlineData("service = 'shop' and status = 'Error' and duration > 5 and parent = null", "")]   // attributes of those names
     [InlineData("http.route = '/a'",                                              "")]

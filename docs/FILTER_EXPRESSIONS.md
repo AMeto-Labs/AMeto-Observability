@@ -110,8 +110,8 @@ property will do in place of `@tr`, and the two need not be the same:
 `RequestId in (select CorrelationId where @l = 'Error')`.
 
 - The subquery is `select <one property> [from events | from spans] where <filter>`, with `not in` as
-  well. Without `from` it reads what the query around it does. It reads the same time window as the query around it, so a trace is found when the event it is found
-  by is inside the window.
+  well; `from events, spans` reads both. Without `from` it reads what the query around it does. It reads
+  the same time window, so a trace is found when the event it is found by is inside the window.
 - It may hold a subquery of its own. One filter has 8 at most.
 - It uses at most 10,000 values, the newest, and the values of all the subqueries of a filter may take
   8 MB. The answer says so when there were more. A `not in` that does not have all of them shows
@@ -182,8 +182,12 @@ order by p95 desc
 | `@t`, `@tr`, `@sp`, `@service` | As an event has them. `@t` is when the span started. |
 
 - An attribute goes by its own name, as a property does: `http.route`, `db.system`,
-  `['messaging.system']`. `Name` and `Duration` without the `@` are attributes too.
+  `['messaging.system']`. `Name` and `Duration` without the `@` are attributes too. The words that mean a
+  field of an event — `Timestamp`, `TraceId`, `SpanId`, `ServiceName`, `Level`, `Message`, `Id` and the like —
+  mean it here as well, so there is no way to an attribute that is called just that.
 - A field only the events have (`@l`, `@mt`, `@x`, `@id`) is refused, with the field of a span that says it.
+- `select *` has `@t`, `@service`, `@name`, `@duration` and `@status`, then `@kind`, `@tr`, `@sp` and
+  `@parent` where a row has them, and the attributes.
 - Plain words are looked for in the span's name and in its attributes: `from spans where checkout`.
 - The time window is that of the spans' start.
 - `@tr = '…'` reads that trace alone. Conditions on `@service`, `@status` and `@duration`, and
@@ -206,7 +210,8 @@ where @tr in (select @tr from spans where @duration > 1000)
 group by @tr
 ```
 
-`count(*)` counts both, `count(@mt)` the events and `count(@name)` the spans.
+`count(*)` counts both, `count(@mt)` the events and `count(@name)` the spans. `select *` has `@t` and
+`@service`, and of the other fields those that one of the rows has.
 
 A subquery may read the other source, either way, and the Logs page takes such a filter too: the events of
 the traces that were slow, or the spans of those that logged an error.

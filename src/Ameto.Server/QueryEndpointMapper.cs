@@ -174,9 +174,11 @@ public static class QueryEndpointMapper
         reads.HasFlag(QuerySource.Events) && LogStoreGate.IsClosed(storage) ? LogStoreGate.Closed :
         reads.HasFlag(QuerySource.Spans)  && traces is not null && LogStoreGate.IsClosed(traces) ? ClosedTraces : null;
 
+    internal const string ClosedTracesMessage =
+        "The trace store has shut down and cannot answer. Traces are available again once the server has restarted.";
+
     private static readonly IResult ClosedTraces = Results.Json(
-        new { error = "The trace store has shut down and cannot answer. Traces are available again once the server has restarted." },
-        statusCode: StatusCodes.Status503ServiceUnavailable);
+        new { error = ClosedTracesMessage }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     /// <summary>
     /// The table as JSON, written straight to the response. No DTO: a cell is whatever the event had

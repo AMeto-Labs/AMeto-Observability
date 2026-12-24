@@ -428,8 +428,9 @@ public static class FilterEvaluator
     /// Reads one resolved built-in field off the event. A switch over the enum compiles to a
     /// jump table, so the per-event cost is the frozen-dictionary probe in
     /// <see cref="BuiltinFields.TryResolve"/> plus one indirect branch — no allocation.
+    /// A field of the events alone is null on a span, whichever road asks for it.
     /// </summary>
-    private static object? ReadBuiltin(LogEvent ev, BuiltinField field) => field switch
+    private static object? ReadBuiltin(LogEvent ev, BuiltinField field) => ev is SpanEvent && !SpanFields.Shares(field) ? null : field switch
     {
         BuiltinField.Level                 => ev.Level.ToSeqString(),
         BuiltinField.MessageTemplate       => ev.MessageTemplate,
