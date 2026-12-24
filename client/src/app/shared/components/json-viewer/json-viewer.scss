@@ -171,6 +171,13 @@
 .jv-null    { color: #94A3B8; }   /* muted — null */
 .jv-empty   { color: #94A3B8; }   /* muted — empty {}/[]  */
 
+/* A document in a value stands beside its key, in the width the row leaves it. */
+.jv-row--doc { display: flex; align-items: flex-start; }
+.jv-row--doc > .jv-menu-btn,
+.jv-row--doc > .jv-key,
+.jv-row--doc > .jv-colon { flex: none; }
+.jv-doc { flex: 1; min-width: 0; }
+
 /* ── Search highlight ───────────────────────────────────────────── */
 mark.jv-hit {
   background: rgba(245, 158, 11, .35);

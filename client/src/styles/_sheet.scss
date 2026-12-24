@@ -77,6 +77,14 @@
   letter-spacing: var(--ls-caps);
   color: var(--txt-dim);
 }
+/* An expression, whose letters mean what they are: not in capitals. */
+.bs-key--code {
+  font-family: var(--font-code);
+  font-weight: var(--fw-regular);
+  text-transform: none;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
 .bs-value {
   font-size: var(--fs-md);
   color: var(--txt);

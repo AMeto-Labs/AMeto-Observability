@@ -1,0 +1,22 @@
+<div class="qt" role="grid" aria-label="Answer" tabindex="0" [attr.aria-rowcount]="table().rows.length" (keydown)="keydown($event)">
+  <div class="qt-headbox">
+    <div class="qt-row qt-head" role="row" [style.grid-template-columns]="grid()" [style.min-width.px]="width()" [style.transform]="'translateX(' + -left() + 'px)'">
+      <span class="qt-n"></span>
+      @for (c of columns(); track $index) {
+        <span class="qt-c" role="columnheader" [class.num]="c.numeric" [title]="c.name">{{ c.name }}</span>
+      }
+    </div>
+  </div>
+  <cdk-virtual-scroll-viewport class="qt-view" [itemSize]="rowHeight" [minBufferPx]="240" [maxBufferPx]="600" (scroll)="scrolled($event)">
+    <div *cdkVirtualFor="let r of rows(); templateCacheSize: 0" class="qt-row" role="row" [attr.aria-rowindex]="r + 1"
+         [class.on]="picked()?.row === r" [style.grid-template-columns]="grid()" [style.min-width.px]="width()">
+      <span class="qt-n">{{ r + 1 }}</span>
+      @for (cell of cells(r); track $index; let c = $index) {
+        <span class="qt-c" role="gridcell" [class.num]="columns()[c].numeric" [class.absent]="cell.absent" [class.trace]="cell.trace"
+              [class.picked]="picked()?.row === r && picked()?.column === c" (click)="choose(r, c)">
+          @if (cell.badge) { <span class="qt-badge" [attr.data-format]="cell.badge">{{ cell.badge }}</span> }<span class="qt-v">{{ cell.text }}</span>
+        </span>
+      }
+    </div>
+  </cdk-virtual-scroll-viewport>
+</div>

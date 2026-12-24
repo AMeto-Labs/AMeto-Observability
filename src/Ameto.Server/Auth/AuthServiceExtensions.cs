@@ -126,6 +126,7 @@ internal static class AuthServiceExtensions
         services.AddSingleton(new AuthDatabase(dataDirectory));
         services.AddSingleton<AuthStore>();
         services.AddSingleton<SearchHistoryStore>();
+        services.AddSingleton<SavedQueryStore>();
         services.AddSingleton(issuer);
         services.AddSingleton<ApiKeyCache>();
         services.AddSingleton<SseTicketStore>();

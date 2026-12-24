@@ -1,0 +1,81 @@
+@if (!open()) {
+  <button type="button" class="dv-folded" aria-expanded="false" title="Open the document" (click)="toggle($event)">
+    <lucide-icon name="chevron-right" [size]="10" />
+    <span class="dv-badge" [attr.data-format]="doc().format">{{ badge() }}</span>
+    <span class="dv-preview">{{ preview() }}</span>
+  </button>
+} @else {
+  @if (head()) {
+    <div class="dv-head">
+      <button type="button" class="dv-fold" aria-expanded="true" title="Fold the document" (click)="toggle($event)">
+        <lucide-icon name="chevron-down" [size]="10" />
+        <span class="dv-badge" [attr.data-format]="doc().format">{{ badge() }}</span>
+      </button>
+      @if (doc().state === 'large') { <span class="dv-size">{{ size() }}</span> }
+      <span class="dv-grow"></span>
+      @if (document()) {
+        <div class="dv-seg" role="group" aria-label="View">
+          <button type="button" [class.on]="mode() === 'tree'" [attr.aria-pressed]="mode() === 'tree'" (click)="setMode($event, 'tree')">Tree</button>
+          <button type="button" [class.on]="mode() === 'text'" [attr.aria-pressed]="mode() === 'text'" (click)="setMode($event, 'text')">Text</button>
+        </div>
+      } @else if (!unreadable()) {
+        <button type="button" class="dv-ask" (click)="readLarge($event)">Show the tree</button>
+      }
+      <button type="button" class="dv-icon" aria-label="Copy the document" title="Copy" (click)="copy($event)">
+        <lucide-icon [name]="copied() ? 'check' : 'copy'" [size]="11" />
+      </button>
+      @if (actions) {
+        <button type="button" class="dv-icon" aria-label="View the full value" title="Full value" (click)="full($event)">
+          <lucide-icon name="maximize-2" [size]="11" />
+        </button>
+      }
+    </div>
+  } @else if (!document() && !unreadable()) {
+    <button type="button" class="dv-ask" (click)="readLarge($event)">Show the tree of {{ size() }}</button>
+  }
+
+  @if (document(); as d) {
+    @if (mode() === 'text') {
+      <pre class="dv-text">{{ d.pretty() }}</pre>
+    } @else {
+      <div class="dv-tree">
+        @for (line of lines(); track line.key) {
+          @if (line.kind === 'node') {
+            <div class="dv-line" [style.--depth]="line.depth">
+              @if (actions) {
+                <button type="button" class="dv-menu" [attr.aria-label]="line.node.name + ' actions'" title="Filter / copy"
+                        (click)="openMenu($event, line.node)">
+                  <lucide-icon [name]="menuIcon()" [size]="11" />
+                </button>
+              }
+              <span class="dv-indent"></span>
+              @if (line.inner) {
+                <button type="button" class="dv-node" [attr.aria-expanded]="line.open" (click)="toggleNode($event, line.node)">
+                  <lucide-icon [name]="line.open ? 'chevron-down' : 'chevron-right'" [size]="10" />
+                  <span class="dv-name" [attr.data-kind]="line.node.kind">{{ line.node.name }}</span>
+                  <span class="dv-note">{{ line.node.note }}</span>
+                </button>
+              } @else {
+                <span class="dv-leaf">
+                  <span class="dv-name" [attr.data-kind]="line.node.kind">{{ line.node.name }}</span>
+                  <span class="dv-value" [title]="line.node.value">{{ line.node.quoted ? '"' + line.node.value + '"' : line.node.value }}</span>
+                </span>
+              }
+            </div>
+          } @else {
+            <div class="dv-line" [style.--depth]="line.depth">
+              @if (actions) { <span class="dv-menu"></span> }
+              <span class="dv-indent"></span>
+              <button type="button" class="dv-node dv-more" (click)="showMore($event, line.node)">{{ line.left }} more…</button>
+            </div>
+          }
+        }
+      </div>
+    }
+  } @else {
+    <pre class="dv-text dv-text--start">{{ text().slice(0, 2000) }}</pre>
+    @if (unreadable()) {
+      <p class="dv-word">It starts like {{ badge() }} but is not a whole document, so there is no tree of it.</p>
+    }
+  }
+}

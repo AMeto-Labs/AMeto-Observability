@@ -1,0 +1,172 @@
+<header class="q-head">
+  <h1 class="q-title">Query</h1>
+  @if (!viewport.phone()) {
+    <button #nameBtn type="button" class="q-name" aria-haspopup="menu" (click)="openMenu(nameBtn, queries)">
+      <lucide-icon name="book-open" [size]="13" />
+      <span class="q-name-text">{{ store.open()?.name ?? 'New query' }}</span>
+      @if (store.changed()) { <span class="q-changed">· changed</span> }
+      <lucide-icon name="chevron-down" [size]="11" />
+    </button>
+  }
+  <span class="q-grow"></span>
+  @if (notice(); as n) { <span class="q-notice" role="status">{{ n }}</span> }
+  <button #rangeBtn type="button" class="btn q-ctl" aria-haspopup="dialog" [attr.aria-label]="'Time range: ' + store.range()" (click)="openRange(rangeBtn)">
+    <lucide-icon name="calendar" [size]="13" /><span class="q-range">{{ store.range() }}</span><lucide-icon name="chevron-down" [size]="11" />
+  </button>
+  @if (!viewport.phone()) {
+    <button type="button" class="btn q-ctl" [disabled]="!store.text().trim()" (click)="save()">Save</button>
+  }
+  <button type="button" class="btn primary q-ctl q-run" [disabled]="!store.text().trim()" title="Run the query (F5 or Ctrl+Enter)" (click)="store.run()">
+    <lucide-icon name="play" [size]="12" />Run
+    @if (!viewport.phone()) { <kbd class="q-kbd">F5</kbd> }
+  </button>
+</header>
+
+@if (viewport.phone()) {
+  <button type="button" class="q-pick" aria-haspopup="menu" #pickBtn (click)="openMenu(pickBtn, queries)">
+    <lucide-icon name="book-open" [size]="14" />
+    <span class="q-name-text">{{ store.open()?.name ?? 'New query' }}</span>
+    @if (store.changed()) { <span class="q-changed">· changed</span> }
+    <span class="q-grow"></span>
+    <lucide-icon name="chevron-down" [size]="13" />
+  </button>
+}
+
+<div class="q-main">
+  @if (!viewport.phone()) {
+    <app-query-side class="q-side"
+      [saved]="store.saved()" [openId]="store.openId()" [history]="store.history.recent()"
+      [fields]="store.fields()" [fieldsState]="store.fieldsState()"
+      (keep)="askName(null)" (openSaved)="openSaved($event)" (openText)="store.openText($event)"
+      (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields()" />
+  }
+
+  <div class="q-work">
+    <app-query-editor class="q-editor" [style.--lines]="lineCount()" [text]="store.text()" [fields]="store.fields()" [mistake]="store.marked()"
+      (textChange)="store.setText($event)" (run)="store.run()" />
+
+    <section class="q-answer" aria-label="Answer" [attr.aria-busy]="store.running()">
+      <div class="q-bar">
+        @if (!viewport.phone()) {
+          <div class="q-tabs" role="tablist" aria-label="View">
+            <button type="button" role="tab" [attr.aria-selected]="store.tab() === 'table'" (click)="setTab('table')">Table</button>
+            <button type="button" role="tab" [attr.aria-selected]="store.tab() === 'chart'" (click)="setTab('chart')">Chart</button>
+            <button type="button" role="tab" [attr.aria-selected]="store.tab() === 'json'" (click)="setTab('json')">JSON</button>
+          </div>
+        }
+        @if (store.running()) {
+          <span class="q-running">Running · {{ elapsed() }} s</span>
+        } @else if (store.answer(); as a) {
+          <span class="q-count">{{ count() }}@if (!viewport.phone()) { · {{ a.scanned.toLocaleString() }} {{ a.scanned === 1 ? 'event' : 'events' }} read} · {{ took() }}</span>
+        }
+        <span class="q-grow"></span>
+        @if (viewport.phone()) {
+          <div class="q-tabs" role="tablist" aria-label="View">
+            <button type="button" role="tab" [attr.aria-selected]="store.tab() !== 'chart'" (click)="setTab('table')">Rows</button>
+            <button type="button" role="tab" [attr.aria-selected]="store.tab() === 'chart'" (click)="setTab('chart')">Chart</button>
+          </div>
+        }
+        @if (store.running()) {
+          <button type="button" class="btn q-ctl" title="Cancel (Esc)" (click)="store.cancel()"><lucide-icon name="x" [size]="12" />Cancel</button>
+        }
+        <button type="button" class="btn q-ctl q-csv" [disabled]="!store.answer()?.rows?.length" aria-label="Download as CSV" title="Download as CSV" (click)="download()">
+          <lucide-icon name="download" [size]="13" />@if (!viewport.phone()) { CSV }
+        </button>
+      </div>
+      <div class="q-progress" [class.on]="store.running()" aria-hidden="true"></div>
+
+      @if (store.error(); as error) {
+        <p class="q-say q-error" role="alert"><lucide-icon name="triangle-alert" [size]="13" />{{ error }}</p>
+      }
+      @if (store.answer(); as a) {
+        @if (a.partial) {
+          <p class="q-say q-part"><lucide-icon name="info" [size]="13" /><span>Part of the answer: {{ a.partialReason || 'the query was stopped before it had read every event.' }}</span></p>
+        }
+        @if (a.omittedColumns) {
+          <p class="q-say q-part"><lucide-icon name="info" [size]="13" /><span>{{ a.omittedColumns.toLocaleString() }} more columns are not shown: name the ones you need in select.</span></p>
+        }
+        <div class="q-body" [class.stale]="stale()">
+          @if (a.rows.length === 0) {
+            <app-empty-state icon="search" text="Nothing in this window answers the query." />
+          } @else if (store.tab() === 'chart') {
+            <app-query-chart class="q-fill" [table]="a" />
+          } @else if (viewport.phone()) {
+            <div class="q-cards">
+              @for (card of cards(); track $index; let r = $index) {
+                <button type="button" class="q-card" (click)="openCard($event, r, card)">
+                  <span class="q-card-head" [class.trace]="headOf(card).trace">{{ headOf(card).text }}</span>
+                  <lucide-icon name="chevron-right" [size]="14" />
+                  @for (cell of card; track $index; let c = $index) {
+                    @if (cell !== headOf(card)) {
+                      <span class="q-card-k">{{ cell.name }}</span>
+                      <span class="q-card-v" [attr.data-column]="c" [class.absent]="cell.absent">@if (cell.badge) {<span class="q-badge" [attr.data-format]="cell.badge">{{ cell.badge }}</span>}{{ cell.text }}</span>
+                    }
+                  }
+                </button>
+              }
+              @if (unshown() > 0) { <button type="button" class="q-more" (click)="showMoreRows()">Show more · {{ unshown().toLocaleString() }} left</button> }
+            </div>
+          } @else if (store.tab() === 'json') {
+            <div class="q-json">
+              <app-json-viewer [value]="objects()" [initialExpanded]="true" />
+              @if (unshown() > 0) { <button type="button" class="q-more" (click)="showMoreRows()">Show more · {{ unshown().toLocaleString() }} left</button> }
+            </div>
+          } @else {
+            <app-query-table class="q-fill" [table]="a" [picked]="store.picked()" (pick)="store.pick($event)" />
+          }
+          @if (value(); as v) {
+            <app-query-value class="q-value" [open]="v" [traces]="seesTraces()" [narrowable]="narrowable()"
+              (closed)="store.pick(null)" (addColumn)="add($event)" (onlyRows)="narrow($event)"
+              (showEvents)="showEvents($event)" (showTrace)="showTrace($event)" />
+          }
+        </div>
+        @if (!viewport.phone() && store.tab() === 'table' && a.rows.length > 0) {
+          <footer class="q-foot"><span>{{ footnote() }}</span><span>Click a cell to see all of it</span></footer>
+        }
+      } @else if (store.running()) {
+        <app-empty-state text="Reading events…" />
+      } @else if (!store.error()) {
+        <app-empty-state icon="terminal" text="Write a query and run it with F5 or Ctrl+Enter. Ctrl+Space suggests fields and functions." />
+      }
+    </section>
+  </div>
+</div>
+
+<ng-template #queries>
+  <div class="q-menu" [class.phone]="viewport.phone()" role="menu">
+    @for (s of store.saved(); track s.id) {
+      <button type="button" role="menuitem" [class.on]="s.id === store.openId()" [title]="s.query" (click)="openSaved(s)">
+        <lucide-icon name="book-open" [size]="13" /><span class="q-name-text">{{ s.name }}</span>
+      </button>
+    }
+    @if (store.saved().length > 0) { <hr /> }
+    <button type="button" role="menuitem" (click)="clear()"><lucide-icon name="plus" [size]="13" />New query</button>
+    <button type="button" role="menuitem" [disabled]="!store.text().trim()" (click)="askName(null)"><lucide-icon name="save" [size]="13" />Save as…</button>
+    @if (store.open(); as o) {
+      @if (store.changed()) {
+        <button type="button" role="menuitem" (click)="closeMenu(); save()"><lucide-icon name="save" [size]="13" />Save the changes</button>
+      }
+      <button type="button" role="menuitem" (click)="askName(o)"><lucide-icon name="pencil" [size]="13" />Rename…</button>
+      <button type="button" role="menuitem" class="danger" (click)="remove(o)"><lucide-icon name="trash-2" [size]="13" />Delete “{{ o.name }}”</button>
+    }
+    <hr />
+    <button type="button" role="menuitem" [disabled]="!store.text().trim()" (click)="copyLink()"><lucide-icon name="share-2" [size]="13" />Copy a link to the query</button>
+  </div>
+</ng-template>
+
+<app-modal [open]="naming() !== null" [title]="naming()?.rename ? 'Rename the query' : 'Save the query'" [dismissable]="!saving()" (close)="naming.set(null)">
+  @if (naming(); as n) {
+    <form class="q-form" (submit)="$event.preventDefault(); keepName()">
+      <label class="q-form-l" for="q-name">Name</label>
+      <input id="q-name" class="field-input" cdkFocusInitial maxlength="120" autocomplete="off" placeholder="Operations of a service"
+             [value]="n.name" [attr.aria-invalid]="refused() ? true : null" [attr.aria-describedby]="refused() ? 'q-refused' : null"
+             (input)="rename($any($event.target).value)" />
+      @if (refused(); as r) { <p id="q-refused" class="q-form-e" role="alert">{{ r }}</p> }
+      <p class="q-form-n">Only you see it. To pass a query on, copy a link to it.</p>
+      <div class="q-form-a">
+        <button type="button" class="btn" [disabled]="saving()" (click)="naming.set(null)">Cancel</button>
+        <button type="submit" class="btn primary" [disabled]="saving() || !n.name.trim()">{{ n.rename ? 'Rename' : 'Save' }}</button>
+      </div>
+    </form>
+  }
+</app-modal>

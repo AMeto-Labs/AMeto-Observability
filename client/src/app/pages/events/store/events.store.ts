@@ -14,7 +14,7 @@ import {
   parseLevelsFromFilter, parseServicesFromFilter,
   setLevelsClause, setServicesClause, levelsParam,
   parseCustomDate, fmtDateInput, endOfMinuteIso, presetRange, parsePreset, customRangeLabel,
-  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery,
+  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery, hasSubquery,
 } from './events-filter.util';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
@@ -213,6 +213,10 @@ export const EventsStore = signalStore(
      * displayed came from `filter`, so what the controls say about it has to come from `filter`.
      */
     const isAggregation = computed(() => isAggregationQuery(store.filter()));
+    /** Why the applied query has no live tail, or null when it can have one. */
+    const tailless = computed(() =>
+      isAggregation()               ? 'An aggregation is a snapshot of a window — there is nothing for a tail to append' :
+      hasSubquery(store.filter())   ? 'A query with “in (select …)” looks its values up in a window — a live tail has none' : null);
 
     /**
      * Events list — narrowed client-side by quick-search, and by the service selection only while
@@ -346,7 +350,7 @@ export const EventsStore = signalStore(
       levelCounts, serviceCounts, totalCount, allLevelsActive, liveBufferSize,
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
-      isAggregation, restrictionCount,
+      isAggregation, tailless, restrictionCount,
     };
   }),
 
@@ -625,6 +629,9 @@ export const EventsStore = signalStore(
         loadAggregation(query);
         return;
       }
+
+      // The other question a tail refuses, asked by "Every event of each trace…": it ends the tail too, and is a search.
+      if (store.live() && hasSubquery(query)) stopLive();
 
       // Reconnect only for what the tail actually carries. It is opened with a filter and a
       // level set and nothing else, so a time-window or page-size change has nothing to apply.
@@ -1132,8 +1139,8 @@ export const EventsStore = signalStore(
 
     function toggleLive(): void {
       // An aggregation is a snapshot of a window, not a stream: there is nothing for a tail to
-      // append to a table of totals.
-      if (!store.live() && store.isAggregation()) return;
+      // append to a table of totals. A subquery's values are looked up in a window as well.
+      if (!store.live() && store.tailless()) return;
       if (store.live()) stopLive(); else startLive();
     }
 

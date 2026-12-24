@@ -324,6 +324,9 @@
   overflow: hidden;
 }
 
+/* Why a text that starts as a document is not drawn as one. */
+.d-doc-word { margin: 1px 0 3px; color: var(--txt-dim); font-family: var(--font-ui); font-size: var(--fs-meta); word-break: normal; }
+
 .d-empty {
   color: var(--txt-muted);
   font-size: var(--fs-sm);

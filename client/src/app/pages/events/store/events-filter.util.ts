@@ -1,4 +1,5 @@
 import { LEVELS, Level, levelShort } from '../../../core/models/event.model';
+import { jvJoinKey } from '../../../shared/components/json-viewer/json-viewer.actions';
 import { type TimePreset, QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
 /** The levels in the order every picker and chip strip lists them, each with its badge. */
@@ -36,9 +37,6 @@ export function parsePreset(raw: string | null): TimePreset | null {
   if (Object.hasOwn(LEGACY_PRESETS, raw)) return LEGACY_PRESETS[raw];
   return Object.hasOwn(PRESET_LABELS, raw) ? raw as TimePreset : null;
 }
-
-/** Safe identifier as accepted by the server-side lexer (letter/digit/_/@). */
-const IDENT_RE = /^[A-Za-z_@][A-Za-z0-9_@]*$/;
 
 /** The trailing token under the caret that the autocomplete popup completes — kept in shared/utils, which the shared filter field reads. */
 export { PREFIX_RE, currentPrefix } from '../../../shared/utils/filter-prefix';
@@ -382,7 +380,7 @@ export const BUILTIN_SUGGESTIONS = [
 
 /**
  * Walks a property bag and yields every reachable path in filter-language form
- * (`Foo.Bar`, `Foo['weird-key']`, `Tags[0]`). Arrays are traversed but only the
+ * (`Foo.Bar`, `Foo['weird-key']`, `@Properties['1'].Id`, `Tags[0]`). Arrays are traversed but only the
  * first element contributes suggestions — the goal is to expose shape, not values.
  */
 export function collectPropPaths(obj: unknown, prefix: string, out: Set<string>, depth: number): void {
@@ -394,7 +392,7 @@ export function collectPropPaths(obj: unknown, prefix: string, out: Set<string>,
   }
   if (typeof obj !== 'object') return;
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    const seg = IDENT_RE.test(k) ? (prefix ? `${prefix}.${k}` : k) : `${prefix}['${k.replace(/'/g, "\\'")}']`;
+    const seg = jvJoinKey(prefix, k);
     out.add(seg);
     collectPropPaths(v, seg, out, depth + 1);
   }
@@ -559,6 +557,11 @@ function servicesClause(expr: string, svcs: Set<string>): string {
  */
 export function isAggregationQuery(expr: string): boolean {
   return /^\s*select\s+(count|sum|min|max|avg)\s*\(/i.test(expr);
+}
+
+/** Whether a filter has `in (select …)` in it, said in a text apart: a window's values are looked up first, and a tail has no window. */
+export function hasSubquery(expr: string): boolean {
+  return /\bin\s*\(\s*select\b/i.test(expr.replace(/'(?:[^'\\]|\\[\s\S]|'')*'/g, "''"));
 }
 
 /** Comma-separated active levels for the `levels=` query param (undefined = all). */
