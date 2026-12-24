@@ -305,6 +305,35 @@ public sealed class McpFilterGuardTests
     }
 
     /// <summary>
+    /// <c>@Properties['Card']</c> is <c>Card</c> to the rules. A property that is itself called <c>@Properties</c> is
+    /// written back in its brackets, which is what the writer's own check that a text reads back is for: bare,
+    /// <c>@Properties.Customer.Card</c> is <c>Customer.Card</c>, a hidden field where the one judged was not.
+    /// </summary>
+    [Fact]
+    public void APropertySaidWithTheWord_IsJudgedAsItself_AndTheWordIsNeverWritten()
+    {
+        var vault  = new TokenVault();
+        var policy = Policy(McpMaskingMode.Standard, vault, Rule("Customer.Card", MaskAction.Hash), Rule("1.Card", MaskAction.Hash));
+
+        foreach (string path in (string[])["@Properties['Customer'].Card", "@Properties[Customer].Card", "@Properties.Customer.Card", "@properties[Customer][Card]",
+                                           "@Properties['1'].Card", "@Properties[1].Card", "@Properties.1.Card"])
+        {
+            Assert.Contains("hidden field", FilterGuard.Prepare($"{path} like '4%'", policy, vault).Error);
+            Assert.Contains("hidden field", FilterGuard.Prepare($"ci_contains({path}, '4')", policy, vault).Error);
+            Assert.Null(FilterGuard.Prepare($"has({path})", policy, vault).Error);
+        }
+
+        foreach (string path in (string[])["['@Properties'].Customer.Card", "['@properties'].Customer.Card", "@Properties['@Properties'].Customer.Card"])
+        {
+            var prepared = FilterGuard.Prepare($"{path} like '4%'", policy, vault);
+            Assert.Null(prepared.Error);   // another property, and no rule names it
+            string written = FilterGuard.Write(prepared.Node!);
+            Assert.Equal(FilterGuard.Describe(prepared.Node!), FilterGuard.Describe(FilterParser.Parse(written)));
+            Assert.NotEqual(FilterGuard.Describe(FilterParser.Parse("Customer.Card like '4%'")), FilterGuard.Describe(FilterParser.Parse(written)));
+        }
+    }
+
+    /// <summary>
     /// <c>[%]</c>, any element, is a position to the rules: <c>Items[%].Sku</c> is refused, and let through, where
     /// <c>Items[0].Sku</c> is, in every form of condition that takes it — and what runs reads back as what was judged.
     /// </summary>

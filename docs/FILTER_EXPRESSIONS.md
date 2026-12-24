@@ -62,7 +62,7 @@ the events. `spans` and `metrics` are known names that cannot be queried yet, an
 as such. A filter may start with `from events where …` too, wherever a filter goes; it is the
 same filter.
 
-**`select`.** Up to 32 columns: a property (`Elapsed`, `Order.Amount`, `['1'].ServiceId`), a
+**`select`.** Up to 32 columns: a property (`Elapsed`, `Order.Amount`, `@Properties['1'].ServiceId`), a
 built-in field (`@t`, `@l`, `@mt`, `@tr`, `@id`, …), or a value out of a document a property
 holds as text:
 
@@ -95,7 +95,7 @@ What one asks for is often on one event and what one wants to see on another: th
 `ServiceId`, the request has the `Body`, the reply has the code. A subquery finds the traces:
 
 ```
-@tr in (select @tr where ['1'].ServiceId = 9)
+@tr in (select @tr where @Properties['1'].ServiceId = 9)
 ```
 
 It is a filter, so the Logs page takes it as well, and shows **every** event of those traces. Any
@@ -118,12 +118,12 @@ Grouped by the trace, each column takes its value from whichever event has it:
 
 ```
 select @tr,
-       first(['1'].Order.Amount)                as amount,
+       first(@Properties['1'].Order.Amount)     as amount,
        first(Body where has(Url))               as request,
        first(fromXml(Body, '/Reply/ErrorCode')) as code,
        max(duration)                            as ms
 from events
-where @tr in (select @tr where ['1'].ServiceId = 9)
+where @tr in (select @tr where @Properties['1'].ServiceId = 9)
 group by @tr
 limit 100
 ```
@@ -257,6 +257,34 @@ Bracket and dot segments may be freely mixed:
 `Outer['weird-key'].Inner['another-weird'].Value`.
 
 Inside the brackets, escape a literal single quote with `\'`.
+
+### `@Properties`: a property by its name
+
+`@Properties` stands for the event's properties, so a name that cannot stand bare at the start of a
+path can still be read as one. A message template with numbered holes, `Order {0} for {1}`, logs
+properties called `0` and `1`:
+
+```
+@Properties['1'].ServiceId = 9
+@Properties[1].ServiceId = 9
+@Properties.1.ServiceId = 9
+```
+
+The three are one path, and so is the shorter `['1'].ServiceId = 9`. It may stand wherever a property
+may: in a filter, in `select`, `group by` and `order by`, in a function and in an alert rule.
+
+- A name of letters, digits and `_` needs no quotes in these brackets: `@Properties[Elapsed]` is
+  `Elapsed`. Nor does a name that is a word of the language, which on its own is no property:
+  `@Properties[Values] = 5`. Any other goes in quotes, `@Properties['user-id']`; without them it is
+  refused.
+- A number right after `@Properties` is a name. Further on it is a position in a list, as in any
+  path: `@Properties['1'].Items[0]`.
+- The event's own fields have plain names as well (`Level`, `Message`, `Id` and the others under
+  [Built-in CLEF fields](#built-in-clef-fields)), and a property of such a name cannot be told from the field.
+  `@Properties['Message']` is refused for that reason: answered with the field it would be wrong.
+- Alone, with no name after it, `@Properties` is refused; `select *` shows every property.
+- A version before it finds nothing for such a filter, without an error. To go back to one, write
+  the names in the alert rules without `@Properties` first: `['1'].ServiceId`.
 
 ### Lists: `[0]` and `[%]`
 

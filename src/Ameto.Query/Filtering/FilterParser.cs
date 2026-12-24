@@ -1333,7 +1333,8 @@ public sealed class FilterParser
     /// contain dots (the lexer merges <c>Foo.Bar</c> into a single token); those
     /// are also treated as segment separators. A path may also start with a
     /// bracket-quoted segment, e.g. <c>['1']['$type']</c>, which is necessary
-    /// when the top-level property name is not a valid identifier.
+    /// when the top-level property name is not a valid identifier, or with
+    /// <see cref="PropertyPath.PropertiesWord"/>, whose brackets take a bare name as well: <c>@Properties[Elapsed]</c>.
     /// A <c>[%]</c> is any element of the list there (<see cref="PropertyPath.AnyElement"/>); where one may stand is
     /// for the caller to say (<see cref="RefuseAnyElement"/>), and the first one's place is left in <c>_anyElementAt</c>.
     /// </summary>
@@ -1343,7 +1344,24 @@ public sealed class FilterParser
         var segs = new List<string>(4);
         _anyElementAt = -1;
 
-        if (t.Kind == TokenKind.Ident)
+        bool byName = t.Kind == TokenKind.Ident && StartsWithPropertiesWord(t.Raw);
+        if (byName)
+        {
+            _pos++;
+            if (t.Raw.Length > PropertyPath.PropertiesWord.Length + 1)
+                foreach (var s in t.Raw[(PropertyPath.PropertiesWord.Length + 1)..].Split('.')) segs.Add(s);
+            else if (t.Raw.Length == PropertyPath.PropertiesWord.Length && PeekKind() == TokenKind.LBracket)
+            {
+                if (PeekKind(1) == TokenKind.AnyElement) throw NoElementBeforeAName(Peek().Pos);
+                // The event is a map, so a number here is a name too: @Properties[1] is the property called 1.
+                string name = ReadNamedSegment();
+                segs.Add(PropertyPath.IsIndexSegment(name) ? name[1..] : name);
+            }
+            else
+                throw new FormatException(
+                    $"Expected the name of a property after {t.Raw} at pos {t.Pos}, as in {PropertyPath.PropertiesWord}['1'].Id or {PropertyPath.PropertiesWord}[Elapsed]");
+        }
+        else if (t.Kind == TokenKind.Ident)
         {
             _pos++;
             foreach (var s in t.Raw.Split('.')) segs.Add(s);
@@ -1351,10 +1369,7 @@ public sealed class FilterParser
         else if (t.Kind == TokenKind.LBracket)
         {
             // An event is a map, not a list: before the first name there is no element to be any of.
-            if (PeekKind(1) == TokenKind.AnyElement)
-                throw new FormatException(
-                    $"Expected a property name before [%] at pos {t.Pos}: [%] is any element of the list a property holds, " +
-                    "as in items[%].id");
+            if (PeekKind(1) == TokenKind.AnyElement) throw NoElementBeforeAName(t.Pos);
             _pos++;
             segs.Add(ReadBracketSegment());
             Consume(TokenKind.RBracket);
@@ -1369,11 +1384,16 @@ public sealed class FilterParser
             if (PeekKind() == TokenKind.LBracket)
             {
                 int bracketPos = Peek().Pos;
-                _pos++;
-                string seg = ReadBracketSegment();
+                string seg;
+                if (byName) seg = ReadNamedSegment();
+                else
+                {
+                    _pos++;
+                    seg = ReadBracketSegment();
+                    Consume(TokenKind.RBracket);
+                }
                 if (_anyElementAt < 0 && seg == PropertyPath.AnyElement) _anyElementAt = bracketPos;
                 segs.Add(seg);
-                Consume(TokenKind.RBracket);
             }
             else if (PeekKind() == TokenKind.Dot)
             {
@@ -1386,7 +1406,53 @@ public sealed class FilterParser
             }
             else break;
         }
-        return string.Join(PropertyPath.Separator, segs);
+        string path = string.Join(PropertyPath.Separator, segs);
+
+        // The event's own fields answer to plain names too (Level, Message, Id), and a path has no way to say "the
+        // property and not the field". Read as the field, this would be a quiet wrong answer to a question that names
+        // a property outright; refused, it can be given its meaning later without changing an answer.
+        if (byName && BuiltinFields.TryResolve(path, out _))
+            throw new FormatException(
+                $"{PropertyPath.ToDisplay(path)} at pos {t.Pos} is the name of the event's own field, and a property of that name " +
+                $"cannot be asked for with {PropertyPath.PropertiesWord}: for the field, write {PropertyPath.ToDisplay(path)} alone");
+        return path;
+    }
+
+    /// <summary>Whether an identifier is the word, or the word and names after a dot: the lexer takes both as one.</summary>
+    private static bool StartsWithPropertiesWord(string ident)
+    {
+        int dot = ident.IndexOf('.');
+        return PropertyPath.IsPropertiesWord(dot < 0 ? ident : ident.AsSpan(0, dot));
+    }
+
+    private static FormatException NoElementBeforeAName(int pos) => new(
+        $"Expected a property name before [%] at pos {pos}: [%] is any element of the list a property holds, as in items[%].id");
+
+    /// <summary>
+    /// A bracket of a path that starts with <see cref="PropertyPath.PropertiesWord"/>, both its ends included: what any bracket takes,
+    /// or a bare name, which reads as it does outside of brackets. The lexer drops a character it has no meaning for, so
+    /// <c>[$type]</c> comes here as <c>[type]</c>: a name that does not fill its brackets is refused, not read as another.
+    /// </summary>
+    private string ReadNamedSegment()
+    {
+        int open = Peek().Pos;
+        _pos++;
+        var t = Peek();
+        if (t.Kind is TokenKind.String or TokenKind.AnyElement)
+        {
+            string quoted = ReadBracketSegment();
+            Consume(TokenKind.RBracket);
+            return quoted;
+        }
+
+        bool number = t.Kind == TokenKind.Number;
+        bool name   = t.Raw.Length > 0 && (char.IsLetter(t.Raw[0]) || t.Raw[0] is '_' or '@');
+        if (!number && !name || t.Pos != open + 1 || PeekKind(1) != TokenKind.RBracket || _tokens[_pos + 1].Pos != t.Pos + t.Raw.Length)
+            throw new FormatException(
+                $"Expected a name in the brackets at pos {open}: one with anything but letters, digits and _ in it goes in quotes, " +
+                $"as in {PropertyPath.PropertiesWord}['user-id']");
+        _pos += 2;
+        return number ? PropertyPath.IndexMarker + t.Raw : t.Raw.Replace('.', PropertyPath.Separator);
     }
 
     /// <summary>
