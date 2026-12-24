@@ -27,6 +27,10 @@ describe('Groups — the numbers of a row', () => {
     expect(sharePct(3902, 12431)).toBe('31.4 %');
     expect(sharePct(4, 12431)).toBe('< 0.1 %');
     expect(sharePct(12431, 12431)).toBe('100.0 %');
+    expect(sharePct(12492, 12497)).toBe('> 99.9 %');   // 99.96 %: five events are another group's
+    expect(sharePct(12496, 12497)).toBe('> 99.9 %');
+    expect(sharePct(19990, 20000)).toBe('> 99.9 %');   // 99.95 % rounds to all of them
+    expect(sharePct(19989, 20000)).toBe('99.9 %');     // 99.945 % does not
     expect(sharePct(6, 12431)).toBe('< 0.1 %');   // 0.048 %
     expect(sharePct(7, 12431)).toBe('0.1 %');     // 0.056 %
     expect(sharePct(0, 12431)).toBe('0.0 %');

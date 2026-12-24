@@ -22,11 +22,17 @@ export function fmtDay(ms: number): string {
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-/** A group's part of the events, to a tenth of a percent: `31.4 %`; `< 0.1 %` for one that rounds to none. */
+/**
+ * A group's part of the events, to a tenth of a percent: `31.4 %`. One that rounds to none is
+ * `< 0.1 %`, and one that rounds to all of them while others have a part is `> 99.9 %`: `100.0 %`
+ * is said only of a group that is all there is.
+ */
 export function sharePct(count: number, total: number): string {
   if (total <= 0) return '0.0 %';
   const v = Math.round((count / total) * 1000) / 10;
-  return count > 0 && v === 0 ? '< 0.1 %' : `${v.toFixed(1)} %`;
+  if (count > 0 && v === 0) return '< 0.1 %';
+  if (count < total && v === 100) return '> 99.9 %';
+  return `${v.toFixed(1)} %`;
 }
 
 /** The share bar's width: its part of {@link SHARE_BAR_PX}, and never less than a pixel. */
