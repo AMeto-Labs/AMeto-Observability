@@ -3,7 +3,9 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using MessagePack;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Ameto.Core;
@@ -630,5 +632,249 @@ public sealed class EventCountsStreamTests
         var next = await TestHelpers.CaptureSseAsync(client, Url("Elapsed >= 100", t0, t0.AddHours(2)));
         Assert.Equal("done", next.Terminal);
         Assert.Equal(9, next.Rows.Count);
+    }
+
+    // ── A reader that does not take what it is sent ──────────────────────────────
+
+    /// <summary>
+    /// A response body whose first <paramref name="lost"/> writes never finish: a reader that has
+    /// stopped taking what it is sent, for that long.
+    /// </summary>
+    private sealed class SlowBody(Stream inner, int lost) : Stream
+    {
+        private int _lost = lost;
+
+        public override bool CanRead  => false;
+        public override bool CanSeek  => false;
+        public override bool CanWrite => true;
+        public override long Length   => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken ct) => inner.FlushAsync(ct);
+        public override int  Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin)       => throw new NotSupportedException();
+        public override void SetLength(long value)                      => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            if (Interlocked.Decrement(ref _lost) >= 0) await Task.Delay(Timeout.Infinite, ct);
+            await inner.WriteAsync(buffer, ct);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+            WriteAsync(buffer.AsMemory(offset, count), ct).AsTask();
+    }
+
+    /// <summary>
+    /// Two search slots, a two-second budget, and a body that loses its first frame for a request
+    /// that asks for it with <c>slow=1</c>.
+    /// </summary>
+    private sealed class SlowReaderFactory : AmetoWebAppFactory
+    {
+        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = 2, Timeout = TimeSpan.FromSeconds(2) };
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureTestServices(static services => services.AddSingleton<IStartupFilter>(new SlowBodies()));
+        }
+
+        private sealed class SlowBodies : IStartupFilter
+        {
+            public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+            {
+                app.Use(static (ctx, rest) =>
+                {
+                    if (ctx.Request.Query.ContainsKey("slow")) ctx.Response.Body = new SlowBody(ctx.Response.Body, lost: 1);
+                    return rest(ctx);
+                });
+                next(app);
+            };
+        }
+    }
+
+    /// <summary>
+    /// The frames are sent under the count's budget, as the rows of a search are: the time a
+    /// reader takes to accept one is the request's time. A count whose first frame is not taken
+    /// ends when the budget does — with what it had counted, where it is a scan — and its slots
+    /// are free for the next request.
+    /// </summary>
+    [Theory]
+    [InlineData("Elapsed >= 100", 0, "done")]          // a scan: the count slot and a search slot
+    [InlineData("@l = 'Error'", 30, "query-error")]    // the headers, over a window wide enough to take a slot
+    public async Task A_frame_the_reader_does_not_take_is_waited_for_no_longer_than_the_budget(string filter, int daysBack, string ends)
+    {
+        using var factory = new SlowReaderFactory();
+        var client = factory.CreateClient();
+        var t0 = Start();
+        await SeedAsync(factory.Services.GetRequiredService<StorageEngine>(), t0);
+        var guard = factory.Services.GetRequiredService<QueryGuard>();
+
+        string url = Url(filter, t0.AddDays(-daysBack), t0.AddHours(2), bucket: daysBack > 0 ? 43_200 : BucketSeconds);
+        var sse = await TestHelpers.CaptureSseAsync(client, url + "&slow=1").WaitAsync(Patience);
+
+        Assert.Equal(HttpStatusCode.OK, sse.Status);
+        Assert.Equal(ends, sse.Terminal);
+        Assert.Equal(1, sse.TerminalCount);
+        if (ends == "done")
+        {
+            // The slice whose frame was lost is counted all the same, and said to be as far as the count got.
+            var last = sse.Rows[^1];
+            Assert.Contains("2s budget", last.GetProperty("partial").GetString());
+            long[] buckets = BucketsOf(last);
+            Assert.Equal(buckets[22], last.GetProperty("countedFrom").GetInt64());   // twenty-five buckets, three to a slice
+            Assert.True(last.GetProperty("total").GetInt64() > 0);
+        }
+        else
+        {
+            Assert.Empty(sse.Rows);
+            Assert.Contains("2s budget", sse.Error);
+        }
+
+        // Every slot is back: two searches and a count side by side.
+        var first  = await guard.TryEnterAsync(TimeSpan.FromMilliseconds(50), default, out _);
+        var second = await guard.TryEnterAsync(TimeSpan.FromMilliseconds(50), default, out _);
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        second.Value.Dispose();
+        Assert.True(guard.TryEnterCountNow(out var count));
+        count.Dispose();
+        first.Value.Dispose();
+
+        // And a reader that takes its frames is answered whole.
+        var whole = await TestHelpers.CaptureSseAsync(client, url);
+        Assert.Equal("done", whole.Terminal);
+        Assert.False(whole.Rows[^1].TryGetProperty("partial", out _));
+    }
+
+    /// <summary>A long budget, and the scripted store: a count that only its reader's leaving can end.</summary>
+    private sealed class UnhurriedStallingFactory(StallingScan scan) : AmetoWebAppFactory
+    {
+        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = 2, Timeout = TimeSpan.FromMinutes(10) };
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.ConfigureTestServices(services => services.AddSingleton<IQueryExecutor>(scan));
+        }
+    }
+
+    /// <summary>A reader that leaves while a slice is being read ends the read, and both slots come back.</summary>
+    [Fact]
+    public async Task A_reader_that_leaves_in_the_middle_of_a_count_gives_its_slots_back()
+    {
+        var scan = new StallingScan { Whole = 1 };
+        using var factory = new UnhurriedStallingFactory(scan);
+        var client = factory.CreateClient();
+        var guard  = factory.Services.GetRequiredService<QueryGuard>();
+        var t0     = Start();
+
+        using (var leaving = new CancellationTokenSource())
+        {
+            using var response = await client.GetAsync(
+                Url("Elapsed >= 100", t0, t0.AddHours(2)), HttpCompletionOption.ResponseHeadersRead, leaving.Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+            // The first slice is in, the second is being read and will not end by itself.
+            var deadline = DateTime.UtcNow + Patience;
+            while (scan.Asked < 2 && DateTime.UtcNow < deadline) await Task.Delay(20);
+            Assert.Equal(2, scan.Asked);
+            Assert.False(guard.TryEnterCountNow(out _), "the count holds the one count slot");
+
+            leaving.Cancel();
+        }
+
+        // Its slots come back once the read has noticed: a count and two searches side by side.
+        var until = DateTime.UtcNow + Patience;
+        QueryGuard.Lease count;
+        while (!guard.TryEnterCountNow(out count))
+        {
+            Assert.True(DateTime.UtcNow < until, "the count slot never came back");
+            await Task.Delay(20);
+        }
+        var search = await guard.TryEnterAsync(TimeSpan.FromSeconds(5), default, out _);
+        Assert.NotNull(search);
+        search.Value.Dispose();
+        count.Dispose();
+        Assert.Equal(2, scan.Asked);
+    }
+
+    // ── The ends of what a window can be ─────────────────────────────────────────
+
+    /// <summary>
+    /// A window may end at the last date there is — an "open end" some clients send — and begin
+    /// at the first: the axis is then some hundred and fifty columns, and the count is the count.
+    /// </summary>
+    [Theory]
+    [InlineData("Elapsed >= 100", false)]
+    [InlineData("Elapsed >= 100", true)]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    public async Task A_window_as_wide_as_dates_go_is_counted_like_any_other(string? filter, bool fromTheFirstDate)
+    {
+        using var factory = new AmetoWebAppFactory();
+        var client = factory.CreateClient();
+        var t0 = Start();
+        await SeedAsync(factory.Services.GetRequiredService<StorageEngine>(), t0);
+
+        var from = fromTheFirstDate ? DateTimeOffset.MinValue : t0;
+        var sse  = await TestHelpers.CaptureSseAsync(client, Url(filter, from, DateTimeOffset.MaxValue, bucket: null));
+
+        Assert.Equal(HttpStatusCode.OK, sse.Status);
+        Assert.Equal("done", sse.Terminal);
+        var last = sse.Rows[^1];
+        Assert.Equal(filter is null ? Events : Events - 100, last.GetProperty("total").GetInt64());
+        Assert.InRange(BucketsOf(last).Length, 100, 200);
+        Assert.True(last.GetProperty("bucketSeconds").GetInt32() > 0);
+
+        // The count the headers give for the same window, as a plain answer.
+        using var plain = await client.GetAsync(
+            $"/api/events/counts?from={Iso(from)}&to={Iso(DateTimeOffset.MaxValue)}");
+        Assert.Equal(HttpStatusCode.OK, plain.StatusCode);
+    }
+
+    /// <summary>
+    /// The last day there is, by the hour: its last bucket ends exactly one second past the last
+    /// date — the first edge that is not one.
+    /// </summary>
+    [Fact]
+    public async Task A_window_whose_last_bucket_ends_where_dates_do_is_counted()
+    {
+        using var factory = new AmetoWebAppFactory();
+        var client = factory.CreateClient();
+
+        var from = new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.Zero);
+        var sse  = await TestHelpers.CaptureSseAsync(client, Url("Elapsed >= 100", from, DateTimeOffset.MaxValue, bucket: 3600));
+
+        Assert.Equal("done", sse.Terminal);
+        var last = sse.Rows[^1];
+        Assert.Equal(24, BucketsOf(last).Length);
+        Assert.Equal(0, last.GetProperty("total").GetInt64());
+    }
+
+    /// <summary>
+    /// A bucket narrower than a chart can draw for its window — more than two thousand columns —
+    /// becomes the width a request that names none gets.
+    /// </summary>
+    [Theory]
+    [InlineData("Elapsed >= 100")]
+    [InlineData(null)]
+    public async Task A_bucket_too_narrow_for_its_window_is_widened(string? filter)
+    {
+        using var factory = new AmetoWebAppFactory();
+        var client = factory.CreateClient();
+        var t0 = Start();
+        await SeedAsync(factory.Services.GetRequiredService<StorageEngine>(), t0);
+
+        // Two hours in seconds would be 7 201 columns.
+        var sse  = await TestHelpers.CaptureSseAsync(client, Url(filter, t0, t0.AddHours(2), bucket: 1));
+        var last = sse.Rows[^1];
+
+        Assert.Equal("done", sse.Terminal);
+        Assert.Equal(60, last.GetProperty("bucketSeconds").GetInt32());
+        Assert.Equal(121, BucketsOf(last).Length);
+        Assert.Equal(filter is null ? Events : Events - 100, last.GetProperty("total").GetInt64());
     }
 }

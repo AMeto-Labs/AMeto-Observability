@@ -30,7 +30,18 @@ public sealed class EventsAroundAnAnchorTests : IClassFixture<AmetoWebAppFactory
 {
     private const int Events = 20, Cold = 10, TieFirst = 8, TieLast = 12;
 
-    private static readonly DateTimeOffset T0 = new(2026, 9, 14, 12, 0, 0, TimeSpan.Zero);
+    /// <summary>
+    /// An hour boundary three hours back. Not a fixed date: the host under test runs its retention
+    /// pass a minute after it starts, and a date that has grown older than a level's term would
+    /// lose its flushed half to it.
+    /// </summary>
+    private static readonly DateTimeOffset T0 = RecentHour();
+
+    private static DateTimeOffset RecentHour()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, 0, 0, TimeSpan.Zero).AddHours(-3);
+    }
 
     private static readonly Lock SeedGate = new();
     private static bool _seeded;

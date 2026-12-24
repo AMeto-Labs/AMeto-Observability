@@ -318,6 +318,27 @@ public sealed class LogVolumeScanTests(AggregationColumnsTests.Store store) : IC
         AssertSame(await FromEventsAsync(null, First, Last, 60, min, buckets), scan);
     }
 
+    /// <summary>
+    /// The server's own executor — the road that takes rows off a page's columns — asked on a token
+    /// that has already ended: nothing is added, the answer says so, and the next read is exact.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Elapsed > 3000")]
+    public async Task A_read_whose_time_is_already_up_adds_nothing_on_the_column_road_either(string? filter)
+    {
+        var (min, buckets) = Axis(60, First, Last);
+        var scan = new LogVolumeScan(_query, filter, CompiledFilter.Compile(filter), min, 60, buckets);
+
+        using var ended = new CancellationTokenSource();
+        ended.Cancel();
+        Assert.False(await scan.CountAsync(First, Last, ended.Token));
+        Assert.Equal(0, scan.Total);
+
+        Assert.True(await scan.CountAsync(First, Last, CancellationToken.None));
+        AssertSame(await FromEventsAsync(filter, First, Last, 60, min, buckets), scan);
+    }
+
     /// <summary>The second executor while a token that can be cancelled is in use, the first otherwise.</summary>
     private sealed class Switch(IQueryExecutor whole, IQueryExecutor cut) : IQueryExecutor
     {

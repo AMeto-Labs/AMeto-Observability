@@ -672,10 +672,11 @@ public static class EndpointMapper
                             await SafeErrorAsync(sse, LogStoreGate.ClosedMessage, ctx);
                             return Results.Empty;
                         }
+                        // Under the budget, as every frame below is.
                         await sse.WriteEventAsync(
                             CountsFrame(counts, headerLevels, buckets, bucketSeconds),
-                            EventCountsJsonContext.Default.EventCountsFrame, ctx.RequestAborted);
-                        await sse.WriteDoneAsync(ctx.RequestAborted);
+                            EventCountsJsonContext.Default.EventCountsFrame, deadline.Token);
+                        await SafeDoneAsync(sse, ctx);
                         return Results.Empty;
                     }
 
@@ -689,23 +690,33 @@ public static class EndpointMapper
                         // A slice is whole buckets, cut at the window's own ends: the axis starts at
                         // or before `from` and ends at or after `to`. One tick short of the next
                         // bucket, so no instant is in two slices.
+                        // The last bucket may end after the last date there is: the window's own end
+                        // stands in for an edge that is not a date. (A bucket never begins before the
+                        // first one: the axis starts at the bucket `from` is in.)
+                        long endSec   = (minB + hi + 1) * bucketSeconds;
                         var sliceFrom = DateTimeOffset.FromUnixTimeSeconds((minB + lo) * bucketSeconds);
-                        var sliceTo   = DateTimeOffset.FromUnixTimeSeconds((minB + hi + 1) * bucketSeconds).AddTicks(-1);
+                        var sliceTo   = endSec > MaxUnixSeconds ? toUtc : DateTimeOffset.FromUnixTimeSeconds(endSec).AddTicks(-1);
                         if (sliceFrom < fromUtc) sliceFrom = fromUtc;
                         if (sliceTo   > toUtc)   sliceTo   = toUtc;
 
                         if (!await scan.CountAsync(sliceFrom, sliceTo, deadline.Token)) break;
                         counted = lo;
 
-                        // On the request's token, not the budget's: a frame is a write, not a scan, and
-                        // one the budget cut short would take the slices already counted with it.
-                        await sse.WriteEventAsync(
-                            CountsFrame(scan, buckets, bucketSeconds, buckets[lo], partial: null),
-                            EventCountsJsonContext.Default.EventCountsFrame, ctx.RequestAborted);
+                        // Under the budget, as the rows of a search are sent: the time a reader takes
+                        // to accept a frame is the request's time too. A frame the budget cuts short
+                        // does not take the slices already counted with it: the ending below says
+                        // how far the count got.
+                        try
+                        {
+                            await sse.WriteEventAsync(
+                                CountsFrame(scan, buckets, bucketSeconds, buckets[lo], partial: null),
+                                EventCountsJsonContext.Default.EventCountsFrame, deadline.Token);
+                        }
+                        catch (OperationCanceledException) when (deadline.TimedOut) { break; }
                     }
 
                     if (counted == 0)
-                        await sse.WriteDoneAsync(ctx.RequestAborted);
+                        await SafeDoneAsync(sse, ctx);
                     else if (!deadline.TimedOut)
                         { /* the client left between two slices */ }
                     else if (counted == nBuckets)
@@ -1173,7 +1184,9 @@ public static class EndpointMapper
         int[] steps = { 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 21_600, 43_200, 86_400, 172_800, 604_800 };
         foreach (var s in steps)
             if (s >= raw) return s;
-        return (int)Math.Ceiling(raw / 604_800.0) * 604_800;
+        // Whole weeks, and no more of them than an int of seconds holds (about 68 years): a window
+        // of every date there is then has some 150 columns, not a width that wrapped round.
+        return (int)Math.Min(Math.Ceiling(raw / 604_800.0), int.MaxValue / 604_800) * 604_800;
     }
 
     /// <summary>
@@ -1260,6 +1273,21 @@ public static class EndpointMapper
             Total         = total,
             Levels        = [.. levels],
         };
+    }
+
+    /// <summary>The last second a <see cref="DateTimeOffset"/> can hold, as Unix seconds.</summary>
+    private const long MaxUnixSeconds = 253_402_300_799;
+
+    /// <summary>
+    /// The <c>done</c> that ends a count. Bounded by a deadline of its own, like
+    /// <see cref="SafeErrorAsync"/>: the budget may be spent by the time it is written.
+    /// </summary>
+    private static async Task SafeDoneAsync(SseJsonWriter sse, HttpContext ctx)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        try { await sse.WriteDoneAsync(cts.Token); }
+        catch { /* the client is gone, or will not read — nothing left to tell */ }
     }
 
     /// <summary>
