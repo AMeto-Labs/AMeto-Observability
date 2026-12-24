@@ -2,7 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, filter, map } from 'rxjs';
 import {
-  EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto,
+  EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto, EventGroupsDto,
 } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
@@ -309,6 +309,20 @@ export class ApiService {
       explainSilentFailure: report =>
         this.explainQueryFailure(params, 'The connection was lost', report),
     }));
+  }
+
+  /**
+   * The events a filter matches, counted by message template: the Groups view. One answer, which
+   * says itself how far back it reaches (`countedFrom`, `partial`).
+   */
+  getEventGroups(params: { filter?: string; from?: string; to?: string; limit?: number; newOnly?: boolean }): Observable<EventGroupsDto> {
+    const p = new URLSearchParams();
+    if (params.filter) p.set('filter', params.filter);
+    if (params.from) p.set('from', params.from);
+    if (params.to) p.set('to', params.to);
+    if (params.limit) p.set('limit', String(params.limit));
+    if (params.newOnly) p.set('newOnly', 'true');
+    return this.http.get<EventGroupsDto>(`/api/events/groups?${p.toString()}`);
   }
 
   /**

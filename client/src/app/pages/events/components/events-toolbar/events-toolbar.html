@@ -80,6 +80,9 @@
       <span>Aggregation — levels, services and page size come from the query itself</span>
     </div>
   } @else {
+    <!-- ── Events | Groups, the two halves across the row (design canvas, "LogsNext-groups-phone") ── -->
+    <div class="ph-strip ph-view"><app-events-view-switch class="wide" /></div>
+    @if (store.view() !== 'groups') {
     <!-- ── The level chips, scrolled sideways; the counts the filter bar shows wider ───────── -->
     <div class="ph-strip ph-chips">
       <button type="button" class="lc-chip lc-all" [class.active]="store.allLevelsActive()" [attr.aria-pressed]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
@@ -97,6 +100,7 @@
         </button>
       }
     </div>
+    }
   }
   }
 } @else {

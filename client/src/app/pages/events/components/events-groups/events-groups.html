@@ -1,0 +1,136 @@
+@let dto = store.groups();
+@if (!phone()) {
+  <!-- ── The header: the table's columns, and "New only" at the end of the last ───────────── -->
+  <div class="gr-head">
+    <span class="gh gh-stripe"></span>
+    <span class="gh gh-count">Count<lucide-icon name="arrow-down" [size]="9" /></span>
+    <span class="gh gh-share">Share</span>
+    <span class="gh gh-trend">Trend</span>
+    <span class="gh gh-level">Level</span>
+    <span class="gh gh-svc">Services</span>
+    <span class="gh gh-seen">First seen</span>
+    <span class="gh gh-seen">Last seen</span>
+    <span class="gh gh-tpl">
+      Message template
+      <button type="button" class="gr-new-only" [class.on]="store.groupsNewOnly()"
+              [attr.aria-pressed]="store.groupsNewOnly()"
+              (click)="store.setGroupsNewOnly(!store.groupsNewOnly())">New only</button>
+    </span>
+  </div>
+} @else {
+  <div class="gr-phone-bar">
+    <button type="button" class="gr-new-only" [class.on]="store.groupsNewOnly()"
+            [attr.aria-pressed]="store.groupsNewOnly()"
+            (click)="store.setGroupsNewOnly(!store.groupsNewOnly())">New only</button>
+  </div>
+}
+
+@if (newOnlyLine(); as line) {
+  <div class="gr-info"><lucide-icon name="info" [size]="11" /><span>{{ line }}</span></div>
+}
+@if (partial(); as why) {
+  <div class="gr-info gr-info--partial"><lucide-icon name="triangle-alert" [size]="11" /><span>{{ why }}</span></div>
+}
+
+<div class="gr-list" [class.gr-list--cards]="phone()">
+  @for (row of rows(); track $index; let i = $index) {
+    @if (phone()) {
+      <!-- ── A card per template ──────────────────────────────────────────────────────────── -->
+      <div class="gr-card" [attr.data-level]="row.level" role="button" tabindex="0"
+           (click)="toggle(i)" (keydown.enter)="toggle(i)">
+        <div class="gc-l1">
+          <b>{{ row.count }}</b>
+          @if (row.group.isNew) { <span class="gr-new">NEW</span> }
+          <span class="gr-badge">{{ row.levelShort }}</span>
+          <span class="gc-seen">{{ row.last.date }} {{ row.last.time }}</span>
+        </div>
+        <div class="gc-tpl" [innerHTML]="templates()[i]"></div>
+        <span class="gr-spark" aria-hidden="true">
+          @for (h of row.bars; track $index) { <i [style.height.px]="h"></i> }
+        </span>
+      </div>
+    } @else {
+      <div class="gr-row" [class.open]="open() === i" [class.fixed]="!canOpen(row)" [attr.data-level]="row.level"
+           role="button" tabindex="0" [attr.aria-expanded]="canOpen(row) ? open() === i : null"
+           (click)="toggle(i)" (keydown.enter)="toggle(i)">
+        <span class="gr-stripe"></span>
+        <span class="gr-count">
+          @if (canOpen(row)) { <lucide-icon name="chevron-right" [size]="10" class="gr-chev" /> }
+          <span class="gr-n">{{ row.count }}</span>
+        </span>
+        <span class="gr-share">
+          <span class="gr-track"><i [style.width.px]="row.shareWidth"></i></span>
+          <span class="gr-pct">{{ row.share }}</span>
+        </span>
+        <span class="gr-trend">
+          <span class="gr-spark" aria-hidden="true">
+            @for (h of row.bars; track $index) { <i [style.height.px]="h"></i> }
+          </span>
+        </span>
+        <span class="gr-level"><span class="gr-badge">{{ row.levelShort }}</span></span>
+        <span class="gr-svc" [title]="row.serviceList">
+          @if (row.service) {
+            <lucide-icon name="box" [size]="11" class="gr-svc-icon" />
+            <span class="gr-svc-name">{{ row.service }}</span>
+            @if (row.moreServices) { <span class="gr-svc-more">{{ row.moreServices }}</span> }
+          }
+        </span>
+        <span class="gr-seen"><span class="d">{{ row.first.date }} </span><span class="t">{{ row.first.time }}</span></span>
+        <span class="gr-seen"><span class="d">{{ row.last.date }} </span><span class="t">{{ row.last.time }}</span></span>
+        <span class="gr-tpl" [title]="row.group.template">
+          @if (row.group.isNew) { <span class="gr-new">NEW</span> }
+          <span class="gr-tpl-text" [innerHTML]="templates()[i]"></span>
+        </span>
+      </div>
+
+      @if (open() === i) {
+        <!-- ── The open row: its latest events, and what can be done with the group ─────────── -->
+        <div class="gr-open" [attr.data-level]="row.level">
+          <div class="go-cap">
+            @if (latestState() === 'loading') {
+              <span class="go-spin"></span>
+            } @else if (latestState() === 'failed') {
+              Could not read the latest events
+            } @else {
+              {{ latestCaption() }}
+            }
+          </div>
+          @for (ev of latest(); track ev.id) {
+            <div class="go-row">
+              <span class="go-ts"><span class="d">{{ ev.at | date: 'yyyy-MM-dd' }} </span><span class="t">{{ ev.at | date: 'HH:mm:ss.SSS' }}</span></span>
+              <span class="go-svc">
+                @if (ev.service) {
+                  <lucide-icon name="box" [size]="11" class="gr-svc-icon" />
+                  <span class="gr-svc-name">{{ ev.service }}</span>
+                }
+              </span>
+              <span class="go-msg" [innerHTML]="ev.html"></span>
+            </div>
+          }
+          <div class="go-acts">
+            <button type="button" class="go-btn go-btn--lead" (click)="showEvents(row)">Show events</button>
+            <button type="button" class="go-btn" (click)="exclude(row)">Exclude</button>
+            @if (canCreateAlert()) {
+              <button type="button" class="go-btn" (click)="createAlert(row)">Create alert…</button>
+            }
+            <button type="button" class="go-btn" (click)="copyTemplate(row)">Copy template</button>
+          </div>
+        </div>
+      }
+    }
+  }
+
+  @if (more(); as line) {
+    <div class="gr-more">{{ line }}</div>
+  }
+
+  @if (dto && dto.rows.length === 0 && store.groupsState() === 'done') {
+    @if (store.groupsNewOnly() && dto.total > 0) {
+      <app-empty-state icon="inbox" text="No new messages in this range"></app-empty-state>
+    } @else {
+      <app-empty-state icon="inbox" text="No events match the current filter"></app-empty-state>
+    }
+  }
+</div>
+
+<div class="gr-footer"><span>{{ footer() }}</span></div>

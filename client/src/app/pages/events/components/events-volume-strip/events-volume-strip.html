@@ -2,7 +2,7 @@
   @if (phone()) {
     <!-- ── The phone: 44 px of bars under the level chips; a tap moves the list ───────────── -->
     @if (chart(); as c) {
-      @if (!store.live() && !store.around()) {
+      @if (!store.live() && !store.around() && store.view() !== 'groups') {
         <section class="vsp" aria-label="Event count over time">
           <div class="vsp-bars" #bars role="img" [attr.aria-label]="phoneCaption()" (click)="onTap($event)">
             @for (bar of c.bars; track bar.startMs) {

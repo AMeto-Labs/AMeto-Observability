@@ -14,6 +14,7 @@ import {
   DateRangeDropdownComponent, DateDropdownController,
 } from '../../../../shared/components/date-range-dropdown/date-range-dropdown';
 import { EventsStore } from '../../store/events.store';
+import { EventsViewSwitchComponent } from '../events-view-switch/events-view-switch';
 import { LOGS_QUICK_RANGES, PRESET_LABELS } from '../../store/events-filter.util';
 import { fmtShort } from '../../store/events-volume.util';
 
@@ -25,7 +26,7 @@ import { fmtShort } from '../../store/events-volume.util';
  */
 @Component({
   selector: 'app-events-filter-bar',
-  imports: [LucideAngularModule],
+  imports: [LucideAngularModule, EventsViewSwitchComponent],
   templateUrl: './events-filter-bar.html',
   styleUrl: './events-filter-bar.scss',
   host: { style: 'display: contents' },

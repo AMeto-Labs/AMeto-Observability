@@ -64,9 +64,14 @@
   }
 
   <!-- Open -->
-  @if (viewable() || crossLabel()) {
+  @if (topValues() || viewable() || crossLabel()) {
     <div class="pm-group">
       <div class="pm-section">Open</div>
+      @if (topValues()) {
+        <button class="pm-item pm-item--accent" (click)="topValuesRequested.emit()">
+          <lucide-icon name="chart-bar" [size]="12" /> Top values
+        </button>
+      }
       @if (viewable()) {
         <button class="pm-item" (click)="viewValue.emit()">
           <lucide-icon name="maximize-2" [size]="12" /> Full value

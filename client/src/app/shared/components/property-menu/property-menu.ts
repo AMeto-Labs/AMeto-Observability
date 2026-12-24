@@ -15,7 +15,7 @@ const VIEWPORT_MARGIN = 8;
  *   Find: Search by key · And expression · Or expression — each with = / ≠;
  *         Any element, for a key inside an array
  *   Seek window: ± 5 / 15 / 30 s — for a date value
- *   Open: Full value · the cross-signal jump (“Find in logs” / “Find in traces”)
+ *   Open: Top values · Full value · the cross-signal jump (“Find in logs” / “Find in traces”)
  *
  * Purely presentational: renders fixed at (x, y) and emits intents; the host
  * page supplies the filter semantics (CLEF expressions vs TraceQL) and closes
@@ -44,6 +44,8 @@ export class PropertyMenuComponent {
   readonly propValue = input<string>('');
   /** Show the Find section (Search / And / Or). Copy-only fields pass false. */
   readonly findable = input<boolean>(true);
+  /** Show "Top values", first in Open — hosts that can count a property's values opt in. */
+  readonly topValues = input<boolean>(false);
   /** Show "View full value" — hosts that can render a full-value modal opt in. */
   readonly viewable = input<boolean>(false);
   /** Show the "Seek window (±)" section — set when the value is a date/timestamp. */
@@ -54,6 +56,8 @@ export class PropertyMenuComponent {
    *  asked of every element (`items[%].id`) as well as this one. */
   readonly wildcard = input<boolean>(false);
 
+  /** Show the most frequent values of this property (design canvas, "LogsNext-top-values"). */
+  readonly topValuesRequested = output<void>();
   /** Open the host's full-value modal — the row clamps to one line, this shows all of it. */
   readonly viewValue = output<void>();
   readonly copyValue = output<void>();

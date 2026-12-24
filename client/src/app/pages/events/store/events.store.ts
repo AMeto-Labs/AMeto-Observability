@@ -8,7 +8,7 @@ import {
 
 import { ApiService } from '../../../core/services/api.service';
 import { SearchHistoryService } from '../../../core/services/search-history.service';
-import { EventDto, LEVELS, AggregationDto, EventCountsFrameDto } from '../../../core/models/event.model';
+import { EventDto, LEVELS, AggregationDto, EventCountsFrameDto, EventGroupsDto } from '../../../core/models/event.model';
 import {
   TimePreset, DEFAULT_PRESET,
   parseLevelsFromFilter, parseServicesFromFilter,
@@ -62,6 +62,12 @@ const VOLUME_FRESH_MS = 15_000;
  * why), or not answered at all.
  */
 export type VolumeState = 'idle' | 'counting' | 'done' | 'partial' | 'failed';
+
+/** What the list area shows: the events, or their message templates counted. */
+export type EventsView = 'events' | 'groups';
+
+/** Where the Groups view's answer stands. */
+export type GroupsState = 'idle' | 'loading' | 'done' | 'failed';
 
 /** How many events a look-around reads on each side of its event, a load. */
 export const AROUND_PAGE = 50;
@@ -227,6 +233,19 @@ interface EventsState {
   volumeLevels: readonly string[] | null;
   /** True when the frame counts a tail's last fifteen minutes rather than the range. */
   volumeLive: boolean;
+  /**
+   * The list area: the events, or the message templates of the same filter and range, counted
+   * (design canvas, page `logs-next`, board "LogsNext-groups"). An aggregation's table and a
+   * look-around are shown whatever this says; a tail is of events, so it ends the Groups view.
+   */
+  view: EventsView;
+  /** The Groups view's answer; null while there is none. */
+  groups: EventGroupsDto | null;
+  groupsState: GroupsState;
+  /** Why the groups were not answered (`failed`). */
+  groupsError: string;
+  /** "New only": the templates the server first saw inside the range. */
+  groupsNewOnly: boolean;
   chartOpen: boolean;
   zoomReturn: ZoomReturn | null;
   /**
@@ -307,6 +326,11 @@ export const EventsStore = signalStore(
     volumeError: '',
     volumeLevels: null,
     volumeLive: false,
+    view: 'events',
+    groups: null,
+    groupsState: 'idle',
+    groupsError: '',
+    groupsNewOnly: false,
     chartOpen: loadChartOpen(),
     zoomReturn: null,
     hasNewer: false,
@@ -556,6 +580,8 @@ export const EventsStore = signalStore(
     let prependSeq = 0;
     // ── The count behind the chart ───────────────────────────────────────
     let volumeSub: Subscription | undefined;
+    /** The Groups view's request. */
+    let groupsSub: Subscription | undefined;
     /** Asks a tail's chart again every few seconds; nothing else re-asks a count. */
     let volumeTimer: ReturnType<typeof setInterval> | undefined;
     /**
@@ -793,6 +819,11 @@ export const EventsStore = signalStore(
       return d ? endOfMinuteIso(d) : undefined;
     }
 
+    /** The page's range as a request sends it now: for a count asked beside the list, of the same events. */
+    function queryRange(): { from: string; to?: string } {
+      return { from: getFromDate().toISOString(), to: getToDate() };
+    }
+
     /** Writes a preset's bounds as of now. `custom` leaves the current range untouched. */
     function applyPresetDates(preset: TimePreset): void {
       if (preset === 'custom') return;
@@ -815,6 +846,8 @@ export const EventsStore = signalStore(
         levels: null,
         size: store.pageSize() === 50 ? null : String(store.pageSize()),
         wrap: store.wrapMessages() ? '1' : null,
+        view: store.view() === 'groups' ? 'groups' : null,
+        new: store.view() === 'groups' && store.groupsNewOnly() ? '1' : null,
       };
       router.navigate([], { queryParams, replaceUrl: true });
     }
@@ -962,6 +995,73 @@ export const EventsStore = signalStore(
       refreshVolume(true);
     }
 
+    // ── The Groups view ─────────────────────────────────────────────────────
+    function clearGroups(): void {
+      groupsSub?.unsubscribe();
+      groupsSub = undefined;
+      if (store.groups() !== null || store.groupsState() !== 'idle')
+        patchState(store, { groups: null, groupsState: 'idle', groupsError: '' });
+    }
+
+    /**
+     * Counts the applied filter's events by message template, over the page's range. One answer,
+     * not a stream: the server reads the range from its newest end and says, in the answer, how
+     * far back it got. The rows of another question are not this one's, so they go at once.
+     */
+    function loadGroups(): void {
+      groupsSub?.unsubscribe();
+      patchState(store, { groups: null, groupsState: 'loading', groupsError: '' });
+      groupsSub = api.getEventGroups({
+        filter: store.filter() || undefined,
+        from: getFromDate().toISOString(),
+        to: getToDate(),
+        newOnly: store.groupsNewOnly(),
+      }).subscribe({
+        next: groups => {
+          patchState(store, { groups, groupsState: 'done' });
+          syncRoute();
+        },
+        error: (err: { error?: { error?: string } }) => {
+          // The server's own sentence where it sent one: a syntax error, a budget, a busy server.
+          patchState(store, { groupsState: 'failed', groupsError: err?.error?.error?.trim() || 'The groups could not be counted.' });
+        },
+      });
+    }
+
+    /**
+     * Shows the events or their groups. Either is the answer to the question on the page, so it is
+     * asked afresh — which ends a tail and a look-around: both are of events.
+     */
+    function setView(view: EventsView): void {
+      if (view === store.view()) return;
+      if (view === 'groups' && store.live()) endTail();
+      patchState(store, { view });
+      loadEvents();
+    }
+
+    /** "Show events" of a group: the list of the filter narrowed to its template. */
+    function showEvents(filter: string): void {
+      patchState(store, { view: 'events' });
+      applyFilter(filter);
+    }
+
+    /** The bell's "See all": every message first seen in the last day — the Groups view, new only, of no filter. */
+    function showNewMessages(): void {
+      if (store.live()) endTail();
+      patchState(store, {
+        view: 'groups', groupsNewOnly: true, filterInput: '', filter: '',
+        timePreset: DEFAULT_PRESET, zoomReturn: null,
+      });
+      loadEvents();
+    }
+
+    /** "New only": the templates first seen inside the range, or all of them. */
+    function setGroupsNewOnly(on: boolean): void {
+      if (on === store.groupsNewOnly()) return;
+      patchState(store, { groupsNewOnly: on });
+      if (store.view() === 'groups') loadGroups();
+    }
+
     // ── Actions ─────────────────────────────────────────────────────────────
     function loadEvents(): void {
       // Another question was asked: its answer is what the page shows, not the look-around.
@@ -986,9 +1086,27 @@ export const EventsStore = signalStore(
         clearNew();
         patchState(store, { live: false });
         clearVolume();
+        clearGroups();
         loadAggregation(query);
         return;
       }
+
+      // The groups of the range, in place of its rows: the chart and the level chips stay, they
+      // count the same filter.
+      if (store.view() === 'groups') {
+        querySub?.unsubscribe();
+        newerSub?.unsubscribe();
+        clearNew();
+        liveWasRunning = false;
+        patchState(store, {
+          loading: false, error: null, events: [], aggregation: null, hasMore: false,
+          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+        });
+        refreshVolume();
+        loadGroups();
+        return;
+      }
+      clearGroups();
 
       // Reconnect only for what the tail actually carries. It is opened with a filter and a
       // level set and nothing else, so a time-window or page-size change has nothing to apply.
@@ -1224,6 +1342,7 @@ export const EventsStore = signalStore(
     function jumpTo(barEndMs: number): void {
       // A look-around's chart shows where its event sits; its list is not the range's to move.
       if (store.around() || store.aggregation() !== null || isAggregationQuery(store.filter())) return;
+      if (store.view() === 'groups') return;   // there is no list to move
       const wasLive = store.live();
       const to = getToDate();
       const windowEnd = to ? new Date(to).getTime() : Date.now();
@@ -1667,6 +1786,8 @@ export const EventsStore = signalStore(
     }
 
     function startLive(): void {
+      // A tail is a list of events arriving: it takes the page back from the groups.
+      if (store.view() === 'groups') { clearGroups(); patchState(store, { view: 'events' }); }
       // Unsubscribe first: this is also the restart path when the filter or the level
       // selection changes mid-tail, and leaving the old stream running would interleave
       // rows the new filter excludes.
@@ -2086,6 +2207,7 @@ export const EventsStore = signalStore(
       const urlLevels = qp.get('levels');
       const urlSize = Number(qp.get('size'));
       const urlWrap = qp.get('wrap');
+      const urlGroups = qp.get('view') === 'groups';
 
       // A preset is relative, so a link carrying one opens on that preset from NOW — the `from`
       // beside it is only where the window started when the link was made. Explicit bounds are
@@ -2097,6 +2219,8 @@ export const EventsStore = signalStore(
         filterInput: urlFilter, filter: urlFilter, timePreset,
         // The link's own wrap wins; without one, the page comes back the way it was left.
         wrapMessages: urlWrap === null ? loadWrap() : urlWrap === '1',
+        view: urlGroups ? 'groups' : 'events',
+        groupsNewOnly: urlGroups && qp.get('new') === '1',
       };
       if (PAGE_SIZE_OPTIONS.includes(urlSize)) patch.pageSize = urlSize;
       if (timePreset === 'custom') { patch.customFrom = urlFrom; patch.customTo = urlTo; }
@@ -2133,6 +2257,7 @@ export const EventsStore = signalStore(
       newerSub?.unsubscribe();
       stopAround();
       stopVolume();
+      groupsSub?.unsubscribe();
       cancelFlushHandle();
       pending = [];
       held = [];
@@ -2142,6 +2267,12 @@ export const EventsStore = signalStore(
     }
 
     return {
+      setView,
+      setGroupsNewOnly,
+      retryGroups: loadGroups,
+      showEvents,
+      showNewMessages,
+      queryRange,
       initFromUrl,
       loadEvents,
       loadMore,

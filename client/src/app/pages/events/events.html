@@ -46,7 +46,7 @@
       <!-- Column headers — for the EVENT list. An aggregation's columns are whatever its
            query asked for, so it brings its own header; the phone's two-line rows have no
            columns to head. -->
-      @if (!store.aggregation() && !viewport.phone()) {
+      @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
       <div class="events-header">
         <span class="ev-h-stripe"></span>
         <span class="ev-h-col ev-h-ts">TIME <lucide-icon name="arrow-up" [size]="10" /></span>
@@ -61,7 +61,7 @@
       </div>
       }
 
-      @if (store.loading()) {
+      @if (store.loading() || store.groupsState() === 'loading') {
         <div class="loading-bar"></div>
       }
       @if (store.error()) {
@@ -90,6 +90,17 @@
             </button>
           </div>
         }
+      } @else if (store.view() === 'groups') {
+        <!-- The message templates of the same filter and range, counted: a table of its own, with
+             its own header and footer (design canvas, "LogsNext-groups"). -->
+        @if (store.groupsState() === 'failed') {
+          <div class="error-banner">
+            <lucide-icon name="circle-alert" [size]="14" />
+            {{ store.groupsError() }}
+            <button class="err-retry" (click)="store.retryGroups()">Retry</button>
+          </div>
+        }
+        <app-events-groups />
       } @else {
 
       <!-- Held arrivals. While the reader is scrolled away the tail stops writing entirely, so
@@ -253,6 +264,7 @@
           [phone]="viewport.phone()"
           [touch]="touch()"
           [surrounding]="true"
+          [topValuesRange]="store.queryRange"
           (surroundingRequested)="lookAround(ev)"
           (closed)="store.selectEvent(null)"
           (filterSelected)="store.applyFilter($event)"
@@ -269,6 +281,8 @@
           <app-signals-panel
             [currentFilter]="store.filter()"
             (filterSelected)="store.applyFilter($event); store.toggleSignalsPanel()"
+            (messageSelected)="store.showEvents($event); store.toggleSignalsPanel()"
+            (newMessagesRequested)="store.showNewMessages(); store.toggleSignalsPanel()"
             (closed)="store.toggleSignalsPanel()"
           />
         </app-bottom-sheet>
@@ -279,6 +293,8 @@
         <app-signals-panel
           [currentFilter]="store.filter()"
           (filterSelected)="store.applyFilter($event)"
+          (messageSelected)="store.showEvents($event)"
+          (newMessagesRequested)="store.showNewMessages()"
           (closed)="store.toggleSignalsPanel()"
         />
       }

@@ -30,6 +30,8 @@ import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services
 import { appPath } from '../../../../shared/utils/app-url';
 import { tqlString } from '../../../../shared/utils/traceql';
 import { composeFilter } from '../../store/events-filter.util';
+import { TopValuesTarget, topValuesQuery } from '../../store/events-top-values.util';
+import { EventsTopValuesComponent, TopValuesRange } from '../events-top-values/events-top-values';
 
 export interface PropEntry {
   /** Full dot-path usable in filter expressions, e.g. "Payload.Customer.Id" */
@@ -189,7 +191,7 @@ function wfFmtMs(ms: number): string {
   selector: 'app-event-detail',
   imports: [
     LucideAngularModule, NgTemplateOutlet, DatePipe, JsonViewerComponent, MetricSparkComponent,
-    ModalComponent, PropertyMenuComponent, BottomSheetComponent,
+    ModalComponent, PropertyMenuComponent, BottomSheetComponent, EventsTopValuesComponent,
   ],
   providers: [JsonViewerActions],
   templateUrl: './event-detail.html',
@@ -217,6 +219,11 @@ export class EventDetailComponent {
   surrounding = input<boolean>(false);
   /** "Surrounding events" was picked for this event. */
   surroundingRequested = output<void>();
+  /**
+   * Offers "Top values" in the property menus and the Service menu: the host's range, read when
+   * the count is asked. Null where the host has no list whose events to count.
+   */
+  topValuesRange = input<TopValuesRange | null>(null);
   /** Bind a timestamp to one side of the parent time-range inputs. */
   timeRangeBound = output<{ side: 'from' | 'to'; date: Date }>();
   /** Header close button — the parent hides the drawer. */
@@ -236,6 +243,13 @@ export class EventDetailComponent {
   menuPos   = signal({ x: 0, y: 0 });
   /** Shared property menu for a scalar top-level property (same menu the Traces page uses). */
   propMenu = signal<{ entry: PropEntry } | null>(null);
+  /**
+   * The property whose most frequent values are shown: in place of the Overview, or on a touch
+   * screen in a sheet over the event (design canvas, "LogsNext-top-values", "LogsNext-groups-phone").
+   */
+  topValues = signal<TopValuesTarget | null>(null);
+  /** Whether the menus offer it: the host gave a range, and the page's filter is one a count can be asked of. */
+  canTopValues = computed(() => this.topValuesRange() !== null && topValuesQuery(this.currentFilter(), '@service') !== null);
 
   // ── Trace waterfall state ─────────────────────────────────────────────
   readonly traceSpans        = signal<SpanDto[]>([]);
@@ -294,6 +308,7 @@ export class EventDetailComponent {
         this.metricsSubRef?.unsubscribe();
         this.menuType.set(null);
         this.propMenu.set(null);
+        this.topValues.set(null);
         this.jsonSearch.set('');
         this.messageModalOpen.set(false);
         this.valueModalOpen.set(false);
@@ -790,6 +805,31 @@ export class EventDetailComponent {
     this.propMenu.set(null);
   }
 
+  /** "Top values" of the property the menu is open on. */
+  propTopValues(): void {
+    const m = this.propMenu();
+    if (m) this.openTopValues({ path: m.entry.path, label: m.entry.label });
+  }
+
+  /** "Top values" of the Service menu: the services of the filter's events. */
+  serviceTopValues(): void {
+    this.openTopValues({ path: '@service', label: 'Service' });
+  }
+
+  /** One menu's item either way: the menu goes, and the view takes the Overview's place — or, on a touch screen, a sheet. */
+  private openTopValues(target: TopValuesTarget): void {
+    this.propMenu.set(null);
+    this.menuType.set(null);
+    this.topValues.set(target);
+    if (!this.touch()) this.detailTab.set('overview');
+  }
+
+  /** A row's `=` or `≠`, or "Open as table": the page's to run. The sheet goes; the drawer's view stays for the new filter. */
+  onTopValuesFilter(filter: string): void {
+    if (this.touch()) this.topValues.set(null);
+    this.filterSelected.emit(filter);
+  }
+
   /** Cross-signal jump: open the Traces page filtered by this attribute. */
   propFindInTraces(): void {
     const m = this.propMenu();
@@ -826,7 +866,7 @@ export class EventDetailComponent {
   }
 
   /**
-   * Escape closes the innermost open layer: context menu → modal → the drawer itself.
+   * Escape closes the innermost open layer: context menu → modal → the top values → the drawer itself.
    * Ignores an already-consumed key (e.g. the filter autocomplete calls preventDefault
    * on Escape) so one press never collapses two layers at once.
    */
@@ -839,6 +879,7 @@ export class EventDetailComponent {
     if (this.menuType())          { this.menuType.set(null);          return; }
     if (this.valueModalOpen())    { this.valueModalOpen.set(false);   return; }
     if (this.messageModalOpen())  { this.messageModalOpen.set(false); return; }
+    if (this.topValues())         { this.topValues.set(null);         return; }
     this.closed.emit();
   }
 

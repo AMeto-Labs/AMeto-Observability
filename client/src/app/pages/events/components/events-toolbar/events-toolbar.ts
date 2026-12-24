@@ -11,6 +11,7 @@ import { AuthService } from '../../../../core/services/auth.service';
 import { SearchHistoryService } from '../../../../core/services/search-history.service';
 import { ViewportService } from '../../../../core/services/viewport.service';
 import { EventsStore } from '../../store/events.store';
+import { EventsViewSwitchComponent } from '../events-view-switch/events-view-switch';
 import { BUILTIN_SUGGESTIONS, LEVEL_ITEMS } from '../../store/events-filter.util';
 import { fmtShort } from '../../store/events-volume.util';
 
@@ -34,7 +35,7 @@ const PHONE_RECENT_MAX = 5;
  */
 @Component({
   selector: 'app-events-toolbar',
-  imports: [LucideAngularModule, NgTemplateOutlet, FilterFieldComponent],
+  imports: [LucideAngularModule, NgTemplateOutlet, FilterFieldComponent, EventsViewSwitchComponent],
   templateUrl: './events-toolbar.html',
   styleUrls: ['./events-toolbar.scss', './events-toolbar.responsive.scss'],
   host: { style: 'display: contents' },

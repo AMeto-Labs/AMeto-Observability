@@ -24,6 +24,7 @@ import { EventListRowComponent } from './components/event-list-row/event-list-ro
 import { EventDetailComponent } from './components/event-detail/event-detail';
 import { MessageActionSheetComponent } from './components/message-action-sheet/message-action-sheet';
 import { AggregationTableComponent, aggRowSummary } from './components/aggregation-table/aggregation-table';
+import { EventsGroupsComponent } from './components/events-groups/events-groups';
 import { SignalsPanelComponent } from './signals-panel/signals-panel';
 import { AROUND_PAGE, EventsStore } from './store/events.store';
 import { fmtFull, fmtShort } from './store/events-volume.util';
@@ -135,7 +136,7 @@ export function withDaySeparators(rows: readonly EventDto[], today: string): Lis
     EventsToolbarComponent, EventsFilterBarComponent, EventsFilterSheetComponent, EventsVolumeStripComponent,
     EventsAroundBannerComponent,
     EventListRowComponent, EventDetailComponent, MessageActionSheetComponent, SignalsPanelComponent,
-    AggregationTableComponent,
+    AggregationTableComponent, EventsGroupsComponent,
   ],
   templateUrl: './events.html',
   // Two stylesheets: the component-style budget (angular.json) is checked per stylesheet, and

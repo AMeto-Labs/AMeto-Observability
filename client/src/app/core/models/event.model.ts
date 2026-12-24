@@ -112,6 +112,53 @@ export interface EventCountsFrameDto {
   partial?: string;
 }
 
+/** One message template of the Groups view (GET /api/events/groups). */
+export interface EventGroupDto {
+  /** The message template, or its beginning (`templateCut`). */
+  template: string;
+  /** True when the template is longer than `template` shows. */
+  templateCut?: boolean;
+  count: number;
+  /** The level most of the events have, by its full name. */
+  level: string;
+  /** The services the events came from, the one with most events first. */
+  services: string[];
+  /** True when there were more services than `services` names. */
+  moreServices?: boolean;
+  /** When the server first saw the template (unix milliseconds); it may be long before the range. */
+  firstSeen: number;
+  /** The latest event counted (unix milliseconds). */
+  lastSeen: number;
+  /** True when the server first saw the template inside the range. */
+  isNew?: boolean;
+  /** The events of each of the range's 24 bars, the oldest first. */
+  trend: number[];
+}
+
+/** The events a filter matches, counted by message template (GET /api/events/groups). */
+export interface EventGroupsDto {
+  from: string;
+  to: string;
+  /** Every event counted, whatever "new only" leaves out. */
+  total: number;
+  /** The groups that answer the request; `rows` are the largest of them. */
+  groups: number;
+  /** The groups of the range, new or not. */
+  allGroups: number;
+  rows: EventGroupDto[];
+  /** The groups `rows` leaves out, and their events. */
+  moreGroups: number;
+  moreEvents: number;
+  /** Events of templates past what one answer keeps apart; they are in `total`. */
+  otherEvents?: number;
+  /** Since when (unix milliseconds) the server has kept when it first saw a template. */
+  trackedSince: number;
+  /** The start (unix milliseconds) of what was counted; the range's own start unless `partial`. */
+  countedFrom: number;
+  /** Why the answer is not the whole of what was asked. */
+  partial?: string;
+}
+
 /** One row of an aggregation table (GET /api/events/aggregate). */
 export interface AggregationRowDto {
   /** Group key values, aligned with `keyColumns`. Null = the event carried no such value. */

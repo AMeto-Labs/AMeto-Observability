@@ -16,7 +16,7 @@ import {
   Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
   Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
-  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
+  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Table, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,
 } from 'lucide-angular';
 import { authInterceptor } from './core/interceptors/auth.interceptor';
@@ -34,7 +34,7 @@ const APP_ICONS = {
   Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
   Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
-  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
+  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Table, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,
 };
 
