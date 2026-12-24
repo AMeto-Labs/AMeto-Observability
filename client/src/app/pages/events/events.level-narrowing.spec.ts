@@ -101,4 +101,59 @@ describe('Events — the levels sent to the server never narrow the filter', () 
     });
     expect(sent.at(-1)).toEqual({ how: 'page', filter: EITHER, levels: undefined });
   });
+
+  /**
+   * The rows on screen answer the APPLIED filter. A level still being typed belongs to no request
+   * until it is applied: sent with the next page, it left that page with errors alone under a
+   * first page that had every level.
+   */
+  describe('a level typed and not applied', () => {
+    const DRAFT = "@l = 'Error'";
+    const everyLevel = { how: 'page', filter: undefined, levels: undefined };
+
+    beforeEach(() => store.loadEvents());
+
+    it('does not narrow the next page', () => {
+      store.setFilterInput(DRAFT);
+      store.loadMore();
+      expect(sent).toEqual([everyLevel, everyLevel]);
+    });
+
+    it('does not narrow the list loaded again by the page size or the time range', () => {
+      store.setFilterInput(DRAFT);
+      store.setPageSize(100);
+      store.setTimePreset('7d');
+      expect(sent).toEqual([everyLevel, everyLevel, everyLevel]);
+    });
+
+    it('does not replace the level that is applied', () => {
+      store.applyFilter("@l = 'Fatal'");
+      store.setFilterInput(DRAFT);
+      store.loadMore();
+      store.setPageSize(100);
+      const fatal = { how: 'page', filter: "@l = 'Fatal'", levels: 'Fatal' };
+      expect(sent).toEqual([everyLevel, fatal, fatal, fatal]);
+    });
+
+    it('still shows in the chips, which edit the draft', () => {
+      store.setFilterInput(DRAFT);
+      expect(store.levelsLabel()).toBe('Error');
+    });
+
+    it.each<[string, () => void]>([
+      ['the search box', () => store.search()],
+      ['the service picker', () => store.setServices(new Set(['api']))],
+      ['the level picker', () => store.toggleLevel('Fatal')],
+      ['the filter sheet', () => store.applyFilterSheet({
+        preset: '1d', from: '', to: '', levels: new Set(store.activeLevels()), services: new Set(),
+        pageSize: store.pageSize(), wrap: false,
+      })],
+    ])('is sent once %s applies it, in the filter and beside it', (_, apply) => {
+      store.setFilterInput(DRAFT);
+      apply();
+      expect(sent).toHaveLength(2);
+      expect(sent[1].filter).toBe(store.filterInput());
+      expect(sent[1].levels?.split(',')).toContain('Error');
+    });
+  });
 });
