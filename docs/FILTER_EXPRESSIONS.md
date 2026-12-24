@@ -42,10 +42,113 @@ filter nested deeper is a 400 — words inside 101 parentheses are refused, not 
 long `a and b and c …` is not nesting and does not count (groups that each hold such chains
 do add up: the whole may be 256 levels deep once compiled).
 
+## Queries
+
+A query names what to show, and answers with a **table**. It is asked of `GET /api/query`.
+
+```
+select @t, @service, Elapsed from events where @l = 'Error' order by Elapsed desc limit 20
+select * from events where has(UserId)
+from events where has(UserId)                      # the same: 'select *' can be left out
+select @l, count(*) from events group by @l        # an aggregation, see below
+```
+
+The clauses, in this order: `select <columns>`, `from <source>`, `where <filter>`,
+`group by <keys>`, `order by <columns>`, `limit <n>`. Only the first is required, and
+`from` alone will do for it.
+
+**`from`.** The source is `events`, or `stream`, which is the same. Without `from` a query reads
+the events. `spans` and `metrics` are known names that cannot be queried yet, and are refused
+as such. A filter may start with `from events where …` too, wherever a filter goes; it is the
+same filter.
+
+**`select`.** Up to 32 columns: a property (`Elapsed`, `Order.Amount`, `['1'].ServiceId`), a
+built-in field (`@t`, `@l`, `@mt`, `@tr`, `@id`, …), or a value out of a document a property
+holds as text:
+
+```
+select fromJson(Payload).order.amount as amount,
+       fromXml(Body, '/Reply/ErrorCode') as code
+from events
+where fromXml(Body, '/Reply/ErrorCode') != '00'
+```
+
+`as <name>` names a column. An event without the field has `null` there, and so has one whose
+document cannot be read. `select *` has `@t`, `@l`, `@service` and `@mt`, then `@x`, `@tr` and `@sp`
+where a row has them, and a column for each of the rows' properties, up to 100; `omittedColumns`
+counts the rest. There is no arithmetic.
+
+**`order by`.** Up to 4 columns, each with `asc` (the default) or `desc`. Without it the newest event
+is first. A number logged as text is ordered as the number it is, so `"9.50"` comes before
+`"10.000000"`; numbers come before texts, `@l` is ordered by severity, and rows without a value are
+last in either direction.
+
+**`limit`.** 100 rows without one, 10 000 at most. `more` in the answer is true when there were more.
+
+A question that needs more than it may take is answered in part and says so, in `partial` and
+`partialReason`: rows of more than 8 MB, more than 2,000,000 events to put in order, or a search
+that ran out of time.
+
+### Every event of a trace: `in (select …)`
+
+What one asks for is often on one event and what one wants to see on another: the command has the
+`ServiceId`, the request has the `Body`, the reply has the code. A subquery finds the traces:
+
+```
+@tr in (select @tr where ['1'].ServiceId = 9)
+```
+
+It is a filter, so the Logs page takes it as well, and shows **every** event of those traces. Any
+property will do in place of `@tr`, and the two need not be the same:
+`RequestId in (select CorrelationId where @l = 'Error')`.
+
+- The subquery is `select <one property> [from events] where <filter>`, with `not in` as well. It
+  reads the same time window as the query around it, so a trace is found when the event it is found
+  by is inside the window.
+- It may hold a subquery of its own. One filter has 8 at most.
+- It uses at most 10,000 values, the newest, and the values of all the subqueries of a filter may take
+  8 MB. The answer says so when there were more. A `not in` that does not have all of them shows
+  nothing, rather than events it should have left out.
+- `GET /api/events` and `GET /api/query` take one. A live tail, an alert rule, `GET /api/events/aggregate`
+  and the MCP tools judge a filter by one event at a time, or run it as it is, and refuse it.
+
+### One row for a trace: `first`, `last`, `list`
+
+Grouped by the trace, each column takes its value from whichever event has it:
+
+```
+select @tr,
+       first(['1'].Order.Amount)                as amount,
+       first(Body where has(Url))               as request,
+       first(fromXml(Body, '/Reply/ErrorCode')) as code,
+       max(duration)                            as ms
+from events
+where @tr in (select @tr where ['1'].ServiceId = 9)
+group by @tr
+limit 100
+```
+
+| @tr | amount | request | code | ms |
+|-----|--------|---------|------|----|
+| `4bf92f35…` | 25.000000 | `<Inquiry Version="2.0">…</Inquiry>` | 00 | 176 |
+
+- `first(P)` and `last(P)` are the earliest and the latest value in the group, by the time of the
+  event. An event without `P` is passed over. `list(P)` is all of them, earliest first, up to 100.
+- `where` inside an aggregate says which events of the group it looks at. Every aggregate takes one:
+  `count(where @l = 'Error')`, `max(Elapsed where Path = '/pay')`.
+- An aggregate reads out of a document as a column does: `sum(fromJson(Payload).amount)`. So does a
+  key: `group by fromJson(Payload).kind`.
+- Rows come newest group first when a `first`, `last` or `list` is among the columns, otherwise
+  largest first by the first value column. `order by` takes any column of the table, by its name or
+  as it was written: `order by ms desc`, `order by max(duration) desc`.
+- `min` and `max` take a text, or a time, where a group has no number, and a number wins over a text.
+  (`GET /api/events/aggregate` has numbers only, and `null` there.)
+- The groups may take 16 MB in all while they are put together. Beyond that the answer is partial.
+
 ## Aggregation
 
-A query that starts with `select` answers with a **table** instead of a list of events,
-and is asked of `GET /api/events/aggregate` rather than the search endpoint.
+An aggregation of plain properties with plain aggregates is also answered by
+`GET /api/events/aggregate`. The search endpoint answers with events and refuses one.
 
 ```
 select count(*)
@@ -69,8 +172,9 @@ A few things it says out loud rather than guessing:
   floors, not totals.
 - `groupsFound` counts the groups that existed, which can exceed the rows a `limit` returned.
 
-`count`, `min`, `max`, `sum`, `avg`, `select`, `where`, `group`, `by`, `as` and `limit` are
-recognised by position, not reserved — a property may still be called `Count` or `Limit`.
+`count`, `min`, `max`, `sum`, `avg`, `first`, `last`, `list`, `select`, `from`, `where`, `group`,
+`order`, `by`, `asc`, `desc`, `as` and `limit` are recognised by position, not reserved — a property may
+still be called `Count` or `Limit`.
 
 ## Comparison operators
 
@@ -478,6 +582,9 @@ StatusCode in [400, 401, 403, 404]
 List items are values, so text has to be quoted — `@l in [Error, Fatal]` names two
 properties and is refused.
 
+The values can also be found by a query: `@tr in (select @tr where …)`, see
+[Every event of a trace](#every-event-of-a-trace-in-select-).
+
 ## `like` operator
 
 SQL-style wildcard match. `%` matches any sequence of characters.
@@ -506,4 +613,7 @@ contains(@x, 'SqlException')
 
 # High-severity events from a specific service
 @service = 'payments' and @l in ['Error', 'Fatal']
+
+# Everything that happened in the traces that had an error
+@tr in (select @tr where @l = 'Error')
 ```

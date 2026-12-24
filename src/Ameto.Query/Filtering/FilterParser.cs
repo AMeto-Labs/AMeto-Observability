@@ -103,12 +103,25 @@ public sealed class FilterParser
 
     private FilterParser(List<Token> tokens) => _tokens = tokens;
 
-    public static FilterNode Parse(string? filter)
+    public static FilterNode Parse(string? filter) => Parse(filter, subqueries: false);
+
+    /// <summary>
+    /// <see cref="Parse(string?)"/> for a condition inside a query, which is no query itself and is not
+    /// looked at as one. A filter is, by reading its aggregates with their conditions: did each of those
+    /// look again, they would nest as deep as the text is long.
+    /// </summary>
+    internal static FilterNode ParseCondition(string condition) => Parse(condition, subqueries: false, isCondition: true);
+
+    private static FilterNode Parse(string? filter, bool subqueries, bool isCondition = false)
     {
         if (string.IsNullOrWhiteSpace(filter))
             return new MatchAllNode();
 
         var tokens = new Lexer(filter).Tokenise();
+
+        // `from events where …` is the filter after it. What only a whole query can say is refused
+        // here, before anything can be read as words.
+        if (!isCondition) AggregationParser.TakeSourceOffFilter(tokens, filter);
 
         // THIS BOX IS ALSO THE SEARCH BOX. The documented contract is that anything which is
         // not an expression is free text, and people lean on it: they paste
@@ -119,7 +132,7 @@ public sealed class FilterParser
         // search terms, exactly as before.
         bool structural = StructuralTokenPresent(tokens, filter!);
 
-        var parser = new FilterParser(tokens);
+        var parser = new FilterParser(tokens) { _subqueries = subqueries };
         try
         {
             var root   = parser.ParseExpr();
@@ -131,7 +144,7 @@ public sealed class FilterParser
             // vanished without a word: `@l = 'Error' and` searched for errors, `Region = 'x'
             // Country = 'y'` applied only the first clause, and a typo after a valid prefix
             // silently WIDENED the result set.
-            if (!structural)
+            if (!structural && !parser._subqueryRead)
                 return AllTermsAsFreeText(tokens);
 
             var t = parser.Peek();
@@ -139,7 +152,7 @@ public sealed class FilterParser
                 $"Unexpected '{Describe(t)}' at pos {t.Pos} — the filter was already complete here. " +
                 "Join clauses with 'and' / 'or'.");
         }
-        catch (FormatException) when (!structural && !parser._nestingRefused)
+        catch (FormatException) when (!structural && !parser._nestingRefused && !parser._subqueryRead)
         {
             // Prose that happens to trip a grammar rule — a trailing `not`, a word the lexer
             // knows as a keyword. Still just words.
@@ -820,14 +833,7 @@ public sealed class FilterParser
 
         if (t.Kind == TokenKind.FromXml)
         {
-            _pos++;
-            Consume(TokenKind.LParen);
-            string prop     = ReadProperty();
-            Consume(TokenKind.Comma);
-            int    xpathPos = Peek().Pos;
-            string xpath    = ConsumeString();
-            RefuseXPathNoDocumentAnswers(xpath, xpathPos);
-            Consume(TokenKind.RParen);
+            var (prop, xpath) = ReadXmlSource();
             if (!TryConsumeOp(out var cmpOp))
                 throw new FormatException($"Expected comparison operator after fromXml() at pos {Peek().Pos}");
             object? rhs = ParseValue(out _);
@@ -934,6 +940,17 @@ public sealed class FilterParser
         if (PeekKind() == TokenKind.In)
         {
             Consume(TokenKind.In);
+            if (AtSubquery())
+            {
+                if (lhProp is null)
+                    throw new FormatException(
+                        $"'in' needs a property on its left at pos {t.Pos}, not {Describe(t)}.");
+                if (lhAny >= 0)
+                    throw new FormatException(
+                        $"Expected a property without [%] on the left of 'in (select …)' at pos {lhAny}.");
+                var subquery = ReadSubquery(lhProp);
+                return negated ? new NotNode(subquery) : subquery;
+            }
             Consume(TokenKind.LBracket);
             var items = ReadValueList();
             // Was `lhProp ?? "@l"`. A literal on the left is a mistake, not a request to
@@ -1191,6 +1208,95 @@ public sealed class FilterParser
         return path;
     }
 
+    // ── in (select …) ─────────────────────────────────────────────────────────
+
+    /// <summary>Subqueries one filter may have, those inside one another counted too: each is a scan of its own.</summary>
+    private const int MaxSubqueries = 8;
+
+    /// <summary>Whether this parse may answer with an <see cref="InSubqueryNode"/> (see <see cref="ParseWithSubqueries"/>).</summary>
+    private bool _subqueries;
+    private int  _subqueryCount;
+
+    /// <summary>
+    /// The text has <c>in (select P where</c> in it, which nobody writes by accident: from there on
+    /// what cannot be read is refused, and not searched for as words.
+    /// </summary>
+    private bool _subqueryRead;
+
+    /// <summary>
+    /// <see cref="Parse(string?)"/> for a caller that runs subqueries before it asks the filter of any
+    /// event (<see cref="FilterScan"/>).
+    /// </summary>
+    internal static FilterNode ParseWithSubqueries(string? filter) => Parse(filter, subqueries: true);
+
+    /// <summary>At <c>(select</c>, as words here as everywhere: a property may be called Select.</summary>
+    private bool AtSubquery() =>
+        PeekKind() == TokenKind.LParen && IsWordAt(1, "select");
+
+    private bool IsWordAt(int ahead, string word) =>
+        _pos + ahead < _tokens.Count
+        && _tokens[_pos + ahead] is { Kind: TokenKind.Ident } t
+        && string.Equals(t.Raw, word, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary><c>(select P [from events] where …)</c>, from its parenthesis on.</summary>
+    private InSubqueryNode ReadSubquery(string property)
+    {
+        int at = Peek().Pos;
+        _pos += 2;
+        string selected = ReadPathAt(_tokens, ref _pos);
+        if (IsWordAt(0, "from"))
+        {
+            _pos++;
+            var from = Peek();
+            if (from.Kind != TokenKind.Ident || !QuerySources.TryResolve(from.Raw, out var source))
+                throw new FormatException($"Unknown source '{from.Raw}' at pos {from.Pos}: a query reads from events.");
+            QuerySources.RefuseUnreadable(source, from);
+            _pos++;
+        }
+        if (!IsWordAt(0, "where"))
+            throw new FormatException(
+                $"Expected 'where' at pos {Peek().Pos}: 'in (select {PropertyPath.ToDisplay(selected)} where …)' says which events to take the values from.");
+        _pos++;
+
+        _subqueryRead = true;
+        if (!_subqueries)
+            throw new FormatException(
+                $"'in (select …)' at pos {at} needs a query of its own to be answered first. A search and a query can do that; " +
+                "a live tail, an alert rule and a plain aggregation cannot.");
+        if (++_subqueryCount > MaxSubqueries)
+            throw new FormatException($"A filter may have at most {MaxSubqueries} subqueries.");
+        if (PeekKind() == TokenKind.RParen)
+            throw new FormatException("'where' needs a filter expression after it.");
+
+        var where = ParseExpr();
+        if (PeekKind() != TokenKind.RParen)
+            throw new FormatException($"Expected ')' at the end of 'in (select …)' at pos {Peek().Pos}.");
+        _pos++;
+        return new InSubqueryNode(property, selected, where);
+    }
+
+    /// <summary>
+    /// Reads <c>fromJson(P)</c> with the path after it, if any, for a query that selects the value:
+    /// spelled there as a predicate spells it, for the reason <see cref="ReadPathAt"/> gives.
+    /// </summary>
+    internal static (string Property, string[] Path) ReadJsonSourceAt(List<Token> tokens, ref int pos)
+    {
+        var p      = new FilterParser(tokens) { _pos = pos };
+        var source = p.TryParseFromJsonSource()
+                     ?? throw new FormatException($"Expected fromJson() at pos {p.Peek().Pos}");
+        pos = p._pos;
+        return source;
+    }
+
+    /// <summary><see cref="ReadJsonSourceAt"/> for <c>fromXml(P, 'xpath')</c>.</summary>
+    internal static (string Property, string XPath) ReadXmlSourceAt(List<Token> tokens, ref int pos)
+    {
+        var p      = new FilterParser(tokens) { _pos = pos };
+        var source = p.ReadXmlSource();
+        pos = p._pos;
+        return source;
+    }
+
     /// <summary>
     /// Where the last path read put its first <c>[%]</c> (the bracket's pos), or -1. Read right after the path: the next
     /// path read sets it again.
@@ -1341,6 +1447,20 @@ public sealed class FilterParser
         if (hours is < -14 or > 14)
             throw new FormatException($"Expected an offset of -14 to 14 hours in {function}() at pos {pos}, not {hours}");
         return hours;
+    }
+
+    /// <summary><c>fromXml(P, 'xpath')</c>, the name included: the property and the XPath asked of its text.</summary>
+    private (string Property, string XPath) ReadXmlSource()
+    {
+        Consume(TokenKind.FromXml);
+        Consume(TokenKind.LParen);
+        string prop = ReadProperty();
+        Consume(TokenKind.Comma);
+        int    pos   = Peek().Pos;
+        string xpath = ConsumeString();
+        RefuseXPathNoDocumentAnswers(xpath, pos);
+        Consume(TokenKind.RParen);
+        return (prop, xpath);
     }
 
     /// <summary>

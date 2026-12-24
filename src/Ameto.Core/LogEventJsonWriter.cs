@@ -270,7 +270,8 @@ public static class LogEventJsonWriter
         writer.WriteEndObject();
     }
 
-    private static void WriteDynamicValue(Utf8JsonWriter writer, object value)
+    /// <summary>Writes one property value as an event's JSON has it.</summary>
+    public static void WriteDynamicValue(Utf8JsonWriter writer, object value)
     {
         switch (value)
         {

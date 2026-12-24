@@ -124,6 +124,9 @@ public static class FilterEvaluator
             RegexMatchNode rxm            => EvalRegexMatch(rxm, ev),
             RegexExtractCompareNode rxe   => EvalRegexExtract(rxe, ev),
             InNode inNode                 => EvalIn(inNode, ev),
+            InSetNode set                 => set.Matches(ev),
+            // Answered before the scan, never during it: see FilterScan.
+            InSubqueryNode                => throw new InvalidOperationException("A subquery was not run before the filter that has it."),
             FreeTextNode ft               => EvalFreeText(ft, ev),
             // A node type NEITHER tagged nor listed above.
             _                             => UnhandledNode(filter),
@@ -1141,7 +1144,7 @@ public static class FilterEvaluator
 
     // Shared fast-guard: skip JsonDocument.Parse for strings that cannot be JSON.
     // Called before every fromJson eval. MatchAny handles the null/absent case.
-    private static bool LooksLikeJson(string s)
+    internal static bool LooksLikeJson(string s)
     {
         if (s.Length == 0) return false;
         var c = s[0];
@@ -1237,7 +1240,7 @@ public static class FilterEvaluator
     /// String segments are treated as object keys; numeric strings as array indices.
     /// Returns null when any segment is missing or the node type does not support the lookup.
     /// </summary>
-    private static JsonElement? WalkJsonElementPath(JsonElement current, string[] path)
+    internal static JsonElement? WalkJsonElementPath(JsonElement current, string[] path)
     {
         foreach (var seg in path)
         {

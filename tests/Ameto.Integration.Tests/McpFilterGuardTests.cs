@@ -1386,6 +1386,7 @@ public sealed class McpFilterGuardTests
             if (t == typeof(CompareOp))  return CompareOp.Eq;
             if (t == typeof(LogLevel))   return LogLevel.Error;
             if (t == typeof(IReadOnlyList<CoalesceArgNode>)) return (CoalesceArgNode[])[new CoalescePropertyArgNode("Visible"), new CoalesceLiteralArgNode("x")];
+            if (t == typeof(IReadOnlyList<string>)) return (string[])["value"];
             if (t == typeof(IReadOnlyList<ConcatArgNode>))   return (ConcatArgNode[])[new ConcatPropertyArgNode("Visible"), new ConcatLiteralArgNode("x")];
             if (t.IsEnum)                return Enum.GetValues(t).GetValue(0);
             if (Nullable.GetUnderlyingType(t) is not null) return null;

@@ -680,11 +680,12 @@ export const EventsStore = signalStore(
           // Keep what arrived. A search stopped by the server's time budget reports an
           // error AFTER streaming real rows, and throwing them away leaves the user with
           // an empty screen and a message, instead of a partial answer and a message
-          // explaining why it is partial. hasMore stays false so infinite scroll does not
-          // immediately re-fire the same doomed query.
+          // explaining why it is partial. A page that came short is the last one, so infinite
+          // scroll does not immediately re-fire the same doomed query; a FULL page has more
+          // behind it, whatever was said after it — a subquery cut at its limit says it every time.
           patchState(store, {
             events: [...acc],
-            hasMore: false,
+            hasMore: acc.length >= size,
             error: message,
             loading: false,
           });
@@ -772,12 +773,12 @@ export const EventsStore = signalStore(
         },
         error: err => {
           // Same reasoning as loadEvents: append whatever the page delivered before it
-          // failed, and stop paging so a budget-stopped query is not re-issued on the
-          // next scroll.
+          // failed, and stop paging after a short one so a budget-stopped query is not
+          // re-issued on the next scroll.
           const patch: Partial<EventsState> = {
             error: (err as Error).message ?? 'Failed to load more events',
             loadingMore: false,
-            hasMore: false,
+            hasMore: acc.length >= size,
           };
           if (acc.length > 0) {
             const evs = store.events();

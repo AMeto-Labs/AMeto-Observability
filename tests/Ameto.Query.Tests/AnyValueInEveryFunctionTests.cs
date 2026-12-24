@@ -70,14 +70,33 @@ public sealed class AnyValueInEveryFunctionTests
         Assert.True(thrown.Count == 0, string.Join("\n", thrown));
     }
 
+    /// <summary>
+    /// The set a subquery leaves in its place has no text of its own, so it is asked here: on any value it answers what
+    /// the same values written out as a list answer.
+    /// </summary>
+    [Fact]
+    public void A_set_answers_what_the_written_list_answers()
+    {
+        string[] values  = ["x", "a", "5", "-1", "0", "0.1", "true", "NaN", "Infinity", "<a>x</a>", "k"];
+        var      written = CompiledFilter.Compile($"p in [{string.Join(", ", values.Select(static v => $"'{v}'"))}]");
+        var      set     = CompiledFilter.OfTree("p in (select p)", new InSetNode("p", values));
+
+        var apart = Values.Where(v => written.Matches(Event(v)) != set.Matches(Event(v))).Select(Show).ToList();
+
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
+        Assert.Contains(Values, v => set.Matches(Event(v)));
+    }
+
     /// <summary>The list above has every predicate of a property there is: one added to the language is one to add to it.</summary>
     [Fact]
     public void Every_predicate_is_asked()
     {
         Type[] ofNoProperty = [typeof(AndNode), typeof(OrNode), typeof(NotNode), typeof(MatchAllNode), typeof(LevelNode), typeof(TimeCompareNode), typeof(TraceIdCompareNode)];
+        // A subquery is answered before any event is asked; the set that takes its place has a test of its own above.
+        Type[] ofSubqueries = [typeof(InSubqueryNode), typeof(InSetNode)];
         var asked = Filters.SelectMany(static f => Types(FilterParser.Parse(f))).ToHashSet();
         var left  = typeof(FilterNode).Assembly.GetTypes()
-            .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(FilterNode)) && !asked.Contains(t) && !ofNoProperty.Contains(t));
+            .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(FilterNode)) && !asked.Contains(t) && !ofNoProperty.Contains(t) && !ofSubqueries.Contains(t));
         Assert.Equal([], left.Select(static t => t.Name));
 
         static IEnumerable<Type> Types(FilterNode node) => node switch

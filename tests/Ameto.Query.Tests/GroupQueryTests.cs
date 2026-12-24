@@ -1,0 +1,239 @@
+using System.Runtime.CompilerServices;
+using Ameto.Core;
+using Ameto.Query.Filtering;
+
+namespace Ameto.Query.Tests;
+
+/// <summary>
+/// <c>first</c>, <c>last</c>, <c>list</c>, an aggregate over some of a group's events, and the order of
+/// a grouped table.
+/// </summary>
+public sealed class GroupQueryTests
+{
+    private sealed class StubExecutor(IReadOnlyList<LogEvent> events, bool cancel = false) : IQueryExecutor
+    {
+        public async IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            var filter = CompiledFilter.Compile(request.Filter);
+            foreach (var ev in events.Where(filter.Matches).Take(request.Count))
+            {
+                yield return ev;
+                await Task.Yield();
+            }
+            if (cancel) throw new OperationCanceledException();
+        }
+    }
+
+    private static LogEvent Event(uint seq, params (string Key, object? Value)[] props) => new()
+    {
+        Id              = new EventId(0u, seq),
+        Timestamp       = new DateTimeOffset(2026, 8, 24, 12, 0, 0, TimeSpan.Zero).AddSeconds(seq),
+        Level           = seq % 2 == 0 ? LogLevel.Information : LogLevel.Error,
+        MessageTemplate = "evt",
+        Properties      = props.ToDictionary(p => p.Key, p => p.Value),
+    };
+
+    private static GroupQuery Q(string text) =>
+        AggregationParser.ParseStatement(text).Groups ?? throw new Xunit.Sdk.XunitException("not a grouped query: " + text);
+
+    private static async Task<GroupResult> RunAsync(string text, IReadOnlyList<LogEvent> events, int scan = 1000, long bytes = 1 << 20) =>
+        await new GroupExecutor(new StubExecutor(events), scan, bytes).ExecuteAsync(Q(text), null, null);
+
+    private static string[] Rows(GroupResult result) => [.. result.Rows.Select(r => string.Join("|", r.Select(Text)))];
+
+    private static string Text(object? cell) => cell switch
+    {
+        null                               => "null",
+        object?[] list                     => "[" + string.Join(",", list.Select(Text)) + "]",
+        System.Text.Json.JsonElement json  => json.GetRawText(),
+        _                                  => Convert.ToString(cell, System.Globalization.CultureInfo.InvariantCulture)!,
+    };
+
+    // ── What a column takes ───────────────────────────────────────────────────
+
+    private static readonly LogEvent[] Group =
+    [
+        Event(1, ("G", "a"), ("V", null),        ("D", "n/a")),
+        Event(2, ("G", "a"), ("V", "one"),       ("D", "9.50")),
+        Event(3, ("G", "a"), ("V", 2L),          ("D", 100L), ("Url", "u")),
+        Event(4, ("G", "a"), ("V", "three"),     ("D", "10.000000")),
+        Event(5, ("G", "a"),                     ("F", true)),
+    ];
+
+    [Theory]
+    [InlineData("first(V)",                        "one")]
+    [InlineData("last(V)",                         "three")]
+    [InlineData("list(V)",                         "[one,2,three]")]
+    [InlineData("first(V where has(Url))",         "2")]
+    [InlineData("last(V where not V = 'three')",  "2")]
+    [InlineData("list(V where @l = 'Information')","[one,three]")]
+    [InlineData("list(V where V = 'none')",        "null")]
+    [InlineData("first(Missing)",                  "null")]
+    [InlineData("count(* where @l = 'Error')",     "3")]
+    [InlineData("count(where @l = 'Error')",       "3")]
+    [InlineData("count(V where @l = 'Error')",     "1")]
+    [InlineData("min(D where has(D))",             "9.5")]
+    [InlineData("max(D where has(D))",             "100")]
+    [InlineData("max(D where D = 'n/a')",          "n/a")]
+    [InlineData("max(Missing where has(G))",       "null")]
+    [InlineData("sum(D where @t != '')",           "119.5")]
+    [InlineData("avg(D where not has(Url))",       "9.75")]
+    [InlineData("sum(F where has(F))",             "1")]
+    [InlineData("first(@l)",                       "Error")]
+    [InlineData("max(@l where has(G))",            "Error")]
+    [InlineData("min(@t where has(G))",            "2026-08-24T12:00:01.0000000+00:00")]
+    public async Task A_column_has_its_value_whatever_order_the_events_come_in(string column, string expected)
+    {
+        foreach (var events in new[] { Group, [.. Group.Reverse()], [Group[2], Group[4], Group[0], Group[3], Group[1]] })
+        {
+            var result = await RunAsync($"select {column}, first(G) from events group by G", events);
+            Assert.Equal($"a|{expected}|a", Assert.Single(Rows(result)));
+            Assert.False(result.Partial);
+        }
+    }
+
+    [Fact]
+    public async Task A_column_reads_documents_and_a_query_may_group_by_one()
+    {
+        LogEvent[] events =
+        [
+            Event(1, ("P", "{\"op\":7,\"amount\":10.50}")),
+            Event(2, ("P", "{\"op\":7}"), ("X", "<r><code>00</code></r>")),
+            Event(3, ("P", "{\"op\":8,\"amount\":2}")),
+        ];
+        var result = await RunAsync(
+            "select fromJson(P).op as op, sum(fromJson(P).amount) as total, first(fromXml(X, '//code')) as code " +
+            "from events group by op", events);
+        Assert.Equal(["8|2|null", "7|10.5|00"], Rows(result));
+    }
+
+    [Fact]
+    public async Task Without_a_key_there_is_one_row_even_of_nothing()
+    {
+        Assert.Equal(["3|1"], Rows(await RunAsync("select last(V where V = 3), first(V) from events",
+            [Event(1, ("V", 1L)), Event(2, ("V", 3L)), Event(3, ("V", 2L))])));
+        Assert.Equal(["null|0"], Rows(await RunAsync("select first(V), count(*) from events", [])));
+    }
+
+    // ── The table ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void Columns_stand_as_written_and_a_key_left_out_comes_first()
+    {
+        string[] Names(string text) { var q = Q(text); return [.. q.Columns.Select(q.NameOf)]; }
+
+        Assert.Equal(["first(A)", "g", "n"], Names("select first(A), G as g, count(*) as n from events group by g"));
+        Assert.Equal(["H", "first(A)", "G"], Names("select first(A), G from events group by G, H"));
+        Assert.Equal(["first(A where B = 1)", "list(fromJson(P).a)"],
+                     Names("select first(A where B = 1), list(fromJson(P).a) from events"));
+    }
+
+    private static readonly LogEvent[] Three =
+    [
+        Event(1, ("G", "a"), ("N", 5L)), Event(2, ("G", "b"), ("N", 50L)), Event(3, ("G", "b"), ("N", 1L)),
+        Event(4, ("G", "c")),            Event(5, ("G", "a"), ("N", 6L)),
+    ];
+
+    [Theory]
+    [InlineData("select G, first(N) from events group by G",                          "a|5;c|null;b|50")]
+    [InlineData("select G, max(N where N > 0) from events group by G",                "b|50;a|6;c|null")]
+    [InlineData("select G, max(N) as m from events group by G order by m",            "a|6;b|50;c|null")]
+    [InlineData("select G, max(N) from events group by G order by max(N) desc",       "b|50;a|6;c|null")]
+    [InlineData("select G, count(*) as n from events group by G order by n, G desc",  "c|1;b|2;a|2")]
+    [InlineData("select G as g, count(*) from events group by G order by G desc",     "c|1;b|2;a|2")]
+    [InlineData("select count(*), G as g from events group by G order by g limit 2",  "2|a;2|b")]
+    public async Task Groups_come_in_the_order_asked_for(string text, string expected)
+    {
+        var result = await RunAsync(text, Three);
+        Assert.Equal(expected, string.Join(";", Rows(result)));
+        Assert.Equal(3, result.GroupsFound);
+    }
+
+    [Fact]
+    public async Task A_key_that_is_a_level_is_ordered_by_severity() =>
+        Assert.Equal(["Information|2", "Error|3"], Rows(await RunAsync("select @l, count(*) from events group by @l order by @l", Three)));
+
+    [Theory]
+    [InlineData("select G, first(A) from events group by G order by H",       "'H' at pos 51 is not a column of this table")]
+    [InlineData("select G, first(A) from events group by G order by first(B)", "'first(B)' at pos 51 is not a column")]
+    [InlineData("select G, first(A) from events",                             "neither an aggregate nor a property the query groups by. first(…)")]
+    [InlineData("select first() from events",                                 "first() needs a property to work on")]
+    [InlineData("select first(where A = 1) from events",                      "first() needs a property to work on")]
+    [InlineData("select first(A where ) from events",                         "'where' inside first() needs a filter")]
+    [InlineData("select first(A where B = ) from events",                     "")]
+    [InlineData("select first(A where B = 1 from events",                     "")]
+    [InlineData("select first(A where B in (select B where C = 1)) from events", "needs a query of its own")]
+    [InlineData("select first(A * 2) from events",                            "")]
+    [InlineData("select median(A) from events",                               "Expected count, sum, min, max or avg")]
+    public void A_malformed_query_says_what_is_wrong(string text, string expected) =>
+        Assert.Contains(expected, Assert.Throws<FormatException>(() => AggregationParser.ParseStatement(text)).Message);
+
+    [Theory]
+    [InlineData("select first(A) from events group by G")]
+    [InlineData("select count(* where A = 1) group by G")]
+    [InlineData("select count(*) group by G order by G")]
+    [InlineData("select count(*) group by fromJson(P).a")]
+    public void What_only_the_console_answers_is_refused_elsewhere_by_name(string text)
+    {
+        Assert.Contains("GET /api/query", Assert.Throws<FormatException>(() => AggregationParser.Parse(text)).Message);
+        Assert.Contains("GET /api/query", Assert.Throws<FormatException>(() => AggregationParser.TryParse(text, out _)).Message);
+    }
+
+    [Fact]
+    public void A_plain_aggregation_stays_one() =>
+        Assert.NotNull(AggregationParser.ParseStatement("select @service, count(*), sum(A) from events group by @service").Aggregation);
+
+    /// <summary>The narrower road has the least and the greatest of numbers alone, and a table has them of texts and times too.</summary>
+    [Fact]
+    public void One_with_a_least_or_a_greatest_is_a_table_of_groups()
+    {
+        const string Text = "select @service, count(*), max(A) from events group by @service";
+        Assert.NotNull(AggregationParser.ParseStatement(Text).Groups);
+        Assert.Equal(2, AggregationParser.Parse(Text).Aggregates.Count);   // an alert's and a chart's, as before
+    }
+
+    // ── What is missing is said ───────────────────────────────────────────────
+
+    [Fact]
+    public async Task A_long_list_shows_its_first_values_and_says_so()
+    {
+        var events = Enumerable.Range(1, GroupExecutor.MaxListed + 20).Select(i => Event((uint)i, ("V", (long)i))).ToList();
+        foreach (var order in new[] { events, Enumerable.Reverse(events).ToList() })
+        {
+            var result = await RunAsync("select list(V) from events", order);
+            Assert.Equal(Enumerable.Range(1, GroupExecutor.MaxListed).Select(i => (object)(long)i), (object?[])result.Rows[0][0]!);
+            Assert.Contains("first 100 values", result.PartialReason);
+        }
+        Assert.False((await RunAsync("select list(V) from events", events[..GroupExecutor.MaxListed])).Partial);
+    }
+
+    [Fact]
+    public async Task Budgets_and_time_are_reported()
+    {
+        string big = new('x', 2000);
+        var events = Enumerable.Range(1, 50).Select(i => Event((uint)i, ("G", "g" + i), ("V", big))).ToList();
+
+        Assert.Contains("more than 10 events matched", (await RunAsync("select first(V) from events group by G", events, scan: 10)).PartialReason);
+        Assert.Null((await RunAsync("select first(V) from events group by G", events, scan: 50)).PartialReason);
+
+        var full = await RunAsync("select first(V) from events group by G", events, bytes: 50_000);
+        Assert.Contains("the groups take more than", full.PartialReason);
+        Assert.InRange(full.GroupsFound, 5, 20);
+
+        var late = await new GroupExecutor(new StubExecutor(events, cancel: true))
+            .ExecuteAsync(Q("select first(V) from events group by G"), null, null);
+        Assert.Contains("ran out of time", late.PartialReason);
+        Assert.Equal(50, late.Rows.Count);
+    }
+
+    [Fact]
+    public async Task A_value_replaced_by_an_earlier_one_gives_its_memory_back()
+    {
+        // Newest first, `first` takes every event's value in turn and keeps one.
+        string big = new('x', 2000);
+        var events = Enumerable.Range(1, 200).Reverse().Select(i => Event((uint)i, ("V", i + big))).ToList();
+        var result = await RunAsync("select first(V) from events", events, bytes: 20_000);
+        Assert.False(result.Partial);
+        Assert.StartsWith("1x", (string)result.Rows[0][0]!);
+    }
+}
