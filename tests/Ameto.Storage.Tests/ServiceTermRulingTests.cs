@@ -304,6 +304,87 @@ public sealed class ServiceTermRulingTests
         Assert.True(rewrites > 200 && removes > 200 && keeps > 200, $"{rewrites} / {removes} / {keeps}");
     }
 
+    /// <summary>
+    /// What a reader is not shown of a file is what the next rewrite of it leaves out: the veil and
+    /// the drop are one rule over the same quarter-hours, at any moment of the clock — the veil's
+    /// horizons are counted from the start of the clock's quarter-hour, the drop's from the clock.
+    /// </summary>
+    [Fact]
+    public void A_reader_is_not_shown_exactly_what_a_rewrite_drops()
+    {
+        var terms = new ServiceTerms([
+            new ServiceTermsRow("gateway", DebugDays: 1, InformationDays: 7),
+            new ServiceTermsRow("payments-api", InformationDays: 365),
+            new ServiceTermsRow("kiosk", InformationDays: 3),
+            new ServiceTermsRow("listed-with-no-days")]);
+        string?[] services = ["gateway", "payments-api", "kiosk", "listed-with-no-days", "billing", "Gateway", null];
+        var rnd = new Random(20261225);
+
+        int hidden = 0, shown = 0;
+        for (int round = 0; round < 3_000; round++)
+        {
+            var now      = Now + TimeSpan.FromSeconds(rnd.Next(0, 86_400));
+            var ruling   = new ServiceTermRuling(terms, Policy, now, Grace);
+            var horizons = new ServiceTermHorizons(terms, SegmentCountsSummary.SlotOf(now.UtcTicks));
+            var level    = rnd.Next(3) == 0 ? LogLevel.Debug : LogLevel.Information;
+            double scale = rnd.Next(4) switch { 0 => 4, 1 => 12, 2 => 100, _ => 400 };
+            int count    = rnd.Next(1, 7);
+            var rows     = new (string? Service, long Ticks)[count];
+            for (int i = 0; i < count; i++)
+                rows[i] = (services[rnd.Next(services.Length)], (now - Days(rnd.NextDouble() * scale)).UtcTicks);
+            var file = new SegmentInfo
+            {
+                Id = new SegmentId(7), NodeId = new NodeId(1), FilePath = "x.seg",
+                MinTimestampTicks = rows.Min(r => r.Ticks), MaxTimestampTicks = rows.Max(r => r.Ticks),
+                EventCount = (uint)count, MinLevel = level, CompressedBytes = 1, UncompressedBytes = 1,
+            };
+
+            var drop = ruling.DropFor(file);
+            var veil = new ServiceTermVeil(horizons, file.IsExpired(Policy, now));
+            foreach (var row in rows)
+            {
+                bool dropped = Drops(drop, row.Service, level, row.Ticks);
+
+                // As a row's header gives it, as a segment names its service, and as an event.
+                Assert.Equal(dropped, veil.Hides(row.Ticks, level, horizons.Of(row.Service)));
+                Assert.Equal(dropped, veil.Hides(row.Ticks, level,
+                    veil.OwnOf(row.Service is null ? default : System.Text.Encoding.UTF8.GetBytes(row.Service))));
+                Assert.Equal(dropped, veil.Hides(new LogEvent
+                {
+                    Id = new Ameto.Core.EventId(0, 1), Timestamp = new DateTimeOffset(row.Ticks, TimeSpan.Zero), Level = level,
+                    MessageTemplate = "", ServiceName = row.Service,
+                }));
+                if (dropped) hidden++;
+                else shown++;
+            }
+        }
+        Assert.True(hidden > 1_500 && shown > 1_500, $"{hidden} / {shown}");
+    }
+
+    [Fact]
+    public void A_file_has_a_row_to_hide_when_a_run_of_it_starts_before_its_term_or_it_is_past_its_levels()
+    {
+        var terms    = new ServiceTerms([new ServiceTermsRow("gateway", InformationDays: 7), new ServiceTermsRow("kiosk")]);
+        var horizons = new ServiceTermHorizons(terms, SegmentCountsSummary.SlotOf(Now.UtcTicks));
+        int horizon  = SlotAgo(Days(7));
+        Assert.Equal(horizon, horizons.Latest);
+
+        static SegmentServiceRuns Runs(bool unlisted, params ServiceRun[] runs) => new([.. runs], hasUnlisted: unlisted);
+        var before = new ServiceRun("gateway", LogLevel.Information, horizon - 1, horizon + 5, 3);
+        var from   = new ServiceRun("gateway", LogLevel.Information, horizon, horizon + 5, 3);
+        var other  = new ServiceRun("gateway", LogLevel.Warning, horizon - 90, horizon - 80, 3);   // a level it has no term for
+        var noDays = new ServiceRun("kiosk", LogLevel.Information, horizon - 90, horizon - 80, 3);
+
+        Assert.True(horizons.HidesAnyOf(Runs(false, before), byLevel: false));
+        Assert.False(horizons.HidesAnyOf(Runs(false, from), byLevel: false));
+        Assert.False(horizons.HidesAnyOf(Runs(true, from, other, noDays), byLevel: false));
+        // Past its level's term, what has no term of its own is hidden: an unlisted service's rows, a listed one's of another level.
+        Assert.True(horizons.HidesAnyOf(Runs(true, from), byLevel: true));
+        Assert.True(horizons.HidesAnyOf(Runs(false, from, other), byLevel: true));
+        Assert.True(horizons.HidesAnyOf(Runs(false, from, noDays), byLevel: true));
+        Assert.False(horizons.HidesAnyOf(Runs(false, from), byLevel: true));
+    }
+
     // ── What a file's summary says of it ─────────────────────────────────────
 
     [Fact]

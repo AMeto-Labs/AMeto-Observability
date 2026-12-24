@@ -720,6 +720,19 @@ public sealed partial class SegmentReader : ISegmentReader
     }
 
     /// <summary>
+    /// The same count without the rows <paramref name="veil"/> hides: events past their service's
+    /// term that the file still holds. The same three columns; a row's service is looked up in
+    /// the terms only when it is not the row before's.
+    /// </summary>
+    internal void AggregateHeaders(LogVolumeAggregator agg, long fromTicks, long toTicks, ServiceTermVeil veil)
+    {
+        if (Info.MaxTimestampTicks < fromTicks || Info.MinTimestampTicks > toTicks) return;
+
+        var sink = new VeiledAggregatorSink(agg, veil);
+        ScanHeaders(ref sink, fromTicks, toTicks, prune: true);
+    }
+
+    /// <summary>
     /// Every block's headers into <paramref name="sink"/>; with <paramref name="prune"/>, only the
     /// blocks the zone map does not rule out of the window.
     /// </summary>
@@ -785,6 +798,30 @@ public sealed partial class SegmentReader : ISegmentReader
     {
         public void Add(long timestampTicks, LogLevel level, ReadOnlySpan<byte> serviceUtf8) =>
             agg.AddByServiceUtf8(timestampTicks, level, serviceUtf8);
+    }
+
+    /// <summary>
+    /// <see cref="AggregatorSink"/> behind a veil. A page names a service by the same bytes row
+    /// after row, so the last name's horizons answer most rows with one comparison of two spans.
+    /// </summary>
+    private struct VeiledAggregatorSink(LogVolumeAggregator agg, ServiceTermVeil veil) : IHeaderSink
+    {
+        private byte[]  _last = new byte[64];
+        private int     _lastLength = -1;   // -1: no row yet
+        private long[]? _lastOwn;
+
+        public void Add(long timestampTicks, LogLevel level, ReadOnlySpan<byte> serviceUtf8)
+        {
+            if (_lastLength != serviceUtf8.Length || !serviceUtf8.SequenceEqual(_last.AsSpan(0, _lastLength)))
+            {
+                if (_last.Length < serviceUtf8.Length) _last = new byte[serviceUtf8.Length];
+                serviceUtf8.CopyTo(_last);
+                _lastLength = serviceUtf8.Length;
+                _lastOwn    = veil.OwnOf(serviceUtf8);
+            }
+            if (!veil.Hides(timestampTicks, level, _lastOwn))
+                agg.AddByServiceUtf8(timestampTicks, level, serviceUtf8);
+        }
     }
 
     private readonly struct AggregateAndSummariseSink(

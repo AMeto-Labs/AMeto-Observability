@@ -239,6 +239,9 @@ public sealed class QueryExecutor : IQueryExecutor
             // consumer a pending step at least every ScanYieldInterval of synchronous work, wherever
             // in the merge that work is spent. Without it no step of a real scan is ever pending, and
             // a consumer that sends while the scan works never gets the chance (see ScanPace).
+            // What of the window's segments is stored still and not to be shown (EventVeil); asked
+            // once, of the plan that stands.
+            var veils     = VeilsByFile(window);
             var pace      = new ScanPace(ScanYieldInterval);
             var hotStream = HotEventsAsync(hotReader, filter, from, to, afterTs, afterId, forward, levels, pace, ct);
             // What the segment scans ask each page: the filter's reading of its columns, where it
@@ -247,7 +250,7 @@ public sealed class QueryExecutor : IQueryExecutor
             PageRowFilter? pageFilter = (PageRowFilter?)vouch ?? filter.PageFilter;
             var taken = pageFilter is null ? null : new PagesTaken(pageFilter, vouch is null ? null : sink, pace);
 
-            await foreach (var ev in MergeSourcesAsync(hotStream, window, pins, filter, levels, from, to, afterTs, afterId, forward, pace, taken, ct))
+            await foreach (var ev in MergeSourcesAsync(hotStream, window, pins, filter, levels, from, to, afterTs, afterId, forward, pace, taken, veils, ct))
             {
                 if (ct.IsCancellationRequested) yield break;
                 yield return ev;
@@ -264,6 +267,21 @@ public sealed class QueryExecutor : IQueryExecutor
             ReleasePins(pins);
             hotReader?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// The veils of the window's segments by segment, or null when none has one — nearly always,
+    /// and then the query pays one call for asking.
+    /// </summary>
+    private Dictionary<SegmentInfo, EventVeil>? VeilsByFile(List<SegmentInfo> window)
+    {
+        if (window.Count == 0 || _segments.VeilsOf(window) is not { } veils) return null;
+
+        Dictionary<SegmentInfo, EventVeil>? byFile = null;
+        for (int i = 0; i < window.Count && i < veils.Length; i++)
+            if (veils[i] is { } veil)
+                (byFile ??= new Dictionary<SegmentInfo, EventVeil>(ReferenceEqualityComparer.Instance))[window[i]] = veil;
+        return byFile;
     }
 
     // ── Window snapshot and pins (#114) ───────────────────────────────────────
@@ -602,10 +620,17 @@ public sealed class QueryExecutor : IQueryExecutor
         bool                                 forward,
         ScanPace                             pace,
         PagesTaken?                          taken,
+        Dictionary<SegmentInfo, EventVeil>?  veils,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         long fromTicks = from?.UtcTicks ?? long.MinValue;
         long toTicks   = to?.UtcTicks   ?? long.MaxValue;
+
+        // A segment behind a veil is read row by row. What a page vouches for and a sink takes off
+        // its columns has not been asked whether it may be shown, so such a segment gets the
+        // filter's plain reading of its pages and no sink: every row it does not rule out is built,
+        // and comes in the stream if the veil lets it.
+        PagesTaken? rowByRow = veils is null || filter.PageFilter is null ? null : new PagesTaken(filter.PageFilter, null, pace);
 
         // Priming order, for EVERY segment of the window and before any of them is opened: the
         // merge front moves one way through time, so segments are consumed in that order too —
@@ -726,8 +751,11 @@ public sealed class QueryExecutor : IQueryExecutor
                     // The reader is BORROWED — the finally below owns every one of them,
                     // primed or not, so the scan must not dispose what it did not open. So is
                     // the pin, which the scan maps its own reader from when there is none.
+                    EventVeil? veil = null;
+                    veils?.TryGetValue(segInfo, out veil);
                     var stream = ScanSegmentAsync(segInfo, filter, levels, segPlan, segReader, segPin,
-                                                  from, to, afterTs, afterId, !forward, pace, taken, ct);
+                                                  from, to, afterTs, afterId, !forward, pace,
+                                                  veil is null ? taken : rowByRow, veil, ct);
                     var newIt = stream.GetAsyncEnumerator(ct);
                     if (await newIt.MoveNextAsync())
                     {
@@ -1367,6 +1395,7 @@ public sealed class QueryExecutor : IQueryExecutor
         bool reversed,
         ScanPace pace,
         PagesTaken? taken,
+        EventVeil? veil,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         SegmentReader? opened = null;
@@ -1413,6 +1442,7 @@ public sealed class QueryExecutor : IQueryExecutor
                 if (!AfterCursor(ev, afterTs, afterId, !reversed)) continue;
                 if (levels != null && !levels.Contains(ev.Level)) continue;
                 if (!filter.Matches(ev)) continue;
+                if (veil is not null && veil.Hides(ev)) continue;
                 yield return ev;
             }
         }

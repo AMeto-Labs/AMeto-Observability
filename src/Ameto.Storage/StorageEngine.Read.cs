@@ -158,6 +158,10 @@ public sealed partial class StorageEngine
             var segInfos = GetSegments(fromUtc, toUtc);
             if (segInfos.Count > 0)
             {
+                // A segment that holds events past their service's term (the pass that removes them
+                // has not written the file again yet) is counted row by row, behind its veil: its
+                // catalog count and its summary both count what is no longer to be shown.
+                var veils = ServiceTermVeilsOf(segInfos, _veilNow());
                 string? svcFilter = serviceFilter;
                 // Whole-segment counting is only sound when nothing per-service or per-level is
                 // read back out — see the totalsOnly parameter. With a service filter the
@@ -184,6 +188,7 @@ public sealed partial class StorageEngine
                     for (int i = 0; i < segInfos.Count; i++)
                     {
                         var info = segInfos[i];
+                        if (veils?[i] is not null) continue;
                         if (covered.Contains(SegmentKey.Of(info))) continue;
                         if (info.MinTimestampTicks < fromTicks || info.MaxTimestampTicks > toTicks) continue;
                         ct.ThrowIfCancellationRequested();
@@ -210,13 +215,14 @@ public sealed partial class StorageEngine
                             if (covered.Contains(SegmentKey.Of(info))) return local;
                             if (info.MaxTimestampTicks < fromTicks || info.MinTimestampTicks > toTicks) return local;
                             bool inside = info.MinTimestampTicks >= fromTicks && info.MaxTimestampTicks <= toTicks;
+                            var  veil   = veils?[index];
 
                             // Entirely inside the window: every event in it is in the answer, and
                             // the catalog already knows how many there are. No mmap, no block
                             // index read, no LZ4 decode — the whole cost of this segment is one
                             // comparison. Boundary segments still have to be decoded, because
                             // only the headers say which of their events fall in the window.
-                            if (wholeSegments && inside)
+                            if (wholeSegments && inside && veil is null)
                             {
                                 local.AddWholeSegment(info.EventCount);
                                 return local;
@@ -224,7 +230,7 @@ public sealed partial class StorageEngine
 
                             // Entirely inside, with no row in the store: the file's own section,
                             // three small reads, and the row written for next time.
-                            bool summarise = inside && summaryGrid && found != SegmentCountsStore.Lookup.Unsummarisable;
+                            bool summarise = veil is null && inside && summaryGrid && found != SegmentCountsStore.Lookup.Unsummarisable;
                             if (summarise && TryCountFromFileSection(info, local, bucketSeconds, canStore))
                                 return local;
 
@@ -234,7 +240,9 @@ public sealed partial class StorageEngine
                                 using var reader = OpenForHeaderScan(info);
                                 // Here an inside segment on a slot grid has no summary anywhere: one
                                 // written before summaries existed. Its scan yields one, stored.
-                                if (summarise && canStore)
+                                if (veil is not null)
+                                    reader.AggregateHeaders(local, fromTicks, toTicks, veil);
+                                else if (summarise && canStore)
                                     AggregateAndSummarise(reader, info, local, fromTicks, toTicks);
                                 else
                                     reader.AggregateHeaders(local, fromTicks, toTicks);

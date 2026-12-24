@@ -23,6 +23,13 @@ public interface ISegmentProvider
 
     /// <summary>Opens the hot-tier for reading (snapshot of current live events).</summary>
     IHotTierReader OpenHotTierReader();
+
+    /// <summary>
+    /// What a reader must leave out of each of <paramref name="segments"/>: a veil per segment, in
+    /// their order, null for a segment whose every row may be shown — and null altogether when
+    /// that is every one of them, which is nearly always.
+    /// </summary>
+    EventVeil?[]? VeilsOf(IReadOnlyList<SegmentInfo> segments) => null;
 }
 
 /// <summary>

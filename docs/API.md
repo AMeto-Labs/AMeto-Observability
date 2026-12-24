@@ -737,7 +737,9 @@ How a term is kept:
 - A **shorter** term also removes events that are already stored. They go at an hourly pass once they are a day past the term, and the pass then removes everything in that file that is past its term; a file all of whose events are past their terms goes at once.
 - A **longer** term keeps what is still stored; it cannot bring back what was removed.
 - Removing events from a file means writing the file again without them, between merges. A file too large to be written again within the server's merge memory keeps its events until all of it is past its term; the server log names it.
-- Events past their service's term can still appear in search until the pass that removes them has run — up to a day and an hour past the term.
+- An event past its service's term is in no answer from the quarter-hour the term runs out: search, the chart, groups, aggregations, alerts and the MCP tools leave it out, though its file holds it until the pass that removes it has run — up to a day and an hour later. `storedEvents` goes on counting it until then. Hidden, not removed: a term made longer again, or taken away, before that pass shows the event again.
+- What is still in memory and not yet in a segment file is not hidden: an event sent with a time already past its service's term is shown until it is flushed to a file.
+- `GET /api/events/counts` keeps an answer for 20 seconds, so a chart can count such an event for that long after a term is saved.
 
 **Response `200 OK`:** the saved table, as `GET /api/retention/services` answers it.
 

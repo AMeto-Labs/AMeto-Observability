@@ -108,6 +108,63 @@ public sealed partial class StorageEngine
             : null;
     }
 
+    // ── What a reader is not shown ───────────────────────────────────────────
+
+    /// <summary>The clock a reader's veils are made by. A test's own, to stand a year from the files it wrote.</summary>
+    internal Func<DateTimeOffset> _veilNow = static () => DateTimeOffset.UtcNow;
+
+    /// <summary>The horizons of the terms in force, for the quarter-hour the clock is in.</summary>
+    private volatile ServiceTermHorizons? _termHorizons;
+
+    private ServiceTermHorizons HorizonsAt(ServiceTerms terms, DateTimeOffset now)
+    {
+        long slot = SegmentCountsSummary.SlotOf(now.UtcTicks);
+        var kept = _termHorizons;
+        if (kept is null || kept.NowSlot != slot || !ReferenceEquals(kept.Terms, terms))
+            _termHorizons = kept = new ServiceTermHorizons(terms, slot);   // two readers may each make one: the same one
+        return kept;
+    }
+
+    /// <inheritdoc/>
+    public EventVeil?[]? VeilsOf(IReadOnlyList<SegmentInfo> segments) => ServiceTermVeilsOf(segments, _veilNow());
+
+    /// <summary>
+    /// The rows of each of <paramref name="segments"/> that are past their term and still in its
+    /// file — between a term running out and the pass that writes the file again, which is an hour
+    /// for what goes with the level and up to a day and an hour for a service's own term. A reader
+    /// that showed them would show events for a day that the terms say are gone, and then stop.
+    ///
+    /// <para>Null for a segment with nothing to hide, and null altogether when no segment has:
+    /// with no terms of services, with terms that could not be read (nothing is removed for a
+    /// term then, so nothing is hidden for one), and for every file young enough. Costs a
+    /// comparison a segment; a file old enough to hold something past a term is asked what the
+    /// last pass read of it, and is veiled unless that says no listed service is in it. No file
+    /// is opened here.</para>
+    /// </summary>
+    internal ServiceTermVeil?[]? ServiceTermVeilsOf(IReadOnlyList<SegmentInfo> segments, DateTimeOffset now)
+    {
+        // A table that could not be read lists nothing (ServiceTerms.Unreadable): it has no own terms.
+        if (segments.Count == 0 || ServiceTermsStore?.Get() is not { HasOwnTerms: true } terms) return null;
+
+        var horizons = HorizonsAt(terms, now);
+        var policy   = _retentionStore.GetPolicy();
+        ServiceTermVeil?[]? veils = null;
+        ServiceTermVeil? rows = null, withLevel = null;   // the two there are, one object each
+        for (int i = 0; i < segments.Count; i++)
+        {
+            var  seg     = segments[i];
+            bool byLevel = seg.IsExpired(policy, now);
+            if (!byLevel && SegmentCountsSummary.SlotOf(seg.MinTimestampTicks) >= horizons.Latest) continue;
+            if (_serviceRuns.TryGetValue(SegmentKey.Of(seg), out var kept) && ReferenceEquals(kept.For, seg)
+                && ReferenceEquals(kept.Terms, terms) && kept.Runs is { } runs && !horizons.HidesAnyOf(runs, byLevel))
+                continue;
+
+            veils ??= new ServiceTermVeil?[segments.Count];
+            veils[i] = byLevel ? withLevel ??= new ServiceTermVeil(horizons, true) : rows ??= new ServiceTermVeil(horizons, false);
+        }
+        return veils;
+    }
+
     /// <summary>
     /// What <paramref name="seg"/> holds of the services <paramref name="terms"/> list. False when
     /// that could not be found out just now (the file is held, or gone): asked again by the next

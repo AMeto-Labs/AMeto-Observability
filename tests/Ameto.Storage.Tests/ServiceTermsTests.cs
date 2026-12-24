@@ -345,6 +345,7 @@ public sealed class ServiceTermsTests : IAsyncLifetime
         Assert.Equal(0, (await FilesPassAsync()).DeletedSegments);
         Assert.Equal(0, (await RowsPassAsync()).RewrittenFiles);
         Assert.True(Listed(old));
+        Assert.Null(_engine.ServiceTermVeilsOf([old], _now));   // and nothing is hidden for one
 
         // Saved again, the terms are in force again.
         _terms.Set([]);
@@ -937,6 +938,150 @@ public sealed class ServiceTermsTests : IAsyncLifetime
 
         Assert.Equal(1, (await FilesPassAsync()).DeletedSegments);
         Assert.False(Listed(file));
+    }
+
+    // ── What a reader is shown meanwhile ─────────────────────────────────────
+
+    /// <summary>The rows of a file a reader is shown: all of them, less what the engine's veil for it hides now.</summary>
+    private List<Row> ShownOf(SegmentInfo file)
+    {
+        var veil = _engine.ServiceTermVeilsOf([file], _now)?[0];
+        var rows = RowsOf(file.FilePath);
+        return veil is null
+            ? rows
+            : rows.Where(r => !veil.Hides(r.Ticks, r.Level, veil.OwnOf(r.Service is null ? default : System.Text.Encoding.UTF8.GetBytes(r.Service)))).ToList();
+    }
+
+    [Fact]
+    public async Task A_reader_is_shown_of_a_file_what_the_pass_will_leave_of_it()
+    {
+        _terms.Set([new ServiceTermsRow("gateway", InformationDays: 7), new ServiceTermsRow("kiosk", InformationDays: 9)]);
+        var file  = await FileAsync(LogLevel.Information, Days(12), Days(5), SixHours, "gateway", "payments-api", "kiosk", null);
+        var rows  = RowsOf(file.FilePath);
+        var shown = ShownOf(file);
+        long gateway = SlotStart(Days(7)), kiosk = SlotStart(Days(9));
+        Assert.Equal(rows.Where(r => r.Service == "gateway" ? r.Ticks >= gateway : r.Service != "kiosk" || r.Ticks >= kiosk).ToList(), shown);
+        Assert.InRange(shown.Count, rows.Count / 2, rows.Count - 2);
+
+        Assert.Equal(1, (await RowsPassAsync()).RewrittenFiles);
+
+        Assert.Equal(shown, AllRows());
+        var left = Assert.Single(_engine.ListSegments());
+        Assert.Equal(shown, ShownOf(left));   // and of the file as it now is, everything
+    }
+
+    [Fact]
+    public async Task Of_a_file_past_its_levels_term_a_reader_is_shown_only_what_a_longer_term_keeps()
+    {
+        _terms.Set([new ServiceTermsRow("payments-api", InformationDays: 365)]);
+        var file = await FileAsync(LogLevel.Information, Days(99), Days(95), SixHours, "gateway", "payments-api", null);
+        var kept = RowsOf(file.FilePath).Where(r => r.Service == "payments-api").ToList();
+
+        var shown = ShownOf(file);
+
+        Assert.Equal(kept, shown);
+        Assert.Equal(1, (await RowsPassAsync()).RewrittenFiles);
+        Assert.Equal(shown, AllRows());
+    }
+
+    [Fact]
+    public async Task A_reader_is_shown_everything_where_no_term_has_run_out()
+    {
+        var young = await FileAsync(LogLevel.Information, Days(6), Days(5), SixHours, "gateway", "payments-api");
+        var old   = await FileAsync(LogLevel.Warning, Days(12), Days(8), SixHours, "payments-api", "billing");
+        Assert.Null(_engine.ServiceTermVeilsOf([], _now));
+
+        // No service has a term of its own: with none listed, and with one listed that has no days.
+        Assert.Null(_engine.ServiceTermVeilsOf([young, old], _now));
+        _terms.Set([new ServiceTermsRow("gateway")]);
+        Assert.Null(_engine.ServiceTermVeilsOf([young, old], _now));
+
+        // A term, and no file old enough to hold an event past it.
+        _terms.Set([new ServiceTermsRow("gateway", InformationDays: 7, WarningDays: 7)]);
+        Assert.Null(_engine.ServiceTermVeilsOf([young], _now));
+
+        // One old enough is veiled until it is known what it holds — here, nothing of the service.
+        var veils = _engine.ServiceTermVeilsOf([young, old], _now);
+        Assert.NotNull(veils);
+        Assert.Null(veils[0]);
+        Assert.NotNull(veils[1]);
+        Assert.Equal(RowsOf(old.FilePath), ShownOf(old));
+        _engine.MeasureServices(_terms.Get());
+        Assert.Null(_engine.ServiceTermVeilsOf([young, old], _now));
+    }
+
+    [Fact]
+    public async Task A_file_is_asked_by_the_shortest_term_there_is_not_the_longest()
+    {
+        _terms.Set([new ServiceTermsRow("billing", InformationDays: 30), new ServiceTermsRow("gateway", InformationDays: 3)]);
+        var file = await FileAsync(LogLevel.Information, Days(10), Days(5), SixHours, "gateway", "billing");
+
+        var shown = ShownOf(file);
+
+        Assert.NotEmpty(shown);
+        Assert.All(shown, static r => Assert.Equal("billing", r.Service));
+        Assert.Equal(RowsOf(file.FilePath).Count(static r => r.Service == "billing"), shown.Count);
+    }
+
+    private async Task<SegmentInfo> FileAtAsync(LogLevel level, string service, params DateTimeOffset[] at)
+    {
+        var before = _engine.ListSegments().Select(s => SegmentKey.Of(s)).ToHashSet();
+        foreach (var t in at) Write(service, level, t);
+        await _engine.FlushHotTierAsync();
+        return Assert.Single(_engine.ListSegments(), s => !before.Contains(SegmentKey.Of(s)));
+    }
+
+    [Fact]
+    public async Task A_file_that_begins_a_quarter_hour_before_the_term_is_veiled_and_one_that_begins_at_it_is_not()
+    {
+        _terms.Set([new ServiceTermsRow("gateway", InformationDays: 7)]);
+        var term   = new DateTimeOffset(SlotStart(Days(7)), TimeSpan.Zero);   // the first quarter-hour that is not past the term
+        var before = await FileAtAsync(LogLevel.Information, "gateway", term.AddMinutes(-1), term.AddMinutes(1), term.AddHours(2));
+        var at     = await FileAtAsync(LogLevel.Information, "gateway", term.AddMinutes(1), term.AddHours(2));
+
+        var veils = _engine.ServiceTermVeilsOf([before, at], _now);
+
+        Assert.NotNull(veils);
+        Assert.NotNull(veils[0]);
+        Assert.Null(veils[1]);
+        Assert.Equal(2, ShownOf(before).Count);   // the row a minute before the term is hidden, and no other
+        Assert.Equal(2, ShownOf(at).Count);
+    }
+
+    [Fact]
+    public async Task What_was_read_of_a_file_for_one_table_does_not_answer_for_the_next()
+    {
+        // Listed: a service the file does not hold. Read for that table, the file has nothing to hide.
+        _terms.Set([new ServiceTermsRow("gateway", InformationDays: 7)]);
+        var file = await FileAsync(LogLevel.Information, Days(12), Days(8), SixHours, "billing");
+        _engine.MeasureServices(_terms.Get());
+        Assert.Null(_engine.ServiceTermVeilsOf([file], _now));
+
+        // The next table lists the one it does hold, and nothing has read the file for it yet.
+        _terms.Set([new ServiceTermsRow("billing", InformationDays: 7)]);
+
+        Assert.NotNull(_engine.ServiceTermVeilsOf([file], _now)?[0]);
+        Assert.Empty(ShownOf(file));
+    }
+
+    [Fact]
+    public async Task The_veil_of_a_file_is_the_one_of_the_moment_it_is_asked_at()
+    {
+        _terms.Set([new ServiceTermsRow("gateway", InformationDays: 7)]);
+        var file = await FileAsync(LogLevel.Information, Days(6.9), Days(5), TimeSpan.FromHours(1), "gateway", "payments-api");
+        int all  = RowsOf(file.FilePath).Count;
+
+        Assert.Null(_engine.ServiceTermVeilsOf([file], _now));
+        // Half a day on, the oldest of the service's events are past their term; a day on, more of them.
+        int ShownAt(TimeSpan later)
+        {
+            var veil = _engine.ServiceTermVeilsOf([file], _now + later)![0]!;
+            return RowsOf(file.FilePath).Count(r => !veil.Hides(r.Ticks, r.Level, veil.OwnOf(r.Service is null ? default : System.Text.Encoding.UTF8.GetBytes(r.Service))));
+        }
+        int halfADay = ShownAt(TimeSpan.FromHours(12)), aDay = ShownAt(TimeSpan.FromHours(24));
+        Assert.InRange(halfADay, 1, all - 1);
+        Assert.InRange(aDay, 1, halfADay - 1);
+        Assert.Equal(halfADay, ShownAt(TimeSpan.FromHours(12)));
     }
 
     // ── The hourly service ───────────────────────────────────────────────────
