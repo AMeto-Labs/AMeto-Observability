@@ -365,6 +365,41 @@ Runs a query of any kind, and answers with one table: rows of fields, or groups 
 
 **Errors:** `400` with `error` naming the mistake and its position; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
 
+### `GET /api/query/fields`
+
+The fields there are to ask for, taken from the newest 2 000 events of the last day. The Query page lists and suggests them.
+
+**Auth:** JWT Bearer.
+
+```json
+{
+  "events": 2000,
+  "fields": [
+    { "path": "Body", "type": "text", "share": 0.5, "document": "xml", "samples": [ "<Reply><ErrorCode>13</ErrorCode></Reply>" ] },
+    { "path": "@Properties['1'].ServiceId", "type": "number", "share": 0.25, "document": null, "samples": null }
+  ]
+}
+```
+
+- `path` is spelled as a query reads it. At most 400 fields are listed, those most of the events have first. A property named like a field of the event itself (`Message`, `Id`) is left out: a query reads the name as that field.
+- `type` is `text`, `number`, `bool`, `list` or `time`; `share` is the part of the events that have the field, 0 to 1.
+- `document` is `json` or `xml` when most of the field's texts are such documents, and `samples` holds up to four of them.
+
+### Saved queries: `/api/query/saved`
+
+The queries a user keeps by name. Every route is held to the caller's own; a query is passed on as a link, `/query?q=…`, which holds its text.
+
+**Auth:** JWT Bearer.
+
+| Route | Body | Answer |
+|-------|------|--------|
+| `GET /api/query/saved` | | `[ { id, name, query, updatedAt } ]`, by name |
+| `POST /api/query/saved` | `{ name, query }` | the saved query |
+| `PUT /api/query/saved/{id}` | `{ name, query }` | the saved query |
+| `DELETE /api/query/saved/{id}` | | `204` |
+
+**Errors:** `400` when the name (up to 120 characters) or the query (up to 8 000) is missing or too long; `404` when the caller has no such query; `409` when the caller already has one of that name, in any case, or has 200 of them.
+
 ### `GET /api/events/live` (SSE live tail)
 
 **Auth:** JWT Bearer (or `?access_token=`).
@@ -401,8 +436,9 @@ Header-only is not free where it has to scan: a scan decodes every block it read
 ## Search history
 
 Per-user recent (10) + pinned (5) queries, kept separately per page: the events Signals panel,
-the Traces history panel and the Metrics history panel each see only their own scope. Every
-route takes a `scope` — one of `logs`, `traces`, `metrics` — as a query parameter on GET/DELETE
+the Traces history panel, the Metrics history panel and the Query page each see only their own
+scope. Every route takes a `scope` — one of `logs`, `traces`, `metrics`, `query` (whose entries
+may have 8 000 characters, and a longer one is not kept) — as a query parameter on GET/DELETE
 and a body field on POST/PUT. An **absent or empty** scope means `logs` (the pre-scope contract,
 so older clients keep working); an **unknown** value is a `400`, not a silent default — a typo
 that landed history in the wrong bucket would be invisible. Limits and eviction apply per

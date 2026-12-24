@@ -181,7 +181,23 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
             client.DefaultRequestHeaders.Remove("X-Seq-ApiKey");
             if (key is not null) client.DefaultRequestHeaders.Add("X-Seq-ApiKey", key);
             Assert.Equal(expected, (await client.GetAsync("/api/query?q=from%20events")).StatusCode);
+            Assert.Equal(expected, (await client.GetAsync("/api/query/fields")).StatusCode);
         }
+    }
+
+    [Fact]
+    public async Task The_fields_there_are_to_ask_for_come_with_what_they_hold()
+    {
+        var answer = await _client.GetFromJsonAsync<JsonElement>("/api/query/fields");
+        Assert.True(answer.GetProperty("events").GetInt32() >= 24);
+
+        var fields = answer.GetProperty("fields").EnumerateArray().ToDictionary(f => f.GetProperty("path").GetString()!);
+        Assert.Equal("number", fields["QMap.n"].GetProperty("type").GetString());
+        Assert.InRange(fields["QMap.n"].GetProperty("share").GetDouble(), 0.0001, 1);
+        Assert.Equal(JsonValueKind.Null, fields["QMap.n"].GetProperty("document").ValueKind);
+        Assert.Equal("text", fields["QBody"].GetProperty("type").GetString());
+        // Whatever the samples are, a query reads the field they are of.
+        Assert.NotEqual(0, (await QueryAsync($"select {fields["QMap.n"].GetProperty("path").GetString()} from events where QMap.n is not null")).GetProperty("rows").GetArrayLength());
     }
 
     private delegate void WriteProperties(ref MessagePackWriter writer);
