@@ -154,6 +154,27 @@ public sealed class IngestionOptions
     public int MaxEventPayloadBytes { get; init; } = 64 * 1024;
 
     /// <summary>
+    /// Max bytes of one event's message template as it is stored (UTF-8): the text of its
+    /// message, where the client sent no template apart from it. A longer one is cut to the limit
+    /// and its event is stored: the text ends with a mark that says how much of it was kept
+    /// (<see cref="EventTextCut"/>), and the event is counted in <c>ingestTruncated</c> of
+    /// <c>/api/diagnostics</c>. Never more than 8 MB or less than 4 KB
+    /// (<see cref="EventTextCut.MinLimitBytes"/>), whatever is configured; zero or below is 8 MB.
+    /// Default: 1 MB.
+    /// </summary>
+    public int MaxEventMessageBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// Max bytes of one event's exception as it is stored: its type, message and stack trace, and
+    /// those of its inner exceptions. A longer one is cut to the limit as a longer message
+    /// template is (<see cref="MaxEventMessageBytes"/>): its texts share the limit, the short ones
+    /// whole and the long ones cut, each with the mark. Never more than 8 MB or less than 4 KB,
+    /// whatever is configured; zero or below is 8 MB.
+    /// Default: 1 MB — a stack trace of some ten thousand frames.
+    /// </summary>
+    public int MaxEventExceptionBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
     /// Max HTTP body for the OTLP ingest endpoints (<c>/v1/*</c>, <c>/otlp/v1/*</c>, gRPC), and the
     /// max INFLATED size of a gzip-compressed one — a bomb is refused on bytes already written,
     /// never after it has been inflated. Larger → 413 (gRPC: RESOURCE_EXHAUSTED).

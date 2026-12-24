@@ -53,7 +53,10 @@ public sealed partial class StorageEngine
         NoRoom,
         /// <summary>The write path is closed for shutdown.</summary>
         Closed,
-        /// <summary>No tier can ever hold it: a payload larger than one hot-tier chunk.</summary>
+        /// <summary>
+        /// No tier can ever hold it: a payload larger than one hot-tier chunk, or an exception past its
+        /// limit that is bytes no cut can read (<see cref="CutToLimits"/>).
+        /// </summary>
         TooLarge,
         /// <summary>
         /// The write threw — out of memory allocating a tier chunk or its template slots, a swap
@@ -392,6 +395,16 @@ public sealed partial class StorageEngine
         (h.MessageTemplatePoolIndex < 0 && !string.IsNullOrEmpty(template) ? HotTierSegment.ManagedBytesOf(template) : 0)
         + (h.ServiceNamePoolIndex < 0 && !string.IsNullOrEmpty(service) ? HotTierSegment.ManagedBytesOf(service) : 0);
 
+    /// <summary>
+    /// Whether <paramref name="template"/> is longer, as it is stored, than an event is admitted with
+    /// (<see cref="MaxMessageBytes"/>). A UTF-16 unit is three bytes of UTF-8 at the most, so a template of a
+    /// third as many units fits without being counted, and only one that may not fit is counted.
+    /// Allocates nothing.
+    /// </summary>
+    private bool MessageTooLong(string? template) =>
+        template is not null && template.Length > _maxMessageBytes / 3
+        && (template.Length > _maxMessageBytes || System.Text.Encoding.UTF8.GetByteCount(template) > _maxMessageBytes);
+
     /// <summary>The body of every write; the caller holds <see cref="_writerLock"/>.</summary>
     private WriteOutcome WriteLocked(in LogEventHeader header, ReadOnlySpan<byte> payload, string? template, ReadOnlySpan<byte> exception,
                                      string? service = null)
@@ -406,13 +419,176 @@ public sealed partial class StorageEngine
         _afterWriteGate?.Invoke();
 
         // Never admitted by any tier, empty or not: waiting for room would wait for ever. The properties
-        // must fit a chunk's payload area. The exception is held to a block of the exception arena by
-        // the same rule — the tier itself would take a longer one in a block of its own, and a replay
-        // of a log an older release wrote (which bounded a tree's size by nothing) does, but a live
-        // event of that size is refused as the properties are, so a spill file is never asked to hold it.
-        if (payload.Length > HotTierSegment.ChunkPayloadBytes || exception.Length > HotTierSegment.ExceptionBlockBytes)
+        // must fit a chunk's payload area.
+        if (payload.Length > HotTierSegment.ChunkPayloadBytes)
             return WriteOutcome.TooLarge;
 
+        // The exception and the message template are held to their limits (Ingestion.MaxEventExceptionBytes
+        // and MaxEventMessageBytes, at most a block of the exception arena each): one that is longer is CUT
+        // to its limit, a mark at its end, and the event is written (WriteCutLocked, EventTextCut). So a
+        // spill file is never asked to hold a longer one. A replay or a despill of a log written under
+        // other limits cuts by the same rule (CutToLimits).
+        if (exception.Length > _maxExceptionBytes || MessageTooLong(template))
+            return WriteCutLocked(in header, payload, template, exception, service);
+        return WriteAdmittedLocked(in header, payload, template, exception, service);
+    }
+
+    /// <summary>
+    /// The write of an event whose message template or exception is past its limit: the text is cut to
+    /// the limit (<see cref="CutToLimits"/>) and the event written as any other. Counted once it is
+    /// written (<see cref="NoteCut"/>), where a text of it was cut — an event the tier had no room for
+    /// comes here again and is cut again. Refused, as before, where the exception is not one a cut can
+    /// read. The caller holds <see cref="_writerLock"/>: what such an event costs here — the walk of its
+    /// exception, a copy of what is kept of it, a new string for a template the endpoint did not cut —
+    /// it costs every writer waiting, and only such an event does.
+    /// </summary>
+    private WriteOutcome WriteCutLocked(in LogEventHeader header, ReadOnlySpan<byte> payload, string? template, ReadOnlySpan<byte> exception,
+                                        string? service)
+    {
+        var h = header;
+        string? cutTemplate = template;
+        ReadOnlySpan<byte> cutException = exception;
+        if (!CutToLimits(ref h, ref cutTemplate, ref cutException, out byte[]? rented, out int messageWas, out int exceptionWas, rows: null))
+            return WriteOutcome.TooLarge;
+        try
+        {
+            WriteOutcome outcome = WriteAdmittedLocked(in h, payload, cutTemplate, cutException, service);
+            if (outcome == WriteOutcome.Written && (messageWas | exceptionWas) != 0)
+                NoteCut(1, service ?? (header.ServiceNamePoolIndex >= 0 ? TemplatePool.Get(header.ServiceNamePoolIndex) : null), messageWas, exceptionWas);
+            return outcome;
+        }
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// An event's message template and exception as they are stored under the limits in force: one past
+    /// its limit is cut to it, a mark at its end (<see cref="EventTextCut"/>). The door's rule, and the
+    /// rule of a replay and of a despill, whose logs may have been written under other limits.
+    ///
+    /// <para>A cut template is the event's own text: <paramref name="header"/> no longer names a pool row.
+    /// A cut exception lies in <paramref name="rented"/>, an array of the shared pool the caller returns
+    /// once the event is written. <paramref name="messageWas"/> and <paramref name="exceptionWas"/> are
+    /// the bytes of a text that was cut and marked, zero for one that was not: an exception over its
+    /// limit only by what no reader reads (<see cref="EventTextCut.CutException(ReadOnlySpan{byte}, int, out int, out bool)"/>)
+    /// is stored without that, and is not a cut to count.</para>
+    ///
+    /// <para><paramref name="rows"/>: for a template that is a ROW's text in a log being walked — one
+    /// string, shared by every event that names the row — the cuts the walk has made of such texts, by
+    /// that string. Each event would else get a cut of its own, a hundred thousand strings where the
+    /// walk held one; with this they share one cut as they shared the row. Null for a template that is
+    /// the event's own: at the door, and for an entry of a log that carries its text itself.</para>
+    ///
+    /// <para>False where the exception is past its limit and is not one a cut can read — bytes no
+    /// reader of an exception takes: it is left as it is (and nothing is rented). The template is cut
+    /// all the same. The door refuses such an event, as it came. No other caller meets one: an event
+    /// from the endpoint had its exception validated there, and the reader of a log gives an event no
+    /// exception for bytes that are not one (<see cref="WriteAheadLog"/>).</para>
+    /// </summary>
+    private bool CutToLimits(ref LogEventHeader header, ref string? template, ref ReadOnlySpan<byte> exception,
+                             out byte[]? rented, out int messageWas, out int exceptionWas, Dictionary<string, string>? rows)
+    {
+        rented = null;
+        messageWas = exceptionWas = 0;
+
+        // The template first: its cut is a new string of up to the limit, and nothing is rented while
+        // that may fail.
+        string? cutTemplate = null;
+        if (MessageTooLong(template))
+        {
+            if (rows is null)
+                cutTemplate = EventTextCut.CutMessage(template!, _maxMessageBytes);
+            else if (!rows.TryGetValue(template!, out cutTemplate))
+                rows[template!] = cutTemplate = EventTextCut.CutMessage(template!, _maxMessageBytes);
+        }
+
+        bool readable = true;
+        if (exception.Length > _maxExceptionBytes)
+        {
+            int  length = 0;
+            bool marked = false;
+            try
+            {
+                rented = EventTextCut.CutException(exception, _maxExceptionBytes, out length, out marked);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                readable = false;   // bytes no reader of an exception walks
+            }
+            if (rented is not null && length == 0)
+            {
+                // Well-formed, and nothing a reader takes for an exception: there is no text to keep.
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                rented   = null;
+                readable = false;
+            }
+            if (rented is not null)
+            {
+                if (marked) exceptionWas = exception.Length;
+                exception = rented.AsSpan(0, length);
+            }
+        }
+        if (cutTemplate is not null)
+        {
+            messageWas = System.Text.Encoding.UTF8.GetByteCount(template!);
+            template   = cutTemplate;
+            header.MessageTemplatePoolIndex = -1;
+        }
+        return readable;
+    }
+
+    /// <summary>When a cut was last named (TickCount64; 0 = never), and the cuts counted since that line.</summary>
+    private long _cutLoggedAt, _cutUnlogged;
+
+    /// <summary>The least time between two lines that name a cut, in milliseconds: a minute. A test's is shorter.</summary>
+    internal int _cutLogEveryMs = 60_000;
+
+    /// <summary>
+    /// Events stored with a message template or an exception cut to its limit: counted, and named at most
+    /// once a minute with the count since the last line — nothing of such an event is lost but the end of
+    /// one text, and the text itself says so. Called by the door for an event it cut and wrote, and by the
+    /// endpoint for the events it cut before it staged them (<see cref="NoteCutUpstream"/>). Takes no lock.
+    /// </summary>
+    private void NoteCut(long count, string? service, int messageWas, int exceptionWas)
+    {
+        Interlocked.Add(ref _ingestTruncated, count);
+        Interlocked.Add(ref _cutUnlogged, count);
+        long now  = Environment.TickCount64;
+        long last = Volatile.Read(ref _cutLoggedAt);
+        if (last != 0 && now - last < _cutLogEveryMs) return;
+        if (Interlocked.CompareExchange(ref _cutLoggedAt, now == 0 ? 1 : now, last) != last) return;
+        long since = Interlocked.Exchange(ref _cutUnlogged, 0);
+        try
+        {
+            _logger.LogWarning(
+                "{Count} log event(s) had a message template or an exception longer than its limit since the last such " +
+                "line: each is stored with that text cut to the limit, a mark at its end. The last, from service " +
+                "'{Service}': message template {Message} B (Ingestion.MaxEventMessageBytes admits {MaxMessage}), exception " +
+                "{Exception} B (Ingestion.MaxEventExceptionBytes admits {MaxException}); 0 B is a text that was not cut. " +
+                "Counted in ingestTruncated",
+                since, string.IsNullOrEmpty(service) ? "(none)" : service, messageWas, _maxMessageBytes, exceptionWas, _maxExceptionBytes);
+        }
+        catch (Exception) { /* counted; the line is lost */ }
+    }
+
+    /// <summary>
+    /// Events of which the endpoint cut a text to its limit before it staged them — so that a template
+    /// of megabytes is never made a string of, nor an exception of megabytes copied for the door to cut
+    /// — in a batch that has now been written: counted with the door's own (<see cref="IngestTruncated"/>).
+    /// <paramref name="lastMessageBytes"/> and <paramref name="lastExceptionBytes"/> are the bytes the
+    /// texts of the last of them had, 0 for one that was not cut.
+    /// </summary>
+    public void NoteCutUpstream(int count, string? service, int lastMessageBytes, int lastExceptionBytes)
+    {
+        if (count > 0) NoteCut(count, service, lastMessageBytes, lastExceptionBytes);
+    }
+
+    /// <summary>The write of an event the door has admitted; the caller holds <see cref="_writerLock"/>.</summary>
+    private WriteOutcome WriteAdmittedLocked(in LogEventHeader header, ReadOnlySpan<byte> payload, string? template, ReadOnlySpan<byte> exception,
+                                             string? service)
+    {
         // ONE capture: tier, WAL and spill target are used from the same state, so the event can
         // never land in a tier whose WAL this call does not also hold.
         var w = _write;
@@ -746,6 +922,7 @@ public sealed partial class StorageEngine
     private long _ingestNotWritten;
     private long _ingestNotWrittenCancelled;
     private long _ingestRefusedTooLarge;
+    private long _ingestTruncated;
     private long _ingestWalAppendFailures;
 
     /// <summary>
@@ -767,8 +944,28 @@ public sealed partial class StorageEngine
     /// </summary>
     public long IngestNotWrittenCancelled => Interlocked.Read(ref _ingestNotWrittenCancelled);
 
-    /// <summary>Events refused because no tier can hold them (a payload over one hot-tier chunk).</summary>
+    /// <summary>
+    /// Events refused because no tier can hold them: a payload over one hot-tier chunk, or an exception
+    /// past its limit that no reader of one takes. A message template or an exception that is merely
+    /// longer than its limit is cut, not refused (<see cref="IngestTruncated"/>).
+    /// </summary>
     public long IngestRefusedTooLarge => Interlocked.Read(ref _ingestRefusedTooLarge);
+
+    /// <summary>
+    /// Events stored with a message template or an exception cut to its limit
+    /// (<c>Ingestion.MaxEventMessageBytes</c>, <c>MaxEventExceptionBytes</c>), a mark at the end of the cut
+    /// text: the endpoint's, the door's, and those a replay or a despill cut.
+    /// </summary>
+    public long IngestTruncated => Interlocked.Read(ref _ingestTruncated);
+
+    /// <summary>
+    /// The longest message template an event is stored with, in UTF-8 bytes (<see cref="MaxMessageBytes"/>
+    /// of the options in force): what the endpoint cuts a longer one to before it stages its event.
+    /// </summary>
+    public int MessageLimitBytes => _maxMessageBytes;
+
+    /// <summary>The longest exception an event is stored with, in bytes (<see cref="MaxExceptionBytes"/> of the options in force): what the endpoint cuts a longer one to before it stages its event, and the door one that reaches it longer.</summary>
+    public int ExceptionLimitBytes => _maxExceptionBytes;
 
     /// <summary>
     /// Events written to the live tier whose WAL append failed: acknowledged, persisted by their
