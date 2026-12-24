@@ -240,8 +240,17 @@ public sealed class TraceSpanSourceTests : IDisposable
         Assert.Equal(named.Length, named.Distinct().Count());
 
         // As many as were asked for are all there is to say about.
-        (spans, partial) = await ScanAsync(e, null, count: 50);
-        Assert.Equal((50, null), (spans.Count, partial));
+        foreach (int some in new[] { 50, 2_000 })
+        {
+            (spans, partial) = await ScanAsync(e, null, count: some);
+            Assert.Equal((some, null), (spans.Count, partial));
+        }
+
+        // Past twice the longest page the store has no more of the instant to give: that is said, and what is older is read.
+        (spans, partial) = await ScanAsync(e, null, page: 600);
+        Assert.Equal(1_200 + 20, spans.Count);
+        Assert.Contains("more spans start at one instant", partial);
+        Assert.Equal(10, spans.Count(static s => s.Timestamp < Base.AddSeconds(1)));
     }
 
     [Fact]
@@ -266,6 +275,93 @@ public sealed class TraceSpanSourceTests : IDisposable
         // The newest ten are all here, whatever is the matter with what is older.
         (spans, partial) = await ScanAsync(e, null, count: 10, page: 10);
         Assert.Equal((10, null), (spans.Count, partial));
+    }
+
+    /// <summary>The newest ten are all here, whatever is the matter with what is older than they are.</summary>
+    [Theory]
+    [InlineData(9,  false, null)]
+    [InlineData(9,  true,  null)]
+    [InlineData(15, false, "cannot be read")]
+    [InlineData(15, true,  "could not be opened just now")]
+    public async Task What_lies_below_a_page_is_for_the_next_to_say(int height, bool isPassing, string? expected)
+    {
+        var store = new Scripted((_, floor) =>
+        {
+            floor.StoppedAbove(BaseNano + 9, SpanScanStop.Limit);
+            Fault(floor, BaseNano + height, isPassing);
+            return Enumerable.Range(0, 10).Select(static i => At(BaseNano + 19 - i, i));
+        });
+        var (spans, partial) = await ScanAsync(store, null, count: 10);
+        Assert.Equal(10, spans.Count);
+        if (expected is null) Assert.Null(partial);
+        else                  Assert.Contains(expected, partial);
+    }
+
+    /// <summary>The next page begins below the instant, and does not meet a file that held nothing else.</summary>
+    [Theory]
+    [InlineData(false, "cannot be read")]
+    [InlineData(true,  "could not be opened just now")]
+    public async Task What_is_the_matter_with_a_crowded_instant_is_said(bool isPassing, string expected)
+    {
+        var store = new Scripted((scan, floor) =>
+        {
+            if (scan.ToNano < BaseNano) return [];
+            Fault(floor, BaseNano, isPassing);
+            if (scan.FromNano == BaseNano) return Enumerable.Range(0, 600).Select(static i => At(BaseNano, i));
+            floor.StoppedAbove(BaseNano, SpanScanStop.Limit);
+            floor.CutInstant();
+            return Enumerable.Range(0, scan.Limit).Select(static i => At(BaseNano, i));
+        });
+        var (spans, partial) = await ScanAsync(store, null);
+        Assert.Equal(Enumerable.Range(1, 600).Select(static i => (ulong)i), spans.Select(static s => s.SpanId));
+        Assert.Contains(expected, partial);
+        Assert.Equal(3, store.Scans);
+    }
+
+    /// <summary>A store that stands still is not asked for ever.</summary>
+    [Fact]
+    public async Task A_page_that_ends_where_it_began_is_the_last()
+    {
+        var store = new Scripted(static (scan, floor) =>
+        {
+            floor.StoppedAbove(scan.ToNano, SpanScanStop.Limit);
+            return [];
+        });
+        Assert.Empty((await ScanAsync(store, null)).Spans);
+        Assert.Equal(1, store.Scans);
+    }
+
+    private static void Fault(SpanScanFloor floor, long nano, bool isPassing)
+    {
+        if (isPassing) floor.StoppedAbove(nano, SpanScanStop.Fault);
+        else           floor.MetUnreadable(nano);
+    }
+
+    private static SpanRecord At(long nano, int i) => new()
+    {
+        TraceId = new TraceId(1, 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = nano, DurationNanos = 1, Name = "a", ServiceName = "s",
+    };
+
+    /// <summary>A store that answers a scan as the test says.</summary>
+    private sealed class Scripted(Func<SpanScan, SpanScanFloor, IEnumerable<SpanRecord>> answer) : ITraceProvider
+    {
+        public int Scans { get; private set; }
+
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) => throw new NotSupportedException();
+
+        public IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null, SpanStatusCode? status = null,
+            long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null, int limit = 200,
+            IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<SpanRecord> ScanSpansAsync(
+            SpanScan scan, SpanScanFloor floor, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            Scans++;
+            foreach (var span in answer(scan, floor)) yield return span;
+            await Task.CompletedTask;
+        }
     }
 
     [Fact]

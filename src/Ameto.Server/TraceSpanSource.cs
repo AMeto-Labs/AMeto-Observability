@@ -93,6 +93,7 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
                 bool isCut = true;
                 if (asked < page)
                 {
+                    if (instant != next) ofIt.Clear();   // none of it was
                     var rest = new SpanScanFloor();
                     await foreach (var span in traces.ScanSpansAsync(Page(next, next, page), rest, CancellationToken.None).ConfigureAwait(false))
                     {
@@ -101,6 +102,9 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
                         if (--count == 0) yield break;
                     }
                     isCut = rest.InstantCut;
+                    // The next page begins below this instant, and may not meet what was the matter with it.
+                    if (rest.Unreadable)                 report.Lacks(Unread);
+                    if (rest.RetryAboveNano is not null) report.Lacks(NotNow);
                 }
                 if (isCut) report.Lacks(OneTime);
                 next--;
