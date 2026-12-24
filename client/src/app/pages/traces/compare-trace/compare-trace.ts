@@ -480,6 +480,9 @@ interface AlignedRow {
 
       .cmp-summary { flex-wrap: wrap; }
       .cmp-sum-item { flex: 1 1 33%; border-bottom: 1px solid var(--border); }
+      /* On the narrowest phones the words of two totals would run into one another: they wrap, and may
+         use most of the padding on their right first, so that a common phone still has them in one line. */
+      .cmp-sum-why { white-space: normal; margin-right: -10px; }
 
       .cmp-head { display: none; }
 
