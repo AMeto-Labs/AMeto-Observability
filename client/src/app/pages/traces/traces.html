@@ -569,9 +569,9 @@
           <!-- Above the tabs: they are of the trace, whichever of them is open. The gap first: a root
                that was not received may be in the file that was not read. -->
           @if (traceSpans().length && traceGap()) {
-            <div class="detail-note gap" role="status">
+            <div class="detail-note gap">
               <lucide-icon name="alert-circle" [size]="12" />
-              <span>{{ gapNote() }}</span>
+              <span role="status">{{ gapNote() }}</span>
               @if (traceGap() === 'retry') { <ng-container [ngTemplateOutlet]="readAgain" /> }
             </div>
           }
@@ -595,8 +595,8 @@
           <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
           @if (!traceSpans().length) {
             <div class="panel-empty no-spans">
-              <span>{{ noSpansNote() }}</span>
-              @if (traceGap() === 'retry' && !traceUnread()) { <ng-container [ngTemplateOutlet]="readAgain" /> }
+              <span role="status">{{ noSpansNote() }}</span>
+              @if (traceGap() === 'retry') { <ng-container [ngTemplateOutlet]="readAgain" /> }
             </div>
 
           <!-- ── Timeline ─────────────────────────────────────────────────── -->

@@ -99,7 +99,8 @@ describe('a trace that was not read whole', () => {
       /** Each line over the tabs: its words without the button's, whether it warns, and whether it has the button. */
       notes:  () => [...root.querySelectorAll('.detail-note')].map(n =>
         [text(n.querySelector('span')), n.classList.contains('gap'), !!n.querySelector('.read-again')]),
-      role:   () => root.querySelector('.detail-note.gap')?.getAttribute('role') ?? null,
+      /** What a screen reader is told as it comes: the words, without the button. */
+      told:   () => [...root.querySelectorAll('.trace-detail-panel [role=status]')].map(text),
       /** The words in place of the spans, and whether the button is under them. */
       none:   () => { const p = root.querySelector('.trace-detail-panel > .panel-empty'); return p && [text(p.querySelector('span')), !!p.querySelector('.read-again')]; },
       waits:  () => !!root.querySelector('.trace-detail-panel > .panel-empty > .spin'),
@@ -123,7 +124,7 @@ describe('a trace that was not read whole', () => {
         expect({ tab, notes: page.notes(), button: page.button() })
           .toEqual({ tab, notes: [[RETRY, true, true]], button: { says: AGAIN, busy: null, turns: false } });
       }
-      expect(page.role()).toBe('status');
+      expect(page.told()).toEqual([RETRY]);
       expect(page.chips()).toEqual(['500.00ms', '2 spans']);
     });
 
@@ -212,19 +213,68 @@ describe('a trace that was not read whole', () => {
     expect([page.none()?.[1], page.waits()]).toEqual([false, true]);
   });
 
-  /** The spans on screen are of a read that found more: they are not taken away for a file that did not open since. */
-  it('does not lose the spans it has to a read that lacks them', async () => {
-    const page = await boot();
-    await page.open('t');
-    await page.answer([ROOT, A, B], null);
-    await page.open('t');   // the open trace, clicked again
-    await page.answer([ROOT, A], 'retry');
-    expect([page.spans(), page.notes()]).toEqual([['op r', 'op a', 'op b'], []]);
+  /** The spans on screen that an answer lacks are in a file that did not open since: they are not gone. */
+  describe('and has spans on screen from the read before', () => {
+    const C = span('c', 'r', 440, 1), D = span('d', 'r', 442, 1), E = span('e', 'r', 444, 1);
 
-    // One that lacks some and still found more is taken, and says so.
-    await page.open('t');
-    await page.answer([ROOT, A, B, span('c', 'r', 440, 1)], 'retry');
-    expect([page.spans().length, page.notes()]).toEqual([4, [[RETRY, true, true]]]);
+    it('keeps them all, and says that there may be more', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A, B], null);
+      await page.tab('Flamegraph');
+      for (const lacking of [[ROOT, A], []]) {
+        await page.open('t');   // the open trace, clicked again
+        await page.answer(lacking, 'retry');
+        expect([page.notes(), page.chips()]).toEqual([[[RETRY, true, true]], ['500.00ms', '3 spans']]);
+      }
+      expect(page.graphs).toEqual(['t']);   // with nothing new in the trace, its graph stands
+      await page.tab('Timeline');
+      expect(page.spans()).toEqual(['op r', 'op a', 'op b']);
+    });
+
+    it('adds to them what came, however many that is', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A, B], null);
+      await page.select(1);
+      await page.open('t');
+      await page.answer([E, D, C], 'retry');   // as many, and none of them the same
+      expect(page.spans()).toEqual(['op r', 'op a', 'op b', 'op c', 'op d', 'op e']);
+      expect([page.selected(), page.notes(), page.chips()[0]]).toEqual(['op a', [[RETRY, true, true]], '500.00ms']);
+    });
+
+    it('takes the root that came late with a part of the trace', async () => {
+      const page = await boot([{ ...row('t', 3), hasRoot: true }]);   // the list has its root
+      await page.open('t');
+      await page.answer([A, B], null);
+      expect([page.reads.length, page.notes().length]).toEqual([2, 1]);
+      await page.answer([ROOT], 'retry');
+      expect([page.spans(), page.notes()]).toEqual([['op r', 'op a', 'op b'], [[RETRY, true, true]]]);
+    });
+
+    it('loses to a read of the whole trace those that are gone, and keeps them when all are', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A, B], 'retry');
+      await page.again();
+      await page.answer([ROOT, A], null);
+      expect([page.spans(), page.notes()]).toEqual([['op r', 'op a'], []]);
+      await page.open('t');
+      await page.answer([ROOT, A], 'retry');
+      await page.again();
+      await page.answer([], null);   // reading it again finds no more: it is not offered
+      expect([page.spans(), page.notes()]).toEqual([['op r', 'op a'], []]);
+    });
+
+    it('tells apart two that came with no id', async () => {
+      const page = await boot();
+      const one = { ...A, spanId: '0000000000000000' }, two = { ...B, spanId: '0000000000000000' };
+      await page.open('t');
+      await page.answer([ROOT, one], null);
+      await page.open('t');
+      await page.answer([ROOT, two], 'retry');
+      expect(page.spans()).toEqual(['op r', 'op a', 'op b']);
+    });
   });
 
   describe('and of which no span was found', () => {
@@ -245,6 +295,7 @@ describe('a trace that was not read whole', () => {
       await page.open('t');
       await page.answer([], 'unreadable');
       expect(page.none()).toEqual([NONE_DEAD, false]);
+      expect(page.told()).toEqual([NONE_DEAD]);
     });
 
     it('is not found when all was read, nor said to be anywhere when the read itself failed', async () => {
@@ -253,10 +304,19 @@ describe('a trace that was not read whole', () => {
       await page.answer([], null);
       expect(page.none()).toEqual(['No spans found for this trace', false]);
       await page.open('u');
+      await page.fail();
+      expect(page.none()).toEqual(['The trace could not be read', false]);
+    });
+
+    it('may still be in that file after a read that failed, and is read again in place', async () => {
+      const page = await boot();
+      await page.open('t');
       await page.answer([], 'retry');
       await page.again();
       await page.fail();
-      expect(page.none()).toEqual(['The trace could not be read', false]);
+      expect([page.none(), page.button()!.busy]).toEqual([[NONE_RETRY, true], null]);
+      await page.again();
+      expect(page.reads.length).toBe(3);
     });
   });
 

@@ -224,7 +224,8 @@ describe('the Compare tab over a trace that was not read whole', () => {
   });
 
   it('is forgotten by the next comparison', async () => {
-    const answers = [{ traceA: [], traceB: [], gapA: 'retry', gapB: 'retry' }, { traceA: [], traceB: [], gapA: null, gapB: null }];
+    const cut = { traceA: [], traceB: [], gapA: 'retry', gapB: 'retry' };
+    const answers = [cut, { traceA: whole(412), traceB: whole(184), gapA: null, gapB: null }, cut];
     TestBed.configureTestingModule({
       imports: [CompareTraceComponent],
       providers: [
@@ -235,6 +236,10 @@ describe('the Compare tab over a trace that was not read whole', () => {
     const c = TestBed.createComponent(CompareTraceComponent).componentInstance;
     c.traceAInput = ID;
     c.traceBInput = GONE;
+    c.compare();
+    expect([c.gapA(), c.gapB()]).toEqual(['retry', 'retry']);
+    c.compare();
+    expect([c.gapA(), c.gapB(), c.spansA().length]).toEqual([null, null, 2]);
     c.compare();
     expect([c.gapA(), c.gapB()]).toEqual(['retry', 'retry']);
     c.traceBInput = 'zz';   // asked nothing

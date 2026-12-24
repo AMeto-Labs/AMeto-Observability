@@ -166,6 +166,13 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
     + 'list. Narrow the time window to bring them back into reach.',
 };
 
+/** The spans of an answer that may lack some, and those of `before` that it lacks. */
+function withThoseItLacks(spans: SpanDto[], before: SpanDto[]): SpanDto[] {
+  const key  = (s: SpanDto) => `${s.spanId}|${s.startTimeUnixNano}`;   // a span may have come with no id
+  const came = new Set(spans.map(key));
+  return [...spans, ...before.filter(s => !came.has(key(s)))];
+}
+
 @Component({
   selector: 'app-traces',
   imports: [FormsModule, NgTemplateOutlet, LucideAngularModule, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
@@ -1816,11 +1823,11 @@ export class TracesComponent implements OnInit, OnDestroy {
   /**
    * Reads the open trace's spans, in place of any read still on its way: that one may be of the trace
    * open before it, and its answer stood under this one's id. With spans on screen they stay until the
-   * new ones come, the selected span among them, and stay for good when none do — or fewer, of a read
-   * that says it lacks some: what is on screen is of a read that found more.
+   * new ones come, the selected span among them, and stay for good when none do. An answer that says
+   * it lacks some adds to them: those it lacks are in a file that did not open since, and are not gone.
    */
   private readTrace(traceId: string): void {
-    const shown = this.traceSpans().length > 0;
+    const before = this.traceSpans(), shown = before.length > 0;
     this.traceSub?.unsubscribe();
     // The words over a trace that was not found stay too: the button that reads again is under them.
     this.traceLoading.set(!shown && !this.traceGap());
@@ -1830,12 +1837,13 @@ export class TracesComponent implements OnInit, OnDestroy {
       next: ({ spans, gap }) => {
         this.traceLoading.set(false);
         this.traceReading.set(false);
-        if (shown && (!spans.length || (gap && spans.length < this.traceSpans().length))) return;
         this.traceGap.set(gap);
-        this.traceSpans.set(spans.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
+        const all = gap ? withThoseItLacks(spans, before) : spans;
+        if (shown && (!spans.length || (gap && all.length === before.length))) return;   // nothing new
+        this.traceSpans.set(all.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
-          this.selectedSpan.set(spans.find(s => s.spanId === selected) ?? null);
+          this.selectedSpan.set(all.find(s => s.spanId === selected) ?? null);
           this.traceReads.update(n => n + 1);
           // Its logs were read over the time the spans covered then.
           if (this.traceLogsLoaded() || this.traceLogsLoading()) this.readLogs();
@@ -1844,7 +1852,8 @@ export class TracesComponent implements OnInit, OnDestroy {
       error: () => {
         this.traceLoading.set(false);
         this.traceReading.set(false);
-        this.traceUnread.set(!shown);
+        // A trace that was not found for a file that did not open is still that: the words and the button stay.
+        this.traceUnread.set(!shown && !this.traceGap());
         this.lateRootRead = false;
       },
     });
