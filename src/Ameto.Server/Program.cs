@@ -334,8 +334,13 @@ if (serverOptions.OtlpGrpcPort > 0)
 
 // Reverse-proxy support (opt-in): when TLS terminates on nginx/traefik, Kestrel
 // sees plain http and OAuth redirect URIs would be built with the wrong scheme.
-// The config flag is the trust gate, so accept the headers from any proxy address.
-if (serverOptions.TrustForwardedHeaders)
+// The config flag is the trust gate. The headers are taken from the configured proxies when
+// given, otherwise from any source (legacy behaviour) — warned about at startup.
+//
+// A list none of whose entries can be used trusts NOBODY: the middleware is left out, because
+// handed two empty lists it would trust every source. The entries are named at startup.
+var trustedProxies = TrustedProxies.Parse(serverOptions.KnownProxies);
+if (serverOptions.TrustForwardedHeaders && (trustedProxies.HasUsableEntry || trustedProxies.TrustsAnySource))
 {
     var fwd = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
     {
@@ -345,11 +350,10 @@ if (serverOptions.TrustForwardedHeaders)
     };
     fwd.KnownIPNetworks.Clear();
     fwd.KnownProxies.Clear();
-    // Restrict forwarded-header trust to the configured proxies when given;
-    // otherwise trust any source (legacy behaviour) — warned about at startup.
-    foreach (var ip in serverOptions.KnownProxies)
-        if (System.Net.IPAddress.TryParse(ip, out var addr))
-            fwd.KnownProxies.Add(addr);
+    foreach (var address in trustedProxies.Addresses)
+        fwd.KnownProxies.Add(address);
+    foreach (var network in trustedProxies.Networks)
+        fwd.KnownIPNetworks.Add(network);
     app.UseForwardedHeaders(fwd);
 }
 // ── Deployment prefix ─────────────────────────────────────────────────────────
@@ -493,10 +497,18 @@ app.Lifetime.ApplicationStarted.Register(() =>
         logger.LogWarning(
             "Replication is enabled but Ameto:Replication:Secret is not set — peer endpoints " +
             "reject all requests (fail-closed). Set the same secret on every node to replicate.");
-    if (serverOptions.TrustForwardedHeaders && serverOptions.KnownProxies.Length == 0)
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.TrustsAnySource)
         logger.LogWarning(
             "TrustForwardedHeaders is on with no Ameto:KnownProxies — any client can spoof its " +
             "scheme/host/IP. List your reverse-proxy IP(s) in Ameto:KnownProxies to restrict trust.");
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.Rejected.Count > 0)
+        logger.LogWarning(
+            "Ameto:KnownProxies has entries that are neither an IP address nor a network such as " +
+            "172.18.0.0/16, and they are ignored: {Entries}. {Consequence}",
+            string.Join(", ", trustedProxies.Rejected.Select(static entry => $"\"{entry}\"")),
+            trustedProxies.HasUsableEntry
+                ? "X-Forwarded-* headers are taken from the other entries only."
+                : "No entry is left, so X-Forwarded-* headers are ignored from every source.");
     if (authOptions.Microsoft is { IsMisconfigured: true })
         logger.LogError(
             "Microsoft sign-in is configured but DISABLED: Ameto:Auth:Microsoft:TenantId is unset or " +
