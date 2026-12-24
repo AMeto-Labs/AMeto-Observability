@@ -438,6 +438,7 @@ app.MapSavedQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();
+app.MapStorageLimitEndpoints();
 app.MapDiagnosticsEndpoints();
 app.MapUpdateEndpoints();
 app.MapReplicationEndpoints();

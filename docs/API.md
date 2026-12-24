@@ -683,6 +683,62 @@ Force-runs retention enforcement immediately.
 
 **Response `200 OK`:** enforcement result summary.
 
+### `GET /api/storage-limit`
+
+Returns the storage limit of logs, what the log files and the disk take now, and what the limit has done.
+
+**Auth:** JWT Bearer.
+
+**Response `200 OK`:**
+```json
+{
+  "enabled": true,
+  "maxLogBytes": 214748364800,
+  "minFreeBytes": 21474836480,
+  "logBytes": 152793513164,
+  "quarantinedBytes": 0,
+  "disk": {
+    "path": "/data",
+    "totalBytes": 549755813888,
+    "freeBytes": 338873221939,
+    "logsBytes": 152793513164,
+    "tracesBytes": 40802189312,
+    "metricsBytes": 13314398618,
+    "databaseBytes": 644245094,
+    "otherBytes": 3328245761
+  },
+  "lastRemoval": { "at": "2026-12-13T02:00:00+00:00", "files": 6, "bytes": 3328599654 },
+  "shortened": [ { "level": "Information", "keptDays": 87, "termDays": 90 } ],
+  "unkept": null
+}
+```
+
+- `logBytes` is every log file on the disk: the segments, the write-ahead logs, and the files set aside as damaged or as written by an older release. It is what `maxLogBytes` is compared with. `quarantinedBytes` is the part of it that is damaged files set aside (`*.seg.corrupt`): counted, and never removed for the limit.
+- `disk` is the disk that holds the log files, and `path` the server's data directory on it. `otherBytes` is the rest of what is on it — whoever wrote it, and what the file system keeps to itself — so the six parts with `freeBytes` add up to `totalBytes`. Traces, metrics and the database are shown for comparison: the limit removes log files only.
+- `lastRemoval` is the last pass that removed files for the limit, or `null`.
+- `shortened` lists the levels whose events the limit removed before their retention term, with the days they are kept for now. A level leaves the list once that has grown back to its term.
+- `unkept` is `null` while the limit holds. Otherwise the limit could not be kept at the last pass, because no file with an event of the last day is removed for it, or because the disk has not given back what was removed: `{ "at", "size", "leftLogBytes", "freeBytes", "onlyLastDay", "unfreedBytes" }`. `size` says whether the size is passed (`true`) or the free space is short (`false`); `leftLogBytes` is what the log files take with every file older than a day removed; `onlyLastDay` is `false` when part of that is older events in a file kept for its newest ones, or damaged files set aside. `unfreedBytes` is not 0 when log files were removed for the free space and the disk's free space did not rise by them — a program holds the removed files open, or the volume keeps snapshots; the server then removes nothing more for the same shortfall. A limit that is saved with another size forgets `unkept` until its next pass.
+
+### `PUT /api/storage-limit`
+
+Sets the storage limit. While it is on, the server keeps the log files under `maxLogBytes` and the disk's free space above `minFreeBytes` by removing the log files whose newest event is oldest, whatever their level or service. It checks every hour, and within a minute of either being passed. Events past their retention term go first, and no file with an event newer than a day is ever removed for the limit. A change saved while a pass waits for a merge to end is what that pass removes by.
+
+**Auth:** JWT Bearer, role `admin` — a smaller limit deletes stored events irreversibly, within a minute.
+
+**Body:**
+```json
+{ "enabled": true, "maxLogBytes": 214748364800, "minFreeBytes": 21474836480 }
+```
+
+Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is at least 1 048 576 and `minFreeBytes` is less than the size of the disk; `minFreeBytes: 0` keeps no reserve. The sizes are kept while the limit is off.
+
+**Response `200 OK`:** the same object as `GET /api/storage-limit`.
+
+**Response `400 Bad Request`:** a size outside the bounds; nothing of the request is kept. The body names the field:
+```json
+{ "error": "minFreeBytes must be less than the size of the disk, 549755813888 bytes", "field": "minFreeBytes" }
+```
+
 ---
 
 ## Queries

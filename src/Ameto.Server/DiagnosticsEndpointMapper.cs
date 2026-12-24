@@ -16,7 +16,7 @@ public static class DiagnosticsEndpointMapper
     /// sizes move on the flush cadence (minutes), so four or five polls per walk costs nothing
     /// an operator can see and takes the walk off the per-request path.
     /// </summary>
-    private static readonly DataDirectoryStatsCache DirCache = new(TimeSpan.FromSeconds(45));
+    internal static readonly DataDirectoryStatsCache DirCache = new(TimeSpan.FromSeconds(45));
 
     /// <summary>
     /// Process start time never changes, and reading it through a <see cref="Process"/>

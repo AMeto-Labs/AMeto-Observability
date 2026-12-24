@@ -598,12 +598,15 @@ public sealed partial class StorageEngine
 
     // ── Retention ─────────────────────────────────────────────────────────────
 
-    public async Task<RetentionRunResult> EnforceRetentionAsync(CancellationToken ct = default)
+    public Task<RetentionRunResult> EnforceRetentionAsync(CancellationToken ct = default) =>
+        EnforceRetentionAsync(DateTimeOffset.UtcNow, ct);
+
+    /// <param name="now">The moment the periods are counted back from: the clock's, but for a test.</param>
+    internal async Task<RetentionRunResult> EnforceRetentionAsync(DateTimeOffset now, CancellationToken ct)
     {
         // Files an earlier pass could not unlink because a query held them open.
         RetryPendingSegmentDeletes();
 
-        var now     = DateTimeOffset.UtcNow;
         var policy  = _retentionStore.GetPolicy();
         var expired = _segments.Values
             .Where(s => s.IsExpired(policy, now))

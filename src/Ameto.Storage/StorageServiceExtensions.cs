@@ -71,6 +71,90 @@ public sealed class RetentionBackgroundService : BackgroundService
 }
 
 /// <summary>
+/// Keeps the storage limit (<see cref="StorageLimitStore"/>): once the boot catalog scan has
+/// finished and a minute has passed, a pass an hour, and between passes a look a minute at what
+/// costs nothing to ask — the catalog's sizes and the disk's free space — which starts a pass
+/// as soon as the limit is passed. A limit that is off costs one read of a field a minute.
+///
+/// <para>It waits for the catalog as the engine's maintenance loop does: until the boot scan ends
+/// the catalog is a partial view, and the oldest file of a partial view is not the oldest file.</para>
+/// </summary>
+public sealed class StorageLimitBackgroundService : BackgroundService
+{
+    private readonly StorageEngine                           _storage;
+    private readonly StorageLimitStore                       _store;
+    private readonly ILogger<StorageLimitBackgroundService>  _logger;
+
+    /// <summary>Between looks, and before the first pass.</summary>
+    internal TimeSpan Look = TimeSpan.FromMinutes(1);
+
+    /// <summary>Between passes that nothing asked for.</summary>
+    internal TimeSpan Interval = TimeSpan.FromHours(1);
+
+    /// <summary>How many passes have run to their end (tests).</summary>
+    internal int Passes => Volatile.Read(ref _passes);
+    private int _passes;
+
+    public StorageLimitBackgroundService(
+        StorageEngine storage, StorageLimitStore store, ILogger<StorageLimitBackgroundService> logger)
+    {
+        _storage = storage;
+        _store   = store;
+        _logger  = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await _storage.CatalogLoaded.WaitAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        catch (Exception)
+        {
+            // A faulted scan has ended, and the engine says why; one its teardown stopped keeps the
+            // merge gate shut, and a pass that cannot take the gate removes nothing.
+        }
+
+        // What the disk had not given back when the server stopped is still owed, or was given back since.
+        var kept = _store.GetState();
+        _storage.RestoreStorageLimitUnfreed(kept.UnfreedBytes, kept.UnfreedBase);
+
+        long lastPass = 0;   // Environment.TickCount64 of the last pass that ran; 0 before the first
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await Task.Delay(Look, stoppingToken); }
+            catch (OperationCanceledException) { break; }
+
+            try
+            {
+                var limit = _store.Get();
+                if (!limit.Enabled)
+                {
+                    _storage.ForgetStorageLimitUnfreed();
+                    continue;
+                }
+
+                // A limit that could not be kept is asked of again at every look, passed or not:
+                // the page says so until a pass finds that it holds.
+                long now = Environment.TickCount64;
+                bool due = lastPass == 0 || now - lastPass >= (long)Interval.TotalMilliseconds;
+                if (!due && _store.GetState().Unkept is null && !_storage.StorageLimitIsPassed(limit)) continue;
+
+                // Put off (a merge held the files): nothing was found out, and the next look asks again.
+                // By the limit as it is once the pass holds the files, not as it was when it began to wait.
+                if (await _storage.EnforceStorageLimitAsync(_store.Get, stoppingToken) is not { } run) continue;
+                lastPass = now == 0 ? 1 : now;
+                _store.Apply(run);
+                Interlocked.Increment(ref _passes);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "The storage limit pass failed");
+            }
+        }
+    }
+}
+
+/// <summary>
 /// Keeps <c>counts.db</c> whole: once the boot catalog scan has finished, after a minute's
 /// settling, then every ten minutes, one backfill pass gives every cold segment its counts
 /// summary — once per segment, ever, since the store is on disk — and clears the rows of segments
@@ -167,6 +251,7 @@ public static class StorageServiceExtensions
     public static IServiceCollection AddAmetoStorage(this IServiceCollection services)
     {
         services.AddSingleton<RetentionStore>();
+        services.AddSingleton<StorageLimitStore>();
         // The server's engine: its despill waits (bounded) for the indexing layer to wire the index
         // sink, which happens only once the hosted services start — see StorageEngine._indexSinkWait.
         services.AddSingleton(static sp => new StorageEngine(
@@ -180,6 +265,7 @@ public static class StorageServiceExtensions
         // Expose the engine's shared intern pool so Ingestion can inject it directly
         services.AddSingleton(sp => sp.GetRequiredService<StorageEngine>().TemplatePool);
         services.AddHostedService<RetentionBackgroundService>();
+        services.AddHostedService<StorageLimitBackgroundService>();
         services.AddHostedService<CountsSummaryBackfillService>();
         // Shared so the 30 s attribution line and /api/diagnostics measure the same interval
         // — a CPU percentage only exists between two reads of the process total.
