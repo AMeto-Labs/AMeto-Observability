@@ -36,7 +36,7 @@ describe('typing in the query editor', () => {
     TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection()] });
     fixture = TestBed.createComponent(QueryEditorComponent);
     fixture.componentRef.setInput('text', '');
-    fixture.componentRef.setInput('fields', ['Description', 'Android', 'Order.Id', 'AmountTotal', 'Amount'].map(field));
+    fixture.componentRef.setInput('fields', { events: ['Description', 'Android', 'Order.Id', 'AmountTotal', 'Amount'].map(field), spans: null });
     fixture.componentInstance.textChange.subscribe(text => fixture.componentRef.setInput('text', text));
     await fixture.whenStable();
   });

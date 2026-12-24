@@ -10,8 +10,8 @@ interface NavItem {
   path: string;
   icon: string;
   label: string;
-  /** View scope required to see this item; omitted items are always shown. */
-  perm?: ViewPermission;
+  /** View scopes, any of which shows this item; omitted items are always shown. */
+  perms?: readonly ViewPermission[];
   /** Has a place in the phone's five-entry bottom bar; the others are listed under More. */
   bar?: boolean;
 }
@@ -33,17 +33,17 @@ export class NavComponent {
   private readonly router = inject(Router);
 
   private readonly mainItems: NavItem[] = [
-    { path: '/events',  icon: 'list',       label: 'Logs',    perm: ViewPermission.Logs,    bar: true },
-    { path: '/query',   icon: 'terminal',   label: 'Query',   perm: ViewPermission.Logs },
-    { path: '/stats',   icon: 'chart-pie',  label: 'Stats',   perm: ViewPermission.Stats },
-    { path: '/traces',  icon: 'activity',   label: 'Traces',  perm: ViewPermission.Traces,  bar: true },
-    { path: '/metrics', icon: 'chart-bar',  label: 'Metrics', perm: ViewPermission.Metrics, bar: true },
+    { path: '/events',  icon: 'list',       label: 'Logs',    perms: [ViewPermission.Logs],    bar: true },
+    { path: '/query',   icon: 'terminal',   label: 'Query',   perms: [ViewPermission.Logs, ViewPermission.Traces] },
+    { path: '/stats',   icon: 'chart-pie',  label: 'Stats',   perms: [ViewPermission.Stats] },
+    { path: '/traces',  icon: 'activity',   label: 'Traces',  perms: [ViewPermission.Traces],  bar: true },
+    { path: '/metrics', icon: 'chart-bar',  label: 'Metrics', perms: [ViewPermission.Metrics], bar: true },
     { path: '/signals', icon: 'bell',       label: 'Alerts',  bar: true },
   ];
 
   /** Nav items the current user is allowed to see (scope-gated; admin sees all). */
   readonly visibleItems = computed(() =>
-    this.mainItems.filter(i => i.perm === undefined || this.auth.can(i.perm)));
+    this.mainItems.filter(i => !i.perms || this.auth.canAny(...i.perms)));
 
   readonly referenceItem: NavItem = { path: '/reference', icon: 'book-open', label: 'Reference' };
   readonly settingsItem:  NavItem = { path: '/settings',  icon: 'settings',  label: 'Settings' };

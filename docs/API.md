@@ -303,7 +303,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `filter` | string | *(match all)* | Seq Filter Expression. It may hold a subquery, `@tr in (select @tr where …)` (see `FILTER_EXPRESSIONS.md`); when the subquery had more values than it may use, a `query-error` frame that says so comes after the rows in place of `done`. |
+| `filter` | string | *(match all)* | Seq Filter Expression. It may hold a subquery, `@tr in (select @tr where …)` (see `FILTER_EXPRESSIONS.md`); one that reads the spans, `(select @tr from spans where …)`, takes the right to the traces too, and is a `403` without it; when the subquery had more values than it may use, a `query-error` frame that says so comes after the rows in place of `done`. |
 | `from` | ISO-8601 | *(unbounded)* | Start of time range (inclusive). |
 | `to` | ISO-8601 | *(unbounded)* | End of time range (inclusive). |
 | `count` | int | `500` | Max events to return (1–10 000). |
@@ -335,9 +335,9 @@ Event JSON:
 
 ### `GET /api/query`
 
-Runs a query of any kind, and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
+Runs a query of any kind — of the log events, of the spans, or of both — and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
 
-**Auth:** JWT Bearer.
+**Auth:** JWT Bearer. The caller needs the right to what the query reads, in its subqueries too: the logs for `from events`, the traces for `from spans`.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -359,17 +359,17 @@ Runs a query of any kind, and answers with one table: rows of fields, or groups 
 }
 ```
 
-- `kind` is `rows` when a row is an event, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`.
-- A cell is the value as the event has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
+- `kind` is `rows` when a row is an event or a span, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`. `scanned` counts the events and the spans that passed the filter.
+- A cell is the value as the event or the span has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
 - `more` is true when `limit` left rows out. `groupsFound` is there for groups, `omittedColumns` when `select *` had more properties than it shows, `partialReason` when `partial` is true.
 
-**Errors:** `400` with `error` naming the mistake and its position; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
+**Errors:** `400` with `error` naming the mistake and its position, or saying that the server has no traces (`Ameto:Tracing:Enabled` is off); `403` with `error` naming what the caller may not see; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
 
 ### `GET /api/query/fields`
 
-The fields there are to ask for, taken from the newest 2 000 events of the last day. The Query page lists and suggests them.
+The fields there are to ask for, taken from the newest 2 000 events of the last day, or with `?source=spans` the attributes of the newest 2 000 spans. The Query page lists and suggests them.
 
-**Auth:** JWT Bearer.
+**Auth:** JWT Bearer, with the right to the logs, or to the traces for `source=spans`.
 
 ```json
 {
@@ -389,7 +389,7 @@ The fields there are to ask for, taken from the newest 2 000 events of the last 
 
 The queries a user keeps by name. Every route is held to the caller's own; a query is passed on as a link, `/query?q=…`, which holds its text.
 
-**Auth:** JWT Bearer.
+**Auth:** JWT Bearer, with the right to the logs or to the traces.
 
 | Route | Body | Answer |
 |-------|------|--------|

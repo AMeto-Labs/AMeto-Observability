@@ -255,10 +255,11 @@ export class ApiService {
     const busy = 'The server is busy or unreachable. Try again in a moment.';
     const sub = this.http.get(`/api/events/validate?${p.toString()}`).subscribe({
       next:  () => report(busy),
-      error: (err: { status?: number; error?: { error?: string } }) =>
-        report(err?.status === 400
-          ? (err.error?.error?.trim() || connectionMessage)
-          : busy),
+      error: (err: { status?: number; error?: { error?: string } }) => {
+        const said = err?.error?.error?.trim();
+        // 403 with a reason: a subquery of the spans, for one who may not see the traces.
+        report(err?.status === 400 ? said || connectionMessage : err?.status === 403 && said ? said : busy);
+      },
     });
     return () => sub.unsubscribe();
   }

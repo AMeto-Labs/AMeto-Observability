@@ -7,7 +7,7 @@
         aria-label="Query" aria-autocomplete="list" [attr.aria-expanded]="!!offered()" aria-controls="qe-list"
         [attr.aria-activedescendant]="offered() && chosen() >= 0 ? 'qe-' + chosen() : null"
         spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"
-        placeholder="select … from events where …"
+        [placeholder]="fields().events ? 'select … from events where …' : 'select … from spans where …'"
         (input)="typed($event)" (keydown)="keydown($event)" (click)="close()" (blur)="blur($event)"></textarea>
     </div>
   </div>

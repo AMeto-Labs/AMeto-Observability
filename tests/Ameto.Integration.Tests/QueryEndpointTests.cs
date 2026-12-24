@@ -9,6 +9,8 @@ using Ameto.Ingestion;
 using Ameto.Query;
 using Ameto.Server.Auth;
 using Ameto.Storage;
+using Ameto.Tracing;
+using Ameto.Tracing.Storage;
 using LogLevel = Ameto.Core.LogLevel;
 
 namespace Ameto.Integration.Tests;
@@ -65,6 +67,37 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
                     MessageTemplatePoolIndex = engine.TemplatePool.Intern(template),
                     ServiceNamePoolIndex     = engine.TemplatePool.Intern("query-ep"),
                 }, buffer.WrittenSpan, template));
+            }
+        }
+    }
+
+    private static bool _spansSeeded;
+
+    /// <summary>A span for each operation, on its trace: every third failed, and the slower the later.</summary>
+    private void SeedSpans()
+    {
+        lock (SeedLock)
+        {
+            if (_spansSeeded) return;
+            _spansSeeded = true;
+
+            var traces = _factory.Services.GetRequiredService<TraceStorageEngine>();
+            long now   = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+            for (int i = 0; i < 12; i++)
+            {
+                var buffer = new ArrayBufferWriter<byte>(64);
+                var w      = new MessagePackWriter(buffer);
+                w.WriteMapHeader(2);
+                w.Write("http.route"); w.Write("/op/" + i % 3);
+                w.Write("QSpanBody");  w.Write($"{{\"op\":{i % 3}}}");
+                w.Flush();
+                traces.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(0x51, (ulong)(i + 1)), SpanId = new SpanId((ulong)(0x900 + i)),
+                    StartTimeUnixNano = now - (60 - 2 * i) * 1_000_000_000L, DurationNanos = (i + 1) * 10_500_000L,
+                    Name = "query-ep op", ServiceName = "query-ep", Kind = SpanKind.Server,
+                    Status = i % 3 == 0 ? SpanStatusCode.Error : SpanStatusCode.Ok, AttributesBytes = buffer.WrittenSpan.ToArray(),
+                });
             }
         }
     }
@@ -135,7 +168,8 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
     [Theory]
     [InlineData("",                                 "Expected a query")]
     [InlineData("@l = 'Error'",                     "starts with 'select' or 'from'")]
-    [InlineData("select count(*) from spans",       "'spans' at pos 21 cannot be queried yet")]
+    [InlineData("select count(*) from metrics",     "'metrics' at pos 21 cannot be queried yet")]
+    [InlineData("select @l from spans",             "a span has no level")]
     [InlineData("select A from events where B =",   "Invalid query")]
     public async Task What_cannot_be_read_is_a_400_that_says_why(string query, string expected) =>
         Assert.Contains(expected, (await QueryAsync(query, HttpStatusCode.BadRequest)).GetProperty("error").GetString());
@@ -183,6 +217,139 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
             Assert.Equal(expected, (await client.GetAsync("/api/query?q=from%20events")).StatusCode);
             Assert.Equal(expected, (await client.GetAsync("/api/query/fields")).StatusCode);
         }
+    }
+
+    // ── Spans ─────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Spans_are_a_table_like_any_other()
+    {
+        SeedSpans();
+        var table = await QueryAsync("select @name, @duration, @status, http.route, fromJson(QSpanBody).op as op from spans where @service = 'query-ep' order by @duration desc limit 2");
+        Assert.Equal("@name:field,@duration:field,@status:field,http.route:field,op:field", Columns(table));
+        Assert.Equal(["[\"query-ep op\",126,\"Ok\",\"/op/2\",2]", "[\"query-ep op\",115.5,\"Ok\",\"/op/1\",1]"], Rows(table));
+
+        table = await QueryAsync(
+            "select http.route, count(*) as calls, p95(@duration) as p95, count(where @status = 'Error') as errors from spans " +
+            "where @service = 'query-ep' group by http.route order by p95 desc");
+        Assert.Equal(["[\"/op/2\",4,126,0]", "[\"/op/1\",4,115.5,0]", "[\"/op/0\",4,105,4]"], Rows(table));
+    }
+
+    [Fact]
+    public async Task A_trace_is_a_row_of_its_spans_and_its_events()
+    {
+        SeedSpans();
+        var table = await QueryAsync(
+            "select @tr, max(@duration) as ms, first(QBody where @mt = 'query-ep request') as request, count(where @l = 'Warning') as warnings " +
+            "from events, spans where @tr in (select @tr from spans where @status = 'Error' and @duration > 50) group by @tr order by ms desc");
+        Assert.Equal(2, table.GetProperty("rows").GetArrayLength());
+        var row = table.GetProperty("rows")[0];
+        Assert.Equal(("0000000000000051000000000000000a", 105.0, 1), (row[0].GetString(), row[1].GetDouble(), row[3].GetInt32()));
+        Assert.Contains("\"op\":0", row[2].GetString());
+        Assert.False(table.GetProperty("partial").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_search_takes_a_subquery_of_the_spans()
+    {
+        SeedSpans();
+        string stream = await _client.GetStringAsync(
+            "/api/events?filter=" + Uri.EscapeDataString("@tr in (select @tr from spans where @duration > 110) and @service = 'query-ep'"));
+        Assert.Equal(4, stream.Split('\n').Count(static l => l.StartsWith("data: {\"@t\"")));
+        Assert.Contains("event: done", stream);
+    }
+
+    private const string OfEvents = "from events limit 1", OfSpans = "from spans limit 1", OfBoth = "from events, spans limit 1",
+                         EventsBySpans = "from events where @tr in (select @tr from spans where @name = 'a') limit 1",
+                         SpansByEvents = "from spans where @tr in (select @tr from events where @l = 'Error') limit 1";
+
+    [Theory]
+    [InlineData(OfEvents,      true,  false)]
+    [InlineData(OfSpans,       false, true)]
+    [InlineData(OfBoth,        true,  true)]
+    [InlineData(EventsBySpans, true,  true)]
+    [InlineData(SpansByEvents, true,  true)]
+    public async Task A_query_takes_the_right_to_all_that_it_reads(string query, bool logs, bool traces)
+    {
+        foreach (var rights in new[] { ViewPermissions.Logs, ViewPermissions.Traces, ViewPermissions.Logs | ViewPermissions.Traces, ViewPermissions.Metrics | ViewPermissions.Stats })
+        {
+            using var client = WithKey(rights);
+            bool may      = (!logs || rights.HasFlag(ViewPermissions.Logs)) && (!traces || rights.HasFlag(ViewPermissions.Traces));
+            var  response = await client.GetAsync("/api/query?q=" + Uri.EscapeDataString(query));
+            Assert.Equal((rights, may ? HttpStatusCode.OK : HttpStatusCode.Forbidden), (rights, response.StatusCode));
+            if (may || rights == (ViewPermissions.Metrics | ViewPermissions.Stats)) continue;
+            string error = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString()!;
+            Assert.Contains(rights == ViewPermissions.Logs ? "you have no access to the traces" : "you have no access to the logs", error);
+        }
+    }
+
+    [Fact]
+    public async Task What_goes_with_a_query_takes_the_right_to_either()
+    {
+        foreach (var (rights, fields, spanFields, saved) in new[]
+                 {
+                     (ViewPermissions.Logs,    true,  false, true),
+                     (ViewPermissions.Traces,  false, true,  true),
+                     (ViewPermissions.Metrics, false, false, false),
+                 })
+        {
+            using var key  = WithKey(rights);
+            using var user = WithRights(rights);
+            foreach (var (client, address, may) in new[] { (key, "/api/query/fields", fields), (key, "/api/query/fields?source=spans", spanFields), (user, "/api/query/saved", saved) })
+                Assert.Equal((rights, address, may ? HttpStatusCode.OK : HttpStatusCode.Forbidden), (rights, address, (await client.GetAsync(address)).StatusCode));
+        }
+    }
+
+    [Fact]
+    public async Task A_search_of_the_events_by_the_spans_takes_the_right_to_the_traces()
+    {
+        string filter = Uri.EscapeDataString("@tr in (select @tr from spans where @name = 'a')");
+        using var logs = WithKey(ViewPermissions.Logs);
+        foreach (string address in new[] { "/api/events?filter=", "/api/events/validate?filter=" })
+        {
+            var refused = await logs.GetAsync(address + filter);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Contains("you have no access to the traces", await refused.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync(address + filter)).StatusCode);
+        }
+    }
+
+    /// <summary>A client with a key that may read these: what the query addresses take beside a signed-in user.</summary>
+    private HttpClient WithKey(ViewPermissions rights)
+    {
+        var may = (rights.HasFlag(ViewPermissions.Logs)    ? ApiKeyPermissions.ReadLogs    : 0)
+                | (rights.HasFlag(ViewPermissions.Traces)  ? ApiKeyPermissions.ReadTraces  : 0)
+                | (rights.HasFlag(ViewPermissions.Metrics) ? ApiKeyPermissions.ReadMetrics : 0);
+        string key = _factory.Services.GetRequiredService<AuthStore>().CreateApiKey("query-ep-" + Guid.NewGuid().ToString("N"), "", may, "query-ep").Key;
+        _factory.Services.GetRequiredService<ApiKeyCache>().Invalidate();
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Remove("X-Seq-ApiKey");
+        client.DefaultRequestHeaders.Add("X-Seq-ApiKey", key);
+        return client;
+    }
+
+    /// <summary>A client signed in as a user with these rights.</summary>
+    private HttpClient WithRights(ViewPermissions rights)
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Remove("X-Seq-ApiKey");
+        client.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, "viewer");
+        client.DefaultRequestHeaders.Add(TestAuthHandler.PermHeader, ((int)rights).ToString());
+        return client;
+    }
+
+    [Fact]
+    public async Task The_attributes_of_the_spans_are_fields_to_ask_for()
+    {
+        SeedSpans();
+        var answer = await _client.GetFromJsonAsync<JsonElement>("/api/query/fields?source=Spans");
+        Assert.True(answer.GetProperty("events").GetInt32() >= 12);
+        var fields = answer.GetProperty("fields").EnumerateArray().ToDictionary(f => f.GetProperty("path").GetString()!);
+        Assert.Equal("text", fields["http.route"].GetProperty("type").GetString());      // as everyone writes it, without the brackets
+        Assert.Equal("json", fields["QSpanBody"].GetProperty("document").GetString());
+        Assert.Equal(12, (await QueryAsync("select http.route from spans where http.route is not null and @service = 'query-ep'")).GetProperty("rows").GetArrayLength());
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await _client.GetAsync("/api/query/fields?source=metrics")).StatusCode);
     }
 
     [Fact]
@@ -297,5 +464,37 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
             Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
             Assert.Contains("GET /api/query", await refused.Content.ReadAsStringAsync());
         }
+    }
+}
+
+/// <summary>With tracing off there is no trace store: the events are queried as ever, and a query of the spans says why not.</summary>
+public sealed class QueryWithoutTracingTests(QueryWithoutTracingTests.Host host) : IClassFixture<QueryWithoutTracingTests.Host>
+{
+    public sealed class Host : AmetoWebAppFactory
+    {
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("Ameto:Tracing:Enabled", "false");
+        }
+    }
+
+    [Fact]
+    public async Task Spans_are_refused_and_events_are_not()
+    {
+        var client = host.CreateClient();
+        string bySpans = Uri.EscapeDataString("@tr in (select @tr from spans where @name = 'a')");
+        foreach (string address in new[]
+                 {
+                     "/api/query?q=from%20spans", "/api/query?q=" + Uri.EscapeDataString("from events where ") + bySpans,
+                     "/api/query/fields?source=spans", "/api/events?filter=" + bySpans, "/api/events/validate?filter=" + bySpans,
+                 })
+        {
+            var refused = await client.GetAsync(address);
+            Assert.Equal((address, HttpStatusCode.BadRequest), (address, refused.StatusCode));
+            Assert.Contains("tracing is turned off", await refused.Content.ReadAsStringAsync());
+        }
+        foreach (string address in new[] { "/api/query?q=from%20events", "/api/query/fields", "/api/events/validate?filter=a" })
+            Assert.Equal((address, HttpStatusCode.OK), (address, (await client.GetAsync(address)).StatusCode));
     }
 }

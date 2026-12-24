@@ -6,6 +6,7 @@ import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { QueryTableDto } from '../../core/models/query.model';
+import { ViewPermission } from '../../core/models/auth.model';
 import { AuthService } from '../../core/services/auth.service';
 import { QueryService } from '../../core/services/query.service';
 import { SearchHistoryService } from '../../core/services/search-history.service';
@@ -24,6 +25,8 @@ const ANSWER: QueryTableDto = {
 describe('the Query page', () => {
   let fixture: ComponentFixture<QueryComponent>;
   let navigate: ReturnType<typeof vi.fn>;
+  let may: ViewPermission;
+  let address: Record<string, string>;
   const phone = signal(false);
 
   const el   = () => fixture.nativeElement as HTMLElement;
@@ -39,16 +42,18 @@ describe('the Query page', () => {
   beforeEach(() => {
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
     navigate = vi.fn(() => Promise.resolve(true));
+    may      = ViewPermission.Logs | ViewPermission.Traces;
+    address  = { q: TEXT, preset: '1d' };
     TestBed.configureTestingModule({
       providers: [
         provideZonelessChangeDetection(),
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
-        { provide: QueryService, useValue: { run: () => of(ANSWER), fields: () => of({ events: 0, fields: [] }), saved: () => of([]) } },
+        { provide: QueryService, useValue: { run: () => of(ANSWER), fields: () => of([]), saved: () => of([]) } },
         { provide: SearchHistoryService, useValue: { forScope: () => ({ load: vi.fn(), record: vi.fn(), remove: vi.fn(), recent: signal([]) }) } },
-        { provide: AuthService, useValue: { can: () => true, hasPermission: () => true } },
+        { provide: AuthService, useValue: { can: (scope: ViewPermission) => (may & scope) === scope, hasPermission: () => true } },
         { provide: ViewportService, useValue: { phone, tablet: signal(false), coarse: phone } },
         { provide: Router, useValue: { navigate } },
-        { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap({ q: TEXT, preset: '1d' }) } } },
+        { provide: ActivatedRoute, useValue: { snapshot: { get queryParamMap() { return convertToParamMap(address); } } } },
       ],
     });
   });
@@ -94,6 +99,28 @@ describe('the Query page', () => {
     await open(false);
     await tap(button('JSON'));
     expect(Array.from(el().querySelectorAll('.q-json .jv-key')).map(k => k.textContent)).toEqual(['@tr', 'request', 'reply', 'ms']);
+  });
+
+  it('names what the answer was read from', async () => {
+    await open(false);
+    expect(find('.q-count').textContent).toContain('4 events read');
+
+    address = { q: 'select @tr, @name from spans' };
+    await open(false);
+    expect(find('.q-count').textContent).toContain('4 spans read');
+    expect(el().querySelector('app-query-side')!.textContent).toContain('@duration');
+
+    address = { q: 'select @tr from events, spans group by @tr' };
+    await open(false);
+    expect(find('.q-count').textContent).toContain('4 events and spans read');
+  });
+
+  it('sends no one to the logs who may not see them', async () => {
+    may = ViewPermission.Traces;
+    await open(true);
+    await tap(find('.q-card-head'));
+    expect(button('Events of this trace')).toBeUndefined();
+    expect(button('Open trace')).toBeDefined();
   });
 
   it('goes from a value to the events of its trace', async () => {

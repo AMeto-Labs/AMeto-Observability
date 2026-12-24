@@ -31,16 +31,18 @@
   @if (doc(); as d) {
     <app-document-view [text]="text()" [path]="path()" [doc]="d" [head]="false" menuIcon="ellipsis-vertical" />
   } @else if (open().value === null) {
-    <p class="qv-none">There is no value here: the event has no such field, or the document no such path.</p>
+    <p class="qv-none">There is no value here: the {{ of() }} has no such field, or the document no such path.</p>
   } @else {
     <pre class="qv-text">{{ text() }}</pre>
     @if (also(); as a) { <p class="qv-none">{{ a }} in your time zone</p> }
   }
 </div>
 
-@if (open().traceId; as trace) {
+@if (logs() || traces() ? open().traceId : null; as trace) {
   <footer class="qv-foot">
-    <button type="button" class="btn" (click)="showEvents.emit(trace)"><lucide-icon name="list" [size]="12" />Events of this trace</button>
+    @if (logs()) {
+      <button type="button" class="btn" (click)="showEvents.emit(trace)"><lucide-icon name="list" [size]="12" />Events of this trace</button>
+    }
     @if (traces()) {
       <button type="button" class="btn" (click)="showTrace.emit(trace)"><lucide-icon name="activity" [size]="12" />Open trace</button>
     }

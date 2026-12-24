@@ -1,12 +1,14 @@
 namespace Ameto.Query.Filtering;
 
-/// <summary>What a query reads: the word after <c>from</c>, or <see cref="Events"/> when there is none.</summary>
+/// <summary>What a query reads: the words after <c>from</c>, or <see cref="Events"/> when there are none.</summary>
+[Flags]
 public enum QuerySource
 {
     /// <summary>The log events. The default, so a query without a <c>from</c> means what it always did.</summary>
-    Events,
-    Spans,
-    Metrics,
+    Events  = 1,
+    /// <summary>The spans of the traces.</summary>
+    Spans   = 2,
+    Metrics = 4,
 }
 
 /// <summary>
@@ -34,17 +36,44 @@ internal static class QuerySources
     }
 
     /// <summary>
-    /// Refuses a source the language knows and cannot read yet. Said by name, where the query is
-    /// read: answered from the events instead, <c>from spans</c> would be a wrong table that looks
-    /// like a right one.
+    /// The sources at <paramref name="pos"/>, after the <c>from</c>: <c>events</c>, <c>spans</c>, or both with a comma, which
+    /// is one table of the two. A source the language knows and cannot read yet is refused by name: answered from the events
+    /// instead, it would be a wrong table that looks like a right one.
     /// </summary>
-    public static void RefuseUnreadable(QuerySource source, Token at)
+    public static QuerySource Read(List<Token> tokens, ref int pos)
     {
-        if (source == QuerySource.Events) return;
-        throw new FormatException(
-            $"'{at.Raw}' at pos {at.Pos} cannot be queried yet: a query reads from events. " +
-            (source == QuerySource.Spans
-                ? "Spans are searched on the Traces page."
-                : "Metrics are read on the Metrics page."));
+        QuerySource all = 0;
+        while (true)
+        {
+            var at = tokens[pos];
+            if (at.Kind == TokenKind.Eof)
+                throw new FormatException($"'{(all == 0 ? "from" : ",")}' needs a source after it: events or spans.");
+            if (at.Kind != TokenKind.Ident || !TryResolve(at.Raw, out var one))
+                throw new FormatException($"Unknown source '{at.Raw}' at pos {at.Pos}: a query reads from events, from spans, or from both.");
+            if (one == QuerySource.Metrics)
+                throw new FormatException(
+                    $"'{at.Raw}' at pos {at.Pos} cannot be queried yet: a query reads from events or spans. " +
+                    "Metrics are read on the Metrics page.");
+            all |= one;
+            pos++;
+            if (tokens[pos].Kind != TokenKind.Comma) return all;
+            pos++;
+        }
     }
+
+    /// <summary>A source as a query spells it after <c>from</c>.</summary>
+    public static string Written(QuerySource source) => source switch
+    {
+        QuerySource.Events => "events",
+        QuerySource.Spans  => "spans",
+        _                  => "events, spans",
+    };
+
+    /// <summary>What the rows of a source are called where an answer speaks of them.</summary>
+    public static string NameOf(QuerySource source) => source switch
+    {
+        QuerySource.Events => "events",
+        QuerySource.Spans  => "spans",
+        _                  => "events and spans",
+    };
 }

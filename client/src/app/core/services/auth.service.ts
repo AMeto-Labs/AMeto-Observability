@@ -71,6 +71,11 @@ export class AuthService {
     return (this.permissions() & scope) === scope;
   }
 
+  /** Whether the user may see at least one of these. */
+  canAny(...scopes: readonly ViewPermission[]): boolean {
+    return scopes.some(s => this.can(s));
+  }
+
   constructor() {
     setInterval(() => this.autoRefresh(), 60_000);
   }

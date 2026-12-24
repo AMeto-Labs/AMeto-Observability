@@ -25,15 +25,20 @@ export interface QueryTableDto {
   readonly partialReason?: string;
 }
 
-export type QueryFieldType = 'text' | 'number' | 'bool' | 'list' | 'time' | 'level' | 'trace';
+/** What a query reads from. */
+export type QuerySourceName = 'events' | 'spans';
 
-/** A field the newest events have, from GET /api/query/fields. */
+export type QueryFieldType = 'text' | 'number' | 'bool' | 'list' | 'time' | 'level' | 'trace' | 'span' | 'status' | 'ms';
+
+/** A field the newest events or spans have, from GET /api/query/fields. */
 export interface QueryField {
   /** As a query writes it. */
   readonly path: string;
   readonly type: QueryFieldType;
-  /** The part of the sampled events that have it, 0 to 1. */
+  /** The part of the sampled events or spans that have it, 0 to 1. */
   readonly share: number;
+  /** What it is a field of; the events' when it is not said. */
+  readonly of?: QuerySourceName;
   /** For a text that holds a document. */
   readonly document: 'xml' | 'json' | null;
   /** A few of those documents. */
