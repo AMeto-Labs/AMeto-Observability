@@ -368,6 +368,8 @@ OTEL_RESOURCE_ATTRIBUTES=env=prod,prid=wallet
 
 Set `service.name` on every source: a service has a part of its own in the server's pool of message templates, and events that name none share one part between them, so past it their templates are not promised a place there — nothing is lost, each event then carries its own copy.
 
+A log sender may put either the message template or the rendered text in a record's body. With the rendered text there (.NET: `IncludeFormattedMessage = true`), the template it sends beside it in the attribute `{OriginalFormat}` is what the event is stored under, so such events are found and grouped by template like any other — see `POST /v1/logs` in [API.md](API.md) for when the body is kept instead.
+
 `service.name` is always extracted into the dedicated service field/label; for logs that is the event's `@service` (changed in this release: it used to be repeated among the event's properties as well). The SDK's self-description (`telemetry.sdk.*` / `telemetry.distro.*`) is excluded from metric labels — the sender never sets those explicitly, and an SDK upgrade would otherwise fork every series.
 
 ---

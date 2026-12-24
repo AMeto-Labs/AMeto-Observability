@@ -10,7 +10,9 @@ namespace Ameto.Otel;
 /// <see cref="LogEvent"/> objects.
 ///
 /// Mapping rules:
-/// - <c>body.stringValue</c>     → <c>@mt</c> (message template)
+/// - <c>body.stringValue</c>     → <c>@mt</c> (message template) — unless the record carries its
+///   template beside a rendered body, in the attribute <c>{OriginalFormat}</c>: then that is
+///   <c>@mt</c> and the attribute leaves the properties (<see cref="TemplateAttribute"/>)
 /// - <c>severityNumber</c>       → <c>@l</c>  (log level)
 /// - <c>attributes</c>           → structured properties
 /// - <c>resource.attributes</c>  → added as properties, except the first <c>service.name</c>
@@ -67,6 +69,11 @@ public static class OtlpLogMapper
         var level = MapSeverity(rec.SeverityNumber, rec.SeverityText);
         string mt = rec.Body?.StringValue ?? string.Empty;
 
+        // The template a sender carried beside a rendered body: it is the event's template, and the
+        // attribute it came in leaves the property map — one copy, as with the service below.
+        int templateAttr = TemplateAttribute(rec.Attributes);
+        if (templateAttr >= 0) mt = rec.Attributes![templateAttr].Value!.StringValue!;
+
         // Extract first-class correlation fields directly
         TraceIdHelper.TryParseTraceId(rec.TraceId, out ulong traceIdHi, out ulong traceIdLo);
         TraceIdHelper.TryParseSpanId(rec.SpanId, out ulong spanId);
@@ -91,7 +98,7 @@ public static class OtlpLogMapper
                 }
 
         // Serialize all props directly — no intermediate Dictionary<> clone per record
-        var rawProps = SerializeAllProps(resourceAttrs, serviceAttr, rec.Attributes, rec.TraceId, rec.SpanId);
+        var rawProps = SerializeAllProps(resourceAttrs, serviceAttr, rec.Attributes, templateAttr, rec.TraceId, rec.SpanId);
 
         return new LogEvent
         {
@@ -108,6 +115,45 @@ public static class OtlpLogMapper
         };
     }
 
+    // ── The template beside a rendered body ───────────────────────────────────
+
+    /// <summary>
+    /// The index of the record attribute that is the event's template, or -1: the rule that
+    /// <see cref="OtlpMessageTemplate"/> describes and gives its reasons for, written out here on the
+    /// object model — the parsers ask it of the bytes they wrote, and are pinned to this.
+    ///
+    /// <para>The FIRST attribute named <c>{OriginalFormat}</c> decides. It is the template when it is
+    /// a non-empty string and every hole in it names one of the record's attributes. A hole is what
+    /// the page's renderer takes for one: a <c>{</c>, the first <c>}</c> after it, and at least one
+    /// character between; its name is the text before the first <c>:</c> or <c>,</c>, trimmed, without
+    /// one leading <c>@</c> or <c>$</c>.</para>
+    /// </summary>
+    private static int TemplateAttribute(List<OtlpKeyValue>? attrs)
+    {
+        if (attrs is null) return -1;
+        int at = attrs.FindIndex(static kv => kv.Key == OtlpMessageTemplate.KeyText);
+        if (at < 0 || attrs[at].Value?.StringValue is not { Length: > 0 } template) return -1;
+
+        int holes = 0;
+        for (int open = template.IndexOf('{'); open >= 0;)
+        {
+            int close = template.IndexOf('}', open + 1);
+            if (close < 0) break;
+            if (close == open + 1)
+            {
+                open = template.IndexOf('{', close);
+                continue;
+            }
+            if (++holes > OtlpMessageTemplate.MaxHoles) return -1;
+
+            string name = template[(open + 1)..close].Split(':')[0].Split(',')[0].Trim(' ', '\t', '\n', '\v', '\f', '\r');
+            if (name.StartsWith('@') || name.StartsWith('$')) name = name[1..];
+            if (!attrs.Exists(kv => kv.Key == name)) return -1;
+            open = template.IndexOf('{', close + 1);
+        }
+        return at;
+    }
+
     // ── Serialization ─────────────────────────────────────────────────────────
 
     /// <summary>
@@ -117,15 +163,18 @@ public static class OtlpLogMapper
     /// </summary>
     /// <param name="skipResourceAttr">Index of the resource attribute that became the header
     /// service, which the map does not repeat; -1 when none did.</param>
+    /// <param name="skipRecordAttr">Index of the record attribute that became the template, which
+    /// the map does not repeat either; -1 when none did.</param>
     private static ReadOnlyMemory<byte> SerializeAllProps(
         List<OtlpKeyValue>? resourceAttrs,
         int skipResourceAttr,
         List<OtlpKeyValue>? recordAttrs,
+        int skipRecordAttr,
         string? traceId,
         string? spanId)
     {
         int count = CountValidKeys(resourceAttrs) - (skipResourceAttr >= 0 ? 1 : 0)
-                  + CountValidKeys(recordAttrs)
+                  + CountValidKeys(recordAttrs) - (skipRecordAttr >= 0 ? 1 : 0)
                   + (string.IsNullOrEmpty(traceId) ? 0 : 1)
                   + (string.IsNullOrEmpty(spanId)  ? 0 : 1);
         if (count == 0) return ReadOnlyMemory<byte>.Empty;
@@ -134,7 +183,7 @@ public static class OtlpLogMapper
         var w   = new MessagePackWriter(buf);
         w.WriteMapHeader(count);
         WriteKeyValues(ref w, resourceAttrs, skipResourceAttr);
-        WriteKeyValues(ref w, recordAttrs, skip: -1);
+        WriteKeyValues(ref w, recordAttrs, skipRecordAttr);
         if (!string.IsNullOrEmpty(traceId)) { w.Write("@tr"); w.Write(traceId); }
         if (!string.IsNullOrEmpty(spanId))  { w.Write("@sp"); w.Write(spanId);  }
         w.Flush();
