@@ -36,6 +36,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal((long)(384 * MB * 0.25), b.ManagedBuildBytes);   //  96 MB
         Assert.Equal((long)(512 * MB * 0.25), b.NativeTierBytes);     // 128 MB
         Assert.Equal((long)(384 * MB * 0.12), b.RegexCacheBytes);     //  46 MB: one pattern grown to its cap, beside the ordinary ones
+        Assert.Equal((long)(384 * MB * 0.06), b.LogOwnTextBytes);     //  23 MB of the live log tier's own text
         Assert.True(b.IsConstrained);
 
         // The native share is the one budget taken of the CONTAINER rather than of the heap
@@ -187,6 +188,9 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.TraceMergeCapBytes,       b.TraceMergeBytes);
         Assert.Equal(MemoryBudgets.RegexCacheCapBytes,       b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
+        // The live tier's own text has no cap of its own: its share is past a tier as it ships, so the tier keeps its size.
+        Assert.True(b.LogOwnTextBytes > new HotTierOptions().MaxSizeBytes,
+            $"{b.LogOwnTextBytes / MB} MB of a tier's own text on a {hostGb} GB host cuts a tier as it ships");
 
         // And the margin, so the next cut can see how much room it is spending: the largest cap
         // as a share of this host is the bar every managed fraction has to stay above.

@@ -98,6 +98,27 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     }
 
     /// <summary>
+    /// An event a despill cuts to the limits in force is counted by the run that writes it. Of a block
+    /// an earlier run half-wrote, this run writes the levels that run did not publish, and counts the
+    /// cuts of those alone: the published level keeps the events it has, as that run wrote and
+    /// counted them.
+    /// </summary>
+    [Fact]
+    public async Task The_cuts_of_a_level_an_earlier_run_published_are_not_counted_again()
+    {
+        Directory.CreateDirectory(_dir);
+        var opts = new ServerOptions { DataDirectory = _dir, Ingestion = new IngestionOptions { MaxEventMessageBytes = 4096 } };
+        var (spill, _) = await HalfDespilledBlockAsync(opts, "event {n} " + new string('t', 6000));
+
+        await using var run2 = Engine(opts);
+        await run2.CatalogLoaded;
+        WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "run 2 to despill the block");
+
+        Assert.Equal(50, run2.IngestTruncated);   // the Error level's; the Information level's were run 1's
+        AssertEveryEventOnce(run2, 150);
+    }
+
+    /// <summary>
     /// The despill's own flush fails (after it has moved its Error level): its retry used to delete
     /// every level file of the block as a leftover of the failed attempt — the earlier run's
     /// Information level, a registered segment, among them — and write them all again, while the
@@ -632,16 +653,16 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     /// Writes the spilled block — events 0..99 at Information, 100..149 at Error — and runs an engine
     /// whose despill moves the Information level into place and then "dies": the throw stands in for
     /// the kill, and the shutdown cancels the retry it schedules. Returns the spill file, still on
-    /// disk, and the level file the despill left beside it.
+    /// disk, and the level file the despill left beside it. Every event has <paramref name="template"/>.
     /// </summary>
-    private async Task<(string Spill, string InfoLevel)> HalfDespilledBlockAsync(ServerOptions opts)
+    private async Task<(string Spill, string InfoLevel)> HalfDespilledBlockAsync(ServerOptions opts, string template = "event {n}")
     {
         string walDir = Path.Combine(_dir, "wal");
         Directory.CreateDirectory(walDir);
         string spill = Path.Combine(walDir, $"{opts.NodeId.Value}-{Block}{StorageEngine.SpillExtension}");
         using (var wal = WriteAheadLog.Open(spill, opts.NodeId, new SegmentId(Block), 1 << 20))
             for (int i = 0; i < 150; i++)
-                wal.Append(At(i), i < 100 ? LogLevel.Information : LogLevel.Error, 0, "event {n}", Props(i));
+                wal.Append(At(i), i < 100 ? LogLevel.Information : LogLevel.Error, 0, template, Props(i));
 
         var hold = new TaskCompletionSource();
         StorageEngine.HoldDespillForTest.Value = hold.Task;

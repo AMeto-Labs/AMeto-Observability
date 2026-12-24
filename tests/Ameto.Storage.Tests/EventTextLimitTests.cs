@@ -397,7 +397,7 @@ public sealed partial class EventTextLimitTests : IDisposable
     /// <summary>
     /// A cut is NAMED, in a Warning: the event is stored, and the text itself says it was cut, but
     /// nothing else tells the operator that a sender is past a limit. At most one line in the time
-    /// the engine keeps between two (a minute; shorter here), with the count since the last one and
+    /// the engine keeps between two (a minute; set here, not waited out), with the count since the last one and
     /// the service and the sizes of the latest: three cuts at once are one line, of the first; the
     /// next, after that time, is a line that counts the two between with itself.
     /// </summary>
@@ -406,7 +406,7 @@ public sealed partial class EventTextLimitTests : IDisposable
     {
         var lines = new Lines();
         await using var engine = NewEngine("named", new IngestionOptions { MaxEventMessageBytes = 4096, MaxEventExceptionBytes = 4096 }, lines);
-        engine._cutLogEveryMs = 1500;
+        engine._cutLogEveryMs = int.MaxValue;
 
         Assert.True(engine.TryWrite(Header(engine, 0), NoProperties, new string('я', 2500)));
         Assert.True(engine.TryWrite(Header(engine, 1), NoProperties, "failed", ExceptionOf(5000)));
@@ -420,7 +420,7 @@ public sealed partial class EventTextLimitTests : IDisposable
         Assert.Contains("exception 0 B (Ingestion.MaxEventExceptionBytes admits 4096)", first);
         Assert.Contains("Counted in ingestTruncated", first);
 
-        await Task.Delay(1_700);
+        engine._cutLogEveryMs = 0;   // the time between two lines is up
         var own = Header(engine, 3) with { ServiceNamePoolIndex = -1 };
         Assert.True(engine.TryWrite(own, NoProperties, "failed", ExceptionOf(5000), service: "its.own"));
 
@@ -487,8 +487,9 @@ public sealed partial class EventTextLimitTests : IDisposable
     /// <summary>
     /// Past its limit, bytes that are no exception — a value that is neither a map nor a string, or
     /// MessagePack that ends part way — have no text to keep and no mark to carry: the event is
-    /// refused and counted, as one whose properties no tier holds. (An event from the endpoint
-    /// never has such: its exception was read there.)
+    /// refused and counted, as one whose properties no tier holds, and the rest of its batch is
+    /// written. (An event from the endpoint never has such: its exception was read there.) A
+    /// single write of one is refused as well.
     /// </summary>
     [Fact]
     public async Task PastItsLimit_BytesThatAreNoExceptionAreRefused()
@@ -499,12 +500,21 @@ public sealed partial class EventTextLimitTests : IDisposable
         (numbers[0], numbers[1], numbers[2]) = (0xDC, 0x13, 0x85);   // an array of 4 997 ones
         byte[] torn = ExceptionOf(6000)[..5000];
 
-        Assert.False(engine.TryWrite(Header(engine, 0), NoProperties, "failed", numbers));
-        Assert.False(engine.TryWrite(Header(engine, 1), NoProperties, "failed", torn));
-        Assert.True(engine.TryWrite(Header(engine, 2), NoProperties, "failed", ExceptionOf(5000)));
+        using var batch = new LogWriteBatch();
+        batch.Add(Header(engine, 0), NoProperties, "failed", numbers);
+        batch.Add(Header(engine, 1), NoProperties, "failed", torn);
+        batch.Add(Header(engine, 2), NoProperties, "failed", ExceptionOf(5000));
+        var result = await engine.WriteBatchAsync(batch, TimeSpan.FromSeconds(30));
 
+        Assert.Equal(new LogBatchWriteResult(Written: 1, Refused: 2, NotWritten: 0), result);
         Assert.Equal(2, engine.IngestRefusedTooLarge);
         Assert.Equal(1, engine.IngestTruncated);
+        Assert.False(engine.TryWrite(Header(engine, 3), NoProperties, "failed", numbers));
+        Assert.Equal(1, engine.IngestTruncated);
+
+        var stored = await StoredAsync(engine);
+        Assert.Equal([2L], stored.Keys);
+        AssertCutException(ExceptionOf(5000), stored[2].Exception, 4096);
     }
 
     /// <summary>

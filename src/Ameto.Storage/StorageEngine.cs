@@ -810,7 +810,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
     /// <summary>
     /// The managed text the frozen tiers hold of their events' own — templates and services the intern
-    /// pool did not take, CLEF exceptions (<see cref="HotTierSegment.ManagedBytes"/>) — as each swap, and each
+    /// pool did not take (<see cref="HotTierSegment.ManagedBytes"/>) — as each swap, and each
     /// despill as it listed its tier (round-6 R5-M11), charged it, and each tier's flush slot gave it back
     /// (round-5 review H-D). A tier bounds its own
     /// (<see cref="HotTierSegment.TryWrite"/>), and the slots bound how many tiers are frozen — by their

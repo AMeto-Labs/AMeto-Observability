@@ -4055,15 +4055,18 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         NullLogger<StorageEngine>.Instance,
         MemoryBudgets.Derive(managedLimitBytes: heapMb * MB, physicalLimitBytes: physicalMb * MB));
 
-    /// <summary>An event with a template of its own — none of the pool's — of <paramref name="chars"/> characters and its number.</summary>
-    private static LogWriteBatch OwnTextEvent(int i, int chars)
+    /// <summary>
+    /// An event with a template of its own — none of the pool's — of <paramref name="chars"/> characters and its
+    /// number, and <paramref name="exception"/> as its @x when one is given.
+    /// </summary>
+    private static LogWriteBatch OwnTextEvent(int i, int chars, byte[]? exception = null)
     {
         var batch = new LogWriteBatch();
         batch.Add(new LogEventHeader
         {
             TimestampUtcTicks = T0 + i * TimeSpan.TicksPerMillisecond, Level = LogLevel.Information,
             MessageTemplatePoolIndex = -1, ServiceNamePoolIndex = -1,
-        }, Props(i), new string((char)('a' + i % 26), chars) + i, exception: null);
+        }, Props(i), new string((char)('a' + i % 26), chars) + i, exception);
         return batch;
     }
 
@@ -4141,30 +4144,36 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     }
 
     /// <summary>
-    /// An event with more text of its own than a tier may hold — a template of the largest limit, a
-    /// 10 MB string, where the bound is 8 MB — is written all the same: an empty tier takes it, an
-    /// empty spill block takes the next while the first one's tier is flushed, and none waits for
-    /// room that no flush would make. Each is there whole.
+    /// An event with more text of its own than a tier may hold — a template of 5 M characters, a
+    /// 10 MB string, where the bound is 8 MB, beside an exception of a whole arena block, both text
+    /// limits at their most (8 MB) so that neither is cut — is written all the same: an empty tier
+    /// takes it, an empty spill block takes the next while the first one's tier is flushed, and none
+    /// waits for room that no flush would make, the frozen tiers' budget of one such tier's worth
+    /// included. Each is there whole, in a segment of its own.
     /// </summary>
     [Fact]
     public async Task Events_with_more_text_of_their_own_than_a_tier_may_hold_are_written_one_a_tier()
     {
         const int Events = 4, Chars = 5_000_000;
+        int    trace = HotTierSegment.ExceptionBlockBytes - 64;
+        byte[] exc   = new ExceptionInfo { Type = "E", Message = "m", StackTrace = new string('x', trace) }.ToBytes();
         string dir  = NewDir();
         var    opts = new ServerOptions
         {
             DataDirectory = dir,
             HotTier       = new HotTierOptions { MaxSizeBytes = 64 * MB, FlushConcurrency = 1, SpillEnabled = true, SpillMinFreeDiskBytes = 0 },
-            Ingestion     = new IngestionOptions { MaxEventMessageBytes = 8 * (int)MB },
+            Ingestion     = new IngestionOptions { MaxEventMessageBytes = 8 * (int)MB, MaxEventExceptionBytes = 8 * (int)MB },
         };
         var engine = EngineOn(opts, heapMb: 64, physicalMb: 64);
         try
         {
             Assert.Equal(8 * MB, engine.TierTextBytesForTest);
+            Assert.Equal(8 * MB, engine.FrozenTextBudgetForTest);
             Assert.True(2L * Chars > engine.TierTextBytesForTest, "setup: the event's text fits the bound");
+            Assert.InRange(exc.Length, HotTierSegment.ExceptionBlockBytes - 1024, HotTierSegment.ExceptionBlockBytes);   // setup: a whole block, and no more
             for (int i = 0; i < Events; i++)
             {
-                using var batch = OwnTextEvent(i, Chars);
+                using var batch = OwnTextEvent(i, Chars, exc);
                 Assert.Equal(1, (await engine.WriteBatchAsync(batch, ShortGuard)).Written);
             }
             await FlushEverythingAsync(engine, HangGuard);
@@ -4175,6 +4184,7 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             {
                 Assert.Equal(Chars + 1, ev.Template.Length);
                 Assert.EndsWith(n.ToString(System.Globalization.CultureInfo.InvariantCulture), ev.Template, StringComparison.Ordinal);
+                Assert.Equal(trace, ev.Exception?.StackTrace?.Length);
             }
             Assert.Equal(Events, engine.ListSegments().Count);   // one a tier or a spilled block: no two shared one
             Assert.Equal(0, engine.IngestTruncated);

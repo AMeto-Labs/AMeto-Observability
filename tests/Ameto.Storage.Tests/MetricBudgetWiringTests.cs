@@ -300,6 +300,23 @@ public sealed class MetricBudgetWiringTests
 
         _out.WriteLine($"managed shares total {managed:P0} of the heap limit, leaving {1 - managed:P0}");
 
+        // Every fraction MemoryBudgets declares is one of the seven above or the share of physical
+        // memory, so a share added beside them cannot stay out of this sum unseen.
+        string[] counted =
+        [
+            nameof(MemoryBudgets.ManagedBuildFraction),  nameof(MemoryBudgets.RegexCacheFraction),
+            nameof(MemoryBudgets.IngestBufferFraction),  nameof(MemoryBudgets.MetricHotTierFraction),
+            nameof(MemoryBudgets.TraceHotTierFraction),  nameof(MemoryBudgets.TraceMergeFraction),
+            nameof(MemoryBudgets.LogOwnTextFraction),
+        ];
+        string[] physical = [nameof(MemoryBudgets.NativeTierFraction)];
+        string[] declared = typeof(MemoryBudgets).GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(static f => f.IsLiteral && f.FieldType == typeof(double) && f.Name.EndsWith("Fraction", StringComparison.Ordinal))
+            .Select(static f => f.Name)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(counted.Concat(physical).Order(StringComparer.Ordinal), declared);
+
         // Rounded, because these are decimal fractions summed in binary and need not land on 0.64.
         Assert.True(Math.Round(managed, 4) <= 0.64,
             $"the managed ceilings claim {managed:P0} of the heap limit — they stand at 64 %, so a "

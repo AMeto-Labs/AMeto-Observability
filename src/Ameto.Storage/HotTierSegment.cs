@@ -370,7 +370,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         if (_frozen || _count >= _maxEvents)
             return false;   // Freeze() won the race — the caller retries into the successor tier
 
-        // The managed text of its events' own, as the payload: past the limit the event waits for the next
+        // The managed text of its events' own, against its limit: past it the event waits for the next
         // tier. An empty tier takes it whatever its size, or an event larger than a tier could never be written.
         if (ownManagedBytes > 0 && _count > 0 && _managedBytes + ownManagedBytes > _maxManagedBytes)
             return false;

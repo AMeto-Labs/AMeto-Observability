@@ -292,6 +292,24 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
         Assert.Equal(expected, StorageEngine.TierTextBudget(tierMb * MB, in budgets));
     }
 
+    /// <summary>
+    /// A host with room keeps the bound it always had — the tier's size — for every tier up to 64 MB,
+    /// so the frozen tiers' budget, counted in tiers of that bound, keeps its figure too: the stand's
+    /// 16 MB tier has its 16 MB of text under a 384 MB heap limit, as before the share.
+    /// </summary>
+    [Fact]
+    public async Task On_the_stand_and_on_a_large_host_a_tier_keeps_its_size_as_its_bound_for_its_events_own_text()
+    {
+        try
+        {
+            await using (var stand = NewEngine(MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB)))
+                Assert.Equal(16 * MB, stand.TierTextBytesForTest);
+            await using (var big = NewEngine(MemoryBudgets.Derive(64 * GB), tierBytes: 64 * MB))
+                Assert.Equal(64 * MB, big.TierTextBytesForTest);
+        }
+        finally { TestDataDirectory.Delete(_root); }   // both engines are disposed: what they opened there is closed
+    }
+
     // ── The largest event the limits admit ──────────────────────────────────
 
     /// <summary>

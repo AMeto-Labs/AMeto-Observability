@@ -502,6 +502,7 @@ public sealed partial class StorageEngine
         var    wal  = WriteAheadLog.Open(path, _options.NodeId, new SegmentId(segId), SpillFileCapacityBytes, spill: true);
         Interlocked.Increment(ref _spillFilesOpened);
         long tier = _options.HotTier.MaxSizeBytes;
+        // Its events' own text held to a live tier's bound (TierTextBudget), so the tier its despill makes holds no more.
         return new SpillTarget(wal, segId, new HotTierAdmission(HotTierSegment.EventCapacityFor(tier), tier, _tierTextBytes));
     }
 
@@ -1596,8 +1597,9 @@ public sealed partial class StorageEngine
                 bool    wasCut = false;
                 // The text this event holds of its own is counted as it was logged: the cut of a row's
                 // text is one string for all the row's events (cutRows), and is counted once, as it is
-                // made. Counted for each of them, one string of kilobytes would be a block's worth of
-                // text room.
+                // made, when the row is in the live pool. Counted for each of them, one string of
+                // kilobytes would be a block's worth of text room. A row the pool no longer takes is
+                // counted for each event, as its own text was before it was cut.
                 LogEventHeader logged = header;
                 if (exception.Length > _maxExceptionBytes || MessageTooLong(tmpl))
                 {
@@ -1606,7 +1608,8 @@ public sealed partial class StorageEngine
                     int cuts = shared?.Count ?? 0;
                     CutToLimits(ref header, ref tmpl, ref exception, out rented, out int messageWas, out int exceptionWas, shared);
                     wasCut = (messageWas | exceptionWas) != 0;
-                    if (shared is not null && shared.Count > cuts) ownText += HotTierSegment.ManagedBytesOf(tmpl);
+                    if (shared is not null && shared.Count > cuts && logged.MessageTemplatePoolIndex >= 0)
+                        ownText += HotTierSegment.ManagedBytesOf(tmpl);
                 }
                 try
                 {
@@ -1617,7 +1620,9 @@ public sealed partial class StorageEngine
                     {
                         ownText += OwnManagedBytes(in logged, tmpl, svcKept);
                         NotifyEventWritten(in header, tmpl ?? string.Empty);
-                        if (wasCut) cut++;   // counted as it is kept, not as it is cut
+                        // Counted as it is kept, not as it is cut, and only on a level the despill writes:
+                        // one an earlier run published keeps the events it has, as they were written.
+                        if (wasCut && (file.PublishedLevels & (1 << (int)e.Level)) == 0) cut++;
                     }
                     else
                         refused++;

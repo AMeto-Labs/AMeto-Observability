@@ -483,6 +483,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
 
         Assert.Equal(new long[] { 0, 2, 3 }, read.Keys);
         Assert.Equal(1, engine.IngestTruncated);
+        Assert.Equal(EventTextCut.CutMessage(overItsLimit, 1 << 20), read[2].Template);
         Assert.InRange(read[3].Exception.Length, 1, 200);
         Assert.DoesNotContain("truncated by Ameto server", Encoding.UTF8.GetString(read[3].Exception));
         var said = lines.Snapshot();
