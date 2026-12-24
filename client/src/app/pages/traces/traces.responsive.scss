@@ -458,6 +458,7 @@
     &::-webkit-scrollbar { display: none; }
   }
   .tab-btn { padding: 8px 12px; flex-shrink: 0; }
+  .read-again { height: 32px; }
 
   // ── Waterfall: one span per stacked row — label and duration, then the track ──
   .waterfall {
@@ -642,5 +643,6 @@
   .copy-icon { padding: 6px; margin: -6px; box-sizing: content-box; }
   .tql-clear { padding: 8px; right: 2px; }
   .stream-stop { height: 32px; }
+  .read-again { height: 32px; }
   .span-close { width: 32px; height: 32px; }
 }

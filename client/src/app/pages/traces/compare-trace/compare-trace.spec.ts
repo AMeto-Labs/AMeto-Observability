@@ -166,3 +166,80 @@ describe('the Compare tab over what it was given', () => {
     expect(t.says()).toEqual({ errors: ['store is shutting down'], red: CALM, body: INVITED, spans: [] });
   });
 });
+
+/** A TRACE THAT WAS NOT READ WHOLE says so under its total, and its count is the least; one that was not found then
+ *  may be in what was not read. */
+describe('the Compare tab over a trace that was not read whole', () => {
+  type Gap = 'retry' | 'unreadable' | null;
+  async function summary(traceA: SpanDto[], gapA: Gap, traceB: SpanDto[], gapB: Gap) {
+    TestBed.configureTestingModule({
+      imports: [CompareTraceComponent],
+      providers: [
+        { provide: ApiService, useValue: { compareTraces: () => of({ traceA, traceB, gapA, gapB }) } },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
+      ],
+    });
+    const fixture = TestBed.createComponent(CompareTraceComponent);
+    const c = fixture.componentInstance;
+    c.traceAInput = ID;
+    c.traceBInput = GONE;
+    c.compare();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const root = fixture.nativeElement as HTMLElement;
+    const said = [...root.querySelectorAll('.cmp-sum-item')].map(i => {
+      const val = i.querySelector('.cmp-sum-val')!, why = i.querySelector('.cmp-sum-why');
+      return val.textContent!.trim() + (val.classList.contains('none') ? ' (none)' : '')
+        + (why ? `: ${why.classList.contains('gap') ? '! ' : ''}${why.textContent!.trim()}` : '');
+    });
+    const more = { table: !!root.querySelector('.cmp-table-wrap'), body: root.querySelector('.cmp-empty')?.textContent?.trim() ?? null };
+    TestBed.resetTestingModule();
+    return { said, ...more };
+  }
+  const TABLE = { table: true, body: null }, NO_TABLE = { table: false, body: null };
+
+  it('has the least count of spans, and the totals and the difference it has', async () => {
+    expect(await summary(whole(412), 'retry', whole(184), null))
+      .toEqual({ said: ['412.00ms: ! spans may be missing', '184.00ms', '−228.00ms', '≥ 2', '2'], ...TABLE });
+    expect(await summary(whole(412), null, whole(184), 'unreadable'))
+      .toEqual({ said: ['412.00ms', '184.00ms: ! spans may be missing', '−228.00ms', '2', '≥ 2'], ...TABLE });
+  });
+
+  it('says that spans may be missing when the root is not among them', async () => {
+    expect(await summary(CUT, 'retry', CUT, null))
+      .toEqual({ said: ['— (none): ! spans may be missing', '— (none): no root span', '— (none)', '≥ 2', '2'], ...TABLE });
+  });
+
+  it('is not one with no spans when none of it was found', async () => {
+    expect(await summary(whole(412), null, [], 'unreadable'))
+      .toEqual({ said: ['412.00ms', '— (none): ! not found, not all read', '— (none)', '2', '— (none)'], ...TABLE });
+    expect(await summary([], 'retry', whole(412), null))
+      .toEqual({ said: ['— (none): ! not found, not all read', '412.00ms', '— (none)', '— (none)', '2'], ...TABLE });
+  });
+
+  it('is told from the other when neither was found', async () => {
+    expect(await summary([], 'retry', [], null))
+      .toEqual({ said: ['— (none): ! not found, not all read', '— (none): no spans found', '— (none)', '— (none)', '0'], ...NO_TABLE });
+    expect(await summary([], null, [], null)).toEqual({ said: [], table: false, body: 'No spans found for either trace' });
+  });
+
+  it('is forgotten by the next comparison', async () => {
+    const answers = [{ traceA: [], traceB: [], gapA: 'retry', gapB: 'retry' }, { traceA: [], traceB: [], gapA: null, gapB: null }];
+    TestBed.configureTestingModule({
+      imports: [CompareTraceComponent],
+      providers: [
+        { provide: ApiService, useValue: { compareTraces: () => of(answers.shift()) } },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
+      ],
+    });
+    const c = TestBed.createComponent(CompareTraceComponent).componentInstance;
+    c.traceAInput = ID;
+    c.traceBInput = GONE;
+    c.compare();
+    expect([c.gapA(), c.gapB()]).toEqual(['retry', 'retry']);
+    c.traceBInput = 'zz';   // asked nothing
+    c.compare();
+    expect([c.gapA(), c.gapB()]).toEqual([null, null]);
+    TestBed.resetTestingModule();
+  });
+});

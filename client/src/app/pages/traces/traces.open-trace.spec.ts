@@ -2,7 +2,7 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
-import { NEVER, Observable, Subject, of } from 'rxjs';
+import { NEVER, Observable, Subject, map, of } from 'rxjs';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -66,7 +66,7 @@ describe('the open trace', () => {
       getServiceNames:  () => of([]) as any,
       getSearchHistory: () => NEVER as any,
       recordSearch:     () => NEVER as any,
-      getTrace:         ask(asked.spans),
+      getTrace:         (id: string) => ask(asked.spans)(id).pipe(map(spans => ({ spans, gap: null }))),
       getTraceLogs:     ((id: string, from: string, to: string) => { asked.windows.push([from, to]); return ask(asked.logs)(id); }) as any,
       getServiceGraph:  () => NEVER as any,
       getFlamegraph:    ask(asked.graph) as any,

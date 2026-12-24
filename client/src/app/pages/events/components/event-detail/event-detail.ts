@@ -318,7 +318,7 @@ export class EventDetailComponent {
         this.selectedWfSpan.set(null);
 
         this.traceSubRef = this.api.getTrace(tid).subscribe({
-          next: spans => {
+          next: ({ spans }) => {
             this.traceSpans.set([...spans].sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
             this.traceSpansLoading.set(false);
           },

@@ -1136,6 +1136,35 @@
   flex-shrink: 0;
 
   lucide-icon { color: var(--text-muted); flex-shrink: 0; }
+
+  &.gap > lucide-icon { color: var(--accent); }
+  .read-again { margin-left: auto; }
+}
+
+// No span of the open trace: the words, and under them the button when reading again may find it.
+.no-spans {
+  flex-direction: column;
+  padding: 8px 12px;
+  text-align: center;
+}
+
+.read-again {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+
+  lucide-icon { color: inherit; }
+  &:hover { background: var(--bg-elevated); color: var(--text-primary); }
 }
 
 // ── Span-attribute context menu ──────────────────────────────────────────────

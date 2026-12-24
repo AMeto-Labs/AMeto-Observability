@@ -6,7 +6,7 @@ import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
-import { SpanDto, rootSpanOf } from '../../../core/models/span.model';
+import { SpanDto, TraceGap, rootSpanOf } from '../../../core/models/span.model';
 
 /** What the server reads as a trace ID, in either case. */
 const TRACE_ID = /^[0-9a-f]{32}$/i;
@@ -74,19 +74,22 @@ interface AlignedRow {
         <div class="cmp-empty">
           <lucide-icon name="loader" [size]="18" class="spin" /> Loading…
         </div>
-      } @else if (rows().length) {
+      } @else if (rows().length || gapA() || gapB()) {
 
-        <!-- Summary banner -->
+        <!-- Summary banner. Of two traces with no span found too, when one may be in a file that was
+             not read: it says so of that one, which "No spans found for either trace" does not. -->
         <div class="cmp-summary">
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace A total</span>
             <span class="cmp-sum-val" [class.none]="totalA() === null">{{ totalLabel(totalA()) }}</span>
-            @if (totalA() === null) { <span class="cmp-sum-why">{{ whyNone(spansA()) }}</span> }
+            @if (gapA()) { <span class="cmp-sum-why gap">{{ whyLess(spansA()) }}</span> }
+            @else if (totalA() === null) { <span class="cmp-sum-why">{{ whyNone(spansA()) }}</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Trace B total</span>
             <span class="cmp-sum-val" [class.none]="totalB() === null">{{ totalLabel(totalB()) }}</span>
-            @if (totalB() === null) { <span class="cmp-sum-why">{{ whyNone(spansB()) }}</span> }
+            @if (gapB()) { <span class="cmp-sum-why gap">{{ whyLess(spansB()) }}</span> }
+            @else if (totalB() === null) { <span class="cmp-sum-why">{{ whyNone(spansB()) }}</span> }
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">Δ total</span>
@@ -99,15 +102,16 @@ interface AlignedRow {
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">A spans</span>
-            <span class="cmp-sum-val">{{ spansA().length }}</span>
+            <span class="cmp-sum-val" [class.none]="gapA() && !spansA().length">{{ countLabel(spansA(), gapA()) }}</span>
           </div>
           <div class="cmp-sum-item">
             <span class="cmp-sum-label">B spans</span>
-            <span class="cmp-sum-val">{{ spansB().length }}</span>
+            <span class="cmp-sum-val" [class.none]="gapB() && !spansB().length">{{ countLabel(spansB(), gapB()) }}</span>
           </div>
         </div>
 
         <!-- Table -->
+        @if (rows().length) {
         <div class="cmp-table-wrap">
           <div class="cmp-head">
             <span class="cmp-col-name">Operation</span>
@@ -168,6 +172,7 @@ interface AlignedRow {
             }
           </div>
         </div>
+        }
 
       } @else if (!loading()) {
         <div class="cmp-empty">{{ compared() ? 'No spans found for either trace' : 'Enter two trace IDs above and click Compare' }}</div>
@@ -318,6 +323,8 @@ interface AlignedRow {
       font-size: var(--fs-2xs);
       color: var(--text-muted);
       white-space: nowrap;
+
+      &.gap { color: var(--accent); }
     }
 
     .cmp-empty {
@@ -532,6 +539,9 @@ export class CompareTraceComponent {
   private sub: Subscription | null = null;
   spansA  = signal<SpanDto[]>([]);
   spansB  = signal<SpanDto[]>([]);
+  /** Why either trace may have spans that are not here; null — it was read whole. */
+  gapA    = signal<TraceGap | null>(null);
+  gapB    = signal<TraceGap | null>(null);
 
   canCompare(): boolean {
     return this.traceAInput.trim().length > 0 && this.traceBInput.trim().length > 0;
@@ -586,6 +596,8 @@ export class CompareTraceComponent {
     this.error.set('');
     this.spansA.set([]);
     this.spansB.set([]);
+    this.gapA.set(null);
+    this.gapB.set(null);
     this.notIds.set((['A', 'B'] as const).filter(which => !TRACE_ID.test(which === 'A' ? a : b)));
     if (this.notIds().length) return;
     this.loading.set(true);
@@ -594,6 +606,8 @@ export class CompareTraceComponent {
         this.compared.set(true);
         this.spansA.set(result.traceA);
         this.spansB.set(result.traceB);
+        this.gapA.set(result.gapA);
+        this.gapB.set(result.gapB);
         this.loading.set(false);
         this.cdr.markForCheck();
       },
@@ -612,6 +626,16 @@ export class CompareTraceComponent {
   /** Why a trace has no total: there is nothing of it, or its spans came without the root. */
   whyNone(spans: SpanDto[]): string {
     return spans.length ? 'no root span' : 'no spans found';
+  }
+
+  /** What is said of a trace that was not read whole, in place of the reason above: that may be the reason. */
+  whyLess(spans: SpanDto[]): string {
+    return spans.length ? 'spans may be missing' : 'not found, not all read';
+  }
+
+  /** How many spans a trace has: the least, when some may be missing, and no number when none was found then. */
+  countLabel(spans: SpanDto[], gap: TraceGap | null): string {
+    return !gap ? String(spans.length) : spans.length ? `≥ ${spans.length}` : '—';
   }
 
   diffLabel(ms: number): string {
