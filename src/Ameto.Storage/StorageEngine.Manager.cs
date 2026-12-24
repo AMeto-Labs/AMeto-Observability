@@ -607,9 +607,16 @@ public sealed partial class StorageEngine
         // Files an earlier pass could not unlink because a query held them open.
         RetryPendingSegmentDeletes();
 
-        var policy  = _retentionStore.GetPolicy();
+        var policy = _retentionStore.GetPolicy();
+
+        // With terms of services' own in force a file goes when everything in it is past its term,
+        // which its level's term alone no longer says. With terms that cannot be read nothing goes
+        // for a term at all: which service keeps its events for longer is not known.
+        var ruling = ServiceTermRulingAt(now, out bool termsUnreadable);
+        if (termsUnreadable) return new RetentionRunResult(0, 0, 0, 0, now);
+
         var expired = _segments.Values
-            .Where(s => s.IsExpired(policy, now))
+            .Where(s => ruling is null ? s.IsExpired(policy, now) : ExpiredByServiceTerms(s, ruling))
             .ToList();
 
         foreach (var seg in expired)
@@ -619,7 +626,7 @@ public sealed partial class StorageEngine
         }
 
         // And the files no catalog names: those of an older format, set aside at a start.
-        var (oldFiles, oldBytes) = DeleteExpiredOldFormatFiles(policy, now);
+        var (oldFiles, oldBytes) = DeleteExpiredOldFormatFiles(policy, ruling, now);
 
         return new RetentionRunResult(expired.Count + oldFiles, expired.Sum(s => s.CompressedBytes) + oldBytes, 0, 0, now);
     }
@@ -636,7 +643,7 @@ public sealed partial class StorageEngine
     /// cannot be deleted — held open, or by its permissions — is met again by every pass; the first
     /// pass of a process that meets any says so in one Warning, the rest at Debug.</para>
     /// </summary>
-    private (int Files, long Bytes) DeleteExpiredOldFormatFiles(RetentionPolicy policy, DateTimeOffset now)
+    private (int Files, long Bytes) DeleteExpiredOldFormatFiles(RetentionPolicy policy, ServiceTermRuling? ruling, DateTimeOffset now)
     {
         int        files = 0, stuck = 0;
         long       bytes = 0;
@@ -651,13 +658,19 @@ public sealed partial class StorageEngine
                     TimeSpan period;
                     if (SegmentReader.TryReadExpiryOfHeader(path, out long maxTicks, out var minLevel))
                     {
+                        // Whose events it holds it cannot say: with terms of services' own, the
+                        // longest any of its level has.
                         newest = maxTicks;
-                        period = policy.GetTtl(minLevel);
+                        period = ruling?.LongestTermOf(minLevel) ?? policy.GetTtl(minLevel);
                     }
                     else
                     {
                         newest = File.GetLastWriteTimeUtc(path).Ticks;
                         period = LongestPeriod(policy);
+                        if (ruling is not null)
+                            for (int level = 0; level < ServiceTerms.Levels; level++)
+                                if (ruling.LongestTermOf((Ameto.Core.LogLevel)level) > period)
+                                    period = ruling.LongestTermOf((Ameto.Core.LogLevel)level);
                     }
                     if (now.UtcTicks - newest <= period.Ticks) continue;
 

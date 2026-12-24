@@ -237,7 +237,7 @@ public sealed class MergeAbortTests : IAsyncLifetime
 
         bool Record(Type sm)
         {
-            if (Volatile.Read(ref armed) == 1 && sm.Name.Contains("<MergeOneBatchAsync>", StringComparison.Ordinal))
+            if (Volatile.Read(ref armed) == 1 && sm.Name.Contains("<MergeSourcesAsync>", StringComparison.Ordinal))
                 suspended = sm.Name;
             return false;
         }

@@ -821,14 +821,28 @@ public sealed partial class StorageEngine
 
     /// <summary>
     /// The body of <see cref="MergeSmallSegmentsOnceAsync"/>: true when a batch was merged; the caller holds the merge gate.
-    ///
-    /// <para>Its waits are the two polls (round 7): the manifest is written and the merge streamed in this frame, and
-    /// each poll's catch gives back what the frame holds there. Built with the owner builder, whose registrations on a
-    /// task are made again when they run out of memory.</para>
+    /// The planner picks the batch (<see cref="TryOpenMergeBatch"/>) and the merge is <see cref="MergeSourcesAsync"/>'s.
     /// </summary>
-    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder<>))]
-    private async Task<bool> MergeOneBatchAsync(CancellationToken ct)
+    private Task<bool> MergeOneBatchAsync(CancellationToken ct) =>
+        TryOpenMergeBatch(ct, out var consumed, out var readers)
+            ? MergeSourcesAsync(consumed, readers, drop: null, result: null, ct)
+            : NothingMerged;
+
+    private static readonly Task<bool> NothingMerged = Task.FromResult(false);
+
+    /// <summary>
+    /// The planner's half of a merge pass: picks a batch and opens its sources. It awaits nothing, so
+    /// it runs in its caller's frame. False when there is nothing to merge; true hands the readers on,
+    /// and whoever takes them closes them.
+    /// </summary>
+    private bool TryOpenMergeBatch(
+        CancellationToken ct,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out List<SegmentInfo>? consumed,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out List<SegmentReader>? readers)
     {
+        consumed = null;
+        readers  = null;
+
         // Never produce index-less segments: the builder is wired by a hosted
         // service shortly after startup — if it isn't there yet, just wait.
         if (IndexSinkFactory is null && !_allowIndexlessMerge) return false;
@@ -858,8 +872,6 @@ public sealed partial class StorageEngine
             if (!_segments.ContainsKey(stale))
                 _mergeUnfitWarned.Remove(stale);
 
-        List<SegmentInfo>?   consumed = null;
-        List<SegmentReader>? readers  = null;
         for (int attempt = 0; attempt < MergeWindowAttempts && consumed is null; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -949,8 +961,38 @@ public sealed partial class StorageEngine
             consumed = usable;
             readers  = opened;
         }
-        if (consumed is null || readers is null) return false;
+        return consumed is not null && readers is not null;
+    }
 
+    /// <summary>What a merge that leaves rows out ended as, beside the true or false of <see cref="MergeSourcesAsync"/>.</summary>
+    internal sealed class MergeResult
+    {
+        /// <summary>The file it published in its sources' place.</summary>
+        public SegmentInfo? Output;
+        /// <summary>It left every row out: nothing was published, and its sources are as they were.</summary>
+        public bool NothingLeft;
+        /// <summary>It left no row out: nothing was published, and its sources are as they were.</summary>
+        public bool NothingDropped;
+        /// <summary>It stopped at a source that is damaged: nothing was published, and its sources are as they were.</summary>
+        public bool SourcesDamaged;
+    }
+
+    /// <summary>
+    /// Merges <paramref name="consumed"/>, whose opened <paramref name="readers"/> it takes and closes, into one new
+    /// file and puts it in their place: true when it did. The caller holds the merge gate.
+    ///
+    /// <para>With a <paramref name="drop"/> the output is its sources less the rows that names — one source then: a
+    /// file written again without some of its events. The steps are the same, so a stop at any of them leaves what a
+    /// merge leaves: the sources as they were, or the output in their place.</para>
+    ///
+    /// <para>Its waits are the two polls (round 7): the manifest is written and the merge streamed in this frame, and
+    /// each poll's catch gives back what the frame holds there. Built with the owner builder, whose registrations on a
+    /// task are made again when they run out of memory.</para>
+    /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder<>))]
+    private async Task<bool> MergeSourcesAsync(
+        List<SegmentInfo> consumed, List<SegmentReader> readers, MergeRowDrop? drop, MergeResult? result, CancellationToken ct)
+    {
         // Reserve a segment id from the same allocator the flush path uses. Safe now only
         // because the live WAL holds a RESERVED block (see _walSegId): the allocator is
         // already past it, so a merged file can never be handed the id a WAL is named from.
@@ -1031,7 +1073,7 @@ public sealed partial class StorageEngine
         // ceiling actually enforced. _flushSlots is deliberately NOT taken — that gate is
         // the ingest back-pressure signal, and parking compaction behind it would let
         // sustained ingest starve the sweep that keeps the segment count down.
-        SegmentInfo info;
+        SegmentInfo? written;
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -1049,7 +1091,7 @@ public sealed partial class StorageEngine
         try
         {
             _beforeMergeStream?.Invoke();
-            info = MergeToCold(readers, segId, segPath, expectEvents, ct);
+            written = MergeToCold(readers, segId, segPath, expectEvents, drop, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1085,6 +1127,7 @@ public sealed partial class StorageEngine
             if (IsSourceCorruption(ex))
             {
                 foreach (var s in consumed) _mergeSkip.Add(SegmentKey.Of(s));
+                if (result is not null) result.SourcesDamaged = true;
                 _logger.LogWarning(ex,
                     "Merge: {Count} source(s) unreadable while streaming — sources left intact, batch skip-listed until restart",
                     consumed.Count);
@@ -1105,6 +1148,20 @@ public sealed partial class StorageEngine
             return false;
         }
         ReleaseHeavyPermit();
+
+        if (written is not { } info)
+        {
+            // Every row was left out, or none: nothing was moved into place, the sources are as they
+            // were, and the manifest names an output that will not come.
+            try { File.Delete(manifestPath); } catch { /* recovery drops it: its output is not there */ }
+            if (result is not null)
+            {
+                result.NothingDropped = drop is { Dropped: 0 };
+                result.NothingLeft    = !result.NothingDropped;
+            }
+            return false;
+        }
+        if (result is not null) result.Output = info;
 
         var outputKey  = SegmentKey.Of(info);
         var sourceKeys = new SegmentKey[consumed.Count];
@@ -1152,9 +1209,10 @@ public sealed partial class StorageEngine
                 notGone);
         }
 
-        _logger.LogInformation(
-            "Merged {Sources} small segments ({Events} events) into {File} ({Mb:F1} MB)",
-            consumed.Count, info.EventCount, Path.GetFileName(segPath), info.CompressedBytes / 1048576.0);
+        if (drop is null)   // a rewrite is said by who asked for it
+            _logger.LogInformation(
+                "Merged {Sources} small segments ({Events} events) into {File} ({Mb:F1} MB)",
+                consumed.Count, info.EventCount, Path.GetFileName(segPath), info.CompressedBytes / 1048576.0);
         return true;
     }
 
@@ -1399,7 +1457,17 @@ public sealed partial class StorageEngine
     /// well when this one does nothing at all.
     /// </remarks>
     internal SegmentInfo MergeToCold(
-        List<SegmentReader> readers, SegmentId segId, string segPath, long expectEvents, CancellationToken ct)
+        List<SegmentReader> readers, SegmentId segId, string segPath, long expectEvents, CancellationToken ct) =>
+        MergeToCold(readers, segId, segPath, expectEvents, drop: null, ct)!;
+
+    /// <summary>
+    /// <see cref="MergeToCold(List{SegmentReader}, SegmentId, string, long, CancellationToken)"/>, less the rows
+    /// <paramref name="drop"/> names. What it wrote and what it left out must add up to what its sources hold, or
+    /// nothing is published. Null — and nothing at <paramref name="segPath"/> — when it left every row out, or none:
+    /// there is no file to put in the sources' place, or none that differs from them.
+    /// </summary>
+    internal SegmentInfo? MergeToCold(
+        List<SegmentReader> readers, SegmentId segId, string segPath, long expectEvents, MergeRowDrop? drop, CancellationToken ct)
     {
         // The .tmp suffix is load-bearing: the catalog scan deletes leftover *.seg.tmp at
         // startup, so a crash any time before the Move leaves nothing to recover from.
@@ -1431,7 +1499,8 @@ public sealed partial class StorageEngine
             using (var writer = new SegmentWriter(tmpPath, _groupPayloadBudgetBytes, SegmentCompression.High)
                                 { WritesCountsSummary = _segmentsCarryCounts })
             {
-                writer.WriteEvents(source, IndexSinkFactory, ct);
+                ISegmentEventSource rows = drop is null ? source : new RowsLeftSource(source, drop);
+                writer.WriteEvents(rows, IndexSinkFactory, ct);
                 info = writer.Finalise(_options.NodeId, segId);
             }
             // Close the readers BEFORE the caller starts deleting sources: on Windows a
@@ -1446,9 +1515,16 @@ public sealed partial class StorageEngine
             // duplicated rows. Throwing here leaves the file at .seg.tmp — invisible to the
             // catalog, deleted by the startup sweep — and the caller drops the manifest, so
             // the pre-merge state is restored exactly.
-            if (info.EventCount != expectEvents)
-                throw new InvalidDataException(
-                    $"merge wrote {info.EventCount} events but its sources hold {expectEvents}");
+            long leftOut = drop?.Dropped ?? 0;
+            if (info.EventCount + leftOut != expectEvents)
+                throw new InvalidDataException(drop is null
+                    ? $"merge wrote {info.EventCount} events but its sources hold {expectEvents}"
+                    : $"rewrite wrote {info.EventCount} events and left out {leftOut} but its source holds {expectEvents}");
+            if (drop is not null && (info.EventCount == 0 || leftOut == 0))
+            {
+                File.Delete(tmpPath);
+                return null;
+            }
 
             ct.ThrowIfCancellationRequested();
             File.Move(tmpPath, segPath, overwrite: false);

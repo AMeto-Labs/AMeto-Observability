@@ -570,6 +570,50 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
     }
 
     /// <summary>
+    /// With terms of services' own, a set-aside file — which cannot say whose events it holds — is
+    /// kept for the longest term anything of its level has: the level's, or a service's that is
+    /// longer. A shorter term of a service does not shorten it.
+    /// </summary>
+    [Fact]
+    public async Task A_set_aside_file_is_kept_for_the_longest_term_a_service_has_at_its_level()
+    {
+        var segs = await WriteSegmentsAsync(4);
+        var now  = DateTimeOffset.UtcNow;
+        (Ameto.Core.LogLevel Level, double DaysOld, bool Goes)[] cases =
+        [
+            (Ameto.Core.LogLevel.Information,  91, false),   // a service keeps Information for a year
+            (Ameto.Core.LogLevel.Information, 366, true),
+            (Ameto.Core.LogLevel.Debug,         2, false),   // a service's one day of Debug is not the file's: the level's three
+            (Ameto.Core.LogLevel.Debug,         4, true),
+        ];
+        for (int i = 0; i < segs.Length; i++)
+        {
+            WriteUInt16At(segs[i], 4, 7);
+            WriteInt64At(segs[i], 26, now.AddDays(-cases[i].DaysOld).UtcTicks);
+            WriteByteAt(segs[i], 38, (byte)cases[i].Level);
+        }
+        // And one with no header to read, by its last write: inside the year, past the policy's longest.
+        string headless = Path.Combine(SegDir, "9-77.seg.old"), longAgo = Path.Combine(SegDir, "9-78.seg.old");
+        File.WriteAllBytes(headless, new byte[64]);
+        File.WriteAllBytes(longAgo, new byte[64]);
+        File.SetLastWriteTimeUtc(headless, DateTime.UtcNow.AddDays(-91));
+        File.SetLastWriteTimeUtc(longAgo,  DateTime.UtcNow.AddDays(-366));
+
+        var terms = new ServiceTermsStore(new ServerOptions { DataDirectory = _dir }, NullLogger<ServiceTermsStore>.Instance);
+        terms.Set([new ServiceTermsRow("payments-api", InformationDays: 365), new ServiceTermsRow("gateway", DebugDays: 1)]);
+        await using var engine = await StartAsync(new Entries(), e => e.ServiceTermsStore = terms);
+
+        var result = await engine.EnforceRetentionAsync();
+
+        for (int i = 0; i < segs.Length; i++)
+            Assert.True(File.Exists(segs[i] + ".old") != cases[i].Goes,
+                        $"{cases[i].Level}, {cases[i].DaysOld} days old: {(cases[i].Goes ? "still on disk" : "removed before its time")}");
+        Assert.True(File.Exists(headless));
+        Assert.False(File.Exists(longAgo));
+        Assert.Equal(3, result.DeletedSegments);
+    }
+
+    /// <summary>
     /// A <c>.seg.old</c> whose header says nothing — not a segment's, too short for one, or naming a
     /// level there is none of — goes by the file's last write and the LONGEST period of the policy:
     /// late rather than early.

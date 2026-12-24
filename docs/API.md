@@ -683,6 +683,75 @@ Force-runs retention enforcement immediately.
 
 **Response `200 OK`:** enforcement result summary.
 
+### `GET /api/retention/services`
+
+Returns the retention terms of services: the services that keep their log events for their own number of days, and what each has stored.
+
+**Auth:** JWT Bearer.
+
+**Response `200 OK`:**
+```json
+{
+  "unreadable": false,
+  "services": [
+    {
+      "service": "payments-api",
+      "verboseDays": null,
+      "debugDays": null,
+      "informationDays": 365,
+      "warningDays": 365,
+      "errorDays": 365,
+      "fatalDays": 365,
+      "storedEvents": 48213377,
+      "oldestEvent": "2026-09-14T08:15:00+00:00"
+    }
+  ]
+}
+```
+
+- A cell that is `null` uses the level's term from `GET /api/retention`.
+- `storedEvents` counts the service's events in segment files; what is still in memory is not counted, and a file that cannot be read at the moment is left out. `oldestEvent` is the start of the quarter-hour the oldest of them lies in, `null` with none.
+- `unreadable` is `true` when the table in the database could not be read. Until it is saved again no log event is removed for its term — the levels' own terms included — because a service that keeps its events for longer can no longer be told from the rest. The server log says so at startup. The server reads the table again by itself, at most twice a minute, and takes it as soon as it reads.
+
+### `PUT /api/retention/services`
+
+Replaces the whole table of services' terms.
+
+**Auth:** JWT Bearer, role `admin` — a shorter term deletes stored events irreversibly.
+
+**Body:** every listed service, in the order to show them; a cell left out or `null` is empty.
+```json
+{
+  "services": [
+    { "service": "payments-api", "informationDays": 365, "warningDays": 365, "errorDays": 365, "fatalDays": 365 },
+    { "service": "gateway", "verboseDays": 1, "debugDays": 1, "informationDays": 7, "warningDays": 30 }
+  ]
+}
+```
+
+A term is a whole number of days from 1 to 36 500. A service is named exactly as its events name it (case matters), by a name of 1 to 1 024 bytes; at most 1 000 services, each once.
+
+How a term is kept:
+
+- An event of a listed service whose cell is set is kept for that many days, counted in quarter-hours. Every other event is kept as before: its file goes when the file's newest event has passed the level's term.
+- A **shorter** term also removes events that are already stored. They go at an hourly pass once they are a day past the term, and the pass then removes everything in that file that is past its term; a file all of whose events are past their terms goes at once.
+- A **longer** term keeps what is still stored; it cannot bring back what was removed.
+- Removing events from a file means writing the file again without them, between merges. A file too large to be written again within the server's merge memory keeps its events until all of it is past its term; the server log names it.
+- Events past their service's term can still appear in search until the pass that removes them has run — up to a day and an hour past the term.
+
+**Response `200 OK`:** the saved table, as `GET /api/retention/services` answers it.
+
+**Response `400 Bad Request`:** a table that cannot be saved; nothing of the request is kept. The body names the cell by its path:
+```json
+{ "error": "informationDays of 'gateway' must be between 1 and 36500 days, or empty", "field": "services[1].informationDays" }
+```
+
+A field the table does not have — a misspelt `warningDay` — is refused with `400` as well: read as an empty cell it would put the level's term in the place of the one meant.
+
+**Response `409 Conflict`:** the table could not be read when it was last shown (`unreadable: true`, no services) and can be read now. Nothing is saved — the save was made without the terms that are there — and the table that was read is in force. Read it with `GET` and make the change again.
+
+A cell the database already holds outside the bounds is read as the longest term, 36 500 days, with a warning in the server log: a term taken as shorter than it was would remove events for good.
+
 ### `GET /api/storage-limit`
 
 Returns the storage limit of logs, what the log files and the disk take now, and what the limit has done.

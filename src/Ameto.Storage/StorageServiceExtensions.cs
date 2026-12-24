@@ -7,7 +7,9 @@ namespace Ameto.Storage;
 
 /// <summary>
 /// Background service that periodically enforces the retention policy.
-/// Runs every hour; deletes cold-tier segments whose max timestamp is past their TTL.
+/// Runs every hour: deletes cold-tier segments whose events are all past their term, prunes the
+/// metric and trace files, and then writes again the log files that hold events past a service's
+/// own term beside events that stay (<see cref="StorageEngine.EnforceServiceTermsAsync(CancellationToken)"/>).
 /// </summary>
 public sealed class RetentionBackgroundService : BackgroundService
 {
@@ -15,7 +17,8 @@ public sealed class RetentionBackgroundService : BackgroundService
     private readonly RetentionStore                       _retentionStore;
     private readonly IEnumerable<IRetentionTarget>        _targets;
     private readonly ILogger<RetentionBackgroundService>  _logger;
-    private static readonly TimeSpan                      _interval = TimeSpan.FromHours(1);
+    private readonly TimeSpan                             _firstRunAfter = TimeSpan.FromMinutes(1);
+    private readonly TimeSpan                             _interval      = TimeSpan.FromHours(1);
 
     public RetentionBackgroundService(
         StorageEngine storage,
@@ -29,34 +32,80 @@ public sealed class RetentionBackgroundService : BackgroundService
         _logger         = logger;
     }
 
+    /// <summary>For tests: the same service on a clock of their own.</summary>
+    internal RetentionBackgroundService(
+        StorageEngine storage,
+        RetentionStore retentionStore,
+        IEnumerable<IRetentionTarget> targets,
+        ILogger<RetentionBackgroundService> logger,
+        TimeSpan firstRunAfter,
+        TimeSpan interval)
+        : this(storage, retentionStore, targets, logger)
+    {
+        _firstRunAfter = firstRunAfter;
+        _interval      = interval;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Initial run shortly after startup
-        await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
+        await Task.Delay(_firstRunAfter, stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            // Each step by itself: one that fails, every hour, does not take the steps after it
+            // with it. A stop ends them all.
             try
             {
-                var result = await _storage.EnforceRetentionAsync(stoppingToken);
-                if (result.DeletedSegments > 0)
-                    _logger.LogInformation(
-                        "Retention run: deleted {Count} segments, freed {Bytes:N0} bytes",
-                        result.DeletedSegments, result.FreedBytes);
+                try
+                {
+                    var result = await _storage.EnforceRetentionAsync(stoppingToken);
+                    if (result.DeletedSegments > 0)
+                        _logger.LogInformation(
+                            "Retention run: deleted {Count} segments, freed {Bytes:N0} bytes",
+                            result.DeletedSegments, result.FreedBytes);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex, "Retention enforcement failed");
+                }
 
                 var dto = _retentionStore.Get();
                 foreach (var target in _targets)
                 {
-                    var days = target.RetentionKey switch
+                    try
                     {
-                        "metrics" => dto.MetricsDays,
-                        "traces"  => dto.TracesDays,
-                        _         => 30,
-                    };
-                    var pruned = await target.PruneAsync(RetentionMath.TtlOf(days), stoppingToken);
-                    if (pruned > 0)
+                        var days = target.RetentionKey switch
+                        {
+                            "metrics" => dto.MetricsDays,
+                            "traces"  => dto.TracesDays,
+                            _         => 30,
+                        };
+                        var pruned = await target.PruneAsync(RetentionMath.TtlOf(days), stoppingToken);
+                        if (pruned > 0)
+                            _logger.LogInformation(
+                                "Retention run: pruned {Count} {Key} file(s)", pruned, target.RetentionKey);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogError(ex, "Retention enforcement of {Key} failed", target.RetentionKey);
+                    }
+                }
+
+                // The rows of services with a term of their own, last: a file written again may
+                // wait minutes for a merge to end, and nothing above should wait with it.
+                try
+                {
+                    var rows = await _storage.EnforceServiceTermsAsync(stoppingToken);
+                    if (rows.RewrittenFiles > 0 || rows.PutOff > 0)
                         _logger.LogInformation(
-                            "Retention run: pruned {Count} {Key} file(s)", pruned, target.RetentionKey);
+                            "Retention run: {Events} event(s) past their service's term removed from {Files} file(s), {Bytes:N0} bytes " +
+                            "freed; {PutOff} file(s) left for the next run",
+                            rows.RemovedEvents, rows.RewrittenFiles, rows.FreedBytes, rows.PutOff);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex, "Retention enforcement of the terms of services failed");
                 }
             }
             catch (OperationCanceledException) { break; }
@@ -252,6 +301,7 @@ public static class StorageServiceExtensions
     {
         services.AddSingleton<RetentionStore>();
         services.AddSingleton<StorageLimitStore>();
+        services.AddSingleton<ServiceTermsStore>();
         // The server's engine: its despill waits (bounded) for the indexing layer to wire the index
         // sink, which happens only once the hosted services start — see StorageEngine._indexSinkWait.
         services.AddSingleton(static sp => new StorageEngine(
@@ -259,7 +309,10 @@ public static class StorageServiceExtensions
             sp.GetRequiredService<RetentionStore>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<StorageEngine>>(),
             MemoryBudgets.Current(),
-            indexSinkWait: ServerIndexSinkWait));
+            indexSinkWait: ServerIndexSinkWait)
+        {
+            ServiceTermsStore = sp.GetRequiredService<ServiceTermsStore>(),
+        });
         services.AddSingleton<ISegmentProvider>(sp => sp.GetRequiredService<StorageEngine>());
         services.AddSingleton<ISegmentManager>(sp => sp.GetRequiredService<StorageEngine>());
         // Expose the engine's shared intern pool so Ingestion can inject it directly
