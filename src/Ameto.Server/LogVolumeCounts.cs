@@ -35,11 +35,35 @@ internal sealed class EventCountsResponse
     public CountSeriesDto[] Levels   { get; init; } = [];
 }
 
-/// <summary>Reflection-free serialization metadata for the counts endpoint.</summary>
+/// <summary>
+/// One frame of <c>GET /api/events/counts/stream</c>: the counts as far as they are known. Every
+/// frame is the whole answer so far, so a reader keeps the last one and nothing else.
+/// </summary>
+internal sealed class EventCountsFrame
+{
+    public int    BucketSeconds { get; init; }
+    /// <summary>Bucket start timestamps (unix milliseconds).</summary>
+    public long[] Buckets       { get; init; } = [];
+    /// <summary>
+    /// The start (unix milliseconds) of the oldest bucket that is counted: every bucket from it to
+    /// the end of the axis is whole, every bucket before it is not counted yet — or, on a frame
+    /// that carries <see cref="Partial"/>, will not be. The end of the axis when nothing is.
+    /// </summary>
+    public long   CountedFrom   { get; init; }
+    /// <summary>The events counted so far.</summary>
+    public long   Total         { get; init; }
+    /// <summary>The levels that have an event so far, each with a point for every bucket.</summary>
+    public CountSeriesDto[] Levels { get; init; } = [];
+    /// <summary>Why the count stopped before the start of the window; the frame is then the last one.</summary>
+    public string? Partial      { get; init; }
+}
+
+/// <summary>Reflection-free serialization metadata for the counts endpoints.</summary>
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy   = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(EventCountsResponse))]
+[JsonSerializable(typeof(EventCountsFrame))]
 internal partial class EventCountsJsonContext : JsonSerializerContext;
 
 // ── Short-TTL response cache ────────────────────────────────────────────────────
