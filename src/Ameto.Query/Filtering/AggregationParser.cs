@@ -176,12 +176,15 @@ public static class AggregationParser
         return read ?? tokens;
     }
 
+    /// <summary>Where the refusals below send the reader. A caller with another door to the same answers puts its own in this place.</summary>
+    internal const string AskConsole = "The Query page answers it (GET /api/query).";
+
     private const string ConsoleAggregation =
         "This aggregation takes more than numbers from plain properties (first, last, list, a condition or a document " +
-        "inside an aggregate, 'order by'). Ask GET /api/query for it.";
+        "inside an aggregate, a subquery, 'order by'). " + AskConsole;
 
     private const string TableOfFields =
-        "This query answers with a table of fields, not with events. Ask GET /api/query for it.";
+        "This query answers with a table of fields, not with events. " + AskConsole;
 
     /// <summary>
     /// Parses text the caller has already decided should be an aggregation — the aggregation
@@ -406,8 +409,19 @@ public static class AggregationParser
             // query, so only a statement run through StatementExecutor may have one.
             string placed = InPlace(text, start);
             if (subqueries) CompiledFilter.OfTree(placed, FilterParser.ParseWithSubqueries(placed));
-            else            CompiledFilter.Compile(placed);
+            else
+            {
+                // The filter's own refusal says who cannot answer a subquery; here it is known who can.
+                try { CompiledFilter.Compile(placed); }
+                catch (FormatException) when (HasSubquery(placed)) { throw new FormatException(ConsoleAggregation); }
+            }
             return text;
+        }
+
+        private static bool HasSubquery(string text)
+        {
+            try { return FilterScan.HasSubquery(text); }
+            catch (FormatException) { return false; }
         }
 
         private static bool IsFilter(string text)

@@ -200,7 +200,7 @@ export function toolEntries(tools: readonly McpBuiltInTool[]): ToolEntry[] {
   return SIGNALS.flatMap(s => out.filter(e => e.signal === s.id));
 }
 
-/** `logs_search, logs_aggregate, traces_search`: the tools a profile's Free-form filters switch withdraws. */
+/** `logs_search, logs_aggregate, logs_query, traces_search`: the tools a profile's Free-form filters switch withdraws. */
 export function freeFilterTools(tools: readonly McpBuiltInTool[]): string[] {
   return toolEntries(tools).filter(e => e.takesFreeFilter).map(e => e.name);
 }

@@ -267,8 +267,6 @@ public sealed class McpFilterGuardTests
                      "toJson(Customer) > '{\"Iin\":\"9001'",
                      "keys(Customer) = '[\"Iin\"]'",
                      "values(Customer) = 'x'",
-                     "fromJson(Body).Iin > '9001'",
-                     "has(fromJson(Body).Iin)",
                  ])
         {
             var prepared = FilterGuard.Prepare(filter, policy, vault);
@@ -1365,6 +1363,8 @@ public sealed class McpFilterGuardTests
         typeof(AndNode), typeof(OrNode), typeof(NotNode), typeof(CompareNode), typeof(InNode), typeof(HasNode), typeof(IsDefinedNode),
         typeof(LevelNode), typeof(LikeNode), typeof(StartsWithNode), typeof(ContainsNode), typeof(EndsWithNode), typeof(RegexMatchNode),
         typeof(LengthCompareNode), typeof(FreeTextNode),
+        typeof(FromJsonPathCompareNode), typeof(FromJsonPathInNode), typeof(FromJsonPathHasNode), typeof(FromJsonPathLikeNode),
+        typeof(FromJsonPathStringPredicateNode), typeof(FromXmlCompareNode),
     ];
 
     /// <summary>

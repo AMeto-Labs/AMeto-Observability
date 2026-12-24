@@ -7,7 +7,7 @@ what happened around it; find traces with TraceQL and read one as a tree of span
 
 Three things make it different from handing an assistant a read API key:
 
-- **The assistant gets tools, not the REST API.** Five read-only log tools, four
+- **The assistant gets tools, not the REST API.** Six read-only log tools, four
   [trace tools](#trace-tools), and the tools you publish yourself: a saved query with parameters,
   which the assistant calls by name. Answers are written for a model: grouped by message template,
   cut to a size budget, with a cursor to continue.
@@ -100,11 +100,11 @@ A profile is a key and what that key may do.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| Tools | the five log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools) are each profile's own choice: a new profile is not given them. |
+| Tools | the six log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools) are each profile's own choice: a new profile is not given them. |
 | Tools mode | built-in and published | `publishedOnly` offers no built-in tool: the profile can call the [published tools](#published-tools) it was granted and nothing else. |
 | Services | all | The services whose events and spans the profile sees. Events and spans of other services are neither returned nor counted. |
 | Masking | Standard | `standard` or `strict` — see [Hidden values](#hidden-values). One mode for every signal. |
-| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate` and `traces_search`, the tools that take a filter the assistant writes. |
+| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate`, `logs_query` and `traces_search`, the tools that take a filter the assistant writes. |
 | Rows per call | 200 | The most rows one answer returns: events, or the traces of a trace search. |
 | Time window | 24 h | The widest window one call may ask for. A wider one is narrowed to its most recent part, and the answer says so. |
 | Calls per minute | 30 | Counted per calendar minute; every call counts, one that is refused included. A call past it is refused with the seconds left. |
@@ -129,6 +129,7 @@ the server's instructions to a profile with log tools alone say nothing about tr
 | `logs_overview` | The shape of a window: events by level and by service, the most frequent message templates, the exception types. |
 | `logs_search` | Events matching a filter, grouped by message template. |
 | `logs_aggregate` | A table: `select count(*) where @l = 'Error' group by @service`. |
+| `logs_query` | A table of fields of events, or of values picked from each group of events — out of a JSON or an XML body too, and by a subquery. See [Queries](#queries). |
 | `logs_context` | One event in full, the events of its service just before and after it, and the events of its trace. |
 | `logs_fields` | The properties found in recent events: how often, which type, sample values, whether hidden — `= only` for a field hidden in every service the profile reads, `= only, no token` for one that some of them show as stored (see [Tokens](#tokens)). Ends with a filter-syntax reference. |
 
@@ -149,12 +150,54 @@ differences. Both are there for the hidden values (see
   `ci_contains(Note, 'refund')`.
 - **A filter is built from a short list**: `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `like`,
   `has()`, `isDefined()`, `startsWith()`, `contains()`, `endsWith()` and their `ci_` forms,
-  `length()`, `regexMatch()`, joined with `and`, `or`, `not` and parentheses. The other functions
-  of the language (`toJson()`, `elementAt()`, `substring()`, …) are refused by name: several of
-  them read a value by a road a field rule does not name.
+  `length()`, `regexMatch()`, and a value inside a document — `fromJson(Body).order.id = 5`,
+  `fromXml(Body, '/Reply/Code') = 'E42'` — joined with `and`, `or`, `not` and parentheses. The other
+  functions of the language (`toJson()`, `elementAt()`, `substring()`, …) are refused by name:
+  several of them read a value by a road a field rule does not name.
 
 A filter or a query is at most 4 000 characters, with parentheses nested at most 32 deep, and
 holds at most 24 plain words in all, however they are grouped.
+
+### Queries
+
+`logs_query` runs a query of the [language of the Query page](FILTER_EXPRESSIONS.md) and answers with
+its table. A query lists fields of events, or picks values from groups of them:
+
+```sql
+select @tr,
+       first(Body where has(Url))               as request,
+       first(fromXml(Body, '/Reply/ErrorCode')) as code,
+       max(Elapsed) as ms, count(*)
+from events
+where @tr in (select @tr where ['1'].ServiceId = 9)
+group by @tr
+limit 20
+```
+
+```
+2026-12-09 08:14:31 … 2026-12-09 09:14:31 UTC · 6 events read · 2 groups
+
+@tr                               request                                                 code  ms  count
+4bf92f3577b34da6a3ce929d0e0e4736  {"order":{"id":501,"CardNumber":"h:8022f3a7a876"}}      E1    21  3
+7a9c31f0d2e84b6c9f15a0b3c4d5e6f7  {"order":{"id":500,"CardNumber":"h:c4496e1be0e8"}}      E0    20  3
+```
+
+- **What it takes** is what `GET /api/query` takes, but for `select *`: the fields are named, and
+  `logs_search` shows whole events. Every condition in it — the `where`, one inside an aggregate, one
+  of a subquery — is held to what a filter here is, and all of them together to 24 plain words.
+- **A subquery reads the profile's services alone**, as the query around it does: a trace is not found
+  by an event the profile does not see.
+- **A row that shows an event counts as one**: rows of events, and groups with `first`, `last` or
+  `list`, are at most the profile's rows per call. A table of counts and measurements is at most 200
+  rows, as `logs_aggregate`'s is.
+- **A grid while every value is short** — 80 characters —, else each row on its own with a value to a
+  line, a long one cut. The answer keeps to the budget, and says how many of its rows are below. There
+  is no cursor: a query is narrowed, or its `limit` lowered.
+- **An XPath is a plain way down**, with `//` once at most — `/Reply/Code`, `//Code`, `/Reply/*/Code[2]/@id`,
+  `//*[local-name()='Code']` — with `text()` at its end if need be. A condition on a value, `..`,
+  `|` and the functions of XPath are refused: each of them asks about a value the path does not name.
+  Where a value is compared, put in order or grouped by, the path has to lead to one text of its own:
+  an element with others inside it has all of theirs together for its text, hidden ones too.
 
 ### What an answer looks like
 
@@ -678,6 +721,29 @@ A rule names a property and what happens to its value.
   read is nothing to that profile: not in what it is shown, and not in what it may ask.
 - When several rules match, the most protective wins: remove, then hash, then keepLast4, then keep.
 
+**A document inside a value is looked into.** A property that holds JSON or XML as text — a request's
+body, a reply — goes out with what the rules hide in it hidden in its place, in every answer:
+`{"order":{"id":5,"Pin":"h:91c0e2aa5d17"}}`. A place in a document has a path as a property of an
+object has: the property, then the names down to the value, an attribute of an XML element by its own
+name and a prefix left out — `Body.order.Pin`, `Body.Reply.Holder.Pin`. So a rule on `Pin` hides it at
+any depth of any document, a rule on `Body.order` hides all under it, and a rule on `Body` hides the
+document whole, as it did. White space between names and tags is not kept in such a document, nor are its
+comments. `keepLast4` and `keep` do in a document what they do elsewhere: a text a
+`keep` names goes out as stored, a document in it too, while in an object or an element it names the
+rules still hide what they are about. A document inside a document is looked into as well, and Strict
+mode hides every value that no rule keeps.
+
+A text that begins as a document — with `{`, `[`, `<` or a quote — and does not read as one is sent up to the
+first name in it, with a value after it, that a rule hides, and ends there with `…(cut)`: one cut short by
+the service that logged it, one written with a mistake, an object as a program prints it
+(`{ Id = 5, Pin = 1234 }`), a line that starts with `[Auth]`. A text that begins otherwise is a text, which
+the detectors look through and the rules do not: a body with a word in front of it, or one in another
+format (a form's `a=1&b=2`, YAML). Hide the property that holds such bodies.
+
+What is nested more than 24 objects or lists deep in a JSON document is shown as `(hidden)` when there are
+rules that hide, and so is the rest of a document with so many names, or such long ones, that comparing
+them with the rules would keep the answer busy; both are counted as `tooDeep`.
+
 **A span attribute is a property to a rule.** Its key is its path, dots and all, as for an OTLP
 attribute of a log event: `http.request.header.authorization`, `user.id`. A key that begins with
 `@` is judged as `@@…`, so that no attribute is ever taken for the span's name.
@@ -873,13 +939,21 @@ A filter is a question, and `CardNumber like '4400%'` tells, by whether anything
 a card number starts with 4400. So a hidden field may be tested with `=`, `!=`, `in` and `has()`
 only — against a token, or against a value the person already has. Anything else (`like`,
 `contains`, `startsWith`, `<`, `length()`, `regexMatch()`, a comparison with another field) is
-refused, and so is an aggregate other than a count: `min(CardNumber)` is a card number.
+refused, and so is an aggregate other than a count: `min(CardNumber)` is a card number. So is an
+`order by` on it in a query, and a subquery that compares it with a field hidden in another way: which
+rows come back would say what the hidden value is. The rows of a table grouped by it that are equal in
+what the table is ordered by come in the order their events were met, not in that of the values.
 
 A field is hidden by every road to it: under a rule on its parent or on the first part of its
 name, under a name that is empty, in any service the profile reads, through a list position
 however it is spelled. And nothing
 reads a hidden value through its parent — the functions that could (`toJson()`, `elementAt()`,
-`keys()`, `values()`, `fromJson()`) are not among those a filter here is built from.
+`keys()`, `values()`) are not among those a filter here is built from.
+
+**A place inside a document** is a field like any other, by its path: with a rule on `Pin`,
+`fromJson(Body).order.Pin` and `fromXml(Body, '//Pin')` take `=`, `!=`, `in` and `has()`, and a value
+the person already has. A token does not stand there: the document is a text, and a search for the
+value would find it in the open wherever the rules do not reach.
 
 **A TraceQL filter** is held to the same: a hidden attribute takes `=` and `!=` — and `= nil` /
 `!= nil`, which ask only whether it is there — and so does `name` when a rule on `@name` for
@@ -930,10 +1004,17 @@ asked only about the spans the profile sees.
 - **Detectors do not restrict questions**, only answers — see [Detectors](#detectors). In
   Standard mode a field no rule names can be ordered and pattern-matched, and a value a detector
   hides in the answer can be learnt that way, a comparison at a time.
+- **A property that holds a document is searched and put in order as the text it is.** With a rule on
+  `Pin` alone, `Body like '%"Pin":"4%'` is a question about `Body`, which no rule hides, and tells of
+  the value in it; so do `order by Body` and `min(Body)`, and an object read whole
+  (`fromJson(Body).order`). A rule on `Body` closes this road, and hides the bodies whole; Strict mode
+  closes it too.
 - **Equality can be guessed at.** `CardNumber = '4111…'` with a guessed value answers yes or no,
   and `in` asks about several values at once. A field with few possible values — a status, a
   small number, a yes or no — is found out this way whatever hides it. The calls-per-minute limit
   and the record of every call are what stand against it.
+- **A query stopped by its memory limit tells of sizes.** How many events it read before that depends on
+  the length of the values it gathered, hidden ones too.
 - **The text of events is searched as it is — in Strict mode too.** Plain words, `like`,
   `contains` and `regexMatch` work on the message template and on an exception's message and
   stack trace: they are what an investigation reads, and no rule and no mode hides them. A value
@@ -1035,6 +1116,15 @@ assistant typed, and may contain a value typed in full.
 write the record of a call that was never made. Nothing is dropped; the name says how it came.
 
 ## Upgrading and rolling back
+
+**Upgrading to the build with `logs_query`** offers it to no profile there is: a profile keeps its list
+of tools, and an admin switches the tool on in it. A new profile starts with it, unless its free-form
+filters are off. A published tool saved under that name keeps it, as below. Two things change for the
+profiles there are, both towards hiding more: the rules look into JSON and XML a property holds as text
+([Field rules](#field-rules)), so a body goes out with tokens where it went out as stored — a `keep` on
+the property that holds the bodies, `Body`, sends them whole —; and the rows of `logs_aggregate` grouped by a
+property no longer come in the order of its values where their counts are equal: the order of two tokens
+told the order of the values behind them.
 
 **Upgrading to the build with trace tools** changes nothing a profile can do by itself. A profile
 keeps its list of tools — the log tools — and is offered a trace tool only when an admin switches

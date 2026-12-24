@@ -149,6 +149,74 @@ public sealed class GroupQueryTests
         Assert.Equal(3, result.GroupsFound);
     }
 
+    /// <summary>For a caller that does not show the keys as they are stored: their order would tell of them.</summary>
+    [Fact]
+    public async Task Rows_alike_come_in_the_order_met_when_the_keys_may_not_order_them()
+    {
+        LogEvent[] events = [.. "dbca".Select((g, i) => Event((uint)i, ("G", g.ToString()), ("N", 1L)))];
+        async Task<string> Order(string text, bool byKey)
+        {
+            var q = Q(text);
+            var result = await new GroupExecutor(new StubExecutor(events), 1000, 1 << 20).ExecuteAsync(
+                new GroupQuery { Keys = q.Keys, Values = q.Values, Columns = q.Columns, OrderBy = q.OrderBy, Limit = q.Limit, TiesByKey = byKey }, null, null);
+            return string.Concat(result.Rows.Select(static r => r[0]));
+        }
+        Assert.Equal("abcd", await Order("select G, max(N where N > 0) from events group by G", byKey: true));
+        Assert.Equal("dbca", await Order("select G, max(N where N > 0) from events group by G", byKey: false));
+        Assert.Equal("dbca", await Order("select G, max(N) as m from events group by G order by m", byKey: false));
+        Assert.Equal("db",   await Order("select G, max(N where N > 0) from events group by G limit 2", byKey: false));
+
+        var plain = AggregationParser.Parse("select count(*) group by G");
+        async Task<string> Counted(bool byKey) => string.Concat((await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(new AggregationQuery
+        {
+            Aggregates = plain.Aggregates, Keys = plain.Keys, TiesByKey = byKey,
+        }, null, null)).Rows.Select(static r => r.Key[0]));
+        Assert.Equal("abcd", await Counted(byKey: true));
+        Assert.Equal("dbca", await Counted(byKey: false));
+    }
+
+    [Fact]
+    public async Task A_caller_may_keep_a_value_out_of_a_measurement_and_of_nothing_else()
+    {
+        var q      = Q("select sum(D), avg(D), min(D), max(D), count(D), first(D), list(D) from events");
+        var asked  = new List<GroupValueKind>();
+        var result = await new GroupExecutor(new StubExecutor([Event(1, ("D", 5L)), Event(2, ("D", 100L)), Event(3, ("D", 7L))]), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys = q.Keys, Values = q.Values, Columns = q.Columns, OrderBy = q.OrderBy, Limit = q.Limit,
+                Admits = (column, value) => { asked.Add(column.Kind); return value is not 100L; },
+            }, null, null);
+        Assert.Equal(["12|6|5|7|3|5|[5,100,7]"], Rows(result));
+        Assert.Equal([GroupValueKind.Sum, GroupValueKind.Avg, GroupValueKind.Min, GroupValueKind.Max], asked.Distinct());
+    }
+
+    /// <summary>For a caller that judges a value by where it stands, which an XPath need not say.</summary>
+    [Theory]
+    [InlineData("//Code",             "Reply/Item/Code",    "7",                              false)]
+    [InlineData("//Code/text()",      "Reply/Item/Code",    "7",                              false)]
+    [InlineData("//@*",               "Reply/Item/id",      "i1",                             false)]
+    [InlineData("/*/*[1]",            "Reply/Item",         "<Item id=\"i1\"><Code>7</Code></Item>", true)]
+    [InlineData("//*[local-name()=''Note'']", "Reply/Note", "n",                              false)]
+    [InlineData("/",                  "Reply",              null,                             true)]
+    public async Task What_an_XPath_finds_comes_with_its_place(string xpath, string path, string? text, bool isMarkup)
+    {
+        const string document = "<Reply><Item id=\"i1\"><Code>7</Code></Item><s:Note xmlns:s=\"urn:s\">n</s:Note></Reply>";
+        var q      = Q($"select first(fromXml(X, '{xpath}')) from events");
+        var field  = q.Values[0].Field!;
+        var result = await new GroupExecutor(new StubExecutor([Event(1, ("X", document))]), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys    = [], Columns = q.Columns, Limit = 1,
+                Values  = [new GroupValue
+                {
+                    Kind = GroupValueKind.First, Alias = "x",
+                    Field = new SelectColumn { Kind = field.Kind, Property = field.Property, XPath = field.XPath, Alias = "x", WithPlace = true },
+                }],
+            }, null, null);
+        var found = Assert.IsType<FoundInXml>(result.Rows[0][0]);
+        Assert.Equal((path, text ?? document, isMarkup), (string.Join('/', found.Path), found.Text, found.IsMarkup));
+    }
+
     [Fact]
     public async Task A_key_that_is_a_level_is_ordered_by_severity() =>
         Assert.Equal(["Information|2", "Error|3"], Rows(await RunAsync("select @l, count(*) from events group by @l order by @l", Three)));
