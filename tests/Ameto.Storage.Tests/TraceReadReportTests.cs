@@ -293,13 +293,11 @@ public sealed class TraceReadReportTests : IDisposable
             Write(e, Trace(1), (ulong)(i + 1), BaseNano + i * Ms, parent: i == 0 ? 0UL : 1, attrs: Attrs(("body", new string((char)('a' + i % 26), 1_000))));
         Flush(e);
 
-        await Read(e, Trace(1), 100);
-        long before = GC.GetTotalAllocatedBytes(precise: true);
         var (spans, gaps) = await Read(e, Trace(1), 100);
-        long spent = GC.GetTotalAllocatedBytes(precise: true) - before;
-
         Assert.Equal(100, spans.Count);
         Assert.Equal(TraceReadGaps.Limit, gaps);
+
+        long spent = await FewestAllocated(() => Read(e, Trace(1), 100));
         Assert.True(spent < 4_000_000, $"{spent:N0} bytes for a hundred spans of a {N:N0}-span trace: twenty million would be all of them");
     }
 

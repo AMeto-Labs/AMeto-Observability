@@ -330,19 +330,11 @@ public sealed class TraceBatchReadTests : IDisposable
         var e = _store.Engine();
         for (int i = 0; i < N; i++) Write(e, Trace(1), (ulong)(i + 1), BaseNano + i * Ms, attrs: Attrs(("body", new string('x', 300))));
         Flush(e);
-        await Read(e, [Trace(1)], perTrace: 100);
 
-        long limited = await Allocated(() => Read(e, [Trace(1)], perTrace: 100));
-        long whole   = await Allocated(() => Read(e, [Trace(1)]));
+        long limited = await FewestAllocated(() => Read(e, [Trace(1)], perTrace: 100));
+        long whole   = await FewestAllocated(() => Read(e, [Trace(1)]));
 
         Assert.True(limited * 10 < whole, $"{limited:N0} bytes under a limit of a hundred spans, {whole:N0} for all {N:N0}");
-    }
-
-    private static async Task<long> Allocated(Func<Task> read)
-    {
-        long before = GC.GetTotalAllocatedBytes(precise: true);
-        await read();
-        return GC.GetTotalAllocatedBytes(precise: true) - before;
     }
 
     // ── What it could not read ──────────────────────────────────────────────────

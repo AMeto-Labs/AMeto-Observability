@@ -95,5 +95,23 @@ internal sealed class TraceReadStore : IDisposable
         return buf.WrittenSpan.ToArray();
     }
 
+    /// <summary>
+    /// What a read allocates, on whatever threads: the fewest of five windows, after one to warm the pools. The count is
+    /// the process's, and a gen2 collection under memory pressure trims the pools the blocks are read into — a window
+    /// after one rents them anew, megabytes that are not the read's.
+    /// </summary>
+    public static async Task<long> FewestAllocated(Func<Task> read)
+    {
+        await read();
+        long fewest = long.MaxValue;
+        for (int window = 0; window < 5; window++)
+        {
+            long before = GC.GetTotalAllocatedBytes(precise: true);
+            await read();
+            fewest = Math.Min(fewest, GC.GetTotalAllocatedBytes(precise: true) - before);
+        }
+        return fewest;
+    }
+
     public static ulong[] Ids(IEnumerable<SpanRecord> spans) => [.. spans.Select(s => s.SpanId.RawValue)];
 }
