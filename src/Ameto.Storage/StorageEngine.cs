@@ -757,6 +757,34 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     internal int FlushSlots { get; }
 
     /// <summary>
+    /// The most builds a node runs at a time when it is not told a width
+    /// (<c>HotTier.FlushConcurrency</c>). Three is what a host with room ran while a flush was
+    /// priced at 175 MB (640 MB of builds). A build priced by measurement is a quarter of that,
+    /// and the price alone would have doubled the width; whether more builds at a time are
+    /// better is for a measurement to say, and until one has no node is wider than it was.
+    /// </summary>
+    internal const int MaxDerivedFlushWidth = 3;
+
+    /// <summary>
+    /// The width a node gives itself: half its cores; no more builds than its managed share has
+    /// room for at the price of the dearer build; no more than it has NATIVE room for frozen
+    /// tiers; and no more than <see cref="MaxDerivedFlushWidth"/>. Never under one: a flush must
+    /// always be able to run.
+    ///
+    /// <para>The native bound is here because the slots are floored at the width, so that every
+    /// flush in flight can hold its tier: a width past what the native share has room for
+    /// raises the slots, and the native ceiling, with it. A 512 MB container with a 64 MB tier
+    /// has 128 MB for frozen tiers of 72 MB each — one — and 96 MB for builds of 44: two by the
+    /// managed share alone, which is two tiers, 144 MB, in the room for one.</para>
+    /// </summary>
+    internal static int DerivedFlushWidth(int cores, long managedShare, long perBuild, long nativeShare, long tierFootprint)
+    {
+        long byMemory = managedShare / Math.Max(1, perBuild);
+        long byNative = nativeShare / Math.Max(1, tierFootprint);
+        return (int)Math.Clamp(Math.Min(Math.Min(cores / 2, byMemory), byNative), 1, MaxDerivedFlushWidth);
+    }
+
+    /// <summary>
     /// The managed text the frozen tiers hold of their events' own — templates and services the intern
     /// pool did not take, CLEF exceptions (<see cref="HotTierSegment.ManagedBytes"/>) — as each swap, and each
     /// despill as it listed its tier (round-6 R5-M11), charged it, and each tier's flush slot gave it back
@@ -1157,13 +1185,14 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
     /// <summary>
     /// Takes the memory budgets instead of reading them from this process, so a test can build
-    /// the engine a 512 MB container would get on a machine that is not one. Not public: the DI
+    /// the engine a 512 MB container would get on a machine that is not one — and, for the same
+    /// reason, the cores (<paramref name="cores"/>; 0 = this machine's). Not public: the DI
     /// container only sees the constructor above.
     /// </summary>
     internal StorageEngine(
         IOptions<ServerOptions> options, RetentionStore retentionStore, ILogger<StorageEngine> logger,
         MemoryBudgets budgets, TimeSpan? maintenanceStartDelay = null, Task? bootScanHeldUntil = null,
-        TimeSpan indexSinkWait = default)
+        TimeSpan indexSinkWait = default, int cores = 0)
     {
         _shutdown              = _cts.Token;
         _maintenanceStartDelay = maintenanceStartDelay ?? DefaultMaintenanceStartDelay;
@@ -1188,7 +1217,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // host that is 8 concurrent builds, i.e. 8 × ~150 MB of index state on top of the
         // frozen tiers — the observed ~1 GB sawtooth, at ~40 % CPU for the length of the
         // burst. The width is now the smaller of the core-based figure and what the
-        // managed budget affords.
+        // managed budget affords — and of what the NATIVE budget affords, and of three
+        // (DerivedFlushWidth): a build priced by measurement costs a quarter of what it was
+        // priced at, and by the managed budget alone a 512 MB container would run two builds
+        // where it ran one, holding two frozen tiers in the native room for one.
         long tierFootprint  = HotTierSegment.NativeBytesFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
         int  eventCapacity  = HotTierSegment.EventCapacityFor(Math.Max(1, _options.HotTier.MaxSizeBytes));
         long largestPage      = LargestPageBytes(_options.Ingestion);
@@ -1217,10 +1249,12 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             Math.Max(MergeBuildBytes(_groupPayloadBudgetBytes), _budgets.ManagedBuildBytes));
         long perBuildManaged = Math.Max(perFlushManaged, perMergeManaged);
 
-        int widthByMemory = (int)Math.Clamp(_budgets.ManagedBuildBytes / perBuildManaged, 1, 64);
+        // A width the node is told is taken as it is. The one it gives itself is bounded on
+        // every side.
         int flushWidth = _options.HotTier.FlushConcurrency > 0
             ? Math.Min(_options.HotTier.FlushConcurrency, 64)
-            : Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 8);
+            : DerivedFlushWidth(cores > 0 ? cores : Environment.ProcessorCount,
+                                _budgets.ManagedBuildBytes, perBuildManaged, _budgets.NativeTierBytes, tierFootprint);
         _flushConcurrency = new SemaphoreSlim(flushWidth);
         // One merge at a time, beside flushes: what the permits stand for together, less the
         // flushes beside it, is the merge's (MergeSourcesBudget).

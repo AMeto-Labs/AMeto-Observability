@@ -197,12 +197,13 @@ Ameto:
     MaxAge: "00:05:00"       # 5 minutes — TimeSpan format (hh:mm:ss)
 
     # Concurrent builds of cold segments: the flushes, and the one merge (index build
-    # + compress + write). 0 = auto: the smaller of (cores / 2) and what the memory
-    # for builds affords, between 1 and 8. A build is priced at the dearer of a flush
-    # (~30 MB as the limits ship) and a merge (96 MB on a host with room, 44 MB in a
-    # 512 MB container), so the 640 MB a host with room has for builds affords 6, and
-    # the 96 MB of a 512 MB container 2. Raise for more flush throughput at the cost
-    # of peak RAM; lower on memory-constrained hosts.
+    # + compress + write). 0 = auto: half the cores, between 1 and 3, and no more than
+    # the node has room for — managed memory for the builds, and native memory for the
+    # frozen tiers its flushes hold. A build is priced at the dearer of a flush (~30 MB
+    # as the limits ship) and a merge (96 MB on a host with room, 44 MB in a 512 MB
+    # container): a host with room runs 3 at a time, a 512 MB container with the tier
+    # above runs 1. A number here is taken as it is, up to 64: raise it for more flush
+    # throughput at the cost of peak RAM; lower it on memory-constrained hosts.
     #
     # The budget is a TARGET, not a guarantee. One build must always be able to run,
     # so if one build alone exceeds the budget — the limits on an event's size raised

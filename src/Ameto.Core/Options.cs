@@ -53,7 +53,9 @@ public sealed class HotTierOptions
     /// <summary>
     /// Number of cold-segment flushes (index build + compress + write) allowed to run in
     /// parallel. Higher = more flush throughput (fewer ingest drops under burst) but more
-    /// peak RAM (concurrent index builds). 0 = auto (≈ processor count / 2, capped 2–8).
+    /// peak RAM (concurrent index builds). 0 = auto: half the cores, between 1 and 3, and no
+    /// more than the node has room for — managed memory for the builds, native memory for the
+    /// frozen tiers its flushes hold. A number here is taken as it is, up to 64.
     /// Tune down on memory-constrained hosts, up on many-core hosts chasing throughput.
     /// </summary>
     public int FlushConcurrency { get; init; } = 0;

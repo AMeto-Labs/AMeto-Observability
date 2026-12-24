@@ -29,21 +29,21 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
     private StorageEngine NewEngine(
         MemoryBudgets budgets,
         Microsoft.Extensions.Logging.ILogger<StorageEngine>? logger = null,
-        IngestionOptions? ingestion = null, long tierBytes = 16 * MB)
+        IngestionOptions? ingestion = null, long tierBytes = 16 * MB, int cores = 0, int width = 0)
     {
         string dir = Path.Combine(_root, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var opts = new ServerOptions
         {
             DataDirectory = dir,
-            HotTier       = new HotTierOptions { MaxSizeBytes = tierBytes },
+            HotTier       = new HotTierOptions { MaxSizeBytes = tierBytes, FlushConcurrency = width },
             Ingestion     = ingestion ?? new IngestionOptions(),
         };
         return new StorageEngine(
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             logger ?? NullLogger<StorageEngine>.Instance,
-            budgets);
+            budgets, cores: cores);
     }
 
     /// <summary>Keeps the formatted messages, so the one startup line an operator reads can be read back.</summary>
@@ -84,9 +84,99 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
         Assert.EndsWith(expected, line, StringComparison.Ordinal);
     }
 
-    /// <summary>What the core-count half of the width formula allows, given what memory allows.</summary>
+    /// <summary>What this machine's cores allow of the width, given what memory allows: never more than three.</summary>
     private static int WidthFor(int widthByMemory) =>
-        Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 8);
+        Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 3);
+
+    /// <summary>
+    /// THE WIDTH A NODE GIVES ITSELF is the least of four: half its cores, what its managed share
+    /// has room for at the price of a build, what its native share has room for of frozen tiers,
+    /// and three. Never under one.
+    /// </summary>
+    [Theory]
+    [InlineData(16, 640, 96, 512, 72, 3)]   // a host with room: the cap, where memory has room for six and the cores for eight
+    [InlineData(64, 6400, 30, 5120, 18, 3)] // and however much room there is
+    [InlineData( 4, 640, 96, 512, 72, 2)]   // half the cores
+    [InlineData( 2, 640, 96, 512, 72, 1)]
+    [InlineData( 1, 640, 96, 512, 72, 1)]   // never under one
+    [InlineData(16,  96, 44, 128, 18, 2)]   // a 512 MB container with a 16 MB tier: two builds of 44 in 96
+    [InlineData(16,  96, 44, 128, 72, 1)]   // with a 64 MB tier: one frozen tier of 72 in 128, though two builds fit
+    [InlineData(16,  96, 44,  50, 72, 1)]   // no native room for even one: one
+    [InlineData(16,  16, 28, 512, 18, 1)]   // no managed room for even one: one
+    public void The_width_a_node_gives_itself_is_the_least_of_cores_memory_tiers_and_three(
+        int cores, long managedMb, long perBuildMb, long nativeMb, long tierMb, int expected)
+    {
+        Assert.Equal(expected, StorageEngine.DerivedFlushWidth(cores, managedMb * MB, perBuildMb * MB, nativeMb * MB, tierMb * MB));
+        Assert.Equal(3, StorageEngine.MaxDerivedFlushWidth);
+    }
+
+    /// <summary>
+    /// A 512 MB container with the tier as it ships, 64 MB, on four cores and on eight: ONE build
+    /// at a time and one frozen tier. Its managed share has room for two builds (96 MB, a merge
+    /// of 44), and by that alone it ran two — and, the slots being floored at the width, held two
+    /// frozen tiers of 72 MB in a native share of 128. A width the node is TOLD is taken as it
+    /// is, and its slots with it.
+    /// </summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public async Task In_a_512_mb_container_a_64_mb_tier_is_built_one_at_a_time(int cores)
+    {
+        var container = MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB);
+        var log = new CapturingLogger();
+        await using (var engine = NewEngine(container, log, tierBytes: 64 * MB, cores: cores))
+        {
+            Assert.Equal(1, engine.FlushWidth);
+            Assert.Equal(1, engine.FlushSlots);
+        }
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains("width=1 (×44 MB managed = 44 MB;", line, StringComparison.Ordinal);
+        Assert.Contains("slots=1 (×72 MB native = 72 MB)", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(log.Lines, l => l.Contains("does not fit the flush budget", StringComparison.Ordinal));
+
+        await using var told = NewEngine(container, tierBytes: 64 * MB, cores: cores, width: 2);
+        Assert.Equal(2, told.FlushWidth);
+        Assert.Equal(2, told.FlushSlots);
+    }
+
+    /// <summary>
+    /// And the line an operator reads says so: three permits of the dearer build, a merge's 96 MB;
+    /// what the one merge may hold at the most — the three together less the two flushes beside
+    /// it; and the frozen tiers there is native room for.
+    /// </summary>
+    [Fact]
+    public async Task The_startup_line_of_a_host_with_room_says_three_builds_and_what_a_merge_may_hold()
+    {
+        var log = new CapturingLogger();
+        await using var engine = NewEngine(MemoryBudgets.Derive(64 * GB), log, tierBytes: 64 * MB, cores: 16);
+
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains("width=3 (×96 MB managed = 288 MB; a flush holds 30 MB,", line, StringComparison.Ordinal);
+        Assert.Contains("a merge 96 MB in 64 MB groups and 226 MB at the most), slots=7 (×72 MB native = 504 MB)", line, StringComparison.Ordinal);
+        Assert.Equal(3, engine.FlushWidth);
+        Assert.Equal(7, engine.FlushSlots);
+    }
+
+    /// <summary>
+    /// A host with room on sixteen cores runs THREE builds at a time, with the tier as it ships
+    /// and with a small one: what it ran while a flush was priced at 175 MB. Its memory has room
+    /// for six at today's price, and no node is wider than it was until a measurement says six
+    /// is better. On fewer cores it is half of them; told a width, that width.
+    /// </summary>
+    [Theory]
+    [InlineData(16, 64, 3)]
+    [InlineData(16, 16, 3)]
+    [InlineData( 4, 64, 2)]
+    [InlineData( 2, 64, 1)]
+    public async Task A_host_with_room_runs_three_builds_at_a_time_and_no_more(int cores, int tierMb, int expected)
+    {
+        await using var engine = NewEngine(MemoryBudgets.Derive(64 * GB), tierBytes: tierMb * MB, cores: cores);
+        Assert.Equal(expected, engine.FlushWidth);
+        Assert.True(engine.FlushSlots >= engine.FlushWidth);
+
+        await using var told = NewEngine(MemoryBudgets.Derive(64 * GB), tierBytes: tierMb * MB, cores: cores, width: 6);
+        Assert.Equal(6, told.FlushWidth);
+    }
 
     /// <summary>
     /// The stand as its container presents it: 384 MB heap limit, 512 MB physical. Native budget
@@ -108,9 +198,10 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
     /// A host with room keeps the native ceiling it always had — 512 MB / 18 MB = 28 slots — and
     /// prices the width on the HEAVIER of the two builds the same semaphore admits. With a 16 MB
     /// tier a flush build is 29 MB, but a MERGE build of a full 64 MB group is 96 MB, so the
-    /// width that bounds concurrent builds is 640 / 96 = 6 rather than the 640 / 29 = 22 the
-    /// tier alone suggests. That is the correction: the old figure let eight concurrent builds
-    /// of ~96 MB be admitted against a 640 MB budget.
+    /// width memory has room for is 640 / 96 = 6 rather than the 640 / 29 = 22 the tier alone
+    /// suggests. That is the correction: the old figure let eight concurrent builds of ~96 MB
+    /// be admitted against a 640 MB budget. (Of the six a node gives itself three:
+    /// <c>StorageEngine.MaxDerivedFlushWidth</c>.)
     /// </summary>
     [Fact]
     public async Task On_a_64_gb_host_the_width_is_priced_on_the_heavier_build()
