@@ -45,10 +45,10 @@ public sealed partial class MaskingPolicy
     private const int MaxDocumentsInside = 6;
 
     /// <summary>
-    /// Whose events a value is of: one event's service, as in a search, or — for a cell of a table, which does not say what
-    /// event it is from — any of the services the profile reads.
+    /// Whose events a value is of: one event's service, as in a search, or any of several, as in a question; for a cell of a
+    /// table see <see cref="RowRules"/>.
     /// </summary>
-    private readonly record struct Reach(string? Service, IReadOnlyList<string>? Services, bool Any)
+    private readonly record struct Reach(string? Service, IReadOnlyList<string>? Services, bool Any, IReadOnlyList<string>? Keepers = null)
     {
         public bool Covers(Rule rule)
         {
@@ -117,7 +117,7 @@ public sealed partial class MaskingPolicy
                 RuleId   = rule;
                 return;
             }
-            Verdict verdict = policy.Judge(path, reach.Services);
+            Verdict verdict = policy.Judge(path, new RowRules(reach.Services ?? [], reach.Keepers));
             LooseToo = verdict.LooseSomewhere;
             Unread   = verdict.Unread;
             RuleId   = verdict.RuleId;
@@ -129,8 +129,8 @@ public sealed partial class MaskingPolicy
         internal static Place InEvent(MaskingPolicy policy, string path, string? service, DocumentSearch search) =>
             new(policy, path, new Reach(service, null, Any: false), search);
 
-        internal static Place InTable(MaskingPolicy policy, string path, IReadOnlyList<string>? services, DocumentSearch search) =>
-            new(policy, path, new Reach(null, services, Any: true), search);
+        internal static Place InTable(MaskingPolicy policy, string path, in RowRules rules, DocumentSearch search) =>
+            new(policy, path, new Reach(null, rules.Services, Any: true, rules.Keepers), search);
 
         public Place Under(string name)
         {
@@ -153,17 +153,22 @@ public sealed partial class MaskingPolicy
     {
         long work = (path.AsSpan().Count('.') + 1L) * (4L * _rules.Length + (long)_starred * path.Length);
         if (!reach.Any) return work;
-        int kinds     = reach.Services is { Count: > 0 } ? reach.Services.Count : _serviceKinds.Length;
+        int kinds     = KindsIn(reach.Services) + (reach.Keepers is null ? 0 : KindsIn(reach.Keepers));
         int positions = path.Split('.').Skip(1).Count(static segment => PropertyPath.TryReadPosition(segment, out _));
         return work * kinds << Math.Min(positions, MaxPositions);
+
+        int KindsIn(IReadOnlyList<string>? services) => services is { Count: > 0 } ? services.Count : _serviceKinds.Length;
     }
 
     /// <summary>
-    /// The place of a column of a table: a cell is judged as a table's key is (<see cref="MaskGroupKey"/>), by what is done
-    /// to the value in any service the profile reads.
+    /// The place of a column of a table: a cell is judged as a table's key is
+    /// (<see cref="MaskGroupKey(string, string, MaskStats, RowRules)"/>), by the rules for the event it is of.
     /// </summary>
+    internal Place PlaceOf(string path, RowRules rules, DocumentSearch search) => Place.InTable(this, path, rules, search);
+
+    /// <summary>The same by what is done to the value in any of the services; none named is every service.</summary>
     internal Place PlaceOf(string path, IReadOnlyList<string>? services = null, DocumentSearch? search = null) =>
-        Place.InTable(this, path, services, search ?? new DocumentSearch());
+        PlaceOf(path, new RowRules(services ?? []), search ?? new DocumentSearch());
 
     /// <summary>
     /// Whether the values of one field may be looked for in another by a profile that reads <paramref name="services"/>:
@@ -193,7 +198,7 @@ public sealed partial class MaskingPolicy
 
     private static int StartOf(string text) => text.AsSpan().IndexOfAnyExcept(" \t\r\n\uFEFF");
 
-    private static bool MayBeDocument(string text) => StartOf(text) is >= 0 and var start && text[start] is '{' or '[' or '"' or '<';
+    internal static bool MayBeDocument(string text) => StartOf(text) is >= 0 and var start && text[start] is '{' or '[' or '"' or '<';
 
     /// <summary>The document with what the rules hide in it replaced, or null when they hide nothing or it is none.</summary>
     private string? HideInside(string text, Place at, MaskStats stats, int inside)
@@ -519,13 +524,8 @@ public sealed partial class MaskingPolicy
         return Json(json => Write(json, value, place, stats, depth: 1));
     }
 
-    /// <summary>Values gathered from several events, each hidden as it would be alone: a JSON array of them.</summary>
-    internal string MaskList(Place place, IReadOnlyList<object?> values, MaskStats stats) => Json(json =>
-    {
-        json.WriteStartArray();
-        foreach (object? value in values) Write(json, value, place, stats, depth: 2);
-        json.WriteEndArray();
-    });
+    /// <summary>One of the values gathered from several events, hidden as it would be alone: an element of a JSON array.</summary>
+    internal void WriteElement(Utf8JsonWriter json, Place place, object? value, MaskStats stats) => Write(json, value, place, stats, depth: 2);
 
     /// <summary>The markup of an element with others in it; <paramref name="above"/> is the place the element stands in.</summary>
     internal string MaskMarkup(Place above, string name, string markup, MaskStats stats)
@@ -691,12 +691,13 @@ public sealed partial class MaskingPolicy
         else stats.Add(place.RuleId is null ? MaskReason.Strict : MaskReason.Rule, place.Path, place.RuleId);
     }
 
-    /// <summary>A text or a number, by the same cuts and tokens a search (<see cref="Cell"/>) and a table's key (<see cref="MaskGroupKey"/>) leave of it.</summary>
+    /// <summary>A text or a number, by the same cuts and tokens a search (<see cref="Cell"/>) and a table's key (<see cref="MaskGroupKey(string, string, MaskStats, RowRules)"/>) leave of it.</summary>
     private string Hide(string text, bool isNumber, Place place, MaskStats stats)
     {
         Count(place, stats);
-        return place.Unread                                                                       ? TokenOfText(text, isNumber, remember: false)
-             : place.Decision == Decision.Remove                                                  ? HiddenText
+        // Unread, it may be a value that is shown wherever there is room to read it, and its token would be the one another
+        // service shows of the same value.
+        return place.Unread || place.Decision == Decision.Remove                                  ? HiddenText
              : place.Decision == Decision.KeepLast4 && !(place.LooseToo && DetectorsFindIn(text)) ? LastFour(text)
              : TokenOfText(text, isNumber);
     }
@@ -705,7 +706,7 @@ public sealed partial class MaskingPolicy
     private string HideFlag(bool flag, Place place, MaskStats stats)
     {
         Count(place, stats);
-        return place.Decision == Decision.Remove    ? HiddenText
+        return place.Unread || place.Decision == Decision.Remove ? HiddenText
              : place.Decision == Decision.KeepLast4 ? LastFour(flag ? "true" : "false")
              : TokenOfText(flag ? "true" : "false", isNumber: false, remember: false);
     }

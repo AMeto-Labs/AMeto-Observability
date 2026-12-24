@@ -52,7 +52,7 @@ public sealed class GroupExecutor(
         var groups  = new Dictionary<string, Group>(StringComparer.Ordinal);
         var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
-        var key     = new KeyBuilder(query.Keys);
+        var key     = new KeyBuilder(query);
         var state   = new State { Admits = query.Admits, KeptBy = Shared(query.Values) };
         long scanned = 0;
         bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
@@ -76,11 +76,11 @@ public sealed class GroupExecutor(
                 scanned++;
 
                 fields.MoveTo(ev);
-                key.Read(fields);
+                key.Read(fields, ev);
                 if (!lookup.TryGetValue(key.Composite, out var group))
                 {
                     if (groups.Count >= AggregationParser.MaxGroups) { hitGroupCap = true; continue; }
-                    group = new Group(key.TakeParts(), query.Values.Count);
+                    group = new Group(key.TakeParts(), query.Values.Count, ev);
                     groups.Add(new string(key.Composite), group);
                     state.Bytes += 200 + 2L * 2 * key.Composite.Length + 96L * query.Values.Count;
                 }
@@ -133,7 +133,7 @@ public sealed class GroupExecutor(
             var cells = new object?[query.Columns.Count];
             for (int c = 0; c < cells.Length; c++)
                 cells[c] = query.Columns[c] is { IsKey: true } column
-                    ? group.Key[column.Index]
+                    ? group.KeyCell(column.Index, query)
                     : group.Values[keptBy[query.Columns[c].Index]].Result(query.Values[query.Columns[c].Index].Kind);
             var keys = new SortKey[query.OrderBy.Count];
             for (int k = 0; k < keys.Length; k++) keys[k] = KeyOf(query, query.OrderBy[k].Column, cells);
@@ -187,11 +187,18 @@ public sealed class GroupExecutor(
         public required int[] KeptBy { get; init; }
     }
 
-    private sealed class Group(string?[] key, int values)
+    private sealed class Group(string?[] key, int values, LogEvent? first = null)
     {
+        private readonly bool    _ofSpan  = first is SpanEvent;
+        private readonly string? _service = first?.ServiceName;
+
         public string?[] Key    { get; } = key;
         public Value[]   Values { get; } = new Value[values];
         public long      Newest { get; private set; } = long.MinValue;
+
+        /// <summary>The cell of a key. With the row the group was made for, which stands for all of it (<see cref="GroupQuery.Apart"/>).</summary>
+        public object? KeyCell(int index, GroupQuery query) =>
+            query.Keys[index].WithRow && Key[index] is { } text ? new FromRow(text, _ofSpan, _service) : Key[index];
 
         public void Add(LogEvent ev, SelectFieldReader fields, IReadOnlyList<GroupValue> columns, State state)
         {
@@ -227,8 +234,9 @@ public sealed class GroupExecutor(
             if (_count > 0 && column.Kind == GroupValueKind.First && at.CompareTo(_at) > 0) return;
             if (_count > 0 && column.Kind == GroupValueKind.Last  && at.CompareTo(_at) < 0) return;
 
-            object? value = fields.Read(field);
-            if (value is null) return;     // an event without the field has nothing to say about it
+            object? read = fields.Read(field);
+            if (read is null) return;     // an event without the field has nothing to say about it
+            object value  = read is FromRow row ? row.Value : read;
             bool measures = column.IsMeasure;
             if (measures && state.Admits is { } admits && !admits(column, value)) return;
             bool flag = measures && value is bool;
@@ -254,13 +262,13 @@ public sealed class GroupExecutor(
                     return;
 
                 case GroupValueKind.First or GroupValueKind.Last:
-                    Keep(value, state);
+                    Keep(read, state);
                     _at = at;
                     _count++;
                     return;
 
                 case GroupValueKind.List:
-                    Insert(at, value, state);
+                    Insert(at, read, state);
                     return;
 
                 default:
@@ -274,7 +282,7 @@ public sealed class GroupExecutor(
                         if (_key.IsNumber != key.IsNumber) { if (_key.IsNumber) return; }
                         else if (SortKey.Compare(in key, in _key, descending: column.Kind == GroupValueKind.Max) >= 0) return;
                     }
-                    Keep(value, state);
+                    Keep(flag ? value : read, state);
                     _key = key;
                     _count++;
                     return;
@@ -331,9 +339,10 @@ public sealed class GroupExecutor(
     /// allocates nothing. The encoding is <see cref="AggregationExecutor"/>'s: the parts apart by a
     /// character no value holds, and another for a value the event does not have.
     /// </summary>
-    private sealed class KeyBuilder(IReadOnlyList<SelectColumn> keys)
+    private sealed class KeyBuilder(GroupQuery query)
     {
-        private readonly string?[] _parts = new string?[keys.Count];
+        private readonly IReadOnlyList<SelectColumn> keys = query.Keys;
+        private readonly string?[] _parts = new string?[query.Keys.Count];
         private char[] _buffer = new char[256];
         private int    _length;
 
@@ -341,21 +350,29 @@ public sealed class GroupExecutor(
 
         public string?[] TakeParts() => [.. _parts];
 
-        public void Read(SelectFieldReader fields)
+        public void Read(SelectFieldReader fields, LogEvent ev)
         {
             _length = 0;
             for (int i = 0; i < _parts.Length; i++)
             {
-                object? value = fields.Read(keys[i]);
+                object? value = fields.ReadValue(keys[i]);
                 _parts[i] = value is JsonElement json
                     ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
                     : FilterScan.TextOf(value);
                 if (i > 0) Append(PropertyPath.Separator);
                 if (_parts[i] is not { } part) { Append(PropertyPath.IndexMarker); continue; }
-                Reserve(part.Length);
-                part.CopyTo(_buffer.AsSpan(_length));
-                _length += part.Length;
+                Append(part);
+                if (query.Apart?.Invoke(keys[i], part, ev) is not { } apart) continue;
+                Append(PropertyPath.IndexMarker);
+                Append(apart);
             }
+        }
+
+        private void Append(string text)
+        {
+            Reserve(text.Length);
+            text.CopyTo(_buffer.AsSpan(_length));
+            _length += text.Length;
         }
 
         private void Append(char c)

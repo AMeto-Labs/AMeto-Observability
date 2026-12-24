@@ -95,6 +95,12 @@ public sealed class GroupQuery
     /// <summary>See <see cref="AggregationQuery.Admits"/>: the same question, asked by a column of this table.</summary>
     public Func<GroupValue, object, bool>? Admits { get; init; }
 
+    /// <summary>
+    /// What else a row has to agree in, beside the value of a key, to be of one group with another; null for nothing. For a
+    /// caller that shows one value in more than one way, by the row it is of: rows shown differently are different groups.
+    /// </summary>
+    internal Func<SelectColumn, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+
     /// <summary>See <see cref="AggregationQuery.TiesByKey"/>.</summary>
     public bool TiesByKey { get; init; } = true;
 

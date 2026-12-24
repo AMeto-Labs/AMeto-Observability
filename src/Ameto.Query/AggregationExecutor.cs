@@ -13,6 +13,9 @@ public sealed class AggregationRow
 
     /// <summary>Computed values in select order. Null where the group had nothing to compute from.</summary>
     public required double?[] Values { get; init; }
+
+    /// <summary>Under <see cref="AggregationQuery.Apart"/>, the service of the event the group was made for, which stands for all of it.</summary>
+    internal string? Service { get; init; }
 }
 
 /// <summary>The table an aggregation answers with, plus what it had to leave out.</summary>
@@ -109,7 +112,7 @@ public sealed class AggregationExecutor(
         var aggs  = query.Aggregates;
         var groups = new Dictionary<string, Accumulator>(StringComparer.Ordinal);
         var byComposite = groups.GetAlternateLookup<ReadOnlySpan<char>>();
-        var keyBuilder  = new GroupKeyBuilder(keys);
+        var keyBuilder  = new GroupKeyBuilder(keys, query.Apart);
 
         long scanned      = 0;
         bool hitScanCap   = false;
@@ -162,7 +165,7 @@ public sealed class AggregationExecutor(
             if (!byComposite.TryGetValue(keyBuilder.Composite, out var acc))
             {
                 if (groups.Count >= AggregationParser.MaxGroups) { hitGroupCap = true; continue; }
-                acc = new Accumulator(keyBuilder.TakeParts(), aggs.Count);
+                acc = new Accumulator(keyBuilder.TakeParts(), aggs.Count, query.Apart is null ? null : ev.ServiceName);
                 groups.Add(new string(keyBuilder.Composite), acc);
             }
             acc.Add(ev, aggs, query.Admits);
@@ -173,7 +176,7 @@ public sealed class AggregationExecutor(
         bool timedOut = ct.IsCancellationRequested;
 
         var rows = OrderAndLimit(
-            groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs) }),
+            groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }),
             query.Limit, query.TiesByKey);
 
         string? reason =
@@ -428,9 +431,12 @@ public sealed class AggregationExecutor(
         private char[] _buffer = new char[256];
         private int    _length;
 
-        public GroupKeyBuilder(IReadOnlyList<GroupKeySpec> keys)
+        private readonly Func<GroupKeySpec, string, LogEvent, string?>? _apart;
+
+        public GroupKeyBuilder(IReadOnlyList<GroupKeySpec> keys, Func<GroupKeySpec, string, LogEvent, string?>? apart)
         {
             _keys  = keys;
+            _apart = apart;
             _parts = keys.Count == 0 ? [] : new string?[keys.Count];
         }
 
@@ -460,6 +466,21 @@ public sealed class AggregationExecutor(
                 else                      dest[at++] = PropertyPath.IndexMarker;
             }
             _length = at;
+            if (_apart is not null) AppendApart(ev, _apart);
+        }
+
+        /// <summary>After the parts, for each of them the marker and what else tells it apart (<see cref="AggregationQuery.Apart"/>).</summary>
+        private void AppendApart(LogEvent ev, Func<GroupKeySpec, string, LogEvent, string?> apart)
+        {
+            for (int i = 0; i < _parts.Length; i++)
+            {
+                string more = _parts[i] is { } part ? apart(_keys[i], part, ev) ?? "" : "";
+                if (_length + 1 + more.Length > _buffer.Length)
+                    Array.Resize(ref _buffer, Math.Max(_length + 1 + more.Length, _buffer.Length * 2));
+                _buffer[_length++] = PropertyPath.IndexMarker;
+                more.CopyTo(_buffer.AsSpan(_length));
+                _length += more.Length;
+            }
         }
 
         /// <summary>
@@ -490,9 +511,10 @@ public sealed class AggregationExecutor(
     };
 
     /// <summary>Per-group running state. One array per aggregate, no boxing of the running values.</summary>
-    private sealed class Accumulator(string?[] key, int columns)
+    private sealed class Accumulator(string?[] key, int columns, string? service = null)
     {
-        public string?[] Key { get; } = key;
+        public string?[] Key     { get; } = key;
+        public string?   Service { get; } = service;
 
         private readonly long[]   _counts = new long[columns];
         private readonly double[] _sums   = new double[columns];
