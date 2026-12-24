@@ -590,6 +590,43 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     internal long TierTextBytesForTest => _tierTextBytes;
 
     /// <summary>
+    /// The longest message template and the longest exception an event is stored with
+    /// (<see cref="MaxMessageBytes"/>, <see cref="MaxExceptionBytes"/>). A longer one is cut to it, a mark
+    /// at its end (<see cref="CutToLimits"/>): at the endpoint, at the door, at a replay and at a despill.
+    /// </summary>
+    private readonly int _maxMessageBytes, _maxExceptionBytes;
+
+    /// <summary>The most either text limit of an event may be set to: what a block of a tier's exception arena holds, 8 MB.</summary>
+    internal const int MaxEventTextBytes = HotTierSegment.ExceptionBlockBytes;
+
+    /// <summary>The longest message template an event is stored with: <c>Ingestion.MaxEventMessageBytes</c>, at most <see cref="MaxEventTextBytes"/>.</summary>
+    internal static int MaxMessageBytes(IngestionOptions ingestion) => TextLimit(ingestion.MaxEventMessageBytes);
+
+    /// <summary>The longest exception an event is stored with: <c>Ingestion.MaxEventExceptionBytes</c>, at most <see cref="MaxEventTextBytes"/>.</summary>
+    internal static int MaxExceptionBytes(IngestionOptions ingestion) => TextLimit(ingestion.MaxEventExceptionBytes);
+
+    /// <summary>
+    /// A text limit as it is applied: the most where none is set (zero or below), never above the most,
+    /// and never below what a cut text needs for its mark (<see cref="EventTextCut.MinLimitBytes"/>, 4 KB).
+    /// </summary>
+    private static int TextLimit(int configured) =>
+        configured > 0 ? Math.Clamp(configured, EventTextCut.MinLimitBytes, MaxEventTextBytes) : MaxEventTextBytes;
+
+    /// <summary>
+    /// Says, as the engine starts, that a text limit is applied as another value than the one it was set
+    /// to — under the least or past the most (<see cref="TextLimit"/>). One that is not set (zero or
+    /// below) is the most, as its documentation says, and nothing is said of it.
+    /// </summary>
+    private void WarnOfATextLimitNotAsSet(string setting, int configured, int applied)
+    {
+        if (configured <= 0 || configured == applied) return;
+        _logger.LogWarning(
+            "{Setting} is set to {Configured} B and is applied as {Applied} B: a text limit is never under {Least} B " +
+            "(the least a cut text and its mark have room in) nor over {Most} B (a block of the hot tier's exception arena)",
+            setting, configured, applied, EventTextCut.MinLimitBytes, MaxEventTextBytes);
+    }
+
+    /// <summary>
     /// What the frozen tiers may hold of their events' own text (round-5 H-D; round-6 review R5-M10): the part of
     /// the managed build share (<see cref="MemoryBudgets.ManagedBuildBytes"/>) the concurrent builds leave unused —
     /// <paramref name="width"/> builds of <paramref name="perBuildBytes"/> each — and never less than as many tiers'
@@ -1023,6 +1060,10 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         _tierTextBytes         = TierTextBudget(_options.HotTier.MaxSizeBytes, in _budgets);
         _frozenTextBudgetBytes = FrozenTextBudget(flushWidth, flushSlots, _tierTextBytes,
                                                   _budgets.ManagedBuildBytes, perBuildManaged);
+        _maxMessageBytes       = MaxMessageBytes(_options.Ingestion);
+        _maxExceptionBytes     = MaxExceptionBytes(_options.Ingestion);
+        WarnOfATextLimitNotAsSet("Ingestion.MaxEventMessageBytes", _options.Ingestion.MaxEventMessageBytes, _maxMessageBytes);
+        WarnOfATextLimitNotAsSet("Ingestion.MaxEventExceptionBytes", _options.Ingestion.MaxEventExceptionBytes, _maxExceptionBytes);
 
         // Report the ceilings these settings actually produce, not just the inputs — an
         // explicit HotTier.FlushConcurrency override raises them, and that should be
@@ -7571,7 +7612,8 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // its payloads and its entries: the tier allocates its chunks as events arrive, so the
         // bound costs nothing the events themselves do not.
         using var recoveredHot = CreateRecoveryTier(reader.DataBytes);
-        int count = 0, replayed = 0, withoutTemplate = 0;
+        int count = 0, replayed = 0, withoutTemplate = 0, cut = 0;
+        Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
         var undecoded = new UndecodedExceptions();
         do
         {
@@ -7623,16 +7665,40 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
             };
             // The template's text — the entry's own, or its row, the string force-interned above —
             // attached to the hot tier so the recovery flush persists @mt correctly.
-            string tmpl = record.Template ?? rowTemplate ?? string.Empty;
-            // A service logged outside a full pool comes back by the text its entry carries, kept
-            // beside the event with no pool index — as the unpooled template is, and for the same reason.
-            if (recoveredHot.TryWrite(header, record.Payload, tmpl, record.Exception, record.Service))
-                replayed++;
+            string? tmpl = record.Template ?? rowTemplate ?? string.Empty;
+            // A text past the limits in force is cut to them, as the door cuts one (CutToLimits): this log
+            // may have been written under other limits, or by a release that had none. One no cut can read
+            // stays as it is: the replay's tier takes it in a block of its own.
+            ReadOnlySpan<byte> exception = record.Exception;
+            byte[]? rented = null;
+            bool    wasCut = false;
+            if (exception.Length > _maxExceptionBytes || MessageTooLong(tmpl))
+            {
+                // A row's text is one string for every entry that names the row, and so is its cut.
+                var shared = record.Template is null ? cutRows ??= new Dictionary<string, string>(ReferenceEqualityComparer.Instance) : null;
+                CutToLimits(ref header, ref tmpl, ref exception, out rented, out int messageWas, out int exceptionWas, shared);
+                wasCut = (messageWas | exceptionWas) != 0;
+            }
+            try
+            {
+                // A service logged outside a full pool comes back by the text its entry carries, kept
+                // beside the event with no pool index — as the unpooled template is, and for the same reason.
+                if (recoveredHot.TryWrite(header, record.Payload, tmpl, exception, record.Service))
+                {
+                    replayed++;
+                    if (wasCut) cut++;   // counted as it is kept, not as it is cut
+                }
+            }
+            finally
+            {
+                if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
         }
         while (reader.TryReadNext(out record));
         AfterWalReplayReadForTest.Value?.Invoke(walFile);
         reader.Dispose();   // the tier holds its own copy now; the mapping goes before the flush
         undecoded.Report(_logger, walFile);
+        ReportCut(walFile, cut);
 
         // Counted, not assumed: a v6 log carries the text of every template no row can hold — one
         // outside a saturated pool, one too long for a row — and those events replay with it. Only

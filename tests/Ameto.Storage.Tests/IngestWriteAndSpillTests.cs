@@ -4145,8 +4145,8 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
 
     /// <summary>
     /// An event with more text of its own than a tier may hold — a template of 4 M characters, an 8 MB
-    /// string, where the bound is 8 MB, beside an exception of a whole arena block — is written all the
-    /// same: an empty tier takes it, an empty spill block takes the next while the first one's tier is
+    /// string, where the bound is 8 MB, beside an exception of a whole arena block, both text limits at
+    /// their most (8 MB) so that neither is cut — is written all the same: an empty tier takes it, an empty spill block takes the next while the first one's tier is
     /// flushed, and none waits for room that no flush would make, the frozen tiers' budget of one such
     /// tier's worth included. Each is there whole, in a segment of its own.
     /// </summary>
@@ -4156,7 +4156,14 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         const int Events = 4, Chars = 4 * 1024 * 1024;
         int    trace = HotTierSegment.ExceptionBlockBytes - 64;
         byte[] exc   = new ExceptionInfo { Type = "E", Message = "m", StackTrace = new string('x', trace) }.ToBytes();
-        var engine = EngineOn(Options(NewDir(), tierBytes: 64 * MB), heapMb: 64, physicalMb: 64);
+        var opts   = Options(NewDir(), tierBytes: 64 * MB);
+        opts = new ServerOptions
+        {
+            DataDirectory = opts.DataDirectory,
+            HotTier       = opts.HotTier,
+            Ingestion     = new IngestionOptions { MaxEventMessageBytes = 8 * (int)MB, MaxEventExceptionBytes = 8 * (int)MB },
+        };
+        var engine = EngineOn(opts, heapMb: 64, physicalMb: 64);
         try
         {
             Assert.Equal(8 * MB, engine.TierTextBytesForTest);

@@ -1530,6 +1530,8 @@ public sealed partial class StorageEngine
         var tier    = CreateRecoveryTier(reader.DataBytes);
         int count   = 0;
         int refused = 0;
+        int cut     = 0;
+        Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
         var undecoded = new UndecodedExceptions();
         var share     = InternShare.Unlimited;   // no request's; a service's part of the pool holds here too (#138)
         try
@@ -1583,13 +1585,45 @@ public sealed partial class StorageEngine
                     TraceIdLo                = e.TraceIdLo,
                     SpanId                   = e.SpanId,
                 };
-                if (tier.TryWrite(header, e.Payload, tmpl, e.Exception, svcKept))
+                // A text past the limits in force is cut to them, as the door cuts one (CutToLimits): the door
+                // cut what it spilled, and the limits may have been lowered since. One no cut can read stays
+                // as it is.
+                ReadOnlySpan<byte> exception = e.Exception;
+                byte[]? rented = null;
+                bool    wasCut = false;
+                // The text this event holds of its own is counted as it was logged: the cut of a row's
+                // text is one string for all the row's events (cutRows), and is counted once, as it is
+                // made, when the row is in the live pool. Counted for each of them, one string of
+                // kilobytes would be a block's worth of text room. A row the pool no longer takes is
+                // counted for each event, as its own text was before it was cut.
+                LogEventHeader logged = header;
+                if (exception.Length > _maxExceptionBytes || MessageTooLong(tmpl))
                 {
-                    ownText += OwnManagedBytes(in header, tmpl, svcKept);
-                    NotifyEventWritten(in header, tmpl ?? string.Empty);
+                    // A row's text is one string for every entry that names the row, and so is its cut.
+                    var shared = e.Template is null ? cutRows ??= new Dictionary<string, string>(ReferenceEqualityComparer.Instance) : null;
+                    int cuts = shared?.Count ?? 0;
+                    CutToLimits(ref header, ref tmpl, ref exception, out rented, out int messageWas, out int exceptionWas, shared);
+                    wasCut = (messageWas | exceptionWas) != 0;
+                    if (shared is not null && shared.Count > cuts && logged.MessageTemplatePoolIndex >= 0)
+                        ownText += HotTierSegment.ManagedBytesOf(tmpl);
                 }
-                else
-                    refused++;
+                try
+                {
+                    if (tier.TryWrite(header, e.Payload, tmpl, exception, svcKept))
+                    {
+                        ownText += OwnManagedBytes(in logged, tmpl, svcKept);
+                        NotifyEventWritten(in header, tmpl ?? string.Empty);
+                        // Counted as it is kept, not as it is cut, and only on a level the despill writes:
+                        // one an earlier run published keeps the events it has, as they were written.
+                        if (wasCut && (file.PublishedLevels & (1 << (int)e.Level)) == 0) cut++;
+                    }
+                    else
+                        refused++;
+                }
+                finally
+                {
+                    if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                }
             }
             while (reader.TryReadNext(out e));
         }
@@ -1604,6 +1638,7 @@ public sealed partial class StorageEngine
         try
         {
             undecoded.Report(_logger, file.Path);
+            ReportCut(file.Path, cut);
             if (refused > 0)
                 // Cannot happen while the tier is sized from the block (CreateRecoveryTier) and the block
                 // admitted only what a tier takes (HotTierAdmission) — and it would be a loss if it did,
@@ -1614,6 +1649,32 @@ public sealed partial class StorageEngine
         catch (Exception) { /* the lines are lost */ }
         return tier;
     }
+
+    /// <summary>
+    /// The events of one log a walk cut to the limits in force (<see cref="CutToLimits"/>) and kept:
+    /// counted with those the door cuts (<see cref="IngestTruncated"/>), and named once, at the walk's end.
+    ///
+    /// <para>ONCE A LOG, however often it is read. A despill reads its block again after waiting for
+    /// room or after a flush that failed, as often as it fails, and a replay that fails hands its log to
+    /// the despill: the events are the same ones, and are counted and named by the first read that
+    /// finished.</para>
+    /// </summary>
+    private void ReportCut(string file, int count)
+    {
+        if (count <= 0) return;
+        lock (_cutReportedLock)
+            if (!_cutReported.Add(Path.GetFileNameWithoutExtension(file))) return;   // the block's name: a write-ahead log and a spill file of it are one log
+        Interlocked.Add(ref _ingestTruncated, count);
+        _logger.LogWarning(
+            "Log {File}: {Count} event(s) had a message template or an exception longer than this node admits now " +
+            "(Ingestion.MaxEventMessageBytes {MaxMessage} B, Ingestion.MaxEventExceptionBytes {MaxException} B). Each is " +
+            "written with that text cut to its limit, a mark at its end; the rest of the event is as it was logged",
+            file, count, _maxMessageBytes, _maxExceptionBytes);
+    }
+
+    /// <summary>The logs whose cut events have been counted (<see cref="ReportCut"/>), by block name; one entry for each log that had any.</summary>
+    private readonly HashSet<string> _cutReported = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Threading.Lock _cutReportedLock = new();
 
     /// <summary>
     /// The events of one log a walk read without their exception, whose decode failed on bytes that

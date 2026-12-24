@@ -81,6 +81,10 @@ services:
       # ── Ingestion limits (bytes) ──────────────────────────────────────────
       # Ameto__Ingestion__MaxBatchBytes: "4194304"        # default 4 MB — max CLEF body (POST /api/events)
       # Ameto__Ingestion__MaxEventPayloadBytes: "65536"   # default 64 KB — max properties per event (ring slab)
+      # Ameto__Ingestion__MaxEventMessageBytes: "1048576"    # default 1 MB — max message template per event (never more than 8 MB)
+      # Ameto__Ingestion__MaxEventExceptionBytes: "1048576"  # default 1 MB — max exception per event (never more than 8 MB)
+      #   A longer text is cut to its limit, a mark at its end, and its event is stored (counted in
+      #   ingestTruncated).
       # Ameto__Ingestion__MaxOtlpBatchBytes: "8388608"    # default 8 MB — max OTLP body (POST /otlp/v1/*)
       # Log ingest answers once events are in the hot tier and its WAL; with the flush behind
       # and every slot busy it spills to /data/wal/*.spill (durable, searchable once written
