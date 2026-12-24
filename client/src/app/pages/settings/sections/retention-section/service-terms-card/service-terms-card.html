@@ -1,0 +1,117 @@
+<app-section title="Terms by service">
+  <span class="sublabel">
+    A service listed here keeps its log events for its own number of days. An empty cell uses the term above.
+  </span>
+
+  @if (loadFailed()) {
+    <span class="sublabel err" role="alert">The terms by service could not be loaded.</span>
+  } @else if (!loaded()) {
+    <span class="sublabel">Loading…</span>
+  } @else {
+    @if (unreadable()) {
+      <div class="banner err" role="alert">
+        <lucide-icon name="triangle-alert" [size]="13" />
+        <span>
+          The saved terms by service could not be read. Until the table is saved again no log events are removed
+          for a term — the terms above included.
+        </span>
+      </div>
+    }
+
+    <div class="scroller">
+      <div class="terms" role="table" aria-label="Terms by service">
+        <div class="head line" role="row">
+          <span role="columnheader">Service</span>
+          @for (l of levels; track l.key) {
+            <span class="lvl" role="columnheader" [attr.aria-label]="l.name"><i class="dot" [class]="l.dot"></i>{{ l.short }}</span>
+          }
+          <span class="num" role="columnheader">Stored events</span>
+          <span role="columnheader">Oldest event</span>
+          <span role="columnheader"></span>
+        </div>
+        @for (r of rows(); track r.service; let i = $index) {
+          <div class="row line" role="row">
+            <span class="name" role="cell">
+              <span class="service" [title]="r.service">{{ r.service }}</span>
+              @if (r.service === auditService) {
+                <span class="tag">AI calls audit</span>
+              }
+            </span>
+            @for (l of levels; track l.key; let k = $index) {
+              <span role="cell">
+                <input
+                  class="days"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  [value]="r.cells[k]"
+                  [placeholder]="inherited()[k]"
+                  [disabled]="!canEdit()"
+                  [attr.aria-label]="r.service + ': ' + l.name + ', days'"
+                  [attr.aria-invalid]="invalid()?.row === i && invalid()?.level === k ? 'true' : null"
+                  (input)="setCell(i, k, $any($event.target).value)"
+                />
+              </span>
+            }
+            <span class="num" role="cell">{{ r.stored }}</span>
+            <span class="muted" role="cell">{{ r.oldest }}</span>
+            <span role="cell">
+              @if (canEdit()) {
+                <button type="button" class="remove" [attr.aria-label]="'Remove ' + r.service" (click)="remove(i)">
+                  <lucide-icon name="x" [size]="13" />
+                </button>
+              }
+            </span>
+          </div>
+        } @empty {
+          <div class="none" role="row"><span role="cell">No service has a term of its own.</span></div>
+        }
+      </div>
+    </div>
+
+    @if (canEdit()) {
+      <form class="add" (submit)="$event.preventDefault(); add()">
+        <label class="sr-only" for="st-service">Service name</label>
+        <input
+          id="st-service"
+          class="name-input"
+          placeholder="Service name"
+          autocomplete="off"
+          list="st-known"
+          [value]="newService()"
+          (input)="newService.set($any($event.target).value)"
+        />
+        <datalist id="st-known">
+          @for (s of suggestions(); track s) {
+            <option [value]="s"></option>
+          }
+        </datalist>
+        <button type="submit" class="btn" [disabled]="!newService().trim()">
+          <lucide-icon name="plus" [size]="13" />
+          Add service
+        </button>
+      </form>
+    }
+
+    <p class="note">
+      <lucide-icon name="info" [size]="13" />
+      <span>
+        A shorter term also removes events that are already stored — within a day. A longer term keeps what is still
+        there; it cannot bring back what was removed.
+      </span>
+    </p>
+
+    @if (canEdit()) {
+      <div class="card-footer">
+        @if (error(); as err) {
+          <span class="save-error" role="alert">{{ err }}</span>
+        } @else {
+          <span></span>
+        }
+        <button type="button" class="btn primary" [disabled]="saving()" (click)="save()">
+          <lucide-icon [name]="saving() ? 'loader-circle' : 'save'" [size]="13" />
+          {{ saving() ? 'Saving…' : 'Save' }}
+        </button>
+      </div>
+    }
+  }
+</app-section>

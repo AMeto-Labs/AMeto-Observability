@@ -19,6 +19,12 @@ const STORAGE_LIMIT = {
           tracesBytes: 0, metricsBytes: 0, databaseBytes: 0, otherBytes: 11 * 1024 ** 3 },
   lastRemoval: null, shortened: [], unkept: null,
 };
+/** What `GET /api/retention/services` answers with one service listed. */
+const TERMS = {
+  unreadable: false,
+  services: [{ service: 'gateway', verboseDays: null, debugDays: 1, informationDays: 7, warningDays: null,
+               errorDays: null, fatalDays: null, storedEvents: 1200, oldestEvent: null }],
+};
 const POLICY = {
   verboseDays: 3, debugDays: 5, informationDays: 14, warningDays: 30,
   errorDays: 60, fatalDays: 90, metricsDays: 30, tracesDays: 7,
@@ -64,8 +70,11 @@ describe('Settings — a section that was never touched is not dirty', () => {
     // from the same response, so any difference between them afterwards is the component's
     // own doing rather than the user's.
     const http = TestBed.inject(HttpTestingController);
-    const req = http.expectOne(r => r.url.includes('retention'));
+    const req = http.expectOne('/api/retention');
     req.flush(POLICY);
+    // The card of terms by service loads its table and the names it offers: loaded, not edited.
+    http.expectOne('/api/retention/services').flush(TERMS);
+    http.expectOne(r => r.url.startsWith('/api/events/services')).flush([]);
     // The tab's second card loads its own limit, and shows it as loaded: not an edit either.
     http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
     await f.whenStable();
@@ -81,7 +90,9 @@ describe('Settings — a section that was never touched is not dirty', () => {
     const f = TestBed.createComponent(RetentionSectionComponent);
     await f.whenStable();
     const http = TestBed.inject(HttpTestingController);
-    http.expectOne(r => r.url.includes('retention')).flush(POLICY);
+    http.expectOne('/api/retention').flush(POLICY);
+    http.expectOne('/api/retention/services').flush(TERMS);
+    http.expectOne(r => r.url.startsWith('/api/events/services')).flush([]);
     http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
     await f.whenStable();
     const el = f.nativeElement as HTMLElement;
@@ -112,13 +123,50 @@ describe('Settings — a section that was never touched is not dirty', () => {
     // And the policy card alone.
     await setDays('4');
     expect(dirty.dirtyTabsList()).toEqual(['retention']);
+    // What the policy card shows is what an empty cell below it uses, edit and all.
+    const cell = el.querySelector<HTMLInputElement>('app-service-terms-card input.days')!;
+    expect(cell.placeholder).toBe('4');
+    await setDays('3');
+    expect(dirty.dirtyTabsList()).toEqual([]);
+
+    // The card of terms by service alone: an edit there is the tab's too.
+    cell.value = '2';
+    cell.dispatchEvent(new Event('input'));
+    await f.whenStable();
+    expect(dirty.dirtyTabsList()).toEqual(['retention']);
+    cell.value = '';
+    cell.dispatchEvent(new Event('input'));
+    await f.whenStable();
+    expect(dirty.dirtyTabsList()).toEqual([]);
+  });
+
+  it('retention section: an empty cell of a service shows no term until the policy is loaded, then the policy\'s', async () => {
+    const f = TestBed.createComponent(RetentionSectionComponent);
+    await f.whenStable();
+    const http = TestBed.inject(HttpTestingController);
+    const policy = http.expectOne('/api/retention');
+    // The table of services lands first: the form above still holds the values it was made with, which are nobody’s policy.
+    http.expectOne('/api/retention/services').flush(TERMS);
+    http.expectOne(r => r.url.startsWith('/api/events/services')).flush([]);
+    http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
+    await f.whenStable();
+    const cells = () => [...(f.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('app-service-terms-card input.days')];
+    expect(cells().map(c => c.placeholder)).toEqual(['', '', '', '', '', '']);
+
+    policy.flush(POLICY);
+    await f.whenStable();
+
+    expect(cells().map(c => c.placeholder)).toEqual(['3', '5', '14', '30', '60', '90']);
+    http.verify();
   });
 
   it('retention section: the eight windows are two columns of four, levels first', async () => {
     const f = TestBed.createComponent(RetentionSectionComponent);
     await f.whenStable();
     const http = TestBed.inject(HttpTestingController);
-    http.expectOne(r => r.url.includes('retention')).flush(POLICY);
+    http.expectOne('/api/retention').flush(POLICY);
+    http.expectOne('/api/retention/services').flush(TERMS);
+    http.expectOne(r => r.url.startsWith('/api/events/services')).flush([]);
     http.expectOne('/api/storage-limit').flush(STORAGE_LIMIT);
     await f.whenStable();
     const el = f.nativeElement as HTMLElement;
@@ -131,7 +179,10 @@ describe('Settings — a section that was never touched is not dirty', () => {
     expect(rows.every(r => r.querySelector('.dot') !== null)).toBe(true);
     // The tab's cards, in the order of the page.
     expect([...el.querySelectorAll('.section__title')].map(t => t.textContent!.trim()))
-      .toEqual(['Retention policy', 'Storage limit']);
+      .toEqual(['Retention policy', 'Terms by service', 'Storage limit']);
+    // An empty cell of a service's row shows the term the card above has for its level.
+    expect([...el.querySelectorAll<HTMLInputElement>('app-service-terms-card input.days')].map(c => c.placeholder))
+      .toEqual(['3', '5', '14', '30', '60', '90']);
   });
 
   it('users section: mounting, with both loads landing, reports nothing dirty', async () => {

@@ -11,6 +11,7 @@ import {
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
 import { StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
+import { ServiceTermsRow, ServiceTermsStatus } from '../models/service-terms.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import { CompareTracesDto, LatencyServiceDto, SpanDto, SpanQueryParams, TraceQueryRequest, TraceRowDto, TraceStatsDto } from '../models/span.model';
@@ -436,6 +437,16 @@ export class ApiService {
 
   runRetention(): Observable<RetentionRunResult> {
     return this.http.post<RetentionRunResult>('/api/retention/run', null);
+  }
+
+  /** The services that keep their log events for their own number of days. */
+  getServiceTerms(): Observable<ServiceTermsStatus> {
+    return this.http.get<ServiceTermsStatus>('/api/retention/services');
+  }
+
+  /** Saves the whole table, in its order. */
+  putServiceTerms(services: ServiceTermsRow[]): Observable<ServiceTermsStatus> {
+    return this.http.put<ServiceTermsStatus>('/api/retention/services', { services });
   }
 
   getStorageLimit(): Observable<StorageLimitStatus> {
