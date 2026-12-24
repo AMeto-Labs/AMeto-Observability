@@ -1,0 +1,48 @@
+<section>
+  <h2 class="qs-title">Saved
+    <button type="button" class="qs-add" aria-label="Save the query" title="Save the query" (click)="keep.emit()"><lucide-icon name="plus" [size]="13" /></button>
+  </h2>
+  @for (s of saved(); track s.id) {
+    <button type="button" class="qs-item" [class.on]="s.id === openId()" [title]="s.query" (click)="openSaved.emit(s)">
+      <lucide-icon name="book-open" [size]="13" /><span class="qs-text">{{ s.name }}</span>
+    </button>
+  } @empty {
+    <p class="qs-none">Queries you save are listed here. Only you see them.</p>
+  }
+</section>
+
+@if (history().length > 0) {
+  <section>
+    <h2 class="qs-title">History</h2>
+    @for (q of history(); track q) {
+      <div class="qs-pair">
+        <button type="button" class="qs-item qs-code" [title]="q" (click)="openText.emit(q)">
+          <lucide-icon name="history" [size]="13" /><span class="qs-text">{{ oneLine(q) }}</span>
+        </button>
+        <button type="button" class="qs-drop" aria-label="Remove from the history" title="Remove" (click)="forget.emit(q)"><lucide-icon name="x" [size]="11" /></button>
+      </div>
+    }
+  </section>
+}
+
+<section>
+  <h2 class="qs-title">Fields <span class="qs-when">last 24 h</span></h2>
+  <label class="qs-search">
+    <lucide-icon name="search" [size]="12" />
+    <input type="search" placeholder="Find a field" aria-label="Find a field" [value]="wanted()" (input)="wanted.set($any($event.target).value)" />
+  </label>
+  @for (f of listed(); track f.path) {
+    <button type="button" class="qs-field" [title]="f.path + ' · ' + shareOf(f)" (click)="insert.emit(f.path)">
+      @let path = ends(f.path);
+      <span class="qs-path"><span class="qs-text">{{ path[0] }}</span><span class="qs-end">{{ path[1] }}</span></span>
+      @if (f.document) { <span class="qs-badge" [attr.data-format]="f.document">{{ f.document }}</span> }
+      @else { <span class="qs-type">{{ f.type }}</span> }
+    </button>
+  }
+  @if (hidden() > 0) { <p class="qs-none">{{ hidden() }} more: type a part of the name.</p> }
+  @switch (fieldsState()) {
+    @case ('loading') { <p class="qs-none">Reading the newest events…</p> }
+    @case ('failed') { <p class="qs-none">The fields could not be read. <button type="button" class="qs-link" (click)="reload.emit()">Try again</button></p> }
+    @default { @if (listed().length === 0) { <p class="qs-none">No field has that in its name.</p> } }
+  }
+</section>

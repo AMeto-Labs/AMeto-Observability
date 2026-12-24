@@ -112,6 +112,18 @@ internal sealed class AuthDatabase
             CREATE INDEX IF NOT EXISTS ix_search_history_v2_user
                 ON search_history_v2(username, scope, pinned, updated_at DESC);
 
+            -- Queries kept by name on the Query page (SavedQueryStore): each user's own.
+            CREATE TABLE IF NOT EXISTS saved_queries (
+                id         TEXT    PRIMARY KEY,
+                username   TEXT    NOT NULL,
+                name       TEXT    NOT NULL,
+                name_key   TEXT    NOT NULL,   -- the name in capitals: NOCASE knows no letters but the Latin ones
+                query      TEXT    NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_saved_queries_name
+                ON saved_queries(username, name_key);
+
             -- One row per signed-in browser. The refresh cookie names the row and a generation
             -- under an HMAC, so nothing here is a credential; see AuthSessions. Times are unix ms.
             CREATE TABLE IF NOT EXISTS auth_sessions (
