@@ -52,3 +52,7 @@
 <app-service-terms-card [policy]="shownPolicy()" />
 
 <app-storage-limit-card />
+
+@if (isAdmin()) {
+  <app-delete-events-card />
+}

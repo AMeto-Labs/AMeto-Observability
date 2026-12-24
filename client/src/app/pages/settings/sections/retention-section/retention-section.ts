@@ -16,6 +16,8 @@ import { RetentionDto, RetentionRunResult } from '../../../../core/models/retent
 import { SettingsDirtyService } from '../../settings-dirty.service';
 import { StorageLimitCardComponent } from './storage-limit-card/storage-limit-card';
 import { ServiceTermsCardComponent } from './service-terms-card/service-terms-card';
+import { DeleteEventsCardComponent } from './delete-events-card/delete-events-card';
+import { AuthService } from '../../../../core/services/auth.service';
 
 interface DayField {
   key: keyof RetentionDto;
@@ -25,7 +27,10 @@ interface DayField {
 
 @Component({
   selector: 'app-retention-section',
-  imports: [LucideAngularModule, FormsModule, SectionComponent, StorageLimitCardComponent, ServiceTermsCardComponent],
+  imports: [
+    LucideAngularModule, FormsModule, SectionComponent, StorageLimitCardComponent, ServiceTermsCardComponent,
+    DeleteEventsCardComponent,
+  ],
   templateUrl: './retention-section.html',
   styleUrl: './retention-section.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -33,6 +38,9 @@ interface DayField {
 export class RetentionSectionComponent implements OnInit {
   private readonly api = inject(ApiService);
   private readonly dirtyService = inject(SettingsDirtyService);
+
+  /** Deleting events by a filter is an administrator's: nobody else is shown the card, or answered by the server. */
+  readonly isAdmin = inject(AuthService).isAdmin;
 
   /** `RetentionMath.MaxDays` on the server: 100 years, how "keep forever" is spelled (#130). */
   readonly maxDays = 36_500;

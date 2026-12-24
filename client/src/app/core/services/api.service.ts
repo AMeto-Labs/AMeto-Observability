@@ -12,6 +12,7 @@ import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
 import { StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
 import { ServiceTermsRow, ServiceTermsStatus } from '../models/service-terms.model';
+import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '../models/log-deletion.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import { CompareTracesDto, LatencyServiceDto, SpanDto, SpanQueryParams, TraceQueryRequest, TraceRowDto, TraceStatsDto } from '../models/span.model';
@@ -456,6 +457,21 @@ export class ApiService {
 
   putStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitStatus> {
     return this.http.put<StorageLimitStatus>('/api/storage-limit', limit);
+  }
+
+  /** Counts what a filter matches in a range and holds the files that have a match, for a confirmation to name. */
+  previewLogDeletion(request: LogDeletionPreviewRequest): Observable<LogDeletionPreview> {
+    return this.http.post<LogDeletionPreview>('/api/events/deletions/preview', request);
+  }
+
+  /** Deletes what a preview counted; `events` repeats its count. */
+  confirmLogDeletion(preview: number, events: number): Observable<LogDeletionRow> {
+    return this.http.post<LogDeletionRow>('/api/events/deletions', { preview, events });
+  }
+
+  /** The deletions by a filter, newest first. */
+  getLogDeletions(): Observable<{ deletions: LogDeletionRow[] }> {
+    return this.http.get<{ deletions: LogDeletionRow[] }>('/api/events/deletions');
   }
 
   getDiagnostics(): Observable<DiagnosticsDto> {
