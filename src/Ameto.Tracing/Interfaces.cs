@@ -723,6 +723,29 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default);
 
     /// <summary>
+    /// The same, at most <paramref name="maxSpans"/> of them — the earliest — and in <paramref name="report"/> what
+    /// the read could not give (Д5): spans past the limit, a file that would not open right now, one that is damaged
+    /// or gone. The report is complete before the first span is handed over — so a caller that writes the trace out
+    /// as it comes can say first that it is not the whole of it — and, for a trace of no spans, when the read ends.
+    /// </summary>
+    /// <param name="maxSpans">At least 1; <c>int.MaxValue</c> for no limit.</param>
+    IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        TraceReadsOverGetTrace.GetAsync(this, traceId, report, maxSpans, ct);
+
+    /// <summary>
+    /// The spans of many traces at once (Д5): of each trace of <paramref name="read"/>, the spans of its window the
+    /// filter selects, each once — in no order, the traces' spans among each other — and in
+    /// <paramref name="report"/>, once the enumeration ends, which of the traces were not read whole, and why.
+    ///
+    /// <para>For a caller that met traces by some of their spans and needs all of them — a page of TraceQL rows. The
+    /// store finds the traces' blocks in its trace-id index and reads each block once, however many of the traces
+    /// have spans in it. The spans are handed over as they are read and none is kept: what the read holds is an id
+    /// for each, up to its limits.</para>
+    /// </summary>
+    IAsyncEnumerable<SpanRecord> ReadTracesAsync(TraceRead read, TraceReadReport report, CancellationToken ct = default) =>
+        TraceReadsOverGetTrace.ReadAsync(this, read, report, ct);
+
+    /// <summary>
     /// Returns spans whose start time falls within [from, to], optionally filtered
     /// by service name and/or span name substring. <paramref name="attrHints"/> are
     /// necessary attribute conditions — storage may use them to skip data that

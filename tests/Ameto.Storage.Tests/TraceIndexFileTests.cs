@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Xunit.Abstractions;
@@ -133,6 +134,68 @@ public sealed class TraceIndexFileTests : IDisposable
         Assert.Equal(61, hits.Count);
         for (ulong seg = 100; seg < 160; seg++)
             Assert.Contains(hits, h => h.SegmentId == seg);
+    }
+
+    /// <summary>
+    /// Asked for blocks, a run answers with one hit a segment — the key's rows counted by block, whichever trace's they
+    /// are — over every entry of the key, however many blocks of the FILE those fill, and keeps no offset.
+    /// </summary>
+    [Fact]
+    public void Asked_for_blocks_a_run_counts_the_rows_of_a_key_in_each()
+    {
+        const int Traces = 3_000;
+        var w = new TraceIndexWriter();
+        for (int i = 0; i < 500; i++) w.Add(Id(i), segmentId: 1, Offsets(i, 2));
+        for (uint t = 0; t < Traces; t++)
+        {
+            w.Add(new TraceId(0, t + 1), segmentId: 7, [t, 10_000 + t, 50_000]);   // blocks 0, 2 and 3, and 12
+            w.Add(new TraceId(0, t + 1), segmentId: 3, [4_096 * 5 + t % 4_096]);
+        }
+        w.Add(Id(42), segmentId: 9, [4_095, 4_096]);
+        var run = w.Write(Path_("blocks.tix"), level: 2, coveredSegments: []);
+        using var r = TraceIndexReader.Open(run.FilePath)!;
+
+        var hits = new List<TraceIndexHit>();
+        Assert.Equal(TraceIndexOutcome.Found, r.Lookup(0, hits, rowsPerBlock: 4_096));
+        Assert.Equal([3UL, 7UL], hits.Select(h => h.SegmentId));
+        Assert.Equal([5u, Traces], hits[0].Offsets);
+        Assert.Equal([0u, Traces, 2u, 2_288u, 3u, 712u, 12u, Traces], hits[1].Offsets);
+
+        hits.Clear();
+        Assert.Equal(TraceIndexOutcome.Found, r.Lookup(TraceIndexFileTestsAccess.Key(Id(42)), hits, rowsPerBlock: 4_096));
+        Assert.Equal([0u, 1u, 1u, 1u], hits.Single(h => h.SegmentId == 9).Offsets);
+
+        // And what it allocates is the answer's, not the key's: three thousand traces' entries hold twelve thousand offsets.
+        hits = new List<TraceIndexHit>(16);
+        var spent = AllocationWindows.Measure(below: 12_000, _ => { hits.Clear(); r.Lookup(0, hits, rowsPerBlock: 4_096); });
+        Assert.True(spent.Fewest < 12_000, $"{spent.Fewest:N0} bytes for two segments' blocks");
+    }
+
+    /// <summary>
+    /// A key over more blocks of the file than a lookup for blocks reads is not answered for, and nothing of it is said
+    /// as if it were all; the key beside it is, and asked for offsets the run holds them to the last.
+    /// </summary>
+    [Fact]
+    public void A_key_of_too_many_blocks_is_not_answered_for_in_blocks()
+    {
+        const int Traces = 80_000;
+        var w = new TraceIndexWriter();
+        for (uint t = 0; t < Traces; t++) w.Add(new TraceId(0, t + 1), segmentId: 7, [t]);
+        w.Add(Id(42), segmentId: 7, [1, 2]);
+        var run = w.Write(Path_("wide.tix"), level: 2, coveredSegments: [7]);
+        using var r = TraceIndexReader.Open(run.FilePath)!;
+        int read = 0;
+        r._beforeBlockReadForTest = _ => read++;
+
+        var hits = new List<TraceIndexHit> { new(1, []) };
+        Assert.Equal(TraceIndexOutcome.Unreadable, r.Lookup(0, hits, rowsPerBlock: 4_096));
+        Assert.Equal((1, TraceIndexReader.MaxBlocksTallied), (hits.Count, read));
+        Assert.Equal(TraceIndexOutcome.Found, r.Lookup(TraceIndexFileTestsAccess.Key(Id(42)), hits, rowsPerBlock: 4_096));
+        Assert.Equal([0u, 2u], hits[^1].Offsets);
+
+        hits.Clear();
+        Assert.Equal(TraceIndexOutcome.Found, r.Lookup(0, hits));
+        Assert.Equal(Traces, hits.Count);
     }
 
     [Fact]

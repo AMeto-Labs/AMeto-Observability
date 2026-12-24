@@ -507,17 +507,29 @@ public static partial class TraceQLExecutor
     {
         SpanRecord? root = null;
         bool hasErr = false;
+        long place  = long.MaxValue;
         services.Clear();
 
         foreach (var s in spans)
         {
+            if (s.StartTimeUnixNano < place) place = s.StartTimeUnixNano;
             if (s.ParentSpanId.IsEmpty) root = s;
             if (s.Status == SpanStatusCode.Error) hasErr = true;
             services.Add(s.ServiceName);
         }
         bool ofRoot = root is not null;
         root ??= spans.MinBy(s => s.StartTimeUnixNano)!;
+        return RowOf(root, ofRoot, hasErr, [.. services], spans.Count, place, partial: null);
+    }
 
+    /// <summary>
+    /// The row of a trace whose matching spans are known: <paramref name="root"/> — the span it shows — and what the
+    /// rest add to it. One place for the two that build one: a page's rows of its own spans, and the pager's
+    /// (<see cref="TraceQLPager"/>), of the trace's.
+    /// </summary>
+    internal static TraceRowDto RowOf(
+        SpanRecord root, bool ofRoot, bool hasErr, string[] services, int spanCount, long placeNano, string? partial)
+    {
         // OUT OF THE BLOB, NOT OUT OF THE MEMOISED DICTIONARY — the same walk the trace list
         // makes, for the same reason and over the same records. `root.Attributes` was the FIRST
         // touch of a hot-tier record's blob here, so the lazy decode ran per page: a Dictionary,
@@ -533,15 +545,17 @@ public static partial class TraceQLExecutor
             SpanId            = root.SpanId.ToString(),
             Name              = root.Name,
             ServiceName       = root.ServiceName,
-            Services          = [.. services],
+            Services          = services,
             Status            = hasErr ? "Error" : root.Status.ToString(),
             HttpMethod        = httpMethod,
             HttpPath          = httpPath,
             HttpStatusCode    = root.HttpStatusCode != 0 ? root.HttpStatusCode : null,
             StartTimeUnixNano = root.StartTimeUnixNano,
             DurationNanos     = root.DurationNanos,
-            SpanCount         = spans.Count,
+            SpanCount         = spanCount,
             HasRoot           = ofRoot ? true : null,
+            Partial           = partial,
+            PlaceNano         = placeNano,
         };
     }
 

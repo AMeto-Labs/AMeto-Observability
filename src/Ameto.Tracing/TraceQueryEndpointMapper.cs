@@ -23,6 +23,15 @@ public static class TraceQueryEndpointMapper
     /// </summary>
     internal const string SpanUnreadableHeader = "X-Ameto-Span-Unreadable";
 
+    /// <summary>
+    /// On a trace read by its id — the detail, the flame graph — when it may lack spans (Д5): <c>unreadable</c>, a file
+    /// that holds or held them is damaged or gone; <c>retry</c>, one could not be read right now, or the store is still
+    /// loading; <c>limit</c> (<see cref="TraceReadReport.CodeOf"/>). On the compare view, which of the two:
+    /// <c>a=retry, b=unreadable</c>. Absent when the trace was read whole — and it is on the flame graph's 404 too, for
+    /// "not found" of a store with a hole in it is not "there is none".
+    /// </summary>
+    internal const string TraceIncompleteHeader = "X-Ameto-Trace-Incomplete";
+
     public static void MapTraceEndpoints(this WebApplication app)
     {
         // All trace read endpoints require the Traces view scope (admin bypasses).
@@ -221,8 +230,8 @@ public static class TraceQueryEndpointMapper
             int limit = Math.Clamp(req.Limit, 1, 1000);
 
             var provider = ctx.RequestServices.GetRequiredService<ITraceProvider>();
-            TraceQueryPage page;
-            try { page = await TraceQLExecutor.ExecuteAsync(provider, predicate, from, to, limit, ctx.RequestAborted); }
+            List<TraceRowDto> rows;
+            try { rows = await NewestTracesAsync(provider, predicate, from, to, limit, ctx.RequestAborted); }
             catch (TraceQLException ex)
             {
                 // A query that parsed and could not be run to the end: a regular expression past its
@@ -233,7 +242,7 @@ public static class TraceQueryEndpointMapper
                 return;
             }
             if (TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
-            await ctx.Response.WriteAsJsonAsync(page.Rows);
+            await ctx.Response.WriteAsJsonAsync(rows);
         });
 
         // GET /api/traces/query/stream?ql=&from=&to=&max=&ticket=   — TraceQL over SSE
@@ -268,19 +277,11 @@ public static class TraceQueryEndpointMapper
                     return;
                 }
 
-                // ONE BUDGET FOR THE STREAM: its pages are one query, so their matches are timed
-                // together. A budget per page would let a stream of max / QlStreamPageSize pages
+                // ONE PAGER, ONE BUDGET FOR THE STREAM: its pages are one query, so their matches are
+                // timed together. A budget per page would let a stream of max / QlStreamPageSize pages
                 // match for that many times TraceQLMatchBudget.Limit.
-                var budget = new TraceQLMatchBudget();
-                var end = await StreamTracePagesAsync(ctx, sse, max, QlStreamPageSize, from, to,
-                    async (pageTo, size, ct) =>
-                    {
-                        var p = await TraceQLExecutor.ExecuteAsync(
-                            provider, new SpanPredicateEvaluator(predicate, budget), from, pageTo, size, ct);
-                        return new TracePage(p.Rows, p.ScanFloorNano, p.Unreadable);
-                    });
-
-                await FinishStreamAsync(sse, end, ctx);
+                var pager = new TraceQLPager(provider, predicate, SpanScan.NanosOf(from), SpanScan.NanosOf(to));
+                await FinishStreamAsync(sse, await StreamTraceQLAsync(ctx, sse, max, pager), ctx);
             }
             catch (OperationCanceledException) { /* client disconnected */ }
             catch (TraceQLException ex)
@@ -401,11 +402,17 @@ public static class TraceQueryEndpointMapper
 
         Utf8JsonWriter? json    = null;
         long            flushed = 0;
+        var             report  = new TraceReadReport();
         try
         {
-            await foreach (var s in provider.GetTraceAsync(tid, ctx.RequestAborted))
+            await foreach (var s in provider.GetTraceAsync(tid, report, int.MaxValue, ctx.RequestAborted))
             {
-                json ??= TraceDetailJson.BeginArray(ctx);
+                if (json is null)
+                {
+                    // The report is complete before the first span comes, and no byte is sent before it.
+                    SayIncomplete(ctx, TraceReadReport.CodeOf(report.Gaps));
+                    json = TraceDetailJson.BeginArray(ctx);
+                }
                 TraceDetailJson.WriteSpan(json, s);
 
                 if (json.BytesCommitted + json.BytesPending - flushed < TraceDetailJson.FlushThresholdBytes)
@@ -422,7 +429,11 @@ public static class TraceQueryEndpointMapper
             // with no spans". A trace that did come back was read whole, inside the engine.
             if (json is null && TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
 
-            json ??= TraceDetailJson.BeginArray(ctx);
+            if (json is null)
+            {
+                SayIncomplete(ctx, TraceReadReport.CodeOf(report.Gaps));
+                json = TraceDetailJson.BeginArray(ctx);
+            }
             json.WriteEndArray();
             json.Flush();
             await body.FlushAsync();
@@ -454,14 +465,22 @@ public static class TraceQueryEndpointMapper
         // Both traces are collected before anything is written, as before: a lookup that fails is
         // still a 500 before the response has started. What is collected is the records the
         // provider already holds — no DTO, no dictionary, no decode memoised onto the hot tier.
-        var taskA = CollectSpansRawAsync(provider, tidA, ctx.RequestAborted);
-        var taskB = CollectSpansRawAsync(provider, tidB, ctx.RequestAborted);
+        var (reportA, reportB) = (new TraceReadReport(), new TraceReadReport());
+        var taskA = CollectSpansRawAsync(provider, tidA, reportA, ctx.RequestAborted);
+        var taskB = CollectSpansRawAsync(provider, tidB, reportB, ctx.RequestAborted);
         await Task.WhenAll(taskA, taskB);
 
         // Asked again after the read (#95): the route's check came before it, and a store closing
         // in between answers empty arrays, not two traces.
         if (TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
 
+        SayIncomplete(ctx, (TraceReadReport.CodeOf(reportA.Gaps), TraceReadReport.CodeOf(reportB.Gaps)) switch
+        {
+            (null, null)     => null,
+            ({ } a, null)    => $"a={a}",
+            (null, { } b)    => $"b={b}",
+            ({ } a, { } b)   => $"a={a}, b={b}",
+        });
         await TraceDetailJson.WriteCompareAsync(ctx, taskA.Result, taskB.Result);
     }
 
@@ -480,12 +499,14 @@ public static class TraceQueryEndpointMapper
             return;
         }
         var provider = ctx.RequestServices.GetRequiredService<ITraceProvider>();
-        var spans    = await CollectSpansRawAsync(provider, tid, ctx.RequestAborted);
+        var report   = new TraceReadReport();
+        var spans    = await CollectSpansRawAsync(provider, tid, report, ctx.RequestAborted);
 
         // Asked again after the read (#95), before a 404 says "trace not found" about a store that
         // closed after the route's check and refused the read.
         if (TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
 
+        SayIncomplete(ctx, TraceReadReport.CodeOf(report.Gaps));
         if (spans.Count == 0) { ctx.Response.StatusCode = 404; return; }
 
         await TraceFlamegraphJson.WriteAsync(ctx, spans);
@@ -625,10 +646,13 @@ public static class TraceQueryEndpointMapper
     /// computation backwards through the window — the very loop the Angular client ran across
     /// HTTP round trips, minus the round trips.
     ///
-    /// <para>Neither source can stream: TraceQLExecutor sorts globally and then truncates, and
-    /// GetTraceListAsync returns a finished list. Rewriting either into a streaming group-by is
-    /// not the answer — the spans of one trace are spread in time, so a row emitted before its
-    /// scan window closes can be emitted incomplete.</para>
+    /// <para>THE FILTER LIST'S STREAM ALONE since Д5: a TraceQL query's is <see cref="StreamTraceQLAsync"/>,
+    /// which keeps its own cursor. What is said below of the TraceQL fetch was measured when both came
+    /// through here, and is true of the scans that stream makes.</para>
+    ///
+    /// <para>The source cannot stream: GetTraceListAsync returns a finished list. Rewriting it into a
+    /// streaming group-by is not the answer — the spans of one trace are spread in time, so a row
+    /// emitted before its scan window closes can be emitted incomplete.</para>
     ///
     /// <para>WHAT THE PAGING COSTS, honestly. Each page re-enters the fetch over a narrower
     /// window, and what the narrower window saves differs by where the rows live:</para>
@@ -886,33 +910,26 @@ public static class TraceQueryEndpointMapper
             }
 
             // A SHORT PAGE IS NOT AN ENDING, and `page.Rows.Count < pageSize` must never be
-            // reinstated as one. Neither fetcher returns pageSize rows whenever pageSize rows
-            // exist — both over-fetch a fixed amount and POST-FILTER what comes back:
+            // reinstated as one. The fetch does not return pageSize rows whenever pageSize rows
+            // exist — it over-fetches a fixed amount and POST-FILTERS what comes back:
             //   * the filter list has no httpStatus parameter at all, so the endpoint fetches
             //     the newest min(1000, limit*3) traces and filters them here. At a 2% error
             //     rate ?httpStatus=5xx&max=2000 fills ~20 rows of a 500-row page;
             //   * GetTraceListAsync merges summaries UNFILTERED up to its own scan cap and only
-            //     then applies status/service/duration, so ?status=Error does the same;
-            //   * TraceQL asks its scan for limit*10 SELECTED spans and truncates to limit TRACES —
-            //     a span-rich trace turns those spans into far fewer traces, and the scan stops on
-            //     its budget as well as on its limit. It has no soft stop: the stream's deadline
-            //     cancels the scan's token, and the scan throws rather than answer part of a page.
+            //     then applies status/service/duration, so ?status=Error does the same.
             // Ending there sent `done` — a positive assertion that the list is complete — after
             // 20 of the 2000 error traces the user asked for, which is the exact complaint this
             // feature exists to answer. The honest signal is Capped: the fetch itself says
             // whether it stopped for want of room or for want of data.
-            if (!page.Capped) return EndOfWindow();
+            if (!page.Capped) return EndOfWindow(skippedRegion, unreadableRegion);
 
             // AN EMPTY PAGE IS NOT AN ENDING EITHER — zero is just the limiting case of short,
             // and it arrives for exactly the reasons the essay above lists. `?httpStatus=5xx`
             // over a month whose only 5xx traces are the OLDEST: the provider merges unfiltered,
             // truncates to the newest 1000 and reports Capped, and the post-filter here then
-            // matches NOTHING among them. TraceQL comes back empty too: a filter its hints do not
-            // express — an attribute, an OR — over a busy window can spend the scan's budget
-            // before it meets one span the query selects, and the scan says where it stopped.
-            // Ending on `page.Rows.Count == 0` sent
-            // `done` with zero rows over a window full of matches, and the page rendered
-            // "No traces found" for an incident three weeks back.
+            // matches NOTHING among them. Ending on `page.Rows.Count == 0` sent `done` with zero
+            // rows over a window full of matches, and the page rendered "No traces found" for an
+            // incident three weeks back.
             //
             // ── THE CURSOR IS THE OLDEST ROW THE PAGE RETURNED ────────────────────────────
             //
@@ -990,19 +1007,120 @@ public static class TraceQueryEndpointMapper
             // the window's own floor millisecond, which a zero-width window (ParseFromTo
             // validates nothing) reaches on its first page — and a stall reported as `done` is a
             // positive claim of completeness over rows demonstrably still unread.
-            if (nextNano <= fromNano) return EndOfWindow();
+            if (nextNano <= fromNano) return EndOfWindow(skippedRegion, unreadableRegion);
 
             cursorNano = nextNano;
         }
+    }
 
-        // The three ways a stream can reach the bottom of its window, in the order of what they
-        // withdraw. An unreadable segment is the strongest: it is the only one narrowing the
-        // window does not fix, so it must not be reported as if it were the budget.
-        StreamOutcome EndOfWindow() => new(
-            unreadableRegion ? StreamEnd.RegionUnreadable
-          : skippedRegion    ? StreamEnd.RegionSkipped
-          :                    StreamEnd.Complete,
-            skippedRegion, unreadableRegion);
+    /// <summary>
+    /// Streams up to <paramref name="max"/> rows of a TraceQL query, a page of <see cref="TraceQLPager"/> after another.
+    ///
+    /// <para>Not <see cref="StreamTracePagesAsync"/>, whose care is a cursor made of its rows in a window asked for in
+    /// milliseconds: this pager keeps its own cursor, in nanoseconds, and never moves it below what a page settled. So
+    /// nothing here is skipped by the paging, and a row is of the whole trace; what can be missing is what the pages say
+    /// — a segment that did not open, or an instant of more spans than a scan keeps.</para>
+    /// </summary>
+    private static async Task<StreamOutcome> StreamTraceQLAsync(HttpContext ctx, SseJsonWriter sse, int max, TraceQLPager pager)
+    {
+        var ct = ctx.RequestAborted;
+        using var deadline = new DeadlineScope(ct, StreamDeadline);   // cuts the reading, never a frame: see StreamTracePagesAsync
+        var scanCt = deadline.Token;
+        using var rowJson = new TraceStreamRowJson(ctx);              // the REST answers' bytes (issue #93)
+
+        int  emitted    = 0;
+        bool skipped    = false;
+        bool unreadable = false;   // sticky: the engine drops a vanished segment on the page that meets it
+        long startedAt  = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) >= StreamDeadline)
+                return await StoppedShortAsync(StreamEnd.Deadline);
+
+            TraceQueryPage page;
+            try
+            {
+                // Off the handler's thread: the reading blocks, and the keepalives need the handler free.
+                page = await AwaitWithKeepaliveAsync(
+                    Task.Run(() => pager.NextAsync(QlStreamPageSize, default, scanCt), scanCt), sse, StreamKeepalive, ct);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return await StoppedShortAsync(StreamEnd.Deadline);   // ours, not the client's
+            }
+            unreadable |= page.Unreadable;
+            skipped    |= page.RetryAboveNano is not null;   // a segment that did not open: its traces are on no page
+
+            if (await WriteRowsAsync(page.Rows)) return new StreamOutcome(StreamEnd.MaxRows, skipped, unreadable);
+
+            // Some traces of that instant are on no page, whatever is read below it: the list ends here, and says so.
+            if (page.InstantCut) return await StoppedShortAsync(StreamEnd.TimestampCollision);
+            if (pager.AtEnd)     return EndOfWindow(skipped, unreadable);
+            if (!pager.Moved)    return await StoppedShortAsync(StreamEnd.NoProgress);
+        }
+
+        // The rows of a page; true when the list is as long as was asked for.
+        async Task<bool> WriteRowsAsync(List<TraceRowDto> rows)
+        {
+            foreach (var row in rows)
+            {
+                await rowJson.WriteAsync(sse, row, ct);
+                if (++emitted >= max) return true;
+            }
+            return false;
+        }
+
+        // An ending that says the list is not whole: the rows already read that waited for their page go out first.
+        async Task<StreamOutcome> StoppedShortAsync(StreamEnd end)
+        {
+            await WriteRowsAsync(pager.TakeWaiting());
+            return new StreamOutcome(end, skipped, unreadable);
+        }
+    }
+
+    /// <summary>
+    /// The three ways a stream can reach the bottom of its window, in the order of what they withdraw. An unreadable
+    /// segment is the strongest: it is the only one narrowing the window does not fix, so it must not be reported as if
+    /// it were the budget.
+    /// </summary>
+    private static StreamOutcome EndOfWindow(bool skipped, bool unreadable) => new(
+        unreadable ? StreamEnd.RegionUnreadable
+      : skipped    ? StreamEnd.RegionSkipped
+      :              StreamEnd.Complete,
+        skipped, unreadable);
+
+    /// <summary>
+    /// The most rows the pages of one list go through by id. It has no deadline as the stream has, and in a store
+    /// without a trace-id index each of its fifty pages may go through <see cref="TraceQLPager.MaxReadRows"/>.
+    /// </summary>
+    private const long MaxListRows = 5_000_000;
+
+    /// <summary>
+    /// The newest <paramref name="limit"/> traces a TraceQL query selects — fewer only when the window holds no more, or
+    /// the query's scans have asked its filter about <see cref="SpanScan.DefaultBudget"/> spans between them: what one
+    /// page of it was bounded by — or its reads by id have gone through <see cref="MaxListRows"/>. Then the rows already
+    /// read whole fill the list, though a trace no scan got down to may belong between them: a window full of long
+    /// traces must not be answered with nothing.
+    /// </summary>
+    internal static async Task<List<TraceRowDto>> NewestTracesAsync(
+        ITraceProvider provider, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken ct,
+        int budget = SpanScan.DefaultBudget, long maxRows = MaxListRows)
+    {
+        var  pager    = new TraceQLPager(provider, predicate, SpanScan.NanosOf(from), SpanScan.NanosOf(to));
+        var  rows     = new List<TraceRowDto>();
+        long examined = 0;
+        while (!pager.AtEnd && pager.Moved && rows.Count < limit && examined < budget && pager.RowsRead < maxRows)
+        {
+            var page = await pager.NextAsync(limit - rows.Count,
+                new SpanScanLimits((int)(budget - examined), default), ct);
+            rows.AddRange(page.Rows);
+            examined += page.SpansExamined;
+        }
+        if (rows.Count < limit) rows.AddRange(pager.TakeWaiting());
+        if (rows.Count > limit) rows.RemoveRange(limit, rows.Count - limit);
+        return rows;
     }
 
     /// <summary>
@@ -1530,11 +1648,18 @@ public static class TraceQueryEndpointMapper
 
     // ── Misc helpers ──────────────────────────────────────────────────────────
 
+    /// <summary>Sets <see cref="TraceIncompleteHeader"/>; null — the read was whole — sets nothing.</summary>
+    private static void SayIncomplete(HttpContext ctx, string? gaps)
+    {
+        if (gaps is not null) ctx.Response.Headers[TraceIncompleteHeader] = gaps;
+    }
+
     private static async Task<List<SpanRecord>> CollectSpansRawAsync(
-        ITraceProvider provider, TraceId tid, CancellationToken ct)
+        ITraceProvider provider, TraceId tid, TraceReadReport report, CancellationToken ct)
     {
         var list = new List<SpanRecord>();
-        await foreach (var s in provider.GetTraceAsync(tid, ct))
+        // No span limit: a page that cut a trace would have to show that it did, and none does yet.
+        await foreach (var s in provider.GetTraceAsync(tid, report, int.MaxValue, ct))
             list.Add(s);
         return list;
     }
@@ -1608,6 +1733,21 @@ public sealed class TraceRowDto
     /// </list>
     /// </summary>
     public bool?    HasRoot           { get; init; }
+
+    /// <summary>
+    /// On a TraceQL row of the list (Д5): why the row may lack spans of its trace — <c>unreadable</c>, a file that
+    /// holds or held them is damaged or gone; <c>retry</c>, one could not be read right now; <c>limit</c>, the trace
+    /// has more than a row reads (<see cref="TraceReadReport.CodeOf"/>). Absent on a row of the whole trace: every
+    /// span of it the query selects.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string?  Partial           { get; init; }
+
+    /// <summary>
+    /// The row's place in a TraceQL list: the start of the earliest of its matching spans. Not the row's start,
+    /// which is that of the span it shows — a root its clock puts after its own child. Not on the wire.
+    /// </summary>
+    internal long   PlaceNano         { get; init; }
 }
 
 /// <summary>
