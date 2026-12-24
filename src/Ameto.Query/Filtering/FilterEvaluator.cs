@@ -1146,8 +1146,9 @@ public static class FilterEvaluator
     // Called before every fromJson eval. MatchAny handles the null/absent case.
     internal static bool LooksLikeJson(string s)
     {
-        if (s.Length == 0) return false;
-        var c = s[0];
+        int start = s.AsSpan().IndexOfAnyExcept(" \t\r\n");   // what JSON takes for white space
+        if (start < 0) return false;
+        var c = s[start];
         return c == '{' || c == '[' || c == '"'
             || c == 't' || c == 'f' || c == 'n'
             || (c >= '0' && c <= '9') || c == '-';

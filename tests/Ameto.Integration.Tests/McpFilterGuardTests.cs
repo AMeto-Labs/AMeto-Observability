@@ -1581,6 +1581,28 @@ public sealed class McpFilterGuardTests
         Assert.Contains("takes a number", PublishedToolBinder.Bind(tool, Json("""{"min":"Infinity"}""")).Error);
     }
 
+    /// <summary>
+    /// `UserId is not null` is a test beside a comparison and four words without one: called without its optional
+    /// parameter, the tool would quietly become a search for the words.
+    /// </summary>
+    [Fact]
+    public void AToolWhoseNullTestWouldBecomeWords_IsNotSaved()
+    {
+        var tool = new McpPublishedTool
+        {
+            Id = "t", Name = "orders_of", Description = "d",
+            Filter = "UserId is not null and Region = {region}", Parameters = [new() { Name = "region" }],
+        };
+        var problem = PublishedToolBinder.Validate(tool, []);
+        Assert.Contains("a search for these words", problem?.Error);
+        Assert.Equal("filter", problem?.Field);
+
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "UserId != null and Region = {region}" }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "from events where UserId is not null and Region = {region}" }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Parameters = [new() { Name = "region", Required = true }] }, []));
+        Assert.Null(PublishedToolBinder.Validate(tool with { Filter = "timeout expired and Region = {region}" }, []));
+    }
+
     [Fact]
     public void AToolsFilter_HasALength_AndADepth()
     {

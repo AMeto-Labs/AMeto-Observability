@@ -103,7 +103,45 @@ public sealed class AlertSmartApiTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal("select avg(Elapsed) where @l = 'Error' group by @service", body.GetProperty("query").GetString());
     }
 
+    /// <summary>
+    /// A rule may have been saved with words that are SQL's null test in a query. Split into groups it is a `select`, and
+    /// there too the filter has to come back word for word: otherwise every check of the rule fails, and it never fires.
+    /// </summary>
+    [Theory]
+    [InlineData("value is null")]
+    [InlineData("Object reference is null")]
+    [InlineData("Parameter is not null")]
+    [InlineData("@l = 'Error' and UserId is null")]
+    [InlineData("from events where UserId is not null")]
+    public async Task A_filter_with_a_null_test_or_its_words_can_be_measured_and_split(string filter)
+    {
+        var (status, body) = await PostAsync(As(), "/api/alerts/validate", new
+        {
+            source = "Log", filter, measure = new { kind = "countOf", property = "Elapsed" }, groupBy = new[] { "@service" },
+        });
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal($"select count(Elapsed) where {filter} group by @service", body.GetProperty("query").GetString());
+    }
+
     // ── Draft ─────────────────────────────────────────────────────────────────
+
+    /// <summary>A name that cannot stand bare comes into the rule in a spelling the rule reads.</summary>
+    [Fact]
+    public async Task Draft_spells_a_property_so_that_the_rule_can_read_it()
+    {
+        var admin = As();
+        var (status, draft) = await PostAsync(admin, "/api/alerts/draft",
+            new { query = "select sum(['1'].Order.Amount) where @l = 'Error' group by @Properties['1'].ServiceId, Order.Id, Headers['user-id']" });
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        string? property = draft.GetProperty("measures")[0].GetProperty("property").GetString();
+        var groupBy = draft.GetProperty("groupBy").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Equal("@Properties['1'].Order.Amount", property);
+        Assert.Equal(new[] { "@Properties['1'].ServiceId", "Order.Id", "@Properties.Headers['user-id']" }, groupBy);
+
+        var (ok, _) = await PostAsync(admin, "/api/alerts/validate", new { source = "Log", filter = "@l = 'Error'", measure = new { kind = "sum", property }, groupBy });
+        Assert.Equal(HttpStatusCode.OK, ok);
+    }
 
     [Fact]
     public async Task Draft_takes_a_logs_page_select_apart_and_keeps_a_search_whole()

@@ -167,6 +167,24 @@ public sealed class SelectQueryParserTests
     public void A_malformed_query_says_what_is_wrong(string text, string expected) =>
         Assert.Contains(expected, Error(() => AggregationParser.ParseStatement(text)));
 
+    /// <summary>A condition is parsed on its own, and a mistake in it is still said to be where it stands in the whole text.</summary>
+    [Theory]
+    [InlineData("select @t from events\nwhere @l = 'Error' ? = 'eu'")]
+    [InlineData("select @t, first(A where @l = 'Error' ? = 'eu') as a from events group by @t")]
+    [InlineData("select count(*) from events where @tr in (select @tr where B = 1 ? = 'eu')")]
+    public void A_mistake_in_a_condition_is_placed_in_the_whole_query(string text)
+    {
+        int at = text.IndexOf('?');
+        Assert.Contains($"pos {at}", Error(() => AggregationParser.ParseStatement(text.Replace("?", "Region"))));
+    }
+
+    [Fact]
+    public void A_mistake_in_the_condition_of_an_aggregation_is_placed_too()
+    {
+        const string text = "select count(*) where @l = 'Error' Region = 'eu' group by @service";
+        Assert.Contains($"pos {text.IndexOf("Region", StringComparison.Ordinal)}", Error(() => AggregationParser.Parse(text)));
+    }
+
     [Fact]
     public void A_list_of_fields_has_a_bound() =>
         Assert.Contains("At most 32 fields", Error(() => AggregationParser.ParseStatement(

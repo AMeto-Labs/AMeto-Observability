@@ -84,6 +84,53 @@ public sealed class NullTestTests
         Assert.False(CompiledFilter.Compile(filter).Matches(Without));
     }
 
+    /// <summary>
+    /// The aggregation endpoint and the alert rules read a `where` as they did before a query had this test: a rule saved with
+    /// such words goes on searching for them, and its filter comes back word for word.
+    /// </summary>
+    [Theory]
+    [InlineData("value is null", false)]
+    [InlineData("Object reference is null", false)]
+    [InlineData("Parameter is not null", false)]
+    [InlineData("@l = 'Information' and UserId is not null", true)]
+    [InlineData("from events where UserId is not null", true)]
+    public void A_plain_aggregation_keeps_its_filter_word_for_word(string filter, bool isTest)
+    {
+        string? kept = AggregationParser.Parse($"select count(*) where {filter} group by @service").FilterText;
+
+        Assert.Equal(filter, kept);
+        Assert.Equal(isTest, CompiledFilter.Compile(kept).Matches(With));
+        Assert.Equal(isTest, FilterParser.Parse(kept) is not FreeTextNode);
+    }
+
+    /// <summary>A text that is words after all is searched for as it was typed, its `not` included.</summary>
+    [Theory]
+    [InlineData("delete from t where a in (select b from c) and d is not null")]
+    [InlineData("d is not null and a in (select b from c)")]   // the parser gives up inside the subquery
+    public void Words_around_a_subquery_lose_nothing(string pasted)
+    {
+        string words = string.Join(' ', Assert.IsType<FreeTextNode>(FilterParser.Parse(pasted)).Terms);
+        Assert.Contains("d is not null", words);
+    }
+
+    /// <summary>The mistake is named, as it is beside the operator.</summary>
+    [Theory]
+    [InlineData("from events where UserId is not null and", "end of filter")]
+    [InlineData("from events where UserId is not null garbage", "'garbage'")]
+    [InlineData("from events where UserId is null )", ")")]
+    public void After_from_events_where_a_mistake_beside_it_is_refused(string filter, string at) =>
+        Assert.Contains(at.Trim('\''), Assert.Throws<FormatException>(() => FilterParser.Parse(filter)).Message);
+
+    [Fact]
+    public void A_long_chain_of_them_is_read_in_one_pass()
+    {
+        string chain = string.Join(" and ", Enumerable.Repeat("A is not null", 100_000)) + " and B = 1";
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var read  = AggregationParser.ReadNullTests(new Lexer(chain).Tokenise());
+        Assert.Equal(100_000, read.Count(static t => t.Kind == TokenKind.Ne));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"{clock.Elapsed}");   // 12 s and more when each removed a token
+    }
+
     /// <summary>The search box is where people paste an exception's message.</summary>
     [Theory]
     [InlineData("value is null")]

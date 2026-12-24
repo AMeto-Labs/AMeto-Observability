@@ -140,6 +140,37 @@ public sealed class SelectExecutorTests
         Assert.False(result.Partial);
     }
 
+    /// <summary>
+    /// A body kept as it came may start with a line break or a byte order mark. It is the same document, for a column and for
+    /// a filter alike.
+    /// </summary>
+    [Theory]
+    [InlineData("\n{\"a\":13}",                                        "fromJson(Body).a")]
+    [InlineData(" \t\r\n {\"a\":13}",                                 "fromJson(Body).a")]
+    [InlineData("\r\n<?xml version=\"1.0\"?>\n<R><Code>13</Code></R>", "fromXml(Body, '/R/Code')")]
+    [InlineData("\uFEFF<?xml version=\"1.0\"?><R><Code>13</Code></R>",  "fromXml(Body, '/R/Code')")]
+    [InlineData("\n<R><Code>13</Code></R>",                            "fromXml(Body, '/R/Code')")]
+    public async Task A_document_may_have_white_space_before_it(string body, string field)
+    {
+        var ev = Event(1, ("Body", body));
+
+        Assert.Equal("13", Assert.Single(Column(await RunAsync($"select {field} from events", [ev]))));
+        Assert.True(CompiledFilter.Compile($"{field} = 13").Matches(ev));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \n ")]
+    [InlineData("\uFEFF")]
+    public async Task White_space_alone_is_no_document(string body)
+    {
+        var ev = Event(1, ("Body", body));
+
+        Assert.Equal(["null"], Column(await RunAsync("select fromJson(Body).a from events", [ev])));
+        Assert.Equal(["null"], Column(await RunAsync("select fromXml(Body, '/R') from events", [ev])));
+        Assert.False(CompiledFilter.Compile("fromJson(Body).a = 13").Matches(ev));
+    }
+
     [Fact]
     public async Task Several_columns_read_one_document_and_several_events_their_own()
     {

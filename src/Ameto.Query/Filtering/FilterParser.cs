@@ -131,7 +131,10 @@ public sealed class FilterParser
         // test, or a bracket. Without one of those, whatever the parser could not use becomes
         // search terms, exactly as before.
         bool structural = StructuralTokenPresent(tokens, filter!);
-        if (structural || isQuery || HoldsSubquery(tokens)) AggregationParser.ReadNullTests(tokens);
+        var  words      = tokens;
+        if (structural || isQuery || HoldsSubquery(tokens)) tokens = AggregationParser.ReadNullTests(tokens);
+        // After `from events where` such a test is one, so a mistake beside it is named and not searched for.
+        structural |= isQuery && !ReferenceEquals(tokens, words);
 
         var parser = new FilterParser(tokens) { _subqueries = subqueries };
         try
@@ -146,7 +149,7 @@ public sealed class FilterParser
             // Country = 'y'` applied only the first clause, and a typo after a valid prefix
             // silently WIDENED the result set.
             if (!structural && !parser._subqueryRead)
-                return AllTermsAsFreeText(tokens);
+                return AllTermsAsFreeText(words);
 
             var t = parser.Peek();
             throw new FormatException(
@@ -166,7 +169,7 @@ public sealed class FilterParser
             // It is a refusal of what the parser DESCENDED into, not of parentheses as such:
             // `timeout ((((…` stops at "unknown function 'timeout'" before any group opens,
             // is prose by the rule above, and is searched for as it always was.
-            return AllTermsAsFreeText(tokens);
+            return AllTermsAsFreeText(words);
         }
     }
 
@@ -368,7 +371,8 @@ public sealed class FilterParser
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private FilterNode ParsePredicate()
     {
-        var t = Peek();
+        var t    = Peek();
+        int head = _pos;
 
         // Function calls: has(), isDefined(), startsWith(), contains(), ci_*
         if (t.Kind is TokenKind.Has or TokenKind.IsDefined)
@@ -925,11 +929,23 @@ public sealed class FilterParser
             return new CoalesceCompareNode(args, cmpOp, rhs);
         }
 
+        // `@Properties` with no name after it and no condition is a word, as any name is.
+        if (t.Kind == TokenKind.Ident && PropertyPath.IsPropertiesWord(t.Raw)
+            && PeekKind(1) is TokenKind.Eof or TokenKind.And or TokenKind.Or or TokenKind.RParen
+                           or TokenKind.Ident or TokenKind.Number or TokenKind.String)
+        {
+            _pos++;
+            var run = new List<string>(2) { t.Raw };
+            CollectFreeTextRun(run);
+            return new FreeTextNode(run.ToArray());
+        }
+
         // Comparison or 'in' expression
         // Parse the left-hand value first. Its [%] is any element when a condition follows (in, like, a comparison);
         // a path with one and nothing after it is refused below.
         object? lhv   = ParseValue(out string? lhProp, anyElement: true);
         int     lhAny = _anyElementAt;
+        bool    named = t.Kind == TokenKind.Ident && StartsWithPropertiesWord(t.Raw);
 
         // `not in` / `not like`: the infix negation. Only 'not (X in [...])' existed, and the
         // form everyone reaches for first fell through to the free-text branch — `@l not in
@@ -1040,13 +1056,19 @@ public sealed class FilterParser
             throw new FormatException(
                 $"Expected a condition after the property with [%] at pos {Peek().Pos}, as in items[%].id = 5");
 
+        // `@Properties.Error` alone is the word it was typed as, and never the level: it names a property. One in brackets
+        // is no word at all.
+        if (named && _pos != head + 1)
+            throw new FormatException(
+                $"Expected a condition after the property at pos {Peek().Pos}, as in {PropertyPath.PropertiesWord}['1'].Id = 5");
+
         // Bare level keyword: Error, Fatal, etc. → level filter — but only when the word
         // stands alone as the whole clause. It used to win over the free-text run on sight,
         // consuming one token and abandoning the rest, so `Error timeout` filtered by level
         // and threw "timeout" away; most of the vocabulary a log search STARTS with is a
         // level name (error, warn, info, fatal, debug). A following bare term means the user
         // is typing a phrase, and the run below is the correct reading of it.
-        if (lhProp is not null
+        if (lhProp is not null && !named
             && PeekKind() is not (TokenKind.Ident or TokenKind.Number or TokenKind.String)
             && LogLevelExtensions.TryParse(lhProp.AsSpan(), out var level))
             return new LevelNode(level);
@@ -1059,7 +1081,8 @@ public sealed class FilterParser
         // fallback — an explicit has()/isDefined() is still available for existence.)
         if (lhProp is not null || lhv is string || lhv is long || lhv is double)
         {
-            string first = lhProp is not null
+            string first = named ? t.Raw
+                : lhProp is not null
                 ? lhProp.Replace(ClefFields.PropertyPathSeparator, '.')
                 : System.Convert.ToString(lhv, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
             var terms = new List<string>(2) { first };
@@ -1459,7 +1482,7 @@ public sealed class FilterParser
         bool name   = t.Raw.Length > 0 && (char.IsLetter(t.Raw[0]) || t.Raw[0] is '_' or '@');
         if (!number && !name || t.Pos != open + 1 || PeekKind(1) != TokenKind.RBracket || _tokens[_pos + 1].Pos != t.Pos + t.Raw.Length)
             throw new FormatException(
-                $"Expected a name in the brackets at pos {open}: one with anything but letters, digits and _ in it goes in quotes, " +
+                $"Expected a name in the brackets at pos {open}: one that is not a letter or _ and then letters, digits and _ goes in quotes, " +
                 $"as in {PropertyPath.PropertiesWord}['user-id']");
         _pos += 2;
         return number ? PropertyPath.IndexMarker + t.Raw : t.Raw.Replace('.', PropertyPath.Separator);

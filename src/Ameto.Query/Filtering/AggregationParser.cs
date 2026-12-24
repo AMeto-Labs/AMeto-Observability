@@ -157,14 +157,23 @@ public static class AggregationParser
     /// Puts a filter's own operator in the place of each <c>is null</c> and <c>is not null</c>. Asked only of a text that is
     /// certainly an expression: in the search box <c>value is null</c> is three words people look for.
     /// </summary>
-    internal static void ReadNullTests(List<Token> tokens)
+    /// <returns>A list of its own, or the same one when there is no such test in it: a text that turns out to be words is
+    /// searched for as it was typed.</returns>
+    internal static List<Token> ReadNullTests(List<Token> tokens)
     {
+        List<Token>? read = null;
         for (int i = 1; i < tokens.Count; i++)
         {
-            if (!IsNullTest(tokens, i, out bool negated)) continue;
-            tokens[i] = new Token(negated ? TokenKind.Ne : TokenKind.Eq, tokens[i].Raw, tokens[i].Pos);
-            if (negated) tokens.RemoveAt(i + 1);
+            if (!IsNullTest(tokens, i, out bool negated))
+            {
+                read?.Add(tokens[i]);
+                continue;
+            }
+            read ??= tokens.GetRange(0, i);
+            read.Add(new Token(negated ? TokenKind.Ne : TokenKind.Eq, tokens[i].Raw, tokens[i].Pos));
+            if (negated) i++;
         }
+        return read ?? tokens;
     }
 
     private const string ConsoleAggregation =
@@ -385,16 +394,19 @@ public static class AggregationParser
             if (!subqueries && AtWord("order"))
             {
                 int whole = FindClauseHead(_t, start, orderBy: false);
-                if (IsFilter(SliceCondition(start, whole))) _pos = whole;
+                if (IsFilter(SliceSource(start, whole))) _pos = whole;
             }
 
-            string text = SliceCondition(start, _pos);
+            // Nor does it have SQL's null test: the same rule may search for `value is null`, and is checked to be here word
+            // for word as it was saved. Beside a comparison the filter's own parser reads the test.
+            string text = subqueries ? SliceCondition(start, _pos) : SliceSource(start, _pos);
             if (string.IsNullOrWhiteSpace(text))
                 throw new FormatException("'where' needs a filter expression after it.");
             // Report a bad filter here, not mid-scan. A subquery is answered by whoever runs the
             // query, so only a statement run through StatementExecutor may have one.
-            if (subqueries) CompiledFilter.OfTree(text, FilterParser.ParseWithSubqueries(text));
-            else            CompiledFilter.Compile(text);
+            string placed = InPlace(text, start);
+            if (subqueries) CompiledFilter.OfTree(placed, FilterParser.ParseWithSubqueries(placed));
+            else            CompiledFilter.Compile(placed);
             return text;
         }
 
@@ -434,6 +446,10 @@ public static class AggregationParser
             }
             return changed is null ? text : new string(changed);
         }
+
+        /// <summary>The condition where it stands in the query, so that a mistake in it is said to be there: a position is
+        /// counted from the start of what is parsed.</summary>
+        private string InPlace(string condition, int firstToken) => condition.PadLeft(_t[firstToken].Pos + condition.Length);
 
         // ── select list ───────────────────────────────────────────────────────
 
@@ -614,7 +630,7 @@ public static class AggregationParser
                 _pos = ClosingParenthesis(condition);
                 string text = SliceCondition(condition, _pos);
                 if (text.Length == 0) throw new FormatException($"'where' inside {nameTok.Raw}() needs a filter expression after it.");
-                where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(text));
+                where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(InPlace(text, condition)));
             }
 
             if (Kind() != TokenKind.RParen)

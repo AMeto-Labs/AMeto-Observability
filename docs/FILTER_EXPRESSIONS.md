@@ -58,9 +58,10 @@ The clauses, in this order: `select <columns>`, `from <source>`, `where <filter>
 `from` alone will do for it.
 
 **`where`.** A filter, as everywhere in Ameto. SQL's `is null` and `is not null` may be written for
-`= null` and `!= null`: `where UserId is not null`. In the search box they need a sign that an
-expression is meant — another comparison, or `from events where` in front: `value is null` alone is
-three words to search for.
+`= null` and `!= null`: `where UserId is not null`. In the search box, in an alert rule and in
+`GET /api/events/aggregate` they need a sign that an expression is meant — another comparison, or
+`from events where` in front: `value is null` alone is three words to search for there, as it was
+before a query had this test.
 
 **`from`.** The source is `events`, or `stream`, which is the same. Without `from` a query reads
 the events. `spans` and `metrics` are known names that cannot be queried yet, and are refused
@@ -278,16 +279,17 @@ properties called `0` and `1`:
 The three are one path, and so is the shorter `['1'].ServiceId = 9`. It may stand wherever a property
 may: in a filter, in `select`, `group by` and `order by`, in a function and in an alert rule.
 
-- A name of letters, digits and `_` needs no quotes in these brackets: `@Properties[Elapsed]` is
-  `Elapsed`. Nor does a name that is a word of the language, which on its own is no property:
-  `@Properties[Values] = 5`. Any other goes in quotes, `@Properties['user-id']`; without them it is
-  refused.
+- A name that is a letter or `_` and then letters, digits and `_` needs no quotes in these brackets:
+  `@Properties[Elapsed]` is `Elapsed`. Nor does a word of the language, which on its own is no
+  property: `@Properties[Values] = 5`. Any other goes in quotes, `@Properties['user-id']`,
+  `@Properties['2fa']`; without them it is refused.
 - A number right after `@Properties` is a name. Further on it is a position in a list, as in any
   path: `@Properties['1'].Items[0]`.
 - The event's own fields have plain names as well (`Level`, `Message`, `Id` and the others under
   [Built-in CLEF fields](#built-in-clef-fields)), and a property of such a name cannot be told from the field.
   `@Properties['Message']` is refused for that reason: answered with the field it would be wrong.
-- Alone, with no name after it, `@Properties` is refused; `select *` shows every property.
+- With no name after it `@Properties` is refused as a property; `select *` shows every one. In the
+  search box a name with no condition after it is a word to search for, `@Properties.Error` too.
 - A version before it finds nothing for such a filter, without an error. To go back to one, write
   the names in the alert rules without `@Properties` first: `['1'].ServiceId`.
 

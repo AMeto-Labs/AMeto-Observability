@@ -141,6 +141,23 @@ public static class PropertyPath
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The path in the spelling that takes any name: <c>@Properties['1'].ServiceId</c>, with the names that may stand bare
+    /// after a dot left so.
+    /// </summary>
+    public static string ToNamed(string path)
+    {
+        var sb = new System.Text.StringBuilder(PropertiesWord, path.Length + 24);
+        foreach (string segment in path.Split(Separator))
+        {
+            if (IsIndexSegment(segment)) sb.Append('[').Append(SegmentValue(segment)).Append(']');
+            else if (segment.Length > 0 && (char.IsLetter(segment[0]) || segment[0] == '_') && segment.All(static c => c == '_' || char.IsLetterOrDigit(c)))
+                sb.Append('.').Append(segment);
+            else sb.Append("['").Append(segment.Replace("\\", "\\\\").Replace("'", "\\'")).Append("']");
+        }
+        return sb.ToString();
+    }
+
     /// <summary>Number of segments in an encoded path (always at least one).</summary>
     public static int SegmentCount(string path)
     {

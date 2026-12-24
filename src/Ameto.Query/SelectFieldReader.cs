@@ -138,10 +138,8 @@ internal sealed class SelectFieldReader : IDisposable
         ForEachText(column.Property, text =>
         {
             XPathNavigator? document = null;
-            // Looked at before it is parsed: ordering by a field reads every event in the window, and
-            // finding out by exception that a text is no XML costs more than reading it.
-            var start = text.AsSpan().TrimStart();
-            if (!start.IsEmpty && start[0] == '<')
+            // Looked at before it is parsed: ordering by a field reads every event in the window.
+            if (DepthBoundXmlReader.MayBeXml(text))
             {
                 try
                 {

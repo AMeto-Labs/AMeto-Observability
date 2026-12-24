@@ -138,6 +138,41 @@ public sealed class PropertiesWordTests
     public void In_plain_words_it_is_a_word(string text) =>
         Assert.Contains("@Properties", Assert.IsType<FreeTextNode>(FilterParser.Parse(text)).Terms);
 
+    /// <summary>
+    /// With no condition after it a name is a word, and this one is the word it was typed as: not the name without
+    /// `@Properties`, and never the level of that name.
+    /// </summary>
+    [Theory]
+    [InlineData("@Properties.Error", "@Properties.Error")]
+    [InlineData("@Properties.Warning timeout", "@Properties.Warning timeout")]
+    [InlineData("@Properties.Count was empty", "@Properties.Count was empty")]
+    [InlineData("@Properties[Error]", "@Properties [ Error ]")]
+    public void Alone_a_name_is_the_word_as_typed(string text, string terms) =>
+        Assert.Equal(terms, string.Join(' ', Assert.IsType<FreeTextNode>(FilterParser.Parse(text)).Terms));
+
+    [Theory]
+    [InlineData("@l = 'Error' and @Properties")]
+    [InlineData("@l = 'Error' and @Properties.Error")]
+    [InlineData("@l = 'Error' and (@Properties.Error)")]
+    public void Beside_a_condition_it_is_the_word_too(string text) =>
+        Assert.StartsWith("@Properties", Assert.IsType<FreeTextNode>(Assert.IsType<AndNode>(FilterParser.Parse(text)).Right).Terms[0]);
+
+    [Fact]
+    public void In_brackets_beside_a_condition_it_needs_one_of_its_own() =>
+        Assert.Contains("Expected a condition after the property at pos 35", Assert.Throws<FormatException>(
+            () => FilterParser.Parse("@l = 'Error' and @Properties[Error]")).Message);
+
+    /// <summary>What a rule keeps of a property reads back as the same property.</summary>
+    [Theory]
+    [InlineData("['1'].ServiceId", "@Properties['1'].ServiceId")]
+    [InlineData("Order['user-id'][0].Sku", "@Properties.Order['user-id'][0].Sku")]
+    [InlineData(@"['a\\b']['it\'s']", @"@Properties['a\\b']['it\'s']")]
+    public void The_spelling_that_takes_any_name_reads_back(string path, string named)
+    {
+        Assert.Equal(named, PropertyPath.ToNamed(PathOf(path)));
+        Assert.Equal(PathOf(path), PathOf(named));
+    }
+
     private static string PathOf(string path) =>
         AggregationParser.ParseStatement($"select {path}, Other from events").Rows!.Columns[0].Property;
 
