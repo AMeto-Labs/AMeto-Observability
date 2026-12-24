@@ -21,12 +21,15 @@ public sealed class InSubqueryNode : FilterNode
     public string     Selected { get; }
     /// <summary>The filter of the inner query.</summary>
     public FilterNode Where    { get; }
+    /// <summary>What the inner query reads: what it names, or what the query around it does.</summary>
+    public QuerySource Source  { get; }
 
-    public InSubqueryNode(string property, string selected, FilterNode where)
+    public InSubqueryNode(string property, string selected, FilterNode where, QuerySource source = QuerySource.Events)
     {
         Property = property;
         Selected = selected;
         Where    = where;
+        Source   = source;
     }
 }
 

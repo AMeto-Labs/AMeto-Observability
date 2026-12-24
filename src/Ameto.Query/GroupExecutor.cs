@@ -53,7 +53,7 @@ public sealed class GroupExecutor(
         var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
         var key     = new KeyBuilder(query.Keys);
-        var state   = new State { Admits = query.Admits };
+        var state   = new State { Admits = query.Admits, KeptBy = Shared(query.Values) };
         long scanned = 0;
         bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
 
@@ -93,7 +93,7 @@ public sealed class GroupExecutor(
 
         string? reason =
             cancelled       ? "the query ran out of time — narrow the window or the filter" :
-            hitScanCap      ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched — narrow the window or the filter") :
+            hitScanCap      ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
             hitMemory       ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
             hitGroupCap     ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
             state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" :
@@ -101,7 +101,7 @@ public sealed class GroupExecutor(
 
         return new GroupResult
         {
-            Rows          = Table(query, groups.Values),
+            Rows          = Table(query, groups.Values, state.KeptBy),
             Scanned       = scanned,
             GroupsFound   = groups.Count,
             Partial       = reason is not null,
@@ -109,7 +109,23 @@ public sealed class GroupExecutor(
         };
     }
 
-    private static object?[][] Table(GroupQuery query, IReadOnlyCollection<Group> groups)
+    /// <summary>
+    /// For each column, the one that keeps its numbers: <c>p50(D), p95(D), p99(D)</c> are three questions about the same
+    /// numbers, which are kept once, by the first of them. Of any other column, itself.
+    /// </summary>
+    private static int[] Shared(IReadOnlyList<GroupValue> values)
+    {
+        var kept = new int[values.Count];
+        for (int i = 0; i < kept.Length; i++)
+        {
+            kept[i] = i;
+            for (int j = 0; j < i && kept[i] == i && values[i].IsPercentile; j++)
+                if (values[j].IsPercentile && values[j].AsksSameAs(values[i])) kept[i] = j;
+        }
+        return kept;
+    }
+
+    private static object?[][] Table(GroupQuery query, IReadOnlyCollection<Group> groups, int[] keptBy)
     {
         var rows = new List<(object?[] Cells, SortKey[] Keys, Group Group, int Met)>(groups.Count);
         foreach (var group in groups)
@@ -118,7 +134,7 @@ public sealed class GroupExecutor(
             for (int c = 0; c < cells.Length; c++)
                 cells[c] = query.Columns[c] is { IsKey: true } column
                     ? group.Key[column.Index]
-                    : group.Values[query.Columns[c].Index].Result(query.Values[query.Columns[c].Index].Kind);
+                    : group.Values[keptBy[query.Columns[c].Index]].Result(query.Values[query.Columns[c].Index].Kind);
             var keys = new SortKey[query.OrderBy.Count];
             for (int k = 0; k < keys.Length; k++) keys[k] = KeyOf(query, query.OrderBy[k].Column, cells);
             rows.Add((cells, keys, group, rows.Count));
@@ -168,6 +184,7 @@ public sealed class GroupExecutor(
         public long Bytes;
         public bool ListIsCut;
         public Func<GroupValue, object, bool>? Admits { get; init; }
+        public required int[] KeptBy { get; init; }
     }
 
     private sealed class Group(string?[] key, int values)
@@ -182,6 +199,7 @@ public sealed class GroupExecutor(
             for (int i = 0; i < columns.Count; i++)
             {
                 var column = columns[i];
+                if (state.KeptBy[i] != i) continue;
                 if (column.Where is { } where && !where.Matches(ev)) continue;
                 Values[i].Add(ev, fields, column, state);
             }
@@ -197,6 +215,7 @@ public sealed class GroupExecutor(
         private SortKey _key;
         private (long Ticks, ulong Id) _at;
         private List<((long Ticks, ulong Id) At, object Value)>? _list;
+        private Percentiles? _percentiles;
 
         public void Add(LogEvent ev, SelectFieldReader fields, GroupValue column, State state)
         {
@@ -210,7 +229,7 @@ public sealed class GroupExecutor(
 
             object? value = fields.Read(field);
             if (value is null) return;     // an event without the field has nothing to say about it
-            bool measures = column.Kind is GroupValueKind.Sum or GroupValueKind.Avg or GroupValueKind.Min or GroupValueKind.Max;
+            bool measures = column.IsMeasure;
             if (measures && state.Admits is { } admits && !admits(column, value)) return;
             bool flag = measures && value is bool;
             if (flag) value = value is true ? 1L : 0L;     // as an AggregationQuery counts them
@@ -225,6 +244,13 @@ public sealed class GroupExecutor(
                     if (!SortKey.Of(value).TryGetNumber(out double number) || !double.IsFinite(number)) return;
                     _count++;
                     _sum += number;
+                    return;
+
+                case >= GroupValueKind.P50 and <= GroupValueKind.P99:
+                    if (!SortKey.Of(value).TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
+                    if (_percentiles is null) { _percentiles = new Percentiles(); state.Bytes += 200; }
+                    state.Bytes += _percentiles.Add(ranked);
+                    _count++;
                     return;
 
                 case GroupValueKind.First or GroupValueKind.Last:
@@ -287,6 +313,10 @@ public sealed class GroupExecutor(
             _ when _count == 0   => null,
             GroupValueKind.Sum   => Finite(_sum),
             GroupValueKind.Avg   => Finite(_sum / _count),
+            GroupValueKind.P50   => _percentiles!.At(0.50),
+            GroupValueKind.P90   => _percentiles!.At(0.90),
+            GroupValueKind.P95   => _percentiles!.At(0.95),
+            GroupValueKind.P99   => _percentiles!.At(0.99),
             // A number is a number here however it was logged, as sum and avg make of it; the first and
             // the last value are shown as they stand in the event.
             GroupValueKind.Min or GroupValueKind.Max => SortKey.Of(_value).ToNumber() ?? _value,

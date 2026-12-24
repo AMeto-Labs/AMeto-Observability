@@ -29,6 +29,11 @@ describe('the field behind a column', () => {
     expect(sourceOf('from events', table('@t', '1', 'Body'), 2)?.field).toBe('Body');
   });
 
+  it('is told of a percentile as of any aggregate', () => {
+    const text = 'select @name, p95(@duration where @status = \'Error\') as slow from spans group by @name';
+    expect(sourceOf(text, table('@name', 'slow'), 1)).toEqual({ field: '@duration', call: { name: 'p95', field: '@duration', where: "@status = 'Error'" } });
+  });
+
   it('is not one a node can be read from when it is itself read out of a document', () => {
     expect(readableField({ field: "fromXml(Body, '/a')", call: null }, '<b/>')).toBeNull();
     expect(readableField({ field: 'fromJson(P).a', call: null }, { b: 1 })).toBe('fromJson(P).a');

@@ -41,7 +41,7 @@
   }
   @if (hidden() > 0) { <p class="qs-none">{{ hidden() }} more: type a part of the name.</p> }
   @switch (fieldsState()) {
-    @case ('loading') { <p class="qs-none">Reading the newest events…</p> }
+    @case ('loading') { <p class="qs-none">Reading the newest {{ of() }}…</p> }
     @case ('failed') { <p class="qs-none">The fields could not be read. <button type="button" class="qs-link" (click)="reload.emit()">Try again</button></p> }
     @default { @if (listed().length === 0) { <p class="qs-none">No field has that in its name.</p> } }
   }

@@ -34,12 +34,11 @@ public sealed class SelectQueryParserTests
     }
 
     [Theory]
-    [InlineData("select count(*) from spans", "'spans' at pos 21 cannot be queried yet")]
     [InlineData("select count(*) from metrics", "'metrics' at pos 21 cannot be queried yet")]
     [InlineData("select count(*) from logs", "Unknown source 'logs' at pos 21")]
     [InlineData("select count(*) from", "'from' needs a source")]
     [InlineData("select count(*) from 5", "Unknown source '5'")]
-    [InlineData("from spans", "'spans' at pos 5 cannot be queried yet")]
+    [InlineData("from metrics", "'metrics' at pos 5 cannot be queried yet")]
     public void A_source_that_cannot_be_read_is_named(string text, string expected) =>
         Assert.Contains(expected, Error(() => AggregationParser.ParseStatement(text)));
 
@@ -79,7 +78,7 @@ public sealed class SelectQueryParserTests
     }
 
     [Theory]
-    [InlineData("from spans where Name = 'x'", "cannot be queried yet")]
+    [InlineData("from metrics where Name = 'x'", "cannot be queried yet")]
     [InlineData("from events where", "'where' needs a filter expression")]
     [InlineData("from events where A = 1 limit 5", "'limit' at pos 24 is a clause of a query")]
     [InlineData("from events where A = 1 group by B", "'group' at pos 24 is a clause of a query")]

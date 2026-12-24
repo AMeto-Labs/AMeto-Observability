@@ -5,7 +5,7 @@ namespace Ameto.Server;
 
 /// <summary>
 /// The queries a user keeps by name: <c>/api/query/saved</c>. Each route is held to the caller's own, by
-/// the name in the token, as the search history is.
+/// the name in the token, as the search history is, and is for those who have something to query.
 /// </summary>
 internal static class SavedQueryEndpointMapper
 {
@@ -16,7 +16,9 @@ internal static class SavedQueryEndpointMapper
 
     public static void MapSavedQueryEndpoints(this WebApplication app)
     {
-        var saved = app.MapGroup("/api/query/saved").RequireAuthorization();
+        var saved = app.MapGroup("/api/query/saved")
+            .RequireAuthorization()
+            .RequireAuthorization(static p => p.RequireAssertion(static c => c.User.MayQuery()));
 
         saved.MapGet("", (HttpContext ctx, SavedQueryStore store) => Results.Ok(store.List(CurrentUser(ctx))));
 

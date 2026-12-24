@@ -10,12 +10,13 @@ export interface ColumnSource {
   readonly call: AggregateCall | null;
 }
 
-/** A heading has no brackets and no `@Properties`: `@Properties['1'].Id` and `['1'].Id` both stand over a column as `1.Id`. */
-const heading = (expr: string) => expr
+/** A path without brackets and `@Properties`: `@Properties['1'].Id` and `['1'].Id` are both `1.Id`. */
+export const bare = (expr: string) => expr
   .replace(/@Properties(?=[.[])/gi, '')
-  .replace(/\['((?:[^'\\]|\\.|'')*)'\]|\[([A-Za-z_]\w*)\]/g, (_, quoted, bare) => `.${quoted ?? bare}`)
-  .replace(/(^|\()\./g, '$1')
-  .replace(/\s+/g, '').toLowerCase();
+  .replace(/\['((?:[^'\\]|\\.|'')*)'\]|\[([A-Za-z_]\w*)\]/g, (_, quoted, name) => `.${quoted ?? name}`)
+  .replace(/(^|\()\./g, '$1');
+/** As it stands over a column. */
+const heading = (expr: string) => bare(expr).replace(/\s+/g, '').toLowerCase();
 /** Whether two spellings are one field. */
 export const same = (a: string, b: string) => heading(a) === heading(b);
 

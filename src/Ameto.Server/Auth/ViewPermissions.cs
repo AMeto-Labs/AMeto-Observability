@@ -39,4 +39,7 @@ internal static class ClaimsPrincipalExtensions
         int req = (int)required;
         return (granted & req) == req;
     }
+
+    /// <summary>Whether there is anything the query console may show the principal: it reads the logs and the traces.</summary>
+    public static bool MayQuery(this ClaimsPrincipal user) => user.HasView(ViewPermissions.Logs) || user.HasView(ViewPermissions.Traces);
 }

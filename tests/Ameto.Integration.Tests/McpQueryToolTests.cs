@@ -170,13 +170,13 @@ public sealed class McpQueryToolTests(McpEndpointTests.Host host) : IClassFixtur
         await using var _c = client;
 
         string table = await Table(client, "select sum(Price), max(Price), count(Price) from events");
-        Assert.Contains("note: 4 values were left out of sum, min, max and avg: numbers stored as text", table);
+        Assert.Contains("note: 4 values were left out of sum, min, max, avg and percentiles: numbers stored as text", table);
         Assert.Matches(@"3\s+2\s+6", table);
         Assert.Contains("note: 4 values were left out", await Table(client, "select @mt, first(Word), sum(Price) from events group by @mt"));
         Assert.DoesNotContain("left out", await Table(client, "select @mt, first(Price), min(Word) from events group by @mt"));
 
         var (aggregated, _) = await McpTesting.CallAsync(client, "logs_aggregate", new() { ["query"] = "select sum(Price)" });
-        Assert.Contains("note: 4 values were left out of sum, min, max and avg: numbers stored as text", aggregated);
+        Assert.Contains("note: 4 values were left out of sum, min, max, avg and percentiles: numbers stored as text", aggregated);
 
         // A rule that sends the field as it is stored lets them in.
         await Rule(admin, new { field = "Price", action = "keep", services = new[] { service } });

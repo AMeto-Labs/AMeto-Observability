@@ -66,6 +66,8 @@ internal static class QueryGuard
 
         public Prepared Statement(QueryStatement query, int maxRows)
         {
+            if ((query.Reads & ~QuerySource.Events) != 0) throw Input(FilterGuard.EventsOnly);
+
             string filter = FilterGuard.Compose(Condition(query.FilterText, FilterGuard.ScopeOf(profile)), profile);
 
             if (query.Rows is { } rows) return Rows(rows, filter, maxRows);
@@ -115,10 +117,10 @@ internal static class QueryGuard
             // same values, one that is left out of both is one value.
             var kept  = new HashSet<GroupValue>(ReferenceEqualityComparer.Instance);
             var first = new HashSet<GroupValue>(ReferenceEqualityComparer.Instance);
-            foreach (var value in values.Where(IsMeasure))
+            foreach (var value in values.Where(static v => v.IsMeasure))
             {
                 if (IsKept(value.Field!)) kept.Add(value);
-                if (!first.Any(other => other.Field!.ReadsSameAs(value.Field!) && other.Where?.Expression == value.Where?.Expression)) first.Add(value);
+                if (!first.Any(value.AsksSameAs)) first.Add(value);
             }
 
             // A row that takes a value from one event shows that event, as a row of a search does.
@@ -138,21 +140,18 @@ internal static class QueryGuard
 
         // ── What may be asked ─────────────────────────────────────────────────
 
-        private static bool IsMeasure(GroupValue value) =>
-            value.Kind is GroupValueKind.Sum or GroupValueKind.Avg or GroupValueKind.Min or GroupValueKind.Max;
-
         private GroupValue Value(GroupValue value)
         {
             var field = value.Field;
-            if (field is not null && IsMeasure(value))
+            if (field is not null && value.IsMeasure)
             {
                 if (IsHidden(field))
                     throw Hidden($"{Spell(field)} is a hidden field: it can be counted and shown as a token, not summed, averaged or ranged.");
                 if (field.Kind == SelectColumnKind.Xml)
                 {
                     OneText(field, "a least or a greatest value");
-                    if (value.Kind is GroupValueKind.Sum or GroupValueKind.Avg && !IsKept(field))
-                        throw Input($"XML holds texts, and sum and avg are made of numbers a service logged as numbers. Take the values with list({Spell(field)}).");
+                    if (value.Kind is not (GroupValueKind.Min or GroupValueKind.Max) && !IsKept(field))
+                        throw Input($"XML holds texts, and sum, avg and the percentiles are made of numbers a service logged as numbers. Take the values with list({Spell(field)}).");
                 }
             }
             else if (field is not null) field = AsRead(field);
@@ -282,7 +281,7 @@ internal static class QueryGuard
                     json.WriteEndArray();
                 });
             }
-            if (!IsMeasure(value) || IsBuiltIn(field, out _)) return one;
+            if (!value.IsMeasure || IsBuiltIn(field, out _)) return one;
             var number = NumberOf(PathOf(field));
             return (shown, stats) => shown is long or double ? number(shown, stats) : one(shown, stats);
         }

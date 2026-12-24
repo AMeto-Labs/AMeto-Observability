@@ -36,13 +36,13 @@
   @if (!viewport.phone()) {
     <app-query-side class="q-side"
       [saved]="store.saved()" [openId]="store.openId()" [history]="store.history.recent()"
-      [fields]="store.fields()" [fieldsState]="store.fieldsState()"
+      [fields]="store.fields()" [fieldsState]="store.fieldsState()" [of]="store.reads().join(' and ')"
       (keep)="askName(null)" (openSaved)="openSaved($event)" (openText)="store.openText($event)"
-      (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields()" />
+      (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields(true)" />
   }
 
   <div class="q-work">
-    <app-query-editor class="q-editor" [style.--lines]="lineCount()" [text]="store.text()" [fields]="store.fields()" [mistake]="store.marked()"
+    <app-query-editor class="q-editor" [style.--lines]="lineCount()" [text]="store.text()" [fields]="store.known()" [mistake]="store.marked()"
       (textChange)="store.setText($event)" (run)="store.run()" />
 
     <section class="q-answer" aria-label="Answer" [attr.aria-busy]="store.running()">
@@ -57,7 +57,7 @@
         @if (store.running()) {
           <span class="q-running">Running · {{ elapsed() }} s</span>
         } @else if (store.answer(); as a) {
-          <span class="q-count">{{ count() }}@if (!viewport.phone()) { · {{ a.scanned.toLocaleString() }} {{ a.scanned === 1 ? 'event' : 'events' }} read} · {{ took() }}</span>
+          <span class="q-count">{{ count() }}@if (!viewport.phone()) { · {{ a.scanned.toLocaleString() }} {{ a.scanned === 1 ? one() : many() }} read} · {{ took() }}</span>
         }
         <span class="q-grow"></span>
         @if (viewport.phone()) {
@@ -80,7 +80,7 @@
       }
       @if (store.answer(); as a) {
         @if (a.partial) {
-          <p class="q-say q-part"><lucide-icon name="info" [size]="13" /><span>Part of the answer: {{ a.partialReason || 'the query was stopped before it had read every event.' }}</span></p>
+          <p class="q-say q-part"><lucide-icon name="info" [size]="13" /><span>Part of the answer: {{ a.partialReason || 'the query was stopped before it had read every ' + one() + '.' }}</span></p>
         }
         @if (a.omittedColumns) {
           <p class="q-say q-part"><lucide-icon name="info" [size]="13" /><span>{{ a.omittedColumns.toLocaleString() }} more columns are not shown: name the ones you need in select.</span></p>
@@ -115,7 +115,7 @@
             <app-query-table class="q-fill" [table]="a" [picked]="store.picked()" (pick)="store.pick($event)" />
           }
           @if (value(); as v) {
-            <app-query-value class="q-value" [open]="v" [traces]="seesTraces()" [narrowable]="narrowable()"
+            <app-query-value class="q-value" [open]="v" [of]="one()" [logs]="seesLogs()" [traces]="seesTraces()" [narrowable]="narrowable()"
               (closed)="store.pick(null)" (addColumn)="add($event)" (onlyRows)="narrow($event)"
               (showEvents)="showEvents($event)" (showTrace)="showTrace($event)" />
           }
@@ -124,7 +124,7 @@
           <footer class="q-foot"><span>{{ footnote() }}</span><span>Click a cell to see all of it</span></footer>
         }
       } @else if (store.running()) {
-        <app-empty-state text="Reading events…" />
+        <app-empty-state [text]="'Reading ' + store.reads().join(' and ') + '…'" />
       } @else if (!store.error()) {
         <app-empty-state icon="terminal" text="Write a query and run it with F5 or Ctrl+Enter. Ctrl+Space suggests fields and functions." />
       }
