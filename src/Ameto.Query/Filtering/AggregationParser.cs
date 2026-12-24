@@ -118,7 +118,8 @@ public static class AggregationParser
     /// <c>select</c> of fields. Read as words, each would search for its own keywords and come back
     /// empty.</para>
     /// </summary>
-    internal static void TakeSourceOffFilter(List<Token> tokens, string source)
+    /// <returns>Whether there was one.</returns>
+    internal static bool TakeSourceOffFilter(List<Token> tokens, string source)
     {
         if (tokens.Count >= 3 && IsWord(tokens[0], "from") && IsWord(tokens[2], "where")
             && tokens[1].Kind == TokenKind.Ident && QuerySources.TryResolve(tokens[1].Raw, out var from))
@@ -131,11 +132,39 @@ public static class AggregationParser
                     "it ends with its condition.");
             if (head == 3) throw new FormatException("'where' needs a filter expression after it.");
             tokens.RemoveRange(0, 3);
-            return;
+            return true;
         }
 
         if (ShapeOf(tokens, source) == Shape.Rows)
             throw new FormatException(TableOfFields);
+        return false;
+    }
+
+    /// <summary>
+    /// Whether SQL's test for a missing value is at <paramref name="i"/>, after what it tests: <c>is null</c>, or
+    /// <c>is not null</c>. A filter says it <c>= null</c> and <c>!= null</c>.
+    /// </summary>
+    private static bool IsNullTest(List<Token> tokens, int i, out bool negated)
+    {
+        negated = false;
+        if (!IsWord(tokens[i], "is")) return false;
+        // The end of the text is a token too, so there is one after each of these.
+        negated = tokens[i + 1].Kind == TokenKind.Not;
+        return tokens[negated ? i + 2 : i + 1].Kind == TokenKind.Null;
+    }
+
+    /// <summary>
+    /// Puts a filter's own operator in the place of each <c>is null</c> and <c>is not null</c>. Asked only of a text that is
+    /// certainly an expression: in the search box <c>value is null</c> is three words people look for.
+    /// </summary>
+    internal static void ReadNullTests(List<Token> tokens)
+    {
+        for (int i = 1; i < tokens.Count; i++)
+        {
+            if (!IsNullTest(tokens, i, out bool negated)) continue;
+            tokens[i] = new Token(negated ? TokenKind.Ne : TokenKind.Eq, tokens[i].Raw, tokens[i].Pos);
+            if (negated) tokens.RemoveAt(i + 1);
+        }
     }
 
     private const string ConsoleAggregation =
@@ -356,10 +385,10 @@ public static class AggregationParser
             if (!subqueries && AtWord("order"))
             {
                 int whole = FindClauseHead(_t, start, orderBy: false);
-                if (IsFilter(SliceSource(start, whole))) _pos = whole;
+                if (IsFilter(SliceCondition(start, whole))) _pos = whole;
             }
 
-            string text = SliceSource(start, _pos);
+            string text = SliceCondition(start, _pos);
             if (string.IsNullOrWhiteSpace(text))
                 throw new FormatException("'where' needs a filter expression after it.");
             // Report a bad filter here, not mid-scan. A subquery is answered by whoever runs the
@@ -384,6 +413,26 @@ public static class AggregationParser
                       ? _t[endToken].Pos
                       : source.Length;
             return source[start..Math.Max(start, end)].Trim();
+        }
+
+        /// <summary>
+        /// A condition as written, but for SQL's <c>is null</c> and <c>is not null</c>, which become a filter's own <c>= null</c>
+        /// and <c>!= null</c>. The text goes on to whoever runs the query and is read there as a filter, where the words alone
+        /// would be words to search for. Padded, so that a mistake found in it is still where it was written.
+        /// </summary>
+        private string SliceCondition(int firstToken, int endToken)
+        {
+            string text = SliceSource(firstToken, endToken);
+            char[]? changed = null;
+            for (int i = firstToken + 1; i < endToken; i++)
+            {
+                if (!IsNullTest(_t, i, out bool negated)) continue;
+                changed ??= text.ToCharArray();
+                int at = _t[i].Pos - _t[firstToken].Pos;
+                (changed[at], changed[at + 1]) = negated ? ('!', '=') : ('=', ' ');
+                if (negated) changed.AsSpan(_t[i + 1].Pos - _t[firstToken].Pos, "not".Length).Fill(' ');
+            }
+            return changed is null ? text : new string(changed);
         }
 
         // ── select list ───────────────────────────────────────────────────────
@@ -563,7 +612,7 @@ public static class AggregationParser
             {
                 int condition = ++_pos;
                 _pos = ClosingParenthesis(condition);
-                string text = SliceSource(condition, _pos);
+                string text = SliceCondition(condition, _pos);
                 if (text.Length == 0) throw new FormatException($"'where' inside {nameTok.Raw}() needs a filter expression after it.");
                 where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(text));
             }

@@ -121,7 +121,7 @@ public sealed class FilterParser
 
         // `from events where …` is the filter after it. What only a whole query can say is refused
         // here, before anything can be read as words.
-        if (!isCondition) AggregationParser.TakeSourceOffFilter(tokens, filter);
+        bool isQuery = !isCondition && AggregationParser.TakeSourceOffFilter(tokens, filter);
 
         // THIS BOX IS ALSO THE SEARCH BOX. The documented contract is that anything which is
         // not an expression is free text, and people lean on it: they paste
@@ -131,6 +131,7 @@ public sealed class FilterParser
         // test, or a bracket. Without one of those, whatever the parser could not use becomes
         // search terms, exactly as before.
         bool structural = StructuralTokenPresent(tokens, filter!);
+        if (structural || isQuery || HoldsSubquery(tokens)) AggregationParser.ReadNullTests(tokens);
 
         var parser = new FilterParser(tokens) { _subqueries = subqueries };
         try
@@ -214,6 +215,15 @@ public sealed class FilterParser
                     break;
             }
         }
+        return false;
+    }
+
+    private static bool HoldsSubquery(List<Token> tokens)
+    {
+        for (int i = 0; i + 2 < tokens.Count; i++)
+            if (tokens[i].Kind == TokenKind.In && tokens[i + 1].Kind == TokenKind.LParen
+                && tokens[i + 2].Kind == TokenKind.Ident && tokens[i + 2].Raw.Equals("select", StringComparison.OrdinalIgnoreCase))
+                return true;
         return false;
     }
 

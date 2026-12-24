@@ -57,6 +57,11 @@ The clauses, in this order: `select <columns>`, `from <source>`, `where <filter>
 `group by <keys>`, `order by <columns>`, `limit <n>`. Only the first is required, and
 `from` alone will do for it.
 
+**`where`.** A filter, as everywhere in Ameto. SQL's `is null` and `is not null` may be written for
+`= null` and `!= null`: `where UserId is not null`. In the search box they need a sign that an
+expression is meant — another comparison, or `from events where` in front: `value is null` alone is
+three words to search for.
+
 **`from`.** The source is `events`, or `stream`, which is the same. Without `from` a query reads
 the events. `spans` and `metrics` are known names that cannot be queried yet, and are refused
 as such. A filter may start with `from events where …` too, wherever a filter goes; it is the
