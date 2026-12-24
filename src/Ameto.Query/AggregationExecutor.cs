@@ -174,7 +174,7 @@ public sealed class AggregationExecutor(
 
         var rows = OrderAndLimit(
             groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs) }),
-            query.Limit);
+            query.Limit, query.TiesByKey);
 
         string? reason =
             timedOut    ? "the query ran out of time — narrow the window or the filter" :
@@ -199,9 +199,9 @@ public sealed class AggregationExecutor(
     /// ONE spelling of the row order, shared by the scan and the header scan — two orderings
     /// that were meant to agree would eventually stop agreeing.
     /// </summary>
-    private static AggregationRow[] OrderAndLimit(IEnumerable<AggregationRow> rows, int limit) =>
+    private static AggregationRow[] OrderAndLimit(IEnumerable<AggregationRow> rows, int limit, bool tiesByKey = true) =>
         rows.OrderByDescending(r => r.Values.Length > 0 ? r.Values[0] ?? double.MinValue : 0d)
-            .ThenBy(r => string.Concat(r.Key), StringComparer.Ordinal)
+            .ThenBy(r => tiesByKey ? string.Concat(r.Key) : "", StringComparer.Ordinal)
             .Take(limit)
             .ToArray();
 

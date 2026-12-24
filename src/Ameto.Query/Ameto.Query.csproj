@@ -12,6 +12,8 @@
          two readings of a GC counter against a ratio. IndexGroupNarrowAllocProbe measures
          QueryExecutor.TryNarrowWithIndex directly. -->
     <InternalsVisibleTo Include="Ameto.Perf" />
+    <!-- The MCP guard rewrites a query from its judged tree, which only the parser made so far. -->
+    <InternalsVisibleTo Include="Ameto.Mcp" />
   </ItemGroup>
 
   <ItemGroup>

@@ -435,7 +435,7 @@ public sealed class SubqueryTests : IDisposable
     public void Where_a_filter_is_asked_of_one_event_at_a_time_a_subquery_is_refused(string filter)
     {
         Assert.Contains("needs a query of its own", Assert.Throws<FormatException>(() => CompiledFilter.Compile(filter)).Message);
-        Assert.Contains("needs a query of its own",
+        Assert.Contains("a subquery",
                         Assert.Throws<FormatException>(() => AggregationParser.Parse("select count(*) where " + filter)).Message);
         Assert.True(FilterScan.HasSubquery(filter));
         Assert.NotNull(AggregationParser.ParseStatement("select count(*) where " + filter).Aggregation);

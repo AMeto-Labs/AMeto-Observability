@@ -53,7 +53,7 @@ public sealed class GroupExecutor(
         var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
         var key     = new KeyBuilder(query.Keys);
-        var state   = new State();
+        var state   = new State { Admits = query.Admits };
         long scanned = 0;
         bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
 
@@ -111,7 +111,7 @@ public sealed class GroupExecutor(
 
     private static object?[][] Table(GroupQuery query, IReadOnlyCollection<Group> groups)
     {
-        var rows = new List<(object?[] Cells, SortKey[] Keys, Group Group)>(groups.Count);
+        var rows = new List<(object?[] Cells, SortKey[] Keys, Group Group, int Met)>(groups.Count);
         foreach (var group in groups)
         {
             var cells = new object?[query.Columns.Count];
@@ -121,7 +121,7 @@ public sealed class GroupExecutor(
                     : group.Values[query.Columns[c].Index].Result(query.Values[query.Columns[c].Index].Kind);
             var keys = new SortKey[query.OrderBy.Count];
             for (int k = 0; k < keys.Length; k++) keys[k] = KeyOf(query, query.OrderBy[k].Column, cells);
-            rows.Add((cells, keys, group));
+            rows.Add((cells, keys, group, rows.Count));
         }
 
         // Newest first for rows that read as something that happened, largest first for a table of
@@ -145,7 +145,8 @@ public sealed class GroupExecutor(
                 int order = b.Group.Newest.CompareTo(a.Group.Newest);
                 if (order != 0) return order;
             }
-            return string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key));
+            int byKey = query.TiesByKey ? string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key)) : 0;
+            return byKey != 0 ? byKey : a.Met.CompareTo(b.Met);
         });
         return [.. rows.Take(query.Limit).Select(static r => r.Cells)];
     }
@@ -166,6 +167,7 @@ public sealed class GroupExecutor(
     {
         public long Bytes;
         public bool ListIsCut;
+        public Func<GroupValue, object, bool>? Admits { get; init; }
     }
 
     private sealed class Group(string?[] key, int values)
@@ -208,7 +210,9 @@ public sealed class GroupExecutor(
 
             object? value = fields.Read(field);
             if (value is null) return;     // an event without the field has nothing to say about it
-            bool flag = value is bool && column.Kind is GroupValueKind.Sum or GroupValueKind.Avg or GroupValueKind.Min or GroupValueKind.Max;
+            bool measures = column.Kind is GroupValueKind.Sum or GroupValueKind.Avg or GroupValueKind.Min or GroupValueKind.Max;
+            if (measures && state.Admits is { } admits && !admits(column, value)) return;
+            bool flag = measures && value is bool;
             if (flag) value = value is true ? 1L : 0L;     // as an AggregationQuery counts them
 
             switch (column.Kind)

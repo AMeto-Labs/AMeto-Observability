@@ -87,6 +87,18 @@ internal static class FilterGuard
     /// </summary>
     public static Prepared Prepare(string? filter, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services = null)
     {
+        int words = 0;
+        return Prepare(filter, policy, vault, services, scope: null, ref words);
+    }
+
+    /// <summary>
+    /// The same for the where-clause of a whole query (<see cref="QueryGuard"/>). A subquery in it is asked of the events
+    /// <paramref name="scope"/> lets through and no others; without a scope there may be none. The plain words of all the
+    /// conditions of one query are counted together, in <paramref name="words"/>.
+    /// </summary>
+    internal static Prepared Prepare(
+        string? filter, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope, ref int words)
+    {
         if (string.IsNullOrWhiteSpace(filter)) return Prepared.Nothing;
         filter = filter.Trim();
         if (filter.Length > MaxFilterChars)
@@ -101,22 +113,18 @@ internal static class FilterGuard
         }
         catch (Exception e)
         {
-            return Prepared.Unreadable($"Invalid aggregation: {e.Message}");
+            return Prepared.Unreadable($"Invalid aggregation: {Said(e)}");
         }
 
         FilterNode root;
-        try
-        {
-            CompiledFilter.Compile(filter);
-            root = FilterParser.Parse(filter);
-        }
+        try { root = Read(filter); }
         catch (Exception e)
         {
-            return Prepared.Unreadable($"Invalid filter: {e.Message}");
+            return Prepared.Unreadable($"Invalid filter: {Said(e)}");
         }
 
         if (root is MatchAllNode) return Prepared.Nothing;
-        var judged = Judged(root, policy, vault, services);
+        var judged = Judged(root, policy, vault, services, scope, ref words);
         if (judged.Node is not { } ready) return judged;
 
         // Counted on the tree, where a 'not' can be counted exactly: the parentheses of the
@@ -143,9 +151,30 @@ internal static class FilterGuard
     /// </summary>
     internal static Prepared Judged(FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services = null)
     {
-        var judge = new Judge(policy, vault, services);
-        return judge.Visit(root) is { } ready ? new Prepared(ready, null) : judge.Refusal!;
+        int words = 0;
+        return Judged(root, policy, vault, services, scope: null, ref words);
     }
+
+    private static Prepared Judged(
+        FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope, ref int words)
+    {
+        var judge = new Judge(policy, vault, services, scope) { Words = words };
+        var ready = judge.Visit(root);
+        words = judge.Words;
+        return ready is not null ? new Prepared(ready, null) : judge.Refusal!;
+    }
+
+    /// <summary>A filter's text as its tree, read and compiled as the engine will. A subquery in it is a node like any other.</summary>
+    private static FilterNode Read(string filter)
+    {
+        var root = FilterParser.ParseWithSubqueries(filter);
+        CompiledFilter.OfTree(filter, root);
+        return root;
+    }
+
+    /// <summary>What the parser says of a mistake, with the tool that answers in the place of the server's own endpoint.</summary>
+    internal static string Said(Exception e) =>
+        e.Message.Replace(AggregationParser.AskConsole, $"{BuiltInTools.Query} answers it, where the profile has that tool.", StringComparison.Ordinal);
 
     /// <summary>
     /// How deep <see cref="Write"/> nests a tree: a level for each <c>not</c>, and for each
@@ -170,8 +199,9 @@ internal static class FilterGuard
                     return Math.Max(deepest, MemberDepth(left));
                 }
             }
-            case NotNode not: return 1 + MemberDepth(not.Operand);
-            default:          return 0;
+            case NotNode not:             return 1 + MemberDepth(not.Operand);
+            case InSubqueryNode subquery: return 1 + MemberDepth(subquery.Where);
+            default:                      return 0;
         }
 
         // A member of a chain or the operand of a 'not': in parentheses when it is a pair itself.
@@ -235,8 +265,20 @@ internal static class FilterGuard
 
         AggregationQuery asWritten;
         try { asWritten = AggregationParser.Parse(text); }
-        catch (Exception e) { return Refused($"Invalid aggregation: {e.Message}"); }
+        catch (Exception e) { return Refused($"Invalid aggregation: {Said(e)}"); }
 
+        var where    = Prepare(asWritten.FilterText, policy, vault, profile.Services);
+        var measured = Measured(asWritten, where.Error is null ? Compose(where.Node, profile) : null, policy, profile, leftOut);
+        return measured.Error is not null || where.Error is null ? measured : Refused(where.Error, where.Kind);
+    }
+
+    /// <summary>
+    /// The aggregation as it may run: over the events <paramref name="filter"/> lets through, which is judged already,
+    /// and with no aggregate but a count over a hidden field.
+    /// </summary>
+    internal static PreparedQuery Measured(
+        AggregationQuery asWritten, string? filter, MaskingPolicy policy, McpProfile profile, MaskStats? leftOut)
+    {
         // The aggregates over a field a rule keeps as stored in every service: of those every
         // value is taken, as every value of them is shown.
         HashSet<AggregateSpec>? kept = null;
@@ -248,23 +290,23 @@ internal static class FilterGuard
         {
             if (aggregate.Property is not { } property || aggregate.Kind == AggregateKind.Count) continue;
             if (IsHidden(policy, property, profile.Services))
-                return Refused($"{PropertyPath.ToDisplay(property)} is a hidden field: it can be counted, not summed, averaged or ranged.",
-                               RefusalKind.Masking);
+                return new PreparedQuery(null, $"{PropertyPath.ToDisplay(property)} is a hidden field: it can be counted, not summed, averaged or ranged.",
+                                         RefusalKind.Masking);
             if (!BuiltinFields.TryResolve(property, out _) && policy.KeepsEverywhere(RulePath(property), profile.Services))
                 (kept ??= new HashSet<AggregateSpec>(ReferenceEqualityComparer.Instance)).Add(aggregate);
             if (properties.Add(property)) firstOfProperty.Add(aggregate);
         }
-
-        var where = Prepare(asWritten.FilterText, policy, vault, profile.Services);
-        if (where.Error is not null) return Refused(where.Error, where.Kind);
 
         var counted = leftOut ?? new MaskStats();
         return new PreparedQuery(new AggregationQuery
         {
             Aggregates = asWritten.Aggregates,
             Keys       = asWritten.Keys,
-            FilterText = Compose(where.Node, profile),
+            FilterText = filter,
             Limit      = Math.Clamp(asWritten.Limit, 1, 200),
+            // The keys of rows with the same first number would come in their own order, and the order of two tokens is
+            // the order of the values behind them. A field no rule names may hold a document with such values in it.
+            TiesByKey  = asWritten.Keys.All(static k => BuiltinFields.TryResolve(k.Property, out _)),
             // Which stored values a sum, a minimum, a maximum or an average is made of: the
             // measurements. Not a text that reads as a number — an identifier, more often than
             // not — and not a number a search would hide. Masking the RESULT covers one value;
@@ -283,9 +325,7 @@ internal static class FilterGuard
     /// </summary>
     public static string Compose(FilterNode? prepared, McpProfile profile, string? service = null)
     {
-        FilterNode scope = profile.Services.Count == 0
-            ? new CompareNode(Service, CompareOp.Ne, AuditService)
-            : new InNode(Service, [.. profile.Services]);
+        FilterNode scope = ScopeOf(profile);
 
         // One chain, leaning left: the filter, then the service, then the scope. Written out it
         // is `… and @service = '…' and @service in […]`, with the filter in parentheses when it
@@ -295,6 +335,11 @@ internal static class FilterGuard
         if (service is not null) node = node is null ? Equal(Service, service) : new AndNode(node, Equal(Service, service));
         return Write(node is null ? scope : new AndNode(node, scope));
     }
+
+    /// <summary>The events a profile may see, as a condition.</summary>
+    internal static FilterNode ScopeOf(McpProfile profile) => profile.Services.Count == 0
+        ? new CompareNode(Service, CompareOp.Ne, AuditService)
+        : new InNode(Service, [.. profile.Services]);
 
     /// <summary><c>property = 'value'</c>, as a node.</summary>
     public static FilterNode Equal(string property, string value) => new CompareNode(property, CompareOp.Eq, value);
@@ -381,7 +426,7 @@ internal static class FilterGuard
     /// what an AI's filter may be built from, and each entry is here because it is known which
     /// values it reads — the value at its path, or the elements of a list there, and nothing else.
     /// </summary>
-    private sealed class Judge(MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services)
+    private sealed class Judge(MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope)
     {
         public Prepared? Refusal { get; private set; }
 
@@ -390,19 +435,32 @@ internal static class FilterGuard
         /// none is helped by an index (they are written as alternatives), so the limit is on the
         /// filter — not on each run of words, which <c>w0 and w1 and …</c> would make 450 of.
         /// </summary>
-        private int _words;
+        public int Words { get; set; }
 
+        /// <summary>
+        /// Recurses as deep as the filter nests, and no deeper: a chain of one operator, which may be hundreds of conditions
+        /// long, is walked by a loop. The conditions themselves are judged apart (<see cref="Condition"/>), for the many
+        /// roads there take room on the stack that a step of this one should not.
+        /// </summary>
         public FilterNode? Visit(FilterNode node)
+        {
+            if (node is NotNode not) return Visit(not.Operand) is { } operand ? new NotNode(operand) : null;
+            if (node is not (AndNode or OrNode)) return Condition(node);
+
+            var members = Members(node);
+            FilterNode? chain = null;
+            for (int i = members.Count - 1; i >= 0; i--)
+            {
+                if (Visit(members[i]) is not { } member) return null;
+                chain = chain is null ? member : node is AndNode ? new AndNode(chain, member) : new OrNode(chain, member);
+            }
+            return chain;
+        }
+
+        private FilterNode? Condition(FilterNode node)
         {
             switch (node)
             {
-                case AndNode and:
-                    return Visit(and.Left) is { } al && Visit(and.Right) is { } ar ? new AndNode(al, ar) : null;
-                case OrNode or:
-                    return Visit(or.Left) is { } ol && Visit(or.Right) is { } rr ? new OrNode(ol, rr) : null;
-                case NotNode not:
-                    return Visit(not.Operand) is { } operand ? new NotNode(operand) : null;
-
                 case CompareNode compare:
                     return Compare(compare);
 
@@ -443,7 +501,27 @@ internal static class FilterGuard
                     return Reads(length.Property, length.Value) ? length : null;
 
                 case FreeTextNode words:
-                    return Words(words);
+                    return PlainWords(words);
+
+                // A document a property holds as text: a place in it is judged as a property is, by its path.
+                case FromJsonPathHasNode:
+                    return node;
+                case FromJsonPathCompareNode json:
+                    return InJson(json.Property, json.Path, json.Op, json.Value) ? json : null;
+                case FromJsonPathInNode json:
+                    return json.Values.All(value => InJson(json.Property, json.Path, CompareOp.Eq, value)) ? json : null;
+                case FromJsonPathLikeNode json:
+                    return InJson(json.Property, json.Path, op: null, json.Pattern) ? json : null;
+                case FromJsonPathStringPredicateNode json:
+                    return InJson(json.Property, json.Path, op: null, json.Arg) ? json : null;
+                case FromXmlCompareNode xml:
+                    return InXml(xml) ? xml : null;
+                case FromJsonCompareNode json:
+                    return Refuse(Prepared.Unreadable(
+                        $"fromJson() needs the way to a value after it here, for example fromJson({PropertyPath.ToDisplay(json.Property)}).order.id = 5."));
+
+                case InSubqueryNode subquery:
+                    return Subquery(subquery);
 
                 case MatchAllNode:
                     return Refuse(Prepared.Unreadable("The filter has an empty clause."));
@@ -451,7 +529,8 @@ internal static class FilterGuard
                 default:
                     return Refuse(Prepared.Unreadable(
                         $"{Name(node)} is not available here. A filter may use =, !=, <, <=, >, >=, in, like, has(), isDefined(), " +
-                        "startsWith(), contains(), endsWith() and their ci_ forms, length(), regexMatch(), and plain words."));
+                        "startsWith(), contains(), endsWith() and their ci_ forms, length(), regexMatch(), a value in a document as " +
+                        "fromJson(P).a.b or fromXml(P, '/a/b'), and plain words."));
             }
         }
 
@@ -477,6 +556,56 @@ internal static class FilterGuard
             }
             if (!equality && IsHidden(policy, compare.Property, services)) return Refuse(Prepared.Hidden(HiddenField(compare.Property)));
             return compare;
+        }
+
+        /// <summary>
+        /// A condition on a place in a JSON document; <paramref name="op"/> is null for a pattern. A token takes no part in
+        /// any: what may be shown of the document is decided by the property that holds it, and a token compared with a
+        /// place inside could find its value in a document that is shown as it is stored.
+        /// </summary>
+        private bool InJson(string property, string[] path, CompareOp? op, object? operand)
+        {
+            if (IsToken(operand, out _)) { Refuse(Prepared.Hidden(TokenInDocument(operand!))); return false; }
+            if (op is CompareOp.Eq or CompareOp.Ne || !policy.HidesField(DocumentPath.OfJson(property, path), services)) return true;
+            Refuse(Prepared.Hidden(HiddenPlace(DocumentPath.Spell(property, path))));
+            return false;
+        }
+
+        private bool InXml(FromXmlCompareNode xml)
+        {
+            if (IsToken(xml.Value, out _)) { Refuse(Prepared.Hidden(TokenInDocument(xml.Value!))); return false; }
+            if (DocumentPath.OfXPath(xml.XPath) is not { } place) { Refuse(Prepared.Unreadable(DocumentPath.NotPlain(xml.XPath))); return false; }
+            if (xml.Op is CompareOp.Eq or CompareOp.Ne) return true;
+            if (!place.IsOneText)
+            {
+                Refuse(Prepared.Unreadable(DocumentPath.NotOneText(xml.Property, xml.XPath, "a comparison of order")));
+                return false;
+            }
+            if (!policy.HidesField(place.Of(xml.Property), services)) return true;
+            Refuse(Prepared.Hidden(HiddenPlace(DocumentPath.Spell(xml.Property, xml.XPath))));
+            return false;
+        }
+
+        /// <summary>
+        /// <c>P in (select Q where …)</c>: the values of Q found in P, without either being written out. The condition inside
+        /// is judged like the one around it, and asked of the same events: a subquery that read a service the profile does
+        /// not see would tell what is logged there.
+        /// </summary>
+        private FilterNode? Subquery(InSubqueryNode subquery)
+        {
+            if (scope is null)
+                return Refuse(Prepared.Unreadable(
+                    $"in (select …) is answered by {BuiltInTools.Query}, where the profile has that tool: select @t, @service, @mt from events where @tr in (select @tr where @l = 'Error') limit 50."));
+
+            bool openField = BuiltinFields.TryResolve(subquery.Property, out _), openValues = BuiltinFields.TryResolve(subquery.Selected, out _);
+            if (openField  && IsHidden(policy, subquery.Selected, services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
+            if (openValues && IsHidden(policy, subquery.Property, services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
+            if (!openField && !openValues && !policy.FieldsMayMeet(RulePath(subquery.Property), RulePath(subquery.Selected), services))
+                return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
+
+            return Visit(subquery.Where) is { } where
+                ? new InSubqueryNode(subquery.Property, subquery.Selected, new AndNode(where, scope))
+                : null;
         }
 
         /// <summary>A predicate that reads the text or the size of a value: not for a hidden field, and not with a token.</summary>
@@ -517,10 +646,10 @@ internal static class FilterGuard
         /// Plain words: each has to occur in the message template or in the exception. Not in a
         /// property value — there a word would be a question about every value, hidden ones included.
         /// </summary>
-        private FilterNode? Words(FreeTextNode words)
+        private FilterNode? PlainWords(FreeTextNode words)
         {
-            _words += words.Terms.Length;
-            if (_words > MaxWords)
+            Words += words.Terms.Length;
+            if (Words > MaxWords)
                 return Refuse(Prepared.Unreadable(
                     $"The filter has more plain words than one search takes ({MaxWords}). " +
                     "Search for the few that matter, or write an expression such as ci_contains(@mt, 'the phrase')."));
@@ -557,6 +686,17 @@ internal static class FilterGuard
     private static string TokenMisplaced(object token) =>
         $"{token} is a token for a hidden value: it may only stand as the value in =, != or in " +
         "(for example CardNumber = 'h:91c0e2aa5d17'), never in a comparison of order, a pattern or plain words.";
+
+    private static string HiddenPlace(string place) =>
+        $"{place} is hidden: a filter may only test it with =, !=, in or has().";
+
+    private static string TokenInDocument(object token) =>
+        $"{token} is a token for a hidden value: compare it with a property, for example CardNumber = 'h:91c0e2aa5d17', not with a value inside a document.";
+
+    /// <summary>Two fields of which one shows what the other hides (see MaskingPolicy.FieldsMayMeet).</summary>
+    private static string MayNotMeet(InSubqueryNode subquery) =>
+        $"{PropertyPath.ToDisplay(subquery.Property)} in (select {PropertyPath.ToDisplay(subquery.Selected)} …) compares two fields that are not hidden alike: " +
+        "a value one of them hides would be found in the other as it is stored. Take the values of the same field, or of one hidden the same way.";
 
     /// <summary>
     /// A token compared with a built-in field. No hidden value is ever kept in one — the level,
@@ -603,11 +743,7 @@ internal static class FilterGuard
             Write(sb, node, bracketed);
             string text = sb.ToString();
             FilterNode back;
-            try
-            {
-                CompiledFilter.Compile(text);
-                back = FilterParser.Parse(text);
-            }
+            try { back = Read(text); }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 continue;   // this spelling does not read at all; the other may
@@ -636,13 +772,7 @@ internal static class FilterGuard
 
             case InNode list:
                 WritePath(sb, list.Property, bracketed);
-                sb.Append(" in [");
-                for (int i = 0; i < list.Values.Length; i++)
-                {
-                    if (i > 0) sb.Append(", ");
-                    WriteLiteral(sb, list.Values[i]);
-                }
-                sb.Append(']');
+                WriteList(sb, list.Values);
                 break;
 
             case HasNode has:           Call(sb, "has", has.Property, bracketed).Append(')'); break;
@@ -674,6 +804,44 @@ internal static class FilterGuard
             case LengthCompareNode length:
                 Call(sb, "length", length.Property, bracketed).Append(')').Append(Operator(length.Op));
                 WriteLiteral(sb, length.Value);
+                break;
+
+            case FromJsonPathCompareNode json:
+                WriteJsonPlace(sb, json.Property, json.Path, bracketed).Append(Operator(json.Op));
+                WriteLiteral(sb, json.Value);
+                break;
+            case FromJsonPathInNode json:
+                WriteList(WriteJsonPlace(sb, json.Property, json.Path, bracketed), json.Values);
+                break;
+            case FromJsonPathHasNode json:
+                WriteJsonPlace(sb.Append("has("), json.Property, json.Path, bracketed).Append(')');
+                break;
+            case FromJsonPathLikeNode json:
+                WriteString(WriteJsonPlace(sb, json.Property, json.Path, bracketed).Append(" like "), json.Pattern);
+                break;
+            case FromJsonPathStringPredicateNode json:
+                sb.Append(json.CaseInsensitive ? "ci_" : "").Append(json.Kind switch
+                {
+                    FromJsonPathPredicateKind.StartsWith => "startsWith(",
+                    FromJsonPathPredicateKind.Contains   => "contains(",
+                    _                                    => "endsWith(",
+                });
+                WriteString(WriteJsonPlace(sb, json.Property, json.Path, bracketed).Append(", "), json.Arg);
+                sb.Append(')');
+                break;
+            case FromXmlCompareNode xml:
+                WriteString(Call(sb, "fromXml", xml.Property, bracketed).Append(", "), xml.XPath);
+                sb.Append(')').Append(Operator(xml.Op));
+                WriteLiteral(sb, xml.Value);
+                break;
+
+            case InSubqueryNode subquery:
+                WritePath(sb, subquery.Property, bracketed);
+                sb.Append(" in (select ");
+                WritePath(sb, subquery.Selected, bracketed);
+                sb.Append(" where ");
+                Write(sb, subquery.Where, bracketed);
+                sb.Append(')');
                 break;
 
             default:
@@ -729,6 +897,29 @@ internal static class FilterGuard
         sb.Append('(');
         Write(sb, node, bracketed);
         sb.Append(')');
+    }
+
+    private static void WriteList(StringBuilder sb, object?[] values)
+    {
+        sb.Append(" in [");
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            WriteLiteral(sb, values[i]);
+        }
+        sb.Append(']');
+    }
+
+    /// <summary><c>fromJson(P)['a']['0']</c>: every step in brackets, which any name and any position can be written in.</summary>
+    private static StringBuilder WriteJsonPlace(StringBuilder sb, string property, string[] path, bool bracketed)
+    {
+        Call(sb, "fromJson", property, bracketed).Append(')');
+        foreach (string step in path)
+        {
+            WriteString(sb.Append('['), step);
+            sb.Append(']');
+        }
+        return sb;
     }
 
     private static StringBuilder Call(StringBuilder sb, string function, string property, bool bracketed)
@@ -953,9 +1144,42 @@ internal static class FilterGuard
                 sb.Append(')');
                 break;
 
+            case FromJsonPathCompareNode json:
+                Value(Steps(sb.Append("json("), json.Property, json.Path).Append(json.Op).Append(','), json.Value, values);
+                sb.Append(')');
+                break;
+            case FromJsonPathInNode json:
+                Steps(sb.Append("jsonIn("), json.Property, json.Path);
+                foreach (object? value in json.Values) Value(sb.Append(','), value, values);
+                sb.Append(')');
+                break;
+            case FromJsonPathHasNode json:  Steps(sb.Append("jsonHas("), json.Property, json.Path).Append(')'); break;
+            case FromJsonPathLikeNode json: Value(Steps(sb.Append("jsonLike("), json.Property, json.Path), json.Pattern, values); sb.Append(')'); break;
+            case FromJsonPathStringPredicateNode json:
+                Value(Steps(sb.Append("jsonText("), json.Property, json.Path).Append(json.Kind).Append(json.CaseInsensitive).Append(','), json.Arg, values);
+                sb.Append(')');
+                break;
+            case FromXmlCompareNode xml:
+                Value(Text(Text(sb.Append("xml("), xml.Property), xml.XPath).Append(xml.Op).Append(','), xml.Value, values);
+                sb.Append(')');
+                break;
+
+            case InSubqueryNode subquery:
+                Text(Text(sb.Append("inSelect("), subquery.Property), subquery.Selected);
+                Describe(sb, subquery.Where, values);
+                sb.Append(')');
+                break;
+
             // Anything else has no line of its own, so no tree that holds one equals another.
             default: sb.Append('?').Append(node.GetType().Name).Append('#').Append(Guid.NewGuid().ToString("N")); break;
         }
+    }
+
+    private static StringBuilder Steps(StringBuilder sb, string property, string[] path)
+    {
+        Text(sb, property).Append(path.Length).Append('/');
+        foreach (string step in path) Text(sb, step);
+        return sb;
     }
 
     /// <summary>A text with its length in front, so that no text can be read as the end of another.</summary>

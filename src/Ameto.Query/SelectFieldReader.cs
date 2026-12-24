@@ -6,6 +6,14 @@ using Ameto.Query.Filtering;
 
 namespace Ameto.Query;
 
+/// <summary>What an XPath found, and where (<see cref="SelectColumn.WithPlace"/>).</summary>
+/// <param name="Path">
+/// The names from the root down to the node, without their prefixes: of an attribute its own is the last, and of a text the
+/// element's it stands in.
+/// </param>
+/// <param name="Text">The node's text, or its markup when it is an element with others in it.</param>
+internal sealed record FoundInXml(string[] Path, string Text, bool IsMarkup);
+
 /// <summary>
 /// Reads the values a query selects or orders by off one event at a time.
 ///
@@ -131,7 +139,7 @@ internal sealed class SelectFieldReader : IDisposable
         {
             if (!string.Equals(_xml[i].Property, column.Property, StringComparison.Ordinal)) continue;
             seen++;
-            if (_xml[i].Document is { } document && TryFind(document, column.XPath, out object? value)) return value;
+            if (_xml[i].Document is { } document && TryFind(document, column, out object? value)) return value;
         }
         if (seen > 0) return null;
 
@@ -154,13 +162,13 @@ internal sealed class SelectFieldReader : IDisposable
         return ReadXml(column);
     }
 
-    private bool TryFind(XPathNavigator document, string xpath, out object? value)
+    private bool TryFind(XPathNavigator document, SelectColumn column, out object? value)
     {
         value = null;
         try
         {
-            if (!_xpaths.TryGetValue(xpath, out var expression))
-                _xpaths.Add(xpath, expression = XPathExpression.Compile(xpath));
+            if (!_xpaths.TryGetValue(column.XPath, out var expression))
+                _xpaths.Add(column.XPath, expression = XPathExpression.Compile(column.XPath));
 
             object result = document.Evaluate(expression);
             if (result is not XPathNodeIterator nodes)
@@ -176,9 +184,28 @@ internal sealed class SelectFieldReader : IDisposable
                 XDocument whole                        => whole.ToString(SaveOptions.DisableFormatting),
                 _                                      => node.Value,
             };
+            if (column.WithPlace)
+                value = new FoundInXml(PathOf(node), (string)value, node.UnderlyingObject is XDocument or XElement { HasElements: true });
             return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
+    private static string[] PathOf(XPathNavigator node)
+    {
+        var path = new List<string>(8);
+        var at   = node.UnderlyingObject switch
+        {
+            XDocument whole      => whole.Root,
+            XAttribute attribute => attribute.Parent,
+            XElement element     => element,
+            XObject other        => other.Parent,
+            _                    => null,
+        };
+        if (node.UnderlyingObject is XAttribute { Name.LocalName: var name }) path.Add(name);
+        for (; at is not null; at = at.Parent) path.Add(at.Name.LocalName);
+        path.Reverse();
+        return [.. path];
     }
 
     /// <summary>The texts of a property: the one it holds, or each one of an array, as a predicate matches any of them.</summary>
@@ -228,6 +255,7 @@ internal readonly struct SortKey
             case null: return new(Rank.Nothing);
             case bool b: return new(Rank.Text, text: b ? "true" : "false");
             case JsonElement { ValueKind: JsonValueKind.Number } number: value = number.GetRawText(); break;
+            case FoundInXml found: value = found.Text; break;
         }
 
         if (Ameto.Indexing.IndexValueForms.TryReadDouble(value, out double d) && !double.IsNaN(d)

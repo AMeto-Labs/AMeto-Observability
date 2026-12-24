@@ -390,7 +390,7 @@ internal sealed class TraceTools
         foreach (var hit in found.Rows)
         {
             var row = hit.Row;
-            var own = new MaskStats();
+            var own = new MaskStats(stats);
             string?[] cells =
             [
                 row.TraceId,
@@ -1520,7 +1520,7 @@ internal sealed class TraceTools
         for (int i = 0; i < order.Count; i++)
         {
             var line = new StringBuilder(160);
-            var own  = new MaskStats();
+            var own  = new MaskStats(stats);
             AppendSpanLine(line, order[i].Span, start, order[i].Depth, policy, own);
             if (i > 0 && used + line.Length > budget) break;
             used += line.Length;
@@ -1539,7 +1539,7 @@ internal sealed class TraceTools
                 wanted = wanted.OrderBy(i => order[i].Depth == 0 || order[i].Span.Status == SpanStatusCode.Error ? 0 : 1).ThenBy(static i => i);
             foreach (int i in wanted)
             {
-                var own   = new MaskStats();
+                var own   = new MaskStats(stats);
                 var block = new StringBuilder(256);
                 AppendAttributes(block, order[i].Span, policy, own, int.MaxValue, indent: 2 * order[i].Depth + 4);
                 if (block.Length == 0) continue;
@@ -1725,7 +1725,7 @@ internal sealed class TraceTools
             foreach (var entry in entries) types[entry.Key] = TypeName(entry.Value);
 
             HashSet<string>? sampled = null;
-            foreach (var (name, cell, key) in policy.MaskAttributes(entries, span.ServiceName, new MaskStats()))
+            foreach (var (name, cell, key) in policy.MaskAttributes(entries, span.ServiceName, new MaskStats(stats)))
             {
                 if (!fields.TryGetValue(name, out var info)) fields[name] = info = new FieldInfo { Key = key };
                 info.Count++;

@@ -1140,7 +1140,7 @@ internal static class McpAdminEndpointMapper
                 w.WriteStartArray("attributes");
                 foreach (var entry in entries)
                 {
-                    var own   = new MaskStats();
+                    var own   = new MaskStats(total);
                     var cells = policy.MaskAttributes([entry], span.ServiceName, own);
                     w.WriteStartObject();
                     w.WriteString("key", entry.Key);

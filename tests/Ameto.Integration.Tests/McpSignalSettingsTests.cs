@@ -32,7 +32,7 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
         Assert.Equal(["logs", "traces"], overview.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
 
         var tools = overview.GetProperty("tools").EnumerateArray().ToDictionary(static t => t.GetProperty("name").GetString()!);
-        foreach (string name in (string[])["logs_overview", "logs_search", "logs_aggregate", "logs_context", "logs_fields"])
+        foreach (string name in (string[])["logs_overview", "logs_search", "logs_aggregate", "logs_query", "logs_context", "logs_fields"])
         {
             Assert.Equal("logs", tools[name].GetProperty("signal").GetString());
             Assert.True(tools[name].GetProperty("defaultOn").GetBoolean());
