@@ -37,6 +37,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal((long)(512 * MB * 0.25), b.NativeTierBytes);     // 128 MB
         Assert.Equal((long)(384 * MB * 0.12), b.IndexCacheBytes);     //  46 MB
         Assert.Equal((long)(384 * MB * 0.12), b.RegexCacheBytes);     //  46 MB: one pattern grown to its cap, beside the ordinary ones
+        Assert.Equal((long)(384 * MB * 0.06), b.LogOwnTextBytes);     //  23 MB of the live log tier's own text
         Assert.True(b.IsConstrained);
 
         // The index cache's NATIVE share (bloom bits) is the second budget taken of the
@@ -74,7 +75,8 @@ public sealed class MemoryBudgetTests
         // Every managed ceiling together still has to leave the heap room for queries, ASP.NET
         // and the GC itself — the sum the pool used to sit outside of. The three logs ceilings
         // are 0.42 of the heap limit since the re-cut, and the three tier ceilings that share it
-        // with them take it to 0.58 (MetricBudgetWiringTests holds that total).
+        // with them take it to 0.58; with the regex cache and the live log tier's own text every
+        // managed share is 0.76 (MetricBudgetWiringTests holds that total).
         Assert.True(stand.ManagedBuildBytes + stand.IndexCacheBytes + stand.IngestBufferBytes < 384 * MB * 0.43);
 
         // A host with room keeps the absolute ceiling, and an unknown limit falls back to it
@@ -198,6 +200,9 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.TraceMergeCapBytes,       b.TraceMergeBytes);
         Assert.Equal(MemoryBudgets.RegexCacheCapBytes,       b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
+        // The live tier's own text has no cap of its own: its share is past a tier as it ships, so the tier keeps its size.
+        Assert.True(b.LogOwnTextBytes > new HotTierOptions().MaxSizeBytes,
+            $"{b.LogOwnTextBytes / MB} MB of a tier's own text on a {hostGb} GB host cuts a tier as it ships");
 
         // And the margin, so the next cut can see how much room it is spending: the largest cap
         // as a share of this host is the bar every managed fraction has to stay above.
@@ -207,6 +212,30 @@ public sealed class MemoryBudgetTests
                                         MemoryBudgets.TraceHotTierFraction, MemoryBudgets.TraceMergeFraction,
                                         MemoryBudgets.RegexCacheFraction])
             Assert.True(f > bar, $"a fraction of {f:P0} is below {bar:P1}, so a {hostGb} GB host no longer takes the caps");
+    }
+
+    /// <summary>
+    /// The live log tier's own text is a share of the heap limit like the six, with a floor and no
+    /// ceiling of its own — the tier's size is its ceiling, and the engine applies it: 18 MB in a
+    /// 512 MB container with its heap at 60 %, more than any tier on a host with room, 8 MB on a heap
+    /// too small for the share to mean anything, and no bound where the limit is unknown.
+    /// </summary>
+    [Fact]
+    public void The_live_tiers_own_text_is_a_share_of_the_heap_limit_with_a_floor_and_no_ceiling()
+    {
+        long heap = (long)(512 * MB * 0.6);
+        var container = MemoryBudgets.Derive(managedLimitBytes: heap, physicalLimitBytes: 512 * MB);
+        Assert.Equal((long)(heap * 0.06), container.LogOwnTextBytes);
+        Assert.Equal(18, container.LogOwnTextBytes / MB);
+
+        Assert.Equal((long)(64 * GB * 0.06), MemoryBudgets.Derive(64 * GB).LogOwnTextBytes);              // 3.8 GB: no tier is that large
+        Assert.Equal(8 * MB, MemoryBudgets.Derive(managedLimitBytes: 64 * MB, physicalLimitBytes: 64 * MB).LogOwnTextBytes);
+        Assert.Equal(8 * MB, MemoryBudgets.Derive(managedLimitBytes: 133 * MB, physicalLimitBytes: 256 * MB).LogOwnTextBytes);   // 7.98 MB: the floor still
+        Assert.Equal((long)(134 * MB * 0.06), MemoryBudgets.Derive(managedLimitBytes: 134 * MB, physicalLimitBytes: 256 * MB).LogOwnTextBytes);
+        Assert.Equal(long.MaxValue, MemoryBudgets.Derive(0).LogOwnTextBytes);
+
+        // It has no constant to be under, so it does not make a host "constrained" by itself.
+        Assert.False(MemoryBudgets.Derive(64 * GB).IsConstrained);
     }
 
     [Fact]

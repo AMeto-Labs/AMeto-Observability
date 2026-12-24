@@ -263,17 +263,33 @@ public sealed class MetricBudgetWiringTests
     }
 
     /// <summary>
-    /// THE SUM, AFTER THE RE-CUT. These ceilings went in as an APPEND beside logs shares of
-    /// 0.30 + 0.15 + 0.10, for 0.71 of the managed limit, and this bound was 0.75 — a holding
-    /// figure, so the debt could not quietly grow while it was owed. The re-cut has been made:
-    /// logs are 0.25 + 0.12 + 0.05, the six total 0.58, and the bound is that total.
+    /// THE SUM OF EVERY MANAGED SHARE. The tier ceilings went in as an APPEND beside logs shares
+    /// of 0.30 + 0.15 + 0.10, for 0.71 of the managed limit, and this bound was 0.75 — a holding
+    /// figure, so the debt could not quietly grow while it was owed. The re-cut made the logs
+    /// shares 0.25 + 0.12 + 0.05 and the six 0.58, and this test held the 40 % that left.
     ///
-    /// <para>Which is the point of holding it THERE and not at a round number with slack in it.
-    /// Every one of the six is a ceiling and they are not all reached at once, so the sum is a
-    /// worst case rather than a forecast — but a worst case is exactly what a heap hard limit
-    /// enforces, and the stand's 384 MB has to keep 40 % of itself for queries, ASP.NET, the
-    /// drainer and the room the GC collects in. At 0.58 there is 42 %. A seventh share, or a
-    /// raise to one of these six, therefore has to be paid for out of another one here.</para>
+    /// <para>That 40 % stopped holding when the filters' regex cache
+    /// (<c>MemoryBudgets.RegexCacheFraction</c>, 0.12) went in beside the six without being counted
+    /// here. The test now counts every managed share <c>MemoryBudgets</c> declares: the builds, the
+    /// index cache, the ingest buffers, the metric and trace tiers, the trace merge, the regex cache
+    /// and the live log tier's own text (<c>MemoryBudgets.LogOwnTextFraction</c>, 0.06). The eight
+    /// are 0.76, which leaves 24 %, and a fraction declared beside them fails here until it is
+    /// counted.</para>
+    ///
+    /// <para>The 24 % is not a round number with slack in it: what stands for it is the acceptance
+    /// of a 512 MB container, the process's anonymous memory at or under 420 MB under load. The debt
+    /// is paid back by the log engine's rework, which has no index cache: there the shares are 0.64
+    /// and the remainder 36 %.</para>
+    ///
+    /// <para>The frozen tiers' text is not a share of its own: it is a tier's worth of the live
+    /// tier's bound for each flush that runs at once (<c>StorageEngineBudgetWiringTests</c> holds
+    /// that for the 512 MB container), or what the builds leave unused of their share where that is
+    /// more.</para>
+    ///
+    /// <para>Every share is a ceiling and they are not all reached at once, so the sum is a worst
+    /// case rather than a forecast — but a worst case is exactly what a heap hard limit enforces. A
+    /// new share, or a raise to one of these eight, therefore has to be paid for out of another one
+    /// here.</para>
     /// </summary>
     [Fact]
     public void The_managed_shares_still_leave_the_heap_room_to_work_in()
@@ -283,19 +299,42 @@ public sealed class MetricBudgetWiringTests
                        + MemoryBudgets.IngestBufferFraction
                        + MemoryBudgets.MetricHotTierFraction
                        + MemoryBudgets.TraceHotTierFraction
-                       + MemoryBudgets.TraceMergeFraction;
+                       + MemoryBudgets.TraceMergeFraction
+                       + MemoryBudgets.RegexCacheFraction
+                       + MemoryBudgets.LogOwnTextFraction;
 
         _out.WriteLine($"managed shares total {managed:P0} of the heap limit, leaving {1 - managed:P0}");
 
-        // Rounded, because these are decimal fractions summed in binary and need not land on 0.58.
-        Assert.True(Math.Round(managed, 4) <= 0.58,
-            $"the managed ceilings claim {managed:P0} of the heap limit — the re-cut left them at "
-          + "58 %, so a new share comes out of one of the six (MemoryBudgetTests pins them), not "
-          + "out of the heap's slack");
+        // Every fraction MemoryBudgets declares is one of the eight above or a share of physical
+        // memory, so a share added beside them cannot stay out of this sum unseen.
+        string[] counted =
+        [
+            nameof(MemoryBudgets.ManagedBuildFraction), nameof(MemoryBudgets.IndexCacheFraction),
+            nameof(MemoryBudgets.IngestBufferFraction), nameof(MemoryBudgets.MetricHotTierFraction),
+            nameof(MemoryBudgets.TraceHotTierFraction), nameof(MemoryBudgets.TraceMergeFraction),
+            nameof(MemoryBudgets.RegexCacheFraction),   nameof(MemoryBudgets.LogOwnTextFraction),
+        ];
+        string[] physical =
+        [
+            nameof(MemoryBudgets.NativeTierFraction), nameof(MemoryBudgets.IndexCacheNativeFraction),
+            nameof(MemoryBudgets.IndexCacheNativeMaxFraction),
+        ];
+        string[] declared = typeof(MemoryBudgets).GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(static f => f.IsLiteral && f.FieldType == typeof(double) && f.Name.EndsWith("Fraction", StringComparison.Ordinal))
+            .Select(static f => f.Name)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(counted.Concat(physical).Order(StringComparer.Ordinal), declared);
+
+        // Rounded, because these are decimal fractions summed in binary and need not land on 0.76.
+        Assert.True(Math.Round(managed, 4) <= 0.76,
+            $"the managed ceilings claim {managed:P0} of the heap limit — they stand at 76 %, so a "
+          + "new share comes out of one of the eight (MemoryBudgetTests pins them), not out of the "
+          + "heap's slack");
 
         // The invariant the figure was chosen to satisfy, stated on its own so a later cut that
         // moves the bound above has to face it.
-        Assert.True(1 - managed >= 0.40,
+        Assert.True(Math.Round(1 - managed, 4) >= 0.24,
             $"a {1 - managed:P0} remainder of the heap limit is not enough for queries, ASP.NET, "
           + "the drainer and the slack the GC needs to collect at all");
     }
@@ -315,7 +354,7 @@ public sealed class MetricBudgetWiringTests
 
     /// <summary>
     /// A METRIC REWRITE CHUNK SPENDS THE TRACE MERGE PASS'S SHARE, IN TURN WITH IT (#125) — not a
-    /// seventh share: the six managed shares stay at the 0.58 the test above holds, and the two
+    /// share of its own: the managed shares stay at the total the test above holds, and the two
     /// background rewrites take turns through <c>BackgroundRewriteGate</c>, so one figure bounds both.
     /// An explicit value wins; 0 or less means derive it, as for every other byte knob.
     /// </summary>

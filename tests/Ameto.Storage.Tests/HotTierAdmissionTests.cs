@@ -97,6 +97,73 @@ public sealed class HotTierAdmissionTests
     }
 
     /// <summary>
+    /// A bound for the text of its events' own that is less than the payload limit — what the engine
+    /// gives a tier where the heap is small — is the one both go by: every answer equal, the text
+    /// held never past the bound but by the one event an empty tier took, a tier at the bound full
+    /// while its payload has room, and an empty one taking an event with more text than the bound.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void It_answers_by_a_bound_for_the_text_under_the_payload_limit_exactly_as_a_tier_does(int seed)
+    {
+        long maxPayload = 2 * HotTierSegment.ChunkPayloadBytes + 123;
+        const long Text = 512 * 1024;
+        int  maxEvents  = HotTierSegment.EventCapacityFor(maxPayload);
+        using var tier  = new HotTierSegment(maxEvents, maxPayload, Text);
+        var admission   = new HotTierAdmission(maxEvents, maxPayload, Text);
+
+        var rng     = new Random(seed);
+        var payload = new byte[4 * 1024];
+        int refusedForText = 0;
+        for (int i = 0; i < 2_000; i++)
+        {
+            int  len = rng.Next(0, 600);
+            long own = rng.Next(100) < 40 ? rng.Next(24, 48 * 1024) : 0;
+            bool fitsText    = own == 0 || admission.Count == 0 || admission.ManagedBytes + own <= Text;
+            bool byTier      = tier.TryWrite(new LogEventHeader { TimestampUtcTicks = i }, payload.AsSpan(0, len), ownManagedBytes: own);
+            bool byAdmission = admission.TryAdmit(len, own);
+            Assert.True(byTier == byAdmission, $"event {i} of {len} B and {own} B of its own text: tier {byTier}, admission {byAdmission}");
+            Assert.True(byTier == fitsText, $"event {i} with {own} B of its own text at {admission.ManagedBytes} B held: taken {byTier}");
+            if (!byTier) refusedForText++;
+        }
+
+        Assert.Equal(tier.Count, admission.Count);
+        Assert.Equal(tier.ManagedBytes, admission.ManagedBytes);
+        Assert.True(refusedForText > 0, "setup: the run never refused an event for its text");
+        Assert.InRange(tier.ManagedBytes, Text - 48 * 1024, Text);
+        Assert.True(admission.PayloadBytes < maxPayload / 4, "setup: the payload came near its own limit");
+
+        // At the bound exactly the tier is full, with room in its payload.
+        long rest = Text - tier.ManagedBytes;
+        if (rest > 0)
+        {
+            Assert.False(tier.IsFull, "a tier under its bound for text, and its other limits, is full");
+            Assert.True(tier.TryWrite(new LogEventHeader { TimestampUtcTicks = 5_000 }, default, ownManagedBytes: rest));
+            Assert.True(admission.TryAdmit(0, rest));
+        }
+        Assert.True(tier.IsFull, "a tier at its bound for text is not full");
+
+        // An empty one takes an event with more text of its own than the bound — and is full with it.
+        using var empty    = new HotTierSegment(maxEvents, maxPayload, Text);
+        var emptyAdmission = new HotTierAdmission(maxEvents, maxPayload, Text);
+        Assert.True(empty.TryWrite(new LogEventHeader(), default, ownManagedBytes: 4 * Text), "an empty tier refused an event for its text");
+        Assert.True(emptyAdmission.TryAdmit(0, 4 * Text), "the admission refused what an empty tier takes");
+        Assert.True(empty.IsFull);
+        Assert.False(empty.TryWrite(new LogEventHeader { TimestampUtcTicks = 1 }, default, ownManagedBytes: 24));
+        Assert.False(emptyAdmission.TryAdmit(0, 24));
+
+        // No bound given, or none above zero, is the payload limit.
+        using var unbounded = new HotTierSegment(maxEvents, maxPayload, 0);
+        var unboundedAdmission = new HotTierAdmission(maxEvents, maxPayload, -1);
+        Assert.True(unbounded.TryWrite(new LogEventHeader(), default, ownManagedBytes: Text));
+        Assert.True(unbounded.TryWrite(new LogEventHeader { TimestampUtcTicks = 1 }, default, ownManagedBytes: Text));
+        Assert.True(unboundedAdmission.TryAdmit(0, Text) && unboundedAdmission.TryAdmit(0, Text));
+        Assert.False(unbounded.IsFull);
+    }
+
+    /// <summary>
     /// The exception's bytes: counted against the payload limit with the properties — hard, so past the
     /// limit an exception-bearing event is refused where one without runs on into the chunk — never
     /// against the chunk's payload area, and one longer than a block taken in a block of its own while

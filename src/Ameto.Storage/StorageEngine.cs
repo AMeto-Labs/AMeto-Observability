@@ -545,7 +545,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
 
     /// <summary>
     /// The managed text the frozen tiers hold of their events' own — templates and services the intern
-    /// pool did not take, CLEF exceptions (<see cref="HotTierSegment.ManagedBytes"/>) — as each swap, and each
+    /// pool did not take (<see cref="HotTierSegment.ManagedBytes"/>) — as each swap, and each
     /// despill as it listed its tier (round-6 R5-M11), charged it, and each tier's flush slot gave it back
     /// (round-5 review H-D). A tier bounds its own
     /// (<see cref="HotTierSegment.TryWrite"/>), and the slots bound how many tiers are frozen — by their
@@ -569,10 +569,32 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
     internal long FrozenTextBudgetForTest => _frozenTextBudgetBytes;
 
     /// <summary>
+    /// The most managed text of its events' own a live tier holds (<see cref="HotTierSegment.ManagedBytes"/>:
+    /// a template or a service the intern pool did not take, one string an event, counted as the heap
+    /// holds it): the tier's payload size (<paramref name="tierBytes"/>), or the heap's share for it
+    /// (<see cref="MemoryBudgets.LogOwnTextBytes"/>) where that is less. A spill block is held to the
+    /// same (<see cref="HotTierAdmission"/>), and the frozen tiers' budget counts its tiers by it
+    /// (<see cref="FrozenTextBudget"/>).
+    ///
+    /// <para>Not a tier a replay or a despill reads its log into (<see cref="CreateRecoveryTier(int, long)"/>): the
+    /// log bounds what that holds, and one written under a larger bound is read whole. Nor an empty
+    /// tier's first event, which is taken whatever its text.</para>
+    /// </summary>
+    internal static long TierTextBudget(long tierBytes, in MemoryBudgets budgets) =>
+        Math.Min(Math.Max(1L, tierBytes), Math.Max(1L, budgets.LogOwnTextBytes));
+
+    /// <summary>The most managed text of its events' own a live tier of this engine holds (<see cref="TierTextBudget"/>).</summary>
+    private readonly long _tierTextBytes;
+
+    /// <summary>Test hook: <see cref="_tierTextBytes"/>.</summary>
+    internal long TierTextBytesForTest => _tierTextBytes;
+
+    /// <summary>
     /// What the frozen tiers may hold of their events' own text (round-5 H-D; round-6 review R5-M10): the part of
     /// the managed build share (<see cref="MemoryBudgets.ManagedBuildBytes"/>) the concurrent builds leave unused —
     /// <paramref name="width"/> builds of <paramref name="perBuildBytes"/> each — and never less than as many tiers'
-    /// worth (<paramref name="tierBytes"/>) as flushes run at once, nor more than the slots' tiers could hold.
+    /// worth (<paramref name="tierBytes"/>: the text a tier may hold, <see cref="TierTextBudget"/>) as flushes run
+    /// at once, nor more than the slots' tiers could hold.
     ///
     /// <para>It was the width's tiers alone: on the two-core stand, width 1, one 16 MB tier of text — and
     /// text-bearing traffic spilled three to four times sooner than before the bound (a CLEF mix with 2 % of its
@@ -998,7 +1020,8 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         _flushSlots = new SemaphoreSlim(flushSlots, flushSlots);
         FlushWidth  = flushWidth;
         FlushSlots  = flushSlots;
-        _frozenTextBudgetBytes = FrozenTextBudget(flushWidth, flushSlots, _options.HotTier.MaxSizeBytes,
+        _tierTextBytes         = TierTextBudget(_options.HotTier.MaxSizeBytes, in _budgets);
+        _frozenTextBudgetBytes = FrozenTextBudget(flushWidth, flushSlots, _tierTextBytes,
                                                   _budgets.ManagedBuildBytes, perBuildManaged);
 
         // Report the ceilings these settings actually produce, not just the inputs — an
@@ -1010,14 +1033,14 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         _logger.LogInformation(
             "Flush budgets: width={Width} (×{PerBuild} MB managed = {ManagedCeiling} MB; " +
             "a flush holds {PerFlush} MB, a merge {PerMerge} MB in {GroupBudget} MB groups), " +
-            "slots={Slots} (×{Tier} MB native = {NativeCeiling} MB), frozen text≤{FrozenText} MB, tier={Events} events / {Payload} MB payload; " +
+            "slots={Slots} (×{Tier} MB native = {NativeCeiling} MB), frozen text≤{FrozenText} MB, tier={Events} events / {Payload} MB payload / {TierText} MB of its events' own text; " +
             "derived from a {ManagedLimit} MB managed-heap limit and {PhysicalLimit} MB physical: " +
             "managed≤{ManagedBudget} MB, native≤{NativeBudget} MB ({Source}); " +
             "index cache≤{CacheBudget} MB ({CacheSource}), native≤{CacheNativeBudget} MB, idle evict {IdleEvict}",
             flushWidth, perBuildManaged / 1048576, managedCeiling / 1048576,
             perFlushManaged / 1048576, perMergeManaged / 1048576, _groupPayloadBudgetBytes / 1048576,
             flushSlots, tierFootprint / 1048576, nativeCeiling / 1048576, _frozenTextBudgetBytes / 1048576,
-            eventCapacity, _options.HotTier.MaxSizeBytes / 1048576,
+            eventCapacity, _options.HotTier.MaxSizeBytes / 1048576, _tierTextBytes / 1048576,
             _budgets.ManagedLimitBytes / 1048576,
             _budgets.PhysicalLimitBytes / 1048576,
             _budgets.ManagedBuildBytes / 1048576,
@@ -8272,8 +8295,9 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // Event cap derived from the chunk geometry rather than a flat 2,000,000: chunks
         // are allocated whole, so a payload-only bound let a "64 MB" tier reach 1.1 GB
         // resident on small events (see HotTierSegment.ChunksFor). Both limits now cap the
-        // same chunk count, making MaxSizeBytes a genuine ceiling on native memory.
-        return new HotTierSegment(HotTierSegment.EventCapacityFor(payloadCapacity), payloadCapacity);
+        // same chunk count, making MaxSizeBytes a genuine ceiling on native memory. Its events' own
+        // text is bounded by the heap's share for it where that is less (TierTextBudget).
+        return new HotTierSegment(HotTierSegment.EventCapacityFor(payloadCapacity), payloadCapacity, _tierTextBytes);
     }
 
     /// <summary>
