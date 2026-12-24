@@ -220,6 +220,30 @@ public sealed class TraceSpanSourceTests : IDisposable
         Assert.Equal((108, null), (spans.Count, partial));
     }
 
+    /// <summary>The first pages are short, and an instant that does not go into one is read with the longest.</summary>
+    [Theory]
+    [InlineData(3_000)]    // the first page, twice over, and more
+    [InlineData(10_000)]   // the longest page, twice over
+    public async Task An_instant_that_a_short_page_cuts_is_read_whole(int count)
+    {
+        var e = Engine("crowd");
+        for (int i = 0; i < count + 20; i++)
+            e.WriteSpan(new SpanIngestItem
+            {
+                // Some without an id of their own, which are spans all the same.
+                TraceId = new TraceId(1, (ulong)(i % 7) + 1), SpanId = new SpanId(i % 10 == 3 ? 0 : (ulong)i + 1), DurationNanos = 1, Name = "a", ServiceName = "s",
+                StartTimeUnixNano = BaseNano + (i < 10 ? i : i < count + 10 ? 1_000 * Ms : 2_000 * Ms + i),
+            });
+        var (spans, partial) = await ScanAsync(e, null);
+        Assert.Equal((count + 20, null), (spans.Count, partial));
+        var named = spans.Where(static s => s.SpanId != 0).Select(static s => s.SpanId).ToArray();
+        Assert.Equal(named.Length, named.Distinct().Count());
+
+        // As many as were asked for are all there is to say about.
+        (spans, partial) = await ScanAsync(e, null, count: 50);
+        Assert.Equal((50, null), (spans.Count, partial));
+    }
+
     [Fact]
     public async Task A_file_that_cannot_be_read_is_said_when_the_query_comes_to_it()
     {

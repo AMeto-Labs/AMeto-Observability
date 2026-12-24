@@ -53,22 +53,24 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     {
         var predicate = PredicateOf(filter, bounds, ct);
         int size      = Math.Min(page, FirstPage);
+
+        // Those handed over of the oldest instant so far: a page may end inside it.
+        long instant = long.MinValue;
+        var  ofIt    = new List<(TraceId, SpanId)>();
         while (from <= to && count > 0 && !ct.IsCancellationRequested)
         {
-            var floor = new SpanScanFloor();
-            var scan  = new SpanScan
-            {
-                FromNano  = from,
-                ToNano    = to,
-                Predicate = predicate,
-                Limit     = Math.Min(count, size),
-                Budget    = int.MaxValue,   // the query has its own: the spans it takes, and its time
-                Stop      = ct,             // softly: what was read by then is handed over
-            };
+            var  floor = new SpanScanFloor();
+            int  asked = Math.Min(count, size), taken = 0;
             long bytes = 0;
-            int  taken = 0;
-            await foreach (var span in traces.ScanSpansAsync(scan, floor, CancellationToken.None).ConfigureAwait(false))
+            await foreach (var span in traces.ScanSpansAsync(Page(from, to, asked), floor, CancellationToken.None).ConfigureAwait(false))
             {
+                if (span.StartTimeUnixNano != instant)
+                {
+                    instant = span.StartTimeUnixNano;
+                    ofIt.Clear();
+                }
+                ofIt.Add((span.TraceId, span.SpanId));
+
                 var row = RowOf(span, new SpanEvent());
                 bytes += SpanBytes + row.RawProperties.Length + 2L * row.MessageTemplate.Length;
                 taken++;
@@ -81,18 +83,41 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
             // though a file of last week is not.
             if (floor.Unreadable && !(floor.UnreadableAboveNano <= floor.StopFloorNano)) report.Lacks(Unread);
             if (floor.RetryAboveNano > floor.StopFloorNano)                              report.Lacks(NotNow);
-            if (floor.StopCause is SpanScanStop.None or SpanScanStop.Time) yield break;
+            if (count == 0 || floor.StopCause is SpanScanStop.None or SpanScanStop.Time) yield break;
 
             long next = floor.StopFloorNano;
             if (floor.InstantCut)
             {
-                // The rest of the instant is not to be had: asked again, the store cuts it at the same place.
-                report.Lacks(OneTime);
+                // More spans start at this instant than the page holds. The longest page may hold them all; past that they
+                // are not to be had, for the store cuts the instant at the same place each time.
+                bool isCut = true;
+                if (asked < page)
+                {
+                    var rest = new SpanScanFloor();
+                    await foreach (var span in traces.ScanSpansAsync(Page(next, next, page), rest, CancellationToken.None).ConfigureAwait(false))
+                    {
+                        if (ofIt.Remove((span.TraceId, span.SpanId))) continue;   // handed over above
+                        yield return RowOf(span, new SpanEvent());
+                        if (--count == 0) yield break;
+                    }
+                    isCut = rest.InstantCut;
+                }
+                if (isCut) report.Lacks(OneTime);
                 next--;
             }
             if (next >= to) yield break;   // no page ends where it began, and none may for ever
             to = next;
         }
+
+        SpanScan Page(long first, long last, int limit) => new()
+        {
+            FromNano  = first,
+            ToNano    = last,
+            Predicate = predicate,
+            Limit     = limit,
+            Budget    = int.MaxValue,   // the query has its own: the spans it takes, and its time
+            Stop      = ct,             // softly: what was read by then is handed over
+        };
     }
 
     /// <summary>A span with no attributes, about.</summary>
