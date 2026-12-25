@@ -151,6 +151,11 @@ Ameto:
   SslCertPath: ""
   SslCertPassword: ""
 
+  # How much of this machine the server may take. 0 = no limit; restart the service after a change.
+  Limits:
+    CpuCores: 0              # logical processors
+    MemoryMB: 0              # megabytes (2 GB = 2048), 512 or more
+
   RamTargetPercent: 99
 
   HotTier:

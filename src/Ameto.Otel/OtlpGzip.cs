@@ -369,7 +369,7 @@ internal sealed class OtlpInflateGate
     /// without a second pass over the GC's configuration.
     /// </summary>
     public static OtlpInflateGate For(int maxOtlpBatchBytes)
-        => new(CapacityFor(IngestBufferPool.MaxPooledTotalBytes, maxOtlpBatchBytes, Environment.ProcessorCount),
+        => new(CapacityFor(IngestBufferPool.MaxPooledTotalBytes, maxOtlpBatchBytes, ProcessLimits.ProcessorCount),
                DefaultPatience);
 
     /// <summary>

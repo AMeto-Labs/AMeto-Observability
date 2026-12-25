@@ -64,6 +64,12 @@ var serverOptions = AmetoSection.Get<ServerOptions>() ?? new ServerOptions();
 // one clear line, not half-configure a pipeline that then serves the UI from the wrong place.
 var basePath = UrlBasePath.Parse(serverOptions.BasePath);
 
+// ── Processors and memory (Ameto:Limits) ──────────────────────────────────────
+// ABOVE EVERY REGISTRATION: the budgets and the widths of the whole server are read once, many of
+// them into static fields, so a limit applied after the first of them is a limit that one never saw.
+// Logged in the startup banner; there is no logger yet.
+var limits = ProcessLimits.Apply(serverOptions.Limits, UpdateChecker.IsContainer());
+
 // ── File log ──────────────────────────────────────────────────────────────────
 // Needed because the Windows Event Log provider that AddWindowsService installs
 // applies its own Warning minimum: as a service, every Information diagnostic
@@ -487,6 +493,9 @@ app.Lifetime.ApplicationStarted.Register(() =>
                        ?.Addresses;
     logger.LogInformation("Ameto version: {Version}", UpdateChecker.CurrentVersion);
     logger.LogInformation("Content root: {ContentRoot}", app.Environment.ContentRootPath);
+    logger.LogInformation("Limits: {Limits}", limits.Summary);
+    foreach (string warning in limits.Warnings)
+        logger.LogWarning("{Warning}", warning);
     if (unknownBackfillValue is not null)
         logger.LogWarning(
             "Ameto:Traces:IndexBackfill is {Value}, which is not Off, Idle or Eager — using Idle. "

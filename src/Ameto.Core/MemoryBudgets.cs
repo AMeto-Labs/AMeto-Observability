@@ -25,7 +25,8 @@ namespace Ameto.Core;
 /// 512 MB container. An explicit <c>GCHeapHardLimit</c> / <c>GCHeapHardLimitPercent</c> is
 /// reported the same way. Index builds, parked request bodies, the metric and trace tiers and the
 /// filters' compiled regular expressions live on the GC heap, so they are shares of this.</item>
-/// <item><b>The physical limit</b> — the container limit, or host RAM without one. Frozen tiers
+/// <item><b>The physical limit</b> — the container limit, else the one in <c>config.yml</c>
+/// (<see cref="ProcessLimits"/>), else host RAM. Frozen tiers
 /// are <c>NativeMemory</c> and are not under the GC hard limit at all, so their share is of this.
 /// The runtime does not expose it directly; it is recovered from
 /// <see cref="GCMemoryInfo.HighMemoryLoadThresholdBytes"/>, which the GC computes as
@@ -488,9 +489,18 @@ public readonly struct MemoryBudgets
     /// </summary>
     public static MemoryBudgets Current()
     {
-        var  info    = GC.GetGCMemoryInfo();
-        long managed = info.TotalAvailableMemoryBytes;
-        return Derive(managed, PhysicalLimitFrom(info.HighMemoryLoadThresholdBytes, HighMemoryLoadPercent(), managed));
+        var  info     = GC.GetGCMemoryInfo();
+        long managed  = info.TotalAvailableMemoryBytes;
+        long physical = PhysicalLimitFrom(info.HighMemoryLoadThresholdBytes, HighMemoryLoadPercent(), managed);
+
+        // A limit from config.yml is no container's: the runtime goes on seeing the whole machine
+        // behind the heap limit it was given, and a 32-bit one did not take even that.
+        long limit = ProcessLimits.MemoryBytes;
+        return limit <= 0
+            ? Derive(managed, physical)
+            : Derive(Lower(managed, ProcessLimits.HeapBytesOf(limit)), Lower(physical, limit));
+
+        static long Lower(long reading, long limit) => reading > 0 ? Math.Min(reading, limit) : limit;
     }
 
     /// <summary>The GC's effective high-memory-load percentage (configured or default).</summary>

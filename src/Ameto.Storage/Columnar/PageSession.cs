@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using Ameto.Core;
 
 namespace Ameto.Storage.Columnar;
 
@@ -46,7 +47,7 @@ internal sealed unsafe class MappedBytes : MemoryManager<byte>
 internal sealed class PageSession
 {
     private static readonly ConcurrentQueue<PageSession> Idle = new();
-    private static readonly int MaxIdle = Math.Max(4, Environment.ProcessorCount);
+    private static readonly int MaxIdle = Math.Max(4, ProcessLimits.ProcessorCount);
     private static int _idle;
 
     public readonly PageReader  Page    = new();

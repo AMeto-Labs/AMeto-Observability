@@ -10,7 +10,7 @@ namespace Ameto.Core.Tests;
 /// search budgets live (and where, then, the settings of an index cache since removed did).
 ///
 /// <para>This is a drift guard, not a style check. It asks only that every settable option of the
-/// two groups this round changed appears BY NAME in the reference, and that the shipped
+/// groups below appears BY NAME in the reference, and that the shipped
 /// <c>config.yml</c> and the compose example carry the block an operator would copy from.
 /// Computed properties (<c>EffectiveRegexCacheBytes</c>) are not settings and are skipped.</para>
 /// </summary>
@@ -30,12 +30,12 @@ public sealed class ConfigurationDocsTests
         File.ReadAllText(Path.Combine(RepoRoot(), Path.Combine(relative)));
 
     [Fact]
-    public void Every_settable_query_and_ingestion_option_is_documented()
+    public void Every_settable_query_ingestion_and_limits_option_is_documented()
     {
         string doc = Read("docs", "CONFIGURATION.md");
         var missing = new List<string>();
 
-        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions) })
+        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions), typeof(LimitsOptions) })
             foreach (var p in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
                 if (!p.CanWrite) continue;                  // computed, not a setting
@@ -76,6 +76,24 @@ public sealed class ConfigurationDocsTests
 
         foreach (string row in new[] { "| `IndexCacheBytes`", "| `IndexCacheIdleEvict`", "IndexCacheBytes:", "IndexCacheIdleEvict:" })
             Assert.DoesNotContain(row, doc, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The limits are for an install as a service, and there <c>config.yml</c> is the one an installer
+    /// wrote: a key missing from it is a setting its owner never hears of.
+    /// </summary>
+    [Fact]
+    public void Every_config_an_install_starts_from_carries_the_limits_block()
+    {
+        foreach (string file in new[]
+                 {
+                     Read("src", "Ameto.Server", "config.yml"),
+                     Read("install", "linux", "install.sh"),
+                     Read("install", "windows", "install.ps1"),
+                     Read("install", "windows", "ameto.iss"),
+                 })
+            foreach (string key in new[] { "  Limits:", "    CpuCores: 0", "    MemoryMB: 0" })
+                Assert.Contains(key, file, StringComparison.Ordinal);
     }
 
     [Fact]

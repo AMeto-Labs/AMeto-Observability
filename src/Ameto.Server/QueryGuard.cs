@@ -41,7 +41,7 @@ internal sealed class QueryGuard
 
         int limit = q.MaxConcurrent switch
         {
-            0   => Math.Clamp(Environment.ProcessorCount, 2, 16),
+            0   => Math.Clamp(ProcessLimits.ProcessorCount, 2, 16),
             < 0 => 0,                       // explicitly unlimited
             _   => q.MaxConcurrent,
         };
