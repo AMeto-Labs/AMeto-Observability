@@ -20,6 +20,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Ameto.Integration.Tests" />
     <InternalsVisibleTo Include="Ameto.Storage.Tests" />
+    <!-- The baseline of the span engine drives its flushes and merges itself, each in a window of its own. -->
+    <InternalsVisibleTo Include="Ameto.Perf" />
   </ItemGroup>
 
 </Project>
