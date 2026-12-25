@@ -122,9 +122,9 @@ public sealed class TraceIdCompareNode : FilterNode
     /// <summary>
     /// The property spelling of the <see cref="CompareNode"/> this replaced and the
     /// CANONICAL rendering of its literal (lowercase hex, the spelling
-    /// <c>SegmentIndexBuilder</c> files under), so the index-hint builders emit the value
-    /// the posting list and bloom actually hold — the cold prefilter still prunes
-    /// segments by the <c>@tr</c> posting list, whatever case the user typed.
+    /// <c>IndexWalk</c> files under), so the index-hint builders emit the value the index
+    /// actually holds — the cold prefilter still narrows by the <c>@tr</c> bucket, whatever
+    /// case the user typed.
     /// </summary>
     public string    Property  { get; }
     public string    Canonical { get; }
@@ -849,7 +849,7 @@ public sealed class MatchAllNode : FilterNode { }
 /// (<see cref="CompiledFilter.GetTrigramHints"/>), so cold-tier segments are skipped
 /// via the index instead of decompressed and scanned — that is what keeps the search
 /// fast. The matched field set is deliberately kept identical to what
-/// <c>SegmentIndexBuilder</c> feeds the trigram index, so index-accelerated
+/// <c>IndexWalk</c> hands the index as text, so index-accelerated
 /// (cold-tier) and full-scan (hot-tier) queries always return the same events.
 /// </summary>
 public sealed class FreeTextNode : FilterNode

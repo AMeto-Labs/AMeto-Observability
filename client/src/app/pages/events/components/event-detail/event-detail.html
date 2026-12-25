@@ -61,7 +61,15 @@
   <!-- ── Body ───────────────────────────────────────────────────────── -->
   <div class="ev-detail-body">
 
-    @if (detailTab() === 'overview') {
+    @if (detailTab() === 'overview' && !touch() && topValues(); as tv) {
+      <!-- The most frequent values of a property, in place of the Overview until "Overview" is pressed. -->
+      @if (topValuesRange(); as range) {
+        <app-events-top-values
+          [target]="tv" [filter]="currentFilter()" [range]="range"
+          (back)="topValues.set(null)"
+          (filterSelected)="onTopValuesFilter($event)" />
+      }
+    } @else if (detailTab() === 'overview') {
       <!-- Facts — menu | key | value -->
       <div class="d-facts">
         <div class="d-fact">
@@ -525,6 +533,10 @@
       <div class="ctx-label">{{ service() }}</div>
       <button (click)="filterService()"><lucide-icon name="list-filter" [size]="13" />Only this service</button>
       <button (click)="excludeService()"><lucide-icon name="ban" [size]="13" />Exclude this service</button>
+      @if (canTopValues()) {
+        <hr />
+        <button class="accent" (click)="serviceTopValues()"><lucide-icon name="chart-bar" [size]="13" />Top values</button>
+      }
       <hr />
       <button (click)="copyService()"><lucide-icon name="copy" [size]="13" />Copy name</button>
     }
@@ -551,6 +563,10 @@
     }
     @if (menuType() === 'timestamp') {
       <div class="ctx-label">{{ event()['@t'] | date: 'yyyy-MM-dd HH:mm:ss.SSS' }}</div>
+      @if (surrounding()) {
+        <button class="accent" (click)="lookAround()"><lucide-icon name="crosshair" [size]="13" />Surrounding events</button>
+        <hr />
+      }
       <div class="ctx-label">Seek window (±)</div>
       <button (click)="seek(5)"><lucide-icon name="clock" [size]="13" />± 5 seconds</button>
       <button (click)="seek(30)"><lucide-icon name="clock" [size]="13" />± 30 seconds</button>
@@ -599,6 +615,12 @@
           <lucide-icon name="shuffle" [size]="16" />
           <span class="bs-act-t"><span class="bs-act-a">Add to filter with OR</span><span class="bs-act-b">… or {{ propCondition() }}</span></span>
         </button>
+        }
+        @if (propCountable()) {
+          <button type="button" class="bs-act bs-act--accent" (click)="propTopValues()">
+            <lucide-icon name="chart-bar" [size]="16" />
+            <span class="bs-act-t"><span class="bs-act-a">Top values</span><span class="bs-act-b">the most frequent values of {{ m.entry.label }}</span></span>
+          </button>
         }
         @if (propTraceable()) {
           <button type="button" class="bs-act" (click)="propWholeTraces()">
@@ -666,6 +688,20 @@
   </app-bottom-sheet>
 }
 
+<!-- Touch: the top values of a property or of the service, a sheet over the event. -->
+@if (touch() && topValues(); as tv) {
+  @if (topValuesRange(); as range) {
+    <app-bottom-sheet [label]="'Top values of ' + tv.label" (closed)="topValues.set(null)">
+      <div class="as-sheet" (click)="$event.stopPropagation()">
+        <app-events-top-values
+          [sheet]="true" [target]="tv" [filter]="currentFilter()" [range]="range"
+          (back)="topValues.set(null)"
+          (filterSelected)="onTopValuesFilter($event)" />
+      </div>
+    </app-bottom-sheet>
+  }
+}
+
 <!-- The property menu for every property, top-level or nested, value or object / array (same
      component the Traces page uses), rendered into the same
      CDK overlay as the context menus above, anchored to its ⋮ button. -->
@@ -675,6 +711,8 @@
     [floating]="false" [propKey]="m.entry.label" [propValue]="m.entry.value"
     [seekable]="propSeekMs() != null"
     [viewable]="true"
+    [topValues]="propCountable()"
+    (topValuesRequested)="propTopValues()"
     [findable]="!!propCondition()"
     [wildcard]="propWildcard() != null"
     [traceable]="propTraceable()"

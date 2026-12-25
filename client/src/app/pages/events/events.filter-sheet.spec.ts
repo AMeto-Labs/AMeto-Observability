@@ -28,6 +28,7 @@ describe('Events store — the filter sheet', () => {
       streamEvents: ((q: EventQueryParams) => { searches.push(q); return NEVER; }) as ApiService['streamEvents'],
       streamLive: () => NEVER,
       aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };

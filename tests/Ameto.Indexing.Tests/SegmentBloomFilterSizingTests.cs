@@ -46,24 +46,14 @@ public sealed class SegmentBloomFilterSizingTests
     }
 
     /// <summary>
-    /// The ceiling, at the size the writer's own worst case asks for.
-    ///
-    /// <para>1 177 348 events is what <c>SegmentWriter.EnsureSink</c> forecasts for one 64 MB
-    /// group when its row-cost floor is the divisor and the source's remaining-event hint does
-    /// not bind — which on the merge path it does not, because the hint there is the sum of every
-    /// source's events. The floor is the 57 bytes the block format spends on a row before any of
-    /// its content (<c>SegmentWriter.FixedRowCostBytes</c>, held against a written segment by
-    /// <c>SegmentBlockGeometryTests</c>). At the fallback 64 terms/event that is 75.3 M terms,
-    /// and without a ceiling the filter is 89.8 MiB of native memory for ONE group, copied into
-    /// an equally large managed array at <c>Serialise</c> and written to the file.</para>
-    ///
-    /// <para>This used to read 2 097 152 events and 160 MiB, which is 64 MB over a 32-byte row —
-    /// a divisor the format cannot produce, since the fixed columns and the four string columns'
-    /// offsets cost 57 before a template is written. The conclusion survived the correction; the
-    /// arithmetic under it did not.</para>
+    /// The ceiling, at a count far past it: 75.3 M terms, which without a ceiling is 89.8 MiB of
+    /// native memory for ONE filter, copied into an equally large managed array at
+    /// <c>Serialise</c>. (The figure is what the log writer's forecast could once ask for one
+    /// 64 MB group — 64 MB over the 57 bytes a row is counted as before its content, at 64 terms
+    /// an event. That writer no longer keeps a filter; the ceiling is held for the callers left.)
     /// </summary>
     [Fact]
-    public void TheWritersWorstCaseForecastCannotAllocateAnUnboundedFilter()
+    public void ACountFarPastTheCeilingCannotAllocateAnUnboundedFilter()
     {
         const long Events = 64L * 1024 * 1024 / 57;
         const long Terms  = Events * 64;
@@ -74,7 +64,7 @@ public sealed class SegmentBloomFilterSizingTests
         long bytes = FilterBytes(filter);
 
         Assert.True(bytes <= MaxFilterBytes,
-            $"the forecast allocated {bytes / 1048576.0:F1} MB for one group — the filter ceiling is not holding");
+            $"{bytes / 1048576.0:F1} MB allocated for one filter — the ceiling is not holding");
 
         // Capped, not merely clamped to something arbitrary: it should still be AT the ceiling,
         // because spending the whole allowance is the best a capped filter can do for its terms.

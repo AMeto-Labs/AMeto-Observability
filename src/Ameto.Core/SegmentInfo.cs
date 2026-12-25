@@ -15,6 +15,17 @@ public sealed class SegmentInfo
     public required long       CompressedBytes   { get; init; }
     public required long       UncompressedBytes { get; init; }
 
+    /// <summary>
+    /// Of the file's pages, the most one stands for in bytes as its writer staged its rows. With
+    /// <see cref="WidestPageChunks"/> it says what a reader holds of the file while it reads it a page
+    /// at a time, which is what a merge of the file is planned by. Zero where nobody walked the
+    /// file's pages to learn it: a file opened to be read, not to be listed.
+    /// </summary>
+    public int LargestPageStagedBytes { get; init; }
+
+    /// <summary>Of the file's pages, the most chunks one has: its columns, and the few every page has. See <see cref="LargestPageStagedBytes"/>.</summary>
+    public int WidestPageChunks { get; init; }
+
     public DateTimeOffset MinTimestamp => new(MinTimestampTicks, TimeSpan.Zero);
     public DateTimeOffset MaxTimestamp => new(MaxTimestampTicks, TimeSpan.Zero);
 
@@ -26,6 +37,26 @@ public sealed class SegmentInfo
     /// </summary>
     public bool IsExpired(RetentionPolicy policy, DateTimeOffset now) =>
         now.UtcTicks - MaxTimestampTicks > policy.GetTtl(MinLevel).Ticks;
+
+    /// <summary>
+    /// The same file under another path: what its writer says of it, once the file is moved from
+    /// the name it was written under. Every field is carried here, in one place, so that one
+    /// added later is not left behind by a copy written out somewhere else.
+    /// </summary>
+    public SegmentInfo At(string filePath) => new()
+    {
+        Id                     = Id,
+        NodeId                 = NodeId,
+        FilePath               = filePath,
+        MinTimestampTicks      = MinTimestampTicks,
+        MaxTimestampTicks      = MaxTimestampTicks,
+        EventCount             = EventCount,
+        MinLevel               = MinLevel,
+        CompressedBytes        = CompressedBytes,
+        UncompressedBytes      = UncompressedBytes,
+        LargestPageStagedBytes = LargestPageStagedBytes,
+        WidestPageChunks       = WidestPageChunks,
+    };
 }
 
 /// <summary>

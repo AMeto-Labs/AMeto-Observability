@@ -90,13 +90,13 @@ public sealed class RamPressureService : BackgroundService
                     // would flush its tier, force a blocking compacting gen2 and empty its
                     // working set every cooldown forever, no matter how little it held: a
                     // self-inflicted CPU-and-RSS sawtooth caused entirely by OTHER processes.
-                    // Off-heap only, deliberately: gc.HeapSizeBytes already counts the managed
-                    // half of what the shedders hold (decoded postings), so adding their total
-                    // would count it twice. The native half — segment bloom bits — is invisible
-                    // to every managed instrument in this method, which is precisely why this
-                    // guard used to weigh the process without it.
-                    long shedableNative = MemoryShedRegistry.ShedableNativeBytes;
-                    long reclaimable    = _storage.HotTierAllocatedBytes + gc.HeapSizeBytes + shedableNative;
+                    // Of what the shedders hold, the off-heap part only, deliberately:
+                    // gc.HeapSizeBytes already counts the managed part (the metric engine's hot
+                    // points), so adding their total would count it twice. An off-heap part is
+                    // invisible to every managed instrument in this method. No shedder holds one
+                    // today; the term stays for the one that will.
+                    long offHeap     = _storage.HotTierAllocatedBytes + MemoryShedRegistry.ShedableNativeBytes;
+                    long reclaimable = offHeap + gc.HeapSizeBytes;
                     long floor          = Math.Max(64L * 1024 * 1024, _options.HotTier.MaxSizeBytes);
 
                     // A tier's worth of reclaimable memory is necessary but nowhere near
@@ -122,18 +122,16 @@ public sealed class RamPressureService : BackgroundService
                     }
                     else if (DateTimeOffset.UtcNow - lastFlush >= _cooldown)
                     {
-                        // Shed FIRST: the decoded postings this drops are garbage before the
-                        // collection below runs, and the native bloom bits are back with the
-                        // allocator immediately — no collection frees those, however aggressive.
-                        // Nothing else in the process can do it either: they belong to the
-                        // segment-index cache, in an assembly this one cannot reference.
+                        // Shed FIRST: what the registered holders drop (MemoryShedRegistry — the
+                        // metric engine's hot tier, in an assembly this one cannot reference) is
+                        // garbage before the collection below runs.
                         long shed = MemoryShedRegistry.Shed();
 
                         _logger.LogWarning(
                             "RAM pressure: system memory at {Pct}% (target {Target}%), " +
                             "{Reclaimable} MB reclaimable ({Native} MB of it off-heap). " +
-                            "Shed {Shed} MB of cached indexes; flushing hot tier to release memory.",
-                            pct, _options.RamTargetPercent, reclaimable / MB, shedableNative / MB, shed / MB);
+                            "Shed {Shed} MB held elsewhere in the process; flushing hot tier to release memory.",
+                            pct, _options.RamTargetPercent, reclaimable / MB, offHeap / MB, shed / MB);
 
                         await _storage.FlushHotTierAsync(stoppingToken);
 

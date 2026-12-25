@@ -1,15 +1,17 @@
 namespace Ameto.Core;
 
 /// <summary>
-/// The three RAM ceilings the log path sizes itself against, derived from how much memory
-/// this process may actually use.
+/// The RAM ceilings the server sizes itself against, derived from how much memory this process
+/// may actually use.
 ///
-/// <para>They used to be flat constants — 640 MB of concurrent index builds, 512 MB of frozen
-/// tiers, a 256 MB index cache — chosen for a machine with room for them. Nothing consulted the
-/// host, so on the 512 MB console stand the engine could legally hold 504 MB of frozen tiers
-/// plus two 184 MB builds plus a full index cache: over 1 GB of intent on a host with half of
-/// that, and the runtime's own managed hard limit (75 % = 384 MB) sits underneath. The failure
-/// mode was an OOM kill, which looks like a crash rather than a capacity problem.</para>
+/// <para>The log path's used to be flat constants — 640 MB of concurrent index builds, 512 MB of
+/// frozen tiers, a 256 MB cache of decoded indexes — chosen for a machine with room for them.
+/// Nothing consulted the host, so on the 512 MB console stand the engine could legally hold
+/// 504 MB of frozen tiers plus two 184 MB builds plus a full cache: over 1 GB of intent on a host
+/// with half of that, and the runtime's own managed hard limit (75 % = 384 MB) sits underneath.
+/// The failure mode was an OOM kill, which looks like a crash rather than a capacity problem.
+/// (That cache went with the index that named rows; the page index that took its place is asked
+/// from the file's own bytes and keeps nothing decoded between queries.)</para>
 ///
 /// <para>Each ceiling is now <c>min(the old constant, a fraction of a limit)</c>, so a large host
 /// behaves exactly as before and a small one gets budgets it can honour.</para>
@@ -21,9 +23,8 @@ namespace Ameto.Core;
 /// Under a container (cgroup on Linux, job object on Windows) the GC sets a heap hard limit of
 /// 75 % of the container limit, and this reports THAT, not the container limit: 384 MB in a
 /// 512 MB container. An explicit <c>GCHeapHardLimit</c> / <c>GCHeapHardLimitPercent</c> is
-/// reported the same way. Index builds and the segment-index cache (expanded postings and
-/// dictionaries — managed objects, with a small native bloom share) live on the GC heap, so they
-/// are shares of this.</item>
+/// reported the same way. Index builds, parked request bodies, the metric and trace tiers and the
+/// filters' compiled regular expressions live on the GC heap, so they are shares of this.</item>
 /// <item><b>The physical limit</b> — the container limit, or host RAM without one. Frozen tiers
 /// are <c>NativeMemory</c> and are not under the GC hard limit at all, so their share is of this.
 /// The runtime does not expose it directly; it is recovered from
@@ -31,7 +32,7 @@ namespace Ameto.Core;
 /// <c>GCHighMemPercent</c> of exactly that figure (measured: 460 MB = 90 % of a 512 MB job
 /// limit, and 90 % of host RAM under a 512 MB <c>GCHeapHardLimit</c>).</item>
 /// </list>
-/// <para>Using one base for all three — the managed limit — under-provisioned the native budget by
+/// <para>Using one base for all of them — the managed limit — under-provisioned the native budget by
 /// a quarter in every container (96 MB instead of 128 MB at 512 MB) and shrank it on a big host
 /// that merely capped its managed heap.</para>
 ///
@@ -49,9 +50,6 @@ public readonly struct MemoryBudgets
     /// <summary>Native memory held by frozen-but-not-yet-persisted tiers.</summary>
     public const long NativeTierCapBytes = 512L * 1024 * 1024;
 
-    /// <summary>Cross-query cache of decoded segment indexes.</summary>
-    public const long IndexCacheCapBytes = 256L * 1024 * 1024;
-
     /// <summary>
     /// Cross-query cache of the regular expressions filters run, by the weight it charges each
     /// (<c>FilterRegex.WeightOf</c>): about 1 MB for an ordinary pattern, a little over 32 MB for
@@ -59,25 +57,6 @@ public readonly struct MemoryBudgets
     /// over it, and the cache lets go down to three quarters, so one stays.
     /// </summary>
     public const long RegexCacheCapBytes = 64L * 1024 * 1024;
-
-    /// <summary>
-    /// The NATIVE part of that cache — the segment bloom filters' bits, which are
-    /// <c>NativeMemory</c> and therefore sit outside the GC's hard limit entirely.
-    ///
-    /// <para>A backstop, not a working budget: it is sized so that nothing realistic reaches it,
-    /// and so that a pathological mix cannot push native bytes past the limit the rest of the
-    /// engine is sized against.</para>
-    ///
-    /// <para>The figure that sizes it is bloom's share of a cache ENTRY, which is not its share of
-    /// the packed sections: the cache charges <c>ApproxRetainedBytes</c>, in which the inverted and
-    /// trigram halves are decoded structures 3-4x their sections while these bits are the same
-    /// bytes decoded as on disk. Measured by the repo's own <c>BloomSizingProbe</c>, bloom is 4.1 %
-    /// of a prop-dense group's entry and 8.3 % of a thin one's — their 15.6 % and 26.6 % of
-    /// SECTIONS is the query prefilter's phase-split figure and belongs to that argument alone. At
-    /// the worst of those, a full 256 MB cache holds ~21 MB of bloom, so this ceiling first binds
-    /// at a configured cache of roughly 1.2 GB.</para>
-    /// </summary>
-    public const long IndexCacheNativeCapBytes = 96L * 1024 * 1024;
 
     /// <summary>
     /// Request bodies parked in <c>IngestBufferPool</c> between requests.
@@ -147,32 +126,38 @@ public readonly struct MemoryBudgets
     // ── The shares, when that is the smaller number ──
     //
     // THE MANAGED CUT, RE-MADE ONCE FOR THE WHOLE ROUND. These fractions were cut for the log
-    // path alone — 0.30 builds + 0.15 cache + 0.10 parked buffers = 0.55 — and then the metric
-    // tier, the trace tier and the trace merge pass were appended beside them at 0.05 + 0.05 +
-    // 0.06. Six shares of 0.71 leave a 384 MB heap 0.29 of itself for every query, every ASP.NET
-    // request and the slack the GC needs to collect in at all, which is not a heap
-    // that can collect. The logs shares are now 0.25 + 0.12 + 0.05 and the six together claim
-    // 0.58, leaving 42 % — clear of the 40 % the stand had to keep back. That 40 % stopped holding
-    // when the filters' regex cache went in beside the six without being counted with them, and the
-    // live log tier's own text is one more share: all eight are 0.76, and the remainder is 24 %
-    // (below).
+    // path alone — 0.30 builds + 0.15 index cache + 0.10 parked buffers = 0.55 — and then the
+    // metric tier, the trace tier and the trace merge pass were appended beside them at 0.05 +
+    // 0.05 + 0.06. Six shares of 0.71 leave a 384 MB heap 0.29 of itself for every query, every
+    // ASP.NET request and the slack the GC needs to collect in at all, which is not a heap that
+    // can collect. The re-cut made the logs shares 0.25 + 0.12 + 0.05 and the six together 0.58,
+    // leaving 42 % (36 % with the live log tier's own text counted beside them: THE SEVENTH, below).
     //
-    // WHAT WAS CUT, AND WHY IT WAS THESE THREE. The distinction that decides it is peak against
-    // resting. The three logs ceilings bound bursts; the three tier ceilings bound a level that
-    // a flush resets.
+    // THE INDEX CACHE'S SHARE IS THE REGEX CACHE'S NOW. The cache held decoded sections of the
+    // index that named rows. That index is gone — a page index is asked from the file's own
+    // bytes, and what is kept of it between queries is one line a group (PageIndexChecks) — and
+    // its 0.12 went with it. The filters' regex cache had been given 0.12 of its own BESIDE the
+    // six, 0.70 in all; it now stands where the index cache stood. So the six are builds 0.25,
+    // the regex cache 0.12, parked buffers 0.05 and the three tier shares: 0.58 again, and this
+    // time with nothing beside them.
+    //
+    // WHAT THE RE-CUT TOOK, AND WHY FROM THESE. The distinction that decides it is peak against
+    // resting. The logs ceilings bound bursts; the three tier ceilings bound a level that a
+    // flush resets. Besides the index cache (0.15 -> 0.12, the one whose loss cost latency and
+    // not correctness), two shares paid:
     //   * builds  0.30 -> 0.25 (115 -> 96 MB on the stand). A peak of peaks: the budget is what
     //     ALL concurrent flushes may hold AT ONCE, and StorageEngine derives its flush WIDTH
     //     from it, so a smaller share costs a simultaneous flush rather than a smaller flush.
-    //     Which is also the hard floor under this share, and it is closer than it looks: the
-    //     stand's 16 MB tier costs 43.75 MB of index-build state, so anything below 0.228 of a
-    //     384 MB heap limit takes that host from two concurrent builds to ONE and halves its
-    //     flush throughput. 0.25 keeps two with ~10 % to spare (a third would need 0.342), and
+    //     Which is also the hard floor under this share. The dearer build on the stand is a
+    //     merge, priced at 20 MB and a group's worth, and a group there is a quarter of this
+    //     share (StorageEngine.MergeBuildBytes: 44 MB of 96; a flush of its 16 MB tier is 29).
+    //     Two builds at once so need 80 MB, 0.21 of a 384 MB heap limit, and anything below
+    //     takes that host from two concurrent builds to ONE and halves its flush throughput.
+    //     0.25 keeps two with 16 MB to spare (a third would need 288 MB: a group grows with
+    //     the share to its 64 MB, and a merge with it to 96), and
     //     StorageEngineBudgetWiringTests is what fails when a later cut forgets this — as this
-    //     very re-cut did at 0.22, before that test caught it.
-    //   * cache   0.15 -> 0.12 (57 -> 46 MB). The one ceiling here whose loss costs latency and
-    //     not correctness, and the only one with a path that already hands its bytes back
-    //     (IndexCacheIdleEvict, and the RAM-pressure shed). 46 MB on the stand still sits at the
-    //     48 MB that CONFIGURATION.md recommends pinning there by hand.
+    //     very re-cut did at 0.22, when the dearer build was a flush priced at 43.75 MB and
+    //     the floor was 0.228.
     //   * buffers 0.10 -> 0.05 (38 -> 19 MB). The furthest of all of them from a resting level:
     //     it bounds what is PARKED between requests and never what is live, so a body over the
     //     pool's reach is still read — just allocated and dropped. What a smaller share changes
@@ -184,17 +169,13 @@ public readonly struct MemoryBudgets
     // per metric name per minute — the cost the write-ahead logs exist to avoid — rather than
     // memory.
     //
-    // THE OTHER TWO: THE REGEX CACHE AND THE LIVE LOG TIER'S OWN TEXT. The filters' regex cache
-    // (RegexCacheFraction, 0.12) went in beside the six as an append, the way the tier shares once
-    // did. The live tier's own text (LogOwnTextFraction, 0.06) is memory the tier holds whatever the
-    // six say — the templates and services the intern pool did not take — so it is counted with
+    // THE SEVENTH: THE LIVE LOG TIER'S OWN TEXT (LogOwnTextFraction, 0.06). Memory the tier holds
+    // whatever the six say — the templates the intern pool did not take — so it is counted with
     // them and bounded by the heap, not by the tier's size alone (64 MB as a tier ships, whatever
-    // the heap); the frozen tiers' text is a tier's worth of it for each flush that runs at once, or
-    // what the builds leave unused of their share where that is more. The eight are 0.76 and the
-    // remainder 0.24. MetricBudgetWiringTests counts every one of them; what stands for the 24 % is
-    // the acceptance of a 512 MB container, the process's anonymous memory at or under 420 MB under
-    // load, and not a round number. The debt is paid back by the log engine's rework, which has no
-    // index cache: there the shares are 0.64 and the remainder 0.36.
+    // the heap). The six stay 0.58; with the live tier's text the seven are 0.64, and the frozen
+    // tiers' text lies in what the builds leave of their share, or — where they leave less — in a
+    // tier's worth of it for each flush that runs at once. The remainder is 0.36, and
+    // MetricBudgetWiringTests holds that sum.
     //
     // Nothing on a host with room moves, because every one of the six is min(cap, share) and the
     // caps bind well below the sizes that matter: the first fraction to stop binding is the
@@ -205,12 +186,11 @@ public readonly struct MemoryBudgets
     // Native tiers take 25 % of the physical limit; the rest of the process's native memory is
     // the runtime itself (~60-90 MB of JIT'd code and runtime data on a self-contained build),
     // the live hot tier and the WAL mappings — and the managed heap, which sits inside the same
-    // container. In a 512 MB container that is 96 + 46 MB managed and 128 MB native: 270 MB, 53 %
-    // of the container. Native is the largest single share because a frozen tier is bytes
-    // already written that cannot be given back until its cold segment is — and since logs stopped
-    // passing through an ingest ring, the frozen tiers ARE the buffer a flush that falls behind
-    // fills, with a spill to disk behind them; the index cache is smaller because losing it costs
-    // latency, not correctness.
+    // container. In a 512 MB container that is 96 MB of builds and 128 MB of native tiers:
+    // 224 MB, 44 % of the container. Native is the largest single share because a frozen tier is
+    // bytes already written that cannot be given back until its cold segment is — and since logs
+    // stopped passing through an ingest ring, the frozen tiers ARE the buffer a flush that falls
+    // behind fills, with a spill to disk behind them.
 
     /// <summary>Share of the PHYSICAL limit the frozen-tier backlog may hold.</summary>
     public const double NativeTierFraction = 0.25;
@@ -225,61 +205,9 @@ public readonly struct MemoryBudgets
     public const double ManagedBuildFraction = 0.25;
 
     /// <summary>
-    /// Share of the MANAGED-HEAP limit the segment-index cache may hold. <b>0.15 until the
-    /// managed cut was re-made</b>: the cache is the one managed ceiling whose loss costs
-    /// latency rather than correctness, and the only one that already gives bytes back on its
-    /// own (idle eviction, and the RAM-pressure shed).
-    /// </summary>
-    public const double IndexCacheFraction = 0.12;
-
-    /// <summary>
-    /// Share of the PHYSICAL limit the segment-index cache's NATIVE bloom bits may hold.
-    ///
-    /// <para>Of the physical limit, like the frozen tiers and the ingest arena, because that is
-    /// where these bytes actually live: <see cref="IndexCacheFraction"/> is a share of the GC's
-    /// hard limit, and charging native allocations against it let the cache spend managed
-    /// headroom on memory the GC never sees — on a 512 MB stand, in the one component the RAM
-    /// pressure path could not reclaim. Five percent is 25.6 MB in that container, where the worst
-    /// measured bloom share of an entry (8.3 %) puts a full 57 MB cache at ~4.7 MB of native bits:
-    /// room to spare, which is what a backstop is for.</para>
-    /// </summary>
-    public const double IndexCacheNativeFraction = 0.05;
-
-    /// <summary>
-    /// The largest share of a cache ENTRY the bloom bits have been measured at, with headroom —
-    /// the factor an explicitly configured <c>Query.IndexCacheBytes</c> scales its native ceiling
-    /// by, so that raising the budget cannot silently cap the cache on its native share.
-    ///
-    /// <para><c>BloomSizingProbe</c> measures 4.1 % of a prop-dense entry and 8.3 % of a thin one.
-    /// This sits well above both on purpose: it bounds a BUDGET rather than describing a file, and
-    /// a shape nobody has measured must not be the thing that caps a cache an operator deliberately
-    /// asked for. The native part stays bounded twice over — it is a part of the total budget, so
-    /// it can never exceed it, and <see cref="IndexCacheNativeMaxFraction"/> bounds it by the host
-    /// as well.</para>
-    /// </summary>
-    public const double IndexCacheNativeEntryShare = 0.20;
-
-    /// <summary>
-    /// The most of the PHYSICAL limit those bloom bits may be allowed to pin, however large
-    /// <c>Query.IndexCacheBytes</c> is set: the clamp on <see cref="IndexCacheNativeEntryShare"/>.
-    ///
-    /// <para>A configured budget says how much memory this component may hold; only the host says
-    /// how much of it may sit where no collection can reach it. Scaling with no reference to the
-    /// host let the managed knob move native bytes without bound — in a 512 MB container a 1 GB
-    /// budget asked for 204 MB of bloom bits, 40 % of the box, outside the GC's hard limit and
-    /// unreclaimable by the RAM pressure path, which is the class of defect
-    /// <see cref="IndexCacheNativeCapBytes"/> exists to prevent.</para>
-    ///
-    /// <para>Twice the derived backstop, it holds the tiers' 25 % and these bits' 10 % to 35 % of
-    /// the physical limit in the worst case. It is a clamp and never a floor: it can only lower a
-    /// scaled ceiling, never cut into the backstop a host that configured nothing gets.</para>
-    /// </summary>
-    public const double IndexCacheNativeMaxFraction = 0.10;
-
-    /// <summary>
     /// Share of the MANAGED-HEAP limit the ingest body-buffer pool may park. Request bodies are
     /// managed <c>byte[]</c> on the large object heap, so this is a share of the GC's limit like
-    /// the two above. It bounds what is PARKED, never what is live: a body larger than the pool
+    /// the index builds'. It bounds what is PARKED, never what is live: a body larger than the pool
     /// will serve is still read, just allocated and dropped rather than kept.
     ///
     /// <para><b>0.10 until the managed cut was re-made.</b> That last sentence is why this share
@@ -303,20 +231,19 @@ public readonly struct MemoryBudgets
     /// <para><b>Why the metric tier is here at all.</b> Nothing in <c>Ameto.Metrics</c> consulted
     /// this class: every sizing constant was a literal, identical on a 512 MB container and a
     /// 64 GB host, and the tier could legally claim more than the LOG tier is allowed
-    /// (<c>HotTier.MaxSizeBytes</c> 16 MB on the stand) while the index cache held 48 MB beside
-    /// it.</para>
+    /// (<c>HotTier.MaxSizeBytes</c> 16 MB on the stand).</para>
     ///
     /// <para><b>The re-cut this append owed has been made.</b> The three tier shares went in
-    /// beside logs shares of 0.30 + 0.15 + 0.10, for 0.71 of the managed limit; the logs shares
-    /// are now 0.25 + 0.12 + 0.05 and the six total 0.58. What paid for the tiers was 5 points
+    /// beside logs shares of 0.30 + 0.15 + 0.10, for 0.71 of the managed limit; the re-cut made
+    /// the logs shares 0.25 + 0.12 + 0.05 and the six 0.58. What paid for the tiers was 5 points
     /// of the index-build peak, 3 of the index cache and 5 of the parked ingest buffers — three
     /// ceilings that bound a burst, where a tier ceiling is a flush trigger and therefore a
     /// resting level. The reasoning is set out in full above the fractions, including the floor
-    /// each one stopped at; <c>MemoryBudgetTests</c> spells the new literals and asserts that
-    /// nothing on a large host moved, and <c>MetricBudgetWiringTests</c> holds the sum of every
-    /// managed share (0.76 with the regex cache's, <see cref="RegexCacheFraction"/>, and the live
-    /// log tier's own text, <see cref="LogOwnTextFraction"/>) so the next share has to come out of
-    /// one of these rather than out of the heap's slack.</para>
+    /// each one stopped at and what became of the index cache's share;
+    /// <c>MemoryBudgetTests</c> spells the literals and asserts that nothing on a large host
+    /// moved, and <c>MetricBudgetWiringTests</c> holds the sum (0.64 with the live log tier's own
+    /// text, <see cref="LogOwnTextFraction"/>) so the next share has to come out of one of these
+    /// rather than out of the heap's slack.</para>
     /// </summary>
     public const double MetricHotTierFraction = 0.05;
 
@@ -334,37 +261,32 @@ public readonly struct MemoryBudgets
     public const double TraceMergeFraction = 0.06;
 
     /// <summary>
-    /// Share of the MANAGED-HEAP limit the filters' regex cache may hold: the index cache's share,
-    /// for the same reason — losing an entry costs a rebuild, not an answer. 46 MB in a 512 MB
-    /// container, one grown automaton beside the ordinary patterns.
+    /// Share of the MANAGED-HEAP limit the filters' regex cache may hold: the share the cache of
+    /// decoded indexes had until the index that named rows went, taken for the same reason —
+    /// losing an entry costs a rebuild, not an answer. 46 MB in a 512 MB container, one grown
+    /// automaton beside the ordinary patterns.
     /// </summary>
     public const double RegexCacheFraction = 0.12;
 
     /// <summary>
     /// Share of the MANAGED-HEAP limit the live log tier may hold of its events' OWN text: a message
-    /// template or a service the intern pool did not take — past its budget, or longer than it takes —
+    /// template or a service the intern pool did not take — past its budget, or longer than a row —
     /// which the tier keeps as one string an event until its flush. Counted as the heap holds it: two
     /// bytes a character and the string's header (<c>HotTierSegment.ManagedBytesOf</c>), not its
-    /// UTF-8 length. A CLEF exception is not this text: the tier keeps it as bytes in an arena of its
-    /// own, counted in its payload.
+    /// UTF-8 length.
     ///
-    /// <para><b>A share of the heap.</b> The tier's size alone (<c>HotTier.MaxSizeBytes</c>, 64 MB as
+    /// <para><b>The seventh share.</b> The tier's size alone (<c>HotTier.MaxSizeBytes</c>, 64 MB as
     /// it ships) says nothing of the heap, and the frozen tiers hold a tier's worth of that text for
     /// each flush that runs at once (<c>StorageEngine.FrozenTextBudget</c>), so the bound of both is
     /// this share: in a 512 MB container with its heap at 60 % — a 307 MB limit — the tier holds
-    /// 18 MB and the frozen tiers 18 MB more. There one build of a 64 MB tier is larger than the
-    /// builds' whole share, so the frozen tiers have that one tier's worth and no more.</para>
-    ///
-    /// <para><b>Why 6 %.</b> A small host runs one flush at a time, and then the live tier and the
-    /// frozen one hold twice the share: 0.12 of the heap, a cache's share. With it the managed
-    /// shares <c>MetricBudgetWiringTests</c> sums are eight, 0.76 of the heap, and the heap keeps
-    /// 24 % for what no share counts (see the note above the fractions).</para>
+    /// 18 MB and the frozen tiers 18 MB more, 0.12 of the heap, the second half of it out of what
+    /// the one build there leaves of the builds' share.</para>
     ///
     /// <para><b>No ceiling of its own.</b> Its ceiling is the tier's size, a setting
     /// (<c>HotTier.MaxSizeBytes</c>), and the engine applies it (<c>StorageEngine.TierTextBudget</c>):
     /// <see cref="LogOwnTextBytes"/> is the share alone, and no bound at all where the limit is
-    /// unknown. A tier as it ships keeps its 64 MB from a heap limit of 1 067 MB up (64 MB / 0.06) —
-    /// nothing moves on a host with room.</para>
+    /// unknown. A tier as it ships keeps its size from a heap limit of 1 067 MB up — nothing moves
+    /// on a host with room.</para>
     ///
     /// <para><b>What it costs a small host:</b> a tier whose events bring text of their own is
     /// swapped sooner — more and smaller segments, an earlier spill — which is traffic of templates
@@ -386,8 +308,6 @@ public readonly struct MemoryBudgets
 
     private const long MinBuildBytes            = 16L * 1024 * 1024;
     private const long MinNativeBytes           = 16L * 1024 * 1024;
-    private const long MinIndexCacheBytes       =  8L * 1024 * 1024;
-    private const long MinIndexCacheNativeBytes =  4L * 1024 * 1024;
     private const long MinRegexCacheBytes       =  8L * 1024 * 1024;
     /// <summary>
     /// ONE FULL SET OF THE POOL'S OWN BUCKETS, asked of the pool rather than written down here.
@@ -417,20 +337,17 @@ public readonly struct MemoryBudgets
     private const long MinMetricHotTierBytes    =  4L * 1000 * 1000;
     private const long MinTraceHotTierBytes     =  8L * 1024 * 1024;
     private const long MinTraceMergeBytes       = 16L * 1024 * 1024;
-    /// <summary>One chunk's payload (8 MB): a heap whose share is under it keeps this much, a tier of text the smallest tier holds.</summary>
+    /// <summary>A heap whose share is under this is too small for a tier of text at all; the tier keeps this much.</summary>
     private const long MinLogOwnTextBytes       =  8L * 1024 * 1024;
 
     private MemoryBudgets(
-        long managedLimit, long physicalLimit, long managed, long native, long indexCache,
-        long indexCacheNative, long ingestBuffers,
+        long managedLimit, long physicalLimit, long managed, long native, long ingestBuffers,
         long metricHotTier, long traceHotTier, long traceMerge, long regexCache, long logOwnText)
     {
         ManagedLimitBytes     = managedLimit;
         PhysicalLimitBytes    = physicalLimit;
         ManagedBuildBytes     = managed;
         NativeTierBytes       = native;
-        IndexCacheBytes       = indexCache;
-        IndexCacheNativeBytes = indexCacheNative;
         IngestBufferBytes     = ingestBuffers;
         MetricHotTierBytes    = metricHotTier;
         TraceHotTierBytes     = traceHotTier;
@@ -456,15 +373,6 @@ public readonly struct MemoryBudgets
 
     /// <summary>Ceiling on native memory held by frozen tiers awaiting persistence.</summary>
     public long NativeTierBytes { get; }
-
-    /// <summary>Default budget for the cross-query segment-index cache.</summary>
-    public long IndexCacheBytes { get; }
-
-    /// <summary>
-    /// Ceiling on the NATIVE part of that cache (bloom bits), taken of the physical limit
-    /// because that is where those bytes live. See <see cref="IndexCacheNativeFraction"/>.
-    /// </summary>
-    public long IndexCacheNativeBytes { get; }
 
     /// <summary>Ceiling on request bodies parked in the ingest buffer pool between requests.</summary>
     public long IngestBufferBytes { get; }
@@ -511,14 +419,11 @@ public readonly struct MemoryBudgets
     /// <para>The ingest buffer pool is deliberately still absent: it bounds what is PARKED rather
     /// than any ceiling a flush runs into. So is the live tier's own text
     /// (<see cref="LogOwnTextBytes"/>): it has no constant to be under — its ceiling is the tier's
-    /// size, a setting. For a tier up to 153 MB (640 MB × 0.06 / 0.25) a host small enough to have
-    /// it cut has its builds cut first, and the line says "host-constrained"; a larger configured
-    /// tier can have its text cut on a heap whose builds keep their cap.</para>
+    /// size, a setting — and a host small enough to have it cut has its builds cut long before.</para>
     /// </summary>
     public bool IsConstrained =>
         ManagedBuildBytes  < ManagedBuildCapBytes  ||
         NativeTierBytes    < NativeTierCapBytes    ||
-        IndexCacheBytes    < IndexCacheCapBytes    ||
         MetricHotTierBytes < MetricHotTierCapBytes ||
         TraceHotTierBytes  < TraceHotTierCapBytes  ||
         TraceMergeBytes    < TraceMergeCapBytes    ||
@@ -547,8 +452,6 @@ public readonly struct MemoryBudgets
             physicalBase,
             Share(managedBase,  ManagedBuildFraction, ManagedBuildCapBytes, MinBuildBytes),
             Share(physicalBase, NativeTierFraction,   NativeTierCapBytes,   MinNativeBytes),
-            Share(managedBase,  IndexCacheFraction,   IndexCacheCapBytes,   MinIndexCacheBytes),
-            Share(physicalBase, IndexCacheNativeFraction, IndexCacheNativeCapBytes, MinIndexCacheNativeBytes),
             Share(managedBase,  IngestBufferFraction, IngestBufferCapBytes, MinIngestBufferBytes),
             Share(managedBase,  MetricHotTierFraction, MetricHotTierCapBytes, MinMetricHotTierBytes),
             Share(managedBase,  TraceHotTierFraction,  TraceHotTierCapBytes,  MinTraceHotTierBytes),

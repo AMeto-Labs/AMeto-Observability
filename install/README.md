@@ -23,7 +23,7 @@ host with a few hundred MB of RAM is enough to start; give it more for higher in
 
 **To build from source** (needed unless you already have a published binary / image):
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 - [Node.js 22+ / npm 10+](https://nodejs.org/) — builds the Angular UI into `wwwroot`
 - Docker method: Docker Engine 24+ with Compose v2 (BuildKit is on by default)
 - Windows `.exe` installer only: [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install JRSoftware.InnoSetup`)

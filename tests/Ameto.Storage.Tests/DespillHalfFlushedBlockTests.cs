@@ -33,6 +33,34 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     }
 
     /// <summary>
+    /// A deletion's preview counts files, after what the server holds in memory is written to them.
+    /// What waits in a block is in no file yet, and a flush does not put it there: the preview is
+    /// told so at once — it neither counts without those events nor waits out its minute.
+    /// </summary>
+    [Fact]
+    public async Task LogDeletion_preview_is_told_at_once_that_a_block_waits_to_be_despilled()
+    {
+        var opts = Options();
+        var (spill, _) = await HalfDespilledBlockAsync(opts);
+
+        var hold = new TaskCompletionSource();
+        StorageEngine.HoldDespillForTest.Value = hold.Task;
+        await using var run2 = Engine(opts);
+        StorageEngine.HoldDespillForTest.Value = null;
+        await run2.CatalogLoaded;
+        Assert.Equal(1, run2.SpillFilesPending);
+        run2.PreviewDrainWait = HangGuard;
+
+        var asked = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(await run2.DrainToFilesAsync());
+        Assert.True(asked.Elapsed < HangGuard / 2, "the answer waited for the block");
+
+        hold.SetResult();
+        WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+        Assert.True(await run2.DrainToFilesAsync());
+    }
+
+    /// <summary>
     /// The earlier run's level is not merged before the block's despill (round-6 review R5-M2): the merge
     /// planner owns every level of a queued block, those an earlier run published included. It used to
     /// leave them to merges, which a stop before the despill turned into events stored twice (the next
@@ -95,6 +123,27 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
         await run3.CatalogLoaded;
         WaitFor(() => run3.SpillFilesPending == 0 && !File.Exists(spill), "run 3 to despill the block");
         AssertEveryEventOnce(run3, 250);
+    }
+
+    /// <summary>
+    /// An event a despill cuts to the limits in force is counted by the run that writes it. Of a block
+    /// an earlier run half-wrote, this run writes the levels that run did not publish, and counts the
+    /// cuts of those alone: the published level keeps the events it has, as that run wrote and
+    /// counted them.
+    /// </summary>
+    [Fact]
+    public async Task The_cuts_of_a_level_an_earlier_run_published_are_not_counted_again()
+    {
+        Directory.CreateDirectory(_dir);
+        var opts = new ServerOptions { DataDirectory = _dir, Ingestion = new IngestionOptions { MaxEventMessageBytes = 4096 } };
+        var (spill, _) = await HalfDespilledBlockAsync(opts, "event {n} " + new string('t', 6000));
+
+        await using var run2 = Engine(opts);
+        await run2.CatalogLoaded;
+        WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "run 2 to despill the block");
+
+        Assert.Equal(50, run2.IngestTruncated);   // the Error level's; the Information level's were run 1's
+        AssertEveryEventOnce(run2, 150);
     }
 
     /// <summary>
@@ -206,6 +255,106 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
             scan.TrySetResult();
             await run2.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// THE UPGRADE'S CASE. The level the earlier run published is of an OLDER FORMAT: the run that
+    /// died was the build before, and this one does not read its segments. The boot scan sets such a
+    /// file aside as <c>.seg.old</c>, and it is a rejected level like a torn one — whether the rename
+    /// worked or not — so the despill writes it again from the spill file, in the format this build
+    /// reads. Taken as a level the scan kept, its 100 events were in no segment anyone serves, and the
+    /// spill file that held them was deleted.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_level_of_an_older_format_is_written_again_by_the_despill(bool renamed)
+    {
+        var opts = Options();
+        var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+        using (var header = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+        {
+            header.Seek(4, SeekOrigin.Begin);   // header bytes 4-5: the format version
+            header.Write([7, 0]);
+        }
+
+        var scan = new TaskCompletionSource();
+        StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+        StorageEngine run2;
+        try { run2 = Engine(opts); }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+        run2._flushRetryDelay = TimeSpan.FromMilliseconds(50);
+        if (!renamed)
+            run2._beforeQuarantineMoveForTest = _ => throw new IOException("test: the old level is held by another process");
+        try
+        {
+            scan.SetResult();
+            await run2.CatalogLoaded;
+            Assert.Equal(renamed, File.Exists(infoLevel + ".old"));
+            Assert.False(File.Exists(infoLevel + ".corrupt"), "an old-format level was quarantined as torn");
+
+            WaitFor(() => run2.SpillFilesPending == 0 && !File.Exists(spill), "the block to be despilled");
+            AssertEveryEventOnce(run2, 150);
+
+            // The level is there again under the name it had, in this build's format. Where the old
+            // file was set aside it is still there beside it, with the same events, for the build
+            // that wrote it. Where it could not be, it was in the way of the level being written,
+            // and the despill removed it as it removes any file in the way of one: its first attempt
+            // fails on the name, and the retry clears the block's unpublished levels first.
+            Assert.Equal(SegmentReader.SupportedVersion, FormatVersionOf(infoLevel));
+            Assert.Equal(renamed, File.Exists(infoLevel + ".old"));
+        }
+        finally
+        {
+            scan.TrySetResult();
+            await run2.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// …AND A BOOT SCAN THAT FAILED. A scan that fails as a whole has judged only the files it
+    /// reached: here none, so the older-format level is neither accepted nor set aside. Its block
+    /// waits as any block does with a level the scan has no word on: the log stays on disk, the
+    /// file of the build before under its name, and the next start, whose scan sets that file
+    /// aside, writes every event of the block once, in the format this build reads. (The despill
+    /// used to look at such a level's header itself when the scan had failed, and write the
+    /// block in that run. A block now waits for the scan's word on every level, whatever the
+    /// level turns out to be, and one rule stands where there were two.)
+    /// </summary>
+    [Fact]
+    public async Task A_level_of_an_older_format_waits_for_a_scan_that_judges_it()
+    {
+        var opts = Options();
+        try
+        {
+            var (spill, infoLevel) = await HalfDespilledBlockAsync(opts);
+            using (var header = new FileStream(infoLevel, FileMode.Open, FileAccess.Write))
+            {
+                header.Seek(4, SeekOrigin.Begin);   // header bytes 4-5: the format version
+                header.Write([7, 0]);
+            }
+
+            var (taken, kept) = await SecondRunAsync(opts, ScanFails, ScanFaulted);
+            bool leftAsItWas = File.Exists(spill) && File.Exists(infoLevel) && !File.Exists(infoLevel + ".old")
+                            && FormatVersionOf(infoLevel) == 7;
+
+            await ThirdRunHoldsEveryEventOnceAsync(opts, spill);
+            Assert.False(taken, "a block with a level of an older format was taken after a boot scan that failed — a scan that judged none of its levels");
+            Assert.True(leftAsItWas, "the run whose scan failed moved the log, or the level of the build before");
+            AssertKeptForTheNextStart(kept, spill, levels: 1);
+            Assert.True(File.Exists(infoLevel + ".old"), "the next start did not set the level of the build before aside");
+            Assert.Equal(SegmentReader.SupportedVersion, FormatVersionOf(infoLevel));
+        }
+        finally { TestDataDirectory.Delete(_dir); }   // every engine is disposed by then
+    }
+
+    /// <summary>The format version a segment file's header names (bytes 4-5), read past whoever has the file open.</summary>
+    private static ushort FormatVersionOf(string segment)
+    {
+        using var fs = new FileStream(segment, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        Span<byte> head = stackalloc byte[6];
+        fs.ReadExactly(head);
+        return System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
     }
 
     /// <summary>
@@ -532,16 +681,16 @@ public sealed class DespillHalfFlushedBlockTests : IDisposable
     /// Writes the spilled block — events 0..99 at Information, 100..149 at Error — and runs an engine
     /// whose despill moves the Information level into place and then "dies": the throw stands in for
     /// the kill, and the shutdown cancels the retry it schedules. Returns the spill file, still on
-    /// disk, and the level file the despill left beside it.
+    /// disk, and the level file the despill left beside it. Every event has <paramref name="template"/>.
     /// </summary>
-    private async Task<(string Spill, string InfoLevel)> HalfDespilledBlockAsync(ServerOptions opts)
+    private async Task<(string Spill, string InfoLevel)> HalfDespilledBlockAsync(ServerOptions opts, string template = "event {n}")
     {
         string walDir = Path.Combine(_dir, "wal");
         Directory.CreateDirectory(walDir);
         string spill = Path.Combine(walDir, $"{opts.NodeId.Value}-{Block}{StorageEngine.SpillExtension}");
         using (var wal = WriteAheadLog.Open(spill, opts.NodeId, new SegmentId(Block), 1 << 20))
             for (int i = 0; i < 150; i++)
-                wal.Append(At(i), i < 100 ? LogLevel.Information : LogLevel.Error, 0, "event {n}", Props(i));
+                wal.Append(At(i), i < 100 ? LogLevel.Information : LogLevel.Error, 0, template, Props(i));
 
         var hold = new TaskCompletionSource();
         StorageEngine.HoldDespillForTest.Value = hold.Task;

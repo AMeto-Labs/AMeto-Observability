@@ -467,7 +467,7 @@ public sealed class LogStoreUnavailableTests
         var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
         return engine;
     }
 

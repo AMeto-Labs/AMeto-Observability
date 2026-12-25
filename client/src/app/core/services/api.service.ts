@@ -1,13 +1,18 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, filter, map } from 'rxjs';
-import { EventDto, EventQueryParams, StatsDto, EventCountsDto, AggregationDto } from '../models/event.model';
+import {
+  EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto, EventGroupsDto,
+} from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
   AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
+import { StorageLimitPlan, StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
+import { ServiceTermsRow, ServiceTermsStatus } from '../models/service-terms.model';
+import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '../models/log-deletion.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import {
@@ -294,6 +299,40 @@ export class ApiService {
   }
 
   /**
+   * Counts the events a filter matches, by time bucket and level (the chart above the log list).
+   * Emits every frame the server sends — each is the whole answer so far, newest buckets first —
+   * and completes on `done`. A count the server stopped at its budget still completes: its last
+   * frame carries `partial`. One that could not start at all errors with the reason.
+   */
+  streamEventCounts(params: { filter?: string; from?: string; to?: string; bucket?: number }): Observable<EventCountsFrameDto> {
+    const p = new URLSearchParams();
+    if (params.filter) p.set('filter', params.filter);
+    if (params.from) p.set('from', params.from);
+    if (params.to) p.set('to', params.to);
+    if (params.bucket) p.set('bucket', String(params.bucket));
+    return this.rowsOnly(this.streamJson<EventCountsFrameDto>('/api/events/counts/stream', p, {
+      queryErrorMessage:  'The count failed',
+      connectionMessage:  'The connection was lost',
+      explainSilentFailure: report =>
+        this.explainQueryFailure(params, 'The connection was lost', report),
+    }));
+  }
+
+  /**
+   * The events a filter matches, counted by message template: the Groups view. One answer, which
+   * says itself how far back it reaches (`countedFrom`, `partial`).
+   */
+  getEventGroups(params: { filter?: string; from?: string; to?: string; limit?: number; newOnly?: boolean }): Observable<EventGroupsDto> {
+    const p = new URLSearchParams();
+    if (params.filter) p.set('filter', params.filter);
+    if (params.from) p.set('from', params.from);
+    if (params.to) p.set('to', params.to);
+    if (params.limit) p.set('limit', String(params.limit));
+    if (params.newOnly) p.set('newOnly', 'true');
+    return this.http.get<EventGroupsDto>(`/api/events/groups?${p.toString()}`);
+  }
+
+  /**
    * Runs a `select … group by …` query. Plain JSON rather than SSE: the answer is a table with
    * its own columns, which cannot arrive one event at a time.
    */
@@ -403,6 +442,44 @@ export class ApiService {
 
   runRetention(): Observable<RetentionRunResult> {
     return this.http.post<RetentionRunResult>('/api/retention/run', null);
+  }
+
+  /** The services that keep their log events for their own number of days. */
+  getServiceTerms(): Observable<ServiceTermsStatus> {
+    return this.http.get<ServiceTermsStatus>('/api/retention/services');
+  }
+
+  /** Saves the whole table, in its order. */
+  putServiceTerms(services: ServiceTermsRow[]): Observable<ServiceTermsStatus> {
+    return this.http.put<ServiceTermsStatus>('/api/retention/services', { services });
+  }
+
+  getStorageLimit(): Observable<StorageLimitStatus> {
+    return this.http.get<StorageLimitStatus>('/api/storage-limit');
+  }
+
+  putStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitStatus> {
+    return this.http.put<StorageLimitStatus>('/api/storage-limit', limit);
+  }
+
+  /** What `limit` would remove if it were saved now; nothing is saved or removed. */
+  planStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitPlan> {
+    return this.http.post<StorageLimitPlan>('/api/storage-limit/plan', limit);
+  }
+
+  /** Counts what a filter matches in a range and holds the files that have a match, for a confirmation to name. */
+  previewLogDeletion(request: LogDeletionPreviewRequest): Observable<LogDeletionPreview> {
+    return this.http.post<LogDeletionPreview>('/api/events/deletions/preview', request);
+  }
+
+  /** Deletes what a preview counted; `events` repeats its count. */
+  confirmLogDeletion(preview: number, events: number): Observable<LogDeletionRow> {
+    return this.http.post<LogDeletionRow>('/api/events/deletions', { preview, events });
+  }
+
+  /** The deletions by a filter, newest first. */
+  getLogDeletions(): Observable<{ deletions: LogDeletionRow[] }> {
+    return this.http.get<{ deletions: LogDeletionRow[] }>('/api/events/deletions');
   }
 
   getDiagnostics(): Observable<DiagnosticsDto> {

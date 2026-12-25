@@ -2421,10 +2421,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
     /// <summary>
     /// Registers this engine with <see cref="MemoryShedRegistry"/> and returns it, for chaining
-    /// from a DI factory. Explicit rather than automatic in the constructor, for the reason
-    /// <c>SegmentIndexCache.RegisterForMemoryPressure</c> gives: registration is a process-wide
-    /// effect, and an engine built by a test has no business being swept because something else
-    /// in the process reported pressure. Idempotent; undone by <see cref="DisposeAsync"/>.
+    /// from a DI factory. Explicit rather than automatic in the constructor: registration is a
+    /// process-wide effect, and an engine built by a test has no business being swept because
+    /// something else in the process reported pressure. Idempotent; undone by <see cref="DisposeAsync"/>.
     /// </summary>
     public MetricStorageEngine RegisterForMemoryPressure()
     {

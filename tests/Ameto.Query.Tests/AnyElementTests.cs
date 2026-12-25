@@ -252,8 +252,9 @@ public sealed class AnyElementTests
 
     /// <summary>
     /// The index files every element of a list under the path without positions, so a hint for <c>Items[%].Sku</c> is
-    /// the hint <c>Items[0].Sku</c> gets and its rows are a superset of the answer; past the depth the index walks, no
-    /// hint at all. Either way the rows through the index are the rows of a scan.
+    /// the hint <c>Items[0].Sku</c> gets and the pages it leaves hold every row of the answer; past the depth the index
+    /// walks, no hint at all. Either way the rows through the index are the rows of a scan. A row a page here, so that
+    /// a page ruled out is a row not read.
     /// </summary>
     [Fact]
     public void Through_the_index_any_element_finds_what_a_scan_finds()
@@ -281,10 +282,7 @@ public sealed class AnyElementTests
         hot.Freeze();
         List<LogEvent> events = [.. hot.ReadAll(pool)];
 
-        var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool);
-        using var index = SegmentIndexView.OverSections(null, "any.seg", 0,
-            builder.SerialisedInvertedIndex, builder.SerialisedTrigramIndex, builder.SerialisedBloomFilter);
+        byte[] section = PageSectionProbe.OneRowAPage(hot, pool);
 
         int narrowed = 0;
         foreach (string text in (string[])
@@ -297,29 +295,23 @@ public sealed class AnyElementTests
                  ])
         {
             var filter = CompiledFilter.Compile(text);
-            // Text of three characters or more, on a path the index walks: the trigram index is asked, as for [0].
+            // Text of three characters or more, on a path the index walks: the pages are asked for it, as for [0].
             Assert.True(Trigrammed.Contains(text) == filter.GetTrigramHints().Count > 0, $"`{text}`: trigram hints {filter.GetTrigramHints().Count}");
             var scan   = new List<ulong>();
             var seen   = new List<ulong>();
             for (int i = 0; i < events.Count; i++)
                 if (filter.Matches(events[i])) scan.Add(events[i].Id.RawValue);
 
-            bool kept = true;
-            uint[]? candidates = null;
-            bool hint = !filter.IsMatchAll && filter.TryGetIndexHint(out _, out _);
-            if (hint || filter.GetInvertedHints().Count > 0 || filter.GetTrigramHints().Count > 0)
-            {
-                kept = (!hint || QueryExecutor.PassesBloomGate(filter, index)) && QueryExecutor.TryNarrowWithIndex(filter, index, out candidates);
-                if (candidates is not null) narrowed++;
-            }
-            if (kept)
-                for (int i = 0; i < events.Count; i++)
-                    if ((candidates is null || Array.IndexOf(candidates, (uint)i) >= 0) && filter.Matches(events[i]))
-                        seen.Add(events[i].Id.RawValue);
+            // Null: the filter asks the section nothing, and every page is read.
+            int[]? pages = PageSectionProbe.PagesFor(section, events.Count, filter);
+            if (pages is not null && pages.Length < events.Count) narrowed++;
+            for (int i = 0; i < events.Count; i++)
+                if ((pages is null || Array.IndexOf(pages, i) >= 0) && filter.Matches(events[i]))
+                    seen.Add(events[i].Id.RawValue);
 
             Assert.True(scan.SequenceEqual(seen), $"`{text}`: scan [{string.Join(",", scan)}], index [{string.Join(",", seen)}]");
         }
-        Assert.True(narrowed >= 3 + Trigrammed.Length, $"the index narrowed {narrowed} of the filters");   // it was asked, not only bypassed
+        Assert.True(narrowed >= 3 + Trigrammed.Length, $"the index ruled a page out for {narrowed} of the filters");   // it was asked, not only bypassed
     }
 
     private static readonly string[] Trigrammed =

@@ -274,8 +274,9 @@ internal sealed class SegmentCountsSummary
         if (!ReadExactly(handle, head, 0)) return null;
         if (BinaryPrimitives.ReadUInt32LittleEndian(head) != MagicHeader) return null;
         ushort version = BinaryPrimitives.ReadUInt16LittleEndian(head[4..]);
-        // v4-v6 spend footer slot 1 on the file-level trigram section; only v7 frees it.
-        if (version != FirstVersionWithSection) return null;
+        // v4-v6 spend footer slot 1 on the file-level trigram section; v7 frees it, and the
+        // versions after v7 keep its footer. A version this build does not read is not guessed at.
+        if (version < FirstVersionWithSection || version > SegmentReader.MaxSupportedVersion) return null;
 
         Span<byte> footer = stackalloc byte[FooterSize];
         if (!ReadExactly(handle, footer, fileLength - FooterSize)) return null;

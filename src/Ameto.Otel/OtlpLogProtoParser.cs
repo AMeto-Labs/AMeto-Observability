@@ -303,6 +303,9 @@ public static class OtlpLogProtoParser
             }
         }
 
+        // The record's own attributes: what a template beside the body may name (below).
+        int attrCount = recKeyCount;
+
         // @tr / @sp, from the raw bytes — the mapper wrote lowercase hex of whatever the
         // client sent, including a non-conformant length, so that is what goes in the map.
         if (!traceId.IsEmpty && traceId.Length <= MaxIdBytes) { WriteHex(ref w, "@tr"u8, traceId, st.Hex, ref st); recKeyCount++; }
@@ -338,17 +341,32 @@ public static class OtlpLogProtoParser
             return;
         }
 
+        // The template a sender carried beside a rendered body (OtlpMessageTemplate): read where it
+        // was written, and its pair left out of the map. Asked only of a record that fits as it
+        // came, the attribute in its map — one that does not is refused above, as it always was.
+        ReadOnlySpan<byte> template = ReadBodyString(body);
+        ReadOnlySpan<byte> rec      = st.RecBuf.WrittenSpan;
+        int cutFrom = 0, cutTo = 0;
+        if (OtlpMessageTemplate.TryTake(st.RecBuf.WrittenMemory, attrCount, template, out var taken))
+        {
+            template = rec.Slice(taken.TextStart, taken.TextLength);
+            cutFrom  = taken.PairStart;
+            cutTo    = taken.PairEnd;
+            recKeyCount--;
+        }
+
         // Assemble the final msgpack map: header(total) + resource KV bytes + record KV bytes.
         st.OutBuf.ResetWrittenCount();
         var ow = new MessagePackWriter(st.OutBuf);
         ow.WriteMapHeader(st.ResKeyCount + recKeyCount);
         if (st.ResKeyCount > 0) ow.WriteRaw(st.ResBuf.WrittenSpan);
-        if (recKeyCount   > 0) ow.WriteRaw(st.RecBuf.WrittenSpan);
+        if (cutFrom > 0)          ow.WriteRaw(rec[..cutFrom]);
+        if (cutTo < rec.Length)   ow.WriteRaw(rec[cutTo..]);
         ow.Flush();
 
         bool ok = st.Sink.TryIngestRaw(
             tsTicks, (byte)MapSeverity(sev, sevText),
-            ReadBodyString(body),
+            template,
             st.OutBuf.WrittenSpan,
             trHi, trLo, sp,
             st.Service, st.ServiceIdx);

@@ -101,7 +101,7 @@ public sealed class OtlpBodyBufferProbe
         // depth x a full set of buckets (~2 x the largest array), which at the 32-deep end is
         // 512 MB — and ProcessorCount reports the HOST's cores when only memory is capped, so a
         // 512 MB container on a big host took exactly that end. The bound is the byte cap, from
-        // the same MemoryBudgets the flush width, tier backlog and index cache come from.
+        // the same MemoryBudgets the flush width and the tier backlog come from.
         Assert.Equal(MemoryBudgets.Current().IngestBufferBytes, IngestBufferPool.MaxPooledTotalBytes);
         Assert.True(IngestBufferPool.PooledBytes <= IngestBufferPool.MaxPooledTotalBytes);
 

@@ -14,7 +14,7 @@ namespace Ameto.Query.Tests;
 /// into a segment, whose index groups the query then skips or narrows by value. Four ways that
 /// broke, each found by the review of #163 and reproduced here through the real
 /// <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>: write rows, query, flush, query
-/// again — uncached and through a <see cref="SegmentIndexCache"/>.
+/// again.
 ///
 /// <list type="number">
 /// <item>An integer past 2^53. The scan compared numbers as doubles, so every integer that rounds
@@ -72,8 +72,8 @@ public sealed class ValueFormsAcrossTheFlushTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
-        return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        return (engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     private static void Write(StorageEngine engine, int ordinal, Row row)
@@ -106,7 +106,7 @@ public sealed class ValueFormsAcrossTheFlushTests : IAsyncLifetime
 
     /// <summary>
     /// The rows <paramref name="filter"/> returns from the hot tier, then from the one index group
-    /// the flush makes of them — read uncached and through the index cache — each equal to
+    /// the flush makes of them, each equal to
     /// <paramref name="expected"/>, in write order.
     /// </summary>
     private Task AssertRowsAsync(string filter, Row[] rows, params string[] expected)
@@ -136,21 +136,14 @@ public sealed class ValueFormsAcrossTheFlushTests : IAsyncLifetime
             Assert.Equal((uint)rows.Length, reader.Groups[0].EventCount);
         }
 
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cachedQuery = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
         for (int c = 0; c < cultures.Length; c++)
         {
             string[] flushed = await InCultureAsync(cultures[c], () => RowsAsync(query, filter));
-            string[] cached  = await InCultureAsync(cultures[c], () => RowsAsync(cachedQuery, filter));
-            string[] again   = await InCultureAsync(cultures[c], () => RowsAsync(cachedQuery, filter));   // the cache's memo
 
             string report = $"`{filter}` under '{cultures[c]}': expected [{string.Join(", ", expected)}], " +
-                            $"hot [{string.Join(", ", hot[c])}], flushed [{string.Join(", ", flushed)}], " +
-                            $"cached [{string.Join(", ", cached)}], cached again [{string.Join(", ", again)}]";
+                            $"hot [{string.Join(", ", hot[c])}], flushed [{string.Join(", ", flushed)}]";
             Assert.True(expected.AsSpan().SequenceEqual(hot[c]),  "hot tier — " + report);
             Assert.True(expected.AsSpan().SequenceEqual(flushed), "flushed segment — " + report);
-            Assert.True(expected.AsSpan().SequenceEqual(cached),  "flushed segment through the index cache — " + report);
-            Assert.True(expected.AsSpan().SequenceEqual(again),   "the index cache's memo — " + report);
         }
     }
 

@@ -111,6 +111,75 @@ public sealed class SegmentIndexGroupTests : IDisposable
     }
 
     /// <summary>
+    /// A group owns whole pages and is sealed between two, so it may run past its budget — the
+    /// budget being what bounds the memory its index is built in — by less than one page, and by
+    /// no more. Asked at the production page size on purpose: the rest of this class runs at the
+    /// assembly's 64 KB cut (see <c>TestPageSize</c>), where the question is never close.
+    ///
+    /// <para>The other half is that a budget does not cut pages short. A budget smaller than a
+    /// page gives a group to every page; it must not give a page to every row, which is what a
+    /// writer that ended the open page at the budget did with the one-byte budget the query
+    /// tests use to get a group per block.</para>
+    /// </summary>
+    [Fact]
+    public void AGroupRunsLessThanAPagePastItsBudgetAndABudgetCutsNoPageShort()
+    {
+        int pageRows  = Ameto.Storage.Columnar.PageBuilder.DefaultMaxRows;
+        int pageBytes = Ameto.Storage.Columnar.PageBuilder.DefaultMaxBytes;
+
+        // What the writer reckons a row costs: the fixed columns and the content.
+        static long Cost(Row r) => SegmentWriter.FixedRowCostBytes
+                                 + System.Text.Encoding.UTF8.GetByteCount(r.Template)
+                                 + System.Text.Encoding.UTF8.GetByteCount(r.Service)
+                                 + r.Props.Length;
+
+        foreach (long budget in new[] { GroupBudget, 1L })
+        {
+            var (path, expected, sealedGroups) = BuildSegment(budget, $"production-pages-{budget}.seg", pageRows, pageBytes);
+            using var reader = SegmentReader.Open(path);
+            var groups = reader.Groups;
+            Assert.Equal(sealedGroups, groups.Length);
+
+            long dearest = expected.Max(Cost);
+            long whole   = expected.Sum(Cost);
+            Assert.True(whole > 2L * pageBytes, $"the fixture is {whole} B of rows, not two pages of {pageBytes} B");
+
+            int blocks = 0;
+            for (int gi = 0; gi < groups.Length; gi++)
+            {
+                var grp = groups[gi];
+                long staged = 0;
+                for (uint o = grp.FirstOrdinal; o < grp.FirstOrdinal + grp.EventCount; o++) staged += Cost(expected[(int)o]);
+
+                Assert.True(staged < budget + pageBytes + dearest,
+                    $"group {gi} holds {staged} B of rows against a budget of {budget} B and a page of {pageBytes} B");
+                blocks += grp.BlockCount;
+            }
+
+            // No page was cut short for the budget: every page but the file's last is as full as
+            // the page size lets it be, whatever the budget.
+            Assert.Equal(reader.BlockCount, blocks);
+            for (int b = 0; b < reader.BlockCount - 1; b++)
+            {
+                uint first = reader.FirstOrdinalOfBlock(b), next = reader.FirstOrdinalOfBlock(b + 1);
+                long staged = 0;
+                for (uint o = first; o < next; o++) staged += Cost(expected[(int)o]);
+                Assert.True(next - first == pageRows || staged + dearest > pageBytes,
+                    $"page {b} ends at {next - first} rows and {staged} B with budget {budget}: neither its {pageRows} rows nor its {pageBytes} B");
+            }
+
+            // And the file is whole.
+            var read = ReadAll(path);
+            Assert.Equal(expected.Count, read.Count);
+            for (int i = 0; i < expected.Count; i++)
+            {
+                Assert.Equal(expected[i].Id, read[i].Id.RawValue);
+                Assert.True(expected[i].Props.AsSpan().SequenceEqual(read[i].RawProperties.Span), $"properties differ at row {i}");
+            }
+        }
+    }
+
+    /// <summary>
     /// A group's MinTs/MaxTs must BOUND its rows exactly — the prefilter drops a group's
     /// index sections on those two numbers alone, so a bound that is too tight loses rows.
     /// </summary>
@@ -161,138 +230,13 @@ public sealed class SegmentIndexGroupTests : IDisposable
         }
     }
 
-    /// <summary>Candidate ordinals are FILE-global, so they must resolve across group edges.</summary>
-    [Fact]
-    public void CandidateOrdinalsResolveAcrossGroupBoundaries()
-    {
-        var (path, expected, _) = BuildSegment(GroupBudget);
-        using var reader = SegmentReader.Open(path);
-
-        // One ordinal on each side of every group boundary, plus the file's first and last.
-        var wanted = new List<uint> { 0, (uint)(expected.Count - 1) };
-        var groups = reader.Groups;
-        for (int g = 1; g < groups.Length; g++)
-        {
-            wanted.Add(groups[g].FirstOrdinal - 1);
-            wanted.Add(groups[g].FirstOrdinal);
-        }
-        var cands = wanted.Distinct().OrderBy(x => x).ToArray();
-
-        var got = Drain(reader.ReadEventsAsync(cands, null, null, false, default));
-        Assert.Equal(cands.Length, got.Count);
-        for (int i = 0; i < cands.Length; i++)
-            Assert.Equal(expected[(int)cands[i]].Id, got[i].Id.RawValue);
-    }
-
-    /// <summary>
-    /// The caller makes no ordering promise about candidates. QueryExecutor's trigram
-    /// narrowing hands back a <c>HashSet&lt;uint&gt;</c>'s enumeration order, which is
-    /// unspecified by contract, and the reader's block window (LowerBound) and row walk
-    /// (a single cursor advancing alongside ascending ordinals) both need ascending input —
-    /// so ReadEventsAsync sorts a clone of what it is given.
-    ///
-    /// <para>Every other candidate test in the suite passes an already-sorted array, so
-    /// deleting that sort broke nothing anyone would notice until a query quietly returned
-    /// fewer rows than the index proved it should. This feeds shuffles instead, and checks
-    /// the caller's own array is left alone — the clone is why the sort is safe to do.</para>
-    /// </summary>
-    [Fact]
-    public void UnsortedCandidatesReturnTheSameRowsAndTheCallersArrayIsNotReordered()
-    {
-        var (path, expected, groupCount) = BuildSegment(GroupBudget);
-        Assert.True(groupCount > 3, $"test is meaningless with {groupCount} group(s)");
-        using var reader = SegmentReader.Open(path);
-
-        // Spread across group and block edges so a mis-stepped cursor loses rows rather
-        // than happening to land right.
-        var wanted = new List<uint> { 0, 1, (uint)(expected.Count - 1) };
-        var groups = reader.Groups;
-        for (int g = 1; g < groups.Length; g++)
-        {
-            wanted.Add(groups[g].FirstOrdinal - 1);
-            wanted.Add(groups[g].FirstOrdinal);
-            wanted.Add(groups[g].FirstOrdinal + 7);
-        }
-        var sorted = wanted.Distinct().Where(o => o < expected.Count).OrderBy(x => x).ToArray();
-
-        var baseline = Drain(reader.ReadEventsAsync(sorted, null, null, false, default));
-        Assert.Equal(sorted.Length, baseline.Count);
-
-        var rng = new Random(20260808);
-        for (int trial = 0; trial < 16; trial++)
-        {
-            var shuffled = (uint[])sorted.Clone();
-            for (int i = shuffled.Length - 1; i > 0; i--)
-            {
-                int j = rng.Next(i + 1);
-                (shuffled[i], shuffled[j]) = (shuffled[j], shuffled[i]);
-            }
-            var snapshot = (uint[])shuffled.Clone();
-
-            var got = Drain(reader.ReadEventsAsync(shuffled, null, null, false, default));
-
-            Assert.Equal(baseline.Count, got.Count);
-            for (int i = 0; i < baseline.Count; i++)
-                Assert.Equal(baseline[i].Id.RawValue, got[i].Id.RawValue);
-            Assert.Equal(snapshot, shuffled);   // the reader sorted a clone, not the caller's array
-        }
-    }
-
     // ── Backward compatibility ────────────────────────────────────────────────
 
-    /// <summary>
-    /// v4-v6 files must keep working — the user allowed deleting old segments, but silently
-    /// making an upgrade unreadable is a different thing from choosing to wipe.
-    ///
-    /// <para>The v6 file is derived from a single-group v7 one: stamp version 6 into the
-    /// header and put the group's three section offsets back in the footer slots v7 reuses.
-    /// Every offset in the format is explicit, so the orphaned group directory sitting
-    /// between the bloom section and the block index is simply never addressed — the result
-    /// is byte-for-byte what a v6 writer produced apart from those unreferenced bytes.</para>
-    /// </summary>
-    [Fact]
-    public void AV6SegmentIsStillReadableAsOneImplicitGroup()
-    {
-        var (v7Path, expected, groupCount) = BuildSegment(long.MaxValue, "as-v6.seg");
-        Assert.Equal(1, groupCount);
-
-        long invOff, triOff, bloomOff;
-        using (var reader = SegmentReader.Open(v7Path))
-        {
-            var g = reader.Groups[0];
-            invOff = g.InvertedOffset; triOff = g.TrigramOffset; bloomOff = g.BloomOffset;
-        }
-
-        string v6Path = Path.Combine(_dir, "0-9-0-0.seg");
-        File.Copy(v7Path, v6Path);
-        using (var fs = new FileStream(v6Path, FileMode.Open, FileAccess.ReadWrite))
-        {
-            Span<byte> ver = stackalloc byte[2];
-            BinaryPrimitives.WriteUInt16LittleEndian(ver, 6);
-            fs.Seek(4, SeekOrigin.Begin);
-            fs.Write(ver);
-
-            Span<byte> slots = stackalloc byte[24];
-            BinaryPrimitives.WriteInt64LittleEndian(slots,            invOff);
-            BinaryPrimitives.WriteInt64LittleEndian(slots.Slice(8),   triOff);
-            BinaryPrimitives.WriteInt64LittleEndian(slots.Slice(16),  bloomOff);
-            fs.Seek(-44, SeekOrigin.End);
-            fs.Write(slots);
-        }
-
-        using var v6 = SegmentReader.Open(v6Path);
-        Assert.Equal(1, v6.Groups.Length);
-        Assert.Equal(0u, v6.Groups[0].FirstOrdinal);
-        Assert.Equal((uint)expected.Count, v6.Groups[0].EventCount);
-        Assert.Equal(invOff, v6.Groups[0].InvertedOffset);
-        Assert.Equal(v6.Info.MinTimestampTicks, v6.Groups[0].MinTs);
-
-        var read = ReadAll(v6Path);
-        Assert.Equal(expected.Count, read.Count);
-        Assert.Equal(expected[0].Id,   read[0].Id.RawValue);
-        Assert.Equal(expected[^1].Id,  read[^1].Id.RawValue);
-        Assert.NotEmpty(v6.ReadInvertedIndexBytes());
-    }
+    // What a v4-v6 file — and now a v7 one — looks like to this reader, one group over the
+    // whole file with its sections where the footer or the directory says, is asserted in
+    // LegacySegmentFormatTests on files written in those formats. The test that stood here made
+    // its v6 file by stamping the version over a file of the current writer, which only worked
+    // while the blocks of the two were the same bytes.
 
     // ── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -304,7 +248,9 @@ public sealed class SegmentIndexGroupTests : IDisposable
     /// ownership); the real index build over groups is covered in Ameto.Perf, which can
     /// reference the indexing layer.
     /// </summary>
-    private (string Path, List<Row> Rows, int Groups) BuildSegment(long groupBudget, string name = "0-1-0-0.seg")
+    private (string Path, List<Row> Rows, int Groups) BuildSegment(
+        long groupBudget, string name = "0-1-0-0.seg", int? pageRows = null, int? pageBytes = null,
+        SegmentIndexSinkFactory? sink = null)
     {
         var pool = new StringInternPool();
         using var hot = new HotTierSegment(Events + 1, (long)Events * 640 + (8L << 20));
@@ -342,62 +288,130 @@ public sealed class SegmentIndexGroupTests : IDisposable
 
         string path = Path.Combine(_dir, name);
         int groups  = 0;
-        using (var sw = new SegmentWriter(path, groupBudget))
+        using (var sw = new SegmentWriter(path, groupBudget)
+               {
+                   PageRows     = pageRows  ?? SegmentWriter.DefaultPageRows,
+                   PageBytesCut = pageBytes ?? SegmentWriter.DefaultPageBytesCut,
+               })
         {
-            sw.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot), (_, _) => new StubSink(() => ++groups));
+            sw.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot), sink ?? (() => new StubSink(() => ++groups)));
             sw.Finalise(new NodeId(0), new SegmentId(1UL));
         }
         return (path, rows, groups);
     }
 
+    // ── A section read where it lies ──────────────────────────────────────────────────
+
     /// <summary>
-    /// A group's bloom filter is allocated from a forecast made at its FIRST EVENT and can never
-    /// be resized, so the forecast has to survive an unrepresentative first row. Sizing it from
-    /// that row's own cost let one fat event shrink the whole file's filter by the ratio of its
-    /// size to the rest — measured elsewhere at 36× on a 20,000-event segment, which saturates
-    /// the filter and leaves the prefilter rejecting nothing.
+    /// A section read in the mapped file is the section a rent copies out of it, byte for byte,
+    /// and each group's own: the stub's sections differ from group to group.
     /// </summary>
     [Fact]
-    public void AFatFirstRowDoesNotShrinkTheGroupsEventForecast()
+    public void ASectionReadWhereItLiesIsTheSectionARentCopies()
     {
-        var pool = new StringInternPool();
-        using var hot = new HotTierSegment(Events + 2, (long)Events * 640 + (16L << 20));
-        int    tmplIdx = pool.Intern("group event {n}");
-        string tmpl    = pool.Get(tmplIdx);
+        var (path, _, _) = BuildSegment(GroupBudget);
+        using var reader = SegmentReader.Open(path);
+        Assert.True(reader.Groups.Length > 2, $"{reader.Groups.Length} groups");
 
-        for (int i = 0; i <= Events; i++)
+        var seenBefore = new HashSet<string>();
+        for (int g = 0; g < reader.Groups.Length; g++)
         {
-            var buf = new ArrayBufferWriter<byte>(512);
-            var w   = new MessagePackWriter(buf);
-            w.WriteMapHeader(2);
-            w.Write("n");   w.Write((long)i);
-            w.Write("pad"); w.Write(new string('x', i == 0 ? 120 * 1024 : 300));   // one fat row, first
-            w.Flush();
-            Assert.True(hot.TryWrite(new LogEventHeader
+            byte[]? seen = null;
+            int length = reader.ReadIndexSection(g, ref seen, static (ReadOnlySpan<byte> section, ref byte[]? copy) =>
             {
-                Id                       = new EventId(0u, (uint)i).RawValue,
-                TimestampUtcTicks        = TickAt(i),
-                Level                    = LogLevel.Information,
-                MessageTemplatePoolIndex = tmplIdx,
-            }, buf.WrittenSpan, tmpl));
-        }
-        hot.Freeze();
+                copy = section.ToArray();
+                return section.Length;
+            });
 
-        var estimates = new List<int>();
-        using (var sw = new SegmentWriter(Path.Combine(_dir, "fat-first.seg"),
-                                          SegmentWriter.DefaultGroupPayloadBudgetBytes))
+            using var rented = reader.RentInvertedIndexBytes(g);
+            Assert.True(length > 0);
+            Assert.Equal(rented.Span.Length, length);
+            Assert.Equal(rented.Span.ToArray(), seen);
+            Assert.Equal(reader.IndexSectionLead(g), BinaryPrimitives.ReadUInt32LittleEndian(seen));
+            Assert.True(seenBefore.Add(Convert.ToHexString(seen!)), $"group {g} was handed another group's section");
+        }
+    }
+
+    /// <summary>A group with no first section hands over no bytes, once, and its lead reads as none.</summary>
+    [Fact]
+    public void AGroupWithoutAFirstSectionHandsOverNoBytes()
+    {
+        var (path, _, _) = BuildSegment(GroupBudget, sink: static () => new LastSectionOnlySink());
+        using var reader = SegmentReader.Open(path);
+        Assert.True(reader.Groups.Length > 2, $"{reader.Groups.Length} groups");
+
+        for (int g = 0; g < reader.Groups.Length; g++)
         {
-            sw.WriteEvents(hot, pool, SegmentWriter.ComputeSortOrder(hot),
-                           (n, _) => { estimates.Add(n); return new StubSink(() => 1); });
-            sw.Finalise(new NodeId(0), new SegmentId(1UL));
+            Assert.Equal(0L, reader.Groups[g].InvertedOffset);
+            Assert.True(reader.Groups[g].BloomOffset > 0);
+
+            int calls  = 0;
+            int length = reader.ReadIndexSection(g, ref calls, static (ReadOnlySpan<byte> section, ref int n) =>
+            {
+                n++;
+                return section.Length;
+            });
+            Assert.Equal(0, length);
+            Assert.Equal(1, calls);
+            Assert.Equal(0u, reader.IndexSectionLead(g));
+        }
+    }
+
+    /// <summary>
+    /// A section whose length says it runs past the end of the file hands over no bytes: the
+    /// span it would be is not one the mapping has.
+    /// </summary>
+    [Theory]
+    [InlineData(0x7FFFFFF0u)]
+    [InlineData(0xFFFFFFFFu)]
+    [InlineData(0x80000000u)]
+    public void ASectionThatSaysItRunsPastTheFileHandsOverNoBytes(uint length)
+    {
+        var (path, _, _) = BuildSegment(GroupBudget);
+        long at;
+        int  last;
+        using (var reader = SegmentReader.Open(path))
+        {
+            last = reader.Groups.Length - 1;
+            at   = reader.Groups[last].InvertedOffset;
+            Assert.True(at > 0);
         }
 
-        // One group at the production budget, forecast at the source's own remaining count
-        // (which excludes the event already in the writer's hand, hence Events and not Events+1)
-        // rather than at what one 120 KB row suggests the budget affords — that would be 546.
-        Assert.Single(estimates);
-        Assert.True(estimates[0] >= Events,
-            $"forecast {estimates[0]} for a {Events + 1}-event group — the fat first row shrank it");
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+        {
+            Span<byte> said = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(said, length);
+            file.Position = at;
+            file.Write(said);
+        }
+
+        using var damaged = SegmentReader.Open(path);
+        int calls = 0;
+        int handed = damaged.ReadIndexSection(last, ref calls, static (ReadOnlySpan<byte> section, ref int n) =>
+        {
+            n++;
+            return section.Length;
+        });
+        Assert.Equal(0, handed);
+        Assert.Equal(1, calls);
+
+        // The group before it is read as it was.
+        Assert.True(damaged.ReadIndexSection(last - 1, ref calls, static (ReadOnlySpan<byte> section, ref int n) => section.Length) > 0);
+    }
+
+    /// <summary>A sink that writes the last of the three sections and neither of the first two.</summary>
+    private sealed class LastSectionOnlySink : ISegmentIndexSink
+    {
+        public void Add(uint fileOrdinal, in SegmentEventRef ev) { }
+
+        public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset)
+        {
+            invertedOffset = 0;
+            trigramOffset  = 0;
+            bloomOffset    = ISegmentIndexSink.WriteFramed(destination, "the last one"u8.ToArray());
+        }
+
+        public void Dispose() { }
     }
 
     /// <summary>
@@ -416,12 +430,6 @@ public sealed class SegmentIndexGroupTests : IDisposable
             _count++;
         }
 
-        /// <summary>No bloom here, so nothing is measured and nothing is bounded — the writer
-        /// falls back to its assumption and seals on payload alone, which is what makes the
-        /// forecast and geometry tests below read the same as before.</summary>
-        public long BloomTermsAdded   => 0;
-        public long BloomTermCapacity => 0;
-
         public void WriteSections(Stream destination, out long invertedOffset, out long trigramOffset, out long bloomOffset)
         {
             int seq = onSeal();
@@ -438,7 +446,7 @@ public sealed class SegmentIndexGroupTests : IDisposable
     private static List<LogEvent> Read(string path, DateTimeOffset? from, DateTimeOffset? to)
     {
         using var reader = SegmentReader.Open(path);
-        return Drain(reader.ReadEventsAsync(null, from, to, false, default));
+        return Drain(reader.ReadEventsAsync(from, to, false, default));
     }
 
     private static List<LogEvent> Drain(IAsyncEnumerable<LogEvent> src)

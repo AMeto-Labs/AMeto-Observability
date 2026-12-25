@@ -4,13 +4,12 @@ namespace Ameto.Core;
 /// A component holding memory that can be given back on demand, and that the
 /// <c>RamPressureService</c> can therefore ask to let go under pressure.
 ///
-/// <para>It exists for one shape the pressure path could not reach: memory held OUTSIDE the
-/// managed heap by a component the pressure path cannot reference. The segment-index cache is
-/// exactly that — it lives in <c>Ameto.Indexing</c>, which references <c>Ameto.Storage</c>, so
-/// <c>RamPressureService</c> (Storage) cannot call it directly; and its bloom bits are
-/// <c>NativeMemory</c>, so no collection the pressure path forces can reclaim them however hard
-/// it tries. Both halves are fixed by inverting the dependency through this interface, which
-/// lives in Core where both sides can see it.</para>
+/// <para>It exists for a shape the pressure path could not reach: memory held by a component
+/// the pressure path cannot reference. The metric engine's hot tier is that today — it lives in
+/// <c>Ameto.Metrics</c>, which <c>RamPressureService</c> (Storage) cannot call directly. The
+/// dependency is inverted through this interface, which lives in Core where both sides can see
+/// it. (It was made for the log engine's cache of decoded indexes, whose bloom bits were
+/// <c>NativeMemory</c> that no collection reclaims; that cache went with its index.)</para>
 /// </summary>
 public interface IMemoryShedder
 {

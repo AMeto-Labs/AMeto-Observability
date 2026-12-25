@@ -1,0 +1,83 @@
+# HAS THIS JOB ALREADY PASSED ON THESE FILES?
+#
+# The first step of a test job in tests.yml, after the checkout; that file says why. The answer is
+# `passed`, and the job's own steps carry `if: steps.seen.outputs.passed != 'true'`.
+#
+# "THESE FILES" IS THE GIT TREE OF THE CHECKED-OUT COMMIT: one hash over every file of the
+# repository, the tests and the workflow among them. For a pull request the checked-out commit is
+# its merge with the base, so the tree is what the tests run on and not what the branch holds. Two
+# commits with one tree are the same files whatever their history.
+#
+# THE RECORD is an artifact named passed-<job>-<tree>, left by remember-passed in a run whose job
+# passed. Artifacts are listed by name over the whole repository, whichever branch or pull request
+# their run belonged to, which a cache is not: a cache written by a pull request's run is out of
+# reach of main and of other pull requests.
+#
+# A RECORD IS BELIEVED ONLY FROM A RUN OF THIS REPOSITORY'S OWN BRANCHES. A pull request from a
+# fork runs the fork's copy of the workflow, which may upload an artifact of any name; its run's
+# head repository is the fork, and such a record is passed over.
+#
+# ONLY A RUN'S FIRST ATTEMPT ASKS. A re-run is a person asking for the tests, so it gets them.
+#
+# WHEN THE QUESTION CANNOT BE ASKED — the listing fails, the rate limit is spent — the answer is
+# "not passed" and the tests run. Nothing here can turn a job green that would not have been.
+name: Already passed on these files
+description: Says whether a run of this repository has already passed the named job on the same files.
+
+inputs:
+  name:
+    description: The job, and for a matrix job its part too — backend-storage, backend-linux, client.
+    required: true
+
+outputs:
+  passed:
+    description: "'true' when the job has passed on these files and is not to be run again."
+    value: ${{ steps.look.outputs.passed }}
+  mark:
+    description: The name remember-passed records a pass under.
+    value: ${{ steps.look.outputs.mark }}
+
+runs:
+  using: composite
+  steps:
+    - id: look
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NAME: ${{ inputs.name }}
+        REPO_ID: ${{ github.repository_id }}
+      run: |
+        set -uo pipefail
+        if ! tree=$(git rev-parse 'HEAD^{tree}'); then
+          echo "::error::the tree of the checked-out commit could not be read"
+          exit 1
+        fi
+        mark="passed-${NAME}-${tree}"
+        echo "mark=${mark}" >> "$GITHUB_OUTPUT"
+        echo "these files: tree ${tree}; a pass is recorded as the artifact ${mark}"
+
+        if [ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]; then
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "attempt ${GITHUB_RUN_ATTEMPT} of this run: a re-run runs its tests, whatever has passed before"
+          exit 0
+        fi
+
+        run=""
+        why="no run of this repository has a record of ${NAME} passing on these files"
+        if [[ ! "${REPO_ID}" =~ ^[0-9]+$ ]]; then
+          why="this repository's id was not given, so the tests run"
+        else
+          newest="[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == ${REPO_ID})] | sort_by(.created_at) | last | .workflow_run.id // empty"
+          if ! run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${mark}&per_page=100" --jq "${newest}" 2>&1); then
+            why="the records could not be listed, so the tests run: ${run:0:300}"
+            run=""
+          fi
+        fi
+
+        if [[ "${run}" =~ ^[0-9]+$ ]]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "::notice title=${NAME} has already passed on these files::Not run again: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run} passed it on the same files (tree ${tree}). Re-run this job to have it run its tests."
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+          echo "${why}"
+        fi

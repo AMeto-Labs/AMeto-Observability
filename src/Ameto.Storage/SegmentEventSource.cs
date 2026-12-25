@@ -101,14 +101,6 @@ public interface ISegmentEventSource
     /// its <see cref="SegmentEventRef.Properties"/> may point into a buffer this source reuses.
     /// </summary>
     bool TryReadNext(out SegmentEventRef ev);
-
-    /// <summary>
-    /// Upper bound on the events still to come. A SIZING HINT only — never a contract, and a
-    /// source that cannot know may return <see cref="long.MaxValue"/>. Used to size the bloom
-    /// filter of the next index group, where over-estimating costs bits and under-estimating
-    /// costs selectivity.
-    /// </summary>
-    long RemainingEventHint { get; }
 }
 
 /// <summary>
@@ -121,43 +113,33 @@ public interface ISegmentEventSource
 /// while it is in the writer's hand anyway, means neither side has to retain the group: peak
 /// build state is the accumulators alone.</para>
 ///
-/// <para>Posting offsets MUST be the FILE ordinals handed to <see cref="Add"/>, not group-local
-/// ones — see the ordinal contract on <see cref="SegmentWriter"/>.</para>
+/// <para>The ordinal handed to <see cref="Add"/> is the event's place in the FILE, not in the
+/// group — see the ordinal contract on <see cref="SegmentWriter"/>.</para>
 /// </summary>
 public interface ISegmentIndexSink : IDisposable
 {
     void Add(uint fileOrdinal, in SegmentEventRef ev);
 
     /// <summary>
-    /// Bloom TERMS this sink has added so far — the quantity the bloom section is actually
-    /// sized in, as opposed to the events the writer forecasts.
+    /// The events added since the last call are one block of the file — one page — and the next
+    /// one starts another. Called by the writer after it emits each block of the group, the last
+    /// included, before <see cref="WriteSections"/>.
     ///
-    /// <para>The writer reads it when it seals a group and sizes the next group's filter from
-    /// it (see <c>SegmentWriter.EnsureSink</c>). A sink that cannot count may return 0, which
-    /// the writer reads as "nothing measured" and falls back to its assumption — so the
-    /// property is a measurement, never a contract. Must remain readable after
-    /// <see cref="IDisposable.Dispose"/>: the writer seals before it asks.</para>
+    /// <para>For an index that describes PAGES rather than rows: the page is the writer's to cut,
+    /// by rows and by bytes, and an index that guessed where it cut would describe pages the file
+    /// does not have. A sink that keeps nothing by page has no use for it, hence the default.</para>
     /// </summary>
-    long BloomTermsAdded { get; }
+    void EndPage() { }
 
     /// <summary>
-    /// Bloom terms this sink's filter can hold at its design bits-per-term — what the forecast
-    /// BOUGHT, after the sink applied its own bounds to what the writer asked for.
-    ///
-    /// <para>The writer compares it against <see cref="BloomTermsAdded"/> at every block boundary
-    /// and seals the group before it is exceeded, which is what turns a wrong forecast into a
-    /// SMALLER GROUP rather than a saturated filter. That distinction is the whole value of the
-    /// property: a filter cannot be resized once allocated, so without it the only response to a
-    /// group denser than the one it was forecast from is to keep adding terms to bits that are
-    /// already spent, and the query's phase-1 gate stops rejecting.</para>
-    ///
-    /// <para>It is the sink's number, not the writer's product of two forecasts, precisely
-    /// because the sink is where the forecast is bounded — <c>SegmentBloomFilter</c> caps one
-    /// filter's bytes absolutely, and a writer recomputing the request would enforce a budget the
-    /// filter was never given. 0 means "no filter, or one that cannot say", and the writer then
-    /// seals on payload alone, exactly as it did before this existed.</para>
+    /// The bytes of index this sink holds for the open group that grow with the group's PAGES,
+    /// as of the last <see cref="EndPage"/> or page taken ready. The writer seals a group whose
+    /// sink holds as much as a group's index may (<c>SegmentWriter.GroupIndexBudgetBytes</c>),
+    /// whatever payload the group has: what a build holds for its index is then bounded by
+    /// what is written, not by what the rows are like. A sink that keeps nothing by the page
+    /// says none, hence the default.
     /// </summary>
-    long BloomTermCapacity { get; }
+    long HeldBytes => 0;
 
     /// <summary>
     /// Writes the group's three sections to <paramref name="destination"/> at its current
@@ -203,18 +185,40 @@ public interface ISegmentIndexSink : IDisposable
 }
 
 /// <summary>
-/// Creates the sink for one index group. Both arguments are the writer's forecast for the group
-/// (see <see cref="SegmentWriter"/>) — the bloom filter is sized up front and cannot be resized,
-/// so they are hints the sink should respect but must not trust.
+/// An index sink that can take A PAGE AS ANOTHER FILE HOLDS IT: what that file's index says of
+/// the page, in place of the page's rows.
+///
+/// <para>A merge whose sources do not run into each other in time moves whole pages from a
+/// source to its output as they are stored (<see cref="SegmentWriter"/>). The rows of such a
+/// page are never built, so the sink cannot be given them. What it can be given is the index
+/// section of the group the page came from, which says of that very page everything the sink
+/// would work out again. A sink that is not one of these is always given rows, and a merge
+/// into it moves no page.</para>
 /// </summary>
-/// <param name="estimatedEventCount">Events the group is expected to hold.</param>
-/// <param name="estimatedTermsPerEvent">
-/// Bloom terms each of those events is expected to contribute. Measured from the groups already
-/// sealed in this file (<see cref="ISegmentIndexSink.BloomTermsAdded"/>) wherever there are any.
-/// ZERO means nothing has been measured — the first group of a file, or a sink that does not
-/// count — and the sink must fall back to its own assumption rather than read it as "no terms".
-/// </param>
-public delegate ISegmentIndexSink SegmentIndexSinkFactory(int estimatedEventCount, int estimatedTermsPerEvent);
+public interface IReadyPageSink
+{
+    /// <summary>
+    /// Whether this sink can take pages described by <paramref name="section"/>: the first index
+    /// section of a source group of <paramref name="pages"/> pages, as it lies in its file. False
+    /// for a section of another kind or version, for one made otherwise than this sink makes its
+    /// own, and for one whose bytes do not match their checksum. Every byte of the section is
+    /// read to say so, which is why it is asked once a group and not once a page.
+    /// </summary>
+    bool Accepts(ReadOnlySpan<byte> section, int pages);
+
+    /// <summary>
+    /// Takes page <paramref name="page"/> of a section <see cref="Accepts"/> said yes to as the
+    /// next page of this sink's group. No row may be waiting for its
+    /// <see cref="ISegmentIndexSink.EndPage"/>: a page is taken between two, never inside one.
+    /// </summary>
+    void AddPage(ReadOnlySpan<byte> section, int pages, int page);
+}
+
+/// <summary>
+/// Creates the sink for one index group: a fresh one for each, so that what a sink holds while
+/// it is fed goes at the group's boundary (see <see cref="SegmentWriter"/>).
+/// </summary>
+public delegate ISegmentIndexSink SegmentIndexSinkFactory();
 
 /// <summary>
 /// The flush path's <see cref="ISegmentEventSource"/>: a frozen hot tier walked in the order
@@ -243,8 +247,6 @@ public sealed class HotTierEventSource : ISegmentEventSource
         _pos   = firstOrdinal;
         _end   = Math.Min(firstOrdinal + eventCount, order?.Length ?? hot.Count);
     }
-
-    public long RemainingEventHint => Math.Max(0, _end - _pos);
 
     /// <summary>Carried across events so the pool is asked only when the answer changes.</summary>
     private InternMemo _memo;

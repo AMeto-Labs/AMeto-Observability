@@ -17,13 +17,17 @@ import { EventDto, AggregationDto } from '../../core/models/event.model';
 import { ViewportService } from '../../core/services/viewport.service';
 import { EventsToolbarComponent } from './components/events-toolbar/events-toolbar';
 import { EventsFilterBarComponent } from './components/events-filter-bar/events-filter-bar';
+import { EventsVolumeStripComponent } from './components/events-volume-strip/events-volume-strip';
+import { EventsAroundBannerComponent } from './components/events-around-banner/events-around-banner';
 import { EventsFilterSheetComponent } from './components/events-filter-sheet/events-filter-sheet';
 import { EventListRowComponent } from './components/event-list-row/event-list-row';
 import { EventDetailComponent } from './components/event-detail/event-detail';
 import { MessageActionSheetComponent } from './components/message-action-sheet/message-action-sheet';
 import { AggregationTableComponent, aggRowSummary } from './components/aggregation-table/aggregation-table';
+import { EventsGroupsComponent } from './components/events-groups/events-groups';
 import { SignalsPanelComponent } from './signals-panel/signals-panel';
-import { EventsStore } from './store/events.store';
+import { AROUND_PAGE, EventsStore } from './store/events.store';
+import { fmtFull, fmtShort } from './store/events-volume.util';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 
 /** The SERVICE cell around its name: the 12px icon, the 5px gap and the 10px right padding. */
@@ -129,9 +133,10 @@ export function withDaySeparators(rows: readonly EventDto[], today: string): Lis
   selector: 'app-events',
   imports: [
     LucideAngularModule, EmptyStateComponent, BottomSheetComponent,
-    EventsToolbarComponent, EventsFilterBarComponent, EventsFilterSheetComponent,
+    EventsToolbarComponent, EventsFilterBarComponent, EventsFilterSheetComponent, EventsVolumeStripComponent,
+    EventsAroundBannerComponent,
     EventListRowComponent, EventDetailComponent, MessageActionSheetComponent, SignalsPanelComponent,
-    AggregationTableComponent,
+    AggregationTableComponent, EventsGroupsComponent,
   ],
   templateUrl: './events.html',
   // Two stylesheets: the component-style budget (angular.json) is checked per stylesheet, and
@@ -213,6 +218,14 @@ export class EventsComponent implements OnInit {
    * so it is read here and pushed down rather than duplicated.
    */
   private readonly atHead = signal(true);
+  /** The last load of newer rows the list was re-placed for (store.prependAnchor's number). */
+  private prependSeen = 0;
+  /** The last look-around the list was centred for, and the last return it was put back for. */
+  private centredSeen = 0;
+  private returnSeen = 0;
+  /** The row at the top of the list when a look-around began — where "Back to results" returns to. */
+  private aroundTop: string | undefined;
+  readonly aroundPage = AROUND_PAGE;
 
   /**
    * Both other live surfaces on this client gate on document.hidden. This tail was the one that
@@ -442,6 +455,49 @@ export class EventsComponent implements OnInit {
         if (index >= 0) v.scrollToIndex(index, { align: 'start', behavior: 'auto' });
       });
     });
+    // Newer rows were put above the list's first one (store.loadNewer). Scrolled away from the
+    // head, the virtualizer's own anchor keeps the reader's row where it was. AT the head there
+    // is no such anchor — offset 0 stays offset 0 — and the reader would be thrown fifty rows
+    // up, to the far end of what they asked for; the row that was first is brought to the
+    // middle instead, the new rows directly above it. After render: the rows have to be the
+    // virtualizer's before an index into them means anything.
+    afterRenderEffect(() => {
+      const anchor = this.store.prependAnchor();
+      if (!anchor || anchor.seq === this.prependSeen) return;
+      this.prependSeen = anchor.seq;
+      if (!untracked(() => this.atHead())) return;
+      const index = untracked(() => this.listItems()).findIndex(item => item.id === anchor.id);
+      if (index <= 0) return;
+      this.atHead.set(false);
+      this.virtualizer.scrollToIndex(index, { align: 'center', behavior: 'auto' });
+    });
+    // A look-around has read its event's neighbours: the event is brought to the middle of the
+    // list, the rows after it above and the rows before it below.
+    afterRenderEffect(() => {
+      const centre = this.store.centerOn();
+      if (!centre || centre.seq === this.centredSeen) return;
+      this.centredSeen = centre.seq;
+      const index = untracked(() => this.listItems()).findIndex(item => item.id === centre.id);
+      if (index < 0) return;
+      this.atHead.set(index === 0);
+      this.virtualizer.scrollToIndex(index, { align: 'center', behavior: 'auto' });
+    });
+    // "Back to results" put the list back: the reader goes back to the row they left it at.
+    afterRenderEffect(() => {
+      const returned = this.store.aroundReturn();
+      if (returned === this.returnSeen) return;
+      this.returnSeen = returned;
+      const top = this.aroundTop;
+      this.aroundTop = undefined;
+      const index = top === undefined ? -1 : untracked(() => this.listItems()).findIndex(item => item.id === top);
+      if (index <= 0) {
+        this.atHead.set(true);
+        this.virtualizer.scrollToOffset(0, { behavior: 'auto' });
+        return;
+      }
+      this.atHead.set(false);
+      this.virtualizer.scrollToIndex(index, { align: 'start', behavior: 'auto' });
+    });
     // The row the phone's layer showed last stays marked; a new search starts the list over.
     effect(() => {
       const id = this.store.selectedId();
@@ -538,13 +594,35 @@ export class EventsComponent implements OnInit {
     if (this.viewport.tablet() && this.store.signalsPanelOpen() && !this.store.selectedEvent()) {
       e.preventDefault();
       this.store.toggleSignalsPanel();
+      return;
+    }
+    // "Back to results" — once the drawer, which owns the key while it is open, has closed.
+    if (this.store.around() && !this.store.selectedEvent()) {
+      e.preventDefault();
+      this.backToResults();
     }
   }
 
-  fmtCount(n: number | undefined): string {
-    if (!n) return '0';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
+  /**
+   * "Surrounding events" on an event: the list becomes its neighbours. Where the list was is
+   * kept for the way back. The drawer stays where it is docked beside the list; where it
+   * covers the list — the phone's layer, the tablet's slide-over — it closes, or the rows that
+   * were asked for would be behind it.
+   */
+  lookAround(ev: EventDto): void {
+    if (!this.store.around()) this.aroundTop = this.atHead() ? undefined : this.topRowKey();
+    this.store.lookAround(ev);
+    if (this.viewport.phone() || this.viewport.tablet()) this.store.selectEvent(null);
   }
+
+  backToResults(): void {
+    this.store.leaveAround();
+  }
+
+  /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
+  readonly fmtCount = fmtShort;
+  /** The footer's "of N": in full, as the chart's caption writes it. */
+  readonly fmtFull = fmtFull;
 
   /** A list item as an event, or null for a day separator — the template's discriminator. */
   asEvent(item: ListItem | undefined): EventDto | null {

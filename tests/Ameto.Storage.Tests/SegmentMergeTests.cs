@@ -607,11 +607,12 @@ public sealed class SegmentMergeTests : IAsyncLifetime
         Assert.Equal(3, sources.Count);
 
         // The cursor's own table, so what the merge put in it can be read back out.
-        var dedup = new Dictionary<string, string>(Utf8StringComparer.Instance);
+        var strings = new Utf8StringTable();
+        var dedup   = strings.Entries;
         int rows = 0;
         foreach (var path in sources)
         {
-            using var cursor = new SegmentEventCursor(SegmentReader.Open(path), dedup);
+            using var cursor = new SegmentEventCursor(SegmentReader.Open(path), strings);
             while (cursor.MoveNext())
             {
                 var ev = cursor.Current;

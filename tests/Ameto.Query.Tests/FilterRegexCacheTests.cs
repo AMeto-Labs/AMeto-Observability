@@ -220,8 +220,8 @@ public sealed class FilterRegexCacheTests
         try
         {
             FilterRegex.TakeTheSizeAs(false);
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            _ = new QueryExecutor(new NoSegments(), logger);
+            _ = new QueryExecutor(new NoSegments(), logger);
             Assert.Equal(1, logger.Warnings);
         }
         finally { FilterRegex.TakeTheSizeAs(null); }
@@ -249,11 +249,11 @@ public sealed class FilterRegexCacheTests
         long budget = FilterRegex.CacheBudgetBytes;
         try
         {
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance,
+            _ = new QueryExecutor(new NoSegments(), NullLogger<QueryExecutor>.Instance,
                 options: Options.Create(new ServerOptions { Query = new QueryOptions { RegexCacheBytes = 12_345_678 } }));
             Assert.Equal(12_345_678, FilterRegex.CacheBudgetBytes);
 
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance,
+            _ = new QueryExecutor(new NoSegments(), NullLogger<QueryExecutor>.Instance,
                 options: Options.Create(new ServerOptions()));
             Assert.Equal(MemoryBudgets.Current().RegexCacheBytes, FilterRegex.CacheBudgetBytes);
             Assert.InRange(FilterRegex.CacheBudgetBytes, 8L * 1024 * 1024, MemoryBudgets.RegexCacheCapBytes);

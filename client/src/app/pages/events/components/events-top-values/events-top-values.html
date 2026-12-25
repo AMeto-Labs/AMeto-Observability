@@ -1,0 +1,90 @@
+@if (sheet()) {
+  <div class="tvs-head">
+    <h2 class="tvs-title">Top values of {{ target().label }}</h2>
+    <button type="button" class="tvs-close" aria-label="Close" (click)="back.emit()">
+      <lucide-icon name="x" [size]="16" />
+    </button>
+  </div>
+} @else {
+  <div class="tv-head">
+    <button type="button" class="tv-back" (click)="back.emit()">
+      <lucide-icon name="arrow-left" [size]="12" />Overview
+    </button>
+    <h3 class="tv-title" [title]="'Top values of ' + target().label">Top values of {{ target().label }}</h3>
+    <button type="button" class="tv-copy" aria-label="Copy as table" title="Copy as table"
+            [disabled]="!view()?.rows?.length" (click)="copyTable()">
+      <lucide-icon [name]="copied() ? 'check' : 'copy'" [size]="13" />
+    </button>
+  </div>
+}
+
+@switch (state()) {
+  @case ('loading') {
+    <div class="tv-hint tv-scope" role="status">Counting…</div>
+  }
+  @case ('failed') {
+    <div class="tv-failed" role="alert">
+      <span>{{ error() }}</span>
+      <button type="button" class="tv-retry" (click)="retry()">Retry</button>
+    </div>
+  }
+  @default {
+    @if (view(); as v) {
+      <div class="tv-hint tv-scope">{{ scope() }}</div>
+      @if (v.partial) {
+        <div class="tv-partial">
+          <lucide-icon name="triangle-alert" [size]="12" />
+          <span>{{ v.partial }}</span>
+        </div>
+      }
+      @if (v.rows.length) {
+        <div class="tv-rows">
+          @for (row of v.rows; track $index) {
+            @if (sheet()) {
+              <div class="tvs-row" [class.muted]="row.muted">
+                <div class="tvs-line">
+                  <span class="tvs-value">{{ row.text }}</span>
+                  <span class="tvs-count">{{ row.count }}</span>
+                  <span class="tvs-share">{{ row.share }}</span>
+                </div>
+                @if (!row.muted) {
+                  <div class="tvs-bar"><i [style.width.%]="row.bar"></i></div>
+                }
+              </div>
+            } @else {
+              <div class="tv-row" [class.muted]="row.muted">
+                <span class="tv-value" [title]="row.text">{{ row.text }}</span>
+                <span class="tv-bar">@if (!row.muted) {<i [style.width.%]="row.bar"></i>}</span>
+                <span class="tv-count">{{ row.count }}</span>
+                <span class="tv-share">{{ row.share }}</span>
+                <span class="tv-acts">
+                  @if (!row.muted) {
+                    <button type="button" class="tv-eq" aria-label="Only this value" title="Only this value" (click)="only(row)">=</button>
+                    <button type="button" class="tv-eq" aria-label="Exclude this value" title="Exclude this value" (click)="exclude(row)">≠</button>
+                  }
+                </span>
+              </div>
+            }
+          }
+        </div>
+        @if (sheet()) {
+          <div class="tvs-foot">
+            <button type="button" class="tvs-open" (click)="openTable()">
+              <lucide-icon name="table" [size]="14" />Open as table
+            </button>
+          </div>
+        } @else {
+          <div class="tv-foot">
+            <span>{{ footer() }}</span>
+            <button type="button" class="tv-link" (click)="openTable()">
+              <lucide-icon name="table" [size]="11" />Open as table
+            </button>
+            <span class="tv-hint tv-runs">runs <span class="tv-code">{{ hint() }}</span></span>
+          </div>
+        }
+      } @else {
+        <div class="tv-empty">No events match the current filter</div>
+      }
+    }
+  }
+}

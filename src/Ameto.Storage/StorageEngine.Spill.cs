@@ -766,8 +766,10 @@ public sealed partial class StorageEngine
     }
 
     /// <summary>
-    /// This node's segment ids whose file the boot catalog scan set aside as torn (<c>.seg.corrupt</c>).
-    /// Written by the scan, read once it has completed (<see cref="_catalogLoad"/>). Under its own lock.
+    /// This node's segment ids whose file the boot catalog scan REJECTED: set aside as torn
+    /// (<c>.seg.corrupt</c>) or as written in an older format (<c>.seg.old</c>), whether or not the
+    /// rename worked. Written by the scan, read once it has completed (<see cref="_catalogLoad"/>).
+    /// Under its own lock.
     /// </summary>
     private readonly HashSet<ulong> _bootQuarantined = [];
 
@@ -807,9 +809,10 @@ public sealed partial class StorageEngine
     /// <summary>
     /// The levels of a block an earlier run published that the despill keeps — the ones the boot
     /// scan ACCEPTED. The mask is taken before the scan has run (see <see cref="DiscoverSpillFiles"/>),
-    /// and the scan may find one of those files torn and set it aside: kept in the mask, that level
-    /// was skipped, and its events were left in a <c>.seg.corrupt</c> file, served by nobody. Called
-    /// once the scan has judged every level in the mask (<see cref="LevelsWithoutTheScansWord"/>).
+    /// and the scan may find one of those files torn, or of a format this build does not read, and set
+    /// it aside: kept in the mask, that level was skipped, and its events were left in a file served by
+    /// nobody. Called once the scan has judged every level in the mask
+    /// (<see cref="LevelsWithoutTheScansWord"/>).
     /// </summary>
     private byte LevelsTheScanKept(ulong segId, byte published)
     {
@@ -1532,7 +1535,8 @@ public sealed partial class StorageEngine
         int refused = 0;
         int cut     = 0;
         Dictionary<string, string>? cutRows = null;   // see CutToLimits: the events of a pool row share one cut of it
-        var undecoded = new UndecodedExceptions();
+        var undecoded  = new UndecodedExceptions();
+        var pastLimits = new PastTheLimits();
         var share     = InternShare.Unlimited;   // no request's; a service's part of the pool holds here too (#138)
         try
         {
@@ -1587,7 +1591,7 @@ public sealed partial class StorageEngine
                 };
                 // A text past the limits in force is cut to them, as the door cuts one (CutToLimits): the door
                 // cut what it spilled, and the limits may have been lowered since. One no cut can read stays
-                // as it is.
+                // as it is, for the rule below.
                 ReadOnlySpan<byte> exception = e.Exception;
                 byte[]? rented = null;
                 bool    wasCut = false;
@@ -1609,7 +1613,10 @@ public sealed partial class StorageEngine
                 }
                 try
                 {
-                    if (tier.TryWrite(header, e.Payload, tmpl, exception, svcKept))
+                    // An event of another day's limits: left out where no page could hold it (said at the end of
+                    // the walk), counted where it is kept.
+                    if (!pastLimits.Take(_largestPageBytes, e.Payload.Length, tmpl, exception.Length, svcKept)) { }
+                    else if (tier.TryWrite(header, e.Payload, tmpl, exception, svcKept))
                     {
                         ownText += OwnManagedBytes(in logged, tmpl, svcKept);
                         NotifyEventWritten(in header, tmpl ?? string.Empty);
@@ -1638,6 +1645,7 @@ public sealed partial class StorageEngine
         try
         {
             undecoded.Report(_logger, file.Path);
+            pastLimits.Report(_logger, file.Path, _largestPageBytes);
             ReportCut(file.Path, cut);
             if (refused > 0)
                 // Cannot happen while the tier is sized from the block (CreateRecoveryTier) and the block
@@ -1648,6 +1656,65 @@ public sealed partial class StorageEngine
         }
         catch (Exception) { /* the lines are lost */ }
         return tier;
+    }
+
+    /// <summary>
+    /// The events of one log a walk found larger than this node admits now: counted as the walk goes and
+    /// named once at its end — the startup replay's and the despill's. A log is written under the limits
+    /// of its day: an older release bounded neither a message template nor, at first, an exception, and
+    /// an operator may have lowered a limit since.
+    ///
+    /// <para>An event counts by its ROW, as a segment stages it, against the largest row the limits in
+    /// force admit together (<see cref="LargestPageBytes"/>) — which is what a build is priced for. One
+    /// whose exception alone is past its limit, in a row within that, asks no more of a build than a
+    /// build has, and is not named.</para>
+    ///
+    /// <para>One no page of a segment may hold (<see cref="FitsARow"/>) is LEFT OUT, and that is an
+    /// Error: written, its page would be one no reader opens, and the file's other events would go with it
+    /// at the next start. Any other is written with its properties whole, as its log promised (a message
+    /// template or an exception past its limit was cut before the event came to this count:
+    /// <see cref="CutToLimits"/>) — and the build that writes it may hold more than a build is priced at here, which is priced for the largest event the limits in
+    /// force admit (<see cref="FlushBuildBytes"/>). The startup replay's build runs before any other; a
+    /// despill's runs beside them, under one permit like any flush. That is a Warning, with how much more:
+    /// it passes with the log, and nothing gives such a build more than its permit.</para>
+    /// </summary>
+    internal struct PastTheLimits
+    {
+        private int  _leftOut, _kept;
+        private long _largest;   // of the kept ones, as a row is staged
+
+        /// <summary>Events left out: no page could hold them.</summary>
+        internal readonly int LeftOut => _leftOut;
+
+        /// <summary>Notes an event of these parts; false for one that is left out. Allocates nothing.</summary>
+        internal bool Take(long largestPageBytes, int payload, string? template, int exception, string? service)
+        {
+            long bytes = RowBytes(payload, template, exception, service, largestPageBytes);
+            if (bytes <= largestPageBytes) return true;
+            if (bytes > SegmentWriter.MaxRowBytes) { _leftOut++; return false; }
+            _kept++;
+            if (bytes > _largest) _largest = bytes;
+            return true;
+        }
+
+        internal readonly void Report(ILogger logger, string file, long largestPageBytes)
+        {
+            if (_leftOut > 0)
+                logger.LogError(
+                    "Log {File}: {Count} event(s) are larger than a page of a segment may be ({Most} MB) and are not " +
+                    "written — a release that bounded neither a message template nor an exception admitted them. " +
+                    "The rest of the log is written as usual",
+                    file, _leftOut, SegmentWriter.MaxRowBytes / 1048576);
+            if (_kept > 0)
+                logger.LogWarning(
+                    "Log {File}: {Count} event(s) were admitted under higher limits than this node has now — the largest is " +
+                    "{Largest} KB, where the limits admit {Admitted} KB in all (Ingestion.MaxEventPayloadBytes, MaxEventMessageBytes, " +
+                    "MaxEventExceptionBytes). Their properties are written whole — a message template or an exception past its " +
+                    "limit is cut to it. The build that writes them may hold up to {More} MB more than a build is priced at here; " +
+                    "that passes once this log is written",
+                    file, _kept, _largest / 1024, largestPageBytes / 1024,
+                    (LargePageBuildBytes(_largest) - LargePageBuildBytes(largestPageBytes) + 1048575) / 1048576);
+        }
     }
 
     /// <summary>

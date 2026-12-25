@@ -1,0 +1,148 @@
+@if (!store.isAggregation()) {
+  @if (phone()) {
+    <!-- ── The phone: 44 px of bars under the level chips; a tap moves the list ───────────── -->
+    @if (chart(); as c) {
+      @if (!store.live() && !store.around() && store.view() !== 'groups') {
+        <section class="vsp" aria-label="Event count over time">
+          <div class="vsp-bars" #bars role="img" [attr.aria-label]="phoneCaption()" (click)="onTap($event)">
+            @for (bar of c.bars; track bar.startMs) {
+              <div class="vs-bar">
+                @if (bar.counted && bar.total > 0) {
+                  <span class="vs-stack" [style.height.%]="(bar.total / c.max) * 100">
+                    @for (seg of bar.segments; track seg.key) {
+                      <i [class]="'vs-seg vs-' + seg.key" [style.flex-grow]="seg.count"></i>
+                    }
+                  </span>
+                }
+              </div>
+            }
+          </div>
+          <span class="vsp-cap">{{ phoneCaption() }}</span>
+        </section>
+      }
+    }
+  } @else if (!store.chartOpen()) {
+    <!-- ── Collapsed, the default: the count and the way in ──────────────────────────────── -->
+    <div class="vs-line">
+      <span class="vs-line-text">{{ line() }}</span>
+      <button type="button" class="vs-link" aria-expanded="false" (click)="store.toggleChart()">
+        Show chart<lucide-icon name="chevron-down" [size]="11" />
+      </button>
+    </div>
+  } @else {
+    <section class="vs" aria-label="Event count over time">
+      <div class="vs-cap">
+        <span class="vs-cap-text" [attr.title]="store.volumeState() === 'partial' ? store.volumeError() : null">{{ caption() }}</span>
+        <span class="vs-cap-btns">
+          <button type="button" class="vs-btn" [class.on]="zoomed()" [disabled]="!zoomed()"
+                  aria-label="Reset zoom" title="Reset zoom" (click)="store.resetZoom()">
+            <lucide-icon name="zoom-out" [size]="11" />
+          </button>
+          <button type="button" class="vs-btn" aria-label="Hide chart" title="Hide chart" aria-expanded="true"
+                  (click)="store.toggleChart()">
+            <lucide-icon name="chevron-up" [size]="12" />
+          </button>
+        </span>
+      </div>
+
+      @switch (view()) {
+        @case ('bars') {
+          @let c = chart()!;
+          <div class="vs-bars" #bars tabindex="0" role="group" [class.vs-bars--inert]="inert()"
+               [attr.aria-label]="inert()
+                 ? 'Events over time around the event. The arrow keys move between bars.'
+                 : 'Events over time. The arrow keys move between bars, Enter goes to a bar\'s time; with Shift the arrows select bars, and Enter zooms into them.'"
+               (pointerdown)="onDown($event)" (pointermove)="onMove($event)" (pointerup)="onUp($event)"
+               (pointerleave)="onLeave()" (pointercancel)="onCancel()"
+               (keydown)="onKey($event)" (blur)="onBlur()">
+            @for (bar of c.bars; track bar.startMs; let i = $index; let last = $last) {
+              <div class="vs-bar" [class.vs-bar--now]="last && store.volumeLive()">
+                @if (bar.counted) {
+                  @if (bar.total > 0) {
+                    <span class="vs-stack" [style.height.%]="(bar.total / c.max) * 100">
+                      @for (seg of bar.segments; track seg.key) {
+                        <i [class]="'vs-seg vs-' + seg.key" [style.flex-grow]="seg.count"></i>
+                      }
+                    </span>
+                  }
+                } @else if (!hatch()) {
+                  <i class="vs-sk" [style.height.%]="skeleton(i)"></i>
+                }
+              </div>
+            }
+            <span class="vs-ymax">{{ fmtShort(c.max) }}</span>
+            @if (hatch(); as h) {
+              <div class="vs-hatch" [style.width]="'calc((100% + 1px) * ' + h.share + ' - 1px)'">
+                @if (h.label) { <span>not counted</span> }
+              </div>
+            }
+            @if (tip(); as t) {
+              <div class="vs-hover" [style.left.%]="t.left" [style.width.%]="t.width"></div>
+            }
+            @if (selection(); as s) {
+              <div class="vs-band" [style.left.%]="s.left" [style.width.%]="s.width"></div>
+            }
+            @if (mark(); as at) {
+              <span class="vs-mark" [style.left.%]="at" title="The event you are looking around"></span>
+            }
+          </div>
+        }
+        @case ('failed') {
+          <div class="vs-bars vs-bars--solid">
+            <div class="vs-msg">
+              <span>Could not count the events: {{ store.volumeError() }}</span>
+              <button type="button" class="btn vs-retry" (click)="store.retryVolume()">Retry</button>
+            </div>
+          </div>
+        }
+        @case ('empty') {
+          <div class="vs-bars vs-bars--solid">
+            <div class="vs-msg"><span>No events match the filter in this range</span></div>
+          </div>
+        }
+        @default {
+          <div class="vs-bars vs-bars--solid"></div>
+        }
+      }
+
+      <div class="vs-axis">
+        @if (axis(); as a) {
+          <span class="vs-tick vs-tick--l">{{ a.left }}</span>
+          @for (t of a.ticks; track t.pct) {
+            @if (t.day) {
+              <span class="vs-day" [style.left.%]="t.pct">{{ t.label }}</span>
+            } @else {
+              <span class="vs-tick" [style.left.%]="t.pct">{{ t.label }}</span>
+            }
+          }
+          @if (a.right) {
+            <span class="vs-tick vs-tick--r">{{ a.right }}</span>
+          }
+        }
+        @if (loaded(); as l) {
+          <span class="vs-loaded" [style.left.%]="l.left" [style.width.%]="l.width" title="The events on the page"></span>
+        }
+      </div>
+
+      @if (tip(); as t) {
+        <div class="vs-tip" role="tooltip" [style.--at]="t.centre / 100">
+          <b>{{ t.span }}</b>
+          <span>{{ t.count }}</span>
+          @for (l of t.levels; track l.key) {
+            <span class="vs-tip-l"><i [class]="'vs-' + l.key"></i>{{ l.short }}<b>{{ l.count }}</b></span>
+          }
+          @if (!inert()) {
+            <span class="vs-tip-h">Click: go to this time · Drag: zoom in</span>
+          }
+        </div>
+      }
+      @if (selection(); as s) {
+        <div class="vs-pill" [style.--at]="s.centre / 100">
+          <span>{{ s.label }}</span>
+          <button type="button" class="btn primary vs-zoom" (click)="zoom()">Zoom in</button>
+        </div>
+      }
+      <span class="vs-sr" aria-live="polite">{{ spoken() }}</span>
+    </section>
+  }
+}

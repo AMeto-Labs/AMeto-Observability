@@ -540,7 +540,7 @@ public sealed class IngestionEndpoint
         // client's own as far as the write went. (`processed` counts an event the door refused with
         // those it wrote. None of the events noted here is one: its properties were within a chunk and
         // its texts within their limits when it was staged — an event whose exception no cut could
-        // read is not noted.) Guarded like every line here.
+        // read is not noted — and such a row fits a page.) Guarded like every line here.
         int cut = batch.CutsBefore(processed, out string? cutService, out int cutMessage, out int cutException);
         if (cut > 0)
         {
@@ -1031,6 +1031,10 @@ public sealed class IngestionEndpoint
         // Intern hands back the pool's OWN instance, so the tier stores the shared string
         // rather than a per-event duplicate — and one dictionary probe does the work of two.
         int     tmplIdx = _pool.Intern(templateUtf8, out string canonicalTmpl, ref batch.Share, serviceIdx); // -1 when empty, or past the request's share or the service's
+        // A read of one word for a pooled template noted today. One the pool turned away is told of
+        // by its text: the first sight of a message that is new is such an event.
+        if (tmplIdx >= 0) _storage.Templates.Note(tmplIdx, canonicalTmpl, tsTicks);
+        else              _storage.Templates.NoteUnpooled(canonicalTmpl, tsTicks);
         // Attach on CONTENT, not on the index. A full pool answers -1 with the template
         // materialised in canonicalTmpl, and past that point the attached string is the only
         // copy of it anywhere: the header says -1 and pool.Get(-1) is "". Keying this on
@@ -1186,6 +1190,8 @@ public sealed class IngestionEndpoint
             if (exception.Length > _maxExceptionBytes) templateWas = 0;
 
             int     tmplIdx  = _pool.Intern(templateUtf8, out string canonical, ref batch.Share, svcIdx); // -1 when empty, or past the request's share or the service's
+            if (tmplIdx >= 0) _storage.Templates.Note(tmplIdx, canonical, tsTicks);   // as in StageWithinLimits
+            else              _storage.Templates.NoteUnpooled(canonical, tsTicks);
             string? tmpl     = canonical.Length != 0 ? canonical : null;   // see StageRaw: kept past saturation, never ""
 
             // Charged as in StageRaw. The event's @x is bytes in the batch's payload array — charged as

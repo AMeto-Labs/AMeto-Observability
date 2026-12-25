@@ -23,8 +23,12 @@ namespace Ameto.Storage.Tests;
 /// log says once how many it had. A text that was cut when it was logged is within the limit and
 /// is written as it is — a mark is not followed by a second one.</para>
 ///
-/// <para>Properties are not cut: an event whose properties are past the limits in force is written
-/// WHOLE, as its log promised.</para>
+/// <para>Properties are not cut. An event whose properties make its row larger than any the limits
+/// in force admit is written WHOLE — its log promised it — and the log says, once, how many it had
+/// and how much more than its price the build that wrote them may have held
+/// (<c>StorageEngine.PastTheLimits</c>). The one event that is left out is one no page of a segment
+/// may hold (<c>SegmentWriter.MaxRowBytes</c>): its page would be one no reader opens, and the
+/// file's other events would go with it at the start after.</para>
 /// </summary>
 public sealed class EventsOfOtherLimitsTests : IDisposable
 {
@@ -102,15 +106,19 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
 
     /// <summary>
     /// A log of eleven events, read by a node whose limits are the ones that ship (a megabyte for a
-    /// template, a megabyte for an exception), as an older release with no such limits may have
-    /// left it. Six are ordinary. Three have a template past its limit — of a megabyte and a half,
-    /// of 3 MB, and of 29.4 million bytes — and one an exception of 3 MB. One has properties of
-    /// 3 MB, with nothing in it to cut.
+    /// template, a megabyte for an exception; the largest event they admit is a row of 2 114 KB).
+    /// Six are ordinary. Three have a template past its limit — of a megabyte and a half, of 3 MB,
+    /// and of 29.4 million bytes, more than a whole page of a segment may hold — and one an
+    /// exception of 3 MB. One has properties of 3 MB: a row larger than any the limits admit, with
+    /// nothing in it to cut.
     ///
     /// <para>Every event is in the segments. The four long texts are cut to a megabyte, each as the
     /// door would have cut it, and the log says once that it had four such events. The event with
-    /// the long properties is whole. Nothing was refused, and nothing is said to have found no
-    /// room.</para>
+    /// the long properties is whole, and the log says once that one was admitted under higher
+    /// limits, how large it is and how much more a build may have held for it (8 MB of price for
+    /// each megabyte of a page past the first: a page of 3 072 KB is 16 MB over a megabyte, the
+    /// largest the limits admit is 8.5 MB over, and the difference rounds up to 8). Nothing is left
+    /// out, nothing was refused, and nothing is said to have found no room.</para>
     /// </summary>
     /// <param name="spilled">The log is a spill file, written to segments by the despill; else a write-ahead log, replayed as the engine starts.</param>
     [Theory]
@@ -127,7 +135,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
         string longTemplate   = "T:" + new string('t', 3 << 20);
         byte[] longException  = ExceptionOf(3 << 20);
         string overItsLimit   = "M:" + new string('m', 3 << 19);
-        string pastTheMost      = new('語', 9_800_000);   // three bytes a letter: 29 400 000 bytes as it is stored
+        string pastAPage      = new('語', 9_800_000);   // three bytes a letter: 29 400 000 bytes as it is stored
         byte[] longProperties = PropertiesOf(3 << 20);
 
         using (var wal = WriteAheadLog.Open(log, opts.NodeId, new SegmentId(Block), 64 << 20))
@@ -135,7 +143,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
             for (int i = 0; i < 5; i++) Assert.True(wal.Append(At(i), LogLevel.Information, 0, "event {n}", NoProperties));
             Assert.True(wal.Append(At(5), LogLevel.Information, -1, longTemplate, NoProperties));
             Assert.True(wal.Append(At(6), LogLevel.Information, 0, "event {n}", NoProperties, longException));
-            Assert.True(wal.Append(At(7), LogLevel.Information, -1, pastTheMost, NoProperties));
+            Assert.True(wal.Append(At(7), LogLevel.Information, -1, pastAPage, NoProperties));
             Assert.True(wal.Append(At(8), LogLevel.Information, -1, overItsLimit, NoProperties));
             Assert.True(wal.Append(At(9), LogLevel.Information, 0, "event {n}", NoProperties));
             Assert.True(wal.Append(At(10), LogLevel.Information, 0, "event {n}", longProperties));
@@ -150,7 +158,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
 
         Assert.Equal(new long[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, read.Keys);
         Assert.True(read[5].Template == EventTextCut.CutMessage(longTemplate, Limit), "the template of 3 MB was not cut as the door cuts one");
-        Assert.True(read[7].Template == EventTextCut.CutMessage(pastTheMost, Limit), "the template of 29.4 MB was not cut as the door cuts one");
+        Assert.True(read[7].Template == EventTextCut.CutMessage(pastAPage, Limit), "the template of 29.4 MB was not cut as the door cuts one");
         Assert.True(read[8].Template == EventTextCut.CutMessage(overItsLimit, Limit), "the template of 1.5 MB was not cut as the door cuts one");
         Assert.EndsWith(" of 29400000 B; limit Ingestion.MaxEventMessageBytes]", read[7].Template);
         Assert.True(read[6].Exception.AsSpan().SequenceEqual(CutTo(longException, Limit)), "the exception of 3 MB was not cut as the door cuts one");
@@ -168,6 +176,14 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
         Assert.Contains("(Ingestion.MaxEventMessageBytes 1048576 B, Ingestion.MaxEventExceptionBytes 1048576 B)", cut);
         Assert.Contains("cut to its limit, a mark at its end", cut);
 
+        var (keptLevel, kept) = Assert.Single(said, l => l.Message.Contains("were admitted under higher limits"));
+        Assert.Equal(MsLogLevel.Warning, keptLevel);
+        Assert.Contains($"Log {log}: 1 event(s) were admitted under higher limits", kept);
+        Assert.Contains("the largest is 3072 KB, where the limits admit 2114 KB", kept);
+        Assert.Contains("Their properties are written whole — a message template or an exception past its limit is cut to it", kept);
+        Assert.Contains("up to 8 MB more", kept);
+
+        Assert.DoesNotContain(said, l => l.Message.Contains("are not written"));
         Assert.DoesNotContain(said, l => l.Message.Contains("did not fit"));
         Assert.Equal(0, engine.IngestRefusedTooLarge);
     }
@@ -216,6 +232,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
         Assert.Equal(1, read[1].Template.Split("[truncated by Ameto server").Length - 1);
         Assert.Equal(0, engine.IngestTruncated);
         Assert.DoesNotContain(lines.Snapshot(), l => l.Message.Contains("longer than this node admits now"));
+        Assert.DoesNotContain(lines.Snapshot(), l => l.Message.Contains("were admitted under higher limits"));
     }
 
     /// <summary>
@@ -424,15 +441,17 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
     }
 
     /// <summary>
-    /// An event is counted as cut when a text of it was cut and marked. One whose exception was past
-    /// its limit only by what no reader reads is not: it is written without that, every text whole
-    /// and no mark. One whose template was past its limit is.
+    /// An event is counted as cut when it is KEPT, with a text of it cut. One whose template was past
+    /// its limit and whose properties are more than a page of a segment holds is left out, with the
+    /// Error that says so, and is not counted with the events that were cut. Nor is one whose
+    /// exception was past its limit only by what no reader reads: it is written without that, every
+    /// text whole and no mark.
     /// </summary>
     /// <param name="spilled">The log is a spill file, written to segments by the despill; else a write-ahead log, replayed as the engine starts.</param>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AnExceptionPastItsLimitOnlyByWhatIsNotReadIsNotCountedAsCut(bool spilled)
+    public async Task AnEventThatIsLeftOutIsNotCountedAsCut(bool spilled)
     {
         var    opts   = new ServerOptions { DataDirectory = _dir };
         string walDir = Path.Combine(_dir, "wal");
@@ -450,6 +469,7 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
         using (var wal = WriteAheadLog.Open(log, opts.NodeId, new SegmentId(Block), 64 << 20))
         {
             Assert.True(wal.Append(At(0), LogLevel.Information, 0, "event {n}", NoProperties));
+            Assert.True(wal.Append(At(1), LogLevel.Information, -1, overItsLimit, PropertiesOf(28 << 20)));
             Assert.True(wal.Append(At(2), LogLevel.Information, -1, overItsLimit, NoProperties));
             Assert.True(wal.Append(At(3), LogLevel.Error, 0, "event {n}", NoProperties, unreadOnly));
         }
@@ -466,7 +486,71 @@ public sealed class EventsOfOtherLimitsTests : IDisposable
         Assert.Equal(EventTextCut.CutMessage(overItsLimit, 1 << 20), read[2].Template);
         Assert.InRange(read[3].Exception.Length, 1, 200);
         Assert.DoesNotContain("truncated by Ameto server", Encoding.UTF8.GetString(read[3].Exception));
-        Assert.Contains(lines.Snapshot(), l => l.Message.Contains($"Log {log}: 1 event(s) had a message template or an exception longer than this node admits now"));
+        var said = lines.Snapshot();
+        Assert.Contains(said, l => l.Level == MsLogLevel.Error && l.Message.Contains($"Log {log}: 1 event(s) are larger than a page of a segment may be (28 MB) and are not written"));
+        Assert.Contains(said, l => l.Message.Contains($"Log {log}: 1 event(s) had a message template or an exception longer than this node admits now"));
+    }
+
+    /// <summary>
+    /// What an event counts as is its row as a whole, as a segment stages it, against two lines:
+    /// the largest row the limits in force admit — at it nothing is said, a byte past it the event
+    /// is kept and counted — and the most a page may hold, 28 MB — at it the event is kept, a
+    /// byte past it left out. With rows of numbers alone, no megabyte of which is allocated.
+    /// </summary>
+    [Fact]
+    public void AnEventIsCountedPastWhatTheLimitsAdmit_AndLeftOutOnlyPastWhatAPageHolds()
+    {
+        const long Admitted = 2 << 20;
+        const int  Fixed    = 57;                                  // a row's fixed columns
+        int most = (int)(SegmentWriter.MaxRowBytes - Fixed - (8 << 20));
+
+        var tally = new StorageEngine.PastTheLimits();
+        Assert.True(tally.Take(Admitted, (int)Admitted - Fixed, null, 0, null));
+        var quiet = new Lines();
+        tally.Report(quiet, "the.wal", Admitted);
+        Assert.Empty(quiet.Snapshot());
+
+        // The larger first: the largest is the largest of them, not the last.
+        Assert.True(tally.Take(Admitted, most, null, 8 << 20, null));
+        Assert.True(tally.Take(Admitted, (int)Admitted - Fixed + 1, null, 0, null));
+        Assert.Equal(0, tally.LeftOut);
+        Assert.False(tally.Take(Admitted, most + 1, null, 8 << 20, null));
+        Assert.False(tally.Take(Admitted, most, null, 8 << 20, "s"));   // the name of its service is a part of a row
+        Assert.Equal(2, tally.LeftOut);
+
+        var lines = new Lines();
+        tally.Report(lines, "the.wal", Admitted);
+        var said = lines.Snapshot();
+        Assert.Equal(2, said.Count);
+        Assert.Equal(MsLogLevel.Error, said[0].Level);
+        Assert.Contains("Log the.wal: 2 event(s) are larger than a page of a segment may be (28 MB) and are not written", said[0].Message);
+        Assert.Equal(MsLogLevel.Warning, said[1].Level);
+        Assert.Contains("Log the.wal: 2 event(s) were admitted under higher limits", said[1].Message);
+        Assert.Contains("the largest is 28672 KB, where the limits admit 2048 KB", said[1].Message);
+        // 8 bytes of price for each byte of a page past the first megabyte: 27 MB of them, less the 1 MB the limits' own page has.
+        Assert.Contains("up to 208 MB more", said[1].Message);
+    }
+
+    /// <summary>
+    /// A row's size is counted only where it may not fit: where three bytes for every UTF-16 unit
+    /// of its texts keep it within the line it is held to, that bound is the answer (the texts of
+    /// an ordinary event are never walked), and past it the texts are counted as they are stored.
+    /// </summary>
+    [Fact]
+    public void ARowIsCountedExactlyOnlyWhereItMayNotFit()
+    {
+        // 57 fixed, 10 of properties, 5 of an exception; "яя" is 4 bytes in 2 units, "svc" 3 in 3.
+        Assert.Equal(57 + 10 + 5 + 15, StorageEngine.RowBytes(10, "яя", 5, "svc", within: 57 + 10 + 5 + 15));
+        Assert.Equal(57 + 10 + 5 + 4 + 3, StorageEngine.RowBytes(10, "яя", 5, "svc", within: 57 + 10 + 5 + 14));
+        Assert.Equal(57, StorageEngine.RowBytes(0, null, 0, null, within: 0));
+        Assert.Equal(57 + 3, StorageEngine.RowBytes(0, "語", 0, null, within: 0));
+        Assert.Equal(57 + 2, StorageEngine.RowBytes(0, null, 0, "я", within: 0));
+
+        int most = (int)(SegmentWriter.MaxRowBytes - 57 - (8 << 20));
+        Assert.True(StorageEngine.FitsARow(most, null, 8 << 20, null));
+        Assert.False(StorageEngine.FitsARow(most + 1, null, 8 << 20, null));
+        Assert.True(StorageEngine.FitsARow(most - 2, "я", 8 << 20, null));     // counted: two bytes, not three
+        Assert.False(StorageEngine.FitsARow(most - 2, "я", 8 << 20, "s"));
     }
 
     /// <summary>The lines an engine logs, with their level.</summary>

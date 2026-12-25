@@ -9,10 +9,13 @@ namespace Ameto.Server;
 ///   GET  /api/retention       — returns current per-level retention settings (any signed-in user)
 ///   PUT  /api/retention       — updates and persists settings (admin)
 ///   POST /api/retention/run   — immediately runs enforcement and returns result (admin)
+///   GET  /api/retention/services — the terms of services' own, with what each has stored (any signed-in user)
+///   PUT  /api/retention/services — replaces the whole table (admin)
 ///
 /// The two mutations are admin-only: both delete stored signal data irreversibly —
 /// shortening a window and running enforcement drops every segment past the new
-/// horizon — so they are not something the read-only <c>viewer</c> role may reach.
+/// horizon — so they are not something the read-only <c>viewer</c> role may reach. So is the table of
+/// services: a shorter term removes events that are already stored.
 /// </summary>
 public static class RetentionEndpointMapper
 {
@@ -65,5 +68,68 @@ public static class RetentionEndpointMapper
                 metricFiles, traceFiles,
                 logResult.RanAt));
         }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
+
+        app.MapGet("/api/retention/services", IResult (ServiceTermsStore terms, StorageEngine storage, CancellationToken ct) =>
+        {
+            try { return Results.Ok(ServiceTermsAnswer(terms.Get(), storage, ct)); }
+            catch (OperationCanceledException) { return Results.Empty; }   // client left
+        }).RequireAuthorization();
+
+        app.MapPut("/api/retention/services", IResult (
+            ServiceTermsBody body, ServiceTermsStore terms, StorageEngine storage, CancellationToken ct) =>
+        {
+            // Refused whole, naming the cell: a table that is half saved is nobody's terms.
+            if (ServiceTerms.FirstInvalid(body.Services) is { } invalid)
+                return Results.BadRequest(new { error = invalid.Error, field = invalid.Field });
+
+            try { terms.Set(body.Services!); }
+            catch (ServiceTermsReadAgainException)
+            {
+                // The page showed a table that could not be read, as an empty one. It reads now:
+                // this save, made without its terms, would have replaced them.
+                return Results.Conflict(new
+                {
+                    error = "The terms by service can be read again. Reload the page to see them, then make your changes.",
+                });
+            }
+
+            try { return Results.Ok(ServiceTermsAnswer(terms.Get(), storage, ct)); }
+            catch (OperationCanceledException) { return Results.Empty; }   // client left; the table is saved
+        }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
+    }
+
+    /// <summary>What <c>PUT /api/retention/services</c> takes: every listed service, in the table's order.</summary>
+    [System.Text.Json.Serialization.JsonUnmappedMemberHandling(System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
+    public sealed record ServiceTermsBody(List<ServiceTermsRow>? Services);
+
+    /// <summary>
+    /// The table as the page shows it: each service's own days by level (null for an empty cell,
+    /// which uses the level's term), and what the service has in segment files — its events and
+    /// the quarter-hour its oldest lies in. What is still in memory is not counted, and a file
+    /// that cannot be read just now is left out, so the count is a floor.
+    /// </summary>
+    private static object ServiceTermsAnswer(ServiceTerms terms, StorageEngine storage, CancellationToken ct)
+    {
+        var stored = storage.MeasureServices(terms, ct);
+        return new
+        {
+            // The table in the database could not be read: until it is saved again nothing is
+            // removed for a term, the level's own included.
+            unreadable = terms.IsUnreadable,
+            services = terms.Rows.Select(r => new
+            {
+                service         = r.Service,
+                verboseDays     = r.VerboseDays,
+                debugDays       = r.DebugDays,
+                informationDays = r.InformationDays,
+                warningDays     = r.WarningDays,
+                errorDays       = r.ErrorDays,
+                fatalDays       = r.FatalDays,
+                storedEvents    = stored[r.Service].Events,
+                oldestEvent     = stored[r.Service].OldestTicks == 0
+                    ? (DateTimeOffset?)null
+                    : new DateTimeOffset(stored[r.Service].OldestTicks, TimeSpan.Zero),
+            }).ToArray(),
+        };
     }
 }

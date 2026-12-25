@@ -216,7 +216,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
                 $"event at +{(ticks - t) / TimeSpan.TicksPerMillisecond} ms came back with service " +
                 $"'{Shorten(events[ticks].Service)}', expected '{Shorten(service)}'");
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         foreach (string service in rotation.OfType<string>().Distinct())
         {
             var found = await QueryAsync(query, $"@service = '{service}'");
@@ -242,7 +242,7 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
         long old = MergeBucketGrid.SealedBucketStart(LogLevel.Information);
 
         // Flushed normally, indexed, before the crash.
-        _engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         for (int n = 0; n < 20; n++) Write(old + n * TimeSpan.TicksPerSecond, NonAscii, n);
         await _engine.FlushHotTierAsync();
 
@@ -251,13 +251,13 @@ public sealed class WalRecoveredServiceTests : IAsyncLifetime
         await CrashAndRestartAsync();
         Assert.Equal(2, _engine.ListSegments().Count);
 
-        _engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         Assert.True(await _engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
         var merged = Assert.Single(_engine.ListSegments());
         using (var reader = SegmentReader.Open(merged.FilePath))
             Assert.True(reader.Groups.Length > 0);     // the filter below goes through an index
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         Assert.Equal(20 + 20, (await QueryAsync(query, $"@service = '{NonAscii}'")).Count);
         Assert.Equal(20,      (await QueryAsync(query, $"@service = '{Other}'")).Count);
     }

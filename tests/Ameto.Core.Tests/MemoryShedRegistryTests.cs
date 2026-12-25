@@ -5,10 +5,10 @@ namespace Ameto.Core.Tests;
 /// <summary>
 /// The inversion that lets the RAM-pressure loop reach memory it cannot reference.
 ///
-/// <para><c>RamPressureService</c> lives in <c>Ameto.Storage</c>; the segment-index cache lives in
-/// <c>Ameto.Indexing</c>, which references Storage — so the pressure path cannot call the cache,
-/// and the cache holds <c>NativeMemory</c> that no collection the pressure path forces will ever
-/// return. This registry is the seam: Core is the one assembly both can see.</para>
+/// <para><c>RamPressureService</c> lives in <c>Ameto.Storage</c>; the metric engine's hot tier lives
+/// in <c>Ameto.Metrics</c>, which Storage does not reference — so the pressure path cannot call
+/// it, and what it holds is not garbage until it lets go. This registry is the seam: Core is the
+/// one assembly both can see.</para>
 ///
 /// <para>What these pin is the contract the pressure loop depends on — a registration is asked,
 /// a disposed one is not, the native share is reported apart from the total so the caller's

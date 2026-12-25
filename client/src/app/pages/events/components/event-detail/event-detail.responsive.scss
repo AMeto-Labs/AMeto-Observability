@@ -51,6 +51,9 @@
 }
 .as-sheet--ctx .ctx-menu button:last-child { border-bottom: 0; }
 .as-sheet--ctx .ctx-menu button lucide-icon { opacity: 1; color: var(--txt-dim); }
+// "Surrounding events" keeps its accent in the sheet, as in the menu.
+.as-sheet--ctx .ctx-menu button.accent,
+.as-sheet--ctx .ctx-menu button.accent lucide-icon { color: var(--accent); }
 .as-sheet--ctx .ctx-menu hr { display: none; }
 .as-sheet--ctx .ctx-label {
   padding: 8px 16px 4px;

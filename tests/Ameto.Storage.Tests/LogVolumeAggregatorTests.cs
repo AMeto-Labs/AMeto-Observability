@@ -279,7 +279,7 @@ public sealed class LogVolumeAggregatorTests
             // Cross-check: the full-materialisation scan (the old path) must yield the SAME triples,
             // proving the header path equals full-scan semantics on real segment bytes.
             var fullScan = new List<Ev>();
-            await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+            await foreach (var ev in reader.ReadEventsAsync(null, null))
                 fullScan.Add(new Ev(ev.Timestamp.UtcTicks, ev.Level, ev.ServiceName));
 
             Assert.Equal(events.Count, fullScan.Count);

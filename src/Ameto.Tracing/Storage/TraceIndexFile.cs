@@ -833,8 +833,7 @@ internal sealed class TraceIndexReader : IDisposable
     /// disposed the dropped readers immediately, while a lookup holds plain references to them
     /// across bloom probes and a 4 KB block read — <c>SegmentBloomFilter.Dispose</c> is a
     /// <c>NativeMemory.Free</c>, so the reachable outcomes were a read of freed memory or an
-    /// ObjectDisposedException surfacing as a 500. The log engine reached the same conclusion:
-    /// <c>SegmentIndexCache</c> carries RefCount/Doomed for exactly this.</para>
+    /// ObjectDisposedException surfacing as a 500.</para>
     /// </summary>
     public bool TryAcquire()
     {

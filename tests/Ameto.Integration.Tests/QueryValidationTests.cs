@@ -214,25 +214,14 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
                      "logsSpilledEvents", "logsDespilledEvents",
                      // Request bodies parked by IngestBufferPool, and the budget that caps them.
                      "ingestBufferPooledBytes", "ingestBufferBudgetBytes",
-                     // Index build: merge rows written without their @x.* terms, and pooled build memory.
-                     "indexMalformedExceptionPayloads", "indexBuildPooledBytes",
-                     // The decoded-index cache: what it holds, what it may hold, and whether it is
-                     // earning its keep. Six fields the endpoint promises that nothing guarded —
-                     // a refactor could drop any of them and leave the whole suite green.
-                     "indexCacheEntries", "indexCacheBytes", "indexCacheBudgetBytes",
-                     "indexCacheHits", "indexCacheMisses", "indexCacheIdleEvicted",
-                     // The native share of that cache, its own ceiling, and what pressure has
-                     // dropped: bloom bits are NativeMemory, so they are invisible to every GC
-                     // figure beside them and are the part that can push a small host past its
-                     // container limit.
-                     "indexCacheNativeBytes", "indexCacheNativeBudgetBytes", "indexCacheShedEvicted",
-                     // And the eviction that ceiling causes while the total budget still has room,
-                     // which no other figure reveals: the cache just rests below its budget.
-                     "indexCacheNativeEvicted",
-                     // Entries replaced because a segment file was replaced under its own name.
-                     "indexCacheStaleReplaced",
+                     // Index build: rows written without their @x.* terms.
+                     "indexMalformedExceptionPayloads",
+                     // Pages whose rows had more entries than a page's filters are sized for, and groups whose lists were cut.
+                     "indexOverfullPages", "indexGroupsWithCutLists",
                      // Inside logsStorageBytes, and the one part of it retention will never free.
                      "logsQuarantinedBytes",
+                     // Inside it too: logs of an older segment format, which retention frees by itself.
+                     "logsOldFormatBytes",
                  })
         {
             Assert.True(json.TryGetProperty(field, out var value), $"missing '{field}'");
@@ -241,6 +230,17 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
 
         // Whether ingest is spilling right now: a flag, and not on a server nothing is overloading.
         Assert.False(json.GetProperty("logsSpilling").GetBoolean());
+
+        // The cache of decoded segment indexes went with the index that named rows, and the
+        // pools of its builder with it: their figures are absent, not zero (docs/API.md says so).
+        foreach (var gone in new[]
+                 {
+                     "indexCacheEntries", "indexCacheBytes", "indexCacheBudgetBytes", "indexCacheHits", "indexCacheMisses",
+                     "indexCacheIdleEvicted", "indexCacheNativeBytes", "indexCacheNativeBudgetBytes",
+                     "indexCacheShedEvicted", "indexCacheNativeEvicted", "indexCacheStaleReplaced",
+                     "indexBuildPooledBytes",
+                 })
+            Assert.False(json.TryGetProperty(gone, out _), $"'{gone}' describes the removed index cache");
 
         // The log ingest ring is gone, and so are the figures that described it.
         foreach (var gone in new[] { "ingestPending", "ingestCapacity", "ingestSlabCapacity", "ingestDroppedNoSlab", "ingestArenaBytes" })

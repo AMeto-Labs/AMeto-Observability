@@ -33,6 +33,9 @@ class OpenDialogs {
   readonly list: OpenDialog[] = [];
 }
 
+/** The dialogs made so far: each has an id of its own for its title. */
+let made = 0;
+
 /**
  * Lightweight centered modal dialog with a backdrop. Rendered with
  * position:fixed so it escapes any overflow-clipped ancestor. Content is
@@ -43,7 +46,8 @@ class OpenDialogs {
  * control — or the one its content marks `cdkFocusInitial` — and to the box itself when it
  * holds none. Tab and Shift+Tab go round inside it (the CDK's focus trap), and a focus that
  * lands outside while the dialog is up is brought back. When the dialog goes, the focus
- * returns to what had it before, if that is still in the page.
+ * returns to what had it before, if that is still in the page. A dialog with a title is named
+ * by it (`aria-labelledby`).
  */
 @Component({
   selector: 'app-modal',
@@ -63,6 +67,9 @@ export class ModalComponent {
   readonly wide = input(false, { transform: booleanAttribute });
 
   readonly close = output<void>();
+
+  /** The dialog is named by its title: what a screen reader says when the focus comes in. */
+  readonly titleId = `modal-title-${made++}`;
 
   private readonly box = viewChild<ElementRef<HTMLElement>>('box');
   private readonly focusTraps = inject(FocusTrapFactory);

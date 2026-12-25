@@ -1,0 +1,314 @@
+{
+  "Runtime": ".NET 10.0.16",
+  "Cores": 20,
+  "Corpus": "loggen",
+  "Seed": 42,
+  "EventCount": 1000000,
+  "FlushEvery": 125000,
+  "Phases": [
+    {
+      "Name": "ingest",
+      "CpuMs": 1078.125,
+      "WallMs": 906.6823,
+      "AllocatedBytes": 3320344,
+      "Gen0": 0,
+      "Gen1": 0,
+      "Gen2": 0,
+      "GcPauseMs": 0,
+      "PeakPrivateBytes": 179953664,
+      "CpuMicrosPerEvent": 1.078125,
+      "AllocatedPerEvent": 3.320344
+    },
+    {
+      "Name": "flush",
+      "CpuMs": 3671.875,
+      "WallMs": 3361.2593,
+      "AllocatedBytes": 76157576,
+      "Gen0": 3,
+      "Gen1": 2,
+      "Gen2": 2,
+      "GcPauseMs": 4.888,
+      "PeakPrivateBytes": 195715072,
+      "CpuMicrosPerEvent": 3.671875,
+      "AllocatedPerEvent": 76.157576
+    },
+    {
+      "Name": "merge",
+      "CpuMs": 4609.375,
+      "WallMs": 4479.6301,
+      "AllocatedBytes": 125619744,
+      "Gen0": 0,
+      "Gen1": 0,
+      "Gen2": 0,
+      "GcPauseMs": 0,
+      "PeakPrivateBytes": 265109504,
+      "CpuMicrosPerEvent": 4.609375,
+      "AllocatedPerEvent": 125.619744
+    }
+  ],
+  "Merges": 9,
+  "FlushedBytes": 292724567,
+  "MergedBytes": 259993473,
+  "AfterFlush": {
+    "Files": 48,
+    "Groups": 48,
+    "EventCount": 1000000,
+    "Total": 292724567,
+    "Events": 64331049,
+    "Inverted": 59272422,
+    "Trigram": 89119496,
+    "Bloom": 80001600
+  },
+  "AfterMerge": {
+    "Files": 9,
+    "Groups": 10,
+    "EventCount": 1000000,
+    "Total": 259993473,
+    "Events": 55941092,
+    "Inverted": 57135632,
+    "Trigram": 87752733,
+    "Bloom": 59164016
+  },
+  "Queries": [
+    {
+      "Name": "page, no filter",
+      "Text": null,
+      "Rows": 500,
+      "Answer": "b05552c5ca3b7374",
+      "FirstMs": 1.1721,
+      "AgainMs": 1.2445,
+      "CpuMs": 1.7110951008645534,
+      "AllocatedBytes": 366398
+    },
+    {
+      "Name": "level",
+      "Text": "@l = \u0027Error\u0027",
+      "Rows": 500,
+      "Answer": "94ef31f667b7ef8d",
+      "FirstMs": 54.1479,
+      "AgainMs": 1.9588,
+      "CpuMs": 4.447115384615385,
+      "AllocatedBytes": 415150
+    },
+    {
+      "Name": "service",
+      "Text": "@service = \u0027Wallet.API\u0027",
+      "Rows": 500,
+      "Answer": "4d27adaa55b7f21a",
+      "FirstMs": 86.5527,
+      "AgainMs": 1.2949,
+      "CpuMs": 1.886609907120743,
+      "AllocatedBytes": 271322
+    },
+    {
+      "Name": "level and service",
+      "Text": "@l = \u0027Error\u0027 and @service = \u0027Wallet.API\u0027",
+      "Rows": 500,
+      "Answer": "90448461dffeb9d1",
+      "FirstMs": 33.4364,
+      "AgainMs": 1.2509000000000001,
+      "CpuMs": 2.2189349112426036,
+      "AllocatedBytes": 369231
+    },
+    {
+      "Name": "template",
+      "Text": "@mt = \u0027HTTP {Method} {Path} responded {StatusCode} in {Elapsed} ms\u0027",
+      "Rows": 500,
+      "Answer": "5557d6d571c9fdb1",
+      "FirstMs": 37.0446,
+      "AgainMs": 1.5509,
+      "CpuMs": 3.0831939799331103,
+      "AllocatedBytes": 487570
+    },
+    {
+      "Name": "exception type",
+      "Text": "@x.type = \u0027System.TimeoutException\u0027",
+      "Rows": 500,
+      "Answer": "298192f1423b4f3f",
+      "FirstMs": 34.4975,
+      "AgainMs": 1.3137,
+      "CpuMs": 2.2123893805309733,
+      "AllocatedBytes": 499222
+    },
+    {
+      "Name": "trace id",
+      "Text": "@tr = \u00272d0846bc627ab0a163f246c5b09f55bc\u0027",
+      "Rows": 1,
+      "Answer": "9ddee64ed9ea5fa3",
+      "FirstMs": 50.076,
+      "AgainMs": 0.87755,
+      "CpuMs": 2.4739583333333335,
+      "AllocatedBytes": 90656
+    },
+    {
+      "Name": "id, one event",
+      "Text": "RequestId = \u0027req-37fc7cb1c7c01bed\u0027",
+      "Rows": 1,
+      "Answer": "0d61866f8789d819",
+      "FirstMs": 58.4269,
+      "AgainMs": 1.3429,
+      "CpuMs": 2.0864243323442135,
+      "AllocatedBytes": 94823
+    },
+    {
+      "Name": "id, no such value",
+      "Text": "RequestId = \u0027req-37fc7cb1c7c01bed-none\u0027",
+      "Rows": 0,
+      "Answer": "e3b0c44298fc1c14",
+      "FirstMs": 39.6778,
+      "AgainMs": 0.8993,
+      "CpuMs": 2.090186403508772,
+      "AllocatedBytes": 88652
+    },
+    {
+      "Name": "id, in of three",
+      "Text": "RequestId in [\u0027req-37fc7cb1c7c01bed\u0027, \u0027req-4c0f2c8faa626fe3\u0027, \u0027req-60137760c26fde73\u0027]",
+      "Rows": 3,
+      "Answer": "3b517957974835b8",
+      "FirstMs": 298.5831,
+      "AgainMs": 294.2015,
+      "CpuMs": 303.125,
+      "AllocatedBytes": 281750596
+    },
+    {
+      "Name": "id, or of two",
+      "Text": "RequestId = \u0027req-37fc7cb1c7c01bed\u0027 or RequestId = \u0027req-4c0f2c8faa626fe3\u0027",
+      "Rows": 2,
+      "Answer": "f0dc96ae41361a4a",
+      "FirstMs": 437.8049,
+      "AgainMs": 446.6402,
+      "CpuMs": 446.875,
+      "AllocatedBytes": 300899835
+    },
+    {
+      "Name": "id, middle of it",
+      "Text": "contains(RequestId, \u0027q-37fc7cb1c7c01b\u0027)",
+      "Rows": 1,
+      "Answer": "0d61866f8789d819",
+      "FirstMs": 59.4146,
+      "AgainMs": 0.8656,
+      "CpuMs": 1.6876163873370578,
+      "AllocatedBytes": 93185
+    },
+    {
+      "Name": "words of a message",
+      "Text": "HTTP Method",
+      "Rows": 500,
+      "Answer": "5557d6d571c9fdb1",
+      "FirstMs": 60.1164,
+      "AgainMs": 2.6705,
+      "CpuMs": 3.531073446327684,
+      "AllocatedBytes": 2910072
+    },
+    {
+      "Name": "id, end of it",
+      "Text": "endsWith(RequestId, \u0027b1c7c01bed\u0027)",
+      "Rows": 1,
+      "Answer": "0d61866f8789d819",
+      "FirstMs": 289.9346,
+      "AgainMs": 310.9375,
+      "CpuMs": 306.25,
+      "AllocatedBytes": 262590568
+    },
+    {
+      "Name": "id, as plain text",
+      "Text": "\u0022req-37fc7cb1c7c01bed\u0022",
+      "Rows": 1,
+      "Answer": "0d61866f8789d819",
+      "FirstMs": 46.4081,
+      "AgainMs": 1.18,
+      "CpuMs": 2.044753086419753,
+      "AllocatedBytes": 1324845
+    },
+    {
+      "Name": "short list, rare value",
+      "Text": "Path = \u0027/dealer/api/wallet\u0027",
+      "Rows": 500,
+      "Answer": "90d355cf3c5a2b8e",
+      "FirstMs": 132.3183,
+      "AgainMs": 31.618,
+      "CpuMs": 38.541666666666664,
+      "AllocatedBytes": 24279185
+    },
+    {
+      "Name": "number, 0.1 % of them",
+      "Text": "Elapsed \u003E 4940.4",
+      "Rows": 453,
+      "Answer": "9e23d786a7bf9800",
+      "FirstMs": 289.4849,
+      "AgainMs": 286.9989,
+      "CpuMs": 284.375,
+      "AllocatedBytes": 262598398
+    },
+    {
+      "Name": "number, half of them",
+      "Text": "Elapsed \u003E 51.21",
+      "Rows": 500,
+      "Answer": "1f8888c9f89d2e9f",
+      "FirstMs": 30.9132,
+      "AgainMs": 25.7832,
+      "CpuMs": 29.41176470588235,
+      "AllocatedBytes": 40626949
+    },
+    {
+      "Name": "count by level",
+      "Text": "select count(*) group by @l",
+      "Rows": 6,
+      "Answer": "7f6507f0fba3c6b4",
+      "FirstMs": 113.1073,
+      "AgainMs": 97.11525,
+      "CpuMs": 145.83333333333334,
+      "AllocatedBytes": 452109
+    },
+    {
+      "Name": "count by service",
+      "Text": "select count(*) group by @service",
+      "Rows": 5,
+      "Answer": "7c754843823b17e8",
+      "FirstMs": 317.497,
+      "AgainMs": 309.2339,
+      "CpuMs": 309.375,
+      "AllocatedBytes": 262602577
+    },
+    {
+      "Name": "count by template",
+      "Text": "select count(*) group by @mt",
+      "Rows": 13,
+      "Answer": "c9902c9cc0972cfb",
+      "FirstMs": 314.9019,
+      "AgainMs": 343.5822,
+      "CpuMs": 350,
+      "AllocatedBytes": 262607264
+    },
+    {
+      "Name": "count where id",
+      "Text": "select count(*) where RequestId = \u0027req-37fc7cb1c7c01bed\u0027",
+      "Rows": 1,
+      "Answer": "5ee1bb7b2a86558f",
+      "FirstMs": 61.4036,
+      "AgainMs": 1.437,
+      "CpuMs": 3.500405844155844,
+      "AllocatedBytes": 101759
+    },
+    {
+      "Name": "count where number",
+      "Text": "select count(*) where Elapsed \u003E 4940.4",
+      "Rows": 1,
+      "Answer": "565ce9696c0cc237",
+      "FirstMs": 335.296,
+      "AgainMs": 303.8965,
+      "CpuMs": 303.125,
+      "AllocatedBytes": 262595755
+    },
+    {
+      "Name": "average by short list",
+      "Text": "select count(*), avg(Elapsed), max(Elapsed) group by Path",
+      "Rows": 7,
+      "Answer": "f44dc47f99e883af",
+      "FirstMs": 654.8853,
+      "AgainMs": 613.7581,
+      "CpuMs": 625,
+      "AllocatedBytes": 296451481
+    }
+  ]
+}
