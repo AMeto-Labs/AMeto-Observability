@@ -645,14 +645,18 @@ internal sealed class PageFilter : PageRowFilter
     /// <para>The columns say where a term is NOT. The template is a column, and a text of the
     /// properties is in a column of bytes: a column of text, or — a text inside a list, or inside
     /// a map deeper than a page pulls apart — between the other bytes of a value kept as it
-    /// arrived, where MessagePack has it as the bytes it is. What no column shows — an exception,
-    /// a row kept whole — is on rows the page can name
-    /// (<see cref="PageColumns.MarkRowsWithException"/>, <see cref="PageColumns.MarkRowsKeptWhole"/>).
-    /// So a row that is none of those, whose template does not hold the term and none of whose
-    /// values does, cannot hold it; and a row that lacks ONE term is not a match. Every other row
-    /// is left to the evaluator, and no row is vouched for: a column may hold what the event
-    /// does not show to free text — the value a later one of the same name replaces, a key or a
-    /// number that reads as the term among the bytes of a list.</para>
+    /// arrived, where MessagePack has it as the bytes it is. The exception is kept as the bytes
+    /// a row is built with, and its type and message are searched in them by the evaluator's own
+    /// search (<see cref="ExceptionInfo.RootTextContains"/>); bytes that do not read, on which
+    /// the evaluator throws, may hold any term. Only the rows that have one are visited
+    /// (<see cref="PageColumns.MarkRowsWithException"/>): of most pages that is few, or none.
+    /// What no column shows — a row kept whole — is on rows the page can name
+    /// (<see cref="PageColumns.MarkRowsKeptWhole"/>). So a row that is not one of those, whose
+    /// template does not hold the term, whose exception does not, and none of whose values
+    /// does, cannot hold it; and a row that lacks ONE term is not a match.
+    /// Every other row is left to the evaluator, and no row is vouched for: a column may hold
+    /// what the event does not show to free text — the value a later one of the same name
+    /// replaces, a key or a number that reads as the term among the bytes of a list.</para>
     ///
     /// <para>A column is asked as a whole first: its values taken together, decoded once, do not
     /// hold the term — then none of them does, and no slot is judged. That is exact for a term
@@ -672,9 +676,7 @@ internal sealed class PageFilter : PageRowFilter
     ///
     /// <para>All of that reads every text of the page, which is not worth a few rows: of a page
     /// the read wants less than one row in <see cref="FreeTextWantedShare"/> of — the rows an
-    /// index named, the edge of a window — nothing is said, and those rows are built as before.
-    /// Nor is a page read whose every row the columns do not answer for — errors, each with its
-    /// exception: there is no row there to turn down.</para>
+    /// index named, the edge of a window — nothing is said, and those rows are built as before.</para>
     /// </summary>
     private sealed class FreeTextLeaf : Node
     {
@@ -708,18 +710,36 @@ internal sealed class PageFilter : PageRowFilter
             var page  = scan.Page;
             int rows  = scan.Rows, words = scan.Words;
 
-            // For each term the rows that MAY hold it, and before them the rows the columns do
-            // not answer for, which may hold any.
+            // For each term the rows that MAY hold it, and before them the rows kept whole, which
+            // no column shows and which may hold any.
             ulong[] sets = ArrayPool<ulong>.Shared.Rent((n + 1) * words);
             bool[]  hits = ArrayPool<bool>.Shared.Rent(n);
             try
             {
                 Span<ulong> unread = sets.AsSpan(n * words, words);
                 unread.Clear();
-                page.MarkRowsWithException(unread);
                 page.MarkRowsKeptWhole(unread);
-                if (Wanted(unread) >= rows) return;
                 for (int t = 0; t < n; t++) unread.CopyTo(sets.AsSpan(t * words, words));
+
+                // The exception: its type and its message, searched in the bytes the row would be
+                // built with — of the rows that have one, which the page names where it named the
+                // rows kept whole, every term having those by now.
+                Span<ulong> with = unread;
+                with.Clear();
+                page.MarkRowsWithException(with);
+                for (int w = 0; w < words; w++)
+                {
+                    for (ulong left = with[w]; left != 0; left &= left - 1)
+                    {
+                        ulong bit   = left & (0UL - left);
+                        var payload = page.ExceptionOf((w << 6) + BitOperations.TrailingZeroCount(left));
+                        for (int t = 0; t < n; t++)
+                        {
+                            if (ExceptionInfo.TryRootTextContains(payload, _terms[t], out bool holds) && !holds) continue;
+                            sets[t * words + w] |= bit;
+                        }
+                    }
+                }
 
                 // The template: a text every row has, judged once for each the page holds.
                 PageText templates = page.Templates;

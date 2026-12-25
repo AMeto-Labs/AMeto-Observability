@@ -150,6 +150,99 @@ public sealed class ExceptionFieldUtf8Tests
         Assert.False(ExceptionInfo.TryReadFieldUtf8(one, ExceptionInfo.Field.Message, out _, out _));
     }
 
+    // ── The root's type and message, searched for a term ───────────────────
+
+    private static readonly string[] Terms = ["T", "m", "exception", "boom", "last", "first", "bad", "\uFFFD", "ключ", "System", "plain", "zzzz"];
+
+    /// <summary>
+    /// <see cref="ExceptionInfo.TryRootTextContains"/> is <see cref="ExceptionInfo.RootTextContains"/>
+    /// where that answers. A page of a segment turns rows down for free text by it, with no event
+    /// built, so the two must say the same of every shape.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void A_term_is_in_the_root_where_RootTextContains_finds_it(string shape)
+    {
+        byte[] bytes = Payloads[shape];
+        foreach (string term in Terms)
+        {
+            bool expected = ExceptionInfo.RootTextContains(bytes, term);
+            Assert.True(ExceptionInfo.TryRootTextContains(bytes, term, out bool contains), $"{shape}: not read for '{term}'");
+            Assert.True(expected == contains, $"{shape}: '{term}' is {(contains ? "found" : "not found")}");
+        }
+    }
+
+    /// <summary>
+    /// Where <see cref="ExceptionInfo.RootTextContains"/> throws, the search says it does not
+    /// read and finds nothing; where it answers — a term the type holds is found before a faulty
+    /// message is looked at — the answer is the same.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Faulty))]
+    public void A_root_RootTextContains_throws_on_is_not_read(string shape, byte[] bytes)
+    {
+        foreach (string term in Terms)
+        {
+            bool expected = false;
+            var fault = Record.Exception(() => { expected = ExceptionInfo.RootTextContains(bytes, term); });
+
+            bool read = ExceptionInfo.TryRootTextContains(bytes, term, out bool contains);
+            Assert.True(read == fault is null, $"{shape}: '{term}' is {(read ? "read" : "not read")}, and RootTextContains {(fault is null ? "answers" : "throws " + fault.GetType().Name)}");
+            Assert.True(contains == expected, $"{shape}: '{term}'");
+        }
+    }
+
+    /// <summary>The premise of the two theories above: a term is found and is not, and a faulty payload faults and answers.</summary>
+    [Fact]
+    public void The_terms_are_found_and_not_and_the_faulty_payloads_fault_and_answer()
+    {
+        int found = 0, missed = 0;
+        foreach (byte[] bytes in Payloads.Values)
+        foreach (string term in Terms)
+        {
+            if (ExceptionInfo.RootTextContains(bytes, term)) found++;
+            else missed++;
+        }
+        Assert.True(found >= 40 && missed >= 40, $"{found} found, {missed} not");
+
+        int thrown = 0, answered = 0, foundBeforeTheFault = 0;
+        foreach (object?[] row in Faulty())
+        foreach (string term in Terms)
+        {
+            byte[] bytes = (byte[])row[1]!;
+            bool contains = false;
+            if (Record.Exception(() => { contains = ExceptionInfo.RootTextContains(bytes, term); }) is not null) thrown++;
+            else answered++;
+            if (contains) foundBeforeTheFault++;
+        }
+        Assert.True(thrown >= 20 && answered >= 20 && foundBeforeTheFault >= 5, $"{thrown} faults, {answered} answers, {foundBeforeTheFault} of them found");
+
+        byte[] one = MapBytes(("type", "T"), ("msg", true));
+        Assert.True(ExceptionInfo.TryRootTextContains(one, "t", out bool inType));
+        Assert.True(inType);
+        Assert.False(ExceptionInfo.TryRootTextContains(one, "m", out bool inMessage));
+        Assert.False(inMessage);
+    }
+
+    [Fact]
+    public void Searching_the_root_allocates_nothing()
+    {
+        ReadOnlyMemory<byte> bytes = Payloads["canonical"];
+        int found = 0;
+        void Search()
+        {
+            if (ExceptionInfo.TryRootTextContains(bytes, "boom", out bool boom) && boom) found++;
+            if (ExceptionInfo.TryRootTextContains(bytes, "zzzz", out bool none) && none) found++;
+        }
+
+        for (int i = 0; i < 100; i++) Search();
+        found = 0;
+        // Searched in up to five windows, the fewest held to nothing (AllocationWindows).
+        var searching = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) Search(); });
+        Assert.True(searching.Fewest == 0, $"2 000 searches allocated on the heap in every window: {searching}");
+        Assert.True(found >= 1_000);
+    }
+
     [Fact]
     public void Reading_a_field_allocates_nothing()
     {

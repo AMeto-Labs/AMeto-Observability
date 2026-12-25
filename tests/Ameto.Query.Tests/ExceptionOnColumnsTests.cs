@@ -16,8 +16,9 @@ namespace Ameto.Query.Tests;
 /// A field of an event's exception — its type, its message, its stack trace, the type and the
 /// message of its inner one, whether there is one at all — is read off the bytes a page keeps the
 /// exception in, with no row built: by a filter (<c>PageFilter.ExceptionLeaf</c>) and by an
-/// aggregation that groups or counts by it (<c>AggregationExecutor.ColumnRows</c>). Through the
-/// real executor, over real flushed segments.
+/// aggregation that groups or counts by it (<c>AggregationExecutor.ColumnRows</c>). Free text,
+/// which reads the type and the message, is turned down off the same bytes
+/// (<c>PageFilter.FreeTextLeaf</c>). Through the real executor, over real flushed segments.
 ///
 /// <para>ANSWERS: the rows of a filter are the ones a read of everything, filtered in memory by the
 /// evaluator, gives; the table of an aggregation is the one an executor that has nothing but the
@@ -208,11 +209,30 @@ public sealed class ExceptionOnColumnsTests(ExceptionOnColumnsTests.Store store)
         "boom", "@x.type = 'System.InvalidOperationException' and boom", "@x.type = 'T' or boom", "not boom and has(@x.message)",
     ];
 
+    /// <summary>
+    /// Free text alone. It reads an exception's type and its message and no other part of it, and
+    /// a page turns down the rows whose exception lacks a term by the evaluator's own search of
+    /// the bytes — over every shape: a type that is absent or nil and reads as <c>Exception</c>,
+    /// a repeated key, a legacy string, text that is not UTF-8.
+    /// </summary>
+    internal static readonly string[] FreeText =
+    [
+        "TimeoutException", "timeout", "InvalidOperation", "Exception", "'System.Exception'", "'only a message'", "'typed nil'", "'typed empty'",
+        "last", "first", "'plain text'", "bad", "'\uFFFD'", "'bad\uFFFD'", "Ошибка", "'ключ 😀'", "42", "'2.5'", "NaN", "L1",
+        // Not read: an inner exception, a stack trace, the value of a key that is none of an exception's.
+        "disk", "I2", "'at A.B()'", "'inner as a plain string'", "ignored", "'value of a nil key'", "'not an inner'",
+        // More terms than one, each where it is: both in the exception, or one there and one in a value.
+        "boom quoted", "boom InvalidOperation", "boom TimeoutException", "InvalidOperation canonical", "boom 'type only'", "Timeout 'upper type'",
+        "Exception legacy", "last boom", "not TimeoutException", "not Exception and has(@x)", "boom or 'typed nil'", "last and @l = 'Error'",
+        "not (boom or timeout) and Row < 600",
+    ];
+
     public static TheoryData<string> Filters()
     {
         var data = new TheoryData<string>();
         foreach (string filter in AnsweredWhole) data.Add(filter);
         foreach (string filter in BesideFreeText) data.Add(filter);
+        foreach (string filter in FreeText) data.Add(filter);
         return data;
     }
 
@@ -338,6 +358,50 @@ public sealed class ExceptionOnColumnsTests(ExceptionOnColumnsTests.Store store)
         long made = SegmentReader.RowsMaterialised;
         Assert.Equal(owed, (await RunAsync(filter, forward: false)).Count);
         Assert.Equal(owed, SegmentReader.RowsMaterialised - made);
+    }
+
+    /// <summary>
+    /// Free text builds the rows that may hold every term, and no other. Here a term is one only
+    /// an exception holds — or, the second of two, a value a column has the text of — so those
+    /// rows are the matches: a row whose exception lacks the term is not built to be asked.
+    /// </summary>
+    [Theory]
+    [InlineData("TimeoutException")]
+    [InlineData("boom")]
+    [InlineData("'only a message'")]
+    [InlineData("Exception")]
+    [InlineData("'plain text'")]
+    [InlineData("'\uFFFD'")]
+    [InlineData("Ошибка")]
+    [InlineData("42")]
+    [InlineData("boom quoted")]
+    [InlineData("InvalidOperation canonical")]
+    [InlineData("Timeout 'upper type'")]
+    public async Task FreeTextBuildsTheRowsWhoseExceptionHoldsTheTerm(string filter)
+    {
+        var everything = await RunAsync(null, forward: true);
+        int owed       = everything.Count(CompiledFilter.Compile(filter).Matches);
+        Assert.InRange(owed, 1, Rows - 1);
+
+        long made = SegmentReader.RowsMaterialised;
+        Assert.Equal(owed, (await RunAsync(filter, forward: true)).Count);
+        Assert.Equal(owed, SegmentReader.RowsMaterialised - made);
+    }
+
+    /// <summary>Two terms that are each in the pages and in no one row together: pages are opened, and no row is built.</summary>
+    [Theory]
+    [InlineData("boom 'type only'")]
+    [InlineData("'only a message' canonical")]
+    [InlineData("last boom")]
+    public async Task FreeTextBuildsNoRowWhereNoneHoldsEveryTerm(string filter)
+    {
+        var everything = await RunAsync(null, forward: true);
+        Assert.Equal(0, everything.Count(CompiledFilter.Compile(filter).Matches));
+
+        long made = SegmentReader.RowsMaterialised, opened = SegmentReader.PagesOpened;
+        Assert.Empty(await RunAsync(filter, forward: true));
+        Assert.Equal(0, SegmentReader.RowsMaterialised - made);
+        Assert.True(SegmentReader.PagesOpened > opened, "no page was opened: the index answered, and the rows were never asked");
     }
 
     // ── An aggregation ───────────────────────────────────────────────────────
@@ -634,6 +698,57 @@ public sealed class ExceptionOnColumnsOddStoresTests : IAsyncLifetime
         Assert.Equal(0, SegmentReader.RowsMaterialised - made);
         Assert.Equal(3, table.Rows.Count);
         AggregationColumnsTests.AssertSame(await new AggregationExecutor(new AggregationColumnsTests.EventsOnly(query)).ExecuteAsync(apart, null, null), table);
+    }
+
+    /// <summary>
+    /// Free text over an exception that does not read. The evaluator searches the type, then the
+    /// message, and throws at the one that is no string — so a term the type holds is found with
+    /// no fault, and any other term is the fault. A page does the same by not answering for such
+    /// a row: it is neither turned down nor let through unasked.
+    /// </summary>
+    [Fact]
+    public async Task FreeTextOverAnExceptionThatDoesNotReadIsTheEvents()
+    {
+        const int rows = 400;
+        static byte[]? Of(int i) => (i % 40) switch
+        {
+            7    => MapBytes(("type", "Quux"), ("msg", true)),
+            < 20 => MapBytes(("type", i % 2 == 0 ? "Quux" : "Zed"), ("msg", "m" + i % 3)),
+            _    => null,
+        };
+        var query = await StoreAsync("free-text-no-string-message", rows, Of);
+        var everything = await RunAsync(query, null);
+
+        // Found before the message is looked at: the rows are the evaluator's, the faulty ones among them, and no other is built.
+        foreach (string filter in new[] { "quux", "settle quux" })
+        {
+            var compiled = CompiledFilter.Compile(filter);
+            ulong[] owed = everything.Where(compiled.Matches).Select(static e => e.Id.RawValue).ToArray();
+            Assert.Equal(rows / 40 * 11, owed.Length);
+
+            long made = SegmentReader.RowsMaterialised;
+            Assert.Equal(owed, (await RunAsync(query, filter)).Select(static e => e.Id.RawValue).ToArray());
+            Assert.Equal(owed.Length, SegmentReader.RowsMaterialised - made);
+        }
+
+        // Not found in the type: the message is looked at, and the fault is the one it was.
+        foreach (string filter in new[] { "zed", "m1", "quux m1", "not zed" })
+        {
+            var matcher = CompiledFilter.Compile(filter);
+            var fault   = Record.Exception(() => everything.Count(matcher.Matches));
+            Assert.True(fault is not null, $"{filter}: the evaluator does not fault");
+
+            var fromRows = await Record.ExceptionAsync(() => RunAsync(query, filter));
+            Assert.True(fromRows is not null, $"{filter}: no fault from the rows");
+            Assert.Equal(fault.GetType(), fromRows.GetType());
+
+            var parsed      = AggregationParser.Parse($"select count(*) where {filter}");
+            var fromEvents  = await Record.ExceptionAsync(() => new AggregationExecutor(new AggregationColumnsTests.EventsOnly(query)).ExecuteAsync(parsed, null, null));
+            var fromColumns = await Record.ExceptionAsync(() => new AggregationExecutor(query).ExecuteAsync(parsed, null, null));
+            Assert.True(fromEvents is not null, $"{filter}: no fault from events");
+            Assert.True(fromColumns is not null, $"{filter}: no fault from columns");
+            Assert.Equal(fromEvents.GetType(), fromColumns.GetType());
+        }
     }
 
     /// <summary>

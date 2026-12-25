@@ -641,6 +641,7 @@ internal static partial class LogEngineBaseline
 
         private readonly Dictionary<string, int>  _services = [], _templates = [], _exceptions = [];
         private readonly SortedDictionary<string, Prop> _props = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _failed = new(StringComparer.Ordinal);   // by property: an id-like value of an event that has an exception
         private string? _trace;
         private long _events;
 
@@ -670,7 +671,14 @@ internal static partial class LogEngineBaseline
                 // A name that needs no quoting, so a question is about the search and not the parser.
                 if (!k.All(char.IsAsciiLetterOrDigit) || !char.IsAsciiLetter(k[0])) continue;
                 if (!_props.TryGetValue(k, out var p)) _props[k] = p = new Prop();
-                if (v is string s) { p.Strings++; if (s.Length is > 0 and <= 128 && !s.Contains('\'')) Count(p.Values, s); }
+                if (v is string s)
+                {
+                    p.Strings++;
+                    if (s.Length is > 0 and <= 128 && !s.Contains('\'')) Count(p.Values, s);
+                    // The first in ordinal order, so that the question is the same from run to run.
+                    if (ev.HasException && s.Length is >= 12 and <= 128 && !s.Contains('\'') && !s.Contains('"')
+                        && (!_failed.TryGetValue(k, out string? least) || string.CompareOrdinal(s, least) < 0)) _failed[k] = s;
+                }
                 else if (v is sbyte or byte or short or ushort or int or uint or long or ulong or float or double
                          && p.Numbers++ % 16 == 0) p.Sample.Add(Convert.ToDouble(v, CultureInfo.InvariantCulture));
             }
@@ -738,6 +746,12 @@ internal static partial class LogEngineBaseline
                 // A field of the exception under an aggregate: every row that passes the page index is counted.
                 q.Add(new("count where exception",   $"select count(*) where @x.type = {Q(Top(_exceptions))}"));
                 q.Add(new("count by exception type", "select count(*) group by @x.type"));
+            }
+            if (_failed.TryGetValue(idName, out string? failed))
+            {
+                // Plain text that lands on pages of failures, where every row has an exception:
+                // a row is built only if its texts — the exception's type and message among them — may hold the term.
+                q.Add(new("id of a failure, as plain text", "\"" + failed + "\""));
             }
             return [.. q];
         }

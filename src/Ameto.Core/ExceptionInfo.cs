@@ -754,6 +754,26 @@ public sealed class ExceptionInfo
         return typeIsDefault && Contains(DefaultType, term);
     }
 
+    /// <summary>
+    /// <see cref="RootTextContains"/> for a reader that must not fault: a page of a segment
+    /// turning down the rows free text cannot match, none of which it builds. False where
+    /// <see cref="RootTextContains"/> throws — the bytes do not read — and its caller then
+    /// leaves the row to the event, which throws as it did before.
+    /// </summary>
+    public static bool TryRootTextContains(ReadOnlyMemory<byte> bytes, string term, out bool contains)
+    {
+        try
+        {
+            contains = RootTextContains(bytes, term);
+            return true;
+        }
+        catch (Exception ex) when (FileBounds.DescribesContent(ex))
+        {
+            contains = false;
+            return false;
+        }
+    }
+
     /// <summary>The Type a payload takes when it does not carry one — see <see cref="ReadAtDepth"/>.</summary>
     private const string DefaultType = "Exception";
 

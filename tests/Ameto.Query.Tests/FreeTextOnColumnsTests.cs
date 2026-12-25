@@ -18,9 +18,10 @@ namespace Ameto.Query.Tests;
 /// type or message, or in a text among its properties — in a list or a nested map of them too.
 /// A page's columns say where a term is NOT: the template is a column, and every text of the
 /// properties is in a column of bytes — a column of text, or between the other bytes of a value
-/// kept as it arrived: a list, a map nested deeper than a page pulls apart. What no column shows
-/// — an exception, a row kept whole — is on rows the page names. A row ruled out is not built;
-/// every other row is put to the evaluator as before.</para>
+/// kept as it arrived: a list, a map nested deeper than a page pulls apart. The exception is kept
+/// as the bytes a row is built with, and its type and its message are searched in them as the
+/// evaluator searches them. What no column shows — a row kept whole — is on rows the page names.
+/// A row ruled out is not built; every other row is put to the evaluator as before.</para>
 ///
 /// <para>The rows here are the cases that could lose a row or bring a wrong one: a term in each of
 /// the places free text reads; in a place it does not read (a number, a service name, a map
@@ -200,6 +201,10 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         "needle", "NEEDLE", "Needle", "'needle in'", "eedl", "hay", "thread", "snap", "'gateway timeout'", "TimeoutException",
         "edgeneedle", "deepneedle", "'Needle & Sons'", "GET", "get", "took", "'seen by'", "request", "zzzznothing", "'second'", "'first needle'",
         "zweite", "'erste nadel'", "nadel", "'whole needle'", "filler", "'filler-a0'", "'filler-b79'", "'at the end'",
+        // In an exception's type and in its message, alone and beside a term a value holds.
+        "'the needle broke'", "BrokenException", "'System.Exception'", "System", "Exception", "InvalidOperation needle", "snap Needle",
+        "'gateway timeout' TimeoutException", "gateway snap", "not snap", "not TimeoutException", "not Exception", "snap or thread",
+        "'at the end' and has(@x)", "Exception and not needle",
         // Where it does not read: a number, a service's name, bytes.
         "12345", "'Needle.Svc'", "Ledger", "'Ledger.Post'",
         // What only two neighbours spell, in characters and in bytes; and the character bytes that are not text decode to.
@@ -265,10 +270,14 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         Assert.Equal(["two", "both", "exboth"], store.Hot["needle thread"]);
         Assert.Equal(["extype"], store.Hot["needle snap"]);
         Assert.Equal(["exmiss"], store.Hot["TimeoutException"]);
+        Assert.Equal(["exboth", "lastex"], store.Hot["'System.Exception'"]);
+        Assert.Equal(["exmsg", "extype", "exmiss", "exboth", "lastex"], store.Hot["Exception"]);
+        Assert.Equal(["exmsg"], store.Hot["InvalidOperation needle"]);
+        Assert.Empty(store.Hot["gateway snap"]);
     }
 
-    /// <summary>The rows no column has the texts of, which the evaluator is left: one with an exception, one kept whole.</summary>
-    private static bool LeftToTheEvaluator(Row row) => row.Exception is not null || row.Whole;
+    /// <summary>The rows no column has the texts of, which the evaluator is left: the one kept whole.</summary>
+    private static bool LeftToTheEvaluator(Row row) => row.Whole;
 
     /// <summary>
     /// A row the columns rule out is not built. Built are the rows the columns do not answer for
@@ -279,35 +288,49 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     /// <item><c>needle</c>: note, upper, nested, template, two, twice, both, which have it in a
     /// column of text; and list, bytes, deep, atdepth, which have it in a value kept as its
     /// bytes — a list's element, bytes that are no text, a map nested out of free text's reach
-    /// and one within it: the evaluator tells those apart, the columns do not. The row whose list
-    /// holds another word is not built;</item>
+    /// and one within it: the evaluator tells those apart, the columns do not; and exmsg, extype,
+    /// exboth, lastex, which have it in their exception's message or type. The row whose list
+    /// holds another word is not built, nor the row whose exception does;</item>
+    /// <item>a term an exception's type has, or its message: the rows whose exception has it,
+    /// and no other row with an exception; a term only a stack trace has: none;</item>
     /// <item>a term two neighbours of a column spell together, in characters (<c>xxneedleyy</c>)
     /// or in bytes (<c>cafétail</c>): none — and for <c>é</c>, which those bytes spell too, only
     /// the row that has it;</item>
     /// <item>U+FFFD, which bytes that are not UTF-8 decode to: the two rows whose text has such
     /// bytes, and the six that have a value kept as its bytes, of which nothing can be said —
     /// one of them a list with such a text in it, which the bytes of the list do not show;</item>
-    /// <item>two terms: the rows that have both, not the rows that have one;</item>
+    /// <item>two terms: the rows that have both — the two in a value, the two in an exception,
+    /// or one in each — not the rows that have one;</item>
     /// <item><c>request</c>, which the template of every row but one has: all the rows the
     /// columns answer for but that one.</item>
     /// </list>
     /// </summary>
     [Theory]
     [InlineData("zzzznothing", 0)]
-    [InlineData("needle", 11)]
+    [InlineData("needle", 15)]
     [InlineData("hay", 4)]
+    [InlineData("snap", 1)]
+    [InlineData("TimeoutException", 1)]
+    [InlineData("'System.Exception'", 2)]
+    [InlineData("System", 4)]
+    [InlineData("Exception", 5)]
+    [InlineData("'at the end'", 1)]
+    [InlineData("'Ledger.Post'", 0)]
+    [InlineData("needle snap", 1)]
+    [InlineData("InvalidOperation needle", 1)]
+    [InlineData("gateway snap", 0)]
     [InlineData("xxneedleyy", 0)]
     [InlineData("'cafétail'", 0)]
     [InlineData("'é'", 1)]
     [InlineData("'\uFFFD'", 8)]
     [InlineData("'\uFFFD\uFFFD'", 6)]
     [InlineData("'caf\uFFFD'", 7)]
-    [InlineData("needle thread", 2)]
-    [InlineData("thread needle", 2)]
+    [InlineData("needle thread", 3)]
+    [InlineData("thread needle", 3)]
     [InlineData("needle hay", 3)]
     [InlineData("12345", 0)]
     [InlineData("'Needle.Svc'", 0)]
-    [InlineData("request", 105)]
+    [InlineData("request", 110)]
     [InlineData("'erste nadel'", 1)]
     [InlineData("zweite", 1)]
     [InlineData("'second'", 1)]
@@ -350,11 +373,14 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
     /// <paramref name="offColumns"/> rows the columns answer for and no text of which has the term.
     /// </summary>
     [Theory]
-    [InlineData("not needle", 95)]
-    [InlineData("not (needle or hay)", 94)]
-    [InlineData("not zzzznothing", 106)]
-    [InlineData("not xxneedleyy", 106)]
-    [InlineData("not 'é'", 105)]
+    [InlineData("not needle", 96)]
+    [InlineData("not (needle or hay)", 95)]
+    [InlineData("not zzzznothing", 111)]
+    [InlineData("not xxneedleyy", 111)]
+    [InlineData("not 'é'", 110)]
+    [InlineData("not snap", 110)]
+    [InlineData("not TimeoutException", 110)]
+    [InlineData("not Exception", 106)]
     [InlineData("needle", 0)]
     [InlineData("needle thread", 0)]
     public async Task ACountAgreesWithTheEvaluator(string filter, int offColumns)
@@ -429,18 +455,10 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         }
     }
 
-    /// <summary>
-    /// A page whose every row the columns do not answer for — errors, each with its exception —
-    /// has no row free text could turn down, and none of its texts is read: the rows are built
-    /// and put to the evaluator, as before. One row without an exception, and the page is read.
-    /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task APageWhoseEveryRowIsLeftToTheEvaluatorIsNotRead(bool oneWithout)
+    /// <summary>Rows written for one test, flushed to one segment that has no index, and read by <paramref name="test"/>.</summary>
+    private static async Task OnAPageOfAsync(int rows, Func<int, Row> rowOf, Func<QueryExecutor, Task> test)
     {
-        const int rows = 40;
-        string dir = Path.Combine(Path.GetTempPath(), "ameto-freetext-errors-" + Guid.NewGuid().ToString("N"));
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-freetext-page-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var options = new ServerOptions { DataDirectory = dir, HotTier = new HotTierOptions { MaxAge = TimeSpan.FromHours(6) } };
         var engine  = new StorageEngine(
@@ -448,34 +466,74 @@ public class FreeTextOnColumnsTests(FreeTextOnColumnsTests.Store store) : IClass
         try
         {
             engine.IndexSinkFactory = static () => new Store.NoIndex();
-            var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
-
-            for (int i = 0; i < rows; i++)
-            {
-                int n = i;
-                bool bare = oneWithout && i == rows - 1;
-                Store.Write(engine, i, new Row(
-                    "error", 1, (ref MessagePackWriter w) => { w.Write("Note"); w.Write("ledger entry " + n); },
-                    bare ? null : Ex("System.TimeoutException", n == 7 ? "the needle broke" : "gateway timeout")));
-            }
+            for (int i = 0; i < rows; i++) Store.Write(engine, i, rowOf(i));
             await engine.FlushHotTierAsync();
             Assert.Single(engine.ListSegments());
 
-            foreach ((string filter, int owed) in new[] { ("needle", 1), ("zzzznothing", 0), ("ledger", rows), ("'entry 7'", 1) })
-            {
-                long made = SegmentReader.RowsMaterialised, read = PageFilter.TextColumnsRead;
-                Assert.Equal(owed, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: true)).Count);
-
-                Assert.Equal(oneWithout, PageFilter.TextColumnsRead > read);
-                bool turnedDown = oneWithout && filter is "needle" or "zzzznothing" or "'entry 7'";
-                Assert.Equal(turnedDown ? rows - 1 : rows, SegmentReader.RowsMaterialised - made);
-            }
+            await test(new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
         }
         finally
         {
             await engine.DisposeAsync();
             TestDataDirectory.Delete(dir);
         }
+    }
+
+    /// <summary>
+    /// A page of errors, each with its exception, is read as any other is. A row is turned down
+    /// whose template, values and exception all lack a term; built is the row that has every
+    /// term — in its exception's message, in its type, or one there and one in a value. It used
+    /// to be every row of such a page.
+    /// </summary>
+    [Fact]
+    public async Task APageOfErrorsIsRead_AndARowWhoseExceptionLacksATermIsNotBuilt()
+    {
+        const int rows = 40;
+        await OnAPageOfAsync(rows,
+            i => new Row("error", 1, (ref MessagePackWriter w) => { w.Write("Note"); w.Write("ledger entry " + i); },
+                         Ex(i % 4 == 0 ? "System.TimeoutException" : "Billing.PostingException", i == 7 ? "the needle broke" : "gateway timeout")),
+            async query =>
+            {
+                foreach ((string filter, int owed) in new[]
+                         {
+                             ("needle", 1), ("zzzznothing", 0), ("ledger", rows), ("'entry 7'", 1), ("gateway", rows - 1),
+                             ("TimeoutException", rows / 4), ("needle Posting", 1), ("needle TimeoutException", 0),
+                             ("gateway 'entry 7'", 0), ("'entry 8' TimeoutException", 1),
+                         })
+                {
+                    long made = SegmentReader.RowsMaterialised, read = PageFilter.TextColumnsRead;
+                    Assert.Equal(owed, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: true)).Count);
+
+                    Assert.True(PageFilter.TextColumnsRead > read, $"{filter}: no column of text was read");
+                    Assert.True(owed == SegmentReader.RowsMaterialised - made, $"{filter}: {SegmentReader.RowsMaterialised - made} rows built for {owed} matches");
+                }
+            });
+    }
+
+    /// <summary>
+    /// A row kept whole is the evaluator's, whatever the term: of a page of nothing else every
+    /// row is built and asked, as before. The one row such a page pulls apart is turned down.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARowKeptWholeIsBuiltWhateverTheTerm(bool onePulledApart)
+    {
+        const int rows = 40;
+        await OnAPageOfAsync(rows,
+            i => new Row("whole", 1, (ref MessagePackWriter w) => { w.Write("Note"); w.Write("ledger entry " + i); },
+                         Whole: !(onePulledApart && i == rows - 1)),
+            async query =>
+            {
+                foreach ((string filter, int owed) in new[] { ("zzzznothing", 0), ("ledger", rows), ("'entry 7'", 1) })
+                {
+                    long made = SegmentReader.RowsMaterialised;
+                    Assert.Equal(owed, (await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: true)).Count);
+
+                    bool turnedDown = onePulledApart && filter != "ledger";
+                    Assert.Equal(turnedDown ? rows - 1 : rows, SegmentReader.RowsMaterialised - made);
+                }
+            });
     }
 
     // ── A text of the reader's own ──────────────────────────────────────────────
