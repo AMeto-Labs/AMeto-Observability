@@ -5,7 +5,8 @@ namespace Ameto.Storage;
 
 /// <summary>
 /// The log files on the disk, by what holds them: the segments the catalog names and, outside it,
-/// the write-ahead logs, the segments set aside as damaged and those of an older format.
+/// the write-ahead logs, the segments set aside as damaged and those of an older format — with the
+/// copies kept of the older-format files whose events are served again (<c>*.seg.migrated</c>).
 /// </summary>
 public readonly record struct LogDiskUsage(long CatalogBytes, long WalBytes, long QuarantinedBytes, long OldFormatBytes)
 {
@@ -252,7 +253,7 @@ public sealed partial class StorageEngine
     {
         if (!limit.Enabled) return StorageLimitPlan.Nothing;
 
-        var  usage = MeasureLogDisk(out var oldFormat);
+        var  usage = MeasureLogDisk(out var oldFormat, out var copies);
         long disk  = FreeBytesCountingParkedDeletes();
         long owed  = 0, owedOver = 0;
         if (disk >= 0)
@@ -271,11 +272,31 @@ public sealed partial class StorageEngine
         if (disk >= 0)
         {
             disk = Counted(disk, freed);
-            (owed, _) = WrittenOff(owed, owedOver, disk);
+            (owed, owedOver) = WrittenOff(owed, owedOver, disk);
         }
 
         // Not positive when the terms freed enough: then no file is taken below, and nothing is left over.
         long need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out long overSize, out long overFree);
+
+        // The copies kept of older-format files go next, as a pass removes them, and are not in the
+        // count either: no event goes with them.
+        if (need > 0 && copies.Count > 0)
+        {
+            long fromCopies = 0;
+            copies.Sort(OldestCopyFirst);
+            foreach (var copy in copies)
+            {
+                if (fromCopies >= need) break;
+                fromCopies += copy.Bytes;
+            }
+            total -= fromCopies;
+            if (disk >= 0)
+            {
+                disk = Counted(disk, fromCopies);
+                (owed, owedOver) = WrittenOff(owed, owedOver, disk);
+            }
+            need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out overSize, out overFree);
+        }
 
         bool onlyLastDay = usage.QuarantinedBytes == 0;
         var  candidates  = OldestFirst(segments, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, expired, ref onlyLastDay);
@@ -376,12 +397,23 @@ public sealed partial class StorageEngine
     /// <summary>Under the merge gate: measures, and removes the oldest files until the limit holds or none is old enough.</summary>
     private StorageLimitRun RemoveOldestForLimit(StorageLimitSettings limit, DateTimeOffset now)
     {
-        var  usage = MeasureLogDisk(out var oldFormat);
+        var  usage = MeasureLogDisk(out var oldFormat, out var copies);
         long free  = FreeForLimit(out long disk, out long unfreed);
         long need  = Over(limit, usage.Total, free, out long overSize, out long overFree);
         var  cut   = new long[StorageLimitState.Levels];
         if (need <= 0)
             return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
+
+        // The copies kept of older-format files whose events are served again go before any log file:
+        // no event goes with them. Measured again after them: what is still passed is the log files'.
+        if (FreeKeptCopies(copies, need, overFree, disk) > 0)
+        {
+            usage = MeasureLogDisk(out oldFormat, out _);
+            free  = FreeForLimit(out disk, out unfreed);
+            need  = Over(limit, usage.Total, free, out overSize, out overFree);
+            if (need <= 0)
+                return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
+        }
 
         bool onlyLastDay = usage.QuarantinedBytes == 0;
         var  candidates  = OldestFirst(_segments.Values, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, null, ref onlyLastDay);
@@ -466,6 +498,54 @@ public sealed partial class StorageEngine
                 unkept.FreeBytes, limit.MinFreeBytes);
     }
 
+    /// <summary>The kept copies in the order they go: the one whose events were served again first, first.</summary>
+    private static readonly Comparison<OldFormatFile> OldestCopyFirst = static (a, b) =>
+    {
+        int byAge = a.MaxTicks.CompareTo(b.MaxTicks);
+        return byAge != 0 ? byAge : string.CompareOrdinal(a.Path, b.Path);
+    };
+
+    /// <summary>
+    /// Removes kept copies of older-format files (<c>*.seg.migrated</c>), the oldest first, until
+    /// <paramref name="need"/> bytes have gone or none is left, and returns the bytes removed. What
+    /// goes while the free space is still short is owed by the disk until it is seen to rise, as
+    /// with a log file removed for the limit.
+    /// </summary>
+    private long FreeKeptCopies(List<OldFormatFile> copies, long need, long overFree, long disk)
+    {
+        if (copies.Count == 0) return 0;
+        copies.Sort(OldestCopyFirst);
+
+        int  files   = 0;
+        long removed = 0, forFree = 0;
+        foreach (var copy in copies)
+        {
+            if (removed >= need) break;
+            try { _deleteOldFormatFile(copy.Path); }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Storage limit: the kept copy {File} could not be removed", copy.Path);
+                continue;
+            }
+            files++;
+            if (removed < overFree) forFree += copy.Bytes;
+            removed += copy.Bytes;
+        }
+        if (forFree > 0)
+            lock (_unfreedLock)
+            {
+                _unfreedBytes = Math.Min(StorageLimitSettings.MaxBytes, _unfreedBytes + forFree);
+                _unfreedBase  = disk;
+            }
+        if (files > 0)
+            _logger.LogInformation(
+                "Storage limit: removed {Files} kept copy(ies) of older-format log files, {Bytes:N0} bytes, before any log file: " +
+                "their events are served from the files written again",
+                files, removed);
+        return removed;
+    }
+
     /// <summary>
     /// Takes the merge gate, waiting for a merge that holds it: between two batches the gate is
     /// free for the maintenance loop's pause, so a wait of a few minutes meets it. False when the
@@ -527,9 +607,16 @@ public sealed partial class StorageEngine
     /// header names — its last write when the header cannot be read, late rather than early — for
     /// the limit to take the oldest of.
     /// </summary>
-    private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat)
+    private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat) => MeasureLogDisk(out oldFormat, out _);
+
+    /// <param name="copies">
+    /// The copies kept of older-format files whose events are served again (<c>*.seg.migrated</c>),
+    /// each with the moment that was — its last write. Counted with the files of an older format.
+    /// </param>
+    private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat, out List<OldFormatFile> copies)
     {
         oldFormat = new List<OldFormatFile>();
+        copies    = new List<OldFormatFile>();
         long wal = 0, quarantined = 0, old = 0;
         try
         {
@@ -545,6 +632,13 @@ public sealed partial class StorageEngine
                     oldFormat.Add(new OldFormatFile(file.FullName, length, maxTicks, (int)level));
                 else
                     oldFormat.Add(new OldFormatFile(file.FullName, length, file.LastWriteTimeUtc.Ticks, -1));
+            }
+            foreach (var file in segments.EnumerateFiles("*.seg" + MigratedMark))
+            {
+                long length = LengthOf(file);
+                if (length < 0) continue;
+                old += length;
+                copies.Add(new OldFormatFile(file.FullName, length, file.LastWriteTimeUtc.Ticks, -1));
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

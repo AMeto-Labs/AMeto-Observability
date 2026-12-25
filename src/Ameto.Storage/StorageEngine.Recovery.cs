@@ -25,12 +25,17 @@ public sealed partial class StorageEngine
         // meanwhile, and the catalog knows a segment by its node and id: two files of one id are
         // one entry there, and the other's events are served by nobody. Left out, their ids were
         // held only by the write-ahead log's name, and a start with no log left to name them
-        // handed them out again.
-        foreach (var file in Directory.EnumerateFiles(_segDir, "*.seg").Concat(Directory.EnumerateFiles(_segDir, "*.seg" + OldFormatMark)))
+        // handed them out again. The same for the copies kept of the files that were written again
+        // (*.seg.migrated): renamed back, each stands under the name of the segment that serves its
+        // events now, or of one a merge has taken since.
+        foreach (var file in Directory.EnumerateFiles(_segDir, "*.seg")
+                                      .Concat(Directory.EnumerateFiles(_segDir, "*.seg" + OldFormatMark))
+                                      .Concat(Directory.EnumerateFiles(_segDir, "*.seg" + MigratedMark)))
         {
             // {nodeId}-{segId}-{minTs}-{maxTs}.seg, or {nodeId}-{segId}.seg for a replica
             string name = Path.GetFileName(file);
             if (name.EndsWith(OldFormatMark, StringComparison.Ordinal)) name = name[..^OldFormatMark.Length];
+            else if (name.EndsWith(MigratedMark, StringComparison.Ordinal)) name = name[..^MigratedMark.Length];
             var parts = Path.GetFileNameWithoutExtension(name).Split('-');
             // An id near the end of the id space is no file this store wrote, and would wrap the floor
             // (see ReserveWalBlock): the catalog scan decides what the file is; the allocator ignores it.
@@ -133,6 +138,15 @@ public sealed partial class StorageEngine
             // said. Guarded like the line above: a throw from here would replace what ended the scan.
             try { SayOldFormatSetAside(in oldFormat); }
             catch (Exception) { /* the line is lost; what ended the scan is not */ }
+
+            // And which keys have a file of an older format on disk — before this task completes, and so
+            // before a merge may plan: a segment served under such a key is that file's twin
+            // (HasOldFormatTwin). A listing that fails is asked again by whoever needs the answer.
+            try
+            {
+                if (TryNoteOldFormatKeys()) NoteOldFormatWaitingAtStart();
+            }
+            catch (Exception) { /* asked again */ }
 
             // Recording stops with the last scan, and what it recorded goes with it.
             lock (_scanDeleteGate)
@@ -338,14 +352,15 @@ public sealed partial class StorageEngine
                     continue;
                 }
 
-                // AN OLDER FORMAT IS NOT TORN BYTES EITHER. The file is whole, and this build reads
-                // none of it by decision: logs written before the format changed are not migrated. Set
-                // aside under a name of its own, .seg.old, and counted, to be said ONCE when the scan
-                // ends: an upgraded store holds hundreds of them, and the branch below gave each an
-                // Error calling it unreadable and a name, .seg.corrupt, that nothing ever removes.
-                // Retention removes a .seg.old when the period of the file's own events has passed
-                // (DeleteExpiredOldFormatFiles), and until then the build that wrote it reads it again
-                // once it is renamed back. The store is not Degraded: nothing that should be served
+                // AN OLDER FORMAT IS NOT TORN BYTES EITHER. The file is whole, and the reader of
+                // segments reads none of it. Set aside under a name of its own, .seg.old, and counted,
+                // to be said ONCE when the scan ends: an upgraded store holds hundreds of them, and the
+                // branch below gave each an Error calling it unreadable and a name, .seg.corrupt, that
+                // nothing ever removes. A .seg.old is written again in this build's format in the
+                // background (MigrateOldFormatOnceAsync); one that is not — the migration is off, or
+                // the file cannot be written again — is removed by retention when the period of its
+                // own events has passed (DeleteExpiredOldFormatFiles). Until either, the build that
+                // wrote it reads it again once it is renamed back. The store is not Degraded: nothing that should be served
                 // is missing. Recorded as REJECTED like a torn file, and before the rename, for the
                 // reason given below: events of it that a spill file or a WAL still holds are written
                 // again by the despill, in the format this build reads.
@@ -432,23 +447,28 @@ public sealed partial class StorageEngine
 
     /// <summary>
     /// One line for all the files of an older format a scan met, and a Warning: nothing is wrong with
-    /// them, but an operator who upgraded must be told once that the logs of before are not served,
-    /// where they are and what will happen to them. Said by whatever ends the scan (see
+    /// them, but an operator who upgraded must be told once that the logs of before are not served
+    /// yet, where they are and what will happen to them. Said by whatever ends the scan (see
     /// <see cref="LoadSegmentCatalog"/>): a scan that shutdown stopped has renamed what it has renamed.
     /// </summary>
     private void SayOldFormatSetAside(in OldFormatTally met)
     {
         if (met.SetAside + met.Kept == 0) return;
+        string next = _options.LogMigration.Enabled
+            ? "they are written again in this build's format in the background, the newest first, and the events of each " +
+              "are served once it is done (Ameto:LogMigration:Enabled turns this off); a file that cannot be written again " +
+              "is removed by retention when the period of its own events has passed"
+            : "writing them again is turned off (Ameto:LogMigration:Enabled), and retention removes each when the period " +
+              "of its own events has passed, as it would have";
         _logger.Log(
             Microsoft.Extensions.Logging.LogLevel.Warning, met.WhyKept,
             "{Count} log segment file(s) in {Dir} were written in an older segment format (v{Lowest} to v{Highest}) " +
-            "than this build reads (v{Supported}): their events are not served — logs written before the format " +
-            "changed are not migrated. {SetAside} file(s), {Bytes:N0} bytes, are set aside as .seg.old: retention " +
-            "removes each when the period of its own events has passed, as it would have, and until then the " +
-            "build that wrote them reads them again once they are renamed back to .seg. {Kept} could not be " +
-            "renamed and stay under their names, unread: the next start sets them aside.",
+            "than this build reads (v{Supported}): their events are not served yet. {SetAside} file(s), {Bytes:N0} bytes, " +
+            "are set aside as .seg.old: {Next}. Until then the build that wrote them reads them again once they are " +
+            "renamed back to .seg. {Kept} could not be renamed and stay under their names, unread: the next start " +
+            "sets them aside.",
             met.SetAside + met.Kept, _segDir, met.Lowest, met.Highest,
-            SegmentReader.SupportedVersion, met.SetAside, met.Bytes, met.Kept);
+            SegmentReader.SupportedVersion, met.SetAside, met.Bytes, next, met.Kept);
     }
 
     /// <summary>

@@ -282,8 +282,9 @@ public sealed partial class SegmentReader : ISegmentReader
         // higher version, the contract the metric and span readers already hold to.
         if (version > MaxSupportedVersion)
             throw new NewerSegmentFormatException(filePath, version);
-        // Nor is the PAST: a file written before the format changed is whole, and this build reads none
-        // of it by decision — old logs are not migrated. Refused as content, which is what every caller
+        // Nor is the PAST: a file written before the format changed is whole, and this reader reads none
+        // of it by decision — the migration reads such a file with a reader of its own
+        // (OldFormatSegmentSource) and writes it again. Refused as content, which is what every caller
         // that cannot read a file has to hear (an import refuses it, merge recovery does not take it
         // for a whole output), and the refusal carries the version (RefusedAsOlderFormat): the catalog
         // scan gives such a file a name of its own, .seg.old, where torn bytes go to .seg.corrupt.

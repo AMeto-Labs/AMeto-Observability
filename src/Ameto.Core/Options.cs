@@ -107,6 +107,32 @@ public sealed class LoggingOptions
 }
 
 /// <summary>
+/// What the server does with log segment files written before the segment format changed
+/// (<c>*.seg.old</c>, set aside at the first start after an upgrade).
+///
+/// <para>They are written again in the format this build reads, in the background: one file at a
+/// time, the newest first, between flushes and merges and never while the server is short of
+/// memory or over its storage limit. Until a file's turn comes its events are not served.</para>
+/// </summary>
+public sealed class LogMigrationOptions
+{
+    /// <summary>
+    /// Write the files of an older format again, so that their events are served. Default: on.
+    /// Off leaves them as they are: unread, and removed when the period of their own events has
+    /// passed.
+    /// </summary>
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>
+    /// Days a file of the older format is kept, as <c>*.seg.migrated</c>, after its events are
+    /// served again: what a return to the release that wrote it needs. Removed earlier when the
+    /// period of its own events passes, and first of all when the storage limit needs the space.
+    /// 0 keeps none: the file is removed as soon as its events are served again. Default: 7.
+    /// </summary>
+    public int KeepOldFilesDays { get; init; } = 7;
+}
+
+/// <summary>
 /// Indexing configuration (segment flush-time index building).
 /// </summary>
 public sealed class IndexingOptions
@@ -932,6 +958,7 @@ public sealed class ServerOptions
     public RetentionConfig  Retention        { get; init; } = new();
     public UpdatesOptions   Updates          { get; init; } = new();
     public LoggingOptions   Logging          { get; init; } = new();
+    public LogMigrationOptions LogMigration  { get; init; } = new();
     public TracesOptions    Traces           { get; init; } = new();
     public MetricsOptions   Metrics          { get; init; } = new();
     public int              HttpPort         { get; init; } = 5341;
