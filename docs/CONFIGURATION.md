@@ -41,10 +41,10 @@ Ameto:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `CpuCores` | int | `0` | Logical processors the server may run on, counted as Task Manager and `nproc` count them. `0`, or a number no smaller than the machine has, is no limit. The process is **bound** to that many processors, the lowest-numbered of those it may already use, so it cannot take more whatever it is doing; searches, flushes and pools are sized for them as well. |
+| `CpuCores` | int | `0` | Logical processors the server may run on, counted as Task Manager and `nproc` count them. `0`, or a number no smaller than the machine has, is no limit. The process is **bound** to that many processors, the lowest-numbered of those it may already use, so it cannot take more whatever it is doing; searches, flushes and pools are sized for them as well. With hyper-threading two logical processors are usually one physical core. |
 | `MemoryMB` | int | `0` | Memory the server may use, in **megabytes**. `0`, or a number no smaller than the machine has, is no limit. The least is `512`; a smaller number is raised to it with a warning. |
 
-**What `MemoryMB` does.** 75 % of it becomes the hard limit of the managed heap — the share .NET takes of a container's limit — and every buffer and cache is sized as in a container with that much memory. `RamTargetPercent` and the *System RAM* figure in the diagnostics are then a share of this limit, not of the machine. Beyond that the two systems differ:
+**What `MemoryMB` does.** 75 % of it becomes the hard limit of the managed heap — the share .NET takes of a container's limit — and every buffer and cache is sized as in a container with that much memory. `RamTargetPercent` and the *System RAM* figure in the diagnostics are then a share of this limit, not of the machine. **Set `RamTargetPercent` to 75–85 with it:** some installers wrote `99` into `config.yml`, and at 99 the server frees memory only when it is already at the limit. Beyond that the two systems differ:
 
 - **Windows** also caps the process's working set, so it never holds more physical memory than this. Memory past the cap goes to the page file: the server gets slower, it is not stopped.
 - **Linux** does not let an unprivileged service cap itself. The server keeps itself to the limit, but the kernel does not enforce it. For a limit it does enforce, add one to the unit with `sudo systemctl edit ameto`, somewhat above `MemoryMB` — at that one the kernel stops the process, and systemd starts it again:

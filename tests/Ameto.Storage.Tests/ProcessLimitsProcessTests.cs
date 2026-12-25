@@ -17,23 +17,24 @@ public sealed class ProcessLimitsProcessTests
     private const long MB = 1024 * 1024;
 
     /// <summary>
-    /// The whole promise at once: the operating system lets the process run on two processors, the
-    /// server's own widths follow, the budgets are those of a 512 MB container, the heap stops at its
-    /// 384 MB share, and the pressure loop reads this process against its own limit.
+    /// The whole promise at once: the operating system lets the process run on as many processors as
+    /// it was given, the server's own widths follow, the budgets are those of a 512 MB container, the
+    /// heap stops at its 384 MB share, and the pressure loop reads this process against its own limit.
     /// </summary>
     [Fact]
     public void Both_limits_hold_in_a_process_that_is_already_running()
     {
-        // Fewer than three processors, and two is not a limit.
-        if (Environment.ProcessorCount < 3) return;
+        // One processor cannot be limited to fewer.
+        if (Environment.ProcessorCount < 2) return;
+        int cores = Environment.ProcessorCount > 2 ? 2 : 1;
 
-        var child = RunChild(cores: 2, megabytes: 512);
+        var child = RunChild(cores, megabytes: 512);
 
-        Assert.Equal(0, child["warnings"]);
-        Assert.Equal(2, child["processorCount"]);
-        Assert.Equal(2, child["allowedProcessors"]);
-        Assert.Equal(1, child["allThreadsBound"]);
-        Assert.True(child["minWorkers"] <= 2, $"the pool still starts {child["minWorkers"]} workers at once");
+        Assert.Equal(0,     child["warnings"]);
+        Assert.Equal(cores, child["processorCount"]);
+        Assert.Equal(cores, child["allowedProcessors"]);
+        Assert.Equal(1,     child["allThreadsBound"]);
+        Assert.True(child["minWorkers"] <= cores, $"the pool still starts {child["minWorkers"]} workers at once");
 
         var expected = MemoryBudgets.Derive(384 * MB, 512 * MB);
         Assert.Equal(384 * MB, child["managedLimit"]);
@@ -44,7 +45,9 @@ public sealed class ProcessLimitsProcessTests
         // An enforced limit, not a reported one.
         Assert.InRange(child["heapStoppedAtMB"], 256, 384);
 
+        // 256 MB held of 512, and the child itself: measured against its own limit, not the machine.
         Assert.Equal(1, child["pressureIsOurs"]);
+        Assert.InRange(child["pressureHolding256MB"], 50, 90);
         Assert.Equal(1, child["poolLoadIsOurs"]);
         Assert.Equal(512 * MB, child["poolLoadScale"]);
 
@@ -94,8 +97,9 @@ public sealed class ProcessLimitsProcessTests
 
         if (cores > 0)
         {
-            Print("heapStoppedAtMB", FillHeap(upToMB: 1024));
-            Print("workingSetMB",    TouchNative(640 * MB) / MB);
+            Print("pressureHolding256MB", TouchNative(256 * MB, static () => RamPressureService.GetSystemRamPercent()));
+            Print("heapStoppedAtMB",      FillHeap(upToMB: 1024));
+            Print("workingSetMB",         TouchNative(640 * MB, static () => Environment.WorkingSet) / MB);
         }
         return 0;
 
@@ -118,13 +122,14 @@ public sealed class ProcessLimitsProcessTests
         }
     }
 
-    private static unsafe long TouchNative(long bytes)
+    /// <summary>What <paramref name="reading"/> says while this much native memory is held and touched.</summary>
+    private static unsafe long TouchNative(long bytes, Func<long> reading)
     {
         byte* block = (byte*)NativeMemory.Alloc((nuint)bytes);
         try
         {
             for (long i = 0; i < bytes; i += 4096) block[i] = 1;
-            return Environment.WorkingSet;
+            return reading();
         }
         finally { NativeMemory.Free(block); }
     }
@@ -140,10 +145,15 @@ public sealed class ProcessLimitsProcessTests
 
         var counts = new HashSet<int>();
         foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
-            foreach (string line in File.ReadLines(Path.Combine(task, "status")))
+        {
+            string[] status;
+            try { status = File.ReadAllLines(Path.Combine(task, "status")); }
+            catch (IOException) { continue; }      // the thread ended after it was listed
+            foreach (string line in status)
                 if (line.StartsWith("Cpus_allowed:", StringComparison.Ordinal))
                     counts.Add(line["Cpus_allowed:".Length..].Where(char.IsAsciiHexDigit)
                                    .Sum(static c => BitOperations.PopCount(Convert.ToUInt32(c.ToString(), 16))));
+        }
         return (counts.Max(), counts.Count == 1);
     }
 
@@ -170,8 +180,13 @@ public sealed class ProcessLimitsProcessTests
 
         using var proc = Process.Start(psi)!;
         var stderr = proc.StandardError.ReadToEndAsync();
-        string stdout = proc.StandardOutput.ReadToEnd();
-        Assert.True(proc.WaitForExit(60_000), "child process did not exit");
+        var output = proc.StandardOutput.ReadToEndAsync();      // not awaited first: a hung child never closes it
+        if (!proc.WaitForExit(120_000))
+        {
+            proc.Kill(entireProcessTree: true);
+            Assert.Fail("child process did not exit");
+        }
+        string stdout = output.GetAwaiter().GetResult();
         if (proc.ExitCode != 0)
             Assert.Fail($"child exited {proc.ExitCode}: {stderr.GetAwaiter().GetResult()}\n{stdout}");
 

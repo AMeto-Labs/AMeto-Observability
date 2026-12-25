@@ -95,7 +95,33 @@ public sealed class ProcessLimitsTests
     public void Resident_private_memory_leaves_out_the_pages_of_mapped_files(string statm, long pages)
         => Assert.Equal(pages * 4096, ProcessMemoryInfo.ParseStatmResidentPrivateBytes(System.Text.Encoding.ASCII.GetBytes(statm), 4096));
 
-    // ── The rule that makes the setting mean anything ─────────────────────────
+    // ── The rules that make the setting mean anything ─────────────────────────
+
+    private static DirectoryInfo RepoRoot()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "Ameto.slnx"))) root = root.Parent;
+        Assert.NotNull(root);
+        return root;
+    }
+
+    /// <summary>
+    /// The server hands over the section it bound, and before its first registration: a budget read
+    /// earlier is the machine's for the life of the process, and nothing would say so. Read from the
+    /// source, because the test host is the process a started server would limit.
+    /// </summary>
+    [Fact]
+    public void The_server_applies_its_configured_limits_before_it_registers_anything_that_reads_them()
+    {
+        string program = File.ReadAllText(Path.Combine(RepoRoot().FullName, "src", "Ameto.Server", "Program.cs"));
+
+        int applied    = program.IndexOf("ProcessLimits.Apply(serverOptions.Limits, UpdateChecker.IsContainer())", StringComparison.Ordinal);
+        int registered = program.IndexOf("builder.Services.AddSingleton(serverOptions)", StringComparison.Ordinal);
+
+        Assert.True(applied > 0,    "Program.cs no longer applies Ameto:Limits as configured");
+        Assert.True(registered > 0, "Program.cs no longer registers its options where this test looks");
+        Assert.True(applied < registered, "Ameto:Limits is applied after the options that read the budgets are registered");
+    }
 
     /// <summary>
     /// <see cref="Environment.ProcessorCount"/> goes on reporting the machine after the process has
@@ -105,9 +131,7 @@ public sealed class ProcessLimitsTests
     [Fact]
     public void Nothing_in_the_server_asks_the_runtime_for_the_processor_count()
     {
-        var root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root is not null && !File.Exists(Path.Combine(root.FullName, "Ameto.slnx"))) root = root.Parent;
-        Assert.NotNull(root);
+        var root = RepoRoot();
 
         var  code    = new Regex(@"^(?!\s*//).*\bEnvironment\.ProcessorCount\b", RegexOptions.CultureInvariant);
         var  found   = new List<string>();

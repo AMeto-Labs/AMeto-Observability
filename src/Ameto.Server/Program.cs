@@ -67,7 +67,7 @@ var basePath = UrlBasePath.Parse(serverOptions.BasePath);
 // ── Processors and memory (Ameto:Limits) ──────────────────────────────────────
 // ABOVE EVERY REGISTRATION: the budgets and the widths of the whole server are read once, many of
 // them into static fields, so a limit applied after the first of them is a limit that one never saw.
-// Logged in the startup banner; there is no logger yet.
+// Logged as soon as there is a logger, right after the application is built.
 var limits = ProcessLimits.Apply(serverOptions.Limits, UpdateChecker.IsContainer());
 
 // ── File log ──────────────────────────────────────────────────────────────────
@@ -305,6 +305,13 @@ builder.WebHost.ConfigureKestrel(k =>
 });
 var app = builder.Build();
 
+// Here and not in the startup banner: a start that fails under a limit has to have said which.
+{
+    var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Ameto");
+    logger.LogInformation("Limits: {Limits}", limits.Summary);
+    foreach (string warning in limits.Warnings)
+        logger.LogWarning("{Warning}", warning);
+}
 
 // ── Middleware ─────────────────────────────────────────────────────────────────
 // THE RECEIVERS' GATE, first and frame-free (round-6 review R6-H2): a receiver goes on only once every async frame
@@ -493,9 +500,6 @@ app.Lifetime.ApplicationStarted.Register(() =>
                        ?.Addresses;
     logger.LogInformation("Ameto version: {Version}", UpdateChecker.CurrentVersion);
     logger.LogInformation("Content root: {ContentRoot}", app.Environment.ContentRootPath);
-    logger.LogInformation("Limits: {Limits}", limits.Summary);
-    foreach (string warning in limits.Warnings)
-        logger.LogWarning("{Warning}", warning);
     if (unknownBackfillValue is not null)
         logger.LogWarning(
             "Ameto:Traces:IndexBackfill is {Value}, which is not Off, Idle or Eager — using Idle. "

@@ -37,8 +37,8 @@ public static class ProcessLimits
 {
     /// <summary>
     /// The smallest memory limit taken, in MB. The budgets are shares with floors under them, and
-    /// 512 MB is the smallest size the server has been measured to live in under load. A smaller
-    /// figure is raised to this, with a warning.
+    /// 512 MB is the smallest size the server is load-tested at. A smaller figure is raised to this,
+    /// with a warning.
     /// </summary>
     public const int MinMemoryMB = 512;
 
@@ -132,12 +132,16 @@ public static class ProcessLimits
     {
         using var self = Process.GetCurrentProcess();
 
-        // Zero is how Windows answers for a process that spans processor groups, which takes more
-        // than 64 logical processors: there is no one mask to narrow.
+        // A mask holds one processor group, 64 processors. For a process that spans several, Windows
+        // answers zero or, from 11 and Server 2022 on, the mask of its main group alone.
         Span<ulong> mask = [(nuint)self.ProcessorAffinity];
         if (mask[0] == 0) return "it spans more than one processor group";
 
+        int named = BitOperations.PopCount(mask[0]);
         if (KeepLowest(mask, cores)) self.ProcessorAffinity = (nint)(nuint)mask[0];
+        // Nothing to narrow in a mask that leaves processors out: the ones it leaves out stay in use.
+        else if (named < Environment.ProcessorCount && named < cores)
+            return Invariant($"an affinity mask reaches {named} of its processors, one processor group");
         return null;
     }
 
@@ -157,10 +161,12 @@ public static class ProcessLimits
 
         // The mask belongs to a THREAD, and a new thread takes its creator's: every thread that is
         // already here has to be told. Until a pass finds no thread the last one had not, because
-        // one not told yet may have started another meanwhile.
-        var  told = new HashSet<int>();
-        bool found;
-        do
+        // one not told yet may have started another meanwhile. The bound is for a process that starts
+        // threads without a pause: after a pass or two they are all children of threads told already.
+        const int MostPasses = 32;
+        var  told  = new HashSet<int>();
+        bool found = true;
+        for (int pass = 0; found && pass < MostPasses; pass++)
         {
             found = false;
             foreach (string path in Directory.EnumerateDirectories("/proc/self/task"))
@@ -174,7 +180,6 @@ public static class ProcessLimits
                     return new Win32Exception(error).Message;
             }
         }
-        while (found);
         return null;
     }
 
@@ -183,9 +188,8 @@ public static class ProcessLimits
     /// first. False when there were no more than that, so there is nothing to change.
     ///
     /// <para>The lowest, because that is what <c>taskset -c 0-3</c> would be and what an operator
-    /// expects to see, and on a processor with cores of two kinds the fast ones come first. Of the
-    /// bits already set, so a mask narrowed from outside (<c>CPUAffinity=</c> in the unit) is only
-    /// ever narrowed further.</para>
+    /// expects to see. Of the bits already set, so a mask narrowed from outside
+    /// (<c>CPUAffinity=</c> in the unit) is only ever narrowed further.</para>
     /// </summary>
     internal static bool KeepLowest(Span<ulong> mask, int keep)
     {
@@ -229,14 +233,18 @@ public static class ProcessLimits
         MemoryBytes = limit;
         long heap = HeapBytesOf(limit);
 
-        if (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > heap && LimitHeap(heap) is { } heapRefused)
+        string? heapRefused = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > heap ? LimitHeap(heap) : null;
+        if (heapRefused is not null)
             warnings.Add(Invariant($"Ameto:Limits:MemoryMB is {megabytes}, but the managed heap could not be limited to {heap / MB} MB ({heapRefused}). ")
                        + "The server sizes its buffers for the limit, which is not a hard one.");
 
         if (OperatingSystem.IsWindows() && CapWorkingSet(limit) is { } capRefused)
             warnings.Add(Invariant($"Ameto:Limits:MemoryMB is {megabytes}, but Windows did not cap the working set at it ({capRefused})."));
 
-        return Invariant($"memory: {megabytes} MB ({heap / MB} MB of it for the managed heap)");
+        // The limit in effect, which a lower DOTNET_GCHeapHardLimit or MemoryMax= may have set.
+        return heapRefused is null
+            ? Invariant($"memory: {megabytes} MB (managed heap: {GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / MB} MB)")
+            : Invariant($"memory: {megabytes} MB");
     }
 
     /// <summary>Gives the running garbage collector a hard limit. Null on success, else the reason.</summary>

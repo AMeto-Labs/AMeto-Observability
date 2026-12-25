@@ -170,7 +170,7 @@ Ameto:
     CpuCores: 0              # logical processors
     MemoryMB: 0              # megabytes (2 GB = 2048), 512 or more
 
-  RamTargetPercent: 99
+  RamTargetPercent: 99       # with a MemoryMB above, set this to 75: it is a share of that limit then
 
   HotTier:
     MaxSizeBytes: 268435456  # 256 MB
