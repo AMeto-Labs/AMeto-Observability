@@ -6,7 +6,7 @@ answer.
 
 ```
 dotnet run -c Release --project tests/Ameto.Perf -- trace-baseline --spans 1000000 --corpus spans.bin --out result.json
-… --against earlier.json     also compares the answers, and exits 1 when one differs
+… --against earlier.json     also compares the answers, and exits 1 when one differs or a read is not in both
 ```
 
 `--corpus` makes the file the first time and reads it from then on, so every run has the same bytes.
@@ -17,9 +17,12 @@ dotnet run -c Release --project tests/Ameto.Perf -- trace-baseline --spans 10000
 - No build and no other test was running. Before each run the machine had to be under 15 % of load three
   times in a row; during the runs everything else took 1.7 cores, median (idle containers 0.2, the
   antivirus 0.1).
-- Each run is a process of its own. The tables show the median of five runs (A, B) or three (C). Between
-  the slowest run and the fastest, CPU per span moved by 18 % in the middle case and 63 % at most (ingest,
-  the shortest phase); reads of a millisecond and more moved by 16 % and 136 %.
+- Each run is a process of its own. The tables and the result files hold the median of five runs (A, B) or
+  three (C), figure by figure. From the slowest run to the fastest, a phase's CPU per span moved by 18 % of
+  that median in the middle case and by 63 % at most; a read of a millisecond and more by 16 % and 136 %.
+- The most uncertain figure is the CPU of ingest: it is read off a clock that moves in steps of 15.6 ms
+  around windows of a few hundredths of a millisecond. Ingest here is one thread that never waits, so its
+  wall clock says the same with a third to a half less spread: 1.37 (A), 2.62 (B) and 1.73 (C) µs a span.
 - The engine is driven in-process through the OTLP/protobuf decoder, the ring and the drainer: no HTTP, no
   JSON output.
 - The OS page cache is warm. Each read is asked once before it is timed.
@@ -30,20 +33,27 @@ dotnet run -c Release --project tests/Ameto.Perf -- trace-baseline --spans 10000
 | B | 195,627 | 24,054 | 120 h | 374 | a small server: flushes by age, many small files |
 | C | 990,290 | 120,361 | 1.5 h | 49 | a busy server: flushes by count |
 
+A and B are flushed by age, as a server does it: five minutes after a tier's first span when it holds 500, an
+hour after it whatever it holds. C is flushed at 20,000 spans, which is the tool's own threshold
+(`--flush-spans`): a server flushes at 50,000 spans or once the tier has its share of the memory, and the
+smaller the host, the sooner that is.
+
 The spans are made (`SpanCorpus`, seed 42): a small shop of eight .NET services with 14 instances, eight
 resource attributes on each, HTTP, SQL, Redis and message spans, about 8 spans a trace and a few traces of
 hundreds. No real span files were at hand, so a size here is of these spans and not a promise for others.
 
 ## Size, bytes per span
 
-| Corpus | Files | Total | Spans | Trace index in the file | `.tix` | `.tracesum` | Blooms | `.stats`, `.svcgraph` |
-|---|---|---|---|---|---|---|---|---|
-| A, after flush | 284 | 58.8 | 42.2 | 6.3 | 2.2 | 6.1 | 1.2 | 0.6 |
-| A, after merge | 3 | 56.8 | 41.3 | 6.2 | 2.2 | 5.9 | 1.0 | 0.1 |
-| B, after flush | 374 | 70.6 | 46.4 | 6.4 | 2.4 | 8.3 | 2.0 | 4.1 |
-| B, after merge | 6 | 58.4 | 41.4 | 6.3 | 2.2 | 7.4 | 1.0 | 0.1 |
-| C, after flush | 49 | 58.0 | 42.4 | 6.2 | 2.4 | 5.7 | 1.0 | 0.2 |
-| C, after merge | 2 | 57.2 | 41.8 | 6.2 | 2.4 | 5.7 | 1.0 | 0.1 |
+| Corpus | Files | Total | Spans | Trace index in the file | `.tix` | `.tracesum` | Blooms | `.stats`, `.svcgraph` | The rest |
+|---|---|---|---|---|---|---|---|---|---|
+| A, after flush | 284 | 58.8 | 42.2 | 6.3 | 2.2 | 6.1 | 1.2 | 0.6 | 0.1 |
+| A, after merge | 3 | 56.8 | 41.3 | 6.2 | 2.2 | 5.9 | 1.0 | 0.1 | 0.0 |
+| B, after flush | 374 | 70.6 | 46.4 | 6.4 | 2.4 | 8.3 | 2.0 | 4.1 | 1.0 |
+| B, after merge | 6 | 58.4 | 41.4 | 6.3 | 2.2 | 7.4 | 1.0 | 0.1 | 0.0 |
+| C, after flush | 49 | 58.0 | 42.4 | 6.2 | 2.4 | 5.7 | 1.0 | 0.2 | 0.1 |
+| C, after merge | 2 | 57.2 | 41.8 | 6.2 | 2.4 | 5.7 | 1.0 | 0.1 | 0.0 |
+
+The rest is the names of a file's services and the manifest of the folder.
 
 Bytes written to disk by flush and merge, without the write-ahead log: 2.0x (A), 2.2x (B), 2.0x (C) of the
 final size.
@@ -62,7 +72,9 @@ final size.
 | C | flush | 4.54 | 530 | 38/38/32 | 96 | 93 |
 | C | merge | 4.91 | 828 | 68/40/13 | 411 | 147 |
 
-The store opens again in 13.2 ms (A), 13.3 ms (B), 13.3 ms (C).
+The store opens again in 13.2 ms (A), 13.3 ms (B), 13.3 ms (C). At rest it holds 0.15 MB of managed heap for
+each of the three; what it adds to the private memory is below what the process moves by itself (between
+-2.3 and +0.4 MB).
 
 ## Reads
 
@@ -109,8 +121,9 @@ search and 500 rows of the trace list; a search asks for pages until it has 200,
 
 ## Two cores and a memory limit
 
-292,356 spans over 7.3 hours (87 flushes) in a Linux container of two cores, the mean of two runs. .NET takes
-three quarters of the container's limit for the process.
+292,356 spans over 7.3 hours (`--spans 300000 --hours 7.3`, 87 flushes) in a Linux container of two cores
+(`docker run --cpus 2 --memory 512m`), the mean of two runs. .NET takes three quarters of the container's
+limit for the process. There is no result file of these runs.
 
 | Limit | Ingest, µs/span | Flush | Merge | Peak private MB | All 34 reads, ms | B/span |
 |---|---|---|---|---|---|---|
@@ -121,14 +134,15 @@ three quarters of the container's limit for the process.
 
 The result files keep its answers as they are. A later engine that answers better will differ in them, and
 each difference has to be one of these. For corpus A the right answer was also counted straight off the
-spans that were sent.
+spans that were sent; the tool does not do that itself.
 
 - The service graph counts every segment its window touches whole: over the hour it gives about ten times
   the calls of that hour. An edge between two spans in different segments is not there: over all of A, 2
   calls of 145,158 are missing.
 - The volume counts a trace once in each segment that holds a part of it: 120,363 traces for 120,361.
-- One read of the list by errors or by duration stops after a fixed number of traces read, and says so: 168
-  rows of a page of 500 where 1,905 traces have an error, and 68 where 739 are longer than three seconds. The
+- One read of the list by errors or by duration stops after the file in which it has met five times as many
+  traces as it was asked for rows, and says so. How many rows that is depends on how the files lie: in A, 168
+  of a page of 500 where 1,905 traces have an error, and 68 where 739 are longer than three seconds. The
   stream behind the traces page goes on from there by itself, so nobody misses a row; it takes three reads.
 - `p95` in the query language is exact up to 64 values and within 1 % above that.
 - Spans of a trace that start in the same nanosecond come in no set order.
@@ -136,5 +150,7 @@ spans that were sent.
 ## Comparing a later engine
 
 Run it over the same corpus file with `--against` one of the result files in
-[trace-engine-baseline](trace-engine-baseline). Sizes, answers and (nearly) allocations do not depend on
-the machine; times do, so take both engines on one machine, in turn, and compare medians.
+[trace-engine-baseline](trace-engine-baseline). Sizes and answers do not depend on the machine. What a read
+allocates was the same within a few per cent (15 at most) in every run but one, where 12 of the 34 reads had
+1.3 to 8 times as much: most likely the shared pools had let go of their arrays and rented them anew. Times
+do depend on the machine, so take both engines on one, in turn, and compare medians, of the allocations too.

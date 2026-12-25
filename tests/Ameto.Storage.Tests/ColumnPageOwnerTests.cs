@@ -135,12 +135,13 @@ public sealed class ColumnPageOwnerTests
         [
             new(100, "ferry", Map(("paid", true), ("guide", null))),
             new(90,  "ferry", Map(("adults", "none"))),
+            new(95,  "ferry", [0xC1, 0x09, 0x0B]),                         // another one, for the column of them must be this page's too
         ];
 
         using var properties = new PropertyColumnsBuilder();
         using var reader     = new VisitReader();
         byte[] one = WritePage(properties, first), two = WritePage(properties, second);
-        Assert.Equal(1, properties.RawRows);
+        Assert.Equal(2, properties.RawRows);
         Assert.Equal(1, properties.RawValues);
 
         // One builder writes page after page and one reader reads page after page, in any order, and

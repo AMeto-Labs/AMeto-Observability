@@ -27,8 +27,8 @@ namespace Ameto.Perf;
 /// <code>
 ///   dotnet run -c Release --project tests/Ameto.Perf -- trace-baseline --spans 1000000 --out result.json
 ///   … --hours 24          how much time the spans are spread over
-///   … --corpus spans.bin  makes the corpus there, or reads the one that is there: the same bytes for every run
-///   … --against earlier.json     also compares the answers, and exits 1 when one differs
+///   … --corpus spans.bin  makes the corpus there, or reads the one that is there, whatever --spans, --hours and --seed say
+///   … --against earlier.json     also compares the answers, and exits 1 when one differs or was asked in one of the two only
 ///   … --merge-every 12    merges after every twelfth flush, as a running server does, not once at the end
 ///   … --keep folder       leaves the files there, for a prototype that wants the same spans
 ///   … --pin 2             see <see cref="LogEngineBaseline.Pin"/>
@@ -39,7 +39,8 @@ namespace Ameto.Perf;
 /// <c>--flush-spans</c> before it reaches the budget the engine itself flushes at.</para>
 ///
 /// <para>Figures are process-wide. Run it in Release, alone in the process, and read wall clock only
-/// from a quiet machine; sizes, answers and (nearly) allocations do not depend on one.</para>
+/// from a quiet machine; sizes and answers do not depend on one, and what a read allocates only where a
+/// collection made the pools let go of their arrays and rent them anew: take the median of a few runs.</para>
 /// </summary>
 internal static class TraceEngineBaseline
 {
@@ -111,24 +112,38 @@ internal static class TraceEngineBaseline
         return corpus;
     }
 
-    /// <summary>1 when any read answers differently than in the earlier result, or was not asked there.</summary>
+    /// <summary>0 when both results asked the same reads and every answer is the same; 1 when one differs, or was asked in one of the two only.</summary>
     private static int Compare(string earlierFile, Result now)
     {
+        // The day a corpus was made on is not a part of it: answers hold times as distances from its newest instant.
+        static (int, double, int, int) Corpus(Result r) => (r.Corpus.Seed, r.Corpus.Hours, r.Corpus.Samples.Spans, r.Corpus.Samples.Traces);
+
         var earlier = JsonSerializer.Deserialize<Result>(File.ReadAllText(earlierFile))!;
-        if (earlier.Corpus.Samples.Spans != now.Corpus.Samples.Spans || earlier.Corpus.Seed != now.Corpus.Seed)
-            throw new InvalidOperationException("not the same corpus");
-        int different = 0;
+        if (Corpus(earlier) != Corpus(now)) throw new InvalidOperationException("not the same corpus");
+        int compared = 0, different = 0, alone = 0;
         Console.WriteLine();
         foreach (var q in now.Queries)
         {
-            var e = earlier.Queries.FirstOrDefault(e => e.Name == q.Name);
-            if (e is null) { Console.WriteLine($"not asked then: {q.Name}: {q.Rows} rows now"); continue; }
+            var e = earlier.Queries.FirstOrDefault(e => e.Name == q.Name && e.Text == q.Text);
+            if (e is null)
+            {
+                alone++;
+                Console.WriteLine($"NOT ASKED THEN: {q.Name}: {q.Rows} rows now");
+                continue;
+            }
+            compared++;
             if (e.Answer == q.Answer && e.Rows == q.Rows) continue;
             different++;
             Console.WriteLine($"ANSWER DIFFERS: {q.Name}: {e.Rows} rows then, {q.Rows} now");
         }
-        Console.WriteLine($"{now.Queries.Length} answers compared, {different} differ");
-        return different == 0 ? 0 : 1;
+        foreach (var e in earlier.Queries)
+        {
+            if (now.Queries.Any(q => q.Name == e.Name && q.Text == e.Text)) continue;
+            alone++;
+            Console.WriteLine($"NOT ASKED NOW: {e.Name}: {e.Rows} rows then");
+        }
+        Console.WriteLine($"{compared} answers compared, {different} differ; {alone} reads asked in one of the two only");
+        return different + alone == 0 ? 0 : 1;
     }
 
     // ── The run ──────────────────────────────────────────────────────────────
@@ -243,7 +258,9 @@ internal static class TraceEngineBaseline
         afterMerge.Print("after merge");
 
         // ── open what is on the disk ─────────────────────────────────────────
-        // Both stores are settled first, so what the heap grew by is what the open store holds.
+        // The first store is let go of and both are settled, so what the heap grew by is what the open store holds.
+        engine = null!;
+        pools  = null!;
         GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         long heap0 = GC.GetTotalMemory(forceFullCollection: true), private0 = LogEngineBaseline.PrivateBytes();
         long t0    = Stopwatch.GetTimestamp();
@@ -451,14 +468,15 @@ internal static class TraceEngineBaseline
                                              SpanStatusCode? status, long? longer, Answer? a)
     {
         var page = await e.GetTraceListAsync(At(window.From), At(window.To + round), service, null, status, longer, null, ListRows);
-        if (a is not null)
-            foreach (var t in page.Rows)
-            {
-                a.Add(t.TraceId.ToString(), t.RootSpanId.ToString(), t.Name, t.ServiceName,
-                      string.Join(',', t.Services.Order(StringComparer.Ordinal)), t.RootStatus.ToString(), t.HttpMethod, t.HttpPath);
-                a.Add(t.DurationNanos, t.SpanCount, t.HasRoot ? 1 : 0, t.HasError ? 1 : 0, t.HttpStatusCode);
-                a.AddTime(t.RootStartNano);
-            }
+        if (a is null) return page.Rows.Count;
+        if (page.Capped && page.Rows.Count < ListRows) a.InPart("a page that is not full, and more below it");
+        foreach (var t in page.Rows)
+        {
+            a.Add(t.TraceId.ToString(), t.RootSpanId.ToString(), t.Name, t.ServiceName,
+                  string.Join(',', t.Services.Order(StringComparer.Ordinal)), t.RootStatus.ToString(), t.HttpMethod, t.HttpPath);
+            a.Add(t.DurationNanos, t.SpanCount, t.HasRoot ? 1 : 0, t.HasError ? 1 : 0, t.HttpStatusCode);
+            a.AddTime(t.RootStartNano);
+        }
         return page.Rows.Count;
     }
 
@@ -529,7 +547,18 @@ internal static class TraceEngineBaseline
         if (a is not null)
         {
             if (table.PartialReason is { } reason) a.InPart(reason);
-            // Groups that tie come in no promised order.
+            // Groups that tie come in no promised order, so the hash is of the rows sorted, and the order that was asked for is looked at by itself.
+            if (text.EndsWith("order by n desc", StringComparison.Ordinal))
+            {
+                int  n    = table.Columns.Select(static c => c.Name).ToList().IndexOf("n");
+                long last = long.MaxValue;
+                foreach (var row in table.Rows)
+                {
+                    long count = Convert.ToInt64(row[n], CultureInfo.InvariantCulture);
+                    if (count > last) throw new InvalidOperationException("the groups did not come largest first: " + text);
+                    last = count;
+                }
+            }
             foreach (string line in table.Rows.Select(static row => string.Join('\u0002', row.Select(static v => v switch
                      {
                          null     => "\u0001",

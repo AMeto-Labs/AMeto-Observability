@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics.Tracing;
 using MessagePack;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;
@@ -515,7 +516,7 @@ public sealed class BuildStateProbe : IDisposable
                 typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(Int128), typeof(Guid), typeof(string), typeof(object),
             ];
             foreach (Type type in simple) Add(type);
-            foreach (var assembly in new[] { typeof(SegmentWriter).Assembly, typeof(PageIndexBuilder).Assembly, typeof(StringInternPool).Assembly })
+            foreach (var assembly in new[] { typeof(SegmentWriter).Assembly, typeof(PageFormat).Assembly, typeof(PageIndexBuilder).Assembly, typeof(StringInternPool).Assembly })
             {
                 Type?[] types;
                 try { types = assembly.GetTypes(); }

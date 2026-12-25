@@ -76,7 +76,8 @@ internal static class PageFormat
 }
 
 /// <summary>
-/// What a chunk holds. The numbers are in files: one is never given to anything else. Up to
+/// What a chunk holds. The numbers are in files: one is never given to anything else, and all are
+/// below 64, for a reader names the kinds it takes as bits of one word. Up to
 /// <see cref="Exceptions"/> they are the columns of an event; from <see cref="Schema"/> on, what the
 /// properties of any page are kept in.
 /// </summary>
