@@ -125,6 +125,9 @@ docker compose -f install/docker/docker-compose.example.yml up -d --build
 - `mem_limit` matters: .NET sizes its heap to it and `RamTargetPercent` is measured
   against the container, not the host.
 
+- **Update from the page:** with the Watchtower service of the example file, **Settings → Updates**
+  replaces the container on a click — see [Updating a Docker install](../docs/CONFIGURATION.md#updating-a-docker-install).
+
 **Manage:** `docker compose logs -f ameto` · `docker compose restart ameto` ·
 `docker compose down` (keeps the volume).
 

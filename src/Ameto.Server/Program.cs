@@ -161,6 +161,7 @@ builder.Services.AddHostedService<LiveTailWiring>();
 // ── Software-update check (Settings → Updates) ────────────────────────────────
 // Singleton holds the latest-release snapshot for the endpoints; the hosted
 // service polls GitHub hourly (no-op when Ameto:Updates:Enabled is false).
+builder.Services.AddSingleton<WatchtowerUpdater>();
 builder.Services.AddSingleton<UpdateChecker>();
 builder.Services.AddHostedService(static sp => sp.GetRequiredService<UpdateChecker>());
 

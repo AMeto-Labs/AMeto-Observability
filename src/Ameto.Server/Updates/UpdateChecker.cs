@@ -34,6 +34,7 @@ public sealed record LatestRelease(
 public sealed class UpdateChecker(
     ServerOptions options,
     IHostApplicationLifetime lifetime,
+    WatchtowerUpdater watchtower,
     ILogger<UpdateChecker> logger) : BackgroundService
 {
     private static readonly HttpClient Http = CreateClient();
@@ -53,6 +54,7 @@ public sealed class UpdateChecker(
     private volatile string? _dlVersion; // tag the downloaded file belongs to
     private volatile string? _dlPath;    // verified installer on disk (phase == Ready)
     private volatile string? _dlError;
+    private readonly Lock _containerGate = new();   // two admins may click at once
 
     /// <summary>Version stamped at build time (-p:Version=…); "1.0.0-dev" for local builds.</summary>
     public static readonly string CurrentVersion =
@@ -60,7 +62,16 @@ public sealed class UpdateChecker(
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
         is { Length: > 0 } v ? StripBuildMetadata(v) : "dev";
 
-    public LatestRelease?  Latest      => _latest;
+    /// <summary>The version this server compares releases with; a test stands in for a released build.</summary>
+    internal string RunningVersion { get; init; } = CurrentVersion;
+
+    /// <summary>Whether this process runs in the Docker image; a test says so for itself.</summary>
+    internal bool InContainer { get; init; } = IsContainer();
+
+    /// <summary>True when a click can replace this container: it is one, and there is a Watchtower to ask.</summary>
+    public bool CanUpdateContainer => InContainer && watchtower.Configured;
+
+    public LatestRelease?  Latest      { get => _latest; internal set => _latest = value; }
     public DateTimeOffset? CheckedAt   => _checkedAt;
     public string?         LastError   => _lastError;
 
@@ -77,13 +88,16 @@ public sealed class UpdateChecker(
             var latest = _latest;
             if (latest is null) return false;
             // Dev/unstamped builds never nag — they are not a released version.
-            if (!TryParseVersion(CurrentVersion, out var cur)) return false;
+            if (!TryParseVersion(RunningVersion, out var cur)) return false;
             return TryParseVersion(latest.Tag, out var next) && next > cur;
         }
     }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
+        if (watchtower.ConfigurationProblem is { } problem)
+            logger.LogWarning("{Problem}: updating the container from Settings → Updates is off", problem);
+
         if (!_opts.Enabled) return;
 
         var interval = TimeSpan.FromMinutes(Math.Max(15, _opts.CheckIntervalMinutes));
@@ -280,9 +294,12 @@ public sealed class UpdateChecker(
     /// dies mid-way, which is expected).
     /// Linux (systemd): extracts the verified tar.gz, swaps the install directory
     /// in place and exits non-zero — Restart=on-failure brings up the new build.
+    /// Docker: there is no phase 1; Watchtower pulls the image and replaces the container.
     /// </summary>
     public (bool Ok, string Message) TryInstall()
     {
+        if (CanUpdateContainer) return StartContainerUpdate();
+
         var latest = _latest;
         if (_phase != UpdatePhase.Ready || _dlPath is null)
             return (false, "No verified installer is ready — download the update first.");
@@ -331,6 +348,54 @@ public sealed class UpdateChecker(
             logger.LogWarning(ex, "Installer launch failed");
             return (false, $"Install failed: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Hands the update to Watchtower in the background. The phase stays Installing until this
+    /// process is stopped by it, or turns to Failed with the reason when the container stays.
+    /// </summary>
+    private (bool Ok, string Message) StartContainerUpdate()
+    {
+        string tag;
+        lock (_containerGate)
+        {
+            if (_phase == UpdatePhase.Installing) return (true, "An update is already in progress.");
+            if (_latest is not { } latest)        return (false, "No release information yet — check for updates first.");
+            if (!UpdateAvailable)                 return (false, "Already on the latest version.");
+
+            tag      = latest.Tag;
+            _dlError = null;
+            _phase   = UpdatePhase.Installing;
+        }
+
+        logger.LogInformation("Asking Watchtower to update {Current} → {Tag}", RunningVersion, tag);
+        ContainerUpdate = Task.Run(() => ContainerUpdateWorkerAsync(tag));
+        return (true, $"Updating to {tag} — the server will restart shortly.");
+    }
+
+    /// <summary>The last update handed to Watchtower: over when it failed or the server is stopping.</summary>
+    internal Task ContainerUpdate { get; private set; } = Task.CompletedTask;
+
+    private async Task ContainerUpdateWorkerAsync(string tag)
+    {
+        string reason;
+        try
+        {
+            reason = await watchtower.UpdateAsync(lifetime.ApplicationStopping).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            return;   // the container is being replaced
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Container update failed");
+            reason = ex.Message;
+        }
+
+        _dlError = reason;
+        _phase   = UpdatePhase.Failed;
+        logger.LogWarning("The container was not updated to {Tag}: {Reason}", tag, reason);
     }
 
     /// <summary>

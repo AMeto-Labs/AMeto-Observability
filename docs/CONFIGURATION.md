@@ -406,8 +406,20 @@ The server polls the GitHub Releases API and surfaces "new version available" in
 | `Enabled` | bool | `true` | Set `false` on air-gapped hosts to skip the check entirely. |
 | `CheckIntervalMinutes` | int | `60` | Minutes between checks (clamped to ≥ 15). |
 | `GitHubRepository` | string | `"AMeto-Labs/AMeto-Observability"` | `owner/repo` whose Releases are polled. |
+| `WatchtowerUrl` | string | `""` | Docker only: address of the [Watchtower](https://github.com/nicholas-fedor/watchtower) that replaces the container when an admin clicks **Update**, e.g. `http://watchtower:8080`. Empty = no button, only a hint. |
+| `WatchtowerToken` | string | `""` | The same value as Watchtower's `WATCHTOWER_HTTP_API_TOKEN`. Without it the address is not used, with a warning at startup. |
 
-Docker installs can't self-update from inside the container — use a moving tag (`:latest`) plus the Watchtower service documented in `install/docker/docker-compose.example.yml`.
+### Updating a Docker install
+
+A container cannot replace itself. With `WatchtowerUrl` and `WatchtowerToken` set, **Settings → Updates** offers one button, **Update to v…**: Ameto asks Watchtower for the update, Watchtower pulls the image and recreates the container with the same settings, and the page says when the new version answers. When the container was not replaced, the page says why (no newer image, a refused token) or points to Watchtower's log, which has the details of a failed pull or start.
+
+- The services, the label and the token are in `install/docker/docker-compose.example.yml`.
+- The container has to run a moving tag (`:latest`); a pinned version has nothing to update to.
+- The image of a release can appear a few minutes after the release itself. Until then the answer is "no newer image": try again.
+- The click updates every container that Watchtower watches. With `WATCHTOWER_LABEL_ENABLE` and `WATCHTOWER_SCOPE`, as in the example, those are the ones with both labels.
+- Another Watchtower on the same host: keep the scope. At its start a Watchtower removes the others of its own scope, and one without a scope removes the others without one.
+- Watchtower holds the Docker socket, which is root on the host. Ameto never gets it, only the token; keep Watchtower's port unpublished.
+- Without the two settings, update by hand: `docker compose pull ameto && docker compose up -d`.
 
 ---
 

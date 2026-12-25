@@ -420,7 +420,10 @@ export class ApiService {
   downloadUpdate(): Observable<{ message: string }> {
     return this.http.post<{ message: string }>('/api/system/update/download', {});
   }
-  /** Phase 2 — explicit approval: run the verified installer (the server restarts). */
+  /**
+   * Phase 2 — explicit approval: run the verified installer (the server restarts).
+   * In Docker the only phase: Watchtower replaces the container.
+   */
   applyUpdate(): Observable<{ message: string }> {
     return this.http.post<{ message: string }>('/api/system/update/apply', {});
   }

@@ -1,7 +1,9 @@
 <app-section title="Software update">
   <span class="sublabel">
-    The server checks GitHub Releases for a new version once an hour. Updating is
-    two-step: download &amp; verify first, then install (restart) on your approval.
+    The server checks GitHub Releases for a new version once an hour.
+    @if (status() && status()?.platform !== 'docker') {
+      Updating is two-step: download &amp; verify first, then install (restart) on your approval.
+    }
   </span>
 
   @if (loading()) {
@@ -39,7 +41,11 @@
         } @else if (installing() || phase() === 'installing') {
           <span class="upd-state busy">
             <lucide-icon name="loader-circle" [size]="13" />
-            Installing {{ s.downloadedVersion }} — the server is restarting…
+            @if (s.canUpdateContainer) {
+              Updating to {{ s.latestVersion }} — the server will restart…
+            } @else {
+              Installing {{ s.downloadedVersion }} — the server is restarting…
+            }
           </span>
         } @else if (phase() === 'downloading') {
           <span class="upd-state busy">
@@ -104,6 +110,11 @@
             <button class="btn primary" [disabled]="busy()" (click)="install()">
               <lucide-icon name="arrow-up" [size]="13" />
               Install &amp; restart
+            </button>
+          } @else if (offersContainerUpdate()) {
+            <button class="btn primary" [disabled]="busy()" (click)="updateContainer()">
+              <lucide-icon name="arrow-up" [size]="13" />
+              Update to {{ s.latestVersion }}
             </button>
           } @else if (s.updateAvailable && s.canSelfUpdate && !installing() && phase() !== 'downloading' && phase() !== 'installing') {
             <button class="btn primary" [disabled]="!canDownload()" (click)="download()">

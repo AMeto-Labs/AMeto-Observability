@@ -120,6 +120,11 @@ services:
       # ── Software-update check (Settings → Updates tab) ────────────────────
       # Ameto__Updates__Enabled: "true"             # set "false" for air-gapped hosts
       # Ameto__Updates__CheckIntervalMinutes: "60"
+      # The Update button: the Watchtower service below replaces this container on a click. Needs the
+      # label and the service uncommented too, and AMETO_UPDATE_TOKEN in a .env file beside this one:
+      #   echo "AMETO_UPDATE_TOKEN=$(openssl rand -hex 32)" >> .env && chmod 600 .env
+      # Ameto__Updates__WatchtowerUrl: http://watchtower:8080
+      # Ameto__Updates__WatchtowerToken: ${AMETO_UPDATE_TOKEN:?create .env first}
 
     # No healthcheck here on purpose: a compose-level one REPLACES the image’s entirely.
     # The image’s (install/docker/Dockerfile) is shell form and expands Ameto__HttpPort, so it
@@ -129,24 +134,38 @@ services:
     # Only containers carrying this label are touched by the Watchtower service below.
     # labels:
     #   com.centurylinklabs.watchtower.enable: "true"
+    #   com.centurylinklabs.watchtower.scope: ameto
 
-  # ── Automatic updates (optional) ────────────────────────────────────────────
-  # Watchtower polls the registry for a new image and recreates the container
-  # with the same volumes/env when one appears — data lives on the ameto-data
-  # volume, so an update is just a short restart. Requires pulling by a moving
-  # tag (image: ghcr.io/ameto-labs/ameto:latest, option B above); a pinned
-  # version tag never changes, so there is nothing for Watchtower to find.
+  # ── Updates by a click, or automatic (optional) ─────────────────────────────
+  # Settings → Updates cannot replace the container it runs in, so the Update button asks
+  # Watchtower: it pulls the new image and recreates the container with the same volumes/env —
+  # data lives on the ameto-data volume, so an update is just a short restart. Requires pulling
+  # by a moving tag (image: ghcr.io/ameto-labs/ameto:latest, option B above); a pinned version
+  # tag never changes, so there is nothing for Watchtower to find.
+  #
+  # The Docker socket is root on the host: it is Watchtower's alone, and Watchtower's port is not
+  # published. This is the maintained fork: containrrr/watchtower was archived in December 2025,
+  # and Docker 29 refuses its old API version. The scope keeps this Watchtower apart from another
+  # one on the same host: at its start Watchtower removes the others of its own scope.
   #
   # watchtower:
-  #   image: containrrr/watchtower
+  #   image: ghcr.io/nicholas-fedor/watchtower:1.26.0
   #   container_name: watchtower
   #   restart: unless-stopped
+  #   mem_limit: 64m
   #   volumes:
   #     - /var/run/docker.sock:/var/run/docker.sock
+  #   labels:
+  #     com.centurylinklabs.watchtower.scope: ameto
   #   environment:
+  #     WATCHTOWER_SCOPE: ameto
+  #     WATCHTOWER_HTTP_API_ENDPOINTS: update,history
+  #     WATCHTOWER_HTTP_API_TOKEN: ${AMETO_UPDATE_TOKEN:?create .env first}
   #     WATCHTOWER_LABEL_ENABLE: "true"       # only touch labelled containers (see above)
   #     WATCHTOWER_CLEANUP: "true"            # remove the superseded image afterwards
-  #     WATCHTOWER_SCHEDULE: "0 0 4 * * *"    # 04:00 daily (cron with seconds); default: every 24h
+  #     # Without the two lines below it waits for the click; with them it also updates by itself.
+  #     # WATCHTOWER_HTTP_API_PERIODIC_POLLS: "true"
+  #     # WATCHTOWER_SCHEDULE: "0 0 4 * * *"  # 04:00 daily (cron with seconds; TZ sets the zone)
 
 volumes:
   ameto-data:

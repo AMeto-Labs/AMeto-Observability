@@ -44,6 +44,13 @@ export class UpdatesSectionComponent implements OnInit {
         && (this.phase() === 'idle' || this.phase() === 'failed');
   });
 
+  /** Docker with a Watchtower beside it: one button does the whole update. */
+  readonly offersContainerUpdate = computed(() => {
+    const s = this.status();
+    return !!s && s.updateAvailable && s.canUpdateContainer && !this.installing()
+        && (this.phase() === 'idle' || this.phase() === 'failed');
+  });
+
   /** The verified installer on disk matches the latest release — awaiting approval. */
   readonly readyToInstall = computed(() => {
     const s = this.status();
@@ -60,9 +67,9 @@ export class UpdatesSectionComponent implements OnInit {
   /** Platform-specific how-to shown when an update exists but the buttons can't do it. */
   readonly manualHint = computed<string | null>(() => {
     const s = this.status();
-    if (!s || !s.updateAvailable || s.canSelfUpdate) return null;
+    if (!s || !s.updateAvailable || s.canSelfUpdate || s.canUpdateContainer) return null;
     return s.platform === 'docker'
-      ? 'Docker installs update by pulling the new image — point the container at the :latest tag, or add the Watchtower service from install/docker/docker-compose.example.yml for fully automatic updates.'
+      ? 'Docker installs update by pulling the new image — point the container at the :latest tag, or add the Watchtower service from install/docker/docker-compose.example.yml to update from this page.'
       : 'Download the new linux-x64 tar.gz from the release and re-run install.sh.';
   });
 
@@ -75,20 +82,22 @@ export class UpdatesSectionComponent implements OnInit {
 
   private refresh(done?: () => void): void {
     this.api.getUpdateStatus().subscribe({
-      next: s => {
-        this.status.set(s);
-        // A download already running server-side (e.g. page reload mid-download).
-        if (s.downloadPhase === 'downloading') this.pollDownload();
-        done?.();
-      },
+      next: s => { this.accept(s); done?.(); },
       error: () => done?.(),
     });
+  }
+
+  /** Shows a status and joins what the server is in the middle of: whoever started it may be gone. */
+  private accept(s: UpdateStatusDto): void {
+    this.status.set(s);
+    if (s.downloadPhase === 'downloading') this.pollDownload();
+    if (s.downloadPhase === 'installing' && !this.installing()) this.awaitRestart(s.currentVersion);
   }
 
   checkNow(): void {
     this.checking.set(true);
     this.api.checkForUpdates().subscribe({
-      next: s => { this.status.set(s); this.checking.set(false); },
+      next: s => { this.accept(s); this.checking.set(false); },
       error: () => this.checking.set(false),
     });
   }
@@ -111,14 +120,24 @@ export class UpdatesSectionComponent implements OnInit {
     const s = this.status();
     if (!s?.downloadedVersion) return;
     if (!confirm(`Install ${s.downloadedVersion} now? The server will restart and be briefly unavailable.`)) return;
+    this.apply(s.currentVersion);
+  }
 
+  /** Docker: one click, one approval — Watchtower pulls the image and replaces the container. */
+  updateContainer(): void {
+    const s = this.status();
+    if (!s?.latestVersion) return;
+    if (!confirm(`Update to ${s.latestVersion} now? The server will restart and be briefly unavailable.`)) return;
+    this.apply(s.currentVersion);
+  }
+
+  private apply(fromVersion: string): void {
     this.busy.set(true);
     this.actionError.set(null);
     this.api.applyUpdate().subscribe({
       next: () => {
         this.busy.set(false);
-        this.installing.set(true);
-        this.pollUntilRestarted(s.currentVersion);
+        this.awaitRestart(fromVersion);
       },
       error: err => {
         this.busy.set(false);
@@ -131,6 +150,7 @@ export class UpdatesSectionComponent implements OnInit {
   /** Fast poll while the server downloads — drives the progress bar. */
   private pollDownload(): void {
     this.stopPolling();
+    if (this.destroyRef.destroyed) return;   // the answer came after the page was left
     this.pollTimer = setInterval(() => {
       this.api.getUpdateStatus().subscribe({
         next: s => {
@@ -142,26 +162,52 @@ export class UpdatesSectionComponent implements OnInit {
     }, 700);
   }
 
+  private awaitRestart(fromVersion: string): void {
+    this.installing.set(true);
+    this.pollUntilRestarted(fromVersion);
+  }
+
   /**
    * The installer stops the server mid-update, so requests fail for a while —
    * keep polling quietly until it answers with a different version, then flag
    * success (a reload picks up the freshly served SPA).
+   *
+   * The same version in any phase but "installing" is an update that came to
+   * nothing: "failed" carries the reason; anything else is a server that was
+   * restarted as it was — Watchtower, for one, starts the old container again
+   * when the new one does not start. Say so and offer the button again.
    */
   private pollUntilRestarted(fromVersion: string): void {
     this.stopPolling();
+    if (this.destroyRef.destroyed) return;
     const startedAt = Date.now();
+    const end = () => { this.stopPolling(); this.installing.set(false); };
+    // Read, then give up: a laptop that slept past the limit still sees how it ended.
+    const giveUp = () => { if (Date.now() - startedAt > 12 * 60 * 1000) end(); };
+
     this.pollTimer = setInterval(() => {
-      if (Date.now() - startedAt > 10 * 60 * 1000) { this.stopPolling(); this.installing.set(false); return; }
       this.api.getUpdateStatus().subscribe({
         next: s => {
           if (s.currentVersion !== fromVersion) {
-            this.stopPolling();
+            end();
             this.status.set(s);
-            this.installing.set(false);
             this.updated.set(true);
+          } else if (s.downloadPhase === 'failed') {
+            end();
+            this.status.set(s);
+          } else if (s.downloadPhase !== 'installing') {
+            end();
+            this.actionError.set(`The server restarted and is still on ${s.currentVersion}: the update did not take.`
+              + (s.platform === 'docker' ? ' See Watchtower\'s log.' : ''));
+            // It has not looked at the releases since its start and would pass for up to date:
+            // keep what is known of the release, and have it look now.
+            this.status.update(known => known && { ...known, downloadPhase: s.downloadPhase });
+            this.checkNow();
+          } else {
+            giveUp();
           }
         },
-        error: () => { /* server restarting — expected */ },
+        error: giveUp,   // the server is restarting — expected
       });
     }, 5000);
   }

@@ -31,12 +31,12 @@ public sealed class ConfigurationDocsTests
         File.ReadAllText(Path.Combine(RepoRoot(), Path.Combine(relative)));
 
     [Fact]
-    public void Every_settable_query_and_ingestion_option_is_documented()
+    public void Every_settable_query_ingestion_and_updates_option_is_documented()
     {
         string doc = Read("docs", "CONFIGURATION.md");
         var missing = new List<string>();
 
-        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions) })
+        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions), typeof(UpdatesOptions) })
             foreach (var p in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
                 if (!p.CanWrite) continue;                  // computed, not a setting
