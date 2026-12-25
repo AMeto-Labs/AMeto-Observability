@@ -1,5 +1,6 @@
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using Ameto.Core;
 using Ameto.Storage;
 using Xunit;
 

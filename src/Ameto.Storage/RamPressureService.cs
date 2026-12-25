@@ -117,7 +117,7 @@ public sealed class RamPressureService : BackgroundService
                         _logger.LogDebug(
                             "RAM pressure at {Pct}% ({Scope}) but only {Reclaimable} MB is reclaimable here " +
                             "(need {Needed} MB to be worth a flush) — the pressure is not ours; skipping.",
-                            pct, scopedToThisProcess ? "this container" : "whole host",
+                            pct, scopedToThisProcess ? "our own limit" : "whole host",
                             reclaimable / MB, needed / MB);
                     }
                     else if (DateTimeOffset.UtcNow - lastFlush >= _cooldown)
@@ -188,20 +188,31 @@ public sealed class RamPressureService : BackgroundService
     /// the load of the WHOLE MACHINE — including every unrelated process. Callers must not
     /// treat a high reading as evidence that this process is responsible; see the
     /// reclaimable-memory guard in <see cref="ExecuteAsync"/>.</para>
+    ///
+    /// <para>Unless <c>config.yml</c> gives this process a memory limit (<see cref="ProcessLimits"/>):
+    /// then it is this process's own resident private memory against that limit, on every platform.</para>
     /// </summary>
     public static int GetSystemRamPercent() => GetSystemRamPercent(out _);
 
     /// <inheritdoc cref="GetSystemRamPercent()"/>
     /// <param name="scopedToThisProcess">
-    /// <c>true</c> when the figure came from a cgroup limit and therefore describes THIS
-    /// container's usage against its own ceiling — pressure this process can relieve.
+    /// <c>true</c> when the figure came from a cgroup limit, or from the one in <c>config.yml</c>,
+    /// and therefore describes OUR usage against our own ceiling — pressure this process can relieve.
     /// <c>false</c> when it fell back to whole-machine load, where a high reading may be
     /// entirely someone else's doing. Callers that take corrective action must branch on
     /// this; callers that merely display the number (diagnostics) can ignore it.
     /// </param>
     public static int GetSystemRamPercent(out bool scopedToThisProcess)
     {
-        if (TryGetCgroupMemoryPercent(out int pct))
+        bool cgroup = TryGetCgroupMemoryPercent(out int pct);
+        if (ProcessLimits.MemoryBytes is > 0 and var limit)
+        {
+            // Under both, the nearer ceiling is the one to answer to.
+            int own = (int)Math.Round(ProcessMemoryInfo.ResidentPrivateBytes * 100.0 / limit);
+            scopedToThisProcess = true;
+            return cgroup ? Math.Max(pct, own) : own;
+        }
+        if (cgroup)
         {
             scopedToThisProcess = true;
             return pct;

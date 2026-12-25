@@ -1733,7 +1733,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             cold = new List<SpanRecord>();
             var limited = maxSpans == int.MaxValue ? null : cold;
-            using var gate = new SemaphoreSlim(Math.Clamp(Environment.ProcessorCount / 2, 2, 8));
+            using var gate = new SemaphoreSlim(Math.Clamp(ProcessLimits.ProcessorCount / 2, 2, 8));
             var tasks = new Task<List<SpanRecord>?>[segs.Length];
             for (int i = 0; i < segs.Length; i++)
             {

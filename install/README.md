@@ -125,8 +125,29 @@ docker compose -f install/docker/docker-compose.example.yml up -d --build
 - `mem_limit` matters: .NET sizes its heap to it and `RamTargetPercent` is measured
   against the container, not the host.
 
+- **Update from the page:** with the Watchtower service of the example file, **Settings → Updates**
+  replaces the container on a click — see [Updating a Docker install](../docs/CONFIGURATION.md#updating-a-docker-install).
+
 **Manage:** `docker compose logs -f ameto` · `docker compose restart ameto` ·
 `docker compose down` (keeps the volume).
+
+---
+
+## Limiting CPU and memory (Windows service and systemd)
+
+Open the `config.yml` of the install — `C:\Program Files\Ameto\config.yml` or
+`/opt/ameto/config.yml` — set the limits under `Ameto:`, and restart the service:
+
+```yaml
+Ameto:
+  Limits:
+    CpuCores: 4      # logical processors; 0 = no limit
+    MemoryMB: 2048   # megabytes, 512 or more; 0 = no limit
+```
+
+An upgrade keeps your `config.yml`, so an older one has no `Limits:` block: add it by hand.
+In Docker these are ignored — use `cpus` and `mem_limit` in the compose file. What each limit
+does on Windows and on Linux: [docs/CONFIGURATION.md](../docs/CONFIGURATION.md#limits-ametolimits).
 
 ---
 

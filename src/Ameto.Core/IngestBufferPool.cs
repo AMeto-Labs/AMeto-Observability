@@ -96,7 +96,7 @@ public static class IngestBufferPool
 
     /// <summary>Depth actually used: bounded by cores, because concurrency is.</summary>
     public static int ArraysPerBucket { get; } =
-        Math.Clamp(2 * Environment.ProcessorCount, MinArraysPerBucket, MaxArraysPerBucket);
+        Math.Clamp(2 * ProcessLimits.ProcessorCount, MinArraysPerBucket, MaxArraysPerBucket);
 
     /// <summary>
     /// Total bytes this pool may park, from <see cref="MemoryBudgets.IngestBufferBytes"/> — a
@@ -191,11 +191,10 @@ public static class IngestBufferPool
     /// </summary>
     private static void TrimIfUnderPressure()
     {
-        var info = GC.GetGCMemoryInfo();
-        long now = Stopwatch.GetTimestamp();
+        var  load = PoolTrimPolicy.ReadLoad();
+        long now  = Stopwatch.GetTimestamp();
         if (!PoolTrimPolicy.ShouldTrim(
-                PooledBytes, info.MemoryLoadBytes, info.HighMemoryLoadThresholdBytes,
-                info.TotalAvailableMemoryBytes, PoolTrimPolicy.ReadingIsScopedToThisProcess,
+                PooledBytes, load.LoadBytes, load.HighThresholdBytes, load.ScaleBytes, load.IsOurs,
                 now, Volatile.Read(ref _lastPressureTrim))) return;
 
         Volatile.Write(ref _lastPressureTrim, now);

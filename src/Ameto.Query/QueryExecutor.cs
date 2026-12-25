@@ -927,7 +927,7 @@ public sealed class QueryExecutor : IQueryExecutor
     /// also the merge's FIRST prefilter batch, one wave of this parallelism, so a page the newest
     /// few segments can fill pays for no more of them than that.
     /// </summary>
-    internal static readonly int PrefilterParallelism = Math.Min(Environment.ProcessorCount, 8);
+    internal static readonly int PrefilterParallelism = Math.Min(ProcessLimits.ProcessorCount, 8);
 
     /// <summary>
     /// Whether <see cref="PrefilterSegmentsAsync"/> has anything to ask an index: a demand of
