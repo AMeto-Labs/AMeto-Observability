@@ -171,9 +171,28 @@ Ameto:
   #                            # matched on that address.
   #     AllowMultiTenant: false # set true only if you really do accept sign-ins from any tenant
 
-  # Flush the hot tier when memory pressure exceeds this percentage. NOTE: without a
-  # cgroup limit (always on Windows; in Docker unless you pass --memory / mem_limit)
-  # this is measured against the WHOLE MACHINE, so unrelated processes can trip it.
+  # ── Limits ───────────────────────────────────────────────────────────────────
+  # How much of this machine the server may take, for an install as a Windows service or
+  # a systemd service. 0 = no limit. Read once at startup: restart the service after a
+  # change; the "Limits:" line of the log says what is in effect.
+  #
+  # IGNORED IN A CONTAINER, which is limited from outside: --cpus / --memory, or
+  # cpus / mem_limit in a compose file.
+  Limits:
+    # Logical processors, as Task Manager or nproc counts them. The server is bound to that
+    # many, the lowest-numbered ones, and sizes its searches, flushes and pools for them.
+    CpuCores: 0
+    #
+    # Megabytes: 2 GB is 2048. At least 512 (a smaller number is raised to it). 75 % goes to
+    # the managed heap as a hard limit, and every buffer is sized as in a container this big.
+    # Windows also holds the process's physical memory to it. On Linux the server keeps itself
+    # to it; for a limit the kernel enforces, add MemoryMax= to the unit as well.
+    # RamTargetPercent below is then a share of THIS, not of the machine's memory.
+    MemoryMB: 0
+
+  # Flush the hot tier when memory pressure exceeds this percentage. NOTE: without a limit
+  # (Limits.MemoryMB above; in Docker --memory / mem_limit) this is measured against the
+  # WHOLE MACHINE, so unrelated processes can trip it.
   # The engine additionally requires a tier's worth of reclaimable memory before it
   # acts, so a busy host no longer forces a pointless flush + compacting GC every cycle.
   RamTargetPercent: 75
@@ -294,6 +313,10 @@ Ameto:
   Updates:
     Enabled: true
     CheckIntervalMinutes: 60   # min 15
+    # Docker only: the Watchtower that replaces the container when an admin clicks Update
+    # (see install/docker/docker-compose.example.yml). Both, or the button is not there.
+    # WatchtowerUrl: "http://watchtower:8080"
+    # WatchtowerToken: ""      # the same value as its WATCHTOWER_HTTP_API_TOKEN
 
   # ── Replication ──────────────────────────────────────────────────────────────
   # Symmetric: each node replicates its own segments to all peers.

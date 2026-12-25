@@ -338,7 +338,8 @@ jobs:
   # globalization, the Docker image's mode (the third step), and the WALs' durable upgrade rename and
   # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the startup
   # sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the eighth),
-  # and the trace store's deferred cold segments (the ninth). The whole
+  # the trace store's deferred cold segments (the ninth), and the limits of Ameto:Limits (the tenth).
+  # The whole
   # suite already runs above; this job exists for the code that only does anything on Linux, or only
   # in production's mode, or whose tests were written on Windows' share modes.
   #
@@ -685,6 +686,27 @@ jobs:
                 exit 1
               fi
             done
+          done
+
+      # THE CONFIGURED LIMITS, ON LINUX. Ameto:Limits binds every thread of the process with
+      # sched_setaffinity here and the whole process with one affinity mask on Windows, and the memory
+      # the pressure loop measures is read from /proc/self/statm: none of it runs in the backend job
+      # above. Same guard as above: each named fact must appear as Passed.
+      - name: Test the configured processor and memory limits (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
+            --filter "FullyQualifiedName~ProcessLimitsProcessTests" \
+            --logger "console;verbosity=normal" 2>&1 | tee limits-output.txt
+
+          for t in Both_limits_hold_in_a_process_that_is_already_running \
+                   A_memory_limit_too_small_to_work_in_is_raised_with_a_warning; do
+            if ! grep -q "Passed Ameto.Storage.Tests.ProcessLimitsProcessTests.$t" limits-output.txt; then
+              echo "::error::ProcessLimitsProcessTests.$t did not run and pass on Linux; the filter no longer reaches it."
+              exit 1
+            fi
           done
 
       # The last step, and only after tests that ran and passed.

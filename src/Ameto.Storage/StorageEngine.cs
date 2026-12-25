@@ -1308,7 +1308,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         // every side.
         int flushWidth = _options.HotTier.FlushConcurrency > 0
             ? Math.Min(_options.HotTier.FlushConcurrency, 64)
-            : DerivedFlushWidth(cores > 0 ? cores : Environment.ProcessorCount,
+            : DerivedFlushWidth(cores > 0 ? cores : ProcessLimits.ProcessorCount,
                                 _budgets.ManagedBuildBytes, perBuildManaged, _budgets.NativeTierBytes, tierFootprint);
         _flushConcurrency = new SemaphoreSlim(flushWidth);
         // One merge at a time, beside flushes: what the permits stand for together, less the

@@ -323,6 +323,11 @@ begin
     '  SslCertPath: ""' + NL +
     '  SslCertPassword: ""' + NL +
     NL +
+    '  # How much of this machine the server may take. 0 = no limit; restart the service after a change.' + NL +
+    '  Limits:' + NL +
+    '    CpuCores: 0              # logical processors' + NL +
+    '    MemoryMB: 0              # megabytes (2 GB = 2048), 512 or more' + NL +
+    NL +
     '  RamTargetPercent: 75' + NL +
     NL +
     '  HotTier:' + NL +

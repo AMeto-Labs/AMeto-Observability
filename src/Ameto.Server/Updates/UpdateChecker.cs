@@ -34,9 +34,14 @@ public sealed record LatestRelease(
 public sealed class UpdateChecker(
     ServerOptions options,
     IHostApplicationLifetime lifetime,
+    WatchtowerUpdater watchtower,
     ILogger<UpdateChecker> logger) : BackgroundService
 {
+    /// <summary>Asks GitHub for the latest version, no more: files are <see cref="Downloads"/>' work.</summary>
     private static readonly HttpClient Http = CreateClient();
+
+    /// <summary>A download that has not ended by then is given up, whatever still comes.</summary>
+    private static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(15);
 
     private readonly UpdatesOptions _opts = options.Updates;
 
@@ -52,7 +57,9 @@ public sealed class UpdateChecker(
     private long    _dlTotal;            // 0 until Content-Length is known
     private volatile string? _dlVersion; // tag the downloaded file belongs to
     private volatile string? _dlPath;    // verified installer on disk (phase == Ready)
+    private volatile string? _dlHash;    // its published SHA-256: checked again right before it starts
     private volatile string? _dlError;
+    private readonly Lock _gate = new();   // two admins may click at once
 
     /// <summary>Version stamped at build time (-p:Version=…); "1.0.0-dev" for local builds.</summary>
     public static readonly string CurrentVersion =
@@ -60,7 +67,20 @@ public sealed class UpdateChecker(
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
         is { Length: > 0 } v ? StripBuildMetadata(v) : "dev";
 
-    public LatestRelease?  Latest      => _latest;
+    /// <summary>The version this server compares releases with; a test stands in for a released build.</summary>
+    internal string RunningVersion { get; init; } = CurrentVersion;
+
+    /// <summary>Whether this process runs in the Docker image; a test says so for itself.</summary>
+    internal bool InContainer { get; init; } = IsContainer();
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    internal ReleaseDownloader Downloads { get; init; } = new(new SocketsHttpHandler(), TimeProvider.System, logger);
+
+    /// <summary>True when a click can replace this container: it is one, and there is a Watchtower to ask.</summary>
+    public bool CanUpdateContainer => InContainer && watchtower.Configured;
+
+    public LatestRelease?  Latest      { get => _latest; internal set => _latest = value; }
     public DateTimeOffset? CheckedAt   => _checkedAt;
     public string?         LastError   => _lastError;
 
@@ -77,13 +97,16 @@ public sealed class UpdateChecker(
             var latest = _latest;
             if (latest is null) return false;
             // Dev/unstamped builds never nag — they are not a released version.
-            if (!TryParseVersion(CurrentVersion, out var cur)) return false;
+            if (!TryParseVersion(RunningVersion, out var cur)) return false;
             return TryParseVersion(latest.Tag, out var next) && next > cur;
         }
     }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
+        if (watchtower.ConfigurationProblem is { } problem)
+            logger.LogWarning("{Problem}: updating the container from Settings → Updates is off", problem);
+
         if (!_opts.Enabled) return;
 
         var interval = TimeSpan.FromMinutes(Math.Max(15, _opts.CheckIntervalMinutes));
@@ -179,14 +202,6 @@ public sealed class UpdateChecker(
         if (latest is null)      return (false, "No release information yet — check for updates first.");
         if (!UpdateAvailable)    return (false, "Already on the latest version.");
 
-        switch (_phase)
-        {
-            case UpdatePhase.Downloading: return (true, "Download already in progress.");
-            case UpdatePhase.Installing:  return (false, "An install is already in progress.");
-            case UpdatePhase.Ready when _dlVersion == latest.Tag && File.Exists(_dlPath):
-                return (true, $"{latest.Tag} is already downloaded and verified.");
-        }
-
         ReleaseAsset? installer;
         ReleaseAsset? sums;
         if (OperatingSystem.IsWindows())
@@ -211,44 +226,50 @@ public sealed class UpdateChecker(
         if (sums is null)
             return (false, $"Release {latest.Tag} has no SHA256SUMS asset — refusing an unverifiable update.");
 
-        _phase     = UpdatePhase.Downloading;
-        _dlVersion = latest.Tag;
-        _dlError   = null;
-        _dlPath    = null;
-        Interlocked.Exchange(ref _dlBytes, 0);
-        Interlocked.Exchange(ref _dlTotal, 0);
+        lock (_gate)
+        {
+            switch (_phase)
+            {
+                case UpdatePhase.Downloading: return (true, "Download already in progress.");
+                case UpdatePhase.Installing:  return (false, "An install is already in progress.");
+                case UpdatePhase.Ready when _dlVersion == latest.Tag && File.Exists(_dlPath):
+                    return (true, $"{latest.Tag} is already downloaded and verified.");
+            }
+
+            _dlVersion = latest.Tag;
+            _dlError   = null;
+            _dlPath    = null;
+            Interlocked.Exchange(ref _dlBytes, 0);
+            Interlocked.Exchange(ref _dlTotal, 0);
+            _phase     = UpdatePhase.Downloading;
+        }
 
         _ = Task.Run(() => DownloadWorkerAsync(latest.Tag, installer, sums));
         return (true, $"Downloading {latest.Tag}…");
     }
 
-    private async Task DownloadWorkerAsync(string tag, ReleaseAsset installer, ReleaseAsset? sums)
+    internal async Task DownloadWorkerAsync(string tag, ReleaseAsset installer, ReleaseAsset sums)
     {
         var path = Path.Combine(Path.GetTempPath(), installer.Name);
         var sw   = Stopwatch.StartNew();
+        var stopping = lifetime.ApplicationStopping;
+        using var deadline = new CancellationTokenSource(DownloadDeadline, Clock);
+        using var cts      = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stopping);
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-            using var res = await Http.GetAsync(installer.DownloadUrl,
-                HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-            res.EnsureSuccessStatusCode();
-            Interlocked.Exchange(ref _dlTotal, res.Content.Headers.ContentLength ?? 0);
-
-            await using (var src = await res.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
-            await using (var dst = File.Create(path))
+            // The checksums first: without this file's line in them the 50 MB would be for nothing.
+            string published = await Downloads.ReadTextAsync(sums, cts.Token).ConfigureAwait(false);
+            string expected  = PublishedHash(published, installer.Name)
+                ?? throw new InvalidDataException($"{sums.Name} does not list {installer.Name}: nothing was downloaded.");
+            await Downloads.SaveAsync(installer, path, (done, total) =>
             {
-                var buf = new byte[81920];
-                int n;
-                while ((n = await src.ReadAsync(buf, cts.Token).ConfigureAwait(false)) > 0)
-                {
-                    await dst.WriteAsync(buf.AsMemory(0, n), cts.Token).ConfigureAwait(false);
-                    Interlocked.Add(ref _dlBytes, n);
-                }
-            }
+                Interlocked.Exchange(ref _dlBytes, done);
+                Interlocked.Exchange(ref _dlTotal, total);
+            }, cts.Token).ConfigureAwait(false);
 
-            // sums is guaranteed non-null (StartDownload fails closed otherwise);
-            // the null check keeps this defensive if the worker is ever reused.
-            if (sums is null || !await VerifySha256Async(path, installer.Name, sums.DownloadUrl, cts.Token).ConfigureAwait(false))
+            bool genuine;
+            using (var file = OpenVerified(path, expected)) genuine = file is not null;
+            if (!genuine)
             {
                 File.Delete(path);
                 _dlError = "Checksum verification failed — download discarded.";
@@ -256,6 +277,7 @@ public sealed class UpdateChecker(
                 return;
             }
 
+            _dlHash = expected;
             _dlPath = path;
             _phase  = UpdatePhase.Ready;
             var bytes = Interlocked.Read(ref _dlBytes);
@@ -267,9 +289,13 @@ public sealed class UpdateChecker(
         catch (Exception ex)
         {
             try { File.Delete(path); } catch { /* best effort */ }
-            _dlError = ex.Message;
+            if (stopping.IsCancellationRequested) return;   // the server is on its way out: nobody is left to tell
+
+            _dlError = deadline.IsCancellationRequested
+                ? $"{tag} could not be downloaded in {DownloadDeadline.TotalMinutes:0} minutes."
+                : ex.Message;
             _phase   = UpdatePhase.Failed;
-            logger.LogWarning(ex, "Update download failed");
+            logger.LogWarning(ex, "Update download failed: {Reason}", _dlError);
         }
     }
 
@@ -280,29 +306,48 @@ public sealed class UpdateChecker(
     /// dies mid-way, which is expected).
     /// Linux (systemd): extracts the verified tar.gz, swaps the install directory
     /// in place and exits non-zero — Restart=on-failure brings up the new build.
+    /// Docker: there is no phase 1; Watchtower pulls the image and replaces the container.
     /// </summary>
     public (bool Ok, string Message) TryInstall()
     {
+        if (CanUpdateContainer) return StartContainerUpdate();
+
         var latest = _latest;
-        if (_phase != UpdatePhase.Ready || _dlPath is null)
-            return (false, "No verified installer is ready — download the update first.");
-        if (latest is not null && _dlVersion != latest.Tag)
-            return (false, $"Downloaded {_dlVersion} but the latest release is now {latest.Tag} — download again.");
-        if (!File.Exists(_dlPath))
+        string path, hash;
+        lock (_gate)
         {
-            _phase = UpdatePhase.Idle;
-            return (false, "The downloaded installer is gone — download the update again.");
+            if (_phase != UpdatePhase.Ready || _dlPath is null || _dlHash is null)
+                return (false, "No verified installer is ready — download the update first.");
+            if (latest is not null && _dlVersion != latest.Tag)
+                return (false, $"Downloaded {_dlVersion} but the latest release is now {latest.Tag} — download again.");
+            if (!File.Exists(_dlPath))
+            {
+                _phase = UpdatePhase.Idle;
+                return (false, "The downloaded installer is gone — download the update again.");
+            }
+            (path, hash) = (_dlPath, _dlHash);
+            _phase = UpdatePhase.Installing;
         }
 
         try
         {
-            _phase = UpdatePhase.Installing;
+            // Verified again right before it starts, and kept open and closed to writers until it has.
+            using var installer = OpenVerified(path, hash);
+            if (installer is null)
+            {
+                try { File.Delete(path); } catch { /* best effort */ }
+                _dlError = "The installer no longer matches its checksum — download it again.";
+                _phase   = UpdatePhase.Failed;
+                logger.LogWarning("{Path} no longer matches its checksum: it was not started", path);
+                return (false, _dlError);
+            }
+
             if (OperatingSystem.IsWindows())
             {
-                logger.LogInformation("Launching installer {Path} for {Tag}", _dlPath, _dlVersion);
+                logger.LogInformation("Launching installer {Path} for {Tag}", path, _dlVersion);
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName        = _dlPath,
+                    FileName        = path,
                     Arguments       = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
                     // Service (LocalSystem): already elevated — CreateProcess starts the
                     // installer silently, no prompts. Interactive (portable/dev) run:
@@ -319,8 +364,8 @@ public sealed class UpdateChecker(
                 return (false, "Self-update is not supported on this platform.");
             }
 
-            logger.LogInformation("Applying update {Tag} from {Path}", _dlVersion, _dlPath);
-            InstallLinux(_dlPath);
+            logger.LogInformation("Applying update {Tag} from {Path}", _dlVersion, path);
+            InstallLinux(installer);
             ScheduleRestartExit();
             return (true, $"Installing {_dlVersion} — the service will restart in a few seconds.");
         }
@@ -334,6 +379,54 @@ public sealed class UpdateChecker(
     }
 
     /// <summary>
+    /// Hands the update to Watchtower in the background. The phase stays Installing until this
+    /// process is stopped by it, or turns to Failed with the reason when the container stays.
+    /// </summary>
+    private (bool Ok, string Message) StartContainerUpdate()
+    {
+        string tag;
+        lock (_gate)
+        {
+            if (_phase == UpdatePhase.Installing) return (true, "An update is already in progress.");
+            if (_latest is not { } latest)        return (false, "No release information yet — check for updates first.");
+            if (!UpdateAvailable)                 return (false, "Already on the latest version.");
+
+            tag      = latest.Tag;
+            _dlError = null;
+            _phase   = UpdatePhase.Installing;
+        }
+
+        logger.LogInformation("Asking Watchtower to update {Current} → {Tag}", RunningVersion, tag);
+        ContainerUpdate = Task.Run(() => ContainerUpdateWorkerAsync(tag));
+        return (true, $"Updating to {tag} — the server will restart shortly.");
+    }
+
+    /// <summary>The last update handed to Watchtower: over when it failed or the server is stopping.</summary>
+    internal Task ContainerUpdate { get; private set; } = Task.CompletedTask;
+
+    private async Task ContainerUpdateWorkerAsync(string tag)
+    {
+        string reason;
+        try
+        {
+            reason = await watchtower.UpdateAsync(lifetime.ApplicationStopping).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            return;   // the container is being replaced
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Container update failed");
+            reason = ex.Message;
+        }
+
+        _dlError = reason;
+        _phase   = UpdatePhase.Failed;
+        logger.LogWarning("The container was not updated to {Tag}: {Reason}", tag, reason);
+    }
+
+    /// <summary>
     /// Extracts the verified release archive and swaps it over the install
     /// directory. config.yml is never touched. Safe while running: each file is
     /// written as "&lt;name&gt;.new" beside its target (same filesystem) and then
@@ -341,15 +434,14 @@ public sealed class UpdateChecker(
     /// for the currently executing binary (the old inode lives on until exit).
     /// </summary>
     [SupportedOSPlatform("linux")]
-    private static void InstallLinux(string archivePath)
+    private static void InstallLinux(Stream archive)
     {
         string staging = Path.Combine(Path.GetTempPath(), "ameto-update-staging");
         if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
         Directory.CreateDirectory(staging);
         try
         {
-            using (var fs = File.OpenRead(archivePath))
-            using (var gz = new GZipStream(fs, CompressionMode.Decompress))
+            using (var gz = new GZipStream(archive, CompressionMode.Decompress, leaveOpen: true))
                 TarFile.ExtractToDirectory(gz, staging, overwriteFiles: true);
 
             if (!File.Exists(Path.Combine(staging, "Ameto.Server")))
@@ -435,25 +527,41 @@ public sealed class UpdateChecker(
         return null;
     }
 
-    private static async Task<bool> VerifySha256Async(string path, string fileName, string sumsUrl, CancellationToken ct)
+    /// <summary>The SHA-256 the release publishes for a file, or null when its checksums do not list it.</summary>
+    private static string? PublishedHash(string sums, string fileName)
     {
-        var sums = await Http.GetStringAsync(sumsUrl, ct).ConfigureAwait(false);
-        string? expected = null;
         foreach (var line in sums.AsSpan().EnumerateLines())
         {
             // "abc123…  ameto-v1.0.11-setup-x64.exe"
             var trimmed = line.Trim();
-            if (trimmed.EndsWith(fileName, StringComparison.OrdinalIgnoreCase))
+            if (trimmed.Length > 64 && trimmed.EndsWith(fileName, StringComparison.OrdinalIgnoreCase))
+                return trimmed[..64].ToString();
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The file, open at its start and closed to writers for as long as it stays open; null when it
+    /// is not the one with this SHA-256.
+    /// </summary>
+    private static FileStream? OpenVerified(string path, string expected)
+    {
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (string.Equals(Convert.ToHexString(SHA256.HashData(file)), expected, StringComparison.OrdinalIgnoreCase))
             {
-                expected = trimmed[..64].ToString();
-                break;
+                file.Position = 0;
+                return file;
             }
         }
-        if (expected is null) return false;
-
-        await using var file = File.OpenRead(path);
-        var hash = await SHA256.HashDataAsync(file, ct).ConfigureAwait(false);
-        return string.Equals(Convert.ToHexStringLower(hash), expected, StringComparison.OrdinalIgnoreCase);
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+        file.Dispose();
+        return null;
     }
 
     /// <summary>"1.0.11+abc123" → "1.0.11" (SourceLink appends commit metadata).</summary>

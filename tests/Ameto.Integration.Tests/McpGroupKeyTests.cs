@@ -380,7 +380,7 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         var policy = new MaskingPolicy(McpMaskingMode.Standard,
             [.. Enumerable.Range(0, 200).Select(static i => new McpMaskRule { Id = "r" + i, Field = "*.docpin" + i, Action = MaskAction.Hash, Services = ["one"] })],
             MaskDetectors.None, new byte[32], new TokenVault());
-        var    doc  = KeyForms.For(policy, ["one", "two"])!.Of("doc");
+        var    doc  = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!.Of("doc");
         string down = string.Concat(Enumerable.Range(0, 11).Select(static i => $"{{\"{new string('n', 150)}{i}\":"));
         string many = string.Concat(Enumerable.Range(0, 400).Select(i => $"\"m{i}\":1,"));
         string text = $$"""{"rest":{{down}}{{{many}}"docpin7":"7788"}{{new string('}', 11)}}}""";
@@ -390,9 +390,9 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         Assert.Contains(MaskStats.TooDeep, one.ByDetector.Keys);
         Assert.DoesNotContain("h:", shown);       // no token of what may be shown elsewhere
         Assert.DoesNotContain("7788", shown);
-        Assert.NotNull(doc.In("one", text));
-        Assert.NotNull(doc.In("two", text));
-        Assert.NotEqual(doc.In("one", text), doc.In("two", text));
+        Assert.NotNull(doc.In(false, "one", text));
+        Assert.NotNull(doc.In(false, "two", text));
+        Assert.NotEqual(doc.In(false, "one", text), doc.In(false, "two", text));
     }
 
     /// <summary>A path that can be read more ways than are tried is hidden in every service, and may be shown in an object it is in.</summary>
@@ -401,11 +401,11 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
     {
         var policy = new MaskingPolicy(McpMaskingMode.Standard,
             [new McpMaskRule { Id = "r", Field = "Items", Action = MaskAction.Hash, Services = ["one"] }], MaskDetectors.None, new byte[32], new TokenVault());
-        var key = KeyForms.For(policy, ["one", "two"])!.Of("Items.0.0.0.0.0.0.0");
+        var key = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!.Of("Items.0.0.0.0.0.0.0");
         Assert.Equal("(hidden)", policy.MaskGroupKey("Items.0.0.0.0.0.0.0", "x", new MaskStats(), ["two"]));
-        Assert.NotNull(key.In("one", "x"));
-        Assert.NotNull(key.In("two", "x"));
-        Assert.NotEqual(key.In("one", "x"), key.In("two", "x"));
+        Assert.NotNull(key.In(false, "one", "x"));
+        Assert.NotNull(key.In(false, "two", "x"));
+        Assert.NotEqual(key.In(false, "one", "x"), key.In(false, "two", "x"));
     }
 
     /// <summary>A key may be stored as the very text a hidden one is shown as.</summary>
@@ -417,12 +417,12 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
                 new McpMaskRule { Id = "r", Field = "Tag",  Action = MaskAction.Remove,    Services = ["one"] },
                 new McpMaskRule { Id = "l", Field = "Last", Action = MaskAction.KeepLast4, Services = ["one"] },
             ], MaskDetectors.None, new byte[32], new TokenVault());
-        var forms = KeyForms.For(policy, ["one", "two"])!;
+        var forms = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!;
         foreach (var (path, text) in new[] { ("Tag", "(hidden)"), ("Last", policy.MaskGroupKey("Last", "0000001234", new MaskStats(), ["one"])!) })
         {
             Assert.Equal(text, policy.MaskGroupKey(path, text, new MaskStats(), ["one"]));
-            Assert.NotNull(forms.Of(path).In("one", text));
-            Assert.Null(forms.Of(path).In("two", text));
+            Assert.NotNull(forms.Of(path).In(false, "one", text));
+            Assert.Null(forms.Of(path).In(false, "two", text));
         }
     }
 
@@ -432,7 +432,8 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
     {
         static McpMaskRule Of(string field, MaskAction action, params string[] services) => new() { Id = Guid.NewGuid().ToString(), Field = field, Action = action, Services = services };
         string? In(string path, string service, string text, params McpMaskRule[] rules) =>
-            KeyForms.For(new MaskingPolicy(McpMaskingMode.Standard, rules, MaskDetectors.Default, new byte[32], new TokenVault()), ["one", "two", "three"])!.Of(path).In(service, text);
+            KeyForms.For(Kinds(new MaskingPolicy(McpMaskingMode.Standard, rules, MaskDetectors.Default, new byte[32], new TokenVault())))!.Of(path).In(false, service, text);
+        static RowKinds Kinds(MaskingPolicy policy) => new(policy, policy, null, ["one", "two", "three"]);
         void Apart(bool apart, string path, string text, params McpMaskRule[] rules)
         {
             string? one = In(path, "one", text, rules), two = In(path, "two", text, rules);
@@ -470,6 +471,16 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         Apart(true, "Buyer.Tag.0", documents[0], inside, Of("Buyer.Tag", MaskAction.Hash, "three"), Of("Buyer.Tag.0", MaskAction.Hash), Of("Buyer.Tag.Pin", MaskAction.Keep, "one"));
         foreach (string field in new[] { "Buyer.Tags.Pin", "Buyer.Ta", "Buyer.Name.*", "Seller.*", "Other.Pin" })
             foreach (string document in documents) Apart(false, "Buyer.Tag", document, inside, Of(field, MaskAction.Keep, "one"));
+        // The name of a field may be any text, and is not read as another rule.
+        foreach (string text in new[] { "x", "[b] signed in" })
+            foreach (string name in new[] { "Tag\nHash a", "Tag\nHash 1 a", "Tag itself" })
+            {
+                var policy = new MaskingPolicy(McpMaskingMode.Standard,
+                    [Of("Tag", MaskAction.Hash, "one"), Of("a", MaskAction.Hash, "one"), Of(name, MaskAction.Hash, "two")], MaskDetectors.Default, new byte[32], new TokenVault());
+                var tag = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!.Of("Tag");
+                Assert.NotNull(tag.In(false, "one", text));
+                Assert.Null(tag.In(false, "two", text));   // shown as it is stored
+            }
         // Said more than once, and in another order.
         Apart(false, "Buyer.Tag", "x", Of("Buyer.Tag", MaskAction.Hash), Of("Buyer.Tag", MaskAction.Hash, "one"));
         Apart(false, "Buyer.Tag", "x", Of("Buyer.Tag", MaskAction.Hash, "one"), Of("Buyer.T*", MaskAction.Hash), Of("Buyer.Tag", MaskAction.Hash, "two"));
@@ -489,9 +500,9 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
                 new McpMaskRule { Id = "d", Field = "doc",     Action = MaskAction.Keep, Services = ["three"] },
             ], MaskDetectors.Default, new byte[32], new TokenVault());
         string[] services = ["one", "two", "three"];
-        var key = KeyForms.For(policy, services)!.Of("doc.pin", "doc");
-        Assert.NotNull(key.In("one", Name));
-        Assert.Null(key.In("three", Name));
+        var key = KeyForms.For(new RowKinds(policy, policy, null, services))!.Of("doc.pin", "doc");
+        Assert.NotNull(key.In(false, "one", Name));
+        Assert.Null(key.In(false, "three", Name));
 
         LogEvent[] events = [.. new[] { "one", "three" }.Select(static (service, i) => new LogEvent
         {
@@ -583,7 +594,7 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
     {
         var policy = new MaskingPolicy(McpMaskingMode.Standard,
             [new McpMaskRule { Id = "r", Field = "Tag", Action = MaskAction.Hash, Services = ["one"] }], MaskDetectors.None, new byte[32], new TokenVault());
-        var forms = KeyForms.For(policy, ["one", "two"])!;
+        var forms = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!;
         KeyForms.Key tag = forms.Of("Tag"), other = forms.Of("Other");
         string long1 = new('a', 900_000), long2 = new('b', 900_000), long3 = new('c', 900_000);
         foreach (string text in new[] { "x", long1, long2, long3, "y" })
@@ -592,22 +603,22 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
             for (int again = 0; again < 2; again++)
             {
                 Assert.NotEqual(text, hidden);
-                Assert.NotNull(tag.In("one", text));
-                Assert.Equal(tag.In("one", text), tag.In("ONE", text));
-                Assert.Null(tag.In("two", text.Length > 10 ? "z" + text[..5] : text));
-                Assert.Null(tag.In(null, "z"));
+                Assert.NotNull(tag.In(false, "one", text));
+                Assert.Equal(tag.In(false, "one", text), tag.In(false, "ONE", text));
+                Assert.Null(tag.In(false, "two", text.Length > 10 ? "z" + text[..5] : text));
+                Assert.Null(tag.In(false, null, "z"));
                 int held = forms.Held;
-                Assert.Null(other.In("one", text));
+                Assert.Null(other.In(false, "one", text));
                 Assert.Equal(held, forms.Held);   // no rule tells it apart, and nothing is made of it
                 Assert.InRange(held, 1, KeyForms.MostText);
             }
         }
         Assert.True(forms.Held > 1_800_000);
         int full = forms.Held;
-        for (int i = 0; i < 50; i++) tag.In("one", i + long1);
+        for (int i = 0; i < 50; i++) tag.In(false, "one", i + long1);
         Assert.Equal(full, forms.Held);
-        Assert.Null(KeyForms.For(policy, ["two", "three"]));
-        Assert.NotNull(KeyForms.For(policy, []));
+        Assert.Null(KeyForms.For(new RowKinds(policy, policy, null, ["two", "three"])));
+        Assert.NotNull(KeyForms.For(new RowKinds(policy, policy, null, [])));
     }
 
     /// <summary>The search through the documents of an answer has a bound. How a key is shown does not hang on how many were met before it.</summary>
@@ -617,7 +628,7 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         var policy = new MaskingPolicy(McpMaskingMode.Standard,
             [.. Enumerable.Range(0, 20).Select(static i => new McpMaskRule { Id = "r" + i, Field = "*.docpin" + i, Action = MaskAction.Hash, Services = ["one"] })],
             MaskDetectors.None, new byte[32], new TokenVault());
-        var    doc   = KeyForms.For(policy, ["one", "two"])!.Of("doc");
+        var    doc   = KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!.Of("doc");
         string down  = string.Concat(Enumerable.Range(0, 12).Select(static i => $"{{\"{new string('n', 150)}{i}\":")), up = new('}', 12);   // a long way down is the most to search
         var    each  = new MaskStats();
         policy.Unremembering().MaskGroupKey("doc", $$"""{"rest":{{down}}5{{up}}}""", each, ["one"]);
@@ -626,10 +637,10 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         for (int i = 0; i < all; i++)
         {
             string text = $$"""{"n":{{i}},"docpin7":"7788","rest":{{down}}5{{up}}}""";
-            string? one = doc.In("one", text), two = doc.In("two", text);
+            string? one = doc.In(false, "one", text), two = doc.In(false, "two", text);
             Assert.NotNull(one);
             Assert.Null(two);
-            Assert.Equal(KeyForms.For(policy, ["one", "two"])!.Of("doc").In("one", text), one);
+            Assert.Equal(KeyForms.For(new RowKinds(policy, policy, null, ["one", "two"]))!.Of("doc").In(false, "one", text), one);
         }
     }
 }

@@ -382,6 +382,13 @@ public sealed class UpdatesOptions
     public int    CheckIntervalMinutes { get; init; } = 60;
     /// <summary>GitHub "owner/repo" whose Releases are polled.</summary>
     public string GitHubRepository     { get; init; } = "AMeto-Labs/AMeto-Observability";
+    /// <summary>
+    /// Docker only: address of the Watchtower that replaces this container when an admin clicks
+    /// Update, e.g. <c>http://watchtower:8080</c>. Empty (the default) = no button, only a hint.
+    /// </summary>
+    public string WatchtowerUrl        { get; init; } = "";
+    /// <summary>Watchtower's <c>WATCHTOWER_HTTP_API_TOKEN</c>. Without it the address is not used.</summary>
+    public string WatchtowerToken      { get; init; } = "";
 }
 
 /// <summary>Query-path configuration.</summary>
@@ -918,6 +925,25 @@ public sealed class MetricsOptions
 }
 
 /// <summary>
+/// What the server may take of the machine it is installed on (<c>Ameto:Limits</c>). Applied once,
+/// at startup, by <see cref="ProcessLimits"/>; ignored in a container, which has limits of its own.
+/// </summary>
+public sealed class LimitsOptions
+{
+    /// <summary>
+    /// Logical processors the server may run on, counted as the operating system counts them.
+    /// 0 (the default), or no fewer than the machine has: no limit.
+    /// </summary>
+    public int CpuCores { get; init; }
+
+    /// <summary>
+    /// Memory the server may use, in megabytes. 0 (the default), or no less than the machine has:
+    /// no limit. A figure below <see cref="ProcessLimits.MinMemoryMB"/> is raised to it.
+    /// </summary>
+    public int MemoryMB { get; init; }
+}
+
+/// <summary>
 /// Top-level server configuration.
 /// </summary>
 public sealed class ServerOptions
@@ -934,6 +960,7 @@ public sealed class ServerOptions
     public LoggingOptions   Logging          { get; init; } = new();
     public TracesOptions    Traces           { get; init; } = new();
     public MetricsOptions   Metrics          { get; init; } = new();
+    public LimitsOptions    Limits           { get; init; } = new();
     public int              HttpPort         { get; init; } = 5341;
 
     /// <summary>
@@ -995,8 +1022,9 @@ public sealed class ServerOptions
     public string[]         KnownProxies { get; init; } = [];
 
     /// <summary>
-    /// System-wide RAM utilisation target (0–100 %).
-    /// When the OS memory load exceeds this threshold the storage engine will
+    /// RAM utilisation target (0–100 %) — of the memory limit where there is one (a container's, or
+    /// <see cref="LimitsOptions.MemoryMB"/>), else of the whole machine.
+    /// When the load exceeds this threshold the storage engine will
     /// flush the hot tier to disk, releasing the in-memory write buffer.
     /// Default: 85.
     /// </summary>

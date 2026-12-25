@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Ameto.Core;
 
 namespace Ameto.Storage;
 
@@ -19,14 +20,17 @@ namespace Ameto.Storage;
 /// </summary>
 public sealed class ProcessCpuSampler
 {
-    private readonly int  _cores = Environment.ProcessorCount;
+    private readonly int  _cores = ProcessLimits.ProcessorCount;
     private readonly Lock _gate  = new();
 
     private TimeSpan _prevCpu       = Environment.CpuUsage.TotalTime;
     private long     _prevTimestamp = Stopwatch.GetTimestamp();
     private double   _lastPercent   = -1;
 
-    /// <summary>Logical processors the percentage is normalised against.</summary>
+    /// <summary>
+    /// Logical processors the percentage is normalised against: the machine's, or as many as
+    /// <c>Ameto:Limits:CpuCores</c> leaves — so 100 % is always the most this process can use.
+    /// </summary>
     public int Cores => _cores;
 
     /// <summary>

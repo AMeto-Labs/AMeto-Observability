@@ -114,9 +114,10 @@ internal sealed class TraceTools
     /// what the store holds could not be read — the words hold whether or not a later retry reads it.
     /// True when either was said: then no answer claims a window holds nothing.
     /// </summary>
-    private bool NoteAvailability(StringBuilder sb, QueryAvailability before)
+    private bool NoteAvailability(StringBuilder sb, QueryAvailability before) => NoteAvailability(sb, before, Availability);
+
+    internal static bool NoteAvailability(StringBuilder sb, QueryAvailability before, QueryAvailability after)
     {
-        var  after    = Availability;
         bool loading  = before == QueryAvailability.Loading  || after == QueryAvailability.Loading;
         bool degraded = before == QueryAvailability.Degraded || after == QueryAvailability.Degraded;
         if (loading)

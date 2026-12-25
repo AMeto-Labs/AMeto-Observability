@@ -93,6 +93,24 @@ public static class PoolTrimPolicy
         return pooledBytes >= needed;
     }
 
+    /// <summary>A memory load and what it is measured against — the inputs <see cref="ShouldTrim"/> takes.</summary>
+    public readonly record struct Load(long LoadBytes, long HighThresholdBytes, long ScaleBytes, bool IsOurs);
+
+    /// <summary>
+    /// The load right now. Under a limit from <c>config.yml</c> (<see cref="ProcessLimits"/>) it is
+    /// this process's own memory against that limit, high at the 90 % the GC takes of a container's:
+    /// the GC's reading there still describes the machine. Without one it is the GC's.
+    /// </summary>
+    public static Load ReadLoad()
+    {
+        if (ProcessLimits.MemoryBytes is > 0 and var limit)
+            return new Load(ProcessMemoryInfo.ResidentPrivateBytes, limit / 10 * 9, limit, IsOurs: true);
+
+        var info = GC.GetGCMemoryInfo();
+        return new Load(info.MemoryLoadBytes, info.HighMemoryLoadThresholdBytes,
+                        info.TotalAvailableMemoryBytes, ReadingIsScopedToThisProcess);
+    }
+
     /// <summary>
     /// Whether this process runs under a memory limit of its own, so that the GC's load reading
     /// describes it rather than the machine. Read once — a container's limit does not change
