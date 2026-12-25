@@ -37,7 +37,11 @@ public sealed class UpdateChecker(
     WatchtowerUpdater watchtower,
     ILogger<UpdateChecker> logger) : BackgroundService
 {
+    /// <summary>Asks GitHub for the latest version, no more: files are <see cref="Downloads"/>' work.</summary>
     private static readonly HttpClient Http = CreateClient();
+
+    /// <summary>A download that has not ended by then is given up, whatever still comes.</summary>
+    private static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(15);
 
     private readonly UpdatesOptions _opts = options.Updates;
 
@@ -67,6 +71,10 @@ public sealed class UpdateChecker(
 
     /// <summary>Whether this process runs in the Docker image; a test says so for itself.</summary>
     internal bool InContainer { get; init; } = IsContainer();
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    internal ReleaseDownloader Downloads { get; init; } = new(new SocketsHttpHandler(), TimeProvider.System, logger);
 
     /// <summary>True when a click can replace this container: it is one, and there is a Watchtower to ask.</summary>
     public bool CanUpdateContainer => InContainer && watchtower.Configured;
@@ -236,33 +244,24 @@ public sealed class UpdateChecker(
         return (true, $"Downloading {latest.Tag}…");
     }
 
-    private async Task DownloadWorkerAsync(string tag, ReleaseAsset installer, ReleaseAsset? sums)
+    internal async Task DownloadWorkerAsync(string tag, ReleaseAsset installer, ReleaseAsset sums)
     {
         var path = Path.Combine(Path.GetTempPath(), installer.Name);
         var sw   = Stopwatch.StartNew();
+        var stopping = lifetime.ApplicationStopping;
+        using var deadline = new CancellationTokenSource(DownloadDeadline, Clock);
+        using var cts      = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stopping);
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-            using var res = await Http.GetAsync(installer.DownloadUrl,
-                HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-            res.EnsureSuccessStatusCode();
-            Interlocked.Exchange(ref _dlTotal, res.Content.Headers.ContentLength ?? 0);
-
-            await using (var src = await res.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
-            await using (var dst = File.Create(path))
+            // The checksums first: without them the 50 MB would be for nothing.
+            string published = await Downloads.ReadTextAsync(sums, cts.Token).ConfigureAwait(false);
+            await Downloads.SaveAsync(installer, path, (done, total) =>
             {
-                var buf = new byte[81920];
-                int n;
-                while ((n = await src.ReadAsync(buf, cts.Token).ConfigureAwait(false)) > 0)
-                {
-                    await dst.WriteAsync(buf.AsMemory(0, n), cts.Token).ConfigureAwait(false);
-                    Interlocked.Add(ref _dlBytes, n);
-                }
-            }
+                Interlocked.Exchange(ref _dlBytes, done);
+                Interlocked.Exchange(ref _dlTotal, total);
+            }, cts.Token).ConfigureAwait(false);
 
-            // sums is guaranteed non-null (StartDownload fails closed otherwise);
-            // the null check keeps this defensive if the worker is ever reused.
-            if (sums is null || !await VerifySha256Async(path, installer.Name, sums.DownloadUrl, cts.Token).ConfigureAwait(false))
+            if (!await VerifySha256Async(path, installer.Name, published, cts.Token).ConfigureAwait(false))
             {
                 File.Delete(path);
                 _dlError = "Checksum verification failed — download discarded.";
@@ -281,9 +280,13 @@ public sealed class UpdateChecker(
         catch (Exception ex)
         {
             try { File.Delete(path); } catch { /* best effort */ }
-            _dlError = ex.Message;
+            if (stopping.IsCancellationRequested) return;   // the server is on its way out: nobody is left to tell
+
+            _dlError = deadline.IsCancellationRequested
+                ? $"{tag} could not be downloaded in {DownloadDeadline.TotalMinutes:0} minutes."
+                : ex.Message;
             _phase   = UpdatePhase.Failed;
-            logger.LogWarning(ex, "Update download failed");
+            logger.LogWarning(ex, "Update download failed: {Reason}", _dlError);
         }
     }
 
@@ -500,9 +503,8 @@ public sealed class UpdateChecker(
         return null;
     }
 
-    private static async Task<bool> VerifySha256Async(string path, string fileName, string sumsUrl, CancellationToken ct)
+    private static async Task<bool> VerifySha256Async(string path, string fileName, string sums, CancellationToken ct)
     {
-        var sums = await Http.GetStringAsync(sumsUrl, ct).ConfigureAwait(false);
         string? expected = null;
         foreach (var line in sums.AsSpan().EnumerateLines())
         {
