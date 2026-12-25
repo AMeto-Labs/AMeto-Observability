@@ -110,14 +110,19 @@ property will do in place of `@tr`, and the two need not be the same:
 `RequestId in (select CorrelationId where @l = 'Error')`.
 
 - The subquery is `select <one property> [from events | from spans] where <filter>`, with `not in` as
-  well; `from events, spans` reads both. Without `from` it reads what the query around it does. It reads
-  the same time window, so a trace is found when the event it is found by is inside the window.
+  well; `from events, spans` reads both. Without `from` it reads what the query around it does, and needs
+  its `where`; with one the `where` may be left out: `@tr in (select @tr from spans)`. It reads the same time
+  window, so a trace is found when the event it is found by is inside the window. (Text in that very form,
+  `x in (select y from events)` with no `where`, was a search for its words before, and in a query with a
+  source of its own so was any `x in (select y)`, which is refused there now. To search for the words still,
+  put them in quotes.)
 - It may hold a subquery of its own. One filter has 8 at most.
 - It uses at most 10,000 values, the newest, and the values of all the subqueries of a filter may take
   8 MB. The answer says so when there were more. A `not in` that does not have all of them shows
   nothing, rather than events it should have left out.
-- `GET /api/events` and `GET /api/query` take one. A live tail, an alert rule, `GET /api/events/aggregate`
-  and the MCP tools judge a filter by one event at a time, or run it as it is, and refuse it.
+- `GET /api/events`, `GET /api/query` and the MCP tool `logs_query` take one. A live tail, an alert rule,
+  `GET /api/events/aggregate` and the other MCP tools judge a filter by one event at a time, or run it as it
+  is, and refuse it.
 
 ### One row for a trace: `first`, `last`, `list`
 
@@ -192,8 +197,10 @@ order by p95 desc
 - The time window is that of the spans' start.
 - `@tr = '…'` reads that trace alone. Conditions on `@service`, `@status` and `@duration`, and
   `@parent = null`, joined to the rest by `and`, let the store pass over what cannot match.
-- The Query page and `GET /api/query` answer a query of the spans. A live tail, an alert rule,
-  `GET /api/events/aggregate` and the MCP tools do not.
+- A file of the traces that cannot be read is said in `partialReason`, for `@tr = '…'` too: a trace read by its id
+  may then have more spans than are shown, or have some where none is.
+- The Query page, `GET /api/query` and the MCP tool `logs_query` answer a query of the spans. A live tail, an
+  alert rule, `GET /api/events/aggregate` and the other MCP tools do not.
 
 ### The events and the spans together: `from events, spans`
 

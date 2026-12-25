@@ -361,6 +361,15 @@ public sealed class SubqueryTests : IDisposable
         Assert.Contains("events matched the subquery",
                         (await FilterScan.PrepareAsync(_query, Filter, From, To, scanBudget: exact - 1)).PartialReason);
         Assert.Null((await FilterScan.PrepareAsync(_query, Filter, From, To, scanBudget: exact)).PartialReason);
+
+        // One without a condition is held to the same: it reads all there is, up to as much.
+        const string Bare = "@tr in (select @tr from events)";
+        int all = Operations * 5;
+        Assert.Contains("events matched the subquery", (await FilterScan.PrepareAsync(_query, Bare, From, To, scanBudget: all - 1)).PartialReason);
+        Assert.Null((await FilterScan.PrepareAsync(_query, Bare, From, To, scanBudget: all)).PartialReason);
+        Assert.Contains("more than 2 values", (await FilterScan.PrepareAsync(_query, Bare, From, To, maxValues: 2)).PartialReason);
+        var without = await FilterScan.PrepareAsync(_query, "@tr not in (select @tr from events)", From, To, maxValues: 2);
+        Assert.Empty(await ReadAsync(without, "@tr not in (select @tr from events)"));
     }
 
     /// <summary>A count alone lets ten thousand bodies of a megabyte be held at once.</summary>
@@ -405,12 +414,28 @@ public sealed class SubqueryTests : IDisposable
         Assert.Contains("ran out of time in its subquery", scan.PartialReason);
     }
 
+    [Fact]
+    public async Task Without_a_where_a_subquery_takes_the_values_of_all_there_is()
+    {
+        var all   = await ReadAsync(_query, null);
+        var found = await FilterScan.PrepareAsync(_query, "Status = 'OK' and @tr in (select @tr from events)", From, To);
+        Assert.Null(found.PartialReason);
+        Assert.Equal(Operations, (await ReadAsync(found, found.Filter.Expression)).Count);
+
+        var none = await FilterScan.PrepareAsync(_query, "Body = 'alive' and Url not in (select Body from events)", From, To);
+        Assert.Equal(Operations, (await ReadAsync(none, none.Filter.Expression)).Count);
+        Assert.Equal(all.Count(static e => Trace(e) is not null), (await _run.ExecuteAsync(
+            AggregationParser.ParseStatement("select count(where @tr != '') from events where @tr in (select @tr from events)"), From, To)).Scanned);
+    }
+
     // ── The grammar ───────────────────────────────────────────────────────────
 
     [Theory]
     [InlineData("@tr in (select @tr where A = 1", "Expected ')' at the end of 'in (select …)'")]
     [InlineData("@tr in (select @tr where )", "'where' needs a filter expression")]
     [InlineData("@tr in (select @tr) and A = 1", "Expected 'where' at pos 18")]
+    [InlineData("@tr in (select @tr from events limit 5) and A = 1", "Expected 'where' at pos 31")]
+    [InlineData("@tr in (select @tr from events where )", "'where' needs a filter expression")]
     [InlineData("@tr in (select @tr from metrics where A = 1)", "cannot be queried yet")]
     [InlineData("@tr in (select @tr from logs where A = 1)", "Unknown source 'logs'")]
     [InlineData("@tr in (select Items[%].id where A = 1)", "[%]")]
@@ -432,6 +457,7 @@ public sealed class SubqueryTests : IDisposable
     [InlineData("@tr in (select @tr where A = 1)")]
     [InlineData("@tr in (select @tr where has(A))")]
     [InlineData("@tr in (select @tr where timeout)")]
+    [InlineData("@tr in (select @tr from events)")]
     public void Where_a_filter_is_asked_of_one_event_at_a_time_a_subquery_is_refused(string filter)
     {
         Assert.Contains("needs a query of its own", Assert.Throws<FormatException>(() => CompiledFilter.Compile(filter)).Message);
@@ -444,9 +470,19 @@ public sealed class SubqueryTests : IDisposable
     [Theory]
     [InlineData("error in (select statement)")]
     [InlineData("failed in (selecting where)")]
+    [InlineData("a in (select b from c)")]
     public void Words_that_look_like_one_are_searched_for(string text)
     {
         CompiledFilter.Compile(text);
         Assert.False(FilterScan.HasSubquery(text));
     }
+
+    /// <summary>A whole query is no search box: there words in the place of a subquery would find nothing, and say so as an answer.</summary>
+    [Theory]
+    [InlineData("@tr in (select @tr)",                    "Expected 'where' at pos 46")]
+    [InlineData("error in (select statement)",            "Expected 'where'")]
+    [InlineData("@tr in (select @tr from table)",         "Unknown source 'table'")]
+    [InlineData("@tr in (select @tr from events limit 5)", "Expected 'where'")]
+    public void In_a_whole_query_a_subquery_not_finished_is_refused(string where, string expected) =>
+        Assert.Contains(expected, Assert.Throws<FormatException>(() => AggregationParser.ParseStatement("select @t from events where " + where)).Message);
 }
