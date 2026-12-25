@@ -334,7 +334,7 @@ public sealed class GroupQueryTests
     public async Task What_tells_keys_apart_is_asked_once_of_a_key_and_a_service()
     {
         (string? Service, string? Key)[] rows =
-            [("bc", "a"), ("c", "ab"), ("", "abc"), (null, "abc"), ("abc", ""), ("abc", null), ("c", "a"), ("\u0002c", "a"), ("c", "a\u0002"), ("\0", "a"), ("", "a\0")];
+            [("bc", "a"), ("c", "ab"), ("", "abc"), (null, "abc"), ("abc", ""), ("abc", null), ("c", "a"), ("\u0002c", "a"), ("c", "a\u0002"), ("\0", "a"), ("", "a\0"), ("abc", "\u0002"), ("", "\0\0"), ("abc", "\0\0"), (new string('s', 300), "a")];
         var events = Enumerable.Range(0, 3 * rows.Length).Select(i => rows[i % rows.Length] switch
         {
             (null, { } key)        => Event((uint)i, ("G", key)),
@@ -355,6 +355,36 @@ public sealed class GroupQueryTests
         Assert.Equal(rows.Length, result.GroupsFound);
         Assert.Equal(rows.Where(static r => r.Key is not null).Select(static r => (r.Key!, r.Service)).ToHashSet(), asked.ToHashSet());
         Assert.Equal(rows.Length - 1, asked.Count);   // of a row without the key there is nothing to ask
+    }
+
+    /// <summary>
+    /// A value may hold any character, one that stands for a border or for no value elsewhere in a query too: keys are the
+    /// same group when each of their parts is the same, and not when they read the same one after the other.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Keys_are_one_group_only_when_each_part_is_the_same(bool toldApart)
+    {
+        string?[] parts = [null, "", "\0", "\0\0", "\u0001", "\u0002", "\0\u0002", "\u0001\u0001", "\u0001\u0002", "\u0002\u0001", "a", "a\u0001", "\u0001a", "a\u0001a", "a\u0002", "\u0002a", "\0\u0002a"];
+        string    many  = new('a', 65_534);      // with its length in two characters, 65 536: a length is more than one of them
+        (string? G, string? H)[] pairs = [.. from g in parts from h in parts select (g, h), ("", many + "\0\u0001"), ("\0\u0001" + many, "")];
+        var events = Enumerable.Range(0, 2 * pairs.Length).Select(i =>
+        {
+            var (g, h) = pairs[i % pairs.Length];
+            var fields = new List<(string, object?)>();
+            if (g is not null) fields.Add(("G", g));
+            if (h is not null) fields.Add(("H", h));
+            return Of("one", Event((uint)i, [.. fields]));
+        }).ToArray();
+
+        var plain  = AggregationParser.Parse("select count(*) group by G, H limit 1000");
+        var result = await new AggregationExecutor(new StubExecutor(events), 10_000).ExecuteAsync(
+            toldApart ? new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Limit = plain.Limit, Apart = static (_, text, _) => text } : plain, null, null);
+
+        Assert.Equal(pairs.Length, result.GroupsFound);
+        Assert.Equal(pairs.ToHashSet(), result.Rows.Select(static r => (r.Key[0], r.Key[1])).ToHashSet());
+        Assert.All(result.Rows, static r => Assert.Equal(2, r.Values[0]));
     }
 
     /// <summary>Of keys past what is remembered each row is asked again, and the table is the same.</summary>

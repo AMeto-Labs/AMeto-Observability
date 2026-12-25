@@ -418,11 +418,11 @@ public sealed class AggregationExecutor(
     /// written into a second one, and the dictionary is probed through its span alternate
     /// lookup; nothing is allocated until a group is genuinely NEW, and then exactly once.</para>
     ///
-    /// <para>The encoding is unchanged and load-bearing: the control characters the path
-    /// encoding already relies on being absent from msgpack keys and values — U+0001 between
-    /// parts, so <c>['a','b']</c> and <c>['ab']</c> stay different groups, and U+0002 for a
-    /// value the event did not carry, so "absent" does not merge with the group whose value is
-    /// genuinely the empty string.</para>
+    /// <para>Every text stands behind its own length (<see cref="Put"/>), so <c>['a','b']</c> and
+    /// <c>['ab']</c> are different groups, and so are a value the event did not carry and the empty
+    /// string. There is no character between the parts for a value to hold: nothing keeps a control
+    /// character out of an event, and one that stood for a border or for an absent value would
+    /// put two groups into one.</para>
     /// </summary>
     private sealed class GroupKeyBuilder
     {
@@ -455,36 +455,24 @@ public sealed class AggregationExecutor(
         }
 
         /// <summary>
-        /// The current key in a row of <paramref name="service"/>: behind the parts the service, and behind that its
-        /// length, so that no other parts and service read the same. The key itself stays as it was.
+        /// The current key in a row of <paramref name="service"/>: the service behind the parts. The key itself
+        /// stays as it was, and what is given is good until the key is written on.
         /// </summary>
         public ReadOnlySpan<char> InRowOf(string? service)
         {
-            int length = service is null ? 0 : service.Length + 1;      // none is not the empty one
-            Span<char> dest = Room(length + 2);
-            int at = _length;
-            service.AsSpan().CopyTo(dest[at..]);
-            at += service.AsSpan().Length;
-            dest[at++] = (char)(length >> 16);
-            dest[at++] = (char)length;
-            return dest[..at];
+            int end = Put(_length, service, none: service is null);     // before the buffer is read: it may be another after
+            return _buffer.AsSpan(0, end);
         }
 
         /// <summary>
-        /// After the parts, for each of them the marker and what else tells it apart in a row of the service
+        /// After the parts, for each of them what else tells it apart in a row of the service
         /// (<see cref="AggregationQuery.Apart"/>). The parts a group is named by are not touched.
         /// </summary>
         /// <param name="parts">What <see cref="TakeParts"/> gave.</param>
         public void TellApart(string?[] parts, string? service, Func<GroupKeySpec, string, string?, string?> apart)
         {
             for (int i = 0; i < parts.Length; i++)
-            {
-                string more = parts[i] is { } part ? apart(_keys[i], part, service) ?? "" : "";
-                Span<char> dest = Room(1 + more.Length);
-                dest[_length++] = PropertyPath.IndexMarker;
-                more.CopyTo(dest[_length..]);
-                _length += more.Length;
-            }
+                _length = Put(_length, parts[i] is { } part ? apart(_keys[i], part, service) ?? "" : "");
         }
 
         /// <summary>
@@ -496,31 +484,30 @@ public sealed class AggregationExecutor(
 
         public void Part(ReadOnlySpan<char> text)
         {
-            Span<char> dest = Room(text.Length + 1);
-            int at = _length;
-            if (_count > 0) dest[at++] = PropertyPath.Separator;
-            _starts[_count]    = at;
+            _length            = Put(_length, text);
+            _starts[_count]    = _length - text.Length;
             _lengths[_count++] = text.Length;
-            text.CopyTo(dest[at..]);
-            _length = at + text.Length;
         }
 
-        /// <summary>A part the event did not carry: one marker character, which no value is.</summary>
+        /// <summary>A part the event did not carry.</summary>
         public void Absent()
         {
-            Span<char> dest = Room(2);
-            int at = _length;
-            if (_count > 0) dest[at++] = PropertyPath.Separator;
+            _length           = Put(_length, default, none: true);
             _starts[_count++] = -1;
-            dest[at++] = PropertyPath.IndexMarker;
-            _length = at;
         }
 
-        private Span<char> Room(int more)
+        /// <summary>
+        /// Writes a text at <paramref name="at"/> behind its length, and gives where it ends. The length is one more
+        /// than it is, in two characters, and zero for no text at all, which is not the empty one.
+        /// </summary>
+        private int Put(int at, ReadOnlySpan<char> text, bool none = false)
         {
-            if (_length + more > _buffer.Length)
-                Array.Resize(ref _buffer, Math.Max(_length + more, _buffer.Length * 2));
-            return _buffer;
+            int length = none ? 0 : text.Length + 1, end = at + 2 + text.Length;
+            if (end > _buffer.Length) Array.Resize(ref _buffer, Math.Max(end, _buffer.Length * 2));
+            _buffer[at]     = (char)(length >> 16);
+            _buffer[at + 1] = (char)length;
+            text.CopyTo(_buffer.AsSpan(at + 2));
+            return end;
         }
 
         /// <summary>
