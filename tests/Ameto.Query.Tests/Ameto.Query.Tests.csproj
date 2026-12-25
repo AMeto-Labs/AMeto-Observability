@@ -26,6 +26,8 @@
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
     <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
+    <!-- Every shape of an exception the wire accepts: what a page reads of one is held to the event over them. -->
+    <Compile Include="..\Shared\ExceptionShapes.cs" Link="Shared\ExceptionShapes.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -621,8 +621,8 @@ public sealed class AggregationExecutor(
         }
 
         /// <summary>
-        /// Null when a key or a value is something no column holds: an exception's field, the
-        /// timestamp or an id as text, a position in a list, a path that can only be walked.
+        /// Null when a key or a value is something no column holds: the timestamp or an id as
+        /// text, a position in a list, a path that can only be walked.
         /// Such an aggregation reads events, all of them.
         /// </summary>
         public static ColumnRows? TryCreate(Tally tally)
@@ -655,6 +655,14 @@ public sealed class AggregationExecutor(
                         BuiltinField.Level           => new Source(Origin.Level, null, null),
                         BuiltinField.ServiceName     => new Source(Origin.Service, null, null),
                         BuiltinField.MessageTemplate => new Source(Origin.Template, null, null),
+
+                        BuiltinField.ExceptionType         => new Source(Origin.Exception, null, null, ExceptionInfo.Field.Type),
+                        BuiltinField.ExceptionMessage      => new Source(Origin.Exception, null, null, ExceptionInfo.Field.Message),
+                        BuiltinField.ExceptionStack        => new Source(Origin.Exception, null, null, ExceptionInfo.Field.StackTrace),
+                        BuiltinField.InnerExceptionType    => new Source(Origin.Exception, null, null, ExceptionInfo.Field.InnerType),
+                        BuiltinField.InnerExceptionMessage => new Source(Origin.Exception, null, null, ExceptionInfo.Field.InnerMessage),
+                        BuiltinField.ExceptionExists       => new Source(Origin.ExceptionPresence, null, null),
+
                         _                            => null,
                     };
                 }
@@ -740,7 +748,7 @@ public sealed class AggregationExecutor(
         }
     }
 
-    private enum Origin : byte { Level, Service, Template, Property }
+    private enum Origin : byte { Level, Service, Template, Property, Exception, ExceptionPresence }
 
     /// <summary>
     /// One property an aggregation reads, as the open page holds it for every row: what kind of
@@ -757,9 +765,13 @@ public sealed class AggregationExecutor(
     ///         <c>true</c> or <c>false</c>.</item>
     ///   <item>A VALUE is admitted by the same callback, handed the same object, and becomes a
     ///         number by <see cref="Accumulator.TryNumber"/>'s rules.</item>
+    ///   <item>A field of the exception is the string <see cref="ExceptionInfo.ReadField"/> gives the
+    ///         event, read off the same bytes (<see cref="ExceptionInfo.TryReadFieldUtf8"/>): nothing
+    ///         for a row with no exception, and a row whose payload does not read is the event's.
+    ///         Whether there is an exception is the bool <see cref="LogEvent.HasException"/> is.</item>
     /// </list>
     /// </summary>
-    private sealed class Source(Origin origin, byte[]? key, byte[]? firstSegment)
+    private sealed class Source(Origin origin, byte[]? key, byte[]? firstSegment, ExceptionInfo.Field field = default)
     {
         private const byte Decoded = 1, Parsed = 2, IsNumber = 4;
         private const int  LevelSlots = 256;
@@ -778,8 +790,25 @@ public sealed class AggregationExecutor(
 
         private readonly char[] _digits = new char[IndexValueForms.MaxNumberTextChars];
 
+        // A field of the exception is in no column. It is read off a row's payload when the row
+        // is asked about — a row the filter did not pass is never read — and kept, as the
+        // characters an event's string would have, until another row is asked about: a row is
+        // asked whether it reads, then for its key, then for its values.
+        private PageColumns?  _page;
+        private int           _row = -1;
+        private PageValueKind _rowKind;
+        private char[]        _chars = [];
+        private int           _charCount;
+
         public void Open(PageColumns page)
         {
+            if (origin == Origin.Exception)
+            {
+                _page = page;
+                _row  = -1;
+                return;
+            }
+
             int rows = page.RowCount;
             if (_kinds.Length < rows)
             {
@@ -810,6 +839,13 @@ public sealed class AggregationExecutor(
                     _slots = _text.Slots;
                     break;
 
+                case Origin.ExceptionPresence:
+                    for (int r = 0; r < rows; r++)
+                        kinds[r] = ExceptionInfo.IsPresent(page.ExceptionOf(r).Span) ? PageValueKind.True : PageValueKind.False;
+                    _text  = default;
+                    _slots = 0;
+                    break;
+
                 default:
                     PageFilter.ReadColumn(page, key!, firstSegment, kinds, values, out _text);
                     _slots = _text.Slots;
@@ -830,8 +866,41 @@ public sealed class AggregationExecutor(
             }
         }
 
+        /// <summary>What <paramref name="row"/> holds: off the column, or — a field of the exception — off the row's payload.</summary>
+        private PageValueKind KindOf(int row)
+        {
+            if (origin != Origin.Exception) return _kinds[row];
+            if (row != _row) ReadException(row);
+            return _rowKind;
+        }
+
+        /// <summary>
+        /// The field of the exception of <paramref name="row"/>: nothing where the row has no
+        /// exception or the field is not there, its characters where it reads, and
+        /// <see cref="PageValueKind.Other"/> — the event's to read — where the payload does not.
+        /// </summary>
+        private void ReadException(int row)
+        {
+            _row = row;
+            if (!ExceptionInfo.TryReadFieldUtf8(_page!.ExceptionOf(row), field, out var utf8, out bool isNull))
+            {
+                _rowKind = PageValueKind.Other;
+                return;
+            }
+            if (isNull)
+            {
+                _rowKind = PageValueKind.Absent;
+                return;
+            }
+
+            // The string a reader of the event decodes these bytes to; never more characters than bytes.
+            if (_chars.Length < utf8.Length) _chars = new char[Math.Max(utf8.Length, Math.Max(256, _chars.Length * 2))];
+            _charCount = Encoding.UTF8.GetChars(utf8, _chars);
+            _rowKind   = PageValueKind.Text;
+        }
+
         /// <summary>False for a row whose value the columns do not hand out: it is the event's to read.</summary>
-        public bool Readable(int row) => _kinds[row] != PageValueKind.Other;
+        public bool Readable(int row) => KindOf(row) != PageValueKind.Other;
 
         /// <summary>The text of a row of kind <see cref="PageValueKind.Text"/>; null where the event has none.</summary>
         private string? TextOf(int row)
@@ -858,10 +927,11 @@ public sealed class AggregationExecutor(
         /// <summary>The row's value as the next part of a group key.</summary>
         public void AppendKey(int row, GroupKeyBuilder to)
         {
-            switch (_kinds[row])
+            switch (KindOf(row))
             {
                 case PageValueKind.Text:
-                    if (TextOf(row) is { } text) to.Part(text);
+                    if (origin == Origin.Exception) to.Part(_chars.AsSpan(0, _charCount));
+                    else if (TextOf(row) is { } text) to.Part(text);
                     else to.Absent();
                     break;
 
@@ -883,12 +953,17 @@ public sealed class AggregationExecutor(
         /// <summary>The row's value put to aggregate <paramref name="i"/> of <paramref name="group"/>.</summary>
         public void AddTo(Accumulator group, int i, AggregateSpec spec, int row, Func<AggregateSpec, object, bool>? admits)
         {
-            var     kind = _kinds[row];
+            var     kind = KindOf(row);
             string? text = null;
+            bool    ofException = origin == Origin.Exception;
             if (kind is PageValueKind.Absent or PageValueKind.Nil) return;
-            if (kind == PageValueKind.Text && (text = TextOf(row)) is null) return;
+            if (kind == PageValueKind.Text && !ofException && (text = TextOf(row)) is null) return;
 
             if (spec.Kind == AggregateKind.Count) { group.Count(i); return; }
+
+            // A field of the exception that is more than counted — admitted, summed, compared —
+            // is asked about as the string the event gives: made here, for this one row.
+            if (ofException) text = new string(_chars, 0, _charCount);
 
             if (admits is not null)
             {
@@ -917,6 +992,12 @@ public sealed class AggregationExecutor(
 
                 default:
                 {
+                    if (ofException)
+                    {
+                        if (!Accumulator.TryNumber(text!, out d)) return;
+                        break;
+                    }
+
                     // A text that reads as a number, asked once for each text of the page.
                     int s = (int)_values[row];
                     if ((_slotState[s] & Parsed) == 0)

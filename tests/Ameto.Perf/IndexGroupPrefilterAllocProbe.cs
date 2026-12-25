@@ -98,9 +98,14 @@ public sealed class IndexGroupPrefilterAllocProbe : IAsyncLifetime
     /// <summary>
     /// A search for exceptions over a segment that holds none — every Information segment of a
     /// level-split store. <c>has(@x)</c> asks the index's marker, which no page of any group
-    /// holds, and each group is dropped unread. The same question spelled so that the hint does
-    /// not recognise it (<c>not not has(@x)</c>) is answered by decoding every row to find that
-    /// none matches.
+    /// holds, and each group is dropped unread: no page is opened. The same question spelled so
+    /// that the hint does not recognise it (<c>not not has(@x)</c>) opens the pages to find that
+    /// no row matches.
+    ///
+    /// <para>The pages are what the marker saves, and they are what is counted. It used to be
+    /// the rows as well: the scan built every one to ask it, at three times the marker's
+    /// allocation and more. A page now says of its own rows that none has an exception, so the
+    /// scan builds none either, and the two allocations are printed to be read, not compared.</para>
     /// </summary>
     [Fact]
     public async Task ASearchForExceptionsDoesNotReadTheGroupsThatHoldNone()
@@ -110,20 +115,24 @@ public sealed class IndexGroupPrefilterAllocProbe : IAsyncLifetime
         Assert.Empty(await RunAsync(Asked));     // warm — and the premise: no row has one
         Assert.Empty(await RunAsync(Scanned));
 
-        long b0 = GC.GetTotalAllocatedBytes(precise: true);
+        long p0 = SegmentReader.PagesOpened, r0 = SegmentReader.RowsMaterialised, b0 = GC.GetTotalAllocatedBytes(precise: true);
         await RunAsync(Asked);
         long asked = GC.GetTotalAllocatedBytes(precise: true) - b0;
+        long askedPages = SegmentReader.PagesOpened - p0, askedRows = SegmentReader.RowsMaterialised - r0;
 
-        long b1 = GC.GetTotalAllocatedBytes(precise: true);
+        long p1 = SegmentReader.PagesOpened, r1 = SegmentReader.RowsMaterialised, b1 = GC.GetTotalAllocatedBytes(precise: true);
         await RunAsync(Scanned);
         long scanned = GC.GetTotalAllocatedBytes(precise: true) - b1;
+        long scannedPages = SegmentReader.PagesOpened - p1, scannedRows = SegmentReader.RowsMaterialised - r1;
 
         _out.WriteLine($"groups              : {QuerySegmentFixtures.GroupCountOf(_segPath)}");
-        _out.WriteLine($"has(@x), by marker  : {asked / 1024.0:F0} KB");
-        _out.WriteLine($"the same, by a scan : {scanned / 1024.0:F0} KB   ({(double)scanned / asked:F1}x)");
+        _out.WriteLine($"has(@x), by marker  : {asked / 1024.0:F0} KB, {askedPages} pages opened, {askedRows} rows built");
+        _out.WriteLine($"the same, by a scan : {scanned / 1024.0:F0} KB, {scannedPages} pages opened, {scannedRows} rows built");
 
-        Assert.True(asked * 3 < scanned,
-            $"the exception marker is not dropping groups: {asked} B asked vs {scanned} B scanned over {Events} rows");
+        Assert.True(askedPages == 0, $"the exception marker is not dropping groups: {askedPages} pages opened for {Events} rows with no exception");
+        Assert.True(scannedPages >= QuerySegmentFixtures.GroupCountOf(_segPath), $"the scan opened {scannedPages} pages: it is no scan to hold the marker against");
+        Assert.Equal(0, askedRows);
+        Assert.Equal(0, scannedRows);
     }
 
     private Task<List<LogEvent>> RunAsync(string? filter, int count = Events + 10) =>

@@ -359,7 +359,7 @@ public sealed class ExceptionInfo
     /// <paramref name="wanted"/>; false, and <paramref name="at"/> unset, when the key is absent.
     /// Every value is skipped, read or not, so the reader ends past the map.
     /// </summary>
-    private static bool FindLast(ref MessagePackReader reader, ExcField wanted, out MessagePackReader at)
+    private static bool FindLast(scoped ref MessagePackReader reader, ExcField wanted, out MessagePackReader at)
     {
         at = default;
         bool found  = false;
@@ -392,6 +392,112 @@ public sealed class ExceptionInfo
         }
         bool empty = at.TryReadStringSpan(out var span) ? span.IsEmpty : at.ReadStringSequence() is not { IsEmpty: false };
         return !empty && wantType ? DefaultType : null;
+    }
+
+    /// <summary>
+    /// <see cref="ReadField"/> without the string: the field's text as the bytes the payload
+    /// holds it in, for a reader that judges or counts many rows and builds none of them — a page
+    /// of a segment answering a predicate on <c>@x.type</c>, an aggregation grouping by it.
+    ///
+    /// <para>True with <paramref name="isNull"/> where <see cref="ReadField"/> answers null; true
+    /// with <paramref name="utf8"/> where it answers a string, and the string is what a reader of
+    /// the event decodes those bytes to (U+FFFD for what is not UTF-8). FALSE where this reader
+    /// does not say: a payload <see cref="ReadField"/> throws on, and a string that cannot be
+    /// handed out as one span. Its caller then reads the event, which answers — or throws — as
+    /// it did before. The span aliases <paramref name="bytes"/>, or is the constant
+    /// <c>Exception</c>.</para>
+    ///
+    /// <para>The walk is <see cref="ReadField"/>'s own, step for step: <see cref="FindLast"/> for
+    /// the last occurrence of a key, the legacy string, <c>Exception</c> for a type that is absent
+    /// or nil. <c>ExceptionFieldUtf8Tests</c> holds the two to each other.</para>
+    /// </summary>
+    public static bool TryReadFieldUtf8(ReadOnlyMemory<byte> bytes, Field field, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (bytes.IsEmpty) return true;
+        try
+        {
+            var reader = new MessagePackReader(bytes);
+            if (reader.TryReadNil()) return true;
+
+            if (reader.NextMessagePackType == MessagePackType.String)
+                return LegacyFieldUtf8(ref reader, field == Field.Type, field == Field.Message, out utf8, out isNull);
+
+            if (reader.NextMessagePackType != MessagePackType.Map) return true;
+
+            ExcField wanted = field switch
+            {
+                Field.Type       => ExcField.Type,
+                Field.Message    => ExcField.Message,
+                Field.StackTrace => ExcField.Stack,
+                _                => ExcField.Inner,
+            };
+
+            if (!FindLast(ref reader, wanted, out MessagePackReader at))
+                return wanted != ExcField.Type || DefaultTypeUtf8(out utf8, out isNull);
+
+            if (wanted != ExcField.Inner)
+                return StringValueUtf8(ref at, wanted == ExcField.Type, out utf8, out isNull);
+
+            if (at.TryReadNil()) return true;
+            if (at.NextMessagePackType == MessagePackType.String)
+                return LegacyFieldUtf8(ref at, field == Field.InnerType, field == Field.InnerMessage, out utf8, out isNull);
+            if (at.NextMessagePackType != MessagePackType.Map) return true;
+
+            ExcField innerWanted = field == Field.InnerType ? ExcField.Type : ExcField.Message;
+            if (!FindLast(ref at, innerWanted, out MessagePackReader innerAt))
+                return innerWanted != ExcField.Type || DefaultTypeUtf8(out utf8, out isNull);
+            return StringValueUtf8(ref innerAt, innerWanted == ExcField.Type, out utf8, out isNull);
+        }
+        // What ReadField throws on is the event's to answer for: the list is FileBounds's, as in
+        // TryReadIndexFields.
+        catch (Exception ex) when (FileBounds.DescribesContent(ex))
+        {
+            utf8   = default;
+            isNull = true;
+            return false;
+        }
+    }
+
+    private static bool DefaultTypeUtf8(out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = "Exception"u8;
+        isNull = false;
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="ReadStringValue"/> as bytes: nil is no value — <c>Exception</c> for a type — and
+    /// what is neither a string nor nil throws here as <c>ReadString</c> does, for the caller to
+    /// tell as not read.
+    /// </summary>
+    private static bool StringValueUtf8(scoped ref MessagePackReader at, bool isType, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (at.TryReadNil()) return !isType || DefaultTypeUtf8(out utf8, out isNull);
+
+        // False for a string that is not one span of the payload: of one piece of memory it is.
+        if (!at.TryReadStringSpan(out utf8)) return false;
+        isNull = false;
+        return true;
+    }
+
+    /// <summary><see cref="LegacyField"/> as bytes, positioned on the string.</summary>
+    private static bool LegacyFieldUtf8(scoped ref MessagePackReader at, bool wantType, bool wantMessage, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (!at.TryReadStringSpan(out var legacy)) return false;
+        if (legacy.IsEmpty) return true;        // no exception at all
+        if (wantMessage)
+        {
+            utf8   = legacy;
+            isNull = false;
+            return true;
+        }
+        return !wantType || DefaultTypeUtf8(out utf8, out isNull);
     }
 
     /// <summary>

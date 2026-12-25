@@ -31,7 +31,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     private readonly AggregationExecutor _columns = new(store.Rows.Query), _events = new(new EventsOnly(store.Rows.Query));
 
     /// <summary>The executor as any other <see cref="IQueryExecutor"/>: it has a stream of events and nothing else.</summary>
-    private sealed class EventsOnly(IQueryExecutor inner) : IQueryExecutor
+    internal sealed class EventsOnly(IQueryExecutor inner) : IQueryExecutor
     {
         public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) =>
             inner.ExecuteAsync(request, ct);
@@ -115,10 +115,14 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         "select count(*) where Tags = 'alpha' group by @service",
         "select count(*) where not (Tags = 'beta') group by Ok",
 
+        // ── A field of the exception, which no row of this store has (ExceptionOnColumnsTests is the store that has).
+        "select count(@x) group by @l",
+        "select count(*) group by @x.type, @x.exists",
+
         // ── A key or a value no column holds: read from events, all of it.
         "select count(*) group by @t limit 5",
         "select count(*) group by Tags[0]",
-        "select count(@x) group by @l",
+        "select count(@tr) group by @l",
         "select count(*) group by Elapsed.ms",
     ];
 
@@ -129,7 +133,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         return data;
     }
 
-    private static void AssertSame(AggregationResult expected, AggregationResult actual)
+    internal static void AssertSame(AggregationResult expected, AggregationResult actual)
     {
         Assert.Equal(expected.KeyColumns, actual.KeyColumns);
         Assert.Equal(expected.ValueColumns, actual.ValueColumns);
@@ -225,7 +229,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     [Theory]
     [InlineData("select count(*) where request group by Path")]
     [InlineData("select count(*) group by @t limit 5")]
-    [InlineData("select count(@x) group by @l")]
+    [InlineData("select count(@tr) group by @l")]
     [InlineData("select count(*) group by Tags[0]")]
     public async Task AQueryTheColumnsCannotAnswerReadsEvents(string text)
     {

@@ -618,8 +618,8 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     [Theory]
     [InlineData("request took")]
     [InlineData("Elapsed > 5 and request")]
-    [InlineData("@x.type = 'System.Exception'")]
-    [InlineData("has(@x)")]
+    [InlineData("contains(@tr, '11')")]
+    [InlineData("startsWith(@t, '2026')")]
     [InlineData("Tags[0] = 'alpha'")]
     [InlineData("Elapsed = Row")]
     public void AFilterTheColumnsCannotAnswerVouchesForNothing(string filter) =>
@@ -789,12 +789,12 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
     /// (<see cref="FreeTextOnColumnsTests"/>), so under a not it rules out none either.
     /// </summary>
     [Theory]
-    [InlineData("Elapsed > 5900 or has(@x)")]
+    [InlineData("Elapsed > 5900 or contains(@tr, '11')")]
     [InlineData("Elapsed = Row")]
     [InlineData("not request")]
     [InlineData("not (request took)")]
-    [InlineData("@x.type = 'System.Exception'")]
-    [InlineData("has(@x)")]
+    [InlineData("contains(@tr, '11')")]
+    [InlineData("startsWith(@t, '2026')")]
     [InlineData("Tags[0] = 'alpha'")]
     [InlineData("not (Elapsed > 5 and request)")]
     public void AFilterTheColumnsCannotRuleOutARowOfHasNoPagePart(string filter) =>

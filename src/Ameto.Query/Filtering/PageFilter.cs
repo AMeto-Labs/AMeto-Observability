@@ -18,9 +18,12 @@ namespace Ameto.Query.Filtering;
 /// the page hands out — nothing, a bool, a number, a text — and leaves the others: a list, which
 /// matches by any element; a name the event has twice; an event the page keeps whole. A leaf on
 /// the level, the service, the message template, the timestamp or a trace id answers for every
-/// row. Free text says only where it does NOT hold: of the rows none of whose values the
-/// columns show has a term in it (<see cref="FreeTextLeaf"/>). Any other leaf — a function, an
-/// exception's field — answers for none. The three answers combine as three-valued logic does,
+/// row. A leaf on a field of the exception — its type, its message, its stack trace, the type and
+/// the message of its inner one, whether there is one — answers for every row whose exception
+/// reads, from the bytes the row would be built with (<see cref="ExceptionLeaf"/>). Free text
+/// says only where it does NOT hold: of the rows none of whose values the columns show has a
+/// term in it (<see cref="FreeTextLeaf"/>). Any other leaf — a function, an id or the timestamp
+/// read as text — answers for none. The three answers combine as three-valued logic does,
 /// so a <c>not</c> is exact where its operand is, and an <c>or</c> rules a row out only where
 /// both sides do.</para>
 ///
@@ -58,8 +61,8 @@ internal sealed class PageFilter : PageRowFilter
     /// <summary>
     /// The same reading with both answers kept: it rules out what <see cref="TryBuild"/>'s does,
     /// and it says which rows match for certain (<see cref="Judge"/>). Null when the columns can
-    /// vouch for no row of this filter's — free text, a function, an exception's field standing
-    /// where every match must pass it.
+    /// vouch for no row of this filter's — free text or a function standing where every match
+    /// must pass it.
     /// </summary>
     public static PageFilter? TryBuildVouching(FilterNode root)
     {
@@ -580,6 +583,61 @@ internal sealed class PageFilter : PageRowFilter
     }
 
     /// <summary>
+    /// A predicate over one field of the event's exception: <c>@x.type = 'System.TimeoutException'</c>,
+    /// <c>contains(@x.message, 'refused')</c>, <c>has(@x)</c>.
+    ///
+    /// <para>The page keeps an exception as the bytes it arrived as, which are the bytes a row is
+    /// built with, and the evaluator reads a field out of those (<see cref="ExceptionInfo.ReadField"/>).
+    /// So does this, without the row and without the string
+    /// (<see cref="ExceptionInfo.TryReadFieldUtf8"/>): a row with no exception has no payload,
+    /// and so no field; a row whose field reads is judged by its text; a row whose payload does
+    /// not read — on which the evaluator throws — is left to it.</para>
+    /// </summary>
+    private sealed class ExceptionLeaf(ValueTest test, ExceptionInfo.Field field) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var  page    = scan.Page;
+            bool nothing = test.ForNothing;
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                // A payload that does not read: the row is in neither set, and the event answers.
+                if (!ExceptionInfo.TryReadFieldUtf8(page.ExceptionOf(r), field, out var utf8, out bool isNull)) continue;
+
+                if (isNull ? nothing : test.ForText(scan.Decode(utf8))) yes[r >> 6] |= 1UL << (r & 63);
+                else no[r >> 6] |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A predicate over whether the event has an exception, <c>@x.exists = true</c>: the bool the
+    /// evaluator reads off the payload's first bytes (<see cref="LogEvent.HasException"/>), read
+    /// off the same bytes. Every row is answered for.
+    /// </summary>
+    private sealed class ExceptionPresenceLeaf(ValueTest test) : Node
+    {
+        public override void Judge(ref Scan scan, int depth)
+        {
+            Span<ulong> yes = scan.Yes(depth), no = scan.No(depth);
+            yes.Clear();
+            no.Clear();
+
+            var  page    = scan.Page;
+            bool without = test.ForFalse, present = test.ForTrue;
+            for (int r = 0; r < scan.Rows; r++)
+            {
+                if (ExceptionInfo.IsPresent(page.ExceptionOf(r).Span) ? present : without) yes[r >> 6] |= 1UL << (r & 63);
+                else no[r >> 6] |= 1UL << (r & 63);
+            }
+        }
+    }
+
+    /// <summary>
     /// Bare text: every term somewhere in the event — in its message template, in its
     /// exception's type or message, or in a text among its properties, in a list or a map of them
     /// too (<c>FilterEvaluator</c>'s free text).
@@ -776,7 +834,15 @@ internal sealed class PageFilter : PageRowFilter
                 BuiltinField.Level           => new LevelLeaf(level => FilterEvaluator.HoldsFor(node, level.ToSeqString())),
                 BuiltinField.ServiceName     => new HeaderTextLeaf(test, service: true),
                 BuiltinField.MessageTemplate => new HeaderTextLeaf(test, service: false),
-                // The exception's fields, the ids as text, the timestamp as text: built with the row.
+
+                BuiltinField.ExceptionType         => new ExceptionLeaf(test, ExceptionInfo.Field.Type),
+                BuiltinField.ExceptionMessage      => new ExceptionLeaf(test, ExceptionInfo.Field.Message),
+                BuiltinField.ExceptionStack        => new ExceptionLeaf(test, ExceptionInfo.Field.StackTrace),
+                BuiltinField.InnerExceptionType    => new ExceptionLeaf(test, ExceptionInfo.Field.InnerType),
+                BuiltinField.InnerExceptionMessage => new ExceptionLeaf(test, ExceptionInfo.Field.InnerMessage),
+                BuiltinField.ExceptionExists       => new ExceptionPresenceLeaf(test),
+
+                // The ids as text, the timestamp as text: built with the row.
                 _                            => Unknown.Instance,
             };
         }

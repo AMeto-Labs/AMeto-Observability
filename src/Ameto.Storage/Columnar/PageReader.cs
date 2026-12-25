@@ -61,6 +61,15 @@ internal sealed class PageReader : IDisposable
             return Bytes.Written.Slice(offsets[entry], offsets[entry + 1] - offsets[entry]);
         }
 
+        /// <summary><see cref="Get"/> as memory of the column: good while the page is open.</summary>
+        public ReadOnlyMemory<byte> GetMemory(int index)
+        {
+            if ((uint)index >= (uint)Count) throw NoSuchValue(index, Count);
+            int entry = Dictionary ? Codes[index] : index;
+            var offsets = Offsets.Span;
+            return Bytes.WrittenMemory.Slice(offsets[entry], offsets[entry + 1] - offsets[entry]);
+        }
+
         /// <summary>The distinct places a value is kept at: the dictionary's entries, or one for each value.</summary>
         public int Slots => Offsets.Count - 1;
 
@@ -439,6 +448,17 @@ internal sealed class PageReader : IDisposable
         if (!TryLoadFlags(ChunkKind.ExceptionPresence, _hasException) || !_hasException.Get(row)) return default;
         if (!_exceptions.Loaded) LoadStrings(RequireSystem(ChunkKind.Exceptions, _hasException.SetCount), _exceptions);
         return _exceptions.Get(_hasException.Rank(row));
+    }
+
+    /// <summary>
+    /// <see cref="ExceptionPayload"/> as memory of the open page, for a reader of MessagePack,
+    /// which takes no span: good until the page is closed.
+    /// </summary>
+    public ReadOnlyMemory<byte> ExceptionMemory(int row)
+    {
+        if (!TryLoadFlags(ChunkKind.ExceptionPresence, _hasException) || !_hasException.Get(row)) return default;
+        if (!_exceptions.Loaded) LoadStrings(RequireSystem(ChunkKind.Exceptions, _hasException.SetCount), _exceptions);
+        return _exceptions.GetMemory(_hasException.Rank(row));
     }
 
     private static void RequireEncoding(in Chunk chunk, ChunkEncoding encoding)

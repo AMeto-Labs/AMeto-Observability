@@ -733,6 +733,12 @@ internal static partial class LogEngineBaseline
             if (words.Length > 0)        q.Insert(10, new("words of a message", string.Join(' ', words)));
             if (_trace is not null)      q.Insert(5,  new("trace id", $"@tr = '{_trace}'"));
             if (_exceptions.Count > 0)   q.Insert(5,  new("exception type", $"@x.type = {Q(Top(_exceptions))}"));
+            if (_exceptions.Count > 0)
+            {
+                // A field of the exception under an aggregate: every row that passes the page index is counted.
+                q.Add(new("count where exception",   $"select count(*) where @x.type = {Q(Top(_exceptions))}"));
+                q.Add(new("count by exception type", "select count(*) group by @x.type"));
+            }
             return [.. q];
         }
     }

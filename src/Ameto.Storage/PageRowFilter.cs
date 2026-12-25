@@ -205,6 +205,14 @@ public sealed class PageColumns
     /// <exception cref="InvalidDataException">The page does not read.</exception>
     public void MarkRowsWithException(Span<ulong> rows) => _page.MarkRowsWithException(rows);
 
+    /// <summary>
+    /// The exception of <paramref name="row"/> as the bytes it arrived as — what the row is built
+    /// with — and empty for a row that has none. Good until the page is closed; the column is
+    /// unpacked when it is first asked for.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The page does not read, or has no such row.</exception>
+    public ReadOnlyMemory<byte> ExceptionOf(int row) => _page.ExceptionMemory(row);
+
     /// <summary>Gives the buffers back; they grow again at the next read.</summary>
     internal void Release()
     {
