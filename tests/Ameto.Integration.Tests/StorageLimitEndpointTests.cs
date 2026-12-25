@@ -200,6 +200,68 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
     private static Task<HttpResponseMessage> PlanAsync(HttpClient client, bool enabled, long max, long minFree) =>
         client.PostAsJsonAsync("/api/storage-limit/plan", new { enabled, maxLogBytes = max, minFreeBytes = minFree });
 
+    /// <summary>
+    /// A server that has just started lists its files one by one. A count over the ones listed so
+    /// far would answer "nothing more goes" for a limit the whole list is over — and the page would
+    /// save it unasked. So the count is refused until the list is whole; a limit the save refuses
+    /// is still refused in the save's words first.
+    /// </summary>
+    [Fact]
+    public async Task What_a_limit_would_remove_is_not_counted_while_the_server_is_still_reading_its_files_after_a_start()
+    {
+        var scan = new TaskCompletionSource();
+        using var factory = new AmetoWebAppFactory();
+        HttpClient client;
+        StorageEngine.HoldCatalogScanForTest.Value = scan.Task;
+        try
+        {
+            client = factory.CreateClient();
+            client.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, "admin");
+            _ = factory.Services.GetRequiredService<StorageEngine>();
+        }
+        finally { StorageEngine.HoldCatalogScanForTest.Value = null; }
+        var storage = factory.Services.GetRequiredService<StorageEngine>();
+        try
+        {
+            Assert.Equal(QueryAvailability.Loading, storage.Availability);
+
+            var early = await PlanAsync(client, enabled: true, max: 1L << 30, minFree: 0);
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, early.StatusCode);
+            Assert.Equal("The server is still reading its log files after a start. Try again in a moment.",
+                (await early.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+
+            var refused = await PlanAsync(client, enabled: true, max: 10, minFree: 0);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        }
+        finally { scan.SetResult(); }
+
+        // And once the list is whole the same question is answered.
+        await storage.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(30));
+        var later = await PlanAsync(client, enabled: true, max: 1L << 30, minFree: 0);
+        Assert.Equal(HttpStatusCode.OK, later.StatusCode);
+    }
+
+    /// <summary>
+    /// The newest event of a file of an older format is what its header says, unchecked. A header
+    /// that names a moment no date holds does not refuse the count: the date is the nearest there is.
+    /// </summary>
+    [Theory]
+    [InlineData(-1L, 0L)]
+    [InlineData(long.MinValue, 0L)]
+    [InlineData(0L, 0L)]
+    [InlineData(638_000_000_000_000_000L, 638_000_000_000_000_000L)]
+    [InlineData(3_155_378_975_999_999_999L, 3_155_378_975_999_999_999L)]
+    [InlineData(3_155_378_976_000_000_000L, 3_155_378_975_999_999_999L)]
+    [InlineData(long.MaxValue, 3_155_378_975_999_999_999L)]
+    public void A_moment_no_date_holds_is_answered_as_the_nearest_date(long ticks, long answered)
+    {
+        var at = StorageLimitEndpointMapper.NewestAt(ticks);
+
+        Assert.Equal(answered, at.UtcTicks);
+        Assert.Equal(TimeSpan.Zero, at.Offset);
+    }
+
     [Theory]
     [InlineData("viewer")]
     [InlineData("manager")]

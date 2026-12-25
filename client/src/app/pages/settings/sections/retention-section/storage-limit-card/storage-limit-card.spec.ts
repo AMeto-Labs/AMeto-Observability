@@ -732,6 +732,23 @@ describe('Settings → Retention: the storage limit card', () => {
     expect(fixture.componentInstance.dirty()).toBe(true);
   });
 
+  it('says its one sentence when the server cannot count yet, whatever the server says of it', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+
+    http.expectOne('/api/storage-limit/plan').flush(
+      { error: 'The server is still reading its log files after a start. Try again in a moment.' },
+      { status: 503, statusText: 'Service Unavailable' });
+    await fixture.whenStable();
+
+    http.expectNone(r => r.method === 'PUT');
+    expect(dialog()).toBeNull();
+    expect(text('.save-error')).toBe('Failed to save the storage limit.');
+    expect(fixture.componentInstance.dirty()).toBe(true);
+    expect(el().querySelector<HTMLButtonElement>(SAVE)!.disabled).toBe(false);
+  });
+
   it('says in the server\'s words why a limit asked about cannot be saved', async () => {
     await mount();
     await type('sl-max', '0.0005');

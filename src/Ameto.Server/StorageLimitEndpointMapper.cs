@@ -44,7 +44,15 @@ public static class StorageLimitEndpointMapper
         app.MapPost("/api/storage-limit/plan", IResult (StorageLimitRequest body, StorageLimitStore store, StorageEngine storage) =>
         {
             var limit = new StorageLimitSettings(body.Enabled, body.MaxLogBytes, body.MinFreeBytes);
-            return Refusal(limit, storage) ?? Results.Ok(Plan(storage, limit, store.Get()));
+            if (Refusal(limit, storage) is { } refused) return refused;
+            // A server that has just started lists its log files one by one. A count of the ones
+            // listed so far would be taken for the count of them all, and a limit saved on it
+            // would remove files nobody was asked about: the count waits for the whole list.
+            if (storage.Availability == QueryAvailability.Loading)
+                return Results.Json(
+                    new { error = "The server is still reading its log files after a start. Try again in a moment." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            return Results.Ok(Plan(storage, limit, store.Get()));
         }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
     }
 
@@ -98,10 +106,18 @@ public static class StorageLimitEndpointMapper
         var plan    = storage.PlanStorageLimit(asked);
         return new PlanAnswer(
             plan.Files, plan.Bytes,
-            plan.Files > 0 ? new DateTimeOffset(plan.NewestTicks, TimeSpan.Zero) : null,
+            plan.Files > 0 ? NewestAt(plan.NewestTicks) : null,
             inForce,
             plan.Unkept is { } left ? new PlanUnkept(left.Size, left.LeftLogBytes, left.FreeBytes) : null);
     }
+
+    /// <summary>
+    /// The moment of <paramref name="ticks"/>, as near as a date can say it. A file of an older
+    /// format names its newest event in a header nothing has checked, and a pass removes such a
+    /// file whatever the header says: the count of it is answered too, not refused over the date.
+    /// </summary>
+    internal static DateTimeOffset NewestAt(long ticks) =>
+        new(Math.Clamp(ticks, DateTimeOffset.MinValue.Ticks, DateTimeOffset.MaxValue.Ticks), TimeSpan.Zero);
 
     /// <summary>
     /// The card's whole answer from one moment: the limit, the log files measured now, the disk and

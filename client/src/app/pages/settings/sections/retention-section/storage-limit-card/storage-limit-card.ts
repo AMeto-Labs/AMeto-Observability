@@ -280,8 +280,10 @@ export class StorageLimitCardComponent implements OnInit {
           this.put(limit);
         }
       },
-      // Not counted, not saved: a limit is never saved without the question it may need.
-      error: e => this.failed(e),
+      // Not counted, not saved: a limit is never saved without the question it may need. A limit
+      // the save would refuse (400) is refused in the save's own words; a count that could not be
+      // made, whatever the server says of it, has the card's one sentence.
+      error: e => this.failed(e?.status === 400 ? e : null),
     });
   }
 

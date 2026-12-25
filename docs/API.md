@@ -829,14 +829,16 @@ Says what a storage limit would remove if it were saved now. Nothing is saved an
 }
 ```
 
-- `files` and `bytes` are the log files a pass would remove for the limit in the body, oldest first, and `newestAt` the newest event among them: events up to it would be gone. `newestAt` is `null` when no file goes. Files past their retention term are not among them — retention removes those whatever the limit is — and the space they give back is counted as free.
+- `files` and `bytes` are the log files a pass would remove for the limit in the body, oldest first, and `newestAt` the newest event among them: nothing later than it is removed. (Files go whole, so an earlier event stays where its file is kept — one that also holds an event of the last day.) `newestAt` is `null` when no file goes. Files past their retention term are not among them — retention removes those whatever the limit is — and the space they give back is counted as free.
 - `savedFiles` is the same count for the limit in force. The limit in the body removes more than the one in force when `files` is the larger.
 - `unkept` is `null` when the limit would hold once those files are gone. Otherwise the limit would still not be kept with every file older than a day removed: `{ "size", "leftLogBytes", "freeBytes" }`, where `size` says whether the size would still be passed (`true`) or the free space still short (`false`), `leftLogBytes` is what the log files would take and `freeBytes` what the disk would have free (-1 when the disk cannot say).
-- A limit that is off, and one that holds now, answer `files: 0`.
+- A limit that is off, and one that holds now, answer `files: 0` and `unkept: null`. That includes a limit that holds only by the space the disk has yet to give back for files removed earlier; `GET /api/storage-limit` says that state (`unkept.unfreedBytes`) after a pass.
 
-The count is of the moment it is asked for: events that arrive before the limit is saved may cost a file more.
+The count is of the moment it is asked for: events that arrive before the limit is saved may cost a file more. It takes the space of files past their retention term as given back at once. On a disk that gives space back late — a snapshot, some network shares — a pass may take files for the free-space reserve that this count does not name.
 
 **Response `400 Bad Request`:** as `PUT /api/storage-limit` answers the same body.
+
+**Response `503 Service Unavailable`:** the server has just started and is still listing its log files; a count of the files listed so far would be taken for the count of them all. Ask again in a moment. The body is `{ "error": "…" }`.
 
 ### Deleting events by a filter: `/api/events/deletions`
 
