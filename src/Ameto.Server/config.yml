@@ -292,6 +292,10 @@ Ameto:
   Updates:
     Enabled: true
     CheckIntervalMinutes: 60   # min 15
+    # Docker only: the Watchtower that replaces the container when an admin clicks Update
+    # (see install/docker/docker-compose.example.yml). Both, or the button is not there.
+    # WatchtowerUrl: "http://watchtower:8080"
+    # WatchtowerToken: ""      # the same value as its WATCHTOWER_HTTP_API_TOKEN
 
   # ── Replication ──────────────────────────────────────────────────────────────
   # Symmetric: each node replicates its own segments to all peers.
