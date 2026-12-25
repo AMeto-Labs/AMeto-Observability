@@ -382,6 +382,13 @@ public sealed class UpdatesOptions
     public int    CheckIntervalMinutes { get; init; } = 60;
     /// <summary>GitHub "owner/repo" whose Releases are polled.</summary>
     public string GitHubRepository     { get; init; } = "AMeto-Labs/AMeto-Observability";
+    /// <summary>
+    /// Docker only: address of the Watchtower that replaces this container when an admin clicks
+    /// Update, e.g. <c>http://watchtower:8080</c>. Empty (the default) = no button, only a hint.
+    /// </summary>
+    public string WatchtowerUrl        { get; init; } = "";
+    /// <summary>Watchtower's <c>WATCHTOWER_HTTP_API_TOKEN</c>. Without it the address is not used.</summary>
+    public string WatchtowerToken      { get; init; } = "";
 }
 
 /// <summary>Query-path configuration.</summary>

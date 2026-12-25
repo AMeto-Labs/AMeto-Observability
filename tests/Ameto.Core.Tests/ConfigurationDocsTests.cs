@@ -30,12 +30,12 @@ public sealed class ConfigurationDocsTests
         File.ReadAllText(Path.Combine(RepoRoot(), Path.Combine(relative)));
 
     [Fact]
-    public void Every_settable_query_ingestion_and_limits_option_is_documented()
+    public void Every_settable_query_ingestion_updates_and_limits_option_is_documented()
     {
         string doc = Read("docs", "CONFIGURATION.md");
         var missing = new List<string>();
 
-        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions), typeof(LimitsOptions) })
+        foreach (var type in new[] { typeof(QueryOptions), typeof(IngestionOptions), typeof(UpdatesOptions), typeof(LimitsOptions) })
             foreach (var p in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
                 if (!p.CanWrite) continue;                  // computed, not a setting
