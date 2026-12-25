@@ -7,7 +7,8 @@ namespace Ameto.Server.Updates;
 ///   GET  /api/system/update           — version snapshot + download phase/progress
 ///   POST /api/system/update/check     — force a check right now
 ///   POST /api/system/update/download  — phase 1: download + verify the installer
-///   POST /api/system/update/apply     — phase 2 (admin approval): run it → restart
+///   POST /api/system/update/apply     — phase 2 (admin approval): run it → restart;
+///                                       in Docker the only phase: Watchtower replaces the container
 /// </summary>
 public static class UpdateEndpoints
 {
@@ -44,12 +45,11 @@ public static class UpdateEndpoints
     private static object Snapshot(UpdateChecker checker)
     {
         var latest    = checker.Latest;
-        var container = UpdateChecker.IsContainer();
-        var platform  = container ? "docker" : OperatingSystem.IsWindows() ? "windows" : "linux";
+        var platform  = checker.InContainer ? "docker" : OperatingSystem.IsWindows() ? "windows" : "linux";
 
         return new
         {
-            currentVersion  = UpdateChecker.CurrentVersion,
+            currentVersion  = checker.RunningVersion,
             latestVersion   = latest?.Tag,
             updateAvailable = checker.UpdateAvailable,
             releaseUrl      = latest?.Url,
@@ -60,6 +60,8 @@ public static class UpdateEndpoints
             // Windows installs and Linux systemd installs self-update in place;
             // Docker updates via image pull (Watchtower), bare console runs manually.
             canSelfUpdate   = UpdateChecker.CanSelfUpdate,
+            // Docker with a Watchtower to ask: POST …/apply alone does the whole update.
+            canUpdateContainer = checker.CanUpdateContainer,
 
             // Self-update state machine: idle → downloading (progress below) →
             // ready (awaiting the admin's install approval) → installing | failed.

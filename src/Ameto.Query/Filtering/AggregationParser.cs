@@ -446,7 +446,7 @@ public static class AggregationParser
             string placed = InPlace(text, start);
             if (subqueries)
             {
-                var condition = FilterParser.ParseWithSubqueries(placed, _source);
+                var condition = FilterParser.ParseWithSubqueries(placed, _source, isStatement: true);
                 CompiledFilter.OfTree(placed, condition);
                 _subqueriesRead = FilterScan.SourcesOf(condition);
             }

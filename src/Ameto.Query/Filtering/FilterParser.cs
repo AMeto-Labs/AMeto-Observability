@@ -119,7 +119,9 @@ public sealed class FilterParser
     internal static FilterNode ParseCondition(string condition, QuerySource source = QuerySource.Events) =>
         Parse(condition, subqueries: false, isCondition: true, source);
 
-    private static FilterNode Parse(string? filter, bool subqueries, bool isCondition = false, QuerySource source = QuerySource.Events)
+    /// <param name="isStatement">The filter is the <c>where</c> of a whole query, where what looks like a subquery is one.</param>
+    private static FilterNode Parse(
+        string? filter, bool subqueries, bool isCondition = false, QuerySource source = QuerySource.Events, bool isStatement = false)
     {
         if (string.IsNullOrWhiteSpace(filter))
             return new MatchAllNode();
@@ -139,7 +141,9 @@ public sealed class FilterParser
         // search terms, exactly as before.
         bool structural = StructuralTokenPresent(tokens, filter!);
         var  words      = tokens;
-        if (structural || isQuery || HoldsSubquery(tokens)) tokens = AggregationParser.ReadNullTests(tokens);
+        bool holdsSubquery = HoldsSubquery(tokens);
+        structural |= isStatement && holdsSubquery;
+        if (structural || isQuery || holdsSubquery) tokens = AggregationParser.ReadNullTests(tokens);
         // After `from events where` such a test is one, so a mistake beside it is named and not searched for.
         structural |= isQuery && !ReferenceEquals(tokens, words);
 
@@ -1259,8 +1263,8 @@ public sealed class FilterParser
     private int  _subqueryCount;
 
     /// <summary>
-    /// The text has <c>in (select P where</c> in it, which nobody writes by accident: from there on
-    /// what cannot be read is refused, and not searched for as words.
+    /// The text has <c>in (select P where</c> or <c>in (select P from events</c> in it, which nobody writes by accident:
+    /// from there on what cannot be read is refused, and not searched for as words.
     /// </summary>
     private bool _subqueryRead;
 
@@ -1268,8 +1272,8 @@ public sealed class FilterParser
     /// <see cref="Parse(string?)"/> for a caller that runs subqueries before it asks the filter of any
     /// event (<see cref="FilterScan"/>).
     /// </summary>
-    internal static FilterNode ParseWithSubqueries(string? filter, QuerySource source = QuerySource.Events) =>
-        Parse(filter, subqueries: true, isCondition: false, source);
+    internal static FilterNode ParseWithSubqueries(string? filter, QuerySource source = QuerySource.Events, bool isStatement = false) =>
+        Parse(filter, subqueries: true, isCondition: false, source, isStatement);
 
     /// <summary>At <c>(select</c>, as words here as everywhere: a property may be called Select.</summary>
     private bool AtSubquery() =>
@@ -1281,7 +1285,8 @@ public sealed class FilterParser
         && string.Equals(t.Raw, word, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// <c>(select P [from events] where …)</c>, from its parenthesis on. Without a <c>from</c> it reads what the query around it does.
+    /// <c>(select P [from events] [where …])</c>, from its parenthesis on. Without a <c>from</c> it reads what the query around
+    /// it does, and has to say <c>where</c>: <c>error in (select statement)</c> is words.
     /// </summary>
     private InSubqueryNode ReadSubquery(string property)
     {
@@ -1290,16 +1295,21 @@ public sealed class FilterParser
         int    field    = _pos;
         string selected = ReadPathAt(_tokens, ref _pos);
         var    outer    = _source;
-        if (IsWordAt(0, "from"))
+        bool   named    = IsWordAt(0, "from");
+        if (named)
         {
             _pos++;
             _source = QuerySources.Read(_tokens, ref _pos);
         }
-        if (!IsWordAt(0, "where"))
-            throw new FormatException(
-                $"Expected 'where' at pos {Peek().Pos}: 'in (select {PropertyPath.ToDisplay(selected)} where …)' says which " +
-                $"{QuerySources.NameOf(_source)} to take the values from.");
-        _pos++;
+        bool ofAll = named && PeekKind() == TokenKind.RParen;
+        if (!ofAll)
+        {
+            if (!IsWordAt(0, "where"))
+                throw new FormatException(
+                    $"Expected 'where' at pos {Peek().Pos}: 'in (select {PropertyPath.ToDisplay(selected)} where …)' says which " +
+                    $"{QuerySources.NameOf(_source)} to take the values from.");
+            _pos++;
+        }
 
         _subqueryRead = true;
         // Read once more, now that it is known what of.
@@ -1310,10 +1320,10 @@ public sealed class FilterParser
                 "a live tail, an alert rule and a plain aggregation cannot.");
         if (++_subqueryCount > MaxSubqueries)
             throw new FormatException($"A filter may have at most {MaxSubqueries} subqueries.");
-        if (PeekKind() == TokenKind.RParen)
+        if (!ofAll && PeekKind() == TokenKind.RParen)
             throw new FormatException("'where' needs a filter expression after it.");
 
-        var where = ParseExpr();
+        var where = ofAll ? new MatchAllNode() : ParseExpr();
         if (PeekKind() != TokenKind.RParen)
             throw new FormatException($"Expected ')' at the end of 'in (select …)' at pos {Peek().Pos}.");
         _pos++;

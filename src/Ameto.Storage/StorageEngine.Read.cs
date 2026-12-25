@@ -202,7 +202,7 @@ public sealed partial class StorageEngine
                 HashSet<SegmentKey>? snapshotKeys = null;
                 await Task.Run(() =>
                 {
-                    int degree = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+                    int degree = Math.Clamp(ProcessLimits.ProcessorCount / 2, 2, 8);
                     Parallel.For(
                         0, segInfos.Count,
                         new ParallelOptions { MaxDegreeOfParallelism = degree, CancellationToken = ct },

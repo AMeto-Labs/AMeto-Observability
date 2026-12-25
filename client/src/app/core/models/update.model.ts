@@ -10,6 +10,8 @@ export interface UpdateStatusDto {
   platform: 'windows' | 'linux' | 'docker';
   /** True on Windows installs — the download/apply endpoints can run the installer. */
   canSelfUpdate: boolean;
+  /** Docker with a Watchtower to ask: the apply endpoint alone does the whole update. */
+  canUpdateContainer: boolean;
 
   /** Self-update state machine: download (with progress) → explicit install approval. */
   downloadPhase: 'idle' | 'downloading' | 'ready' | 'installing' | 'failed';

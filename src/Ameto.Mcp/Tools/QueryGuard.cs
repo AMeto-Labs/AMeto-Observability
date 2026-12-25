@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Mcp.Masking;
 using Ameto.Query;
@@ -15,9 +16,9 @@ namespace Ameto.Mcp.Tools;
 /// as tokens. It may not be summed or ranged, and nothing may be put in order by it: an order says of two hidden values
 /// which is the greater.</para>
 ///
-/// <para><b>A cell shows a value as a search shows it</b>, by the rules for the service of the event it is of, and a group is
-/// of events that show its key alike (<see cref="KeyForms"/>). Where the rules are the same for all the services the profile
-/// reads, no value needs its event.</para>
+/// <para><b>A cell shows a value as a search shows it</b>, by the rules for the row it is of — an event or a span, and of
+/// which service — and a group is of rows that show its key alike (<see cref="KeyForms"/>). Where the rules are the same for
+/// all the rows of a table, no value needs its own.</para>
 /// </summary>
 internal static class QueryGuard
 {
@@ -39,13 +40,16 @@ internal static class QueryGuard
         public RefusalKind Kind { get; } = kind;
     }
 
-    private static RefusedException Input(string why)  => new(why, RefusalKind.Input);
-    private static RefusedException Hidden(string why) => new(why, RefusalKind.Masking);
+    private static RefusedException Input(string why)   => new(why, RefusalKind.Input);
+    private static RefusedException Hidden(string why)  => new(why, RefusalKind.Masking);
+    private static RefusedException Outside(string why) => new(why, RefusalKind.Scope);
 
+    /// <param name="policy">The logs rules.</param>
     /// <param name="maxRows">The most events one answer of the profile holds.</param>
     /// <param name="leftOut">Counts the values that took no part in a sum, an average, a least or a greatest value.</param>
+    /// <param name="traces">The traces rules, for a profile that may read spans; without them a query reads events alone.</param>
     public static Prepared Prepare(
-        string? text, MaskingPolicy policy, TokenVault vault, McpProfile profile, int maxRows, MaskStats? leftOut = null)
+        string? text, MaskingPolicy policy, TokenVault vault, McpProfile profile, int maxRows, MaskStats? leftOut = null, MaskingPolicy? traces = null)
     {
         if (string.IsNullOrWhiteSpace(text))
             return Prepared.Refused("'query' is empty. Example: select @t, @service, @mt from events where @l = 'Error' limit 20");
@@ -58,57 +62,82 @@ internal static class QueryGuard
         try { asWritten = AggregationParser.ParseStatement(text); }
         catch (Exception e) when (e is not OutOfMemoryException) { return Prepared.Refused($"Invalid query: {FilterGuard.Said(e)}"); }
 
-        try { return new Walk(policy, vault, profile, leftOut ?? new MaskStats()).Statement(asWritten, maxRows); }
+        if (traces is null && (asWritten.Reads & ~QuerySource.Events) != 0) return Prepared.Refused(FilterGuard.EventsOnly, RefusalKind.Scope);
+
+        try { return new Walk(asWritten, policy, traces, vault, profile, leftOut ?? new MaskStats()).Statement(maxRows); }
         catch (RefusedException refused) { return Prepared.Refused(refused.Message, refused.Kind); }
     }
 
-    private sealed class Walk(MaskingPolicy policy, TokenVault vault, McpProfile profile, MaskStats leftOut)
+    private sealed class Walk(
+        QueryStatement query, MaskingPolicy logs, MaskingPolicy? traces, TokenVault vault, McpProfile profile, MaskStats leftOut)
     {
+        /// <summary>The rules a question of the table is judged by: of what it is made of, whatever its subqueries read.</summary>
+        private readonly MaskingPolicy policy = PolicyOf(query.Source, logs, traces);
+        /// <summary>The rows of it, as far as the rules tell them apart.</summary>
+        private readonly RowKinds _rows = new(
+            PolicyOf(query.Source, logs, traces),
+            ofEvents: query.Source == QuerySource.Spans  ? null : logs,
+            ofSpans:  query.Source == QuerySource.Events ? null : PolicyOf(QuerySource.Spans, logs, traces),
+            profile.Services);
         private readonly IReadOnlyList<string> _services = profile.Services;
         private readonly DocumentSearch _search = new();   // of all the columns together
-        private readonly bool _apart = policy.KindsOf(profile.Services).Length > 1;   // whether the rules tell the services apart
         private int _words;    // plain words in all the conditions together
 
-        public Prepared Statement(QueryStatement query, int maxRows)
-        {
-            if ((query.Reads & ~QuerySource.Events) != 0) throw Input(FilterGuard.EventsOnly);
+        private static MaskingPolicy PolicyOf(QuerySource source, MaskingPolicy logs, MaskingPolicy? traces) =>
+            traces is null ? logs : MaskingPolicy.ForTable(source, logs, traces);
 
-            string filter = FilterGuard.Compose(Condition(query.FilterText, FilterGuard.ScopeOf(profile)), profile);
+        private FilterNode ScopeOf(QuerySource source) => FilterGuard.ScopeOf(profile, source);
+
+        public Prepared Statement(int maxRows)
+        {
+            string filter = FilterGuard.Compose(Condition(query.FilterText, ScopeOf), profile, source: query.Source);
 
             if (query.Rows is { } rows) return Rows(rows, filter, maxRows);
             if (query.Groups is { } groups) return Groups(groups, filter, maxRows);
 
             var measured = FilterGuard.Measured(query.Aggregation!, filter, policy, profile, leftOut);
             if (measured.Query is not { } aggregation) throw new RefusedException(measured.Error!, measured.Kind);
-            return new Prepared(QueryStatement.Of(aggregation, query.AggregationColumns), [.. query.AggregationColumns.Select(c =>
+            return new Prepared(QueryStatement.Of(aggregation, query.AggregationColumns, query.Reads), [.. query.AggregationColumns.Select(c =>
                 c.IsKey ? KeyOf(new SelectColumn { Kind = SelectColumnKind.Property, Property = aggregation.Keys[c.Index].Property, Alias = "", WithRow = aggregation.Apart is not null })
                 : aggregation.Aggregates[c.Index] is { Kind: not AggregateKind.Count, Property: { } property } ? NumberOf(FilterGuard.RulePath(property))
                 : Counted)]);
         }
 
-        private FilterNode? Condition(string? text, FilterNode? scope)
+        private FilterNode? Condition(string? text, Func<QuerySource, FilterNode>? scope)
         {
-            var condition = FilterGuard.Prepare(text, policy, vault, _services, scope, ref _words);
+            var terms     = new FilterGuard.Terms(policy, vault, _services, traces is null ? null : source => source == query.Source ? policy : PolicyOf(source, logs, traces), scope);
+            var condition = FilterGuard.Prepare(text, query.Source, terms, ref _words);
             return condition.Error is null ? condition.Node : throw new RefusedException(condition.Error, condition.Kind);
         }
 
         private Prepared Rows(SelectQuery rows, string filter, int maxRows)
         {
             if (rows.IsStar)
-                throw Input("Name the fields to select, for example: select @t, @l, @mt, StatusCode from events limit 20. " +
-                            $"{BuiltInTools.Fields} lists the properties a service logs, and {BuiltInTools.Search} shows whole events.");
-            foreach (var key in rows.OrderBy) MayOrder(key.Column);
+                throw Input(query.Source == QuerySource.Events
+                    ? "Name the fields to select, for example: select @t, @l, @mt, StatusCode from events limit 20. " +
+                      $"{BuiltInTools.Fields} lists the properties a service logs, and {BuiltInTools.Search} shows whole events."
+                    : "Name the fields to select, for example: select @t, @service, @name, @duration, @status from spans limit 20. " +
+                      $"{BuiltInTools.TracesFields} lists the attributes spans carry.");
+            foreach (var column in rows.Columns) MaySee(column);
+            foreach (var key in rows.OrderBy)
+            {
+                MaySee(key.Column);
+                MayOrder(key.Column);
+            }
             var columns = rows.Columns.Select(AsRead).ToList();
             return new Prepared(QueryStatement.Of(new SelectQuery
             {
-                Columns = columns, FilterText = filter, OrderBy = rows.OrderBy, Limit = Math.Clamp(rows.Limit, 1, maxRows),
-            }), columns.ConvertAll(FieldOf));
+                Columns = columns, FilterText = filter, Source = rows.Source, OrderBy = rows.OrderBy, Limit = Math.Clamp(rows.Limit, 1, maxRows),
+            }, query.Reads), columns.ConvertAll(FieldOf));
         }
 
         private Prepared Groups(GroupQuery groups, string filter, int maxRows)
         {
             foreach (var key in groups.Keys)
+            {
+                MaySee(key);
                 if (key.Kind == SelectColumnKind.Xml) OneText(key, "'group by'");
+            }
 
             var values = groups.Values.Select(Value).ToList();
             foreach (var order in groups.OrderBy)
@@ -130,30 +159,37 @@ internal static class QueryGuard
 
             // A row that takes a value from one event shows that event, as a row of a search does.
             bool picks = values.Exists(static v => v.Kind >= GroupValueKind.First);
-            var  forms = groups.Keys.All(static key => IsBuiltIn(key, out _)) ? null : KeyForms.For(policy, _services);
-            var  keys  = forms is null ? groups.Keys : [.. groups.Keys.Select(key => IsBuiltIn(key, out _) ? key : OfItsEvent(key))];
+            var  forms = groups.Keys.All(static key => IsBuiltIn(key, out _)) ? null : KeyForms.For(_rows);
+            var  keys  = forms is null ? groups.Keys : [.. groups.Keys.Select(key => IsBuiltIn(key, out _) ? key : OfItsRow(key))];
             var  shown = new Dictionary<SelectColumn, KeyForms.Key>(ReferenceEqualityComparer.Instance);
             if (forms is not null)
                 foreach (var key in keys.Where(static key => key.WithRow)) shown.TryAdd(key, forms.Of(PathOf(key), DocumentOf(key)));
             return new Prepared(QueryStatement.Of(new GroupQuery
             {
                 Keys       = keys,
-                Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ev.ServiceName, text) : null,
+                Apart      = forms is null ? null : (key, text, row) => shown.TryGetValue(key, out var form) ? form.In(row is SpanEvent, row.ServiceName, text) : null,
                 Values     = values,
                 Columns    = groups.Columns,
                 FilterText = filter,
+                Source     = groups.Source,
                 OrderBy    = groups.OrderBy,
                 TiesByKey  = groups.Keys.All(static key => IsBuiltIn(key, out _)),   // see FilterGuard.Measured
                 Admits     = (column, value) => kept.Contains(column) || Admits(column, value, first.Contains(column) ? leftOut : null),
                 Limit      = Math.Clamp(groups.Limit, 1, picks ? Math.Min(MaxGroups, maxRows) : MaxGroups),
-            }), [.. groups.Columns.Select(c => c.IsKey ? KeyOf(keys[c.Index]) : ValueOf(values[c.Index]))]);
+            }, query.Reads), [.. groups.Columns.Select(c => c.IsKey ? KeyOf(keys[c.Index]) : ValueOf(values[c.Index]))]);
         }
 
         // ── What may be asked ─────────────────────────────────────────────────
 
+        private void MaySee(SelectColumn column)
+        {
+            if (FilterGuard.TellsOfAnUnseenService(column.Property, query.Source, _services)) throw Outside(FilterGuard.ParentLimited);
+        }
+
         private GroupValue Value(GroupValue value)
         {
             var field = value.Field;
+            if (field is not null) MaySee(field);
             if (field is not null && value.IsMeasure)
             {
                 if (IsHidden(field))
@@ -166,19 +202,22 @@ internal static class QueryGuard
                 }
             }
             else if (field is not null) field = AsRead(field);
-            // The least text is one of an event as the first is; a number is judged as one, whatever events it is made of.
-            if (field is not null && value.Kind is GroupValueKind.Min or GroupValueKind.Max && !IsBuiltIn(field, out _)) field = OfItsEvent(field);
+            // The least text is one of a row as the first is; a number is judged as one, whatever rows it is made of.
+            if (field is not null && value.Kind is GroupValueKind.Min or GroupValueKind.Max && !IsBuiltIn(field, out _)) field = OfItsRow(field);
 
             return new GroupValue
             {
                 Kind  = value.Kind,
                 Field = field,
                 Where = value.Where is { Expression: { } text } && Condition(text, scope: null) is { } where
-                    ? CompiledFilter.Compile(FilterGuard.Write(where))
+                    ? Compiled(FilterGuard.Write(where, query.Source))
                     : null,
                 Alias = value.Alias,
             };
         }
+
+        private CompiledFilter Compiled(string condition) =>
+            CompiledFilter.OfTree(condition, FilterParser.ParseCondition(condition, query.Source));
 
         private void MayOrder(SelectColumn column)
         {
@@ -220,19 +259,19 @@ internal static class QueryGuard
         private static string? DocumentOf(SelectColumn column) =>
             column.Kind == SelectColumnKind.Property ? null : FilterGuard.RulePath(column.Property);
 
-        /// <summary>A column of values as they are read: with the event each is of, and of XML with the place it was found at.</summary>
+        /// <summary>A column of values as they are read: with the row each is of, and of XML with the place it was found at.</summary>
         private SelectColumn AsRead(SelectColumn column)
         {
             if (IsBuiltIn(column, out _)) return column;
-            if (column.Kind != SelectColumnKind.Xml) return OfItsEvent(column);
+            if (column.Kind != SelectColumnKind.Xml) return OfItsRow(column);
             Xml(column);
-            return OfItsEvent(column, withPlace: true);
+            return OfItsRow(column, withPlace: true);
         }
 
-        private SelectColumn OfItsEvent(SelectColumn column, bool withPlace = false) => new()
+        private SelectColumn OfItsRow(SelectColumn column, bool withPlace = false) => new()
         {
             Kind = column.Kind, Property = column.Property, JsonPath = column.JsonPath, XPath = column.XPath, Alias = column.Alias,
-            WithPlace = withPlace, WithRow = _apart,
+            WithPlace = withPlace, WithRow = _rows.AreSeveral,
         };
 
         /// <summary>
@@ -271,22 +310,22 @@ internal static class QueryGuard
         private Shown NumberOf(string path) => (value, stats) =>
             value is null ? null : policy.MaskNumber(path, Convert.ToDouble(value, CultureInfo.InvariantCulture), stats, _services);
 
-        /// <summary>A value, and the service of its event. Where that matters, one that came without it could only be judged by some other's rules.</summary>
-        private (object Value, string? Service) Taken(object value) =>
-            value is FromRow row ? (row.Value, row.Service)
-            : !_apart            ? (value, null)
-            : throw new InvalidOperationException("A value of a table came without its event.");
+        /// <summary>A value, and the kind of its row. Where that matters, one that came without it could only be judged by some other's rules.</summary>
+        private (object Value, RowKinds.Kind Kind) Taken(object value) =>
+            value is FromRow row ? (row.Value, _rows.Of(row.OfSpan, row.Service))
+            : !_rows.AreSeveral  ? (value, _rows.All[0])
+            : throw new InvalidOperationException("A value of a table came without its row.");
 
         private Shown KeyOf(SelectColumn key)
         {
             if (IsBuiltIn(key, out var field)) return (value, stats) => Builtin(field, value is FromRow row ? row.Value : value, stats);
-            string path   = PathOf(key);
-            var    byKind = ByKind(kind => policy.RulesFor(kind, DocumentOf(key), _services));
+            string path  = PathOf(key);
+            var    rules = Once(kind => (Policy: _rows.PolicyOf(kind.OfSpan), Rules: _rows.RulesFor(kind, DocumentOf(key))));
             return (value, stats) =>
             {
                 if (value is null) return null;
-                var (text, service) = Taken(value);
-                return policy.MaskGroupKey(path, text as string, stats, byKind(service));
+                var (text, kind) = Taken(value);
+                return rules(kind).Policy.MaskGroupKey(path, text as string, stats, rules(kind).Rules);
             };
         }
 
@@ -297,25 +336,28 @@ internal static class QueryGuard
             return (value, stats) =>
             {
                 if (value is null) return null;
-                var (taken, service) = Taken(value);
-                return column.WithPlace ? Found(placeOf(service), taken, stats) : policy.MaskValue(placeOf(service), taken, stats);
+                var (taken, kind)  = Taken(value);
+                var (rules, place) = placeOf(kind);
+                return column.WithPlace ? Found(rules, place, taken, stats) : rules.MaskValue(place, taken, stats);
             };
         }
 
-        /// <summary>For the service of each event a column is read from, the place the rules for it judge.</summary>
-        private Func<string?, MaskingPolicy.Place> PlacesOf(SelectColumn column)
+        /// <summary>For each kind of row a column is read from, the rules for it and the place they judge.</summary>
+        private Func<RowKinds.Kind, (MaskingPolicy Rules, MaskingPolicy.Place Place)> PlacesOf(SelectColumn column)
         {
             string path = column.WithPlace ? FilterGuard.RulePath(column.Property) : PathOf(column);
-            return ByKind(kind => policy.PlaceOf(path, policy.RulesFor(kind, DocumentOf(column), _services), _search));
+            return Once(kind =>
+            {
+                var rules = _rows.PolicyOf(kind.OfSpan);
+                return (rules, rules.PlaceOf(path, _rows.RulesFor(kind, DocumentOf(column)), _search));
+            });
         }
 
-        /// <summary>What is made for a service, once for all of them the rules treat alike.</summary>
-        private Func<string?, T> ByKind<T>(Func<string, T> make)
+        private static Func<RowKinds.Kind, T> Once<T>(Func<RowKinds.Kind, T> make)
         {
-            var made = new Dictionary<string, T>();
-            return service =>
+            var made = new Dictionary<RowKinds.Kind, T>();
+            return kind =>
             {
-                string kind = _apart ? policy.KindOf(service) : "";
                 if (!made.TryGetValue(kind, out var one)) made.Add(kind, one = make(kind));
                 return one;
             };
@@ -335,8 +377,9 @@ internal static class QueryGuard
                         json.WriteStartArray();
                         foreach (object? item in items)
                         {
-                            var (taken, service) = Taken(item!);
-                            policy.WriteElement(json, placeOf(service), taken, stats);
+                            var (taken, kind)  = Taken(item!);
+                            var (rules, place) = placeOf(kind);
+                            rules.WriteElement(json, place, taken, stats);
                         }
                         json.WriteEndArray();
                     });
@@ -354,15 +397,15 @@ internal static class QueryGuard
         }
 
         /// <summary>What an XPath found, judged by the place it was found at.</summary>
-        private string? Found(MaskingPolicy.Place property, object value, MaskStats stats)
+        private static string? Found(MaskingPolicy rules, MaskingPolicy.Place property, object value, MaskStats stats)
         {
             if (value is not FoundInXml { Path.Length: > 0 } found)
                 throw new InvalidOperationException("A value of a document came without its place.");
             var place = property;
             for (int i = 0; i < found.Path.Length - 1; i++) place = place.Under(found.Path[i]);
             return found.IsMarkup
-                ? policy.MaskMarkup(place, found.Path[^1], found.Text, stats)
-                : policy.MaskValue(place.Under(found.Path[^1]), found.Text, stats);
+                ? rules.MaskMarkup(place, found.Path[^1], found.Text, stats)
+                : rules.MaskValue(place.Under(found.Path[^1]), found.Text, stats);
         }
 
         /// <summary>A built-in field, which no rule hides. Those that are a text a service wrote go past the detectors, as in a search.</summary>

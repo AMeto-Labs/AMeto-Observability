@@ -6,7 +6,9 @@ using Ameto.Core;
 using Ameto.Mcp;
 using Ameto.Mcp.Tools;
 using Ameto.Query;
+using Ameto.Query.Filtering;
 using Ameto.Storage;
+using Ameto.Tracing;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -14,8 +16,11 @@ namespace Ameto.Integration.Tests;
 
 /// <summary>
 /// What a query may tell about a hidden value is that it is there and which others equal it, and nothing else. So it is
-/// asked here of two services whose events differ in the hidden values alone — other texts, other lengths, in another
-/// order —: whatever the query, the two answers are the same, once a token is read as the number of the value behind it.
+/// asked here of two services whose events and spans differ in the hidden values alone — other texts, other lengths, in
+/// another order —: whatever the query, the two answers are the same, once a token is read as the number of the value behind it.
+///
+/// <para>Some of what is hidden from the events, or from the spans, is in one service equal to what the other of the two shows
+/// (<see cref="Twins"/>), and in the other service equal to nothing: an answer that says so is not the same in both.</para>
 ///
 /// <para>The queries are made up, thousands of them, of everything the language has. What is left out of them is the one
 /// road the documentation names: the text of a whole property that holds a document, searched or put in order as it is.</para>
@@ -32,6 +37,14 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         ["zz-one-7Q-longer-than-that", "Bb <x> ' & 'y' 5Q", 990_001, "cc-4Q", false, "aa{\"8Q\"", 12.25],
     ];
 
+    /// <summary>
+    /// Fields that one signal shows and the other hides, by a rule in Standard mode and for want of one in Strict: of the first
+    /// service the hidden value is the open one of the other signal, and of the second a text that nothing else is.
+    /// </summary>
+    private static readonly string[] Twins = ["LogTwin", "SpanTwin"], StrictTwins = ["LogKept", "SpanKept", "EchoKind"];
+
+    private const string Alone = "alone ";
+
     private static readonly DateTimeOffset Start = DateTimeOffset.UtcNow.AddMinutes(-30);
 
     // ── The events ────────────────────────────────────────────────────────────
@@ -45,8 +58,8 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
 
     private static string InXml(object value) => System.Security.SecurityElement.Escape(Text(value));
 
-    /// <summary>The properties of event <paramref name="i"/>: of two services they are the same but for the hidden values.</summary>
-    private static Dictionary<string, object?> Properties(int i, object[] hidden)
+    /// <summary>The properties of event <paramref name="i"/>, or the attributes of span: of two services they are the same but for the hidden values.</summary>
+    private static Dictionary<string, object?> Properties(int i, object[] hidden, bool ofSpan)
     {
         object one = hidden[i % Values], two = hidden[i * 3 % Values], three = hidden[i / 4 % Values];
         var all = new Dictionary<string, object?> { ["N"] = i % 9, ["Shown"] = "s" + i % 5 };
@@ -57,6 +70,16 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         if (i % 5 == 0) all["Cards"] = new object?[] { one, "open", two };
         if (i % 6 == 0) all["Rest"] = one;    // under a rule that removes
         if (i % 2 == 1) all["Url"] = "/pay/" + i % 3;
+        // Each hidden by the rules of one signal alone: what the other holds under the name is shown, and is the same in both services.
+        all["LogPin"]  = ofSpan ? "open-" + i % 4 : two;
+        all["SpanPin"] = ofSpan ? three : "open-" + i % 4;
+        // The rows of both have the same four values, so that a table of both has each beside its twin.
+        string Twin(string value, bool open) => open || ReferenceEquals(hidden, Hidden[0]) ? value : Alone + value;
+        all["LogTwin"]  = Twin("twin-" + i % 4, open: ofSpan);
+        all["SpanTwin"] = Twin("twin-" + i % 4, open: !ofSpan);
+        all["LogKept"]  = Twin("twin-" + i % 4, open: !ofSpan);
+        all["SpanKept"] = Twin("twin-" + i % 4, open: ofSpan);
+        all["EchoKind"] = Twin(((SpanKind)(i % 6)).ToString(), open: false);
 
         string json = JsonSerializer.Serialize(new
         {
@@ -104,6 +127,15 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         }
     }
 
+    private static byte[] Packed(Dictionary<string, object?> properties)
+    {
+        var buffer = new ArrayBufferWriter<byte>(1024);
+        var writer = new MessagePackWriter(buffer);
+        Pack(ref writer, properties);
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
+    }
+
     private const int Events = 168;
     private static readonly SemaphoreSlim Once = new(1, 1);
     private static bool _written;
@@ -117,15 +149,28 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             using var admin = await host.AdminAsync();
             foreach (var rule in new[] { ("Pin", "hash"), ("Buyer", "hash"), ("Cards", "hash"), ("Rest", "remove") })
                 (await admin.PostAsJsonAsync("/api/mcp/rules", new { field = rule.Item1, action = rule.Item2 })).EnsureSuccessStatusCode();
+            foreach (var rule in new[] { ("LogPin", "hash", "logs"), ("SpanPin", "hash", "traces"), ("LogTwin", "hash", "logs"), ("SpanTwin", "remove", "traces"), ("LogKept", "keep", "logs"), ("SpanKept", "keep", "traces") })
+                (await admin.PostAsJsonAsync("/api/mcp/rules", new { field = rule.Item1, action = rule.Item2, signals = new[] { rule.Item3 } })).EnsureSuccessStatusCode();
+            await McpTraceTesting.ReadyAsync(host);
+            var traces = McpTraceTesting.Engine(host);
 
             for (int i = 0; i < Events; i++)
             {
                 for (int s = 0; s < 2; s++)
                 {
-                    var buffer = new ArrayBufferWriter<byte>(1024);
-                    var writer = new MessagePackWriter(buffer);
-                    Pack(ref writer, Properties(i, Hidden[s]));
-                    writer.Flush();
+                    Assert.True(traces.WriteSpan(new SpanIngestItem
+                    {
+                        TraceId           = new TraceId(1, (ulong)(i / 4 + 1)),
+                        SpanId            = new SpanId((ulong)(i + 1)),   // the same in both services, as everything shown
+                        ParentSpanId      = i % 4 == 0 ? default : new SpanId((ulong)(i / 4 * 4 + 1)),
+                        StartTimeUnixNano = (Start.AddSeconds(i * 5 % Events).AddMilliseconds(500) - DateTimeOffset.UnixEpoch).Ticks * 100,
+                        DurationNanos     = (i * 13 % 29 + 1) * 1_500_000L,
+                        Name              = "Step " + i % 3,
+                        ServiceName       = Services[s],
+                        Kind              = (SpanKind)(i % 6),
+                        Status            = (SpanStatusCode)(i % 3),
+                        AttributesBytes   = Packed(Properties(i, Hidden[s], ofSpan: true)),
+                    }));
                     Assert.True(engine.TryWrite(new LogEventHeader
                     {
                         TimestampUtcTicks        = Start.AddSeconds(i * 7 % Events).UtcTicks,
@@ -133,9 +178,11 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
                         TraceIdHi                = 1, TraceIdLo = (ulong)(i / 4 + 1),
                         MessageTemplatePoolIndex = engine.TemplatePool.Intern("Step " + i % 3),
                         ServiceNamePoolIndex     = engine.TemplatePool.Intern(Services[s]),
-                    }, buffer.WrittenSpan.ToArray()));
+                    }, Packed(Properties(i, Hidden[s], ofSpan: false))));
                 }
-                if (i == Events / 2) await engine.FlushHotTierAsync();   // one half on disk, one in memory
+                if (i != Events / 2) continue;   // one half on disk, one in memory
+                await engine.FlushHotTierAsync();
+                traces.FlushHotTier();
             }
             _written = true;
         }
@@ -159,6 +206,21 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         "fromXml(Body, '//@Pin')", "fromXml(Body, '//*[local-name()=''Pin'']')", "fromXml(Body, '/Reply/Buyer')", "fromXml(Body, '/Reply/*[2]/Pin')", "fromXml(Body, '/Reply/*[4]')",
     ];
 
+    private const QuerySource Both = QuerySource.Events | QuerySource.Spans;
+
+    /// <summary>What a source has beside those. A span's parent is refused to a profile of one service, and so is alike in both.</summary>
+    private static readonly Dictionary<QuerySource, (string[] Open, string[] Closed)> Own = new()
+    {
+        [QuerySource.Events] = (["SpanPin"], ["LogPin"]),
+        [QuerySource.Spans]  = (["LogPin", "@name", "@name", "@duration", "@duration", "@status", "@kind", "@parent", "@sp"], ["SpanPin", "SpanPin", "@name[0]"]),
+        [Both]               = (["@name", "@duration", "@status", "@kind"], ["LogPin", "SpanPin", "LogPin", "SpanPin", "@duration[0]"]),
+    };
+
+    private static readonly Dictionary<QuerySource, string> Written = new()
+    {
+        [QuerySource.Events] = "events", [QuerySource.Spans] = "spans", [Both] = "events, spans",
+    };
+
     /// <summary>What holds hidden values beside others: selected, counted and tested for being there, but not read as one text.</summary>
     private static readonly string[] Mixed =
     [
@@ -167,15 +229,25 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         "fromXml(Body, '//Holder/@*')",
     ];
 
-    private sealed class Writer(Random random)
+    /// <param name="spans">Whether the queries read spans too, and one table of both.</param>
+    /// <param name="twins">Fields hidden in one of the two, for the queries that read both.</param>
+    private sealed class Writer(Random random, bool spans, string[] twins)
     {
+        // Of what the condition being written is asked; a field of the events alone is refused to spans.
+        private QuerySource _source = QuerySource.Events;
+
+        private string[] Open   => [.. McpSilenceTests.Open.Where(f => _source != QuerySource.Spans || f is not ("@l" or "@mt")), .. spans ? Own[_source].Open : []];
+        private string[] Closed => [.. McpSilenceTests.Closed, .. spans ? Own[_source].Closed : [], .. spans ? twins : [], .. spans && _source == Both ? twins : []];
+
+        private QuerySource Source() => !spans ? QuerySource.Events : random.Next(5) switch { 0 => QuerySource.Events, 1 or 2 => QuerySource.Spans, _ => Both };
+
         private string Of(params string[] from) => from[random.Next(from.Length)];
         private bool   Once(int inMany) => random.Next(inMany) == 0;
 
         private string Field() => random.Next(5) switch { 0 or 1 => Of(Closed), 2 => Of(Mixed), _ => Of(Open) };
 
         /// <summary>None of them is a hidden value: whether one equals what the asker has already is an answer they may have.</summary>
-        private string Literal() => Of("'m'", "'s1'", "'E1'", "'n1'", "5", "3", "50000", "null", "'{T0}'", "'{T3}'", "'{T5}'", "'zz'", "'/pay/1'");
+        private string Literal() => Of("'m'", "'s1'", "'E1'", "'n1'", "5", "3", "50000", "null", "'{T0}'", "'{T3}'", "'{T5}'", "'zz'", "'/pay/1'", "'Error'", "'Step 1'");
 
         private string Compared(string field) => random.Next(12) switch
         {
@@ -199,8 +271,15 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             if (depth > 0 && Once(5))
             {
                 string[] joined = ["@tr", "@tr", "@tr", "CardNumber", "Customer.Iin", "Shown", "Buyer.Name", "Buyer.Age", "Pan", "Cards[0]", "Rest", "N", "@mt"];
-                string field = Of(joined);
-                return $"{field} {Of("", "", "not ")}in (select {(Once(3) ? Of(joined) : field)} {Of("", "from events ")}where {Condition(depth - 1)})";
+                if (spans) joined = [.. joined.Where(f => _source != QuerySource.Spans || f != "@mt"), "LogPin", "SpanPin", "LogPin", "SpanPin", "@name", "@duration", "@parent", .. twins];
+                string field = Of(joined), not = Of("", "", "not ");
+                var    outer = _source;
+                _source = Source();
+                string selected = Once(3) ? Of([.. joined.Where(f => _source != QuerySource.Spans || f != "@mt")]) : field == "@mt" && _source == QuerySource.Spans ? "@name" : field;
+                string inner    = $"{field} {not}in (select {selected} {(_source == QuerySource.Events ? Of("", "from events ") : $"from {Written[_source]} ")}where {Condition(depth - 1)})";
+                if (spans && Once(4)) inner = $"{field} {not}in (select {selected} from {Written[_source]})";   // of all there is
+                _source = outer;
+                return inner;
             }
             // Of a document in a property only that it is there: what else it says as one text is the road left out.
             return random.Next(11) switch
@@ -221,19 +300,21 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             {
                 0      => where.Length == 0 ? "count(*)" : $"count({where.Trim()})",
                 1      => $"count({Field()}{where})",
-                2      => $"{Of("sum", "min", "max", "avg")}({(Once(3) ? Of(Closed) : Of(Open))}{where})",
+                2      => $"{Of(spans ? ["sum", "min", "max", "avg", "p50", "p95"] : ["sum", "min", "max", "avg"])}({(Once(3) ? Of(Closed) : Of(Open))}{where})",
                 _      => $"{Of("first", "last", "list")}({Field()}{where})",
             };
         }
 
         public string Query()
         {
+            _source = Source();
+            string source = Written[_source];
             string limit = Once(2) ? " limit " + random.Next(1, 30) : "";
             if (Once(3))
             {
                 string[] fields = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => Field())];
                 string order = Once(2) ? $" order by {(Once(4) ? Of(Closed) : Of(Open))}{Of("", " desc")}" : "";
-                return $"select {string.Join(", ", fields)} from events{Where(2)}{order}{limit}";
+                return $"select {string.Join(", ", fields)} from {source}{Where(2)}{order}{limit}";
             }
             string[] picks = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => Pick())];
             string[] keys  = Once(4) ? [] : [.. Enumerable.Range(0, random.Next(1, 3)).Select(_ => random.Next(4) switch
@@ -244,8 +325,11 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             }).Distinct()];
             string shown = keys.Length > 0 && !Once(3) ? string.Join(", ", keys) + ", " : "";
             string by    = keys.Length > 0 ? " group by " + string.Join(", ", keys) : "";
-            string sort  = Once(3) ? $" order by {Of([.. keys.Where(k => !Mixed.Contains(k)), Of("count(*)", picks[0].Split(" where ")[0].TrimEnd(')') + ")")])}{Of("", " desc")}" : "";
-            return $"select {shown}{string.Join(", ", picks)} from events{Where(2)}{by}{sort}{limit}";
+            // By a document whole is the road left out: its text would be put in order with the hidden values in it.
+            string first = picks[0].Split(" where ")[0].TrimEnd(')') + ")";
+            bool   whole = Array.Exists(Mixed, m => first.EndsWith($"({m.TrimEnd(')')})", StringComparison.Ordinal));
+            string sort  = Once(3) ? $" order by {Of([.. keys.Where(k => !Mixed.Contains(k)), whole ? "count(*)" : Of("count(*)", first)])}{Of("", " desc")}" : "";
+            return $"select {shown}{string.Join(", ", picks)} from {source}{Where(2)}{by}{sort}{limit}";
         }
     }
 
@@ -255,21 +339,24 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
     /// <c>AMETO_SILENCE_QUERIES</c> and <c>AMETO_SILENCE_SEED</c> ask for more of them, and for others.
     /// </summary>
     [Theory]
-    [InlineData(McpMaskingMode.Standard)]
-    [InlineData(McpMaskingMode.Strict)]
-    public async Task TwoServicesThatDifferInHiddenValuesAlone_AreAnsweredAlike(McpMaskingMode mode)
+    [InlineData(McpMaskingMode.Standard, false)]
+    [InlineData(McpMaskingMode.Strict,   false)]
+    [InlineData(McpMaskingMode.Standard, true)]
+    [InlineData(McpMaskingMode.Strict,   true)]
+    public async Task TwoServicesThatDifferInHiddenValuesAlone_AreAnsweredAlike(McpMaskingMode mode, bool spans)
     {
         var engine = host.Services.GetRequiredService<StorageEngine>();
         var store  = host.Services.GetRequiredService<McpStore>();
         await WrittenAsync(engine);
-        var tool = new QueryTool(host.Services.GetRequiredService<IQueryExecutor>(), engine, store);
+        var tool = new QueryTool(host.Services.GetRequiredService<IQueryExecutor>(), engine, store,
+            host.Services.GetRequiredService<ISpanSource>(), host.Services.GetRequiredService<ITraceProvider>());
         var ask  = Services.Select(service => new McpProfile { Id = service, Name = service, KeyHash = "", Services = [service], MaskingMode = mode, MaxEvents = 40 }).ToArray();
 
         async Task<string> Answer(int s, string query)
         {
             var result = await tool.RunAsync(new ToolCall
             {
-                Profile = ask[s], Snapshot = store.Current, Now = Start.AddMinutes(40), TimedOut = static () => false,
+                Profile = ask[s], Snapshot = store.Current, Now = Start.AddMinutes(40), TimedOut = static () => false, MayQuerySpans = spans,
                 Args = new Dictionary<string, JsonElement> { ["query"] = JsonSerializer.SerializeToElement(query) },
             }, CancellationToken.None);
             return $"{result.Status} {result.Events} {result.Stats?.Total}\n{result.Text}";
@@ -282,7 +369,7 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
 
         int queries = int.TryParse(Environment.GetEnvironmentVariable("AMETO_SILENCE_QUERIES"), out int n) ? n : 1_500;
         int seed    = int.TryParse(Environment.GetEnvironmentVariable("AMETO_SILENCE_SEED"), out int given) ? given : 24;
-        var write   = new Writer(new Random(seed * 2 + (int)mode));
+        var write   = new Writer(new Random(seed * 2 + (int)mode), spans, mode == McpMaskingMode.Strict ? StrictTwins : Twins);
         int answered = 0, told = 0;
         for (int q = 0; q < queries; q++)
         {
@@ -325,6 +412,8 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
     private static string Read(string token, int s, McpStore store, List<string> met)
     {
         string? text = store.Vault.TryResolve(Convert.ToUInt64(token[2..], 16), out var entry) ? entry.Text : null;
+        if (s == 0 && text is not null && (text.StartsWith("twin-", StringComparison.Ordinal) || Array.IndexOf(Enum.GetNames<SpanKind>(), text) >= 0)) text = "§=" + text;
+        if (s == 1 && text is not null && text.StartsWith(Alone, StringComparison.Ordinal)) text = "§=" + text[Alone.Length..];
         foreach (var (value, i) in Hidden[s].Select(static (value, i) => (value, i)).OrderByDescending(static v => Text(v.value).Length))
             foreach (string spelled in new[] { Text(value), InXml(value), JsonSerializer.Serialize(value).Trim('"'), JsonEncodedText.Encode(Text(value)).ToString() }.Distinct())
                 text = text?.Replace(spelled, $"§{i}");

@@ -129,7 +129,7 @@ the server's instructions to a profile with log tools alone say nothing about tr
 | `logs_overview` | The shape of a window: events by level and by service, the most frequent message templates, the exception types. |
 | `logs_search` | Events matching a filter, grouped by message template. |
 | `logs_aggregate` | A table: `select count(*) where @l = 'Error' group by @service`. |
-| `logs_query` | A table of fields of events, or of values picked from each group of events — out of a JSON or an XML body too, and by a subquery. See [Queries](#queries). |
+| `logs_query` | A table of fields of events, or of values picked from each group of events — out of a JSON or an XML body too, and by a subquery. For a profile with `traces_search` as well, of spans and of events and spans together. See [Queries](#queries). |
 | `logs_context` | One event in full, the events of its service just before and after it, and the events of its trace. |
 | `logs_fields` | The properties found in recent events: how often, which type, sample values, whether hidden — `= only` for a field hidden in every service the profile reads, `= only, no token` for one that some of them show as stored (see [Tokens](#tokens)). Ends with a filter-syntax reference. |
 
@@ -185,8 +185,9 @@ limit 20
 - **What it takes** is what `GET /api/query` takes, but for `select *`: the fields are named, and
   `logs_search` shows whole events. Every condition in it — the `where`, one inside an aggregate, one
   of a subquery — is held to what a filter here is, and all of them together to 24 plain words.
-- **It reads the log events.** A query `from spans`, of its own or in a subquery, is refused with the names
-  of the tools for them: `traces_search` finds spans, and `traces_fields` lists what they carry.
+- **It reads spans for a profile that has `traces_search` too**, and there is no switch of its own for
+  it: see [Spans in a query](#spans-in-a-query). To any other a query `from spans`, of its own or in a
+  subquery, is refused with the name of the tool it lacks.
 - **A subquery reads the profile's services alone**, as the query around it does: a trace is not found
   by an event the profile does not see.
 - **A row that shows an event counts as one**: rows of events, and groups with `first`, `last` or
@@ -200,6 +201,48 @@ limit 20
   `|` and the functions of XPath are refused: each of them asks about a value the path does not name.
   Where a value is compared, put in order or grouped by, the path has to lead to one text of its own:
   an element with others inside it has all of theirs together for its text, hidden ones too.
+
+#### Spans in a query
+
+A profile that has both `logs_query` and `traces_search` may query spans, and events and spans in one
+table, as the Query page does (`from spans` and `from events, spans` in
+[the language](FILTER_EXPRESSIONS.md)). The tool's description and the server's instructions speak of it to
+those profiles alone.
+
+```sql
+select @name, count(*) as n, p95(@duration) as ms from spans where @service = 'api' group by @name order by ms desc
+select @t, @service, @mt from events where @tr in (select @tr from spans where @status = 'Error')
+select @tr, first(@name where @duration > 500) as slow, first(@mt where @l = 'Error') as said from events, spans group by @tr
+```
+
+- **A span is hidden as the trace tools hide it**: its attributes by the rules for traces, its name by a rule
+  on `@name`, and its time, service, status, kind and duration by none. A name that begins as a JSON or XML
+  document does is looked into here, which the trace tools do not do: what the rules for attributes hide is
+  hidden in it, and in Strict mode, where there are such rules, the values its JSON objects and XML elements
+  hold that no `keep` names.
+- **In a table of both, a value is hidden by the rules for its own row**: of an event by those for logs, of a
+  span by those for traces, as each is hidden `from events` and `from spans` alone. So one column may show the
+  events' values as stored and the spans' as tokens. A group is of rows that show the key alike, so a value
+  that one source hides and the other shows is two groups; and so is the hidden value of a property and of an
+  attribute whose name begins with `@` where a rule may be about it, or about what stands in it, though both
+  show one token. Where only one of the two sets of rules hides anything at all, a hidden value that begins as
+  a document does is two such groups as well. A `keep` on a place inside a document counts there when it is of
+  both sets of rules, and in a document that is hidden whole every rule of both counts.
+- **What is asked of a table of both is asked of both.** On a field that either set of rules hides, a condition
+  is `=`, `!=`, `in` or `has()`; there is no order by it and no sum; and it takes no token when one of the two
+  shows it as stored.
+- **`@name`, `@duration`, `@status`, `@kind` and `@parent` are the span's own there**, in Strict mode too. An
+  event that carries a property called so is not among the rows of a table of both, for the logs have rules of
+  their own for it; `from events` has it.
+- **A subquery is judged by the rules of what it reads**, and a field hidden there is not compared with one
+  that is shown here.
+- **`@parent` is for a profile that sees every service.** The span another was called from may be of a
+  service the profile does not see, and a query that asks for it is refused to a profile of some services.
+- **Plain words are looked for in the name of a span**, beside the template and the exception of an event,
+  and in no attribute. Where a rule hides `@name` they are refused.
+- While the trace store is reading its disk after a start, or could not read a part of it, the answer says
+  so, also of a trace asked for by its id, `@tr = '…'`; after it has shut down such a query is refused, and
+  one that reads events alone is not.
 
 ### What an answer looks like
 
@@ -724,7 +767,8 @@ A rule names a property and what happens to its value.
   profile: not in what it is shown, and not in what it may ask. A `keep`
   on a place *inside* a document shows what a query takes out of there (`fromJson(Body).order`) only
   when it holds for all of those services too: the text of the document, which is what a search
-  shows, goes past the detectors all the same.
+  shows, goes past the detectors all the same. And what a query takes out of a document that is hidden
+  whole is judged by the rules for all of those services together.
 - When several rules match, the most protective wins: remove, then hash, then keepLast4, then keep.
 
 **A document inside a value is looked into.** A property that holds JSON or XML as text — a request's
@@ -1014,8 +1058,8 @@ asked only about the spans the profile sees.
 - **A property that holds a document is searched and put in order as the text it is.** With a rule on
   `Pin` alone, `Body like '%"Pin":"4%'` is a question about `Body`, which no rule hides, and tells of
   the value in it; so do `order by Body` and `min(Body)`, and an object read whole
-  (`fromJson(Body).order`). A rule on `Body` closes this road, and hides the bodies whole; Strict mode
-  closes it too.
+  (`fromJson(Body).order`). The attribute of a span that holds a document is no different, in a query
+  `from spans`. A rule on `Body` closes this road, and hides the bodies whole; Strict mode closes it too.
 - **Equality can be guessed at.** `CardNumber = '4111…'` with a guessed value answers yes or no,
   and `in` asks about several values at once. A field with few possible values — a status, a
   small number, a yes or no — is found out this way whatever hides it. The calls-per-minute limit
@@ -1103,7 +1147,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 |----------|---|
 | `Tool`, `Profile`, `ProfileId` | |
 | `ToolId` | Which tool of that name the call was to: `built-in`, a published tool's id — the one the profile was granted under that name, else one it was not, whose call is refused; so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's —, or `none` for a name no tool had: such a call is not counted for a tool published under that name later. Absent only on a record an earlier build wrote, which is read by its name. |
-| `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A record written before there were other signals has none, and was a log call. |
+| `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A call of `logs_query` is one of `logs`, whatever its query reads: that is in `Filter`. A record written before there were other signals has none, and was a log call. |
 | `Status` | `OK`, `Trimmed` (cut to the budget, a table whose scan stopped early, or a trace search its filter's patterns stopped after it had moved), `Refused`, `Timed out`, `Failed` |
 | `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned, values hidden, estimated size, time taken. |
 | `MaskedBy` | Values hidden, by what hid them: `rules` (a field rule) and `strict` (Strict mode) count by field path, `detectors` by detector id — `cardNumber`, `email`, `phone`, `iin`, `secret`, `iban`, plus `unscannable` and `tooDeep` for a text or a value hidden whole because it could not be looked through. `ruleIds` counts the same values as `rules`, by the id of the rule that decided. |
@@ -1123,6 +1167,13 @@ assistant typed, and may contain a value typed in full.
 write the record of a call that was never made. Nothing is dropped; the name says how it came.
 
 ## Upgrading and rolling back
+
+**Upgrading to the build where `logs_query` reads spans** changes something for the profiles that have both
+`logs_query` and `traces_search`, and for no other: they may ask `from spans`. Such a query shows spans of the
+same services and hides them by the same rules as the trace tools do, but it can show more of a span than
+`traces_search` lists: any attribute by its name, and the ids of single spans. That is what `traces_get` and
+`traces_fields` show, so it is new to a profile that has neither. To keep a profile from it, switch
+`logs_query` or `traces_search` off in it.
 
 **Upgrading to the build with `logs_query`** offers it to no profile there is: a profile keeps its list
 of tools, and an admin switches the tool on in it. A new profile starts with it, unless its free-form
