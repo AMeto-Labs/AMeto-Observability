@@ -25,6 +25,8 @@ public static class SpanFields
 
     internal static bool IsOwn(string path) => path is Name or Duration or Status or Kind or Parent;
 
+    internal static readonly string[] All = [Name, Duration, Status, Kind, Parent];
+
     /// <summary>Whether a field of the events is one a span has too.</summary>
     internal static bool Shares(BuiltinField field) =>
         field is BuiltinField.Timestamp or BuiltinField.TraceId or BuiltinField.SpanId or BuiltinField.ServiceName;

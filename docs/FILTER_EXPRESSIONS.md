@@ -109,13 +109,13 @@ It is a filter, so the Logs page takes it as well, and shows **every** event of 
 property will do in place of `@tr`, and the two need not be the same:
 `RequestId in (select CorrelationId where @l = 'Error')`.
 
-- The subquery is `select <one property> [from events | from spans] where <filter>`, with `not in` as
-  well; `from events, spans` reads both. Without `from` it reads what the query around it does, and needs
-  its `where`; with one the `where` may be left out: `@tr in (select @tr from spans)`. It reads the same time
+- The subquery is `select <one property> [from events | from spans] where <filter>`, with `not in` as well;
+  `from events, spans` reads both. Without `from` it reads what the query around it does, and needs its
+  `where`; with one the `where` may be left out: `@tr in (select @tr from spans)`. It reads the same time
   window, so a trace is found when the event it is found by is inside the window. (Text in that very form,
-  `x in (select y from events)` with no `where`, was a search for its words before, and in a query with a
-  source of its own so was any `x in (select y)`, which is refused there now. To search for the words still,
-  put them in quotes.)
+  `x in (select y from events)` with no `where`, was a search for its words before, and in the `where` of a
+  query of `GET /api/query` or `logs_query` so was any `x in (select y)`, which is refused there now. To
+  search for the words still, put them in quotes.)
 - It may hold a subquery of its own. One filter has 8 at most.
 - It uses at most 10,000 values, the newest, and the values of all the subqueries of a filter may take
   8 MB. The answer says so when there were more. A `not in` that does not have all of them shows

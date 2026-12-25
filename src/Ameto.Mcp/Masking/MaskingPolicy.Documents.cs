@@ -48,7 +48,7 @@ public sealed partial class MaskingPolicy
     /// Whose events a value is of: one event's service, as in a search, or any of several, as in a question; for a cell of a
     /// table see <see cref="RowRules"/>.
     /// </summary>
-    private readonly record struct Reach(string? Service, IReadOnlyList<string>? Services, bool Any, IReadOnlyList<string>? Keepers = null)
+    private readonly record struct Reach(string? Service, IReadOnlyList<string>? Services, bool Any, RowRules Rules = default)
     {
         public bool Covers(Rule rule)
         {
@@ -92,6 +92,9 @@ public sealed partial class MaskingPolicy
         /// <summary>The path can be read more ways than are tried, is too long, or was met past the bound of the search.</summary>
         public bool Unread { get; }
 
+        /// <summary>A rule hides it, in some service at least, and not Strict mode alone.</summary>
+        public bool Ruled { get; }
+
         /// <summary>The value is not sent as it is, by a rule or by Strict mode.</summary>
         public bool Hidden => Decision > Decision.Keep;
 
@@ -115,12 +118,14 @@ public sealed partial class MaskingPolicy
             {
                 Decision = policy.Decide(path, reach.Service, out string? rule);
                 RuleId   = rule;
+                Ruled    = Hidden && rule is not null;
                 return;
             }
-            Verdict verdict = policy.Judge(path, new RowRules(reach.Services ?? [], reach.Keepers));
+            Verdict verdict = policy.Judge(path, reach.Rules);
             LooseToo = verdict.LooseSomewhere;
             Unread   = verdict.Unread;
             RuleId   = verdict.RuleId;
+            Ruled    = verdict.RuledSomewhere;
             Decision = verdict.Hides != Decision.None ? verdict.Hides
                      : verdict.KeptEverywhere         ? Decision.Keep
                      : Decision.Open;
@@ -130,7 +135,7 @@ public sealed partial class MaskingPolicy
             new(policy, path, new Reach(service, null, Any: false), search);
 
         internal static Place InTable(MaskingPolicy policy, string path, in RowRules rules, DocumentSearch search) =>
-            new(policy, path, new Reach(null, rules.Services, Any: true, rules.Keepers), search);
+            new(policy, path, new Reach(null, rules.Services, Any: true, rules), search);
 
         public Place Under(string name)
         {
@@ -153,7 +158,7 @@ public sealed partial class MaskingPolicy
     {
         long work = (path.AsSpan().Count('.') + 1L) * (4L * _rules.Length + (long)_starred * path.Length);
         if (!reach.Any) return work;
-        int kinds     = KindsIn(reach.Services) + (reach.Keepers is null ? 0 : KindsIn(reach.Keepers));
+        int kinds     = KindsIn(reach.Services) + (reach.Rules.Keepers is null ? 0 : KindsIn(reach.Rules.Keepers));
         int positions = path.Split('.').Skip(1).Count(static segment => PropertyPath.TryReadPosition(segment, out _));
         return work * kinds << Math.Min(positions, MaxPositions);
 
@@ -176,11 +181,12 @@ public sealed partial class MaskingPolicy
     /// both hidden whole wherever they are read, or neither hidden and none of them shown, somewhere, past the detectors
     /// that look through the other. The same is asked of what stands inside a document of either.
     /// </summary>
-    internal bool FieldsMayMeet(string path, string other, IReadOnlyList<string>? services = null)
+    /// <param name="others">The policy of the other field, which is another one where the subquery reads another source.</param>
+    internal bool FieldsMayMeet(string path, MaskingPolicy others, string other, IReadOnlyList<string>? services = null)
     {
-        Verdict a = Judge(path, services), b = Judge(other, services);
+        Verdict a = Judge(path, services), b = others.Judge(other, services);
         if (a.Hides != Decision.None || b.Hides != Decision.None) return a.HiddenWholeEverywhere && b.HiddenWholeEverywhere;
-        if (!HidesAlikeInside(path, other, services)) return false;
+        if (!HidesAlikeInside(path, others, other, services)) return false;
         return a.KeptEverywhere && b.KeptEverywhere || !a.ShownSomewhere && !b.ShownSomewhere || _detectors == MaskDetectors.None;
     }
 
@@ -524,7 +530,7 @@ public sealed partial class MaskingPolicy
         return Json(json => Write(json, value, place, stats, depth: 1));
     }
 
-    /// <summary>One of the values gathered from several events, hidden as it would be alone: an element of a JSON array.</summary>
+    /// <summary>One of the values gathered from several rows, hidden as it would be alone: an element of a JSON array.</summary>
     internal void WriteElement(Utf8JsonWriter json, Place place, object? value, MaskStats stats) => Write(json, value, place, stats, depth: 2);
 
     /// <summary>The markup of an element with others in it; <paramref name="above"/> is the place the element stands in.</summary>
@@ -629,7 +635,7 @@ public sealed partial class MaskingPolicy
             case bool or JsonElement { ValueKind: JsonValueKind.True or JsonValueKind.False }:
                 bool flag = value is true or JsonElement { ValueKind: JsonValueKind.True };
                 // Strict mode lets a true and a false pass, as in a search (see Cell).
-                if (place.Hidden && (place.RuleId is not null || place.Unread)) return HideFlag(flag, place, stats);
+                if (place.Hidden && (place.Ruled || place.Unread)) return HideFlag(flag, place, stats);
                 asWritten = true;
                 return flag ? "true" : "false";
 
