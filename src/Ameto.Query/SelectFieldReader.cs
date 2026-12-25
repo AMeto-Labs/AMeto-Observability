@@ -14,6 +14,9 @@ namespace Ameto.Query;
 /// <param name="Text">The node's text, or its markup when it is an element with others in it.</param>
 internal sealed record FoundInXml(string[] Path, string Text, bool IsMarkup);
 
+/// <summary>A value with the row it is of (<see cref="SelectColumn.WithRow"/>): a span or an event, and of which service.</summary>
+internal sealed record FromRow(object Value, bool OfSpan, string? Service);
+
 /// <summary>
 /// Reads the values a query selects or orders by off one event at a time.
 ///
@@ -53,7 +56,14 @@ internal sealed class SelectFieldReader : IDisposable
     /// The value of a column, or null where the event has none: a string, a number, a bool, a map or
     /// an array of them, or a <see cref="JsonElement"/> of its own for a piece of a JSON document.
     /// </summary>
-    public object? Read(SelectColumn column) => column.Kind switch
+    public object? Read(SelectColumn column)
+    {
+        object? value = ReadValue(column);
+        return column.WithRow && value is not null ? new FromRow(value, _event is SpanEvent, _event.ServiceName) : value;
+    }
+
+    /// <summary>The same without the row, whatever the column says.</summary>
+    public object? ReadValue(SelectColumn column) => column.Kind switch
     {
         SelectColumnKind.Json => ReadJson(column),
         SelectColumnKind.Xml  => ReadXml(column),
@@ -257,6 +267,7 @@ internal readonly struct SortKey
             case bool b: return new(Rank.Text, text: b ? "true" : "false");
             case JsonElement { ValueKind: JsonValueKind.Number } number: value = number.GetRawText(); break;
             case FoundInXml found: value = found.Text; break;
+            case FromRow row: return Of(row.Value);
         }
 
         if (Ameto.Indexing.IndexValueForms.TryReadDouble(value, out double d) && !double.IsNaN(d)

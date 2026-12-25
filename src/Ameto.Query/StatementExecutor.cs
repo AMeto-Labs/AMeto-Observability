@@ -96,11 +96,14 @@ public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.Sto
             Columns       = [.. columns.Select(c => c.IsKey
                 ? new TableColumn(counted.KeyColumns[c.Index], TableColumnRole.Key)
                 : new TableColumn(counted.ValueColumns[c.Index], TableColumnRole.Value))],
-            Rows          = [.. counted.Rows.Select(r => columns.Select(c => c.IsKey ? r.Key[c.Index] : (object?)r.Values[c.Index]).ToArray())],
+            Rows          = [.. counted.Rows.Select(r => columns.Select(c => c.IsKey ? Key(r, c.Index) : r.Values[c.Index]).ToArray())],
             Scanned       = counted.Scanned,
             More          = counted.GroupsFound > counted.Rows.Count,
             GroupsFound   = counted.GroupsFound,
             PartialReason = scan.PartialReason ?? counted.PartialReason,
         };
+
+        object? Key(AggregationRow row, int index) =>
+            aggregation.Apart is not null && row.Key[index] is { } text ? new FromRow(text, OfSpan: false, row.Service) : row.Key[index];
     }
 }

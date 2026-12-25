@@ -220,7 +220,8 @@ public sealed partial class MaskingPolicy
     private readonly string?[]     _serviceKinds;
     private readonly MaskDetectors _detectors;
     private readonly byte[]        _secret;
-    private readonly TokenVault    _vault;
+    /// <summary>Null in a policy that remembers nothing (<see cref="Unremembering"/>).</summary>
+    private TokenVault?            _vault;
 
     [ThreadStatic] private static List<SensitiveValueDetectors.Hit>? t_hits;
 
@@ -339,13 +340,20 @@ public sealed partial class MaskingPolicy
             }
             return best;
         }
+        return Decide(_rules, path, service, out ruleId);
+    }
 
+    /// <summary>The same by these rules alone.</summary>
+    private static Decision Decide(Rule[] rules, ReadOnlySpan<char> path, string? service, out string? ruleId)
+    {
+        Decision best = Decision.None;
+        ruleId = null;
         for (ReadOnlySpan<char> at = path; ; )
         {
             bool above  = at.Length < path.Length;
             int lastDot = at.LastIndexOf('.');
             ReadOnlySpan<char> leaf = lastDot < 0 ? default : at[(lastDot + 1)..];
-            foreach (var rule in _rules)
+            foreach (var rule in rules)
             {
                 Decision does = !above ? rule.Decision : rule.Decision switch
                 {
@@ -678,7 +686,7 @@ public sealed partial class MaskingPolicy
         try
         {
             ulong bits = TokenBits(utf8[..Encoding.UTF8.GetBytes(text, utf8)]);
-            if (remember) _vault.Remember(bits, text, isNumber);
+            if (remember) _vault?.Remember(bits, text, isNumber);
             return MaskToken.Format(bits);
         }
         finally
@@ -732,18 +740,22 @@ public sealed partial class MaskingPolicy
     /// caller's to know, from the engine's own table; guessing it from an at sign here would
     /// send a property called <c>@anything</c> past every rule.
     /// </summary>
-    public string? MaskGroupKey(string path, string? value, MaskStats stats, IReadOnlyList<string>? services = null)
+    public string? MaskGroupKey(string path, string? value, MaskStats stats, IReadOnlyList<string>? services = null) =>
+        MaskGroupKey(path, value, stats, new RowRules(services ?? []));
+
+    /// <summary>The same by the rules for the events the group is of (<see cref="RulesFor"/>).</summary>
+    internal string? MaskGroupKey(string path, string? value, MaskStats stats, RowRules rules)
     {
         if (value is null) return null;
 
-        // A row of a table is not an event of one service, so the key is judged as a filter's
-        // field is: by what is done to it in any service the profile reads, under any path above it.
-        Verdict field = Judge(path, services);
+        // Judged as a filter's field is: by what is done to it in any of the services given, under any path above it. The
+        // tools give the one its events are of, where the rules tell the services of the profile apart.
+        Verdict field = Judge(path, rules);
         if (field.Unread)
         {
             // More readings than are tried: hidden, and not as any rule's or Strict mode's doing.
             stats.Add(MaskReason.Detector, MaskStats.TooDeep);
-            return TokenOfText(value, isNumber: false, remember: false);
+            return HiddenText;
         }
         string? rule = field.RuleId;
         MaskReason reason = rule is null ? MaskReason.Strict : MaskReason.Rule;
@@ -754,13 +766,12 @@ public sealed partial class MaskingPolicy
             case Decision.KeepLast4:
                 stats.Add(reason, path, rule);
                 // Its last four characters, where every event the row can be made of shows as
-                // much. Where one of them leaves the value to the detectors — a service the rule
-                // does not name, another reading of the path — and they find something in it, a
-                // search there shows less than that: `group by Pan`, under a keepLast4 for one
-                // service, gave the last four digits of the cards of all the others.
+                // much. Where one of them leaves the value to the detectors — another reading of
+                // the path, or a service the rule does not name where several were given — and they
+                // find something in it, a search there shows less than that.
                 return field.LooseSomewhere && DetectorsFindIn(value) ? TokenOfText(value, isNumber: false) : LastFour(value);
         }
-        return field.KeptEverywhere ? value : MaskText(MayHide(value) ? WithoutHidden(value, PlaceOf(path, services, stats.Search), stats) : value, stats);
+        return field.KeptEverywhere ? value : MaskText(MayHide(value) ? WithoutHidden(value, PlaceOf(path, rules, stats.Search), stats) : value, stats);
     }
 
     /// <summary>Whether the detectors would hide anything of the text. A text they cannot get through counts: it is not known to be clean.</summary>
@@ -1184,7 +1195,7 @@ public sealed partial class MaskingPolicy
     /// What a <c>keepLast4</c> on a value's own path sends of it, as JSON: of a list, each of its
     /// elements cut — the rules name those by the list's path, and so does a table, whose
     /// <c>group by Cards[0]</c> is judged by <c>Cards</c> and cut to its last four
-    /// (<see cref="MaskGroupKey"/>). While the list was hashed whole here, that table showed four
+    /// (<see cref="MaskGroupKey(string, string, MaskStats, IReadOnlyList{string})"/>). While the list was hashed whole here, that table showed four
     /// characters of every element a search showed none of (the sixth review).
     /// </summary>
     private void WriteCut(Utf8JsonWriter w, ref MessagePackReader r, string path, in Ctx c, string? ruleId, int depth)
@@ -1242,7 +1253,7 @@ public sealed partial class MaskingPolicy
     /// <summary>
     /// What a <c>keepLast4</c> leaves of a value as it is written: the mark and its last four
     /// characters, or the mark alone of a value too short for four characters to be a part of
-    /// it. The one cut there is: the answer's and a table's key's (<see cref="MaskGroupKey"/>).
+    /// it. The one cut there is: the answer's and a table's key's (<see cref="MaskGroupKey(string, string, MaskStats, IReadOnlyList{string})"/>).
     /// </summary>
     private static string LastFour(string value) =>
         value.Length < ShortestCut ? "****" : string.Concat("****", value.AsSpan(value.Length - 4));

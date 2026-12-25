@@ -34,6 +34,12 @@ public sealed class SelectColumn
     /// </summary>
     internal bool WithPlace { get; init; }
 
+    /// <summary>
+    /// Read a value as a <see cref="FromRow"/>, which says what row it was in. For a caller that judges a value by its row,
+    /// as a table of events and spans does not say which of the two a cell is of.
+    /// </summary>
+    internal bool WithRow { get; init; }
+
     /// <summary>Whether the two read the same value, whatever each is called.</summary>
     internal bool ReadsSameAs(SelectColumn other) =>
         Kind == other.Kind

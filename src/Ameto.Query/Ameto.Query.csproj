@@ -14,6 +14,8 @@
     <InternalsVisibleTo Include="Ameto.Perf" />
     <!-- The MCP guard rewrites a query from its judged tree, which only the parser made so far. -->
     <InternalsVisibleTo Include="Ameto.Mcp" />
+    <!-- Which queries the guard gives a rule for telling groups apart is asked of the guard itself. -->
+    <InternalsVisibleTo Include="Ameto.Integration.Tests" />
   </ItemGroup>
 
   <ItemGroup>

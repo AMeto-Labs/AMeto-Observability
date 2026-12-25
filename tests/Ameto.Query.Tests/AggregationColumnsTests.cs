@@ -208,6 +208,44 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     }
 
     /// <summary>
+    /// Keys a caller tells apart by the event they are of (<see cref="AggregationQuery.Apart"/>)
+    /// are told apart by every event: no row is counted off columns, where there is no event to
+    /// ask of, and a group names the service of the event it was made for. The same keys with
+    /// nothing asked are counted off columns as before.
+    /// </summary>
+    [Fact]
+    public async Task KeysToldApartByTheEventAreCountedFromEvents()
+    {
+        var plain = AggregationParser.Parse("select count(*) group by @l");
+        AggregationQuery Asking(Func<GroupKeySpec, string, LogEvent, string?>? apart) =>
+            new() { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = apart };
+
+        long made = SegmentReader.RowsMaterialised, offColumns = SegmentReader.RowsTakenOffColumns;
+        var untold = await _columns.ExecuteAsync(Asking(null), null, null);
+        Assert.Equal(0, SegmentReader.RowsMaterialised - made);
+        Assert.Equal(Cold, SegmentReader.RowsTakenOffColumns - offColumns);
+        Assert.All(untold.Rows, static r => Assert.Null(r.Service));
+
+        // Told apart by the service, which is the event's to say.
+        var telling = Asking(static (_, _, ev) => ev.ServiceName);
+        made = SegmentReader.RowsMaterialised; offColumns = SegmentReader.RowsTakenOffColumns;
+        var told = await _columns.ExecuteAsync(telling, null, null);
+        Assert.Equal(Cold, SegmentReader.RowsMaterialised - made);
+        Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+
+        // A level of two services is two groups, each with its service: the table of both keys.
+        var both = await _columns.ExecuteAsync(AggregationParser.Parse("select count(*) group by @l, @service"), null, null);
+        Assert.True(both.GroupsFound > untold.GroupsFound, $"{both.GroupsFound} groups by level and service, {untold.GroupsFound} by level");
+        Assert.Equal(both.GroupsFound, told.GroupsFound);
+        Assert.Equal(both.Rows.Select(static r => $"{r.Key[0]}|{r.Key[1]}|{r.Values[0]}").Order(StringComparer.Ordinal),
+                     told.Rows.Select(static r => $"{r.Key[0]}|{r.Service}|{r.Values[0]}").Order(StringComparer.Ordinal));
+
+        var fromEvents = await _events.ExecuteAsync(telling, null, null);
+        AssertSame(fromEvents, told);
+        Assert.Equal(fromEvents.Rows.Select(static r => r.Service), told.Rows.Select(static r => r.Service));
+    }
+
+    /// <summary>
     /// A row whose key or value the columns do not hand out as one value is built, and no other:
     /// a list, a nested map, a float of four bytes, the name twice.
     /// </summary>

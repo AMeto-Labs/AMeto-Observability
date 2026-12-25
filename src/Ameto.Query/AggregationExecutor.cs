@@ -16,6 +16,9 @@ public sealed class AggregationRow
 
     /// <summary>Computed values in select order. Null where the group had nothing to compute from.</summary>
     public required double?[] Values { get; init; }
+
+    /// <summary>Under <see cref="AggregationQuery.Apart"/>, the service of the event the group was made for, which stands for all of it.</summary>
+    internal string? Service { get; init; }
 }
 
 /// <summary>The table an aggregation answers with, plus what it had to leave out.</summary>
@@ -162,7 +165,7 @@ public sealed class AggregationExecutor(
             // exists — which is the overwhelmingly common case — costs one dictionary probe and
             // no allocation at all.
             tally.Key.Build(ev);
-            tally.Group()?.Add(ev, aggs, query.Admits);
+            tally.Group(query.Apart is null ? null : ev.ServiceName)?.Add(ev, aggs, query.Admits);
         }
         }
         catch (OperationCanceledException) { /* reported as partial below, like every other stop */ }
@@ -173,7 +176,7 @@ public sealed class AggregationExecutor(
         bool hitGroupCap = tally.HitGroupCap;
 
         var rows = OrderAndLimit(
-            groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs) }),
+            groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }),
             query.Limit, query.TiesByKey);
 
         string? reason =
@@ -429,11 +432,16 @@ public sealed class AggregationExecutor(
         private char[] _buffer = new char[256];
         private int    _length, _count;
 
-        public GroupKeyBuilder(IReadOnlyList<GroupKeySpec> keys)
+        private readonly Func<GroupKeySpec, string, LogEvent, string?>? _apart;
+        private readonly string?[]? _shown;   // the parts of the event's key as texts, kept only to ask `_apart` of
+
+        public GroupKeyBuilder(IReadOnlyList<GroupKeySpec> keys, Func<GroupKeySpec, string, LogEvent, string?>? apart)
         {
             _keys    = keys;
+            _apart   = apart;
             _starts  = new int[keys.Count];
             _lengths = new int[keys.Count];
+            _shown   = apart is null ? null : new string?[keys.Count];
         }
 
         /// <summary>The composite key of the parts given since <see cref="Begin"/>.</summary>
@@ -445,8 +453,28 @@ public sealed class AggregationExecutor(
             Begin();
             for (int i = 0; i < _keys.Count; i++)
             {
-                if (Stringify(FilterEvaluator.ReadProperty(ev, _keys[i].Property)) is { } part) Part(part);
+                string? part = Stringify(FilterEvaluator.ReadProperty(ev, _keys[i].Property));
+                if (part is not null) Part(part);
                 else Absent();
+                if (_shown is not null) _shown[i] = part;
+            }
+            if (_apart is not null) AppendApart(ev, _apart);
+        }
+
+        /// <summary>
+        /// After the parts, for each of them the marker and what else tells it apart
+        /// (<see cref="AggregationQuery.Apart"/>). The parts a group is named by are not touched:
+        /// <see cref="TakeParts"/> gives the values alone.
+        /// </summary>
+        private void AppendApart(LogEvent ev, Func<GroupKeySpec, string, LogEvent, string?> apart)
+        {
+            for (int i = 0; i < _shown!.Length; i++)
+            {
+                string more = _shown[i] is { } part ? apart(_keys[i], part, ev) ?? "" : "";
+                Span<char> dest = Room(1 + more.Length);
+                dest[_length++] = PropertyPath.IndexMarker;
+                more.CopyTo(dest[_length..]);
+                _length += more.Length;
             }
         }
 
@@ -518,6 +546,12 @@ public sealed class AggregationExecutor(
 
         private readonly Dictionary<string, Accumulator>.AlternateLookup<ReadOnlySpan<char>> _byComposite;
 
+        /// <summary>
+        /// The keys are told apart by more than their values (<see cref="AggregationQuery.Apart"/>):
+        /// by the event a row is, which a row counted off columns never becomes.
+        /// </summary>
+        public readonly bool Apart;
+
         public long Scanned;
         public bool HitScanCap, HitGroupCap;
 
@@ -527,7 +561,8 @@ public sealed class AggregationExecutor(
             Aggregates   = query.Aggregates;
             Admits       = query.Admits;
             Budget       = budget;
-            Key          = new GroupKeyBuilder(Keys);
+            Apart        = query.Apart is not null;
+            Key          = new GroupKeyBuilder(Keys, query.Apart);
             _byComposite = Groups.GetAlternateLookup<ReadOnlySpan<char>>();
 
             // A query with no `group by` asks one question and must get one answer, even when the
@@ -550,15 +585,16 @@ public sealed class AggregationExecutor(
         }
 
         /// <summary>
-        /// The group of the key <see cref="Key"/> holds, made if it is new. Null past the cap on
-        /// distinct groups: the event was read, and is in no group.
+        /// The group of the key <see cref="Key"/> holds, made if it is new — for
+        /// <paramref name="service"/>, where the keys are told apart by the row. Null past the cap
+        /// on distinct groups: the event was read, and is in no group.
         /// </summary>
-        public Accumulator? Group()
+        public Accumulator? Group(string? service = null)
         {
             if (_byComposite.TryGetValue(Key.Composite, out var acc)) return acc;
             if (Groups.Count >= AggregationParser.MaxGroups) { HitGroupCap = true; return null; }
 
-            acc = new Accumulator(Key.TakeParts(), Aggregates.Count);
+            acc = new Accumulator(Key.TakeParts(), Aggregates.Count, service);
             Groups.Add(new string(Key.Composite), acc);
             return acc;
         }
@@ -622,11 +658,14 @@ public sealed class AggregationExecutor(
 
         /// <summary>
         /// Null when a key or a value is something no column holds: the timestamp or an id as
-        /// text, a position in a list, a path that can only be walked.
+        /// text, a position in a list, a path that can only be walked. Null, too, when the keys
+        /// are told apart by the event (<see cref="AggregationQuery.Apart"/>), which no row here is.
         /// Such an aggregation reads events, all of them.
         /// </summary>
         public static ColumnRows? TryCreate(Tally tally)
         {
+            if (tally.Apart) return null;
+
             var names   = new List<string>();
             var sources = new List<Source>();
 
@@ -1016,9 +1055,10 @@ public sealed class AggregationExecutor(
     }
 
     /// <summary>Per-group running state. One array per aggregate, no boxing of the running values.</summary>
-    private sealed class Accumulator(string?[] key, int columns)
+    private sealed class Accumulator(string?[] key, int columns, string? service = null)
     {
-        public string?[] Key { get; } = key;
+        public string?[] Key     { get; } = key;
+        public string?   Service { get; } = service;
 
         private readonly long[]   _counts = new long[columns];
         private readonly double[] _sums   = new double[columns];

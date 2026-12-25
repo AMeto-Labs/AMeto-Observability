@@ -13,10 +13,17 @@ namespace Ameto.Mcp.Masking;
 /// some of it is written by the outside world (a user agent, a request path); a pattern that
 /// could be made to backtrack for seconds would hand that world a way to stall the answer.
 /// A timeout is reported to the caller, which then hides the whole string.</para>
+///
+/// <para>The bound is a time by the clock, and a thread that a busy machine stops for as long passes it over any text.
+/// So one no longer than <see cref="ShortText"/>, which no pattern takes a fifth of the bound over, is read again: what is
+/// shown of it, and which rows of a table it makes one group with, does not hang on the load of the machine.</para>
 /// </summary>
 internal static partial class SensitiveValueDetectors
 {
     private const int TimeoutMs = 150;
+
+    /// <summary>Characters of a text that is read again when a pattern ran out of time over it, and how often at the most.</summary>
+    internal const int ShortText = 65_536, Attempts = 3;
 
     /// <summary>One value found in a text: where it is, and which detector claimed it.</summary>
     internal readonly record struct Hit(int Start, int Length, MaskDetectors Kind);
@@ -58,6 +65,29 @@ internal static partial class SensitiveValueDetectors
     public static void Find(string text, MaskDetectors enabled, List<Hit> hits)
     {
         if (enabled == MaskDetectors.None || text.Length < 6) return;
+        Find(text, enabled, hits, FindOnce);
+    }
+
+    /// <summary>The same by a given search, which a test may have run out of time.</summary>
+    internal static void Find(string text, MaskDetectors enabled, List<Hit> hits, Action<string, MaskDetectors, List<Hit>> once)
+    {
+        int before = hits.Count;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                once(text, enabled, hits);
+                return;
+            }
+            catch (RegexMatchTimeoutException) when (attempt < Attempts && text.Length <= ShortText)
+            {
+                hits.RemoveRange(before, hits.Count - before);
+            }
+        }
+    }
+
+    private static void FindOnce(string text, MaskDetectors enabled, List<Hit> hits)
+    {
 
         ReadOnlySpan<char> span = text;
         bool hasDigit = span.ContainsAny(Digits);

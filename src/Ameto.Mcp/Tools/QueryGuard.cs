@@ -14,6 +14,10 @@ namespace Ameto.Mcp.Tools;
 /// and what runs is made of what was judged. A hidden field may be selected, grouped by and counted, for its values leave
 /// as tokens. It may not be summed or ranged, and nothing may be put in order by it: an order says of two hidden values
 /// which is the greater.</para>
+///
+/// <para><b>A cell shows a value as a search shows it</b>, by the rules for the service of the event it is of, and a group is
+/// of events that show its key alike (<see cref="KeyForms"/>). Where the rules are the same for all the services the profile
+/// reads, no value needs its event.</para>
 /// </summary>
 internal static class QueryGuard
 {
@@ -62,6 +66,7 @@ internal static class QueryGuard
     {
         private readonly IReadOnlyList<string> _services = profile.Services;
         private readonly DocumentSearch _search = new();   // of all the columns together
+        private readonly bool _apart = policy.KindsOf(profile.Services).Length > 1;   // whether the rules tell the services apart
         private int _words;    // plain words in all the conditions together
 
         public Prepared Statement(QueryStatement query, int maxRows)
@@ -76,7 +81,7 @@ internal static class QueryGuard
             var measured = FilterGuard.Measured(query.Aggregation!, filter, policy, profile, leftOut);
             if (measured.Query is not { } aggregation) throw new RefusedException(measured.Error!, measured.Kind);
             return new Prepared(QueryStatement.Of(aggregation, query.AggregationColumns), [.. query.AggregationColumns.Select(c =>
-                c.IsKey ? KeyOf(new SelectColumn { Kind = SelectColumnKind.Property, Property = aggregation.Keys[c.Index].Property, Alias = "" })
+                c.IsKey ? KeyOf(new SelectColumn { Kind = SelectColumnKind.Property, Property = aggregation.Keys[c.Index].Property, Alias = "", WithRow = aggregation.Apart is not null })
                 : aggregation.Aggregates[c.Index] is { Kind: not AggregateKind.Count, Property: { } property } ? NumberOf(FilterGuard.RulePath(property))
                 : Counted)]);
         }
@@ -125,9 +130,15 @@ internal static class QueryGuard
 
             // A row that takes a value from one event shows that event, as a row of a search does.
             bool picks = values.Exists(static v => v.Kind >= GroupValueKind.First);
+            var  forms = groups.Keys.All(static key => IsBuiltIn(key, out _)) ? null : KeyForms.For(policy, _services);
+            var  keys  = forms is null ? groups.Keys : [.. groups.Keys.Select(key => IsBuiltIn(key, out _) ? key : OfItsEvent(key))];
+            var  shown = new Dictionary<SelectColumn, KeyForms.Key>(ReferenceEqualityComparer.Instance);
+            if (forms is not null)
+                foreach (var key in keys.Where(static key => key.WithRow)) shown.TryAdd(key, forms.Of(PathOf(key), DocumentOf(key)));
             return new Prepared(QueryStatement.Of(new GroupQuery
             {
-                Keys       = groups.Keys,
+                Keys       = keys,
+                Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ev.ServiceName, text) : null,
                 Values     = values,
                 Columns    = groups.Columns,
                 FilterText = filter,
@@ -135,7 +146,7 @@ internal static class QueryGuard
                 TiesByKey  = groups.Keys.All(static key => IsBuiltIn(key, out _)),   // see FilterGuard.Measured
                 Admits     = (column, value) => kept.Contains(column) || Admits(column, value, first.Contains(column) ? leftOut : null),
                 Limit      = Math.Clamp(groups.Limit, 1, picks ? Math.Min(MaxGroups, maxRows) : MaxGroups),
-            }), [.. groups.Columns.Select(c => c.IsKey ? KeyOf(groups.Keys[c.Index]) : ValueOf(values[c.Index]))]);
+            }), [.. groups.Columns.Select(c => c.IsKey ? KeyOf(keys[c.Index]) : ValueOf(values[c.Index]))]);
         }
 
         // ── What may be asked ─────────────────────────────────────────────────
@@ -155,6 +166,8 @@ internal static class QueryGuard
                 }
             }
             else if (field is not null) field = AsRead(field);
+            // The least text is one of an event as the first is; a number is judged as one, whatever events it is made of.
+            if (field is not null && value.Kind is GroupValueKind.Min or GroupValueKind.Max && !IsBuiltIn(field, out _)) field = OfItsEvent(field);
 
             return new GroupValue
             {
@@ -203,13 +216,24 @@ internal static class QueryGuard
             if (!Xml(column).IsOneText) throw Input(DocumentPath.NotOneText(column.Property, column.XPath, what));
         }
 
-        /// <summary>A column of values as they are read: of XML, with the place each was found at.</summary>
-        private static SelectColumn AsRead(SelectColumn column)
+        /// <summary>The path of the property that holds the document the column looks into, if it looks into one.</summary>
+        private static string? DocumentOf(SelectColumn column) =>
+            column.Kind == SelectColumnKind.Property ? null : FilterGuard.RulePath(column.Property);
+
+        /// <summary>A column of values as they are read: with the event each is of, and of XML with the place it was found at.</summary>
+        private SelectColumn AsRead(SelectColumn column)
         {
-            if (column.Kind != SelectColumnKind.Xml) return column;
+            if (IsBuiltIn(column, out _)) return column;
+            if (column.Kind != SelectColumnKind.Xml) return OfItsEvent(column);
             Xml(column);
-            return new SelectColumn { Kind = column.Kind, Property = column.Property, XPath = column.XPath, Alias = column.Alias, WithPlace = true };
+            return OfItsEvent(column, withPlace: true);
         }
+
+        private SelectColumn OfItsEvent(SelectColumn column, bool withPlace = false) => new()
+        {
+            Kind = column.Kind, Property = column.Property, JsonPath = column.JsonPath, XPath = column.XPath, Alias = column.Alias,
+            WithPlace = withPlace, WithRow = _apart,
+        };
 
         /// <summary>
         /// Whether a sum, an average, a least or a greatest value may take a stored one. The numbers are the policy's to judge
@@ -247,20 +271,54 @@ internal static class QueryGuard
         private Shown NumberOf(string path) => (value, stats) =>
             value is null ? null : policy.MaskNumber(path, Convert.ToDouble(value, CultureInfo.InvariantCulture), stats, _services);
 
+        /// <summary>A value, and the service of its event. Where that matters, one that came without it could only be judged by some other's rules.</summary>
+        private (object Value, string? Service) Taken(object value) =>
+            value is FromRow row ? (row.Value, row.Service)
+            : !_apart            ? (value, null)
+            : throw new InvalidOperationException("A value of a table came without its event.");
+
         private Shown KeyOf(SelectColumn key)
         {
-            if (IsBuiltIn(key, out var field)) return (value, stats) => Builtin(field, value, stats);
-            string path = PathOf(key);
-            return (value, stats) => policy.MaskGroupKey(path, value as string, stats, _services);
+            if (IsBuiltIn(key, out var field)) return (value, stats) => Builtin(field, value is FromRow row ? row.Value : value, stats);
+            string path   = PathOf(key);
+            var    byKind = ByKind(kind => policy.RulesFor(kind, DocumentOf(key), _services));
+            return (value, stats) =>
+            {
+                if (value is null) return null;
+                var (text, service) = Taken(value);
+                return policy.MaskGroupKey(path, text as string, stats, byKind(service));
+            };
         }
 
         private Shown FieldOf(SelectColumn column)
         {
             if (IsBuiltIn(column, out var field)) return (value, stats) => Builtin(field, value, stats);
-            var place = policy.PlaceOf(column.WithPlace ? FilterGuard.RulePath(column.Property) : PathOf(column), _services, _search);
-            return column.WithPlace
-                ? (value, stats) => Found(place, value, stats)
-                : (value, stats) => policy.MaskValue(place, value, stats);
+            var placeOf = PlacesOf(column);
+            return (value, stats) =>
+            {
+                if (value is null) return null;
+                var (taken, service) = Taken(value);
+                return column.WithPlace ? Found(placeOf(service), taken, stats) : policy.MaskValue(placeOf(service), taken, stats);
+            };
+        }
+
+        /// <summary>For the service of each event a column is read from, the place the rules for it judge.</summary>
+        private Func<string?, MaskingPolicy.Place> PlacesOf(SelectColumn column)
+        {
+            string path = column.WithPlace ? FilterGuard.RulePath(column.Property) : PathOf(column);
+            return ByKind(kind => policy.PlaceOf(path, policy.RulesFor(kind, DocumentOf(column), _services), _search));
+        }
+
+        /// <summary>What is made for a service, once for all of them the rules treat alike.</summary>
+        private Func<string?, T> ByKind<T>(Func<string, T> make)
+        {
+            var made = new Dictionary<string, T>();
+            return service =>
+            {
+                string kind = _apart ? policy.KindOf(service) : "";
+                if (!made.TryGetValue(kind, out var one)) made.Add(kind, one = make(kind));
+                return one;
+            };
         }
 
         private Shown ValueOf(GroupValue value)
@@ -271,8 +329,17 @@ internal static class QueryGuard
             {
                 if (!field.WithPlace && !IsBuiltIn(field, out _))
                 {
-                    var place = policy.PlaceOf(PathOf(field), _services, _search);
-                    return (list, stats) => list is object?[] items ? policy.MaskList(place, items, stats) : null;
+                    var placeOf = PlacesOf(field);
+                    return (list, stats) => list is not object?[] items ? null : MaskingPolicy.Json(json =>
+                    {
+                        json.WriteStartArray();
+                        foreach (object? item in items)
+                        {
+                            var (taken, service) = Taken(item!);
+                            policy.WriteElement(json, placeOf(service), taken, stats);
+                        }
+                        json.WriteEndArray();
+                    });
                 }
                 return (list, stats) => list is not object?[] items ? null : MaskingPolicy.Json(json =>
                 {
@@ -287,9 +354,8 @@ internal static class QueryGuard
         }
 
         /// <summary>What an XPath found, judged by the place it was found at.</summary>
-        private string? Found(MaskingPolicy.Place property, object? value, MaskStats stats)
+        private string? Found(MaskingPolicy.Place property, object value, MaskStats stats)
         {
-            if (value is null) return null;
             if (value is not FoundInXml { Path.Length: > 0 } found)
                 throw new InvalidOperationException("A value of a document came without its place.");
             var place = property;

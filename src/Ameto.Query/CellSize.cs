@@ -19,6 +19,7 @@ internal static class CellSize
                 foreach (string name in found.Path) bytes += 24 + 2L * name.Length;
                 return bytes;
             }
+            case FromRow row: return 40 + Of(row.Value);
             case JsonElement element:
             {
                 // A copy of an element keeps 12 bytes for each of its tokens beside the text, which for
