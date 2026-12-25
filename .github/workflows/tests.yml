@@ -12,6 +12,17 @@ on:
     branches: [main]
   pull_request:
 
+# THE TOKEN OF THESE JOBS READS, AND NOTHING ELSE.
+#
+# The jobs run a pull request's own code: its tests and its build scripts. This repository gives a
+# workflow's token write access unless the workflow says otherwise, and nothing here writes with
+# it: the checkout reads the contents, and the question "has this job passed on these files"
+# (above the jobs) lists the repository's artifacts. Uploading an artifact and the setup actions'
+# caches do not go through this token.
+permissions:
+  contents: read
+  actions: read
+
 # ONE RUN PER PR REF; THE SUPERSEDED ONE IS CANCELLED.
 #
 # WHAT THIS BUYS, stated correctly on the second attempt. The first version of this comment blamed
