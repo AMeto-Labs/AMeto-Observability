@@ -2,7 +2,7 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
-import { NEVER, Observable, of } from 'rxjs';
+import { NEVER, Observable, map, of } from 'rxjs';
 import { TracesComponent } from './traces';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -67,7 +67,7 @@ describe('a trace without its root span', () => {
       getServiceNames:  () => of([]) as any,
       getSearchHistory: () => NEVER as any,
       recordSearch:     () => NEVER as any,
-      getTrace:         () => spans,
+      getTrace:         () => spans.pipe(map(read => ({ spans: read, gap: null }))),
       getTraceLogs:     () => NEVER as any,
       getServiceGraph:  () => NEVER as any,
       getFlamegraph:    () => NEVER as any,

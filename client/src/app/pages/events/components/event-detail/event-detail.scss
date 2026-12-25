@@ -601,6 +601,30 @@
   flex-direction: column;
 }
 .tr-empty { padding: 16px; color: var(--txt-muted); font-size: var(--fs-sm); }
+// The trace was not read whole: over its spans, or in place of them, as on the Traces page's card.
+.tr-gap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-ui);
+  color: var(--text-secondary);
+
+  > lucide-icon { color: var(--accent); flex-shrink: 0; }
+  app-read-again { margin-left: auto; }
+
+  &.none {
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 0;
+    padding: 16px;
+    font-size: var(--fs-sm);
+    color: var(--txt-muted);
+    text-align: center;
+    app-read-again { margin-left: 0; }
+  }
+}
 .tr-block {
   padding: 10px 14px 12px;
   & + & { border-top: 1px solid var(--border-sub); }

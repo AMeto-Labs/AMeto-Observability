@@ -10,7 +10,10 @@ import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
-import { CompareTracesDto, LatencyServiceDto, SpanDto, SpanQueryParams, TraceQueryRequest, TraceRowDto, TraceStatsDto } from '../models/span.model';
+import {
+  CompareTracesDto, ComparedTraces, LatencyServiceDto, SpanDto, SpanQueryParams, TRACE_GAP_HEADER, TraceQueryRequest, TraceRead,
+  TraceRowDto, TraceStatsDto, traceGapOf,
+} from '../models/span.model';
 import {
   MetricSeriesDto, MetricCatalogDto, MetricQueryRequest, HeatmapDto, ExemplarDto, MetricExprRequest, MetricStatsDto,
 } from '../models/metric.model';
@@ -584,8 +587,9 @@ export class ApiService {
     });
   }
 
-  getTrace(traceId: string): Observable<SpanDto[]> {
-    return this.http.get<SpanDto[]>(`/api/traces/${encodeURIComponent(traceId)}`);
+  getTrace(traceId: string): Observable<TraceRead> {
+    return this.http.get<SpanDto[]>(`/api/traces/${encodeURIComponent(traceId)}`, { observe: 'response' }).pipe(
+      map(r => ({ spans: r.body ?? [], gap: traceGapOf(r.headers.get(TRACE_GAP_HEADER)) })));
   }
 
   queryTraces(req: TraceQueryRequest): Observable<TraceRowDto[]> {
@@ -613,9 +617,15 @@ export class ApiService {
     return this.http.get<any>(`/api/traces/${encodeURIComponent(traceId)}/flamegraph`);
   }
 
-  compareTraces(a: string, b: string): Observable<CompareTracesDto> {
+  compareTraces(a: string, b: string): Observable<ComparedTraces> {
     return this.http.get<CompareTracesDto>(
-      `/api/traces/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+      `/api/traces/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`, { observe: 'response' }).pipe(
+      map(r => {
+        // "a=retry, b=unreadable": only those of the two that were not read whole.
+        const said = r.headers.get(TRACE_GAP_HEADER) ?? '';
+        const gap  = (which: 'a' | 'b') => traceGapOf(said.match(new RegExp(`\\b${which}=(\\w+)`))?.[1]);
+        return { traceA: r.body?.traceA ?? [], traceB: r.body?.traceB ?? [], gapA: gap('a'), gapB: gap('b') };
+      }));
   }
 
   getLatency(from?: string, to?: string, service?: string): Observable<LatencyServiceDto[]> {
