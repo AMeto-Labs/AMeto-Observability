@@ -259,7 +259,7 @@ public sealed class SelectExecutor(
         private static bool IsShown(string text, object?[] cells, Dictionary<string, object?>? properties)
         {
             foreach (object? cell in cells)
-                if (ReferenceEquals(cell, text)) return true;
+                if (ReferenceEquals(cell is FromRow row ? row.Value : cell, text)) return true;
             if (properties is not null)
                 foreach (object? value in properties.Values)
                     if (ReferenceEquals(value, text)) return true;

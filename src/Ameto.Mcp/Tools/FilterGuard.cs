@@ -308,6 +308,13 @@ internal static class FilterGuard
             if (properties.Add(property)) firstOfProperty.Add(aggregate);
         }
 
+        // The keys the rules judge, and how each is shown.
+        var ruled = asWritten.Keys.Where(static key => !BuiltinFields.TryResolve(key.Property, out _)).ToList();
+        var forms = ruled.Count == 0 ? null : KeyForms.For(policy, profile.Services);
+        var shown = new Dictionary<GroupKeySpec, KeyForms.Key>(ReferenceEqualityComparer.Instance);
+        if (forms is not null)
+            foreach (var key in ruled) shown.TryAdd(key, forms.Of(RulePath(key.Property)));
+
         var counted = leftOut ?? new MaskStats();
         return new PreparedQuery(new AggregationQuery
         {
@@ -317,7 +324,8 @@ internal static class FilterGuard
             Limit      = Math.Clamp(asWritten.Limit, 1, 200),
             // The keys of rows with the same first number would come in their own order, and the order of two tokens is
             // the order of the values behind them. A field no rule names may hold a document with such values in it.
-            TiesByKey  = asWritten.Keys.All(static k => BuiltinFields.TryResolve(k.Property, out _)),
+            TiesByKey  = ruled.Count == 0,
+            Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ev.ServiceName, text) : null,
             // Which stored values a sum, a minimum, a maximum or an average is made of: the
             // measurements. Not a text that reads as a number — an identifier, more often than
             // not — and not a number a search would hide. Masking the RESULT covers one value;

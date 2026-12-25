@@ -717,10 +717,14 @@ A rule names a property and what happens to its value.
   What counts as a position is asked of the query engine itself, so the rules and the engine
   cannot read one spelling two ways.
 - A rule may be limited to some services. An event of another service is then answered as if the
-  rule were not there. A filter or a table is not about one service but about every service its
-  profile reads, so there a field counts as hidden when a rule hides it in *any* of them — and a
-  `keep` counts only when it holds for all of them. A rule for a service the profile does not
-  read is nothing to that profile: not in what it is shown, and not in what it may ask.
+  rule were not there, and so is a value of it in a table, or a table's key. What is *asked* — a
+  filter, an order, a sum — is not about one service but about every service its profile reads, so
+  there a field counts as hidden when a rule hides it in *any* of them — and a `keep` counts only
+  when it holds for all of them. A rule for a service the profile does not read is nothing to that
+  profile: not in what it is shown, and not in what it may ask. A `keep`
+  on a place *inside* a document shows what a query takes out of there (`fromJson(Body).order`) only
+  when it holds for all of those services too: the text of the document, which is what a search
+  shows, goes past the detectors all the same.
 - When several rules match, the most protective wins: remove, then hash, then keepLast4, then keep.
 
 **A document inside a value is looked into.** A property that holds JSON or XML as text — a request's
@@ -993,10 +997,11 @@ asked only about the spans the profile sees.
   pass for a whole one. `count` counts every value, whatever it is. A field a `keep` rule names
   for every service the profile reads is taken whole, as it is shown whole; one that is only
   under a `keep` is not.
-- **A table's key shows what a search shows of the value, and no more.** Under `keepLast4` it is
-  the last four characters — unless the rule holds for only some of the services the profile
-  reads and a detector finds something in the value: the other services hide it whole, and so
-  does the table.
+- **A table's key shows what a search shows of the value, and no more**: by the rules for the
+  service of its events. Under `keepLast4` it is the last four characters. A group is of events that
+  show the key alike, so under a rule for some of the services one value may be two rows: that of the
+  services the rule is about, and that of the others. Two rows may have keys that look the same: a
+  hidden key is a row for each set of services with the same rules about it.
 - **The number an aggregate comes to goes past the detectors** as well, as a number does in a
   search, and a whole number too long for the arithmetic to hold exactly is not shown at all: its
   leading digits would be right, and most of an identifier.
@@ -1127,6 +1132,12 @@ profiles there are, both towards hiding more: the rules look into JSON and XML a
 the property that holds the bodies, `Body`, sends them whole —; and the rows of `logs_aggregate` grouped by a
 property no longer come in the order of its values where their counts are equal: the order of two tokens
 told the order of the values behind them.
+
+**Upgrading to the build where a table goes by the service of its events** changes the tables of
+profiles that read several services and have a rule limited to some of them. A value such a rule is
+about was hidden there in the rows of every service; it is now hidden in those of the services the
+rule names and shown in the others', as a search shows it. For a value that is to be hidden
+everywhere, leave the rule's services empty.
 
 **Upgrading to the build with trace tools** changes nothing a profile can do by itself. A profile
 keeps its list of tools — the log tools — and is offered a trace tool only when an admin switches

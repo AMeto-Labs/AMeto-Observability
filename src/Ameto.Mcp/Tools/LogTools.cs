@@ -480,8 +480,10 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         foreach (var row in result.Rows)
         {
             var cells = new string?[header.Count];
+            // The events of a group are all of services the rules treat alike, and its key is shown as they show it.
+            IReadOnlyList<string> services = query.Apart is null ? call.Profile.Services : [policy.KindOf(row.Service)];
             for (int k = 0; k < row.Key.Length; k++)
-                cells[k] = GroupKey(query.Keys[k].Property, row.Key[k], policy, stats, call.Profile.Services) is { } key ? EventTable.Cell(key) : null;
+                cells[k] = GroupKey(query.Keys[k].Property, row.Key[k], policy, stats, services) is { } key ? EventTable.Cell(key) : null;
             for (int v = 0; v < row.Values.Length; v++)
                 cells[row.Key.Length + v] = Cell(query.Aggregates[v], row.Values[v], policy, stats, call.Profile.Services);
             rows.Add(cells);

@@ -78,6 +78,9 @@ public sealed class AggregationQuery
     /// </summary>
     public bool TiesByKey { get; init; } = true;
 
+    /// <summary>See <see cref="GroupQuery.Apart"/>: the same question, asked of a key of this table. Unset, a null check is all it costs.</summary>
+    internal Func<GroupKeySpec, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+
     /// <summary>True when there is no <c>group by</c> — a single row over the whole window.</summary>
     public bool IsScalar => Keys.Count == 0;
 }
