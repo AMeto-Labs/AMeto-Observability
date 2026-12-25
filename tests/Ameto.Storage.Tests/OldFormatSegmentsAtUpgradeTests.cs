@@ -577,7 +577,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
     [Fact]
     public async Task A_set_aside_file_is_kept_for_the_longest_term_a_service_has_at_its_level()
     {
-        var segs = await WriteSegmentsAsync(4);
+        var segs = await WriteSegmentsAsync(5);
         var now  = DateTimeOffset.UtcNow;
         (Ameto.Core.LogLevel Level, double DaysOld, bool Goes)[] cases =
         [
@@ -585,6 +585,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
             (Ameto.Core.LogLevel.Information, 366, true),
             (Ameto.Core.LogLevel.Debug,         2, false),   // a service's one day of Debug is not the file's: the level's three
             (Ameto.Core.LogLevel.Debug,         4, true),
+            (Ameto.Core.LogLevel.Verbose,      91, true),    // the lowest level is a level too: its own ninety days, not the year
         ];
         for (int i = 0; i < segs.Length; i++)
         {
@@ -610,7 +611,7 @@ public sealed class OldFormatSegmentsAtUpgradeTests : IDisposable
                         $"{cases[i].Level}, {cases[i].DaysOld} days old: {(cases[i].Goes ? "still on disk" : "removed before its time")}");
         Assert.True(File.Exists(headless));
         Assert.False(File.Exists(longAgo));
-        Assert.Equal(3, result.DeletedSegments);
+        Assert.Equal(4, result.DeletedSegments);
     }
 
     /// <summary>

@@ -1,5 +1,6 @@
 using System.Buffers;
 using MessagePack;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Ameto.Core;
@@ -109,11 +110,55 @@ public sealed class StorageLimitTests : IAsyncLifetime
     /// <summary>A size limit the log files pass by exactly <paramref name="bytes"/>.</summary>
     private StorageLimitSettings PassedBy(long bytes) => new(true, _engine.MeasureLogDisk().Total - bytes, 0);
 
-    private async Task<StorageLimitRun> RunAsync(StorageLimitSettings limit, DateTimeOffset? now = null)
+    /// <summary>
+    /// One pass — and, before it, the count of what it would remove (<see cref="StorageEngine.PlanStorageLimit(StorageLimitSettings)"/>),
+    /// which every pass of these tests is held to: the count takes nothing, writes nothing down,
+    /// and names what the pass then removes and what it then says is left.
+    /// </summary>
+    /// <param name="counted">False where the pass meets what no count can know: a file that turns out not to be deletable.</param>
+    private async Task<StorageLimitRun> RunAsync(StorageLimitSettings limit, DateTimeOffset? now = null, bool counted = true)
     {
-        var run = await _engine.EnforceStorageLimitAsync(limit, now ?? _now, CancellationToken.None);
-        return Assert.IsType<StorageLimitRun>(run);
+        var  at     = now ?? _now;
+        var  files  = _engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal).ToList();
+        long owed   = _engine.StorageLimitUnfreedBytes;
+        var  plan   = _engine.PlanStorageLimit(limit, at);
+        Assert.Equal(files, _engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.All(files, static path => Assert.True(File.Exists(path), path));
+        Assert.Equal(owed, _engine.StorageLimitUnfreedBytes);
+        Assert.Equal(Steady(plan), Steady(_engine.PlanStorageLimit(limit, at)));   // asked twice, the same answer
+
+        var run = Assert.IsType<StorageLimitRun>(await _engine.EnforceStorageLimitAsync(limit, at, CancellationToken.None));
+        if (counted) AssertCounted(limit, plan, run);
+        return run;
     }
+
+    private void AssertCounted(StorageLimitSettings limit, StorageLimitPlan plan, StorageLimitRun run)
+    {
+        Assert.Equal(run.RemovedFiles, plan.Files);
+        Assert.Equal(run.RemovedBytes, plan.Bytes);
+        // A file whose header names no level is in no level's cut: the count names its events all the same.
+        Assert.True(plan.NewestTicks >= run.CutTicks.Max(), $"events up to {plan.NewestTicks}, cut at {run.CutTicks.Max()}");
+        Assert.Equal(plan.Files == 0, plan.NewestTicks == 0);
+
+        // The count says what is left over when every file that may go has gone, in the pass's
+        // words. What the disk owes from earlier passes, with the limit kept by it, is not the
+        // count's to say: it is said already.
+        bool leftOver = run.Unkept is { } said &&
+            (said.LeftLogBytes > limit.MaxLogBytes ||
+             (run.FreeBytes >= 0 && run.FreeBytes + said.UnfreedBytes + run.RemovedBytes < limit.MinFreeBytes));
+        Assert.Equal(Steady(leftOver ? run.Unkept : null), Steady(plan.Unkept));
+    }
+
+    /// <summary>
+    /// The machine's own disk is written to while a test runs: what it has free is the same at two
+    /// looks only where a disk of the test's stands in. Elsewhere it is left out of a comparison.
+    /// </summary>
+    private StorageLimitUnkept? Steady(StorageLimitUnkept? unkept) =>
+        unkept is not null && OnTheMachinesDisk ? unkept with { FreeBytes = 0 } : unkept;
+
+    private StorageLimitPlan Steady(StorageLimitPlan plan) => plan with { Unkept = Steady(plan.Unkept) };
+
+    private bool OnTheMachinesDisk => _engine._volumeAvailableBytes.Method == ((Func<string, long>)StorageEngine.VolumeAvailableBytes).Method;
 
     // ── What goes, and in which order ────────────────────────────────────────
 
@@ -783,7 +828,9 @@ public sealed class StorageLimitTests : IAsyncLifetime
         await _engine.CatalogLoaded;
         _engine._deleteOldFormatFile = _ => throw new UnauthorizedAccessException("not ours to delete");
 
-        var run = await RunAsync(PassedBy(1));
+        // The count names the file: that it cannot be deleted is found out by deleting it.
+        Assert.Equal(new StorageLimitPlan(1, oldest.CompressedBytes, oldest.MaxTimestampTicks, null), _engine.PlanStorageLimit(PassedBy(1), _now));
+        var run = await RunAsync(PassedBy(1), counted: false);
 
         Assert.True(File.Exists(aside));
         Assert.False(Listed(newer));          // the next oldest went in its place
@@ -802,6 +849,8 @@ public sealed class StorageLimitTests : IAsyncLifetime
         File.SetLastWriteTimeUtc(old, (_now - TimeSpan.FromDays(3)).UtcDateTime);
         File.SetLastWriteTimeUtc(young, (_now - TimeSpan.FromHours(3)).UtcDateTime);
 
+        var plan = _engine.PlanStorageLimit(new StorageLimitSettings(true, 1, 0), _now);
+        Assert.Equal((1, 900L, File.GetLastWriteTimeUtc(old).Ticks), (plan.Files, plan.Bytes, plan.NewestTicks));
         var run = await RunAsync(new StorageLimitSettings(true, 1, 0));
 
         Assert.False(File.Exists(old));
@@ -935,5 +984,259 @@ public sealed class StorageLimitTests : IAsyncLifetime
 
         Assert.False(_engine.StorageLimitIsPassed(new StorageLimitSettings(true, total, 0)));
         Assert.True(_engine.StorageLimitIsPassed(new StorageLimitSettings(true, total - 1, 0)));
+    }
+
+    // ── The count before a limit is saved ────────────────────────────────────
+    //
+    // Every pass above is held to the count made before it (RunAsync). Here: what the count is
+    // of, in numbers, where a pass alone would not tell.
+
+    [Fact]
+    public async Task The_count_is_of_the_oldest_files_a_pass_would_take_and_names_the_newest_event_among_them()
+    {
+        var first  = await FileAsync(LogLevel.Warning, TimeSpan.FromDays(9));
+        var second = await FileAsync(LogLevel.Information, TimeSpan.FromDays(8));
+        var third  = await FileAsync(LogLevel.Information, TimeSpan.FromDays(7));
+
+        Assert.Equal(
+            new StorageLimitPlan(1, first.CompressedBytes, first.MaxTimestampTicks, null),
+            _engine.PlanStorageLimit(PassedBy(first.CompressedBytes), _now));
+        Assert.Equal(
+            new StorageLimitPlan(2, first.CompressedBytes + second.CompressedBytes, second.MaxTimestampTicks, null),
+            _engine.PlanStorageLimit(PassedBy(first.CompressedBytes + 1), _now));
+
+        // Counted, and all of them there still: nothing goes until a pass.
+        Assert.True(Listed(first) && Listed(second) && Listed(third));
+        Assert.All(new[] { first, second, third }, static seg => Assert.True(File.Exists(seg.FilePath)));
+    }
+
+    [Fact]
+    public async Task A_limit_that_is_off_or_that_holds_counts_nothing()
+    {
+        await FileAsync(LogLevel.Information, TimeSpan.FromDays(9));
+
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(new StorageLimitSettings(false, 1, 0), _now));
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(PassedBy(0), _now));
+        Assert.Equal(1, _engine.PlanStorageLimit(PassedBy(1), _now).Files);
+    }
+
+    [Fact]
+    public async Task What_has_passed_its_term_is_not_in_the_count_and_is_space_the_limit_need_not_make()
+    {
+        // The Error file is the older one, and its term keeps it; the Debug file's 3 days are over.
+        var oldError     = await FileAsync(LogLevel.Error, TimeSpan.FromDays(10));
+        var expiredDebug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+
+        // Passed by no more than the term frees: nothing goes for the limit.
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(PassedBy(1), _now));
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(PassedBy(expiredDebug.CompressedBytes), _now));
+
+        // By a byte more: the Error file goes for the limit, and it alone is counted.
+        var limit = PassedBy(expiredDebug.CompressedBytes + 1);
+        Assert.Equal(new StorageLimitPlan(1, oldError.CompressedBytes, oldError.MaxTimestampTicks, null), _engine.PlanStorageLimit(limit, _now));
+
+        var run = await RunAsync(limit);
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.False(Listed(oldError) || Listed(expiredDebug));
+    }
+
+    [Fact]
+    public async Task What_a_term_frees_is_free_space_in_the_count_and_writes_off_what_the_disk_owes()
+    {
+        var oldError     = await FileAsync(LogLevel.Error, TimeSpan.FromDays(10));
+        var expiredDebug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+        long term = expiredDebug.CompressedBytes;
+        OnADiskOf(oldError.CompressedBytes + term + 10_000);   // 10 000 bytes free, and it gives back what is removed
+
+        // The term's file is the reserve's whole shortfall: nothing is left for the limit to take.
+        var covered = new StorageLimitSettings(true, long.MaxValue / 2, 10_000 + term);
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(covered, _now));
+        var aByteMore = covered with { MinFreeBytes = covered.MinFreeBytes + 1 };
+        Assert.Equal(new StorageLimitPlan(1, oldError.CompressedBytes, oldError.MaxTimestampTicks, null), _engine.PlanStorageLimit(aByteMore, _now));
+
+        // The disk owes 100 bytes from an earlier pass, counted as free over the 10 000. Risen by
+        // the term's file — more than it owes — it owes nothing, so the same byte is short still.
+        _engine.RestoreStorageLimitUnfreed(100, 10_000);
+        Assert.True(term > 100);
+        Assert.Equal(1, _engine.PlanStorageLimit(aByteMore, _now).Files);
+        Assert.Equal(100, _engine.StorageLimitUnfreedBytes);   // the count wrote nothing off
+
+        var run = await RunAsync(aByteMore);
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.False(Listed(oldError) || Listed(expiredDebug));
+    }
+
+    [Fact]
+    public async Task A_limit_that_holds_by_what_the_disk_owes_counts_nothing_though_a_term_would_write_it_off()
+    {
+        var oldError     = await FileAsync(LogLevel.Error, TimeSpan.FromDays(10));
+        var expiredDebug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+        long term = expiredDebug.CompressedBytes;
+        OnADiskOf(oldError.CompressedBytes + term + 10_000);   // 10 000 bytes free
+        // The disk owes more than the term's file would give back, and less than twice as much:
+        // were that file removed, the disk would be seen to rise by most of what it owes, and owe nothing.
+        long owes = term + term / 2;
+        _engine.RestoreStorageLimitUnfreed(owes, 10_000);
+
+        // The reserve holds by what the disk owes, to the byte. A pass leaves the terms alone
+        // then, and so does the count: with the term's file gone the reserve would be short.
+        var limit = new StorageLimitSettings(true, long.MaxValue / 2, 10_000 + owes);
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(limit, _now));
+
+        var run = await RunAsync(limit);
+        Assert.Equal(0, run.RemovedFiles);
+        Assert.True(Listed(oldError) && Listed(expiredDebug));
+    }
+
+    [Fact]
+    public async Task What_the_disk_owes_is_written_off_in_the_count_as_a_pass_would_and_is_owed_still()
+    {
+        var old = await FileAsync(LogLevel.Information, TimeSpan.FromDays(9));
+        // The disk owed 1 000 bytes over 1 000 000 free, and has risen by 600 since: more than
+        // half of what it owes, so a pass takes it to owe nothing.
+        OnADiskThatSays(static () => 1_000_600);
+        _engine.RestoreStorageLimitUnfreed(1000, 1_000_000);
+
+        // A byte more than the disk has: short by that byte, with nothing owed to count over it.
+        var limit = new StorageLimitSettings(true, long.MaxValue / 2, 1_000_601);
+        Assert.Equal(new StorageLimitPlan(1, old.CompressedBytes, old.MaxTimestampTicks, null), _engine.PlanStorageLimit(limit, _now));
+        Assert.Equal(1000, _engine.StorageLimitUnfreedBytes);   // the count's own arithmetic: nothing is written down
+
+        var run = await RunAsync(limit);
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.Equal(old.CompressedBytes, run.UnfreedBytes);    // the pass wrote the 1 000 off, and is owed what it removed
+    }
+
+    [Fact]
+    public async Task What_is_left_over_is_counted_after_the_terms_have_taken_theirs()
+    {
+        var oldError     = await FileAsync(LogLevel.Error, TimeSpan.FromDays(10));
+        var expiredDebug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+        var fresh        = await FileAsync(LogLevel.Information, TimeSpan.FromHours(3));
+        OnADiskOf(oldError.CompressedBytes + expiredDebug.CompressedBytes + fresh.CompressedBytes + 10_000);
+        long total = _engine.MeasureLogDisk().Total;
+
+        // A size nothing fits under: the term takes the Debug file, the limit the Error file, and
+        // what is left is said with both gone — from the size and into the free space.
+        var limit = new StorageLimitSettings(true, 1, 0);
+        Assert.Equal(
+            new StorageLimitPlan(1, oldError.CompressedBytes, oldError.MaxTimestampTicks,
+                new StorageLimitUnkept(
+                    _now, Size: true, total - expiredDebug.CompressedBytes - oldError.CompressedBytes,
+                    10_000 + expiredDebug.CompressedBytes + oldError.CompressedBytes, OnlyLastDay: true)),
+            _engine.PlanStorageLimit(limit, _now));
+
+        var run = await RunAsync(limit);
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.True(Listed(fresh));
+    }
+
+    [Fact]
+    public async Task A_file_of_an_older_format_past_its_term_is_the_terms_to_take_and_not_in_the_count()
+    {
+        var expiredDebug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+        var oldError     = await FileAsync(LogLevel.Error, TimeSpan.FromDays(4));
+
+        // Set aside as a start after an upgrade does: out of the catalog, under the name .seg.old.
+        await _engine.DisposeAsync();
+        string aside = expiredDebug.FilePath + StorageEngine.OldFormatMark;
+        File.Move(expiredDebug.FilePath, aside);
+        _engine = NewEngine();
+        await _engine.CatalogLoaded;
+
+        // It is the older file, and past the 3 days of its level: a pass leaves it to the terms.
+        Assert.Equal(StorageLimitPlan.Nothing, _engine.PlanStorageLimit(PassedBy(expiredDebug.CompressedBytes), _now));
+        var aByteMore = PassedBy(expiredDebug.CompressedBytes + 1);
+        Assert.Equal(new StorageLimitPlan(1, oldError.CompressedBytes, oldError.MaxTimestampTicks, null), _engine.PlanStorageLimit(aByteMore, _now));
+
+        var run = await RunAsync(aByteMore);
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.False(File.Exists(aside));
+        Assert.False(Listed(oldError));
+    }
+
+    [Fact]
+    public async Task The_count_says_what_would_be_left_over_a_size_that_cannot_be_kept()
+    {
+        var old   = await FileAsync(LogLevel.Information, TimeSpan.FromDays(9));
+        var fresh = await FileAsync(LogLevel.Information, TimeSpan.FromHours(3));
+        OnADiskThatSays(static () => 5_000_000);
+        long total = _engine.MeasureLogDisk().Total;
+
+        var plan = _engine.PlanStorageLimit(new StorageLimitSettings(true, 1, 0), _now);
+
+        Assert.Equal(
+            new StorageLimitPlan(1, old.CompressedBytes, old.MaxTimestampTicks,
+                new StorageLimitUnkept(_now, Size: true, total - old.CompressedBytes, 5_000_000 + old.CompressedBytes, OnlyLastDay: true)),
+            plan);
+        Assert.True(Listed(old) && Listed(fresh));
+    }
+
+    [Fact]
+    public async Task The_count_says_what_the_disk_would_have_free_under_a_reserve_that_cannot_be_kept()
+    {
+        var old   = await FileAsync(LogLevel.Information, TimeSpan.FromDays(9));
+        var fresh = await FileAsync(LogLevel.Information, TimeSpan.FromHours(3));
+        OnADiskThatSays(static () => 1_000_000);
+        long total = _engine.MeasureLogDisk().Total;
+
+        // Short by the old file and 500 bytes more, which no file old enough is there to give.
+        var limit = new StorageLimitSettings(true, long.MaxValue / 2, 1_000_500 + old.CompressedBytes);
+        var plan  = _engine.PlanStorageLimit(limit, _now);
+
+        Assert.Equal(
+            new StorageLimitPlan(1, old.CompressedBytes, old.MaxTimestampTicks,
+                new StorageLimitUnkept(_now, Size: false, total - old.CompressedBytes, 1_000_000 + old.CompressedBytes, OnlyLastDay: true)),
+            plan);
+        Assert.True(Listed(old) && Listed(fresh));
+
+        // Exactly the old file short: it is enough, and nothing is left over to say.
+        Assert.Null(_engine.PlanStorageLimit(limit with { MinFreeBytes = 1_000_000 + old.CompressedBytes }, _now).Unkept);
+    }
+
+    /// <summary>Terms of services' own, kept in this test's directory; <paramref name="broken"/>: a table that cannot be read.</summary>
+    private ServiceTermsStore TermsOfServices(ServiceTermsRow row, bool broken = false)
+    {
+        var options = new ServerOptions { DataDirectory = _dir };
+        new ServiceTermsStore(options, NullLogger<ServiceTermsStore>.Instance).Set([row]);
+        if (broken)
+        {
+            // A table of the terms' name that is not theirs: reading it fails.
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(_dir, "Ameto.db"), Pooling = false }.ToString());
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DROP TABLE service_terms; CREATE TABLE service_terms (service TEXT PRIMARY KEY);";
+            cmd.ExecuteNonQuery();
+        }
+        var store = new ServiceTermsStore(options, NullLogger<ServiceTermsStore>.Instance);
+        Assert.Equal(broken, store.Get().IsUnreadable);
+        return store;
+    }
+
+    [Fact]
+    public async Task A_file_a_service_keeps_for_longer_is_the_limits_to_count_not_the_terms()
+    {
+        // Debug is kept for 3 days — and for 30 by the service every event here is of.
+        var debug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));
+        _engine.ServiceTermsStore = TermsOfServices(new ServiceTermsRow("Svc.A", DebugDays: 30));
+
+        Assert.Equal(new StorageLimitPlan(1, debug.CompressedBytes, debug.MaxTimestampTicks, null), _engine.PlanStorageLimit(PassedBy(1), _now));
+
+        var run = await RunAsync(PassedBy(1));
+        Assert.Equal(1, run.RemovedFiles);   // by the limit: the term kept it
+        Assert.Equal(debug.MaxTimestampTicks, run.CutTicks[(int)LogLevel.Debug]);
+    }
+
+    [Fact]
+    public async Task With_terms_that_cannot_be_read_nothing_goes_for_a_term_and_the_count_takes_none_for_gone()
+    {
+        var debug = await FileAsync(LogLevel.Debug, TimeSpan.FromDays(5));   // past the 3 days of its level
+        _engine.ServiceTermsStore = TermsOfServices(new ServiceTermsRow("Svc.A", DebugDays: 30), broken: true);
+
+        Assert.Equal(new StorageLimitPlan(1, debug.CompressedBytes, debug.MaxTimestampTicks, null), _engine.PlanStorageLimit(PassedBy(1), _now));
+
+        var run = await RunAsync(PassedBy(1));
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.False(Listed(debug));
     }
 }

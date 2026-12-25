@@ -39,6 +39,10 @@ public sealed partial class StorageEngine
     // disk that gives the space back, at the next pass; on one that does not, never — and then
     // nothing more goes for the same shortfall, and the pass says what the disk still owes.
     //
+    // Before a limit is saved an administrator is told what it would remove (PlanStorageLimit):
+    // the pass's own measure, its own order and its own arithmetic, with nothing removed and
+    // nothing written down.
+    //
     // Off the hot paths — a pass an hour, and a look a minute at what costs nothing to ask.
 
     /// <summary>What the limit never removes: a file with an event newer than this.</summary>
@@ -209,19 +213,143 @@ public sealed partial class StorageEngine
         if (disk < 0) return -1;
         lock (_unfreedLock)
         {
-            if (_unfreedBytes > 0)
-            {
-                long rise = disk - _unfreedBase;
-                if (rise > 0)
-                {
-                    _unfreedBytes = rise >= _unfreedBytes - rise ? 0 : _unfreedBytes - rise;
-                    _unfreedBase  = _unfreedBytes == 0 ? 0 : disk;
-                }
-            }
+            (_unfreedBytes, _unfreedBase) = WrittenOff(_unfreedBytes, _unfreedBase, disk);
             unfreed = _unfreedBytes;
         }
-        return disk > long.MaxValue - unfreed ? long.MaxValue : disk + unfreed;
+        return Counted(disk, unfreed);
     }
+
+    /// <summary>
+    /// What the disk owes, and the free space that is counted over, once the disk is seen to have
+    /// <paramref name="disk"/> bytes free: the rule of <see cref="FreeForLimit"/>, which keeps the answer.
+    /// </summary>
+    private static (long Bytes, long Base) WrittenOff(long bytes, long @base, long disk)
+    {
+        long rise = disk - @base;
+        if (bytes <= 0 || rise <= 0) return (bytes, @base);
+        bytes = rise >= bytes - rise ? 0 : bytes - rise;
+        return (bytes, bytes == 0 ? 0 : disk);
+    }
+
+    /// <summary>The free space as the limit counts it: the disk's and what it has not given back.</summary>
+    private static long Counted(long disk, long unfreed) => disk > long.MaxValue - unfreed ? long.MaxValue : disk + unfreed;
+
+    /// <summary>
+    /// What a pass would remove for <paramref name="limit"/> were it the limit in force, and what
+    /// it would still not keep: the files are measured and put in order as a pass does it, and
+    /// nothing is removed or written down — not a file, not what the disk owes.
+    ///
+    /// <para>For the question an administrator is asked before a limit is saved. The count is of
+    /// this moment: by the time the pass runs, within a minute, a flush or a merge may have made
+    /// it a file more or less. What has passed its own term is not in the count. A pass removes
+    /// that first, as retention would within the hour, and it is space the limit need not make —
+    /// on a disk that gives back what is removed, which is what the count takes the disk for.</para>
+    /// </summary>
+    public StorageLimitPlan PlanStorageLimit(StorageLimitSettings limit) => PlanStorageLimit(limit, DateTimeOffset.UtcNow);
+
+    /// <param name="now">The moment a day and the terms are counted back from: the clock's, but for a test.</param>
+    internal StorageLimitPlan PlanStorageLimit(StorageLimitSettings limit, DateTimeOffset now)
+    {
+        if (!limit.Enabled) return StorageLimitPlan.Nothing;
+
+        var  usage = MeasureLogDisk(out var oldFormat);
+        long disk  = FreeBytesCountingParkedDeletes();
+        long owed  = 0, owedOver = 0;
+        if (disk >= 0)
+            lock (_unfreedLock) (owed, owedOver) = WrittenOff(_unfreedBytes, _unfreedBase, disk);
+
+        // A limit that holds does not run the terms, and removes nothing — also where it holds by
+        // what the disk owes, which the space a term frees would write off.
+        if (Over(limit, usage.Total, disk < 0 ? -1 : Counted(disk, owed), out _, out _) <= 0) return StorageLimitPlan.Nothing;
+
+        // What has passed its own term goes first: off the size, and into the free space of a
+        // disk that is then seen to have risen by it.
+        var  segments = _segments.Values;
+        var  expired  = new HashSet<string>(StringComparer.Ordinal);
+        long freed    = PastTheirTerm(segments, oldFormat, now, expired);
+        long total    = usage.Total - freed;
+        if (disk >= 0)
+        {
+            disk = Counted(disk, freed);
+            (owed, _) = WrittenOff(owed, owedOver, disk);
+        }
+
+        // Not positive when the terms freed enough: then no file is taken below, and nothing is left over.
+        long need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out long overSize, out long overFree);
+
+        bool onlyLastDay = usage.QuarantinedBytes == 0;
+        var  candidates  = OldestFirst(segments, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, expired, ref onlyLastDay);
+
+        int  files   = 0;
+        long removed = 0, newest = 0;
+        foreach (var c in candidates)
+        {
+            if (removed >= need) break;
+            files++;
+            removed += c.Bytes;
+            newest   = c.MaxTicks;   // oldest first: the last one taken holds the newest event
+        }
+        return new StorageLimitPlan(
+            files, removed, newest,
+            removed < need ? LeftUnkept(now, overSize, overFree, total, removed, disk, onlyLastDay, owed) : null);
+    }
+
+    /// <summary>
+    /// The files a retention pass at <paramref name="now"/> would remove, by retention's own two
+    /// rules: their paths into <paramref name="paths"/>, and the bytes they take.
+    /// </summary>
+    private long PastTheirTerm(ICollection<SegmentInfo> segments, List<OldFormatFile> oldFormat, DateTimeOffset now, HashSet<string> paths)
+    {
+        var policy = _retentionStore.GetPolicy();
+        var ruling = ServiceTermRulingAt(now, out bool termsUnreadable);
+        if (termsUnreadable) return 0;   // nothing goes for a term then
+
+        long bytes = 0;
+        foreach (var seg in segments)
+            if (PastItsTerm(seg, policy, ruling, now) && paths.Add(seg.FilePath))
+                bytes += seg.CompressedBytes;
+        foreach (var old in oldFormat)
+            if (now.UtcTicks - old.MaxTicks > OldFormatTerm(old.Level, policy, ruling).Ticks && paths.Add(old.Path))
+                bytes += old.Bytes;
+        return bytes;
+    }
+
+    /// <summary>
+    /// The files the limit may take, oldest first by the newest event each holds: that is the event
+    /// a file is kept for. <paramref name="gone"/> names the files counted as removed already.
+    /// <paramref name="onlyLastDay"/> is cleared by a file that stays and holds more than the last day.
+    /// </summary>
+    private static List<LimitCandidate> OldestFirst(
+        ICollection<SegmentInfo> segments, List<OldFormatFile> oldFormat, long horizon, HashSet<string>? gone, ref bool onlyLastDay)
+    {
+        var candidates = new List<LimitCandidate>();
+        foreach (var seg in segments)
+        {
+            if (gone is not null && gone.Contains(seg.FilePath)) continue;
+            if (seg.MaxTimestampTicks <= horizon)
+                candidates.Add(new LimitCandidate(seg.MaxTimestampTicks, seg.CompressedBytes, (int)seg.MinLevel, seg, null));
+            else if (seg.MinTimestampTicks <= horizon)
+                onlyLastDay = false;   // kept for its newest events, with older ones in it
+        }
+        foreach (var old in oldFormat)
+        {
+            if (gone is not null && gone.Contains(old.Path)) continue;
+            if (old.MaxTicks <= horizon) candidates.Add(new LimitCandidate(old.MaxTicks, old.Bytes, old.Level, null, old.Path));
+            else onlyLastDay = false;   // its header names no oldest event
+        }
+        candidates.Sort(static (a, b) =>
+        {
+            int byNewest = a.MaxTicks.CompareTo(b.MaxTicks);
+            // Equal ends: the same order at every pass, so two passes agree on which is oldest.
+            return byNewest != 0 ? byNewest : string.CompareOrdinal(a.Path, b.Path);
+        });
+        return candidates;
+    }
+
+    /// <summary>What is said of a limit that is still passed when every file that may go has gone.</summary>
+    private static StorageLimitUnkept LeftUnkept(
+        DateTimeOffset now, long overSize, long overFree, long logBytes, long removed, long disk, bool onlyLastDay, long unfreed) =>
+        new(now, Size: overSize >= overFree, logBytes - removed, disk < 0 ? -1 : disk + removed, onlyLastDay, unfreed);
 
     /// <summary>
     /// What a pass that removes nothing has to say all the same: the free space holds only by what
@@ -255,28 +383,8 @@ public sealed partial class StorageEngine
         if (need <= 0)
             return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
 
-        // Oldest first, by the newest event each holds: that is the event the file is kept for.
-        long horizon     = now.UtcTicks - StorageLimitYoungest.Ticks;
-        var  candidates  = new List<LimitCandidate>();
         bool onlyLastDay = usage.QuarantinedBytes == 0;
-        foreach (var seg in _segments.Values)
-        {
-            if (seg.MaxTimestampTicks <= horizon)
-                candidates.Add(new LimitCandidate(seg.MaxTimestampTicks, seg.CompressedBytes, (int)seg.MinLevel, seg, null));
-            else if (seg.MinTimestampTicks <= horizon)
-                onlyLastDay = false;   // kept for its newest events, with older ones in it
-        }
-        foreach (var old in oldFormat)
-        {
-            if (old.MaxTicks <= horizon) candidates.Add(new LimitCandidate(old.MaxTicks, old.Bytes, old.Level, null, old.Path));
-            else onlyLastDay = false;   // its header names no oldest event
-        }
-        candidates.Sort(static (a, b) =>
-        {
-            int byNewest = a.MaxTicks.CompareTo(b.MaxTicks);
-            // Equal ends: the same order at every pass, so two passes agree on which is oldest.
-            return byNewest != 0 ? byNewest : string.CompareOrdinal(a.Path, b.Path);
-        });
+        var  candidates  = OldestFirst(_segments.Values, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, null, ref onlyLastDay);
 
         int  files   = 0;
         long removed = 0, forFree = 0;
@@ -318,8 +426,7 @@ public sealed partial class StorageEngine
 
         // What the disk owed before this pass it owes still, whatever went now.
         var unkept = removed < need
-            ? new StorageLimitUnkept(
-                now, Size: overSize >= overFree, usage.Total - removed, disk < 0 ? -1 : disk + removed, onlyLastDay, unfreed)
+            ? LeftUnkept(now, overSize, overFree, usage.Total, removed, disk, onlyLastDay, unfreed)
             : OwedBy(limit, now, usage.Total - removed, disk, unfreed);
 
         if (files > 0)

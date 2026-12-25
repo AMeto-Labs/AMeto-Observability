@@ -616,7 +616,7 @@ public sealed partial class StorageEngine
         if (termsUnreadable) return new RetentionRunResult(0, 0, 0, 0, now);
 
         var expired = _segments.Values
-            .Where(s => ruling is null ? s.IsExpired(policy, now) : ExpiredByServiceTerms(s, ruling))
+            .Where(s => PastItsTerm(s, policy, ruling, now))
             .ToList();
 
         foreach (var seg in expired)
@@ -629,6 +629,31 @@ public sealed partial class StorageEngine
         var (oldFiles, oldBytes) = DeleteExpiredOldFormatFiles(policy, ruling, now);
 
         return new RetentionRunResult(expired.Count + oldFiles, expired.Sum(s => s.CompressedBytes) + oldBytes, 0, 0, now);
+    }
+
+    /// <summary>Whether a retention pass at <paramref name="now"/> removes <paramref name="seg"/>: by its level's term, or by the services' own where any is in force.</summary>
+    private bool PastItsTerm(SegmentInfo seg, RetentionPolicy policy, ServiceTermRuling? ruling, DateTimeOffset now) =>
+        ruling is null ? seg.IsExpired(policy, now) : ExpiredByServiceTerms(seg, ruling);
+
+    /// <summary>
+    /// The term a file of an older format is kept for, from the newest timestamp its header names.
+    /// Whose events it holds it cannot say: with terms of services' own, the longest any of its
+    /// level has. One whose header names no level (<paramref name="level"/> negative) is kept for
+    /// the longest term there is, from its last write: late rather than early.
+    /// </summary>
+    private static TimeSpan OldFormatTerm(int level, RetentionPolicy policy, ServiceTermRuling? ruling)
+    {
+        if (level >= 0)
+            return ruling?.LongestTermOf((Ameto.Core.LogLevel)level) ?? policy.GetTtl((Ameto.Core.LogLevel)level);
+
+        var longest = TimeSpan.Zero;
+        for (var each = Ameto.Core.LogLevel.Verbose; each <= Ameto.Core.LogLevel.Fatal; each++)
+            if (policy.GetTtl(each) > longest) longest = policy.GetTtl(each);
+        if (ruling is not null)
+            for (int each = 0; each < ServiceTerms.Levels; each++)
+                if (ruling.LongestTermOf((Ameto.Core.LogLevel)each) > longest)
+                    longest = ruling.LongestTermOf((Ameto.Core.LogLevel)each);
+        return longest;
     }
 
     /// <summary>
@@ -658,19 +683,13 @@ public sealed partial class StorageEngine
                     TimeSpan period;
                     if (SegmentReader.TryReadExpiryOfHeader(path, out long maxTicks, out var minLevel))
                     {
-                        // Whose events it holds it cannot say: with terms of services' own, the
-                        // longest any of its level has.
                         newest = maxTicks;
-                        period = ruling?.LongestTermOf(minLevel) ?? policy.GetTtl(minLevel);
+                        period = OldFormatTerm((int)minLevel, policy, ruling);
                     }
                     else
                     {
                         newest = File.GetLastWriteTimeUtc(path).Ticks;
-                        period = LongestPeriod(policy);
-                        if (ruling is not null)
-                            for (int level = 0; level < ServiceTerms.Levels; level++)
-                                if (ruling.LongestTermOf((Ameto.Core.LogLevel)level) > period)
-                                    period = ruling.LongestTermOf((Ameto.Core.LogLevel)level);
+                        period = OldFormatTerm(-1, policy, ruling);
                     }
                     if (now.UtcTicks - newest <= period.Ticks) continue;
 
@@ -715,13 +734,5 @@ public sealed partial class StorageEngine
                 stuck, _segDir);
         }
         return (files, bytes);
-
-        static TimeSpan LongestPeriod(RetentionPolicy policy)
-        {
-            var longest = TimeSpan.Zero;
-            for (var level = Ameto.Core.LogLevel.Verbose; level <= Ameto.Core.LogLevel.Fatal; level++)
-                if (policy.GetTtl(level) > longest) longest = policy.GetTtl(level);
-            return longest;
-        }
     }
 }

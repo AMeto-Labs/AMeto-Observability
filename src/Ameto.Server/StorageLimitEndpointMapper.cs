@@ -9,9 +9,13 @@ namespace Ameto.Server;
 ///   GET /api/storage-limit — the limit, what the log files and the disk take now, and what the
 ///                            limit has done (any signed-in user)
 ///   PUT /api/storage-limit — sets the limit (admin)
+///   POST /api/storage-limit/plan — what a limit would remove if it were saved now; saves and
+///                            removes nothing (admin)
 ///
 /// The mutation is admin-only for retention's reason: a smaller limit removes stored events for
-/// good, at the next look of the limit's service — within a minute.
+/// good, at the next look of the limit's service — within a minute. That is why the page asks
+/// first, with the plan's numbers, whenever the limit to be saved removes a file the one in force
+/// keeps.
 /// </summary>
 public static class StorageLimitEndpointMapper
 {
@@ -29,28 +33,74 @@ public static class StorageLimitEndpointMapper
             StorageLimitRequest body, StorageLimitStore store, StorageEngine storage, RetentionStore retention, ServerOptions options) =>
         {
             var limit = new StorageLimitSettings(body.Enabled, body.MaxLogBytes, body.MinFreeBytes);
-            if (limit.FirstInvalidField() is { } field)
-                return Results.BadRequest(new
-                {
-                    error = field == "maxLogBytes" && limit.Enabled && limit.MaxLogBytes is >= 0 and < StorageLimitSettings.MinMaxLogBytes
-                        ? $"{field} must be at least {StorageLimitSettings.MinMaxLogBytes} bytes while the limit is on"
-                        : $"{field} must be between 0 and {StorageLimitSettings.MaxBytes} bytes",
-                    field,
-                });
-
-            // A reserve the disk cannot hold would be kept by removing every log file older than a
-            // day, and still not kept: a slip of the hand, refused rather than obeyed.
-            long diskBytes = storage.MeasureDisk().TotalBytes;
-            if (limit.Enabled && diskBytes > 0 && limit.MinFreeBytes >= diskBytes)
-                return Results.BadRequest(new
-                {
-                    error = $"minFreeBytes must be less than the size of the disk, {diskBytes} bytes",
-                    field = "minFreeBytes",
-                });
+            if (Refusal(limit, storage) is { } refusal) return refusal;
 
             store.Set(limit);
             return Results.Ok(Status(store, storage, retention, options, DateTimeOffset.UtcNow));
         }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
+
+        // A question with a body, not a change: nothing is saved and nothing removed. A limit the
+        // save would refuse is refused here in the same words, so the page says them once.
+        app.MapPost("/api/storage-limit/plan", IResult (StorageLimitRequest body, StorageLimitStore store, StorageEngine storage) =>
+        {
+            var limit = new StorageLimitSettings(body.Enabled, body.MaxLogBytes, body.MinFreeBytes);
+            return Refusal(limit, storage) ?? Results.Ok(Plan(storage, limit, store.Get()));
+        }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
+    }
+
+    /// <summary>Why a limit cannot be saved, as the answer to give, or null for one that can.</summary>
+    private static IResult? Refusal(StorageLimitSettings limit, StorageEngine storage)
+    {
+        if (limit.FirstInvalidField() is { } field)
+            return Results.BadRequest(new
+            {
+                error = field == "maxLogBytes" && limit.Enabled && limit.MaxLogBytes is >= 0 and < StorageLimitSettings.MinMaxLogBytes
+                    ? $"{field} must be at least {StorageLimitSettings.MinMaxLogBytes} bytes while the limit is on"
+                    : $"{field} must be between 0 and {StorageLimitSettings.MaxBytes} bytes",
+                field,
+            });
+
+        // A reserve the disk cannot hold would be kept by removing every log file older than a
+        // day, and still not kept: a slip of the hand, refused rather than obeyed.
+        long diskBytes = storage.MeasureDisk().TotalBytes;
+        if (limit.Enabled && diskBytes > 0 && limit.MinFreeBytes >= diskBytes)
+            return Results.BadRequest(new
+            {
+                error = $"minFreeBytes must be less than the size of the disk, {diskBytes} bytes",
+                field = "minFreeBytes",
+            });
+        return null;
+    }
+
+    /// <summary>What <c>POST /api/storage-limit/plan</c> answers; sizes in bytes.</summary>
+    /// <param name="Files">The log files a pass would remove for the limit asked about.</param>
+    /// <param name="Bytes">What they take.</param>
+    /// <param name="NewestAt">The newest event among them: events up to it would be gone. Null when no file goes.</param>
+    /// <param name="SavedFiles">
+    /// The files the limit in force would remove by itself now. The limit asked about removes a
+    /// file the one in force keeps when <paramref name="Files"/> is the larger: both take the
+    /// oldest first.
+    /// </param>
+    /// <param name="Unkept">What the limit would still not be kept by with every file older than a day removed, or null.</param>
+    public sealed record PlanAnswer(int Files, long Bytes, DateTimeOffset? NewestAt, int SavedFiles, PlanUnkept? Unkept);
+
+    /// <param name="Size">The size is still passed (<c>true</c>) or the free space is still short (<c>false</c>).</param>
+    /// <param name="LeftLogBytes">The log files left, which are never removed for the limit.</param>
+    /// <param name="FreeBytes">What the disk would have free; -1 when it cannot say.</param>
+    public sealed record PlanUnkept(bool Size, long LeftLogBytes, long FreeBytes);
+
+    /// <summary>The plan of <paramref name="asked"/>, beside what <paramref name="saved"/> — the limit in force — removes anyway.</summary>
+    internal static PlanAnswer Plan(StorageEngine storage, StorageLimitSettings asked, StorageLimitSettings saved)
+    {
+        // The limit in force first: a file that turns a day old between the two counts is then in
+        // the count of the limit asked about, never in the other alone.
+        int inForce = storage.PlanStorageLimit(saved).Files;
+        var plan    = storage.PlanStorageLimit(asked);
+        return new PlanAnswer(
+            plan.Files, plan.Bytes,
+            plan.Files > 0 ? new DateTimeOffset(plan.NewestTicks, TimeSpan.Zero) : null,
+            inForce,
+            plan.Unkept is { } left ? new PlanUnkept(left.Size, left.LeftLogBytes, left.FreeBytes) : null);
     }
 
     /// <summary>

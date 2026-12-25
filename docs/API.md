@@ -810,6 +810,34 @@ Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is 
 { "error": "minFreeBytes must be less than the size of the disk, 549755813888 bytes", "field": "minFreeBytes" }
 ```
 
+### `POST /api/storage-limit/plan`
+
+Says what a storage limit would remove if it were saved now. Nothing is saved and nothing is removed; the Settings page asks it before it saves a limit that is on, and asks the administrator first when the answer names files the limit in force keeps.
+
+**Auth:** JWT Bearer, role `admin`.
+
+**Body:** the same as `PUT /api/storage-limit`, with the same bounds.
+
+**Response `200 OK`:**
+```json
+{
+  "files": 82,
+  "bytes": 45741401702,
+  "newestAt": "2026-10-11T08:40:00+00:00",
+  "savedFiles": 0,
+  "unkept": null
+}
+```
+
+- `files` and `bytes` are the log files a pass would remove for the limit in the body, oldest first, and `newestAt` the newest event among them: events up to it would be gone. `newestAt` is `null` when no file goes. Files past their retention term are not among them — retention removes those whatever the limit is — and the space they give back is counted as free.
+- `savedFiles` is the same count for the limit in force. The limit in the body removes more than the one in force when `files` is the larger.
+- `unkept` is `null` when the limit would hold once those files are gone. Otherwise the limit would still not be kept with every file older than a day removed: `{ "size", "leftLogBytes", "freeBytes" }`, where `size` says whether the size would still be passed (`true`) or the free space still short (`false`), `leftLogBytes` is what the log files would take and `freeBytes` what the disk would have free (-1 when the disk cannot say).
+- A limit that is off, and one that holds now, answer `files: 0`.
+
+The count is of the moment it is asked for: events that arrive before the limit is saved may cost a file more.
+
+**Response `400 Bad Request`:** as `PUT /api/storage-limit` answers the same body.
+
 ### Deleting events by a filter: `/api/events/deletions`
 
 Removes the log events a filter matches in a time range. It takes two calls: a preview that counts what would go, and a confirmation that repeats the count. A deletion is of what its preview showed — the confirmation carries no filter of its own. Deleted events cannot be restored.

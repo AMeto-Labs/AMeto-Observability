@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Server;
 using Ameto.Storage;
+using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Ameto.Integration.Tests;
@@ -12,6 +14,8 @@ namespace Ameto.Integration.Tests;
 /// <c>/api/storage-limit</c>: any signed-in user may read the limit and what the disk holds; only
 /// an administrator may set it, since a smaller limit removes stored events for good; a size no
 /// limit can have, or a reserve the disk cannot hold, is refused whole with the field's name.
+/// <c>/api/storage-limit/plan</c> tells an administrator what a limit would remove, in the same
+/// refusals, and neither saves the limit nor removes a file.
 /// </summary>
 public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -190,6 +194,151 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
 
     private static (bool, long, long) Settings(JsonElement status) =>
         (status.GetProperty("enabled").GetBoolean(), status.GetProperty("maxLogBytes").GetInt64(), status.GetProperty("minFreeBytes").GetInt64());
+
+    // ── What a limit would remove, asked before it is saved ──────────────────
+
+    private static Task<HttpResponseMessage> PlanAsync(HttpClient client, bool enabled, long max, long minFree) =>
+        client.PostAsJsonAsync("/api/storage-limit/plan", new { enabled, maxLogBytes = max, minFreeBytes = minFree });
+
+    [Theory]
+    [InlineData("viewer")]
+    [InlineData("manager")]
+    public async Task Only_an_administrator_is_told_what_a_limit_would_remove(string role)
+    {
+        var resp = await PlanAsync(ClientAs(role), true, Roomy, 0);
+
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(true, -1L, 0L, "maxLogBytes", "between 0 and")]
+    [InlineData(true, 1000L, 0L, "maxLogBytes", "at least 1048576 bytes while the limit is on")]
+    [InlineData(true, (1L << 50) + 1, 0L, "maxLogBytes", "between 0 and")]
+    [InlineData(false, 0L, -5L, "minFreeBytes", "between 0 and")]
+    public async Task A_limit_the_save_would_refuse_is_refused_when_asked_about_in_the_same_words(
+        bool enabled, long max, long minFree, string field, string says)
+    {
+        var admin = ClientAs("admin");
+
+        var asked = await PlanAsync(admin, enabled, max, minFree);
+        var saved = await admin.PutAsJsonAsync("/api/storage-limit", new { enabled, maxLogBytes = max, minFreeBytes = minFree });
+
+        Assert.Equal(HttpStatusCode.BadRequest, asked.StatusCode);
+        var problem = await asked.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(field, problem.GetProperty("field").GetString());
+        Assert.Contains(says, problem.GetProperty("error").GetString());
+        Assert.Equal(await saved.Content.ReadAsStringAsync(), await asked.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task A_reserve_as_large_as_the_disk_is_refused_when_asked_about()
+    {
+        var admin  = ClientAs("admin");
+        long total = (await admin.GetFromJsonAsync<JsonElement>("/api/storage-limit")).GetProperty("disk").GetProperty("totalBytes").GetInt64();
+
+        var resp = await PlanAsync(admin, true, Roomy, total);
+
+        Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        var problem = await resp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("minFreeBytes", problem.GetProperty("field").GetString());
+        Assert.Contains("less than the size of the disk", problem.GetProperty("error").GetString());
+
+        // Off, the reserve is kept for later and removes nothing: asked about, it is nothing to remove.
+        Assert.Equal(HttpStatusCode.OK, (await PlanAsync(admin, false, Roomy, total)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_limit_that_holds_or_is_off_would_remove_nothing()
+    {
+        var admin = ClientAs("admin");
+
+        foreach (bool enabled in new[] { true, false })
+        {
+            var resp = await PlanAsync(admin, enabled, Roomy, 0);
+
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var plan = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(0, plan.GetProperty("files").GetInt32());
+            Assert.Equal(0, plan.GetProperty("bytes").GetInt64());
+            Assert.Equal(JsonValueKind.Null, plan.GetProperty("newestAt").ValueKind);
+            Assert.Equal(0, plan.GetProperty("savedFiles").GetInt32());
+            Assert.Equal(JsonValueKind.Null, plan.GetProperty("unkept").ValueKind);
+        }
+    }
+
+    /// <summary>One log file of <paramref name="level"/> whose events end <paramref name="age"/> ago.</summary>
+    private static async Task WriteFileAsync(StorageEngine engine, LogLevel level, TimeSpan age)
+    {
+        var buf = new ArrayBufferWriter<byte>(32);
+        long end = (DateTimeOffset.UtcNow - age).UtcTicks;
+        for (int i = 0; i < 40; i++)
+        {
+            buf.ResetWrittenCount();
+            var w = new MessagePackWriter(buf);
+            w.WriteMapHeader(1);
+            w.Write("n");
+            w.Write((long)i);
+            w.Flush();
+
+            Assert.True(engine.TryWrite(new LogEventHeader
+            {
+                TimestampUtcTicks        = end - (39 - i) * TimeSpan.TicksPerSecond,
+                Level                    = level,
+                MessageTemplatePoolIndex = engine.TemplatePool.Intern("limit plan {n}"),
+                ServiceNamePoolIndex     = engine.TemplatePool.Intern("limit-plan"),
+            }, buf.WrittenSpan, "limit plan {n}"));
+        }
+        await engine.FlushHotTierAsync();
+    }
+
+    [Fact]
+    public async Task What_a_limit_would_remove_is_counted_and_nothing_is_saved_or_removed()
+    {
+        var admin  = ClientAs("admin");
+        var engine = _factory.Services.GetRequiredService<StorageEngine>();
+        var before = Settings(await admin.GetFromJsonAsync<JsonElement>("/api/storage-limit"));
+        Assert.False(before.Item1, "the limit is on: a pass of its own would take the files this test counts");
+
+        // Of two levels, so that no merge makes one file of them.
+        await WriteFileAsync(engine, LogLevel.Warning, TimeSpan.FromDays(9));
+        await WriteFileAsync(engine, LogLevel.Information, TimeSpan.FromDays(8));
+        long dayAgo = (DateTimeOffset.UtcNow - TimeSpan.FromDays(1)).UtcTicks;
+        var old = engine.ListSegments().Where(seg => seg.MaxTimestampTicks <= dayAgo).OrderBy(static seg => seg.MaxTimestampTicks).ToList();
+        Assert.True(old.Count >= 2, $"{old.Count} log files older than a day");
+        Assert.True(old[0].MaxTimestampTicks < old[1].MaxTimestampTicks);
+        long total = engine.MeasureLogDisk().Total, oldBytes = old.Sum(static seg => seg.CompressedBytes);
+
+        // Passed by half of the oldest file: that file goes, and it alone.
+        var one = await (await PlanAsync(admin, true, total - old[0].CompressedBytes / 2, 0)).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, one.GetProperty("files").GetInt32());
+        Assert.Equal(old[0].CompressedBytes, one.GetProperty("bytes").GetInt64());
+        Assert.Equal(old[0].MaxTimestampTicks, one.GetProperty("newestAt").GetDateTimeOffset().UtcTicks);
+        Assert.Equal(0, one.GetProperty("savedFiles").GetInt32());   // the limit in force is off
+        Assert.Equal(JsonValueKind.Null, one.GetProperty("unkept").ValueKind);
+
+        // The least a limit may be: every file older than a day goes, and the rest is still over it.
+        Assert.True(total - oldBytes > StorageLimitSettings.MinMaxLogBytes, "the log files of the last day fit under the least limit");
+        var all = await (await PlanAsync(admin, true, StorageLimitSettings.MinMaxLogBytes, 0)).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(old.Count, all.GetProperty("files").GetInt32());
+        Assert.Equal(oldBytes, all.GetProperty("bytes").GetInt64());
+        Assert.Equal(old[^1].MaxTimestampTicks, all.GetProperty("newestAt").GetDateTimeOffset().UtcTicks);
+        var unkept = all.GetProperty("unkept");
+        Assert.True(unkept.GetProperty("size").GetBoolean());
+        Assert.Equal(total - oldBytes, unkept.GetProperty("leftLogBytes").GetInt64());
+        Assert.True(unkept.GetProperty("freeBytes").GetInt64() > oldBytes, "the free space of the disk with what would be removed");
+        Assert.Equal(3, unkept.EnumerateObject().Count());   // the three numbers the page words, and no more
+
+        // Beside a limit in force that takes the oldest file by itself, the stricter one takes them all.
+        var beside = StorageLimitEndpointMapper.Plan(
+            engine, new StorageLimitSettings(true, StorageLimitSettings.MinMaxLogBytes, 0), new StorageLimitSettings(true, total - 1, 0));
+        Assert.Equal((old.Count, 1), (beside.Files, beside.SavedFiles));
+
+        // Asked, not done: the files are there and the limit is the one that was.
+        Assert.All(old, seg => Assert.True(File.Exists(seg.FilePath), seg.FilePath));
+        Assert.Equal(old.Select(static seg => seg.FilePath), engine.ListSegments().Where(seg => seg.MaxTimestampTicks <= dayAgo)
+            .OrderBy(static seg => seg.MaxTimestampTicks).Select(static seg => seg.FilePath));
+        Assert.Equal(before, Settings(await admin.GetFromJsonAsync<JsonElement>("/api/storage-limit")));
+    }
 
     // ── What the limit cost: the levels kept for less than their term ────────
 

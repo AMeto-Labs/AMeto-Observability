@@ -80,6 +80,19 @@ public sealed record StorageLimitRun(
     public static StorageLimitRun Off(DateTimeOffset at) => new(at, false, 0, -1, 0, 0, new long[StorageLimitState.Levels], null);
 }
 
+/// <summary>What a pass would remove for a limit, were it the one in force now; nothing is removed to find it out.</summary>
+/// <param name="Files">The log files that would go.</param>
+/// <param name="Bytes">What they take.</param>
+/// <param name="NewestTicks">The newest event among them, or 0 when none goes: the events up to it would be gone.</param>
+/// <param name="Unkept">
+/// What the limit would still not be kept by with every file older than a day removed, as a pass
+/// says it; null when the limit would hold.
+/// </param>
+public sealed record StorageLimitPlan(int Files, long Bytes, long NewestTicks, StorageLimitUnkept? Unkept)
+{
+    public static StorageLimitPlan Nothing { get; } = new(0, 0, 0, null);
+}
+
 /// <summary>
 /// Keeps the storage limit and what it has done in the shared <c>Ameto.db</c> (table
 /// <c>storage_limit</c>, a name and a number a row). Like <see cref="RetentionStore"/> it holds
