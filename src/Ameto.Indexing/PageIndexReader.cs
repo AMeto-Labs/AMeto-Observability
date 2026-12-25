@@ -17,17 +17,23 @@ public readonly record struct PageIndexShape(
     ulong FoldFingerprint, int GramLength, int GramWindow, bool HasTrigrams, bool HasGrams, int Depth);
 
 /// <summary>
-/// What one filter asks of every page: the hashes a page must hold to be worth opening, worked
-/// out once for all the sections of one <see cref="PageIndexShape"/>.
+/// What one filter asks of every page, worked out once for all the sections of one
+/// <see cref="PageIndexShape"/>: a tree of demands, and a page that cannot meet it is not opened.
 ///
-/// <para>Three kinds of demand, and a page must meet all of them:</para>
+/// <para>Three kinds of demand are its leaves:</para>
 /// <list type="bullet">
-/// <item>for every equality the filter requires (<c>P = v</c>, a level set, a template), ONE of
-/// its terms — the value under each spelling the scan would accept (<see cref="IndexValueForms"/>),
-/// in each bucket the property may be filed in;</item>
-/// <item>for every text the filter requires, EVERY trigram of it;</item>
+/// <item>for an equality the filter requires (<c>P = v</c>, <c>P in [v, w]</c>, a level set, a
+/// template), ONE of its terms — each value under each spelling the scan would accept
+/// (<see cref="IndexValueForms"/>), in each bucket the property may be filed in;</item>
+/// <item>for a text the filter requires, EVERY trigram of it;</item>
 /// <item>and every kept gram of it.</item>
 /// </list>
+///
+/// <para>Demands are put together the two ways a filter puts its predicates together: ALL of
+/// them for an <c>and</c>, ANY one of them for an <c>or</c> (<see cref="Maker"/>). What nothing
+/// can be asked about is no demand at all, and the two take that differently. An <c>and</c> goes
+/// on without it: its other parts still hold of every row that matches. An <c>or</c> cannot: a
+/// row may match through that part alone, so the whole <c>or</c> asks nothing.</para>
 ///
 /// <para>A demand is made only where its answer can be believed. A spelling this host compares
 /// otherwise than the section's table folds it is not asked about, nor anything at all on a host
@@ -36,60 +42,75 @@ public readonly record struct PageIndexShape(
 /// to a section only when the section knows one of the buckets it names
 /// (<see cref="PageIndexSection.Knows"/>). Where it knows none, the property itself is asked for
 /// (<see cref="PageIndexSection.Has"/>): a section none of whose rows has the property holds no
-/// row for the equality, and one that has it says nothing. A question that asks nothing leaves
-/// every page to be read.</para>
+/// row for the equality, and one that has it says nothing — every page of it may hold such a
+/// row, which under an <c>or</c> is every page for the <c>or</c>. A question that asks nothing
+/// leaves every page to be read.</para>
 /// </summary>
 public sealed class PageIndexQuestion
 {
-    private readonly ulong[][] _anyOf;       // an equality's terms: one of them in the page
-    private readonly ulong[][] _buckets;     // the buckets those terms are under, equality by equality
-    private readonly ulong[][] _names;       // the properties its value is read through; none: not to be asked for
-    private readonly ulong[]   _trigrams;
-    private readonly ulong[]   _grams;
+    /// <summary>
+    /// What a group's own lists say of an equality before any page is asked
+    /// (<see cref="PageIndexSection.Narrow"/>): the page's filter is to say; or every page may
+    /// hold a row for it, as far as the group can tell; or no page of the group does.
+    /// </summary>
+    internal const byte PageSays = 0, EveryPage = 1, NoPage = 2;
 
-    private PageIndexQuestion(PageIndexShape shape, ulong[][] anyOf, ulong[][] buckets, ulong[][] names, ulong[] trigrams, ulong[] grams)
+    private readonly Demand?           _root;
+    private readonly Demand.Equality[] _equalities;   // the tree's, each at its Place
+    private readonly int               _trigrams, _grams;
+
+    private PageIndexQuestion(PageIndexShape shape, Demand? root, Demand.Equality[] equalities, int trigrams, int grams)
     {
-        Shape     = shape;
-        _anyOf    = anyOf;
-        _buckets  = buckets;
-        _names    = names;
-        _trigrams = trigrams;
-        _grams    = grams;
+        Shape       = shape;
+        _root       = root;
+        _equalities = equalities;
+        _trigrams   = trigrams;
+        _grams      = grams;
     }
 
-    /// <summary>The equalities asked about.</summary>
-    internal int Equalities => _anyOf.Length;
+    /// <summary>The equalities asked about: a group answers for each before its pages are asked.</summary>
+    internal int Equalities => _equalities.Length;
 
     /// <summary>The buckets equality <paramref name="equality"/> may be filed in.</summary>
-    internal ReadOnlySpan<ulong> BucketsOf(int equality) => _buckets[equality];
+    internal ReadOnlySpan<ulong> BucketsOf(int equality) => _equalities[equality].Buckets;
 
     /// <summary>
     /// The properties equality <paramref name="equality"/>'s value is read through
     /// (<c>PageIndexFormat.Name</c>): a row that meets it has one of them. Empty where that cannot
     /// be said, and then a section that knows none of the equality's buckets says nothing.
     /// </summary>
-    internal ReadOnlySpan<ulong> NamesOf(int equality) => _names[equality];
-
-    /// <summary>True when a text is asked for: text is under no bucket, and is asked of every section.</summary>
-    internal bool AsksText => _trigrams.Length != 0 || _grams.Length != 0;
+    internal ReadOnlySpan<ulong> NamesOf(int equality) => _equalities[equality].Names;
 
     public PageIndexShape Shape { get; }
 
     /// <summary>True when the index can rule no page out for this filter.</summary>
-    public bool AsksNothing => _anyOf.Length == 0 && _trigrams.Length == 0 && _grams.Length == 0;
+    public bool AsksNothing => _root is null;
 
-    /// <summary>Equalities asked about, trigrams and kept grams: what a test or a probe reports.</summary>
-    public (int Equalities, int Trigrams, int Grams) Size => (_anyOf.Length, _trigrams.Length, _grams.Length);
+    /// <summary>Equalities asked about, and the trigrams and kept grams of its texts: what a test or a probe reports.</summary>
+    public (int Equalities, int Trigrams, int Grams) Size => (_equalities.Length, _trigrams, _grams);
+
+    /// <summary>
+    /// What a group's answers for the equalities (<see cref="PageSays"/>, <see cref="EveryPage"/>,
+    /// <see cref="NoPage"/>, one for each) make of the whole question, before any page is asked.
+    /// </summary>
+    internal byte InGroup(ReadOnlySpan<byte> answers) => _root is null ? EveryPage : _root.InGroup(answers);
+
+    /// <summary>Whether a page with these filters may hold a row for the filter, in a group that answered <paramref name="answers"/>.</summary>
+    internal bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page) => _root is null || _root.MayHold(answers, in page);
 
     /// <summary>The most trigrams one text is asked through.</summary>
     private const int MaxTrigramsPerText = 256;
 
+    /// <summary>
+    /// The question of a filter that requires all it is given — every equality, the template, a
+    /// level of the set, every text: a <see cref="Maker"/>'s <see cref="Maker.All"/> of them.
+    /// </summary>
     /// <param name="shape">The sections the question is for.</param>
-    /// <param name="equalities">The filter's required equalities, by index bucket (<c>CompiledFilter.GetInvertedHints</c>).</param>
+    /// <param name="equalities">The filter's required equalities, by index bucket.</param>
     /// <param name="hasTemplate">Whether the filter requires the message template to equal <paramref name="template"/>.</param>
     /// <param name="template">The template asked for.</param>
     /// <param name="levels">The level set of the query, one array per level with the level's hint first; null for none.</param>
-    /// <param name="texts">The texts the filter requires (<c>CompiledFilter.GetTrigramHints</c>).</param>
+    /// <param name="texts">The texts the filter requires.</param>
     /// <param name="reachedThrough">
     /// For each of <paramref name="equalities"/>, the keys of an event's own map its value can be
     /// read through — EVERY one of them: a group none of whose rows has any is taken to hold no
@@ -104,70 +125,28 @@ public sealed class PageIndexQuestion
         IReadOnlyList<(string property, string text)> texts,
         IReadOnlyList<string[]?>? reachedThrough = null)
     {
-        if (CaseFold.HostDisagreesOnAscii) return new PageIndexQuestion(shape, [], [], [], [], []);
-
-        var anyOf   = new List<ulong[]>(equalities.Count + 2);
-        var under   = new List<ulong[]>(equalities.Count + 2);
-        var through = new List<ulong[]>(equalities.Count + 2);
-        var terms   = new List<ulong>(16);
-        var buckets = new List<ulong>(4);
-        IndexValueForms.Buffer buffer = default;
-        Span<string?> forms = buffer;
+        var maker = new Maker(shape);
+        var parts = new Demand?[equalities.Count + 3];
+        int n     = 0;
 
         for (int i = 0; i < equalities.Count; i++)
-        {
-            var (property, value) = equalities[i];
-            terms.Clear();
-            buckets.Clear();
-            if (AddTerms(terms, buckets, shape, property, forms[..IndexValueForms.Serialised(value, forms)]))
-            {
-                anyOf.Add(terms.ToArray());
-                under.Add(buckets.ToArray());
-                through.Add(NamesOf(reachedThrough?[i]));
-            }
-        }
+            parts[n++] = maker.Equal(equalities[i].property, [equalities[i].value], reachedThrough?[i]);
 
-        // The template is a value of no bucket a filter can name: it is asked for by its text
-        // (IndexValueForms.Plain).
-        if (hasTemplate)
-        {
-            terms.Clear();
-            buckets.Clear();
-            if (AddTerms(terms, buckets, shape, PageIndexFormat.Bucket(PageIndexFormat.TemplateBucket),
-                         forms[..IndexValueForms.Plain(template, forms)]))
-            {
-                anyOf.Add(terms.ToArray());
-                under.Add(buckets.ToArray());
-                through.Add([]);
-            }
-        }
+        if (hasTemplate) parts[n++] = maker.Template([template]);
 
         // A level set is one demand: a page must hold one of its levels.
         if (levels is { Length: > 0 })
         {
-            terms.Clear();
-            buckets.Clear();
-            bool believed = true;
-            for (int i = 0; i < levels.Length && believed; i++)
-            {
-                var (property, value) = levels[i][0];
-                believed = AddTerms(terms, buckets, shape, property, forms[..IndexValueForms.Serialised(value, forms)]);
-            }
-            if (believed)
-            {
-                anyOf.Add(terms.ToArray());
-                under.Add(buckets.ToArray());
-                through.Add([]);
-            }
+            var oneOf = new (string property, object? value)[levels.Length];
+            for (int i = 0; i < levels.Length; i++) oneOf[i] = levels[i][0];
+            parts[n++] = maker.Equal(oneOf);
         }
 
-        var trigrams = new HashSet<ulong>();
-        var grams    = new HashSet<ulong>();
-        for (int i = 0; i < texts.Count; i++)
-            AddText(trigrams, grams, shape, texts[i].text);
+        var runs = new string[texts.Count];
+        for (int i = 0; i < runs.Length; i++) runs[i] = texts[i].text;
+        parts[n++] = maker.Text(runs);
 
-        ulong[] t = [.. trigrams], g = [.. grams];
-        return new PageIndexQuestion(shape, anyOf.ToArray(), under.ToArray(), through.ToArray(), t, g);
+        return maker.Ask(maker.All(parts.AsSpan(0, n)));
     }
 
     /// <summary>The names of the keys given, hashed as the builder hashes a key of an event's own map.</summary>
@@ -303,30 +282,316 @@ public sealed class PageIndexQuestion
     }
 
     /// <summary>
-    /// Whether a page with these three filters may hold a row for the filter.
-    /// <paramref name="asked"/> says, equality by equality, whether the page's section knows a
-    /// bucket of it: one it does not is not put to the page.
+    /// One node of a question's tree: a demand a page meets or does not. Made by a
+    /// <see cref="Maker"/>, and part of that maker's question alone.
     /// </summary>
-    internal bool MayMatch(ReadOnlySpan<bool> asked,
-                           ReadOnlySpan<byte> terms, int termProbes,
-                           ReadOnlySpan<byte> trigrams, int trigramProbes,
-                           ReadOnlySpan<byte> grams, int gramProbes)
+    public abstract class Demand
     {
-        for (int i = 0; i < _anyOf.Length; i++)
+        private protected Demand(Maker owner) => Owner = owner;
+
+        /// <summary>The maker it is of: a demand keeps its place in ONE question's answers.</summary>
+        internal Maker Owner { get; }
+
+        /// <summary>Whether a page with these filters may hold a row that meets the demand, in a group that answered <paramref name="answers"/>.</summary>
+        internal abstract bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page);
+
+        /// <summary>What the group's answers make of the demand for all of its pages at once.</summary>
+        internal abstract byte InGroup(ReadOnlySpan<byte> answers);
+
+        /// <summary>One of <see cref="Terms"/> in the page's filter of terms — where the group knows a bucket of it.</summary>
+        internal sealed class Equality(Maker owner, ulong[] terms, ulong[] buckets, ulong[] names) : Demand(owner)
         {
-            if (!asked[i]) continue;
-            ulong[] any  = _anyOf[i];
-            bool    held = false;
-            for (int j = 0; j < any.Length && !held; j++)
-                held = PageIndexFormat.MayHold(terms, any[j], termProbes);
-            if (!held) return false;
+            public readonly ulong[] Terms = terms, Buckets = buckets, Names = names;
+
+            /// <summary>Its place among the question's equalities, and in a group's answers; -1 until the question is asked.</summary>
+            public int Place = -1;
+
+            internal override bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page)
+            {
+                byte answer = answers[Place];
+                if (answer != PageSays) return answer == EveryPage;
+
+                ulong[] any = Terms;
+                for (int j = 0; j < any.Length; j++)
+                    if (PageIndexFormat.MayHold(page.Terms, any[j], page.TermProbes)) return true;
+                return false;
+            }
+
+            internal override byte InGroup(ReadOnlySpan<byte> answers) => answers[Place];
         }
-        for (int i = 0; i < _grams.Length; i++)
-            if (!PageIndexFormat.MayHold(grams, _grams[i], gramProbes)) return false;
-        for (int i = 0; i < _trigrams.Length; i++)
-            if (!PageIndexFormat.MayHold(trigrams, _trigrams[i], trigramProbes)) return false;
-        return true;
+
+        /// <summary>Every kept gram and every trigram of the texts asked for. Text is under no bucket, and is asked of every page.</summary>
+        internal sealed class Text(Maker owner, ulong[] trigrams, ulong[] grams) : Demand(owner)
+        {
+            public readonly ulong[] Trigrams = trigrams, Grams = grams;
+
+            internal override bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page)
+            {
+                for (int i = 0; i < Grams.Length; i++)
+                    if (!PageIndexFormat.MayHold(page.Grams, Grams[i], page.GramProbes)) return false;
+                for (int i = 0; i < Trigrams.Length; i++)
+                    if (!PageIndexFormat.MayHold(page.Trigrams, Trigrams[i], page.TrigramProbes)) return false;
+                return true;
+            }
+
+            internal override byte InGroup(ReadOnlySpan<byte> answers) => PageSays;
+        }
+
+        /// <summary>Every part: a filter's <c>and</c>.</summary>
+        internal sealed class All(Maker owner, Demand[] parts) : Demand(owner)
+        {
+            public readonly Demand[] Parts = parts;
+
+            internal override bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page)
+            {
+                for (int i = 0; i < Parts.Length; i++)
+                    if (!Parts[i].MayHold(answers, in page)) return false;
+                return true;
+            }
+
+            internal override byte InGroup(ReadOnlySpan<byte> answers)
+            {
+                byte all = EveryPage;
+                for (int i = 0; i < Parts.Length; i++)
+                {
+                    byte part = Parts[i].InGroup(answers);
+                    if (part == NoPage) return NoPage;
+                    if (part == PageSays) all = PageSays;
+                }
+                return all;
+            }
+        }
+
+        /// <summary>One part or another: a filter's <c>or</c>.</summary>
+        internal sealed class Any(Maker owner, Demand[] parts) : Demand(owner)
+        {
+            public readonly Demand[] Parts = parts;
+
+            internal override bool MayHold(ReadOnlySpan<byte> answers, in PageFilters page)
+            {
+                for (int i = 0; i < Parts.Length; i++)
+                    if (Parts[i].MayHold(answers, in page)) return true;
+                return false;
+            }
+
+            internal override byte InGroup(ReadOnlySpan<byte> answers)
+            {
+                byte any = NoPage;
+                for (int i = 0; i < Parts.Length; i++)
+                {
+                    byte part = Parts[i].InGroup(answers);
+                    if (part == EveryPage) return EveryPage;
+                    if (part == PageSays) any = PageSays;
+                }
+                return any;
+            }
+        }
     }
+
+    /// <summary>
+    /// Makes the demands of one question, leaves first, and then the question
+    /// (<see cref="Ask"/>). A method gives NULL where nothing can be asked: a value whose
+    /// spelling this host cannot be believed about, a text too short to have a trigram, a
+    /// section with no filter for it. <see cref="All"/> leaves a null out; <see cref="Any"/> is
+    /// null with one.
+    /// </summary>
+    public sealed class Maker(PageIndexShape shape)
+    {
+        // On a host whose comparer equates a non-ASCII character with an ASCII one nothing is asked at all.
+        private readonly bool _mute = CaseFold.HostDisagreesOnAscii;
+        private bool _asked;
+
+        /// <summary>
+        /// The property equals one of <paramref name="values"/>: each under every spelling the
+        /// scan would accept, in every bucket the property may be filed in.
+        /// </summary>
+        /// <param name="property">The property's index bucket (<c>CompiledFilter</c>'s hint key).</param>
+        /// <param name="values">The values, none of them null.</param>
+        /// <param name="reachedThrough">
+        /// The keys of an event's own map the value can be read through — EVERY one of them: a
+        /// group none of whose rows has any is taken to hold no row for the equality. Null where
+        /// that cannot be said (a field of the header is read off no map).
+        /// </param>
+        public Demand? Equal(string property, ReadOnlySpan<object?> values, string[]? reachedThrough = null)
+        {
+            if (_mute || values.IsEmpty) return null;
+
+            var terms   = new List<ulong>(values.Length * 4);
+            var buckets = new List<ulong>(2);
+            IndexValueForms.Buffer buffer = default;
+            Span<string?> forms = buffer;
+
+            for (int i = 0; i < values.Length; i++)
+                if (!AddTerms(terms, buckets, shape, property, forms[..IndexValueForms.Serialised(values[i], forms)])) return null;
+            return new Demand.Equality(this, terms.ToArray(), Distinct(buckets), NamesOf(reachedThrough));
+        }
+
+        /// <summary>
+        /// One of several equalities, each a property and a value: a level set, where a page must
+        /// hold a row of one level. Null when one of them cannot be asked about — a page would be
+        /// asked for the others alone.
+        /// </summary>
+        public Demand? Equal(ReadOnlySpan<(string property, object? value)> oneOf)
+        {
+            if (_mute || oneOf.IsEmpty) return null;
+
+            var terms   = new List<ulong>(oneOf.Length * 4);
+            var buckets = new List<ulong>(2);
+            IndexValueForms.Buffer buffer = default;
+            Span<string?> forms = buffer;
+
+            for (int i = 0; i < oneOf.Length; i++)
+                if (!AddTerms(terms, buckets, shape, oneOf[i].property, forms[..IndexValueForms.Serialised(oneOf[i].value, forms)])) return null;
+            return new Demand.Equality(this, terms.ToArray(), Distinct(buckets), []);
+        }
+
+        /// <summary>
+        /// The message template is one of <paramref name="values"/>. The template is a value of no
+        /// bucket a filter can name: it is asked for by its text (<see cref="IndexValueForms.Plain"/>).
+        /// </summary>
+        public Demand? Template(ReadOnlySpan<object?> values)
+        {
+            if (_mute || values.IsEmpty) return null;
+
+            var terms   = new List<ulong>(values.Length * 2);
+            var buckets = new List<ulong>(1);
+            IndexValueForms.Buffer buffer = default;
+            Span<string?> forms = buffer;
+
+            ulong bucket = PageIndexFormat.Bucket(PageIndexFormat.TemplateBucket);
+            for (int i = 0; i < values.Length; i++)
+                if (!AddTerms(terms, buckets, shape, bucket, forms[..IndexValueForms.Plain(values[i], forms)])) return null;
+            return new Demand.Equality(this, terms.ToArray(), Distinct(buckets), []);
+        }
+
+        /// <summary>Every one of <paramref name="texts"/> somewhere in the row: all their trigrams and kept grams.</summary>
+        public Demand? Text(ReadOnlySpan<string> texts)
+        {
+            if (_mute) return null;
+
+            var trigrams = new HashSet<ulong>();
+            var grams    = new HashSet<ulong>();
+            for (int i = 0; i < texts.Length; i++) AddText(trigrams, grams, shape, texts[i]);
+            return trigrams.Count == 0 && grams.Count == 0 ? null : new Demand.Text(this, [.. trigrams], [.. grams]);
+        }
+
+        /// <summary>
+        /// Every one of <paramref name="parts"/> that asks something; null when none does. The
+        /// equalities come first and the texts after them, as one demand: a page is turned down
+        /// by the first part it fails, and an equality is the fewest probes.
+        /// </summary>
+        public Demand? All(ReadOnlySpan<Demand?> parts)
+        {
+            var flat = new List<Demand>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] is not { } part) continue;
+                if (Mine(part) is Demand.All all) flat.AddRange(all.Parts);
+                else flat.Add(part);
+            }
+
+            var ordered = new List<Demand>(flat.Count);
+            foreach (var part in flat)
+                if (part is Demand.Equality) ordered.Add(part);
+
+            Demand.Text? text = null;
+            HashSet<ulong>? trigrams = null, grams = null;
+            foreach (var part in flat)
+            {
+                if (part is not Demand.Text more) continue;
+                if (text is null) { text = more; continue; }
+
+                trigrams ??= [.. text.Trigrams];
+                grams    ??= [.. text.Grams];
+                trigrams.UnionWith(more.Trigrams);
+                grams.UnionWith(more.Grams);
+            }
+            if (text is not null) ordered.Add(trigrams is null ? text : new Demand.Text(this, [.. trigrams], [.. grams!]));
+
+            foreach (var part in flat)
+                if (part is not (Demand.Equality or Demand.Text)) ordered.Add(part);
+
+            return ordered.Count switch { 0 => null, 1 => ordered[0], _ => new Demand.All(this, ordered.ToArray()) };
+        }
+
+        /// <summary>
+        /// One of <paramref name="parts"/>, whichever; null when any of them is null — a row may
+        /// match through the part nothing can be asked about — and when there are none.
+        /// </summary>
+        public Demand? Any(ReadOnlySpan<Demand?> parts)
+        {
+            var flat = new List<Demand>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] is not { } part) return null;
+                if (Mine(part) is Demand.Any any) flat.AddRange(any.Parts);
+                else flat.Add(part);
+            }
+            return flat.Count switch { 0 => null, 1 => flat[0], _ => new Demand.Any(this, flat.ToArray()) };
+        }
+
+        /// <summary>The question whose tree is <paramref name="root"/>; one that asks nothing for null. A maker makes one.</summary>
+        public PageIndexQuestion Ask(Demand? root)
+        {
+            if (_asked) throw new InvalidOperationException("A maker makes one question.");
+            _asked = true;
+
+            var equalities = new List<Demand.Equality>(4);
+            int trigrams = 0, grams = 0;
+            if (root is not null) Place(Mine(root), equalities, ref trigrams, ref grams);
+            return new PageIndexQuestion(shape, root, equalities.ToArray(), trigrams, grams);
+        }
+
+        private static void Place(Demand demand, List<Demand.Equality> equalities, ref int trigrams, ref int grams)
+        {
+            switch (demand)
+            {
+                case Demand.Equality equality:
+                    // One demand may stand in two places of the tree: it has one place among the answers.
+                    if (equality.Place < 0)
+                    {
+                        equality.Place = equalities.Count;
+                        equalities.Add(equality);
+                    }
+                    break;
+
+                case Demand.Text text:
+                    trigrams += text.Trigrams.Length;
+                    grams    += text.Grams.Length;
+                    break;
+
+                case Demand.All all:
+                    foreach (var part in all.Parts) Place(part, equalities, ref trigrams, ref grams);
+                    break;
+
+                case Demand.Any any:
+                    foreach (var part in any.Parts) Place(part, equalities, ref trigrams, ref grams);
+                    break;
+            }
+        }
+
+        private Demand Mine(Demand demand) =>
+            ReferenceEquals(demand.Owner, this) ? demand : throw new ArgumentException("The demand was made for another question.", nameof(demand));
+
+        /// <summary>The buckets as a set: every value of one property names the same ones.</summary>
+        private static ulong[] Distinct(List<ulong> buckets)
+        {
+            var kept = new List<ulong>(2);
+            foreach (ulong bucket in buckets)
+                if (!kept.Contains(bucket)) kept.Add(bucket);
+            return kept.ToArray();
+        }
+    }
+}
+
+/// <summary>The three filters of one page, and the probes each is asked with: what a <see cref="PageIndexQuestion"/> is put to.</summary>
+internal readonly ref struct PageFilters(
+    ReadOnlySpan<byte> terms, int termProbes,
+    ReadOnlySpan<byte> trigrams, int trigramProbes,
+    ReadOnlySpan<byte> grams, int gramProbes)
+{
+    public readonly ReadOnlySpan<byte> Terms = terms, Trigrams = trigrams, Grams = grams;
+    public readonly int TermProbes = termProbes, TrigramProbes = trigramProbes, GramProbes = gramProbes;
 }
 
 /// <summary>
@@ -524,23 +789,40 @@ public readonly ref struct PageIndexSection
         // An equality is put to the pages only when the group knows a bucket it may be filed in.
         // Where it knows none, the property is asked for: the value is read through one of a
         // few keys, and a group none of whose rows has any of them holds no row for the
-        // equality — nor, then, for the filter that requires it. A property list that was cut
-        // short cannot say that of a key it does not hold, and such a group is read.
+        // equality. A property list that was cut short cannot say that of a key it does not
+        // hold; of such a group, and of one that has the property, nothing is known — any page
+        // may hold a row for the equality.
         int equalities = question.Equalities;
-        Span<bool> asked = equalities <= 64 ? stackalloc bool[64] : new bool[equalities];
-        asked = asked[..equalities];
+        Span<byte> answers = equalities <= 64 ? stackalloc byte[64] : new byte[equalities];
+        answers = answers[..equalities];
         for (int i = 0; i < equalities; i++)
         {
             var  buckets = question.BucketsOf(i);
             bool known   = false;
             for (int b = 0; b < buckets.Length && !known; b++) known = Knows(buckets[b]);
-            asked[i] = known;
-            if (known) continue;
+            if (known)
+            {
+                answers[i] = PageIndexQuestion.PageSays;
+                continue;
+            }
 
             var  names = question.NamesOf(i);
             bool has   = names.IsEmpty || !ListsEveryName;
             for (int n = 0; n < names.Length && !has; n++) has = Has(names[n]);
-            if (!has) return 0;
+            answers[i] = has ? PageIndexQuestion.EveryPage : PageIndexQuestion.NoPage;
+        }
+
+        // What those answers settle for every page at once, no page's filter is asked about: no
+        // row for a filter that requires an equality the group cannot hold, and nothing to rule
+        // out where every demand left is one the group says nothing of.
+        switch (question.InGroup(answers))
+        {
+            case PageIndexQuestion.NoPage:
+                return 0;
+
+            case PageIndexQuestion.EveryPage:
+                for (int p = 0; p < Pages; p++) pages[p >> 6] |= 1UL << (p & 63);
+                return Pages;
         }
 
         var directory = _bytes.Slice(PageIndexFormat.HeaderSize, Pages * PageIndexFormat.DirectoryEntry);
@@ -553,9 +835,11 @@ public readonly ref struct PageIndexSection
             int trigrams = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]);
             int grams    = (int)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
 
-            if (question.MayMatch(asked, _bytes.Slice(at, terms), _termProbes,
-                                  _bytes.Slice(at + terms, trigrams), _trigramProbes,
-                                  _bytes.Slice(at + terms + trigrams, grams), _gramProbes))
+            var filters = new PageFilters(
+                _bytes.Slice(at, terms), _termProbes,
+                _bytes.Slice(at + terms, trigrams), _trigramProbes,
+                _bytes.Slice(at + terms + trigrams, grams), _gramProbes);
+            if (question.MayHold(answers, in filters))
             {
                 pages[p >> 6] |= 1UL << (p & 63);
                 left++;

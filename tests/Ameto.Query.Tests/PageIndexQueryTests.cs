@@ -52,6 +52,29 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
         $"@tr = '{PageFilterTests.TraceHexOf(6)}' and Path = '/api/a'", "@sp = '0000000000005003' and @l = 'Information'",
         "@l = 'Fatal'", "@l in ['Fatal', 'Verbose']", "@l = 'Debug' and RequestId = 'req-00000003'",
         "has(@x)", "not has(@x)", "@x.type = 'System.TimeoutException'",
+        // One of several values, one branch or another, the end of a value: what a page index is
+        // asked as a tree (CompiledFilter.IndexDemand).
+        "RequestId in ['req-00000a01', 'req-000001f4', 'req-ffffffff']", "Row in [17, 4242, 5999, 6000]", "Row in ['17', 4242]",
+        "RequestId in ['REQ-00000A01']", "Path in ['/api/a', 404]", "Path in ['', '/health']", "Ok in [true, 1]", "Ok in ['true']",
+        "Tags in ['beta', 'gamma']", "http.status in [500, 201]", "http.method in ['get', 'put']", "Odd in ['Infinity', 0.25, ' 5']",
+        "@mt in ['cache miss for {Path}', 'no such template']", "@service in ['svc.api', 'Svc.Web']", "@l in ['Error']",
+        $"@tr in ['{PageFilterTests.TraceHexOf(6)}', '{PageFilterTests.TraceHexOf(12)}']", "@x.type in ['System.TimeoutException', 'Nope']",
+        "RequestId = 'req-00000a01' or RequestId = 'req-000001f4'", "Row = 4242 or RequestId = 'req-00000a01'",
+        "RequestId = 'req-ffffffff' or Row = 6000", "Row = 17 or Row = 18 or Row = 19 or Row = 5000",
+        "RequestId = 'req-00000a01' or contains(RequestId, 'req-000001f4')", "'req-00000a01' or 'req-000001f4'",
+        "RequestId = 'req-00000a01' or Elapsed > 5990", "RequestId = 'req-00000a01' or not (Row < 5990)",
+        "(Row = 4242 and Path = '/api/a') or (Row = 17 and http.status = 200)", "(Row = 4242 and Path = '/nope') or Row = 17",
+        "@l = 'Error' and (Row = 4242 or Row = 2)", "@l = 'Error' and (Row = 4242 or Elapsed > 5990)",
+        "(Row = 4242 or Row = 17) and (RequestId = 'req-00001092' or RequestId = 'req-zzzzzzzz')",
+        "http.status = 201 or http.method = 'PUT'", "http = 'plain' or Tags = 'beta'", "Ghost = 1 or Row = 4242", "Ghost = 1 or Phantom = 2",
+        "@mt = 'cache miss for {Path}' or Row = 4242", "@mt = '' or Row = 4242", "@service = 'Svc.Api' or Row = 4242",
+        "has(@x) or Row = 4242", "@l = 'Fatal' or Row = 4242", $"@tr = '{PageFilterTests.TraceHexOf(6)}' or Row = 4241",
+        "Row in [4242, 17] or needle", "Elapsed.ms = 4007 or Row = 17", "Wide = 9007199254740993 or Odd = 0.25",
+        "endsWith(RequestId, '00000a01')", "endsWith(RequestId, 'A01')", "ci_endsWith(RequestId, 'Q-00000A01')", "endsWith(RequestId, 'zzzz')",
+        "endsWith(RequestId, 'req-000001f4') or Row = 17", "endsWith(Big, 'needle')", "endsWith(Big, 'xxxxxxxxxxxxthread')",
+        "endsWith(pad, 'mmmmmmmm')", "endsWith(Path, '/a')", "endsWith(Path, 'api/a')", "endsWith(Path, '404')", "endsWith(Elapsed, '007')",
+        "endsWith(@mt, 'for {Path}')", "endsWith(@mt, 'ms')", "endsWith(Tags, 'eta')", "endsWith(Note, 'αβγ')", "endsWith(@x.type, 'Exception')",
+        "endsWith(http.method, 'PUT') and Row > 10", "endsWith(@tr, '0006')", "endsWith(@service, 'Api')",
     ];
 
     public static TheoryData<string> Filters()
@@ -76,6 +99,191 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
         Assert.Equal(owed, Ids(await RunAsync(filter, forward: true)));
         Array.Reverse(owed);
         Assert.Equal(owed, Ids(await RunAsync(filter, forward: false)));
+    }
+
+    // What a tree is made of here: predicates the index is asked about each in its own way — a
+    // value, one of several, a run of text at either end, a header field, a mark — and predicates
+    // it is asked nothing about, which an "or" must then ask nothing about either.
+    private static readonly string[] Leaves =
+    [
+        "Row = 4242", "Row = 17", "Row in [5999, 2561, 6000]", "RequestId = 'req-00000a01'", "RequestId = 'req-ffffffff'",
+        "RequestId in ['req-000001f4', 'REQ-000015B4']", "endsWith(RequestId, '00000a01')", "startsWith(RequestId, 'req-00000fff')",
+        "contains(RequestId, 'eq-000001f')", "RequestId like 'req-0000170%'", "Path = '/api/a'", "Path = 404", "Path in ['/health', true]",
+        "http.status = 500", "http.status = 201", "http.method = 'PUT'", "Tags = 'beta'", "Odd = 0.25", "Wide = 5", "Ghost = 1",
+        "@l = 'Error'", "@l in ['Fatal', 'Debug']", "@mt = 'cache miss for {Path}'", "@service = 'Svc.Api'", "has(@x)",
+        $"@tr = '{PageFilterTests.TraceHexOf(6)}'", "@sp = '0000000000005003'", "needle", "'req-000015b4'", "\"cache miss for\"",
+        "endsWith(Big, 'thread')", "endsWith(@mt, 'ms')", "contains(pad, 'mmmmmmmmmmmmmmmm')",
+        // Nothing to ask.
+        "Elapsed > 5900", "Elapsed < 40", "Path = null", "not (Row > 30)", "Row != 4242", "endsWith(RequestId, 'f')", "RequestId >= 'req-00001700'",
+    ];
+
+    private static string Tree(Random random, int depth)
+    {
+        if (depth == 0 || random.Next(4) == 0)
+        {
+            string leaf = Leaves[random.Next(Leaves.Length)];
+            return random.Next(9) == 0 ? $"not ({leaf})" : leaf;
+        }
+
+        int    parts = 2 + random.Next(2);
+        string op    = random.Next(2) == 0 ? " and " : " or ";
+        var    tree  = new System.Text.StringBuilder("(");
+        for (int i = 0; i < parts; i++)
+        {
+            if (i > 0) tree.Append(op);
+            tree.Append(Tree(random, depth - 1));
+        }
+        return tree.Append(')').ToString();
+    }
+
+    /// <summary>
+    /// Trees of "and" and "or" over those predicates, made at random from a fixed seed: whatever
+    /// the tree, the pages the index leaves hold every row the evaluator matches. A tree is its
+    /// own evidence when it fails — the message names it.
+    /// </summary>
+    [Fact]
+    public async Task ATreeOfAndsAndOrsLosesNoRow()
+    {
+        var everything = await RunAsync(null, forward: true);
+        Assert.Equal(Rows, everything.Count);
+
+        var random = new Random(20261225);
+        int asked = 0, ruledOut = 0;
+        for (int n = 0; n < 400; n++)
+        {
+            string filter   = Tree(random, depth: 1 + n % 3);
+            var    compiled = CompiledFilter.Compile(filter);
+            ulong[] owed    = Ids(everything.Where(compiled.Matches));
+
+            ulong[] forward = Ids(await RunAsync(filter, forward: true));
+            Assert.True(owed.SequenceEqual(forward), $"forward: {filter}");
+            if (n % 4 == 0)
+            {
+                Array.Reverse(owed);
+                ulong[] backward = Ids(await RunAsync(filter, forward: false));
+                Assert.True(owed.SequenceEqual(backward), $"backward: {filter}");
+            }
+
+            if (compiled.IndexDemand is null) continue;
+            asked++;
+            if (PagesLeft(filter).Count < _pages) ruledOut++;
+        }
+
+        // The trees are not all of one kind: most have something to ask, and for many of those the index rules pages out.
+        Assert.True(asked >= 200, $"{asked} of 400 trees had a demand");
+        Assert.True(ruledOut >= 100, $"{ruledOut} of {asked} trees with a demand had a page ruled out");
+    }
+
+    private readonly int _pages = store.Engine.ListSegments().Sum(static s => { using var r = SegmentReader.Open(s.FilePath); return r.BlockCount; });
+
+    /// <summary>The pages the index leaves to be read for a filter, over every group of every file: each as (file, group, page).</summary>
+    private HashSet<(int File, int Group, int Page)> PagesLeft(string filter)
+    {
+        var asked = new QueryExecutor.PageQuestions(CompiledFilter.Compile(filter), null);
+        var left  = new HashSet<(int, int, int)>();
+        var files = _engine.ListSegments();
+        for (int f = 0; f < files.Count; f++)
+        {
+            using var reader = SegmentReader.Open(files[f].FilePath);
+            for (int g = 0; g < reader.Groups.Length; g++)
+            {
+                var verdict = QueryExecutor.NarrowPages(reader, g, asked, out ulong[]? pages);
+                for (int p = 0; p < reader.Groups[g].BlockCount; p++)
+                {
+                    bool read = verdict switch
+                    {
+                        QueryExecutor.GroupVerdict.Dropped => false,
+                        QueryExecutor.GroupVerdict.Named   => (pages![p >> 6] & (1UL << (p & 63))) != 0,
+                        _                                  => true,
+                    };
+                    if (read) left.Add((f, g, p));
+                }
+            }
+        }
+        return left;
+    }
+
+    // Predicates the index is asked about, each alone: a value, a text, a header field — and two it is asked nothing about.
+    private static readonly string[] Alone =
+    [
+        "Row = 4242", "Row = 5556", "Row = 6000", "RequestId = 'req-00000a01'", "RequestId = 'req-000015b4'", "RequestId = 'req-ffffffff'",
+        "Path = '/health'", "http.status = 500", "http.method = 'PUT'", "Tags = 'beta'", "Odd = 0.25", "Ghost = 1",
+        "contains(RequestId, 'req-000001f4')", "endsWith(RequestId, '00000a01')", "endsWith(Big, 'needle')", "needle",
+        "@l = 'Error'", "@l = 'Fatal'", "@mt = 'cache miss for {Path}'", "@service = 'Svc.Api'", "has(@x)",
+        "Elapsed > 5900", "not (Row = 1)",
+    ];
+
+    /// <summary>
+    /// What an "or" leaves is what its branches leave, joined; what an "and" leaves is what its
+    /// parts leave, met — page for page: a page's filters answer for a value the same whoever
+    /// asks. A predicate with nothing to ask leaves every page, and so does an "or" with one.
+    /// </summary>
+    [Fact]
+    public void AnOrLeavesThePagesOfEitherBranch_AndAnAndThePagesOfBoth()
+    {
+        var alone = Alone.Select(PagesLeft).ToArray();
+        Assert.Contains(alone, static set => set.Count == 1);
+        Assert.Contains(alone, static set => set.Count == 0);
+        Assert.Contains(alone, set => set.Count == _pages);
+
+        for (int a = 0; a < Alone.Length; a++)
+        {
+            for (int b = 0; b < Alone.Length; b++)
+            {
+                var either = new HashSet<(int, int, int)>(alone[a]);
+                either.UnionWith(alone[b]);
+                Assert.True(either.SetEquals(PagesLeft($"{Alone[a]} or {Alone[b]}")), $"{Alone[a]} or {Alone[b]}");
+
+                var both = new HashSet<(int, int, int)>(alone[a]);
+                both.IntersectWith(alone[b]);
+                Assert.True(both.SetEquals(PagesLeft($"{Alone[a]} and {Alone[b]}")), $"{Alone[a]} and {Alone[b]}");
+            }
+        }
+
+        // And three deep: the pages of (a and b) or c, and of (a or b) and c.
+        for (int a = 0; a < Alone.Length; a += 2)
+        {
+            for (int b = 1; b < Alone.Length; b += 3)
+            {
+                for (int c = 0; c < Alone.Length; c += 4)
+                {
+                    var first = new HashSet<(int, int, int)>(alone[a]);
+                    first.IntersectWith(alone[b]);
+                    first.UnionWith(alone[c]);
+                    Assert.True(first.SetEquals(PagesLeft($"({Alone[a]} and {Alone[b]}) or {Alone[c]}")), $"({Alone[a]} and {Alone[b]}) or {Alone[c]}");
+
+                    var second = new HashSet<(int, int, int)>(alone[a]);
+                    second.UnionWith(alone[b]);
+                    second.IntersectWith(alone[c]);
+                    Assert.True(second.SetEquals(PagesLeft($"({Alone[a]} or {Alone[b]}) and {Alone[c]}")), $"({Alone[a]} or {Alone[b]}) and {Alone[c]}");
+                }
+            }
+        }
+    }
+
+    /// <summary>A list leaves the pages its values leave one by one, joined; a value no page holds adds none.</summary>
+    [Theory]
+    [InlineData("RequestId", "'req-00000a01'", "'req-000015b4'", "'req-ffffffff'")]
+    [InlineData("Row", "4242", "5556", "6000")]
+    [InlineData("Row", "'17'", "4242", "17")]
+    [InlineData("Path", "'/health'", "404", "true")]
+    [InlineData("http.status", "500", "201", "'500'")]
+    [InlineData("@l", "'Error'", "'Fatal'", "'Debug'")]
+    [InlineData("@mt", "'cache miss for {Path}'", "'no such template'", "'request {Row} took {Elapsed} ms'")]
+    [InlineData("@service", "'Svc.Api'", "'svc.web'", "'nope'")]
+    public void AListLeavesThePagesOfItsValues(string property, string first, string second, string third)
+    {
+        var one   = PagesLeft($"{property} = {first}");
+        var two   = PagesLeft($"{property} = {second}");
+        var three = PagesLeft($"{property} = {third}");
+
+        var owed = new HashSet<(int, int, int)>(one);
+        owed.UnionWith(two);
+        Assert.True(owed.SetEquals(PagesLeft($"{property} in [{first}, {second}]")), "two values");
+        owed.UnionWith(three);
+        Assert.True(owed.SetEquals(PagesLeft($"{property} in [{first}, {second}, {third}]")), "three values");
+        Assert.True(owed.SetEquals(PagesLeft($"{property} in [{third}, {first}, {second}, {first}]")), "in another order, one twice");
+        Assert.True(owed.Count < _pages || property is "@l" or "@mt" or "@service" or "Path" or "http.status", $"{owed.Count} of {_pages} pages for {property}");
     }
 
     /// <summary>The premise: every group of every file has a page index, one page of it per block, and nothing else.</summary>
@@ -113,6 +321,17 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     [InlineData("'req-00000a01'", 1)]
     [InlineData("RequestId = 'req-ffffffff'", 0)]
     [InlineData("'req-zzzzzzzz'", 0)]
+    // One of several values, one branch or another, the end of a value: a page for each row.
+    [InlineData("RequestId in ['req-00000a01', 'req-ffffffff']", 1)]
+    [InlineData("RequestId in ['req-00000a01', 'req-000015b4', 'req-ffffffff']", 2)]
+    [InlineData("RequestId in ['req-ffffffff', 'req-fffffffe']", 0)]
+    [InlineData("RequestId = 'req-00000a01' or RequestId = 'req-ffffffff'", 1)]
+    [InlineData("RequestId = 'req-ffffffff' or Row = 6000", 0)]
+    [InlineData("(RequestId = 'req-00000a01' and Row = 2561) or (RequestId = 'req-000015b4' and Row = 1)", 1)]
+    [InlineData("Row = 5556 and (RequestId = 'req-000015b4' or RequestId = 'req-ffffffff')", 1)]
+    [InlineData("endsWith(RequestId, 'req-00000a01')", 1)]
+    [InlineData("endsWith(RequestId, 'req-ffffffff')", 0)]
+    [InlineData("endsWith(RequestId, 'req-00000a01') or RequestId = 'req-000015b4'", 2)]
     public void ARowAskedForByItsOwnValueOpensItsPage(string filter, int rows)
     {
         var compiled = CompiledFilter.Compile(filter);
@@ -170,8 +389,15 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     [Theory]
     [InlineData("Elapsed > 4500")]
     [InlineData("not (Path = '/api/a')")]
-    [InlineData("Path = '/api/a' or Path = '/api/b'")]
+    [InlineData("not (Path = '/api/a' or Path = '/api/b')")]
+    // An or with a branch the index holds nothing for: a row may match through that branch alone.
+    [InlineData("RequestId = 'req-00000a01' or Elapsed > 4500")]
+    [InlineData("RequestId = 'req-00000a01' or not (Row = 1)")]
+    [InlineData("RequestId = 'req-00000a01' or Path = null")]
+    [InlineData("RequestId in ['req-00000a01', null]")]
+    [InlineData("RequestId = 'req-00000a01' or endsWith(RequestId, 'f')")]
     [InlineData("endsWith(RequestId, 'f')")]
+    [InlineData("endsWith(@tr, '0006')")]
     public void AFilterWithNothingToAskLeavesEveryPage(string filter)
     {
         var asked = new QueryExecutor.PageQuestions(CompiledFilter.Compile(filter), null);

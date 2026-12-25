@@ -83,6 +83,19 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
         { "Missing = 'x' and Tenant = 'acme'",  [] },
         { "Tenant = 'acme' and Missing = 'x'",  [] },
         { "Missing = 'x' or Tenant = 'acme'",   ["plain", "list"] },
+        { "Tenant = 'acme' or Missing = 'x'",   ["plain", "list"] },
+        { "Missing = 'x' or Missing.Deeper = 'x'", [] },
+        { "Missing in ['x', 'y']",              [] },
+        { "Tenant in ['acme', 'zeta']",         ["plain", "other", "list"] },
+        { "Tenant in ['nobody', 'acme']",       ["plain", "list"] },
+        { "Elapsed in [12, 13] or Missing = 'x'", ["unrelated"] },
+        { "Tenant = 'acme' or geo.city = 'almaty'", ["plain", "flat", "list", "nested"] },
+        { "Owner.Tenant = 'acme' or Tenant = 'zeta'", ["other", "below"] },
+        { "(Missing = 'x' or Tenant = 'acme') and Elapsed = 12", [] },
+        { "(Missing = 'x' or Elapsed = 12) and @l = 'Warning'", ["unrelated"] },
+        { "(Missing = 'x' and Tenant = 'acme') or Elapsed = 12", ["unrelated"] },
+        { "Missing = 'x' or Elapsed > 1",       ["unrelated"] },
+        { "Missing = 'x' or Tenant = null",     ["nil", "flat", "bare", "unrelated", "nested", "below"] },
         { "not (Missing = 'x')",                ["plain", "other", "nil", "flat", "bare", "unrelated", "list", "nested", "hollow", "below"] },
         { "Missing != 'x' and Row = 'bare'",    ["bare"] },
         { "Tenant = null",                      ["nil", "flat", "bare", "unrelated", "nested", "below"] },
@@ -138,7 +151,17 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
     [InlineData("Missing.Deeper = 'x'", 0, 5)]
     [InlineData("Missing = 'x' and Tenant = 'acme'", 0, 5)]
     [InlineData("Tenant = 'acme' and Missing = 'x'", 0, 5)]
-    [InlineData("Missing = 'x' or Tenant = 'acme'", 5, 0)]      // under an `or` nothing is required
+    [InlineData("Missing = 'x' or Tenant = 'acme'", 3, 2)]      // under an `or` the other branch is still owed: its pages, no more
+    [InlineData("Tenant = 'acme' or Missing = 'x'", 3, 2)]
+    [InlineData("Missing = 'x' or Tenant = 'nobody'", 1, 4)]
+    [InlineData("Missing = 'x' or Missing.Deeper = 'x'", 0, 5)]    // neither branch has a group to be read in
+    [InlineData("Missing in ['x', 'y']", 0, 5)]
+    [InlineData("Tenant in ['acme', 'nobody']", 3, 2)]
+    [InlineData("Elapsed in [12, 13] or Missing = 'x'", 1, 4)]
+    [InlineData("(Missing = 'x' or Tenant = 'acme') and Elapsed = 12", 0, 5)]   // no group has a Tenant AND an Elapsed
+    [InlineData("(Missing = 'x' or Elapsed = 12) and @l = 'Warning'", 1, 4)]
+    [InlineData("(Missing = 'x' and Tenant = 'acme') or Elapsed = 12", 1, 4)]
+    [InlineData("Missing = 'x' or Elapsed > 1", 5, 0)]            // a branch with nothing to ask: nothing is required
     [InlineData("not (Missing = 'x')", 5, 0)]
     [InlineData("Tenant = null", 5, 0)]                         // a missing property is null: not an equality to ask for
     public async Task AGroupWithoutTheProperty_IsNotRead(string filter, int opened, int ruledOut)
@@ -149,6 +172,32 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
         long opened0 = SegmentReader.PagesOpened, ruled0 = QueryExecutor.PagesRuledOut;
         await QuerySegmentFixtures.RunAsync(query, filter, int.MaxValue, forward: true);
         Assert.Equal((opened, ruledOut), ((int)(SegmentReader.PagesOpened - opened0), (int)(QueryExecutor.PagesRuledOut - ruled0)));
+    }
+
+    /// <summary>
+    /// A level set with no filter beside it is put to the index all the same: the files of the
+    /// other levels are left closed, not read through for the level of each row to turn it away.
+    /// A flush writes a file per level, so here a level is a file and a page.
+    /// </summary>
+    [Theory]
+    [InlineData(new[] { LogLevel.Warning }, 1, 4)]
+    [InlineData(new[] { LogLevel.Warning, LogLevel.Fatal }, 2, 3)]
+    [InlineData(new[] { LogLevel.Verbose }, 0, 5)]
+    public async Task ALevelSetAlone_ReadsTheFilesOfItsLevels(LogLevel[] levels, int opened, int ruledOut)
+    {
+        var query = Start();
+        await FlushAsync();
+
+        long opened0 = SegmentReader.PagesOpened, ruled0 = QueryExecutor.PagesRuledOut;
+        var rows = new List<LogEvent>();
+        await foreach (var ev in query.ExecuteAsync(new QueryRequest
+        {
+            Levels = [.. levels], Count = int.MaxValue, Direction = QueryDirection.Forward,
+        }))
+            rows.Add(ev);
+
+        Assert.Equal((opened, ruledOut), ((int)(SegmentReader.PagesOpened - opened0), (int)(QueryExecutor.PagesRuledOut - ruled0)));
+        Assert.Equal(Rows.Where(r => levels.Contains(r.Level)).Select(static r => r.Row).Order(), rows.Select(RowOf).Order());
     }
 
     /// <summary>

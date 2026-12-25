@@ -930,15 +930,13 @@ public sealed class QueryExecutor : IQueryExecutor
     internal static readonly int PrefilterParallelism = Math.Min(Environment.ProcessorCount, 8);
 
     /// <summary>
-    /// Whether <see cref="PrefilterSegmentsAsync"/> has anything to ask an index: an equality
-    /// hint, a substring predicate, or a level set. Without one every segment passes
-    /// through unopened, and the merge does that without calling it.
+    /// Whether <see cref="PrefilterSegmentsAsync"/> has anything to ask an index: a demand of
+    /// the filter's (<see cref="CompiledFilter.IndexDemand"/> — an equality, a run of text, an
+    /// <c>or</c> of them), or a level set. Without one every segment passes through unopened,
+    /// and the merge does that without calling it.
     /// </summary>
     private static bool NeedsPrefilter(CompiledFilter filter, HashSet<Ameto.Core.LogLevel>? levels) =>
-        (!filter.IsMatchAll && filter.TryGetIndexHint(out _, out _))
-        || filter.GetInvertedHints().Count > 0
-        || filter.GetTrigramHints().Count > 0
-        || levels is { Count: > 0 };
+        filter.IndexDemand is not null || levels is { Count: > 0 };
 
     /// <summary>
     /// Asks the page index of every index group of one batch of cold segments, in parallel,
@@ -1209,22 +1207,27 @@ public sealed class QueryExecutor : IQueryExecutor
     /// parallel bodies: what is kept is immutable, and two bodies that both make it make the same
     /// thing.
     ///
-    /// <para>A section is asked through the hints of the filter AS ITS OWN DEPTH ALLOWS
+    /// <para>A section is asked through the demand of the filter AS ITS OWN DEPTH ALLOWS
     /// (<see cref="CompiledFilter.ForIndexDepth"/>): a section written when the server flattened
     /// less holds nothing of a deeper value, and its filters of text are keyless — the absence of
     /// what the builder never walked down to would read as proof that no row holds it.</para>
     ///
-    /// <para>And an equality on a path one of whose keys reads as a position in a list is not
-    /// asked at all. <c>Items['0']</c> and <c>Items.0</c> reach a list's first element as
-    /// <c>Items[0]</c> does (<see cref="PropertyPath.TryReadPosition"/>), and the walk files a
-    /// list's elements under the list's own name — so the bucket such a path spells,
-    /// <c>Items.0</c>, is the one a MAP with that key is filed in, and a page of lists would be
-    /// ruled out by it.</para>
+    /// <para>An equality on a path one of whose keys reads as a position in a list never comes
+    /// here: the filter has no demand for it (<see cref="CompiledFilter.MayReachAListByAKey"/>,
+    /// where a hint's key is decided). <c>Items['0']</c> and <c>Items.0</c> reach a list's first
+    /// element as <c>Items[0]</c> does, and the walk files a list's elements under the list's own
+    /// name — so the bucket such a path spells, <c>Items.0</c>, is the one a MAP with that key is
+    /// filed in, and a page of lists would be ruled out by it.</para>
     ///
     /// <para>With each equality on a client's property go the keys of an event's own map its value
     /// can be read through (<see cref="TopLevelKeys"/>): a group that knows no bucket of the
     /// equality is asked whether any of its rows has such a key, and one where none has holds no
-    /// row for the filter (<see cref="PageIndexSection.Has"/>).</para>
+    /// row for the equality (<see cref="PageIndexSection.Has"/>).</para>
+    ///
+    /// <para>The question follows the demand's tree: what the filter requires TOGETHER a page must
+    /// meet together, and of an <c>or</c> one branch or another
+    /// (<see cref="PageIndexQuestion.Maker"/>). An equality that is not asked leaves an
+    /// <c>and</c> to its other parts, and an <c>or</c> with nothing to ask.</para>
     /// </summary>
     internal sealed class PageQuestions(CompiledFilter filter, (string, object?)[][]? levelHints)
     {
@@ -1235,53 +1238,56 @@ public sealed class QueryExecutor : IQueryExecutor
             var last = Volatile.Read(ref _last);
             if (last is not null && last.Shape == shape) return last;
 
-            var atDepth = filter.ForIndexDepth(shape.Depth);
+            var maker = new PageIndexQuestion.Maker(shape);
+            var asked = Put(filter.ForIndexDepth(shape.Depth).IndexDemand, maker);
 
-            // The hint with no bucket is the message template's (CompiledFilter.TryGetIndexHint).
-            object? template    = null;
-            bool    hasTemplate = !atDepth.IsMatchAll
-                && atDepth.TryGetIndexHint(out string property, out template)
-                && property.Length == 0;
+            // A level set is one demand more: a page must hold a row of one of its levels.
+            PageIndexQuestion.Demand? levels = null;
+            if (levelHints is { Length: > 0 })
+            {
+                var oneOf = new (string property, object? value)[levelHints.Length];
+                for (int i = 0; i < oneOf.Length; i++) oneOf[i] = levelHints[i][0];
+                levels = maker.Equal(oneOf);
+            }
 
-            var equalities = WithoutPositions(atDepth.GetInvertedHints());
-            var made = PageIndexQuestion.Build(
-                shape, equalities, hasTemplate, template, levelHints, atDepth.GetTrigramHints(), ReachedThrough(equalities));
+            var made = maker.Ask(maker.All([asked, levels]));
             Volatile.Write(ref _last, made);
             return made;
         }
 
-        /// <summary>The equalities whose path has no key that could be a position in a list; the list itself when all are.</summary>
-        private static IReadOnlyList<(string property, object? value)> WithoutPositions(
-            IReadOnlyList<(string property, object? value)> equalities)
+        /// <summary>
+        /// A demand of the filter's as a section of the maker's shape can be asked it; null where
+        /// it cannot be asked at all — whatever the maker cannot believe (a spelling this host
+        /// compares otherwise than the section's table folds it).
+        /// </summary>
+        private static PageIndexQuestion.Demand? Put(IndexDemand? demand, PageIndexQuestion.Maker maker)
         {
-            List<(string, object?)>? kept = null;
-            for (int i = 0; i < equalities.Count; i++)
+            switch (demand)
             {
-                if (!ReadsAPosition(equalities[i].property))
-                {
-                    kept?.Add(equalities[i]);
-                    continue;
-                }
-                if (kept is null)
-                {
-                    kept = new List<(string, object?)>(equalities.Count);
-                    for (int j = 0; j < i; j++) kept.Add(equalities[j]);
-                }
+                case IndexDemand.Equal equal:
+                    // The demand with no bucket is the message template's (IndexDemand.Equal.Key).
+                    if (equal.Key.Length == 0) return maker.Template(equal.Values);
+                    return maker.Equal(equal.Key, equal.Values, TopLevelKeys(equal.Key));
+
+                case IndexDemand.Text text:
+                    return maker.Text([text.Run]);
+
+                case IndexDemand.All all:
+                    return maker.All(Put(all.Parts, maker));
+
+                case IndexDemand.Any any:
+                    return maker.Any(Put(any.Parts, maker));
+
+                default:
+                    return null;
             }
-            return kept ?? equalities;
         }
 
-        /// <summary>For each equality, <see cref="TopLevelKeys"/> of its hint; null when none of them has any.</summary>
-        private static string[]?[]? ReachedThrough(IReadOnlyList<(string property, object? value)> equalities)
+        private static PageIndexQuestion.Demand?[] Put(IndexDemand[] parts, PageIndexQuestion.Maker maker)
         {
-            string[]?[]? keys = null;
-            for (int i = 0; i < equalities.Count; i++)
-            {
-                if (TopLevelKeys(equalities[i].property) is not { } of) continue;
-                keys ??= new string[]?[equalities.Count];
-                keys[i] = of;
-            }
-            return keys;
+            var put = new PageIndexQuestion.Demand?[parts.Length];
+            for (int i = 0; i < parts.Length; i++) put[i] = Put(parts[i], maker);
+            return put;
         }
 
         /// <summary>
@@ -1305,19 +1311,6 @@ public sealed class QueryExecutor : IQueryExecutor
             return sep < 0 ? [hintKey] : [hintKey[..sep], hintKey.Replace(PropertyPath.Separator, '.')];
         }
 
-        /// <summary>True when a key after the first reads as a position: the first is a property's name, and meets no list.</summary>
-        private static bool ReadsAPosition(string property)
-        {
-            var rest = property.AsSpan();
-            int sep  = rest.IndexOf(PropertyPath.Separator);
-            while (sep >= 0)
-            {
-                rest = rest[(sep + 1)..];
-                sep  = rest.IndexOf(PropertyPath.Separator);
-                if (PropertyPath.TryReadPosition(sep < 0 ? rest : rest[..sep], out _)) return true;
-            }
-            return false;
-        }
     }
 
     /// <summary>

@@ -5,21 +5,23 @@ namespace Ameto.Query.Filtering;
 /// <summary>
 /// A parsed, reusable filter, and what it lets an index be asked.
 ///
-/// Index hints: the equalities and the runs of text no matching row is without
-/// (<see cref="GetInvertedHints"/>, <see cref="GetTrigramHints"/>, <see cref="TryGetIndexHint"/>).
-/// The query executor puts them to a group's page index, which says which pages of the group
-/// cannot hold a matching row; those are not opened.
+/// What an index is asked: the equalities and the runs of text no matching row is without, as a
+/// tree that follows the filter's own <c>and</c> and <c>or</c> (<see cref="IndexDemand"/>). The
+/// query executor puts it to a group's page index, which says which pages of the group cannot
+/// hold a matching row; those are not opened. The demands of the AND-chain are also there as
+/// lists (<see cref="GetInvertedHints"/>, <see cref="GetTrigramHints"/>, <see cref="TryGetIndexHint"/>).
 /// </summary>
 public sealed class CompiledFilter : IPreparedFilter
 {
     private readonly FilterNode _root;
 
-    // Pre-computed at compile time so QueryExecutor pays zero allocation per query.
+    // What the filter requires of a row, as an index can be asked it (IndexDemand). Worked out
+    // once at compile time: the prefilter asks for it inside a per-segment parallel loop.
+    private readonly IndexDemand? _demand;
+
+    // The demands of the filter's AND-chain as lists, read off the tree (ChainOf).
     private readonly IReadOnlyList<(string property, string text)>    _trigramHints;
     private readonly IReadOnlyList<(string property, object? value)>  _invertedHints;
-
-    // The single equality hint (TryGetIndexHint), also resolved once at compile time — the
-    // prefilter asks for it inside a per-segment parallel loop.
     private readonly bool    _hasHint;
     private readonly string  _hintProperty;
     private readonly object? _hintValue;
@@ -42,9 +44,8 @@ public sealed class CompiledFilter : IPreparedFilter
         Expression     = expression;
         _root          = root;
         _indexDepth    = Math.Min(indexDepth, FullIndexDepth);
-        _trigramHints  = BuildTrigramHints(root, _indexDepth);
-        _invertedHints = BuildInvertedHints(root, _indexDepth);
-        _hasHint       = TryExtract(root, _indexDepth, out _hintProperty, out _hintValue);
+        _demand        = DemandOf(root, _indexDepth);
+        _hasHint       = ChainOf(_demand, out _invertedHints, out _trigramHints, out _hintProperty, out _hintValue);
         _headerPredicate = Filtering.HeaderPredicate.TryBuild(root);
         _pageFilter      = PageFilter.TryBuild(root);
         _pageVouch       = PageFilter.TryBuildVouching(root);
@@ -66,9 +67,8 @@ public sealed class CompiledFilter : IPreparedFilter
         Expression     = source.Expression;
         _root          = source._root;
         _indexDepth    = indexDepth;
-        _trigramHints  = BuildTrigramHints(_root, indexDepth);
-        _invertedHints = BuildInvertedHints(_root, indexDepth);
-        _hasHint       = TryExtract(_root, indexDepth, out _hintProperty, out _hintValue);
+        _demand        = DemandOf(_root, indexDepth);
+        _hasHint       = ChainOf(_demand, out _invertedHints, out _trigramHints, out _hintProperty, out _hintValue);
         _headerPredicate  = source._headerPredicate;
         _pageFilter       = source._pageFilter;
         _pageVouch        = source._pageVouch;
@@ -328,10 +328,9 @@ public sealed class CompiledFilter : IPreparedFilter
     // ── Index hints ───────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The first equality constraint whose VALUE an index holds. Resolved once in the
-    /// constructor; this is a field read. The executor asks it two things: whether the filter
-    /// has anything to put to an index at all, and — where the hint is the message template's —
-    /// the template to ask a page for.
+    /// The first equality of the filter's AND-chain whose VALUE an index holds: the first
+    /// single-valued equality of <see cref="IndexDemand"/> that every matching row must meet.
+    /// Resolved once in the constructor; this is a field read.
     ///
     /// <para>A predicate on a field whose value no index is given (the exception message or
     /// stack, <c>@t</c>, <c>@id</c>) must not be offered here: an index would answer "no" for a
@@ -352,46 +351,6 @@ public sealed class CompiledFilter : IPreparedFilter
         propertyName = _hintProperty;
         value        = _hintValue;
         return _hasHint;
-    }
-
-    private static bool TryExtract(FilterNode node, int indexDepth, out string prop, out object? val)
-    {
-        prop = string.Empty;
-        val  = null;
-
-        switch (node)
-        {
-            case CompareNode { Op: CompareOp.Eq, RightProperty: null } cmp when cmp.Value is not null:
-                if (IsUnfiledHeaderValue(cmp.Property, cmp.Value)
-                    || !TryBloomHintKey(cmp.Property, indexDepth, out prop)) { prop = string.Empty; return false; }
-                val = cmp.Value;
-                return true;
-
-            // The hint the CompareNode it replaced would have given, in the index's spelling.
-            case TraceIdCompareNode { Op: CompareOp.Eq } tid:
-                if (!TryBloomHintKey(tid.Property, indexDepth, out prop)) { prop = string.Empty; return false; }
-                val = tid.Canonical;
-                return true;
-
-            case LevelNode lvl:
-                prop = ClefFields.Level;
-                val  = lvl.Level.ToSeqString();
-                return true;
-
-            case InNode inNode when inNode.Values.Length == 1 && inNode.Values[0] is { } only:
-                if (IsUnfiledHeaderValue(inNode.Property, only)
-                    || !TryBloomHintKey(inNode.Property, indexDepth, out prop)) { prop = string.Empty; return false; }
-                val = only;
-                return true;
-
-            case AndNode and:
-                if (TryExtract(and.Left, indexDepth, out prop, out val))  return true;
-                if (TryExtract(and.Right, indexDepth, out prop, out val)) return true;
-                return false;
-
-            default:
-                return false;
-        }
     }
 
     // ── Header-only shape ─────────────────────────────────────────────────────
@@ -606,9 +565,9 @@ public sealed class CompiledFilter : IPreparedFilter
     }
 
     /// <summary>
-    /// Same mapping for the single hint (<see cref="TryGetIndexHint"/>): what matters is whether
-    /// the field's VALUE is ever handed to an index. The key is EMPTY for the field whose value
-    /// is filed under no bucket — the message template.
+    /// The same mapping, asked whether the field's VALUE is ever handed to an index at all
+    /// (<see cref="EqualDemand"/>). The key is EMPTY for the field whose value is filed under no
+    /// bucket — the message template.
     /// </summary>
     private static bool TryBloomHintKey(string property, int indexDepth, out string key)
     {
@@ -663,65 +622,266 @@ public sealed class CompiledFilter : IPreparedFilter
     private static bool IsUnfiledHeaderValue(string property, object value) =>
         value is string { Length: 0 } && BuiltinFields.TryResolve(property, out _);
 
+    // ── What an index is asked ────────────────────────────────────────────────
+
     /// <summary>
-    /// Returns the runs of text a page's trigram filter can be asked for (from Contains / Like
-    /// nodes and free text).
-    /// Pre-computed once at <see cref="Compile"/> time — zero allocation per query.
+    /// What this filter requires of every row it matches, as an index can be asked it: the tree
+    /// the query executor puts to a group's page index (<c>QueryExecutor.PageQuestions</c>).
+    /// Null when the filter requires nothing an index holds, and then no page is ruled out.
+    /// Worked out once at <see cref="Compile"/> time — a field read for a query.
+    /// </summary>
+    internal IndexDemand? IndexDemand => _demand;
+
+    /// <summary>
+    /// The runs of text the filter's AND-chain requires (from Contains / StartsWith / EndsWith /
+    /// Like nodes and free text): the text leaves of <see cref="IndexDemand"/> that every
+    /// matching row must meet. What stands under an <c>or</c> is in the tree and not here.
     /// </summary>
     public IReadOnlyList<(string property, string text)> GetTrigramHints() => _trigramHints;
 
     /// <summary>
-    /// Returns all equality predicates from the AND-chain of the filter.
-    /// Used by QueryExecutor to ask a group's page index which of its pages can hold a row
-    /// that satisfies all of them (<c>PageIndexQuestion</c>).
+    /// The equalities on ONE value the filter's AND-chain requires, by index bucket: the
+    /// single-valued equalities of <see cref="IndexDemand"/> that every matching row must meet.
+    /// An <c>in</c> of several values and what stands under an <c>or</c> are in the tree and not
+    /// here.
     /// </summary>
     public IReadOnlyList<(string property, object? value)> GetInvertedHints() => _invertedHints;
 
-    private static IReadOnlyList<(string, object?)> BuildInvertedHints(FilterNode root, int indexDepth)
+    /// <summary>
+    /// The most alternatives one demand is made of: the values of an <c>in</c>, the branches of
+    /// an <c>or</c>. A page is asked for each of them, and a page's filter says "maybe" to a
+    /// value it does not hold once in so many times: past a few hundred alternatives nearly
+    /// every page says maybe to one of them, and the asking is all cost. A longer list or chain
+    /// has no demand, and its rows are read.
+    /// </summary>
+    internal const int MaxAlternatives = 256;
+
+    /// <summary>
+    /// The demand of a filter's tree (<see cref="Filtering.IndexDemand"/>): an <c>and</c>
+    /// requires the demand of each part that has one, an <c>or</c> the demand of one branch or
+    /// another — and has none when a branch has none, or the consumer would ask a page for the
+    /// other branches alone and pass over the rows that match through that one. Hints gathered
+    /// across the branches of an <c>or</c> and required TOGETHER did worse: they narrowed
+    /// <c>contains(a) or contains(b)</c> to the rows that hold both, and a branch whose term a
+    /// group did not hold dropped the whole group.
+    ///
+    /// <para>A <c>not</c> has no demand: what an index holds says where a value may be, never
+    /// where it is not.</para>
+    /// </summary>
+    private static IndexDemand? DemandOf(FilterNode node, int indexDepth)
     {
-        var list = new List<(string, object?)>(4);
-        CollectInvertedHints(root, indexDepth, list);
-        return list.Count == 0 ? Array.Empty<(string, object?)>() : list;
+        switch (node)
+        {
+            case AndNode:
+            {
+                var parts = new List<IndexDemand>(4);
+                GatherAll(node, indexDepth, parts);
+                return Every(parts);
+            }
+
+            case OrNode:
+            {
+                var branches = new List<IndexDemand>(4);
+                return GatherAny(node, indexDepth, branches) ? new IndexDemand.Any(branches.ToArray()) : null;
+            }
+
+            default:
+                return LeafDemand(node, indexDepth);
+        }
     }
 
-    private static void CollectInvertedHints(FilterNode node, int indexDepth, List<(string, object?)> out_)
+    /// <summary>The demands of an and-chain's parts, in the order the chain names them; a part with none is left out.</summary>
+    private static void GatherAll(FilterNode node, int indexDepth, List<IndexDemand> parts)
     {
-        // Asked first, because the node kinds it reads are ones the switch below gives no hint
-        // for (has / isDefined) or the wrong one (`@x.exists = …`, whose field has no value
-        // bucket to hint).
-        if (SelectsEventsWithAnException(node))
+        if (node is AndNode and)
         {
-            out_.Add(ExceptionPresentHint);
+            GatherAll(and.Left,  indexDepth, parts);
+            GatherAll(and.Right, indexDepth, parts);
             return;
         }
 
+        switch (DemandOf(node, indexDepth))
+        {
+            case null:
+                break;
+
+            // The runs of one LIKE, the terms of one free text: each is required as the chain's own parts are.
+            case IndexDemand.All all:
+                parts.AddRange(all.Parts);
+                break;
+
+            case { } one:
+                parts.Add(one);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The demands of an or-chain's branches; false when a branch has none, and when there are
+    /// more than <see cref="MaxAlternatives"/> — the chain then has no demand at all.
+    /// </summary>
+    private static bool GatherAny(FilterNode node, int indexDepth, List<IndexDemand> branches)
+    {
+        if (node is OrNode or)
+            return GatherAny(or.Left, indexDepth, branches) && GatherAny(or.Right, indexDepth, branches);
+
+        if (branches.Count == MaxAlternatives || DemandOf(node, indexDepth) is not { } branch) return false;
+        branches.Add(branch);
+        return true;
+    }
+
+    private static IndexDemand? LeafDemand(FilterNode node, int indexDepth)
+    {
+        // Asked first, because the node kinds it reads are ones the switch below gives no demand
+        // for (has / isDefined) or the wrong one (`@x.exists = …`, whose field has no value
+        // bucket to ask).
+        if (SelectsEventsWithAnException(node))
+            return new IndexDemand.Equal(ExceptionPresentHint.Property, [ExceptionPresentHint.Value], marker: true);
+
         switch (node)
         {
-            // `X = null` is deliberately not hinted: the evaluator treats a missing property
+            // `X = null` is deliberately not asked about: the evaluator treats a missing property
             // as null and matches, but the index only files events that carried an explicit
-            // nil, so what it holds is a subset of the matches. `A = B` is not hinted
+            // nil, so what it holds is a subset of the matches. `A = B` is not asked about
             // either — its right side is read off the event, so there is no value to look up.
             // Nor is a header field's empty string, which no bucket holds (IsUnfiledHeaderValue).
             case CompareNode { Op: CompareOp.Eq, RightProperty: null } cmp when cmp.Value is not null:
-                if (!IsUnfiledHeaderValue(cmp.Property, cmp.Value) && TryIndexKey(cmp.Property, indexDepth, out string cmpKey))
-                    out_.Add((cmpKey, cmp.Value));
-                break;
+                return EqualDemand(cmp.Property, [cmp.Value], indexDepth);
+
+            // The demand the CompareNode it replaced would have given, in the index's spelling.
             case TraceIdCompareNode { Op: CompareOp.Eq } tid:
-                if (TryIndexKey(tid.Property, indexDepth, out string tidKey)) out_.Add((tidKey, tid.Canonical));
-                break;
+                return TryIndexKey(tid.Property, indexDepth, out string tidKey)
+                    ? new IndexDemand.Equal(tidKey, [tid.Canonical])
+                    : null;
+
             case LevelNode lvl:
-                out_.Add((ClefFields.Level, lvl.Level.ToSeqString()));
-                break;
-            case InNode inNode when inNode.Values.Length == 1 && inNode.Values[0] is { } only:
-                if (!IsUnfiledHeaderValue(inNode.Property, only) && TryIndexKey(inNode.Property, indexDepth, out string inKey))
-                    out_.Add((inKey, only));
-                break;
-            case AndNode and:
-                CollectInvertedHints(and.Left,  indexDepth, out_);
-                CollectInvertedHints(and.Right, indexDepth, out_);
-                break;
-            // Deliberately skip OrNode — OR is too broad for intersection
+                return new IndexDemand.Equal(ClefFields.Level, [lvl.Level.ToSeqString()]);
+
+            // One demand for the list: a row that matches has ONE of the values, and has it as
+            // the equality on that value alone would find it (FilterEvaluator's InAgainst is the
+            // list's items tried one after another).
+            case InNode inNode when inNode.Values.Length is > 0 and <= MaxAlternatives:
+                return EqualDemand(inNode.Property, inNode.Values, indexDepth);
+
+            case ContainsNode ct:
+                return TextDemand(ct.Property, ct.Text, indexDepth);
+
+            case StartsWithNode sw:
+                return TextDemand(sw.Property, sw.Prefix, indexDepth);
+
+            // The end of a value is a run of its text like its start, and is read the same way
+            // (FilterEvaluator.EvalEndsWith): a page that holds no such run holds no such value.
+            case EndsWithNode ew:
+                return TextDemand(ew.Property, ew.Suffix, indexDepth);
+
+            case LikeNode like when IsTrigramCovered(like.Property, indexDepth):
+            {
+                // Every non-wildcard run long enough for a filter of text.
+                var runs = new List<IndexDemand>(2);
+                foreach (var run in like.Pattern.Split(LikeWildcards))
+                    if (run.Length >= 3) runs.Add(new IndexDemand.Text(like.Property, run));
+                return Every(runs);
+            }
+
+            // Each 3+ char term is put to a page's filters of text, which hold text under no
+            // property. Only from an index that filed the text of every level free text searches:
+            // FilterEvaluator matches a term in a string FullIndexDepth levels down, and an index
+            // flattened less never held it.
+            case FreeTextNode ft when indexDepth >= FilterEvaluator.MaxFlattenDepth:
+            {
+                var terms = new List<IndexDemand>(2);
+                foreach (var term in ft.Terms)
+                    if (term.Length >= 3) terms.Add(new IndexDemand.Text(string.Empty, term));
+                return Every(terms);
+            }
+
+            default:
+                return null;
         }
+    }
+
+    /// <summary>All of <paramref name="parts"/>: null for none, the part itself for one.</summary>
+    private static IndexDemand? Every(List<IndexDemand> parts) => parts.Count switch
+    {
+        0 => null,
+        1 => parts[0],
+        _ => new IndexDemand.All(parts.ToArray()),
+    };
+
+    /// <summary>
+    /// The demand of an equality on one of <paramref name="values"/>; null when an index holds
+    /// nothing for the property, or not every one of the values — a page asked for the others
+    /// alone would be passed over with the row in it.
+    /// </summary>
+    private static IndexDemand? EqualDemand(string property, object?[] values, int indexDepth)
+    {
+        foreach (object? value in values)
+            if (value is null || IsUnfiledHeaderValue(property, value)) return null;
+
+        if (TryIndexKey(property, indexDepth, out string key)) return new IndexDemand.Equal(key, values);
+
+        // The one field whose value is filed and has no bucket a filter can name — the message
+        // template: its demand has the empty key (TryBloomHintKey).
+        return TryBloomHintKey(property, indexDepth, out key) && key.Length == 0
+            ? new IndexDemand.Equal(string.Empty, values)
+            : null;
+    }
+
+    /// <summary>The demand of a run of text a predicate requires of <paramref name="property"/>; null for a run too short to have a trigram, and for a property whose text an index is never given.</summary>
+    private static IndexDemand? TextDemand(string property, string run, int indexDepth) =>
+        run.Length >= 3 && IsTrigramCovered(property, indexDepth) ? new IndexDemand.Text(property, run) : null;
+
+    /// <summary>
+    /// The demands of the filter's AND-chain as the lists a test or a probe reads them as
+    /// (<see cref="GetInvertedHints"/>, <see cref="GetTrigramHints"/>, <see cref="TryGetIndexHint"/>):
+    /// the parts of <paramref name="demand"/> every matching row must meet — its own parts when
+    /// it is an <c>and</c>, itself when it is one leaf, none when it is an <c>or</c>. Returns
+    /// whether one of them is an equality on a value an index holds, and gives the first.
+    /// </summary>
+    private static bool ChainOf(
+        IndexDemand? demand,
+        out IReadOnlyList<(string property, object? value)> equalities,
+        out IReadOnlyList<(string property, string text)> texts,
+        out string hintProperty, out object? hintValue)
+    {
+        List<(string property, object? value)>? equal = null;
+        List<(string property, string text)>?   text  = null;
+        bool hasHint = false;
+        hintProperty = string.Empty;
+        hintValue    = null;
+
+        IndexDemand[] chain = demand switch
+        {
+            null or IndexDemand.Any => [],
+            IndexDemand.All all     => all.Parts,
+            _                       => [demand],
+        };
+
+        foreach (var part in chain)
+        {
+            switch (part)
+            {
+                case IndexDemand.Text run:
+                    (text ??= new(4)).Add((run.Property, run.Run));
+                    break;
+
+                case IndexDemand.Equal { Values.Length: 1 } one:
+                    // The template's demand has no bucket to be listed under, and the mark of an
+                    // exception's presence is no value of the field it marks.
+                    if (one.Key.Length != 0) (equal ??= new(4)).Add((one.Key, one.Values[0]));
+                    if (!hasHint && !one.Marker)
+                    {
+                        hasHint      = true;
+                        hintProperty = one.Key;
+                        hintValue    = one.Values[0];
+                    }
+                    break;
+            }
+        }
+
+        equalities = equal is null ? [] : equal;
+        texts      = text  is null ? [] : text;
+        return hasHint;
     }
 
     // ── Exception presence: the one question the marker bucket can answer ─────
@@ -778,13 +938,6 @@ public sealed class CompiledFilter : IPreparedFilter
         }
     }
 
-    private static IReadOnlyList<(string, string)> BuildTrigramHints(FilterNode root, int indexDepth)
-    {
-        var list = new List<(string, string)>(4);
-        CollectTrigram(root, indexDepth, list);
-        return list.Count == 0 ? Array.Empty<(string, string)>() : list;
-    }
-
     /// <summary>
     /// Whether <c>IndexWalk</c> hands this filter-side property's text to the index's
     /// filters of text — the <see cref="TryIndexKey"/> question, asked of the other filters.
@@ -816,44 +969,4 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <c>LikeMatchFast</c> happily matched the stored <c>ae-dxb</c>.
     /// </summary>
     private static readonly char[] LikeWildcards = ['%', '_'];
-
-    private static void CollectTrigram(FilterNode node, int indexDepth, List<(string, string)> out_)
-    {
-        switch (node)
-        {
-            case ContainsNode ct when ct.Text.Length >= 3 && IsTrigramCovered(ct.Property, indexDepth):
-                out_.Add((ct.Property, ct.Text));
-                break;
-
-            case StartsWithNode sw when sw.Prefix.Length >= 3 && IsTrigramCovered(sw.Property, indexDepth):
-                out_.Add((sw.Property, sw.Prefix));
-                break;
-
-            case LikeNode like when IsTrigramCovered(like.Property, indexDepth):
-                // Extract every non-wildcard run long enough for the trigram index
-                foreach (var p in like.Pattern.Split(LikeWildcards))
-                    if (p.Length >= 3) out_.Add((like.Property, p));
-                break;
-
-            // Each 3+ char term is put to a page's trigram filter, which holds text under no
-            // property. Only from an index that
-            // trigrammed every level free text searches: FilterEvaluator matches a term in a
-            // string FullIndexDepth levels down, and an index flattened less never held it.
-            case FreeTextNode ft when indexDepth >= FilterEvaluator.MaxFlattenDepth:
-                foreach (var term in ft.Terms)
-                    if (term.Length >= 3) out_.Add((string.Empty, term));
-                break;
-
-            case AndNode and:
-                CollectTrigram(and.Left,  indexDepth, out_);
-                CollectTrigram(and.Right, indexDepth, out_);
-                break;
-
-            // Deliberately skip OrNode — the consumer intersects every hint as a
-            // conjunct (PageIndexQuestion), so hints gathered across OR branches
-            // narrowed `contains(a) or contains(b)` to rows containing BOTH, and an
-            // OR branch whose term was absent from a group dropped the whole group.
-            // Same rule, same reason as CollectInvertedHints above.
-        }
-    }
 }
