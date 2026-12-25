@@ -1,0 +1,51 @@
+@if (store.around(); as a) {
+  @if (phone()) {
+    <!-- ── The phone: three lines under the header, in place of the search row and the chips ── -->
+    <div class="ab-ph" role="status">
+      <div class="ab-ph-what">
+        <lucide-icon name="crosshair" [size]="13" class="ab-icon" />
+        <span class="ab-el"
+          >Around <span class="ab-mono">{{ a.anchor['@t'] | date: 'HH:mm:ss' }}</span
+          >@if (a.anchor['@service']) { · {{ a.anchor['@service'] }}}</span
+        >
+      </div>
+      <div class="ab-ph-row">
+        <ng-container *ngTemplateOutlet="scope; context: { $implicit: a }" />
+        <button type="button" class="ab-back-link" (click)="back.emit()">Back</button>
+      </div>
+      @if (filtered()) {
+        <div class="ab-ph-note">
+          <span>The filter is off while you look around</span>
+          @if (marked()) {
+            <span class="ab-legend"><i class="ab-dot"></i>matches your filter</span>
+          }
+        </div>
+      }
+    </div>
+  } @else {
+    <div class="ab" role="status">
+      <lucide-icon name="crosshair" [size]="13" class="ab-icon" />
+      <span class="ab-el"
+        >Surrounding events of <span class="ab-mono">{{ a.anchor['@t'] | date: 'd MMM HH:mm:ss.SSS' }}</span
+        >@if (a.anchor['@service']) { · {{ a.anchor['@service'] }}}</span
+      >
+      <ng-container *ngTemplateOutlet="scope; context: { $implicit: a }" />
+      @if (filtered()) {
+        <span class="ab-note">The filter is off while you look around</span>
+      }
+      <button type="button" class="btn primary ab-back" (click)="back.emit()">
+        Back to results<kbd class="ab-kbd">Esc</kbd>
+      </button>
+    </div>
+  }
+}
+
+<!-- An event that names no service has no "This service" to narrow to. -->
+<ng-template #scope let-a>
+  <div class="ab-seg" role="group" aria-label="Scope">
+    <button type="button" [class.on]="a.scope === 'service'" [attr.aria-pressed]="a.scope === 'service'"
+            [disabled]="!a.anchor['@service']" (click)="store.setAroundScope('service')">This service</button>
+    <button type="button" [class.on]="a.scope === 'all'" [attr.aria-pressed]="a.scope === 'all'"
+            (click)="store.setAroundScope('all')">All services</button>
+  </div>
+</ng-template>

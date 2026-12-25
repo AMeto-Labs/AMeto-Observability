@@ -12,6 +12,14 @@ internal static class CellSize
         {
             case null:     return 0;
             case string s: return 24 + 2L * s.Length;
+            case FoundInXml found:
+            {
+                // The names are the document's own strings, held by this place alone once it is gone.
+                long bytes = 72 + 2L * found.Text.Length + 8L * found.Path.Length;
+                foreach (string name in found.Path) bytes += 24 + 2L * name.Length;
+                return bytes;
+            }
+            case FromRow row: return 40 + Of(row.Value);
             case JsonElement element:
             {
                 // A copy of an element keeps 12 bytes for each of its tokens beside the text, which for

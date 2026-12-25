@@ -830,10 +830,10 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             Assert.Equal(1, engine.SpillFilesPending);
 
             int sinks = 0;
-            engine.IndexSinkFactory = (events, terms) =>
+            engine.IndexSinkFactory = () =>
             {
                 Interlocked.Increment(ref sinks);
-                return new Ameto.Indexing.SegmentIndexBuilder(events, 5, terms);
+                return new Ameto.Indexing.PageIndexBuilder();
             };
             WaitFor(() => engine.SpillFilesPending == 0 && engine.DespilledEvents == Spilled,
                     "the block to be despilled once the sink is wired", ShortGuard);
@@ -4144,23 +4144,24 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     }
 
     /// <summary>
-    /// An event with more text of its own than a tier may hold — a template of 4 M characters, an 8 MB
-    /// string, where the bound is 8 MB, beside an exception of a whole arena block, both text limits at
-    /// their most (8 MB) so that neither is cut — is written all the same: an empty tier takes it, an empty spill block takes the next while the first one's tier is
-    /// flushed, and none waits for room that no flush would make, the frozen tiers' budget of one such
-    /// tier's worth included. Each is there whole, in a segment of its own.
+    /// An event with more text of its own than a tier may hold — a template of 5 M characters, a
+    /// 10 MB string, where the bound is 8 MB, beside an exception of a whole arena block, both text
+    /// limits at their most (8 MB) so that neither is cut — is written all the same: an empty tier
+    /// takes it, an empty spill block takes the next while the first one's tier is flushed, and none
+    /// waits for room that no flush would make, the frozen tiers' budget of one such tier's worth
+    /// included. Each is there whole, in a segment of its own.
     /// </summary>
     [Fact]
     public async Task Events_with_more_text_of_their_own_than_a_tier_may_hold_are_written_one_a_tier()
     {
-        const int Events = 4, Chars = 4 * 1024 * 1024;
+        const int Events = 4, Chars = 5_000_000;
         int    trace = HotTierSegment.ExceptionBlockBytes - 64;
         byte[] exc   = new ExceptionInfo { Type = "E", Message = "m", StackTrace = new string('x', trace) }.ToBytes();
-        var opts   = Options(NewDir(), tierBytes: 64 * MB);
-        opts = new ServerOptions
+        string dir  = NewDir();
+        var    opts = new ServerOptions
         {
-            DataDirectory = opts.DataDirectory,
-            HotTier       = opts.HotTier,
+            DataDirectory = dir,
+            HotTier       = new HotTierOptions { MaxSizeBytes = 64 * MB, FlushConcurrency = 1, SpillEnabled = true, SpillMinFreeDiskBytes = 0 },
             Ingestion     = new IngestionOptions { MaxEventMessageBytes = 8 * (int)MB, MaxEventExceptionBytes = 8 * (int)MB },
         };
         var engine = EngineOn(opts, heapMb: 64, physicalMb: 64);
@@ -4168,9 +4169,8 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
         {
             Assert.Equal(8 * MB, engine.TierTextBytesForTest);
             Assert.Equal(8 * MB, engine.FrozenTextBudgetForTest);
-            Assert.True(HotTierSegment.ManagedBytesOf(new string('a', Chars + 1)) > engine.TierTextBytesForTest, "setup: the event's text fits the bound");
+            Assert.True(2L * Chars > engine.TierTextBytesForTest, "setup: the event's text fits the bound");
             Assert.InRange(exc.Length, HotTierSegment.ExceptionBlockBytes - 1024, HotTierSegment.ExceptionBlockBytes);   // setup: a whole block, and no more
-
             for (int i = 0; i < Events; i++)
             {
                 using var batch = OwnTextEvent(i, Chars, exc);
@@ -4182,12 +4182,12 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
             Assert.Equal(Events, events.Count);
             foreach (var (n, ev) in events)
             {
-                string number = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                Assert.Equal(Chars + number.Length, ev.Template.Length);
-                Assert.EndsWith(number, ev.Template, StringComparison.Ordinal);
+                Assert.Equal(Chars + 1, ev.Template.Length);
+                Assert.EndsWith(n.ToString(System.Globalization.CultureInfo.InvariantCulture), ev.Template, StringComparison.Ordinal);
                 Assert.Equal(trace, ev.Exception?.StackTrace?.Length);
             }
             Assert.Equal(Events, engine.ListSegments().Count);   // one a tier or a spilled block: no two shared one
+            Assert.Equal(0, engine.IngestTruncated);
         }
         finally { await engine.DisposeAsync(); }
     }
@@ -4197,8 +4197,7 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     /// the same data on a host with less memory, under a smaller tier. The log is read whole all the
     /// same: the tier a replay reads into is sized by its log and counts none of the log's text against
     /// a bound, so no event of it is refused — 12 MB of text here, where a tier is 8 MB and its text
-    /// bounded at 8. What holds that is the replay's count: it writes its events with no text of their
-    /// own, so no bound on the tier it reads into could refuse one.
+    /// bounded at 8.
     /// </summary>
     [Fact]
     public async Task A_wal_written_under_a_larger_bound_for_its_events_own_text_replays_whole_under_a_smaller_one()
@@ -4216,7 +4215,20 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
                 Assert.Equal(1, (await engine.WriteBatchAsync(batch, HangGuard)).Written);
             }
             Assert.Equal(Events, engine.LiveHotTier.Count);   // one tier took them all
-            await KillKeepingTheWalAsync(engine, dir);
+
+            ulong  walId  = engine.LiveWalSegmentId;
+            string wal    = Directory.GetFiles(Path.Combine(dir, "wal"), "*.wal").Single();
+            File.Copy(wal, wal + ".crash", overwrite: true);
+            bool pool = File.Exists(wal + ".pool");
+            if (pool) File.Copy(wal + ".pool", wal + ".pool.crash", overwrite: true);
+            await engine.DisposeAsync();
+            foreach (var f in Directory.GetFiles(Path.Combine(dir, "segments"), "*.seg"))
+            {
+                var parts = Path.GetFileNameWithoutExtension(f).Split('-');
+                if (ulong.TryParse(parts[1], out var id) && id >= walId && id < walId + 6) File.Delete(f);
+            }
+            File.Move(wal + ".crash", wal, overwrite: true);
+            if (pool) File.Move(wal + ".pool.crash", wal + ".pool", overwrite: true);
         }
         finally { await engine.DisposeAsync(); }
 
@@ -4233,8 +4245,6 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     /// tier may hold now — 12 MB, against a bound of 8 and a frozen-text budget of 8 — is despilled
     /// whole at the next start. Its tier is sized by the block, and a block that alone is past the
     /// budget is taken when no frozen tier holds any: it does not wait for room no flush would make.
-    /// As for a log, the despill writes its events with no text of their own; it charges the block's
-    /// text to the frozen tiers' budget once, as a whole.
     /// </summary>
     [Fact]
     public async Task A_spill_block_of_a_larger_bound_for_its_events_own_text_is_despilled_whole_under_a_smaller_one()

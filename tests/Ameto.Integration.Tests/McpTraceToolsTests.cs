@@ -177,7 +177,7 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         {
             // A profile made without a list of tools is given the log tools, and no other.
             Assert.Equal(
-                ["logs_aggregate", "logs_context", "logs_fields", "logs_overview", "logs_search"],
+                ["logs_aggregate", "logs_context", "logs_fields", "logs_overview", "logs_query", "logs_search"],
                 (await client.ListToolsAsync()).Select(static t => t.Name).Order(StringComparer.Ordinal));
             Assert.Contains("Ameto log tools", client.ServerInstructions);
             Assert.DoesNotContain("traces_", client.ServerInstructions);

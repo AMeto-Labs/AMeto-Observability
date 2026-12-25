@@ -11,7 +11,7 @@ import { NgTemplateOutlet, DatePipe } from '@angular/common';
 import { LucideAngularModule } from 'lucide-angular';
 
 import { EventDto, levelShort } from '../../../../core/models/event.model';
-import { SpanDto } from '../../../../core/models/span.model';
+import { SpanDto, TraceGap } from '../../../../core/models/span.model';
 import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet/bottom-sheet';
 import { MetricSeriesDto } from '../../../../core/models/metric.model';
 import { UserPreferencesService } from '../../../../core/services/user-preferences.service';
@@ -19,7 +19,12 @@ import { ApiService } from '../../../../core/services/api.service';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
+import { gapNote, noSpansGapNote, spansAfterReading } from '../../../../shared/utils/trace-gap';
+import { ReadAgainComponent } from '../../../../shared/components/read-again/read-again';
 import { JsonViewerComponent } from '../../../../shared/components/json-viewer/json-viewer';
+import { DocumentViewComponent } from '../../../../shared/components/document-view/document-view';
+import { DocTarget, PropDocument, propDocument } from '../../../../shared/utils/document-tree';
+import { jvJoinKey } from '../../../../shared/components/json-viewer/json-viewer.actions';
 import { MetricSparkComponent } from '../../../../shared/components/metric-spark/metric-spark';
 import { ModalComponent } from '../../../../shared/components/ui';
 import { PropertyMenuComponent } from '../../../../shared/components/property-menu/property-menu';
@@ -28,8 +33,12 @@ import {
 } from '../../../../shared/components/json-viewer/json-viewer.actions';
 import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services/overlay';
 import { appPath } from '../../../../shared/utils/app-url';
+import { fmtDateInput } from '../../../../shared/utils/time-range';
 import { tqlString } from '../../../../shared/utils/traceql';
+import { queryForField } from '../../../query/util/query-text';
 import { composeFilter } from '../../store/events-filter.util';
+import { TopValuesTarget, topValuesQuery } from '../../store/events-top-values.util';
+import { EventsTopValuesComponent, TopValuesRange } from '../events-top-values/events-top-values';
 
 export interface PropEntry {
   /** Full dot-path usable in filter expressions, e.g. "Payload.Customer.Id" */
@@ -42,6 +51,10 @@ export interface PropEntry {
   raw: unknown;
   /** True when the value is a non-empty object/array (rendered as an expandable JSON viewer) */
   isStructured: boolean;
+  /** The JSON or XML document the text is, when it is one */
+  doc?: PropDocument | null;
+  /** For the menu of a node inside a document: what writes its conditions; null when no filter reaches it */
+  node?: DocTarget | null;
 }
 
 function formatInline(v: unknown): string {
@@ -58,24 +71,6 @@ function formatFullValue(v: unknown): string {
   if (typeof v === 'string')  return v;
   if (typeof v === 'object')  { try { return JSON.stringify(v, null, 2); } catch { return String(v); } }
   return String(v);
-}
-
-/** Safe identifier as accepted by the server-side lexer (letter/digit/_/@). */
-const IDENT_RE = /^[A-Za-z_@][A-Za-z0-9_@]*$/;
-
-/**
- * Append a child segment to a property path, using bracket notation when the
- * segment contains characters the filter lexer cannot consume as an identifier
- * (hyphens, spaces, slashes, etc.).
- *   joinPath('Headers', 'Foo')               → 'Headers.Foo'
- *   joinPath('Headers', 'Api-Request-Id')    → "Headers['Api-Request-Id']"
- *   joinPath('',        'My-Top')            → "['My-Top']"
- */
-function joinPath(prefix: string, key: string): string {
-  if (IDENT_RE.test(key))
-    return prefix ? `${prefix}.${key}` : key;
-  const escaped = key.replace(/'/g, "\\'");
-  return `${prefix}['${escaped}']`;
 }
 
 /** Top-level keys promoted to dedicated rows in the detail panel — skip in the generic props list. */
@@ -103,12 +98,14 @@ export function buildProps(obj: Record<string, unknown>, service?: string): Prop
     if (PROMOTED_KEYS.has(k)) continue;
     if (SERVICE_COPY_KEYS.has(k) && service !== undefined && v === service) continue;
     const structured = v !== null && typeof v === 'object' && Object.keys(v as object).length > 0;
+    const path = jvJoinKey('', k);
     out.push({
-      path: joinPath('', k),
+      path,
       label: k,
       value: structured ? '' : formatInline(v),
       raw: v,
       isStructured: structured,
+      doc: propDocument(v, path),
     });
   }
   return out;
@@ -189,7 +186,8 @@ function wfFmtMs(ms: number): string {
   selector: 'app-event-detail',
   imports: [
     LucideAngularModule, NgTemplateOutlet, DatePipe, JsonViewerComponent, MetricSparkComponent,
-    ModalComponent, PropertyMenuComponent, BottomSheetComponent,
+    ModalComponent, PropertyMenuComponent, BottomSheetComponent, EventsTopValuesComponent, DocumentViewComponent,
+    ReadAgainComponent,
   ],
   providers: [JsonViewerActions],
   templateUrl: './event-detail.html',
@@ -213,6 +211,15 @@ export class EventDetailComponent {
   touch = input<boolean>(false);
   filterSelected = output<string>();
   seekRequested  = output<{ from: Date; to: Date }>();
+  /** Offers "Surrounding events" in the Timestamp menu. Off where the host has no list to show them in. */
+  surrounding = input<boolean>(false);
+  /** "Surrounding events" was picked for this event. */
+  surroundingRequested = output<void>();
+  /**
+   * Offers "Top values" in the property menus and the Service menu: the host's range, read when
+   * the count is asked. Null where the host has no list whose events to count.
+   */
+  topValuesRange = input<TopValuesRange | null>(null);
   /** Bind a timestamp to one side of the parent time-range inputs. */
   timeRangeBound = output<{ side: 'from' | 'to'; date: Date }>();
   /** Header close button — the parent hides the drawer. */
@@ -232,10 +239,21 @@ export class EventDetailComponent {
   menuPos   = signal({ x: 0, y: 0 });
   /** Shared property menu for a scalar top-level property (same menu the Traces page uses). */
   propMenu = signal<{ entry: PropEntry } | null>(null);
+  /**
+   * The property whose most frequent values are shown: in place of the Overview, or on a touch
+   * screen in a sheet over the event (design canvas, "LogsNext-top-values", "LogsNext-groups-phone").
+   */
+  topValues = signal<TopValuesTarget | null>(null);
+  /** Whether the menus offer it: the host gave a range, and the page's filter is one a count can be asked of. */
+  canTopValues = computed(() => this.topValuesRange() !== null && topValuesQuery(this.currentFilter(), '@service') !== null);
 
   // ── Trace waterfall state ─────────────────────────────────────────────
   readonly traceSpans        = signal<SpanDto[]>([]);
   readonly traceSpansLoading = signal(false);
+  /** Why the trace may have spans that are not shown; null — it was read whole. */
+  readonly traceGap          = signal<TraceGap | null>(null);
+  readonly gapNote           = gapNote;
+  readonly noSpansGapNote    = noSpansGapNote;
   readonly selectedWfSpan    = signal<SpanDto | null>(null);
   readonly lastFetchedTid    = signal('');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -275,10 +293,15 @@ export class EventDetailComponent {
     this.jvActions.menu.pipe(takeUntilDestroyed()).subscribe(req => this.openPropMenuFor({
       path: req.path,
       label: req.path,
-      value: req.isContainer ? '' : formatInline(req.rawValue),
+      value: req.isContainer && !req.doc ? '' : formatInline(req.rawValue),
       raw: req.rawValue,
-      isStructured: req.isContainer,
+      isStructured: req.isContainer && !req.doc,
+      node: req.doc?.target,
     }, req.origin, req.x, req.y));
+    this.jvActions.full.pipe(takeUntilDestroyed()).subscribe(document => {
+      this.valueModal.set(document);
+      this.valueModalOpen.set(true);
+    });
 
     // The detail now shows one event at a time via a required input. Reset all
     // local UI state (tab, open menu, fetched-trace/metric caches) whenever the
@@ -290,6 +313,7 @@ export class EventDetailComponent {
         this.metricsSubRef?.unsubscribe();
         this.menuType.set(null);
         this.propMenu.set(null);
+        this.topValues.set(null);
         this.jsonSearch.set('');
         this.messageModalOpen.set(false);
         this.valueModalOpen.set(false);
@@ -297,6 +321,7 @@ export class EventDetailComponent {
         this.detailTab.set(this.hasException() ? 'exception' : 'overview');
         this.lastFetchedTid.set('');
         this.traceSpans.set([]);
+        this.traceGap.set(null);
         this.traceSpansLoading.set(false);
         this.selectedWfSpan.set(null);
         this.lastFetchedMetricId = '';
@@ -313,19 +338,11 @@ export class EventDetailComponent {
       if (this.lastFetchedTid() === tid) return;
 
       untracked(() => {
-        this.traceSubRef?.unsubscribe();
         this.lastFetchedTid.set(tid);
-        this.traceSpansLoading.set(true);
         this.traceSpans.set([]);
+        this.traceGap.set(null);
         this.selectedWfSpan.set(null);
-
-        this.traceSubRef = this.api.getTrace(tid).subscribe({
-          next: spans => {
-            this.traceSpans.set([...spans].sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
-            this.traceSpansLoading.set(false);
-          },
-          error: () => this.traceSpansLoading.set(false),
-        });
+        this.readTrace(tid);
       });
     });
 
@@ -428,6 +445,27 @@ export class EventDetailComponent {
         }
       });
     });
+  }
+
+  private readTrace(tid: string): void {
+    const before = this.traceSpans();
+    this.traceSubRef?.unsubscribe();
+    this.traceSpansLoading.set(true);
+    this.traceSubRef = this.api.getTrace(tid).subscribe({
+      next: ({ spans, gap }) => {
+        this.traceSpansLoading.set(false);
+        this.traceGap.set(gap);
+        const all = spansAfterReading(spans, gap, before), selected = this.selectedWfSpan()?.spanId;
+        this.traceSpans.set(all);
+        this.selectedWfSpan.set(all.find(s => s.spanId === selected) ?? null);
+      },
+      error: () => this.traceSpansLoading.set(false),
+    });
+  }
+
+  /** The button on a trace that lacks spans for now. */
+  readTraceAgain(): void {
+    if (!this.traceSpansLoading()) this.readTrace(this.lastFetchedTid());
   }
 
   ngOnDestroy(): void {
@@ -705,11 +743,13 @@ export class EventDetailComponent {
 
   /**
    * The property's condition: `path = value` / `path <> value` for a value; for an object or
-   * array, which no literal can equal, `has(path)` / `not has(path)`.
+   * array, which no literal can equal, `has(path)` / `not has(path)`. A node of a document
+   * writes its own; '' for one no filter reaches.
    */
   private propPredicate(neq: boolean): string {
     const m = this.propMenu();
-    if (!m) return '';
+    if (!m || m.entry.node === null) return '';
+    if (m.entry.node) return m.entry.node.condition(neq);
     if (m.entry.isStructured) return `${neq ? 'not ' : ''}has(${m.entry.path})`;
     return `${m.entry.path} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`;
   }
@@ -726,19 +766,52 @@ export class EventDetailComponent {
   /** The ⋮ of the phone's rows; the drawer's rows keep their filter glyph. */
   menuIcon = computed(() => this.phone() ? 'ellipsis-vertical' : 'list-filter');
 
-  /** The value's path with every array index as `[%]` — null when there is none, or for an
-   *  object / array, which has no equality to ask of each element. */
-  propWildcard = computed<string | null>(() => {
+  /** The value's condition asked of any element: its path with every array index as `[%]`, or
+   *  what a node of a document writes for the element that repeats. Null when nothing repeats,
+   *  and for an object / array, which has no equality to ask of each element. */
+  private anyPredicate(neq: boolean): string | null {
     const m = this.propMenu();
-    return m && !m.entry.isStructured ? jvWildcard(m.entry.path) : null;
-  });
+    if (!m || m.entry.isStructured) return null;
+    if (m.entry.node !== undefined) return m.entry.node?.any?.(neq) ?? null;
+    const wild = jvWildcard(m.entry.path);
+    return wild && `${wild} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`;
+  }
+  propWildcard = computed(() => this.anyPredicate(false));
+
+  /** Whether the menu may offer the whole traces of the value: this event has one, and the value a condition. */
+  propTraceable = computed(() => !!this.traceId() && !!this.propCondition());
+
+  /** Replace the query with every event of the traces that have an event with this value. */
+  propWholeTraces(): void {
+    const pred = this.propPredicate(false);
+    if (pred) this.filterSelected.emit(`@tr in (select @tr where ${pred})`);
+    this.propMenu.set(null);
+  }
 
   /** Replace the query with the value's condition asked of any element: `items[%].id = 5`. */
   propAnyElement(neq: boolean): void {
-    const m = this.propMenu();
-    const wild = this.propWildcard();
-    if (m && wild) this.filterSelected.emit(`${wild} ${neq ? '<>' : '='} ${jvLiteral(m.entry.raw)}`);
+    const pred = this.anyPredicate(neq);
+    if (pred) this.filterSelected.emit(pred);
     this.propMenu.set(null);
+  }
+
+  /**
+   * The Query page with the property as a column, of the events that have it: what its values are is
+   * asked there, not which event has this one. The window is the page's own while the event is in it.
+   */
+  propOpenInQuery(): void {
+    const m = this.propMenu();
+    this.propMenu.set(null);
+    if (!m || m.entry.node === null) return;
+    const at     = Date.parse(this.event()['@t']);
+    const halfDay = 12 * 3_600_000;
+    const params = new URLSearchParams({ q: queryForField(m.entry.node?.expr ?? m.entry.path, m.entry.label) });
+    if (Date.now() - at > 2 * halfDay) {
+      params.set('preset', 'custom');
+      params.set('from', fmtDateInput(new Date(at - halfDay)));
+      params.set('to',   fmtDateInput(new Date(at + halfDay)));
+    }
+    window.open(appPath(`/query?${params}`), '_blank');
   }
 
   /** Opens the full-value modal for the active scalar property — the row clamps
@@ -786,6 +859,40 @@ export class EventDetailComponent {
     this.propMenu.set(null);
   }
 
+  /**
+   * Whether the menu offers "Top values": for a value of a property. An object or a list has no
+   * value to count, and a node of a JSON or XML document is not counted yet.
+   */
+  propCountable = computed(() => {
+    const m = this.propMenu();
+    return !!m && this.canTopValues() && !m.entry.isStructured && m.entry.node === undefined;
+  });
+
+  /** "Top values" of the property the menu is open on. */
+  propTopValues(): void {
+    const m = this.propMenu();
+    if (m && this.propCountable()) this.openTopValues({ path: m.entry.path, label: m.entry.label });
+  }
+
+  /** "Top values" of the Service menu: the services of the filter's events. */
+  serviceTopValues(): void {
+    this.openTopValues({ path: '@service', label: 'Service' });
+  }
+
+  /** One menu's item either way: the menu goes, and the view takes the Overview's place — or, on a touch screen, a sheet. */
+  private openTopValues(target: TopValuesTarget): void {
+    this.propMenu.set(null);
+    this.menuType.set(null);
+    this.topValues.set(target);
+    if (!this.touch()) this.detailTab.set('overview');
+  }
+
+  /** A row's `=` or `≠`, or "Open as table": the page's to run. The sheet goes; the drawer's view stays for the new filter. */
+  onTopValuesFilter(filter: string): void {
+    if (this.touch()) this.topValues.set(null);
+    this.filterSelected.emit(filter);
+  }
+
   /** Cross-signal jump: open the Traces page filtered by this attribute. */
   propFindInTraces(): void {
     const m = this.propMenu();
@@ -822,7 +929,7 @@ export class EventDetailComponent {
   }
 
   /**
-   * Escape closes the innermost open layer: context menu → modal → the drawer itself.
+   * Escape closes the innermost open layer: context menu → modal → the top values → the drawer itself.
    * Ignores an already-consumed key (e.g. the filter autocomplete calls preventDefault
    * on Escape) so one press never collapses two layers at once.
    */
@@ -835,6 +942,7 @@ export class EventDetailComponent {
     if (this.menuType())          { this.menuType.set(null);          return; }
     if (this.valueModalOpen())    { this.valueModalOpen.set(false);   return; }
     if (this.messageModalOpen())  { this.messageModalOpen.set(false); return; }
+    if (this.topValues())         { this.topValues.set(null);         return; }
     this.closed.emit();
   }
 
@@ -846,6 +954,11 @@ export class EventDetailComponent {
 
   findTo(): void {
     this.seekRequested.emit({ from: new Date(0), to: new Date(this.event()['@t']) });
+    this.menuType.set(null);
+  }
+
+  lookAround(): void {
+    this.surroundingRequested.emit();
     this.menuType.set(null);
   }
 

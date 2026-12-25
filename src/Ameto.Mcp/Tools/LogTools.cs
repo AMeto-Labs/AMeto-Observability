@@ -136,7 +136,7 @@ internal sealed class ToolCall
 }
 
 /// <summary>
-/// The five built-in log tools. Each reads through the ordinary query executor — the same
+/// The built-in log tools. Each reads through the ordinary query executor — the same
 /// filters, indexes and tier merge as the Logs page — and differs from the page only in what it
 /// does with the result: narrows it to what the profile may see, hides what the rules hide, and
 /// writes it in as few characters as carry the meaning.
@@ -153,6 +153,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         BuiltInTools.Overview  => OverviewAsync(call, ct),
         BuiltInTools.Search    => SearchAsync(call, ct),
         BuiltInTools.Aggregate => AggregateAsync(call, ct),
+        BuiltInTools.Query     => new QueryTool(executor, storage, store).RunAsync(call, ct),
         BuiltInTools.Context   => ContextAsync(call, ct),
         BuiltInTools.Fields    => FieldsAsync(call, ct),
         _                      => Task.FromResult(ToolResult.Refused(RefusalKind.Input, $"There is no tool named '{tool}'.")),
@@ -398,7 +399,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         bool trimmed = false;
         foreach (var ev in page.Events)
         {
-            var own    = new MaskStats();
+            var own    = new MaskStats(stats);
             var masked = policy.Mask(ev, own, spec.Fields);
             bool known = seen.Contains(masked.Template);
             int cost   = EventTable.CostOf(masked, seen);
@@ -479,8 +480,10 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         foreach (var row in result.Rows)
         {
             var cells = new string?[header.Count];
+            // The events of a group are all of services the rules treat alike, and its key is shown as they show it.
+            IReadOnlyList<string> services = query.Apart is null ? call.Profile.Services : [policy.KindOf(row.Service)];
             for (int k = 0; k < row.Key.Length; k++)
-                cells[k] = GroupKey(query.Keys[k].Property, row.Key[k], policy, stats, call.Profile.Services) is { } key ? EventTable.Cell(key) : null;
+                cells[k] = GroupKey(query.Keys[k].Property, row.Key[k], policy, stats, services) is { } key ? EventTable.Cell(key) : null;
             for (int v = 0; v < row.Values.Length; v++)
                 cells[row.Key.Length + v] = Cell(query.Aggregates[v], row.Values[v], policy, stats, call.Profile.Services);
             rows.Add(cells);
@@ -495,13 +498,8 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             sb.Append("note: PARTIAL — ").Append(result.PartialReason ?? "the scan stopped early").Append(". The numbers are floors, not totals.\n");
         if (result.GroupsFound > result.Rows.Count)
             sb.Append("note: ").Append(result.Rows.Count).Append(" of ").Append(result.GroupsFound).Append(" groups shown, largest first.\n");
-        if (leftOut.Total > 0)
-        {
-            // A sum that silently lacks some of its values is a wrong sum that looks like a right one.
-            sb.Append("note: ").Append(leftOut.Total).Append(leftOut.Total == 1 ? " value was" : " values were")
-              .Append(" left out of sum, min, max and avg: by their digits they are card numbers or IINs, which an answer does not carry. count() counts them.\n");
-            stats.Merge(leftOut);
-        }
+        AppendLeftOut(sb, leftOut);
+        stats.Merge(leftOut);
         sb.Append('\n');
         EventTable.WriteGrid(sb, header, rows);
 
@@ -514,6 +512,21 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             Stats  = stats,
             Filter = asWritten,
         };
+    }
+
+    /// <summary>
+    /// The values no sum, minimum, maximum, average or percentile of a table is made of (<see cref="MaskingPolicy.AdmitsToAggregate"/>):
+    /// one that silently lacks some of its values is a wrong one that looks right.
+    /// </summary>
+    internal static void AppendLeftOut(StringBuilder sb, MaskStats leftOut)
+    {
+        if (leftOut.Total > 0)
+            sb.Append("note: ").Append(leftOut.Total).Append(leftOut.Total == 1 ? " value was" : " values were")
+              .Append(" left out of sum, min, max, avg and percentiles: by their digits they are card numbers or IINs, which an answer does not carry. count() counts them.\n");
+        if (leftOut.NumbersInText > 0)
+            sb.Append("note: ").Append(leftOut.NumbersInText).Append(leftOut.NumbersInText == 1 ? " value was" : " values were")
+              .Append(" left out of sum, min, max, avg and percentiles: numbers stored as text, more often identifiers than measurements. count() counts them, " +
+                      "and an administrator lets them in with a 'keep' rule on the field.\n");
     }
 
     /// <summary>
@@ -717,7 +730,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
             var timeline = new List<MaskedEvent>(before + after + 1);
             if (older is not null)
                 for (int i = older.Events.Count - 1; i >= 0; i--) timeline.Add(policy.Mask(older.Events[i], stats));
-            timeline.Add(policy.Mask(target, new MaskStats()));   // counted once, above
+            timeline.Add(policy.Mask(target, new MaskStats(stats)));   // counted once, above
             if (newer is not null)
                 foreach (var ev in newer.Events) timeline.Add(policy.Mask(ev, stats));
 
@@ -734,7 +747,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
                 target.Timestamp - half, target.Timestamp + half, null, QueryDirection.Forward, null, null, profile, 60, ct);
             if (trace.Events.Count > 1)
             {
-                var masked = trace.Events.ConvertAll(ev => policy.Mask(ev, ev.Id.RawValue == id ? new MaskStats() : stats));
+                var masked = trace.Events.ConvertAll(ev => policy.Mask(ev, ev.Id.RawValue == id ? new MaskStats(stats) : stats));
                 sb.Append("\nsame trace ").Append(traceId).Append(" (oldest first)\n");
                 EventTable.WriteTimeline(sb, masked, id, withService: true, maxChars: call.BudgetChars - sb.Length);
                 if (trace.More) sb.Append("… the trace has more events\n");
@@ -787,7 +800,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
 
             // The properties alone: this answer shows no template and no exception, so neither
             // is read, and nothing in them is counted as hidden.
-            var (masked, storedNames) = policy.MaskProperties(ev, new MaskStats());
+            var (masked, storedNames) = policy.MaskProperties(ev, new MaskStats(stats));
             var raw = ev.Properties;
             HashSet<string>? shown = null;
             for (int i = 0; i < masked.Count; i++)

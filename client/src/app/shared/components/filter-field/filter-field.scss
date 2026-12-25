@@ -31,6 +31,22 @@
   line-height: var(--lh-ui);
 }
 
+/* Off: one colour, the muted one, and a badge after the text that says so. */
+.filter-hl--off { color: var(--txt-dim); }
+.filter-off {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: .02em;
+  line-height: 14px;
+  vertical-align: 1px;
+}
+
 /* Token colours */
 .filter-hl ::ng-deep .fh-str   { color: var(--lvl-i);      }
 .filter-hl ::ng-deep .fh-kw    { color: var(--accent);      }

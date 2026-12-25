@@ -33,8 +33,8 @@ public sealed class SubqueryTests : IDisposable
         var opts = new ServerOptions { DataDirectory = _dir };
         _engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         _run   = new StatementExecutor(_query, _engine);
 
         for (int i = 0; i < 200; i++) Operation(i);
@@ -411,7 +411,7 @@ public sealed class SubqueryTests : IDisposable
     [InlineData("@tr in (select @tr where A = 1", "Expected ')' at the end of 'in (select …)'")]
     [InlineData("@tr in (select @tr where )", "'where' needs a filter expression")]
     [InlineData("@tr in (select @tr) and A = 1", "Expected 'where' at pos 18")]
-    [InlineData("@tr in (select @tr from spans where A = 1)", "cannot be queried yet")]
+    [InlineData("@tr in (select @tr from metrics where A = 1)", "cannot be queried yet")]
     [InlineData("@tr in (select @tr from logs where A = 1)", "Unknown source 'logs'")]
     [InlineData("@tr in (select Items[%].id where A = 1)", "[%]")]
     [InlineData("Items[%].id in (select @tr where A = 1)", "without [%]")]
@@ -435,7 +435,7 @@ public sealed class SubqueryTests : IDisposable
     public void Where_a_filter_is_asked_of_one_event_at_a_time_a_subquery_is_refused(string filter)
     {
         Assert.Contains("needs a query of its own", Assert.Throws<FormatException>(() => CompiledFilter.Compile(filter)).Message);
-        Assert.Contains("needs a query of its own",
+        Assert.Contains("a subquery",
                         Assert.Throws<FormatException>(() => AggregationParser.Parse("select count(*) where " + filter)).Message);
         Assert.True(FilterScan.HasSubquery(filter));
         Assert.NotNull(AggregationParser.ParseStatement("select count(*) where " + filter).Aggregation);

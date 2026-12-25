@@ -1,0 +1,137 @@
+/* A document in a property (canvas, "JSON и XML в событии — сразу деревом"). Structure in the code
+   font, like the JSON tab: this is the one place of the Properties list that is code. */
+:host { display: block; min-width: 0; }
+
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; border-radius: 3px; }
+lucide-icon { display: inline-flex; flex: none; }
+
+.dv-folded, .dv-fold { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--txt-dim); }
+.dv-folded { width: 100%; }
+.dv-folded:hover .dv-preview { color: var(--txt); }
+
+.dv-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-semibold);
+  line-height: 15px;
+  letter-spacing: .04em;
+  color: #5EEAD4;
+  background: color-mix(in srgb, #5EEAD4 14%, transparent);
+
+  &[data-format='json'] { color: #C4B5FD; background: color-mix(in srgb, #C4B5FD 14%, transparent); }
+}
+.dv-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+  color: var(--txt-muted);
+}
+
+.dv-head { display: flex; align-items: center; gap: 6px; min-height: 22px; margin-bottom: 3px; }
+.dv-grow { flex: 1; }
+.dv-size { font-size: var(--fs-meta); color: var(--txt-dim); }
+
+.dv-seg {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+
+  button { height: 18px; padding: 0 8px; font-family: var(--font-ui); font-size: var(--fs-meta); color: var(--txt-muted); }
+  button + button { border-left: 1px solid var(--border); }
+  button:hover { color: var(--txt); }
+  button.on { color: var(--accent); background: var(--accent-soft); }
+}
+.dv-ask {
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-meta);
+
+  &:hover { background: var(--surface-hover); }
+}
+.dv-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  color: var(--txt-dim);
+
+  &:hover { color: var(--txt); background: var(--surface-hover); }
+}
+
+.dv-tree, .dv-text {
+  margin: 0 0 4px;
+  border: 1px solid var(--border-sub);
+  border-radius: 6px;
+  background: var(--bg);
+  font-family: var(--font-code);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-ui);
+}
+.dv-tree { padding: 3px 0; }
+.dv-text { max-height: 480px; padding: 8px 10px; overflow: auto; color: var(--txt); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dv-text--start { max-height: 63px; padding-bottom: 0; overflow: hidden; }
+.dv-word { margin: 0 0 4px; font-size: var(--fs-meta); color: var(--txt-dim); }
+
+.dv-line {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 21px;
+  padding-right: 6px;
+
+  &:hover { background: var(--surface-hover); }
+}
+.dv-menu {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 3px;
+  color: var(--txt-dim);
+  opacity: 0;
+
+  &:hover { color: var(--accent); }
+  &:focus-visible { opacity: 1; }
+}
+.dv-line:hover > .dv-menu { opacity: 1; }
+
+/* The guides of the levels above, one every 16px, under the chevrons they belong to. */
+.dv-indent {
+  flex: none;
+  align-self: stretch;
+  width: calc(var(--depth) * 16px);
+  background: repeating-linear-gradient(to right, transparent 0 5px, var(--border-sub) 5px 6px, transparent 6px 16px);
+}
+.dv-node, .dv-leaf { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 21px; }
+.dv-node { flex: 1; color: var(--txt-dim); }
+.dv-leaf { padding-left: 16px; }
+.dv-name { flex: none; color: var(--info); }
+.dv-name[data-kind='attribute'] { color: #F9A8D4; }
+.dv-name[data-kind='text'] { color: var(--txt-dim); }
+.dv-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--txt); }
+.dv-note { font-size: var(--fs-meta); color: var(--txt-dim); white-space: nowrap; }
+.dv-more { padding-left: 16px; color: var(--accent); }
+
+/* A finger's size where there is no hover to bring the menu out. */
+:host-context(.touch) {
+  .dv-menu { width: 32px; height: 32px; opacity: 1; }
+  .dv-line, .dv-node, .dv-leaf { min-height: 36px; }
+  .dv-folded { min-height: 32px; }
+  .dv-head { min-height: 32px; }
+  .dv-seg button { height: 28px; padding: 0 12px; }
+  .dv-icon, .dv-ask { height: 28px; min-width: 28px; }
+}

@@ -1,3 +1,12 @@
+## Upgrading from 1.0.7.161 or earlier
+
+Log files written by those releases are **set aside, not read or converted**: log segments have a new format (v8).
+The first start after the upgrade renames each older log segment to `*.seg.old` and leaves it on disk; its events are
+no longer in searches, counts or alert rules. Retention removes each such file when the period of its own events has
+passed, and until then a rollback to the earlier release reads it again once it is renamed back. Metrics, traces,
+settings and accounts are not affected. A cluster is upgraded as a whole. The details and the steps of a rollback:
+[docs/CONFIGURATION.md](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/docs/CONFIGURATION.md), "Log segments (`*.seg`), v7 → v8".
+
 ## Install
 
 Self-contained binaries — **no runtime to install**. The server listens on

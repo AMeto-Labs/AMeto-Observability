@@ -149,6 +149,183 @@ public sealed class GroupQueryTests
         Assert.Equal(3, result.GroupsFound);
     }
 
+    /// <summary>For a caller that does not show the keys as they are stored: their order would tell of them.</summary>
+    [Fact]
+    public async Task Rows_alike_come_in_the_order_met_when_the_keys_may_not_order_them()
+    {
+        LogEvent[] events = [.. "dbca".Select((g, i) => Event((uint)i, ("G", g.ToString()), ("N", 1L)))];
+        async Task<string> Order(string text, bool byKey)
+        {
+            var q = Q(text);
+            var result = await new GroupExecutor(new StubExecutor(events), 1000, 1 << 20).ExecuteAsync(
+                new GroupQuery { Keys = q.Keys, Values = q.Values, Columns = q.Columns, OrderBy = q.OrderBy, Limit = q.Limit, TiesByKey = byKey }, null, null);
+            return string.Concat(result.Rows.Select(static r => r[0]));
+        }
+        Assert.Equal("abcd", await Order("select G, max(N where N > 0) from events group by G", byKey: true));
+        Assert.Equal("dbca", await Order("select G, max(N where N > 0) from events group by G", byKey: false));
+        Assert.Equal("dbca", await Order("select G, max(N) as m from events group by G order by m", byKey: false));
+        Assert.Equal("db",   await Order("select G, max(N where N > 0) from events group by G limit 2", byKey: false));
+
+        var plain = AggregationParser.Parse("select count(*) group by G");
+        async Task<string> Counted(bool byKey) => string.Concat((await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(new AggregationQuery
+        {
+            Aggregates = plain.Aggregates, Keys = plain.Keys, TiesByKey = byKey,
+        }, null, null)).Rows.Select(static r => r.Key[0]));
+        Assert.Equal("abcd", await Counted(byKey: true));
+        Assert.Equal("dbca", await Counted(byKey: false));
+    }
+
+    [Fact]
+    public async Task A_caller_may_keep_a_value_out_of_a_measurement_and_of_nothing_else()
+    {
+        var q      = Q("select sum(D), avg(D), min(D), max(D), count(D), first(D), list(D) from events");
+        var asked  = new List<GroupValueKind>();
+        var result = await new GroupExecutor(new StubExecutor([Event(1, ("D", 5L)), Event(2, ("D", 100L)), Event(3, ("D", 7L))]), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys = q.Keys, Values = q.Values, Columns = q.Columns, OrderBy = q.OrderBy, Limit = q.Limit,
+                Admits = (column, value) => { asked.Add(column.Kind); return value is not 100L; },
+            }, null, null);
+        Assert.Equal(["12|6|5|7|3|5|[5,100,7]"], Rows(result));
+        Assert.Equal([GroupValueKind.Sum, GroupValueKind.Avg, GroupValueKind.Min, GroupValueKind.Max], asked.Distinct());
+    }
+
+    /// <summary>For a caller that judges a value by where it stands, which an XPath need not say.</summary>
+    [Theory]
+    [InlineData("//Code",             "Reply/Item/Code",    "7",                              false)]
+    [InlineData("//Code/text()",      "Reply/Item/Code",    "7",                              false)]
+    [InlineData("//@*",               "Reply/Item/id",      "i1",                             false)]
+    [InlineData("/*/*[1]",            "Reply/Item",         "<Item id=\"i1\"><Code>7</Code></Item>", true)]
+    [InlineData("//*[local-name()=''Note'']", "Reply/Note", "n",                              false)]
+    [InlineData("/",                  "Reply",              null,                             true)]
+    public async Task What_an_XPath_finds_comes_with_its_place(string xpath, string path, string? text, bool isMarkup)
+    {
+        const string document = "<Reply><Item id=\"i1\"><Code>7</Code></Item><s:Note xmlns:s=\"urn:s\">n</s:Note></Reply>";
+        var q      = Q($"select first(fromXml(X, '{xpath}')) from events");
+        var field  = q.Values[0].Field!;
+        var result = await new GroupExecutor(new StubExecutor([Event(1, ("X", document))]), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys    = [], Columns = q.Columns, Limit = 1,
+                Values  = [new GroupValue
+                {
+                    Kind = GroupValueKind.First, Alias = "x",
+                    Field = new SelectColumn { Kind = field.Kind, Property = field.Property, XPath = field.XPath, Alias = "x", WithPlace = true },
+                }],
+            }, null, null);
+        var found = Assert.IsType<FoundInXml>(result.Rows[0][0]);
+        Assert.Equal((path, text ?? document, isMarkup), (string.Join('/', found.Path), found.Text, found.IsMarkup));
+    }
+
+    private static SelectColumn WithRow(string property) =>
+        new() { Kind = SelectColumnKind.Property, Property = property, Alias = property, WithRow = true };
+
+    private static LogEvent Of(string service, LogEvent ev) => new()
+    {
+        Id = ev.Id, Timestamp = ev.Timestamp, Level = ev.Level, MessageTemplate = ev.MessageTemplate, Properties = ev.Properties, ServiceName = service,
+    };
+
+    /// <summary>For a caller that judges a value by the row it is of, which a table does not say.</summary>
+    [Theory]
+    [InlineData("first", "b@one")]
+    [InlineData("last",  "10@two")]
+    [InlineData("list",  "b@one,a@two,9@one,10@two")]
+    [InlineData("min",   "9")]                          // a number made of those of the group is of no row
+    [InlineData("max",   "10")]
+    [InlineData("sum",   "19")]
+    [InlineData("count", "4")]
+    public async Task A_value_comes_with_the_row_it_is_of(string pick, string expected)
+    {
+        LogEvent[] events = [Of("one", Event(1, ("V", "b"))), Of("two", Event(2, ("V", "a"))), Of("one", Event(3, ("V", 9L))), Of("two", Event(4, ("V", 10L)))];
+        var q      = Q($"select {pick}(V), first(@t) from events");
+        var result = await new GroupExecutor(new StubExecutor(events), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys   = [], Columns = q.Columns, Limit = 1,
+                Values = [new GroupValue { Kind = q.Values[0].Kind, Alias = "x", Field = WithRow("V") }, q.Values[1]],
+            }, null, null);
+        static string Said(object? cell) => cell is FromRow row ? $"{Text(row.Value)}@{row.Service}" : Text(cell);
+        object? cell = result.Rows[0][0];
+        Assert.Equal(expected, cell is object?[] list ? string.Join(",", list.Select(Said)) : Said(cell));
+    }
+
+    [Fact]
+    public async Task The_least_text_is_of_a_row_as_a_number_is_not()
+    {
+        LogEvent[] events = [Of("one", Event(1, ("V", "b"))), Of("two", Event(2, ("V", "a"))), Of("one", Event(3, ("V", "c")))];
+        foreach (var (kind, text, service) in new[] { (GroupValueKind.Min, "a", "two"), (GroupValueKind.Max, "c", "one") })
+        {
+            var result = await new GroupExecutor(new StubExecutor(events), 1000, 1 << 20).ExecuteAsync(
+                new GroupQuery { Keys = [], Columns = [new GroupColumn(false, 0)], Limit = 1, Values = [new GroupValue { Kind = kind, Alias = "x", Field = WithRow("V") }] }, null, null);
+            Assert.Equal(new FromRow(text, false, service), result.Rows[0][0]);
+        }
+    }
+
+    /// <summary>Rows with one value of a key are two groups where the caller shows it in two ways, and one where it does not.</summary>
+    [Fact]
+    public async Task Rows_a_caller_tells_apart_are_no_one_group()
+    {
+        LogEvent[] events =
+        [
+            Of("one", Event(1, ("G", "a"), ("H", 1L))), Of("two", Event(2, ("G", "a"), ("H", 1L))), Of("one", Event(3, ("G", "a"), ("H", 1L))),
+            Of("two", Event(4, ("G", "b"), ("H", 1L))), Of("one", Event(5, ("H", 1L))), Of("two", Event(6, ("H", 1L))),
+        ];
+        var plain  = Q("select G, H, count(* where H = 1) from events group by G, H");
+        var asked  = new List<string>();
+        var result = await new GroupExecutor(new StubExecutor(events), 1000, 1 << 20).ExecuteAsync(
+            new GroupQuery
+            {
+                Keys = [WithRow("G"), plain.Keys[1]], Values = plain.Values, Columns = plain.Columns,
+                Apart = (key, text, row) =>
+                {
+                    asked.Add(key.Property + text);
+                    return key.Property == "G" && text == "a" && row.ServiceName == "two" ? "hidden" : null;
+                },
+            }, null, null);
+        Assert.Equal(["a@one|1|2", "a@two|1|1", "b@two|1|1", "null|1|2"],
+            result.Rows.Select(r => string.Join("|", r.Select(c => c is FromRow row ? $"{row.Value}@{row.Service}" : Text(c)))).Order(StringComparer.Ordinal));
+        Assert.Equal(["Ga", "Gb", "H1"], asked.Distinct().Order(StringComparer.Ordinal));   // of a row without the key there is nothing to ask
+    }
+
+    [Fact]
+    public async Task Events_a_caller_tells_apart_are_no_one_group_of_a_plain_aggregation()
+    {
+        string far = new('x', 700);   // more than the first buffer of a key holds
+        LogEvent[] events =
+        [
+            Of("one", Event(1, ("G", "a"), ("H", 1L))), Of("two", Event(2, ("G", "a"), ("H", 1L))), Of("one", Event(3, ("G", "a"), ("H", 1L))),
+            Of("two", Event(4, ("G", "b"), ("H", 1L))), Of("one", Event(5, ("H", 1L))), Of("two", Event(6, ("H", 1L))),
+        ];
+        var plain = AggregationParser.Parse("select G, count(*), H group by G, H");
+        var asked = new List<string>();
+        AggregationQuery Asking(Func<GroupKeySpec, string, LogEvent, string?>? apart) => new() { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = apart };
+        var telling = Asking((key, text, row) =>
+        {
+            asked.Add(key.Property + text);
+            return key.Property == "G" && text == "a" && row.ServiceName == "two" ? far : null;
+        });
+
+        var result = await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(telling, null, null);
+        Assert.Equal(["a|1@one|2", "a|1@two|1", "b|1@two|1", "null|1@one|2"],
+            result.Rows.Select(static r => $"{r.Key[0] ?? "null"}|{r.Key[1]}@{r.Service}|{r.Values[0]}").Order(StringComparer.Ordinal));
+        Assert.Equal(["Ga", "Gb", "H1"], asked.Distinct().Order(StringComparer.Ordinal));
+
+        // Two keys that are each told apart by nothing are not told apart by which of them it is.
+        var either = await new AggregationExecutor(new StubExecutor([Of("one", Event(1, ("G", "a"), ("H", "a"))), Of("two", Event(2, ("G", "a"), ("H", "a")))]), 1000)
+            .ExecuteAsync(Asking(static (key, _, row) => (key.Property == "G") == (row.ServiceName == "one") ? "form" : null), null, null);
+        Assert.Equal(2, either.GroupsFound);
+
+        // A table says of each key which event it is of, and of a query that tells nothing apart it says none.
+        var table = await new StatementExecutor(new StubExecutor(events)).ExecuteAsync(
+            QueryStatement.Of(telling, [new GroupColumn(true, 0), new GroupColumn(false, 0), new GroupColumn(true, 1)]), null, null);
+        Assert.Equal(["a@one|2|1@one", "a@two|1|1@two", "b@two|1|1@two", "null|2|1@one"],
+            table.Rows.Select(static r => string.Join("|", r.Select(static c => c is FromRow row ? $"{row.Value}@{row.Service}" : Text(c)))).Order(StringComparer.Ordinal));
+        table = await new StatementExecutor(new StubExecutor(events)).ExecuteAsync(
+            QueryStatement.Of(Asking(null), [new GroupColumn(true, 0), new GroupColumn(false, 0), new GroupColumn(true, 1)]), null, null);
+        Assert.Equal(["a|3|1", "b|1|1", "null|2|1"], table.Rows.Select(static r => string.Join("|", r.Select(Text))).Order(StringComparer.Ordinal));
+        Assert.All((await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(Asking(null), null, null)).Rows, static r => Assert.Null(r.Service));
+    }
+
     [Fact]
     public async Task A_key_that_is_a_level_is_ordered_by_severity() =>
         Assert.Equal(["Information|2", "Error|3"], Rows(await RunAsync("select @l, count(*) from events group by @l order by @l", Three)));
@@ -219,6 +396,12 @@ public sealed class GroupQueryTests
         var full = await RunAsync("select first(V) from events group by G", events, bytes: 50_000);
         Assert.Contains("the groups take more than", full.PartialReason);
         Assert.InRange(full.GroupsFound, 5, 20);
+
+        // A value that comes with its row is measured as itself, and what says the row beside it.
+        var q    = Q("select first(V) from events group by G");
+        var rows = await new GroupExecutor(new StubExecutor(events), 1000, 50_000).ExecuteAsync(
+            new GroupQuery { Keys = q.Keys, Columns = q.Columns, Values = [new GroupValue { Kind = GroupValueKind.First, Alias = "x", Field = WithRow("V") }] }, null, null);
+        Assert.InRange(rows.GroupsFound, 5, full.GroupsFound);
 
         var late = await new GroupExecutor(new StubExecutor(events, cancel: true))
             .ExecuteAsync(Q("select first(V) from events group by G"), null, null);

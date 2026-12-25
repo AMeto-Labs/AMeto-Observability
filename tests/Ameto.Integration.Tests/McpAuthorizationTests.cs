@@ -125,7 +125,7 @@ public sealed class McpBasePathTests : IClassFixture<PrefixedBasePathTests.Prefi
         string key = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("key").GetString()!;
 
         await using (var client = await McpTesting.ConnectAsync(_factory, key, protocol, "/ameto/mcp"))
-            Assert.Equal(5, (await client.ListToolsAsync()).Count);
+            Assert.Equal(6, (await client.ListToolsAsync()).Count);
 
         // The switch reads the path with the prefix already taken off, so it works there too.
         try

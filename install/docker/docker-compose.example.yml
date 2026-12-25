@@ -73,18 +73,19 @@ services:
       # ── Hot tier (write buffer → flush tuning) ───────────────────────────
       Ameto__HotTier__MaxSizeBytes: "67108864"   # default 64 MB — flush when the in-RAM tier reaches this
       Ameto__HotTier__MaxAge: "00:05:00"          # default 5 min — flush a tier at least this often
-      Ameto__HotTier__FlushConcurrency: "0"       # default 0 = auto (cores/2, 2–8). Lower = less RAM, higher = more throughput
+      Ameto__HotTier__FlushConcurrency: "0"       # default 0 = auto (cores/2, 1–3, and no more than the memory for builds and frozen tiers affords). Lower = less RAM, higher = more throughput
 
       # ── Indexing ──────────────────────────────────────────────────────────
       # Ameto__Indexing__MaxPropertyFlattenDepth: "5"   # nested-property flatten depth (0 = top-level keys only)
 
       # ── Ingestion limits (bytes) ──────────────────────────────────────────
       # Ameto__Ingestion__MaxBatchBytes: "4194304"        # default 4 MB — max CLEF body (POST /api/events)
-      # Ameto__Ingestion__MaxEventPayloadBytes: "65536"   # default 64 KB — max properties per event (ring slab)
+      # Ameto__Ingestion__MaxEventPayloadBytes: "65536"   # default 64 KB — max properties per event
       # Ameto__Ingestion__MaxEventMessageBytes: "1048576"    # default 1 MB — max message template per event (never more than 8 MB)
       # Ameto__Ingestion__MaxEventExceptionBytes: "1048576"  # default 1 MB — max exception per event (never more than 8 MB)
       #   A longer text is cut to its limit, a mark at its end, and its event is stored (counted in
-      #   ingestTruncated).
+      #   ingestTruncated). Every flush is given memory for the largest event the three limits
+      #   admit, about eight times its size: keep them low on a small host.
       # Ameto__Ingestion__MaxOtlpBatchBytes: "8388608"    # default 8 MB — max OTLP body (POST /otlp/v1/*)
       # Log ingest answers once events are in the hot tier and its WAL; with the flush behind
       # and every slot busy it spills to /data/wal/*.spill (durable, searchable once written
@@ -93,12 +94,7 @@ services:
       # Ameto__HotTier__SpillMinFreeDiskBytes: "1073741824"
       # Ameto__Ingestion__BackPressureWait: "00:00:02"
 
-      # ── Query (search budgets + the decoded-index cache) ──────────────────
-      # Unset = min(256 MB, 15% of the GC's heap limit, itself 75% of mem_limit) — ~115 MB at 1g.
-      # 0 disables the cache; an explicit value always wins.
-      # Ameto__Query__IndexCacheBytes: "268435456"
-      # Drop cached indexes nothing has read for this long; "00:00:00" = off (budget pressure only).
-      # Ameto__Query__IndexCacheIdleEvict: "00:10:00"
+      # ── Query (search budgets) ────────────────────────────────────────────
       # Ameto__Query__Timeout: "00:01:00"                 # wall-clock budget for one search
       # Ameto__Query__MaxConcurrent: "0"                  # 0 = auto (cores, 2-16); negative = unlimited
 

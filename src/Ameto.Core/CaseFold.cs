@@ -7,8 +7,7 @@ namespace Ameto.Core;
 /// THE CANONICAL CASE FOLD — one character out for every character in, from a table COMPILED INTO
 /// THE BINARY rather than asked of the host. Every index that answers for a case-insensitive
 /// comparison keys on it: the span attribute blooms (<c>SpanBloom</c>, issue #86) and the log
-/// segment's bloom filter and trigram index (<see cref="SegmentBloomFilter"/>,
-/// <c>SegmentTrigramIndex</c>).
+/// segment's page index (<c>PageIndexFormat</c>, whose sections record <see cref="Fingerprint"/>).
 ///
 /// <para>WHAT AN INDEX NEEDS FROM A FOLD. An index keyed on <c>fold(text)</c> may answer "not here"
 /// for a literal only if every text the scan would accept for it folds the same. The scan has two
@@ -70,8 +69,8 @@ internal static class CaseFold
     /// <para>ONE THING NO TABLE AND NO RULE MAY CHANGE: ASCII folds to upper case (a-z to A-Z,
     /// nothing else moves). A reader that meets a section folded by another fingerprint trusts it
     /// for ASCII literals by folding them with ITS OWN table — sound only while every table agrees
-    /// on ASCII. A rule that folds ASCII any other way needs a new section marker (the log bloom's
-    /// <c>LBC1</c>, the log trigram index's <c>LTC1</c>, the span bloom index's <c>RDB3</c>), not just
+    /// on ASCII. A rule that folds ASCII any other way needs a new section marker (the log page
+    /// index's format version, the span bloom index's <c>RDB3</c>), not just
     /// a new fingerprint, or a build rolled back from it would probe its ASCII wrongly.</para>
     /// </summary>
     private const ulong RuleVersion = 1;
@@ -355,8 +354,8 @@ internal static class CaseFold
 
     /// <summary>
     /// 64-bit FNV-1a over <see cref="RuleVersion"/> and all 65 536 entries, written into every section
-    /// folded by this table — a span segment's canonical bloom index, a log index group's bloom and
-    /// trigram sections. A reader whose fingerprint differs was built with another fold, and trusts
+    /// folded by this table — a span segment's canonical bloom index, a log index group's page
+    /// index. A reader whose fingerprint differs was built with another fold, and trusts
     /// such a section for all-ASCII literals only: ASCII folds the same under every table there has
     /// been.
     /// </summary>

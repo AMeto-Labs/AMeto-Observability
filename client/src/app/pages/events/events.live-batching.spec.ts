@@ -68,6 +68,7 @@ describe('Events live tail — one publication per frame, newest first', () => {
       // The store reaches for these on the paths a restart travels; none is under test.
       streamEvents: () => NEVER,
       aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };
@@ -195,6 +196,20 @@ describe('Events live tail — one publication per frame, newest first', () => {
     // The panel the user is reading must not unmount because traffic they did not create
     // pushed its row out of a ring buffer.
     expect(store.selectedEvent()?.id).toBe('e00002');
+  });
+
+  /** "Every event of each trace…" on a running tail: the server refuses the tail such a filter, and did at every retry. */
+  it('a query with a subquery ends the tail and is a search', () => {
+    tail.next(makeEvent(1));
+    store.applyFilter("@tr in (select @tr where Code = 'in (select')");
+    expect([store.live(), opened, store.loading()]).toEqual([false, 1, true]);
+
+    store.toggleLive();
+    expect([store.live(), opened]).toEqual([false, 1]);
+    store.applyFilter("Message = 'in (select'");
+    expect(store.tailless()).toBeNull();
+    store.toggleLive();
+    expect([store.live(), opened]).toEqual([true, 2]);
   });
 
   it('retry after an aggregation runs the aggregation, not the tail that preceded it', () => {

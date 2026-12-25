@@ -76,6 +76,7 @@ describe('Events store — the applied window', () => {
       }) as unknown as ApiService['streamEvents'],
       streamLive: () => NEVER,
       aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };

@@ -1,0 +1,234 @@
+.sublabel {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+
+  &.err {
+    color: var(--error);
+  }
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 800px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
+  border-radius: var(--radius);
+  background: var(--error-soft);
+  color: var(--text-primary);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-base);
+
+  lucide-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--error);
+  }
+}
+
+/* ── The table: grid rows, wider than a narrow window, which scrolls it sideways ── */
+.scroller {
+  overflow-x: auto;
+}
+
+.terms {
+  display: flex;
+  flex-direction: column;
+  min-width: max-content;
+}
+
+.line {
+  display: grid;
+  grid-template-columns: 260px repeat(6, 64px) 120px 120px 28px;
+  align-items: center;
+  column-gap: 12px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.head {
+  min-height: 24px;
+  border-bottom-color: var(--border);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--ls-caps);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.row {
+  min-height: 36px;
+  font-size: var(--fs-dense);
+  color: var(--text-primary);
+}
+
+.lvl {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dot-v { background: var(--lvl-v); }
+.dot-d { background: var(--lvl-d); }
+.dot-i { background: var(--lvl-i); }
+.dot-w { background: var(--lvl-w); }
+.dot-e { background: var(--lvl-e); }
+.dot-f { background: var(--lvl-f); }
+
+.name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.service {
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--text-secondary);
+}
+
+.none {
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-muted);
+  font-size: var(--fs-dense);
+}
+
+.days,
+.name-input {
+  height: var(--ctl-h);
+  padding: 0 8px;
+  background: var(--bg-main);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--fs-sm);
+  outline: none;
+
+  &::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+
+  &:focus {
+    border-color: var(--primary);
+  }
+
+  &:disabled {
+    opacity: .6;
+  }
+}
+
+.days {
+  width: 64px;
+  text-align: right;
+
+  &[aria-invalid='true'] {
+    border-color: var(--error);
+  }
+}
+
+.name-input {
+  width: 260px;
+}
+
+.remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-muted);
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-base);
+
+  lucide-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.save-error {
+  font-size: var(--fs-xs);
+  color: var(--error);
+}

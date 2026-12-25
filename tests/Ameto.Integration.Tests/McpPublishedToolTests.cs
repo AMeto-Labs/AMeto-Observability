@@ -51,7 +51,7 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
 
         await using var client = await McpTesting.ConnectAsync(_host, grantedKey, protocol);
         await using var other  = await McpTesting.ConnectAsync(_host, otherKey, protocol);
-        Assert.Equal(5, (await client.ListToolsAsync()).Count);
+        Assert.Equal(6, (await client.ListToolsAsync()).Count);
 
         string name = NewName("payment_declines");
         await SaveAsync(admin, new
@@ -72,7 +72,7 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         // No restart, no reconnect: the same client's next list has it.
         var tools = await client.ListToolsAsync();
         var tool  = Assert.Single(tools, t => t.Name == name);
-        Assert.Equal(6, tools.Count);
+        Assert.Equal(7, tools.Count);
         Assert.Equal("Declined payments of one merchant, with the decline reason.", tool.Description);
         var schema = tool.JsonSchema;
         Assert.Equal("merchantId", Assert.Single(schema.GetProperty("required").EnumerateArray()).GetString());
@@ -196,7 +196,7 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         await using var listening = client.RegisterNotificationHandler(
             ModelContextProtocol.Protocol.NotificationMethods.ToolListChangedNotification,
             (_, _) => { told.TrySetResult(); return default; });
-        Assert.Equal(5, (await client.ListToolsAsync()).Count);
+        Assert.Equal(6, (await client.ListToolsAsync()).Count);
 
         // What a busy server does at any moment: a garbage collection between the client's last
         // request and the change. The session was once held, weakly, by the server object its
@@ -328,8 +328,8 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
 
         var list = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools");
-        // The five log tools, then the four trace tools.
-        Assert.Equal(["logs_overview", "logs_search", "logs_aggregate", "logs_context", "logs_fields", .. McpTraceTesting.TraceTools],
+        // The log tools, then the four trace tools.
+        Assert.Equal(["logs_overview", "logs_search", "logs_aggregate", "logs_query", "logs_context", "logs_fields", .. McpTraceTesting.TraceTools],
                      list.GetProperty("builtIn").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!));
         var mine = list.GetProperty("published").EnumerateArray().Single(t => t.GetProperty("id").GetString() == id);
         Assert.Equal(renamed, mine.GetProperty("name").GetString());

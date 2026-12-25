@@ -1,0 +1,427 @@
+/* The count over time, above the log list — design canvas, boards "LogsNext-chart",
+   "LogsNext-chart-states" and "LogsNext-chart-phone". The sizes are the boards'. */
+
+/* ── Collapsed: one 22 px line ───────────────────────────────────────────── */
+.vs-line {
+  flex-shrink: 0;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-meta);
+  color: var(--txt-dim);
+  white-space: nowrap;
+}
+
+.vs-line-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+
+  &:hover { text-decoration: underline; }
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+}
+
+/* ── Open: caption 16, bars 44, axis 15 ─────────────────────────────────── */
+.vs {
+  flex-shrink: 0;
+  height: 76px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 10px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 3;
+}
+
+.vs-cap {
+  height: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-meta);
+  color: var(--txt-dim);
+  flex-shrink: 0;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.vs-cap-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-cap-btns {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.vs-btn {
+  width: 20px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--txt-dim);
+
+  &:hover:not(:disabled) { color: var(--txt); background: var(--surface-hover); }
+  &:disabled { opacity: .4; cursor: default; }
+  &.on { color: var(--accent); background: var(--accent-soft); }
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+}
+
+.vs-bars {
+  height: 44px;
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
+  /* A sideways drag is a selection; an up-and-down one still scrolls the page on a touch screen. */
+  touch-action: pan-y;
+
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 2px; }
+}
+
+.vs-bars--solid {
+  background: var(--surface-up);
+  border-radius: 2px 2px 0 0;
+  cursor: default;
+}
+
+/* A bar is its whole column — the track — with the stack standing in it. */
+.vs-bar {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  background: var(--surface-up);
+  border-radius: 2px 2px 0 0;
+  box-sizing: border-box;
+}
+
+/* The tail's newest bar is still filling. */
+.vs-bar--now {
+  border: 1px solid var(--ev-new-flash);
+  border-bottom: 0;
+}
+
+/* Bottom to top in the order of the scale: the first level listed stands at the bottom. A bar
+   with one event in it is still a bar. */
+.vs-stack {
+  display: flex;
+  flex-direction: column-reverse;
+  min-height: 1px;
+  border-radius: 2px 2px 0 0;
+  overflow: hidden;
+}
+
+.vs-seg {
+  display: block;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* The quiet levels are drawn quieter, so a warning in a wall of INF is seen. */
+.vs-v { background: var(--lvl-v); opacity: .45; }
+.vs-d { background: var(--lvl-d); opacity: .45; }
+.vs-i { background: var(--lvl-i); opacity: .45; }
+.vs-w { background: var(--lvl-w); }
+.vs-e { background: var(--lvl-e); }
+.vs-f { background: var(--lvl-f); }
+
+/* Not counted yet. */
+.vs-sk {
+  display: block;
+  background: var(--surface-2);
+  border-radius: 2px 2px 0 0;
+}
+
+.vs-ymax {
+  position: absolute;
+  left: 2px;
+  top: 1px;
+  font-size: var(--fs-3xs);
+  line-height: 10px;
+  color: var(--txt-dim);
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-hover {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--txt) 12%, transparent);
+  border-radius: 2px 2px 0 0;
+  pointer-events: none;
+}
+
+/* A look-around: its event, a line down the bars with a small arrowhead over them. */
+.vs-mark {
+  position: absolute;
+  top: -5px;
+  bottom: 0;
+  width: 1px;
+  background: var(--accent);
+  pointer-events: none;
+
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -3.5px;
+    border: 4px solid transparent;
+    border-top: 5px solid var(--accent);
+    border-bottom: 0;
+  }
+}
+.vs-bars--inert { cursor: default; }
+
+.vs-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-left: 1px solid var(--accent);
+  border-right: 1px solid var(--accent);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+/* The part a stopped count did not reach. */
+.vs-hatch {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--txt-dim) 20%, transparent) 0 1px, transparent 1px 6px);
+  border-right: 1px dashed var(--txt-dim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+
+  span {
+    font-size: var(--fs-meta);
+    color: var(--txt-muted);
+    background: var(--surface);
+    border: 1px solid var(--border-sub);
+    border-radius: 3px;
+    padding: 0 6px;
+    line-height: 16px;
+  }
+}
+
+.vs-msg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 10px;
+  font-size: var(--fs-xs);
+  color: var(--txt-muted);
+  min-width: 0;
+
+  span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+.vs-retry {
+  height: 20px;
+  padding: 0 8px;
+  flex-shrink: 0;
+}
+
+/* ── The axis ────────────────────────────────────────────────────────────── */
+.vs-axis {
+  height: 15px;
+  position: relative;
+  font-size: var(--fs-3xs);
+  color: var(--txt-dim);
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-tick {
+  position: absolute;
+  top: 2px;
+  line-height: 11px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.vs-tick--l { left: 0; transform: none; }
+.vs-tick--r { left: 100%; transform: translateX(-100%); }
+
+/* Where the day changes: a flag, not a time. */
+.vs-day {
+  position: absolute;
+  top: 0;
+  height: 13px;
+  border-left: 1px solid var(--txt-dim);
+  padding: 2px 0 0 3px;
+  line-height: 11px;
+  color: var(--txt-muted);
+  font-weight: 500;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+/* What the rows on the page cover. */
+.vs-loaded {
+  position: absolute;
+  top: -1px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+/* ── The hovered bar's card, under the strip and over the list ──────────── */
+.vs-tip {
+  position: absolute;
+  top: 78px;
+  left: clamp(118px, calc(10px + (100% - 20px) * var(--at)), calc(100% - 118px));
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 214px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow);
+  padding: 8px 10px;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  white-space: nowrap;
+  color: var(--txt);
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+
+  > b { font-weight: 600; }
+}
+
+.vs-tip-l {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--txt-muted);
+
+  &:first-of-type { margin-top: 3px; }
+  i { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0; opacity: 1; }
+  b { margin-left: auto; font-weight: 500; color: var(--txt); }
+}
+
+.vs-tip-h {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+  color: var(--txt-dim);
+  font-size: var(--fs-meta);
+}
+
+/* ── A selection's pill ──────────────────────────────────────────────────── */
+.vs-pill {
+  position: absolute;
+  top: -9px;
+  left: clamp(140px, calc(10px + (100% - 20px) * var(--at)), calc(100% - 140px));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 4px 0 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  font-size: var(--fs-xs);
+  color: var(--txt);
+  white-space: nowrap;
+  z-index: 2;
+  box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-zoom {
+  height: 18px;
+  border-radius: 999px;
+  padding: 0 9px;
+}
+
+.vs-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── The phone: a row of bars under the level chips ─────────────────────── */
+.vsp {
+  position: relative;
+  height: 46px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  box-sizing: border-box;
+}
+
+.vsp-bars {
+  height: 44px;
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.vsp-cap {
+  position: absolute;
+  left: 14px;
+  top: 2px;
+  font-size: var(--fs-2xs);
+  line-height: 12px;
+  color: var(--txt-muted);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border-radius: 3px;
+  padding: 0 4px;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}

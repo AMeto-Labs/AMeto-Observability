@@ -4,8 +4,8 @@ namespace Ameto.Query.Tests;
 
 /// <summary>
 /// Trigram hints must come from pure AND paths only. The consumer
-/// (<c>TryNarrowWithIndex</c>) INTERSECTS every hint's posting set and treats an empty
-/// intersection as proof the segment is empty — so hints collected across OR branches
+/// (<c>PageIndexSection.Narrow</c>) keeps a page only when it holds EVERY hint's text, and
+/// treats "no page left" as proof the group is empty — so hints collected across OR branches
 /// turned <c>contains(a) or contains(b)</c> into "contains a AND b" on cold segments:
 /// silently missing rows, and whole segments dropped when one branch's term was absent.
 /// Hot-tier scans evaluated the same filter correctly, so results changed at flush time.

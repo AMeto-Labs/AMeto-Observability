@@ -150,13 +150,33 @@ public sealed class DayBucketCompactionProbe : IAsyncLifetime
         long written = 0;
         await _engine.CatalogLoaded;   // the outcome is Busy until the boot scan is done
         MergeOutcome outcome;
-        while ((outcome = await _engine.MergeSmallSegmentsOnceAsync(CancellationToken.None)) == MergeOutcome.Merged)
+        long dearest = 0;   // the most a run's sources were priced to hold at a time
+        int  deepest = 0;   // and the most files of a run that lay over one another
+        while (true)
         {
+            // WHAT A MERGE'S SOURCES HOLD bounds a run (StorageEngine.MergeSourceBytes), and on this
+            // shape the bound takes nothing away: the run chosen with it is, at every step, the run
+            // chosen without it. So the merges, and with them the bytes rewritten and the files
+            // left, are what they were before there was a bound. Files of one level that a
+            // timer flushed follow one another in time, so a merge of any number of them has one
+            // or two in hand.
+            var bounded = _engine.SelectMergeBatch(_engine._mergeSourcesBudgetBytes, null);
+            var free    = _engine.SelectMergeBatch(long.MaxValue, null);
+            Assert.Equal(free?.Select(static s => s.FilePath), bounded?.Select(static s => s.FilePath));
+            if (bounded is not null)
+            {
+                long held = StorageEngine.MergeRunSourceBytes(bounded);
+                dearest = Math.Max(dearest, held);
+                deepest = Math.Max(deepest, (int)Math.Ceiling(held / (double)bounded.Max(StorageEngine.MergeSourceBytes)));
+            }
+
+            if ((outcome = await _engine.MergeSmallSegmentsOnceAsync(CancellationToken.None)) != MergeOutcome.Merged) break;
             merges++;
             Assert.True(merges < 3000, "compaction did not converge");
             written += _engine.ListSegments().OrderByDescending(s => s.Id.Value).First().UncompressedBytes;
         }
         sw.Stop();
+        Assert.Empty(_engine._mergeUnfitWarned);
         // The engine's own loop never ran (see MaintenanceStartDelay), and the loop above ended on
         // a fixpoint, not on a merge gate someone else held: Busy stops it just as short.
         Assert.Equal(0, _engine.ColdMaintenancePassesStarted);
@@ -169,6 +189,9 @@ public sealed class DayBucketCompactionProbe : IAsyncLifetime
             $"{ingested:N0} events, {beforeMb} MB payload ({beforeDisk} MB on disk)");
         _out.WriteLine($"segments: {before.Count} -> {after.Count} in {merges} merges, {sw.ElapsedMilliseconds} ms");
         _out.WriteLine($"compaction wrote {written / 1048576} MB for {beforeMb} MB ingested = {amp:F2}x");
+        _out.WriteLine(
+            $"the dearest run's sources are priced {dearest / 1048576.0:F1} MB at a time (about {deepest} file(s) lying over one another), " +
+            $"of {_engine._mergeSourcesBudgetBytes / 1048576.0:F0} MB a merge may hold here: the same runs with the bound and without");
 
         foreach (var (level, _) in Mix)
         {

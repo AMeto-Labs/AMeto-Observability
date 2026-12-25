@@ -9,7 +9,7 @@ namespace Ameto.Query.Tests;
 public sealed class QueryDocsTests
 {
     [Theory]
-    [InlineData("## Queries", 7)]
+    [InlineData("## Queries", 12)]
     [InlineData("## Aggregation", 4)]
     [InlineData("## Examples", 7)]
     public void Every_example_is_one_the_language_reads(string heading, int atLeast)
@@ -63,7 +63,8 @@ public sealed class QueryDocsTests
         if (line[0] == ' ') return true;
         if (!before.StartsWith("select", StringComparison.Ordinal)) return false;
         string? clause = Array.Find(["from", "where", "group", "order", "limit"], c => line.StartsWith(c + " ", StringComparison.Ordinal));
-        return clause is not null && !before.Split('\n')[^1].Contains(" from ", StringComparison.Ordinal);
+        // 'from' after a line that has one is the next example; any other clause goes on with the query.
+        return clause is not null && (clause != "from" || !before.Split('\n')[^1].Contains(" from ", StringComparison.Ordinal));
     }
 
     private static string DocPath()

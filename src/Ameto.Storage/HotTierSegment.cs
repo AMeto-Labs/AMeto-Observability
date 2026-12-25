@@ -317,14 +317,13 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// an event whose exception would take the tier past it is refused unless the tier is empty. One
     /// longer than <see cref="ExceptionBlockBytes"/> gets a block of its own (none comes from the
     /// engine, which cuts an exception to its limit — a block at the most — on the live path, at a
-    /// replay and at a despill alike, but for one a cut cannot read, which a replay keeps whole).
+    /// replay and at a despill alike).
     /// <paramref name="service"/>: the event's <c>@service</c> when it has no pool index
     /// (<see cref="LogEventHeader.ServiceNamePoolIndex"/> -1: the pool was full) — kept beside the
     /// header the same way; ignored for an event whose service is pooled.
     /// <paramref name="ownManagedBytes"/>: the managed bytes of what the event brings that no other event
-    /// shares (<see cref="ManagedBytesOf(string?)"/>): counted against the tier's limit for that text (the
-    /// payload limit, or the lower one it was built with), and an event that would take the tier past it is
-    /// refused unless the tier is empty (round-5 H-D). The live
+    /// shares (<see cref="ManagedBytesOf(string?)"/>): counted against the tier's limit for it, and an event
+    /// that would take the tier past it is refused unless the tier is empty (round-5 H-D). The live
     /// write path says it; a replay or a despill says 0, its log bounding what it holds — and its
     /// strings are one per distinct text, shared.
     /// </summary>

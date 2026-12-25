@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Storage;
 using Ameto.Testing;
 using Xunit;
@@ -16,14 +17,17 @@ namespace Ameto.Storage.Tests;
 
 /// <summary>
 /// An event's message template and its exception have limits of their own
-/// (<c>Ingestion.MaxEventMessageBytes</c>, <c>Ingestion.MaxEventExceptionBytes</c>).
+/// (<c>Ingestion.MaxEventMessageBytes</c>, <c>Ingestion.MaxEventExceptionBytes</c>). The engine
+/// gives every flush memory for the largest event it stores (<c>StorageEngine.FlushBuildBytes</c>),
+/// so what it stores has to be within what the limits say.
 ///
 /// <para>Held here at the engine's own door, which every live event passes: the limit is in
 /// bytes as the text is stored; a text at its limit is stored as it is, and one a byte over is
 /// CUT to the limit — its start, and a mark that says how much was kept
 /// (<see cref="EventTextCut"/>) — while its event is stored, counted and named; no limit can be
-/// set past 8 MB or under 4 KB. What the door still refuses is what no cut helps: bytes past the
-/// exception's limit that are no exception.</para>
+/// set past 8 MB, at which the largest event the door admits is still one a segment holds and
+/// gives back, or under 4 KB. What the door still refuses is what no cut helps: properties no
+/// tier holds, a row no page holds, and bytes past the exception's limit that are no exception.</para>
 /// </summary>
 public sealed partial class EventTextLimitTests : IDisposable
 {
@@ -327,6 +331,30 @@ public sealed partial class EventTextLimitTests : IDisposable
     }
 
     /// <summary>
+    /// A cut does not make room where there is none. With every limit at its most, an event whose
+    /// exception is past its limit and whose row — properties of a whole chunk, a template of 8 MB,
+    /// the exception cut to 8 MB, and the name of its service — is still more than a page of a
+    /// segment holds, is refused and counted as refused, not as cut. The same event with a service
+    /// of the pool is a row a page holds: written, and counted as cut.
+    /// </summary>
+    [Fact]
+    public async Task AnEventWhoseRowFitsNoPageEvenCutIsRefused()
+    {
+        var ingestion = new IngestionOptions { MaxEventMessageBytes = int.MaxValue, MaxEventExceptionBytes = int.MaxValue };
+        await using var engine = NewEngine("no-page", ingestion);
+        byte[] whole    = PropertiesOf((int)HotTierSegment.ChunkPayloadBytes);
+        string template = new('m', 8 << 20);
+        byte[] over     = ExceptionOf((8 << 20) + 4096);
+        var    named    = Header(engine, 0) with { ServiceNamePoolIndex = -1 };
+
+        Assert.False(engine.TryWrite(named, whole, template, over, service: new string('s', (4 << 20) + 4096)));
+        Assert.Equal((1L, 0L), (engine.IngestRefusedTooLarge, engine.IngestTruncated));
+
+        Assert.True(engine.TryWrite(Header(engine, 1), whole, template, over), "the event whose cut row a page holds was refused");
+        Assert.Equal((1L, 1L), (engine.IngestRefusedTooLarge, engine.IngestTruncated));
+    }
+
+    /// <summary>
     /// Events of which an endpoint cut a text before it staged them are counted and named with the
     /// engine's own, once their batch is written: by their number, with the service and the sizes of
     /// the last. None is nothing counted and nothing said.
@@ -403,6 +431,7 @@ public sealed partial class EventTextLimitTests : IDisposable
         Assert.Contains("message template 0 B", said[1].Message);
         Assert.Contains("exception 5000 B (Ingestion.MaxEventExceptionBytes admits 4096)", said[1].Message);
         Assert.Equal(4, engine.IngestTruncated);
+        Assert.DoesNotContain(lines.Snapshot(), l => l.Message.Contains("refused as too large"));
     }
 
     /// <summary>
@@ -486,6 +515,145 @@ public sealed partial class EventTextLimitTests : IDisposable
         var stored = await StoredAsync(engine);
         Assert.Equal([2L], stored.Keys);
         AssertCutException(ExceptionOf(5000), stored[2].Exception, 4096);
+    }
+
+    /// <summary>
+    /// A refusal is NAMED, in a Warning: nothing else says where the event went — its request is
+    /// answered for what was written. At most one line a second, with the count since the last one
+    /// and the service and the sizes of the latest: three refusals at once are one line, of the
+    /// first; the next, more than a second on, is a line that counts the two between with itself.
+    /// </summary>
+    [Fact]
+    public async Task ARefusalIsNamedAtMostOnceASecond_WithTheCountSinceTheLastLine()
+    {
+        var lines = new Lines();
+        await using var engine = NewEngine("refused", new IngestionOptions { MaxEventMessageBytes = 4096, MaxEventExceptionBytes = 4096 }, lines);
+        byte[] noTierHoldsThem = PropertiesOf((int)HotTierSegment.ChunkPayloadBytes + 1);
+
+        Assert.False(engine.TryWrite(Header(engine, 0), noTierHoldsThem, "failed"));
+        Assert.False(engine.TryWrite(Header(engine, 1), noTierHoldsThem, "failed"));
+        Assert.False(engine.TryWrite(Header(engine, 2), noTierHoldsThem, "failed"));
+
+        var (level, first) = Assert.Single(lines.Snapshot(), l => l.Message.Contains("refused as too large"));
+        Assert.Equal(MsLogLevel.Warning, level);
+        Assert.Contains("1 log event(s) were refused as too large", first);
+        Assert.Contains("from service 'limits.svc'", first);
+        Assert.Contains($"properties {HotTierSegment.ChunkPayloadBytes + 1} B (a hot-tier chunk holds {HotTierSegment.ChunkPayloadBytes})", first);
+        Assert.Contains("message template 6 B (Ingestion.MaxEventMessageBytes admits 4096)", first);
+        Assert.Contains("exception 0 B (Ingestion.MaxEventExceptionBytes admits 4096)", first);
+
+        await Task.Delay(1_100);
+        var own = Header(engine, 3) with { ServiceNamePoolIndex = -1 };
+        Assert.False(engine.TryWrite(own, noTierHoldsThem, "failed", service: "its.own"));
+
+        var said = lines.Snapshot().Where(l => l.Message.Contains("refused as too large")).ToList();
+        Assert.Equal(2, said.Count);
+        Assert.Contains("3 log event(s) were refused as too large", said[1].Message);
+        Assert.Contains("from service 'its.own'", said[1].Message);
+        Assert.Equal(4, engine.IngestRefusedTooLarge);
+        Assert.Equal(0, engine.IngestTruncated);
+    }
+
+    /// <summary>Properties of exactly <paramref name="bytes"/> as they are stored: a map of one long text.</summary>
+    private static byte[] PropertiesOf(int bytes)
+    {
+        var buf = new ArrayBufferWriter<byte>(bytes);
+        var w   = new MessagePackWriter(buf);
+        w.WriteMapHeader(1);
+        w.Write("body");
+        w.Flush();
+        w = new MessagePackWriter(buf);
+        w.Write(new string('p', bytes - buf.WrittenCount - 5));   // a text's own header is five bytes past 65 535
+        w.Flush();
+        Assert.Equal(bytes, buf.WrittenCount);
+        return buf.WrittenSpan.ToArray();
+    }
+
+    /// <summary>
+    /// The largest event the door admits with every limit at its most: properties of a whole
+    /// hot-tier chunk, a template of 8 MB and an exception of 8 MB — a row of 24 MB, which is a page
+    /// of its own in its segment. (Such an event is its tier's only one: the events of a chunk
+    /// share its payload area, and it has left none. The second file's is a byte short of it, with
+    /// a small event beside it.) Both are flushed; the next start, which reads the frame of every
+    /// page and sets aside a file with one it does not accept, keeps both files; every row is read
+    /// back as it was written; and the two files merge into one that gives the same rows.
+    ///
+    /// <para>A reader held a page's frame to 20 MB — a page's worth and two chunks, which counted
+    /// the properties and one more part of that size, where a row has two. Such a row was written,
+    /// and no read opened its page again: the file went aside at the next start with every other
+    /// event in it.</para>
+    /// </summary>
+    [Fact]
+    public async Task TheLargestEventTheLimitsAdmitIsFlushedReadAndMerged()
+    {
+        var    ingestion = new IngestionOptions { MaxEventMessageBytes = int.MaxValue, MaxEventExceptionBytes = int.MaxValue };
+        byte[] whole     = PropertiesOf((int)HotTierSegment.ChunkPayloadBytes);
+        byte[] nearly    = PropertiesOf((int)HotTierSegment.ChunkPayloadBytes - 1);
+        string template  = new('m', 8 << 20);
+        byte[] exception = ExceptionOf(8 << 20);
+        long   now       = DateTime.UtcNow.Ticks - TimeSpan.TicksPerMinute;   // inside every retention
+
+        await using (var engine = NewEngine("largest", ingestion))
+        {
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
+            LogEventHeader At(int i) => Header(engine, 0) with { TimestampUtcTicks = now + i * TimeSpan.TicksPerMillisecond };
+
+            // The one part of a row nothing else bounds is the name of its service. Every other part at its
+            // most leaves it 4 MB of what a page may hold, and with a name of that the door says no.
+            var named = At(0) with { ServiceNamePoolIndex = -1 };
+            Assert.False(engine.TryWrite(named, whole, template, exception, service: new string('s', 4 << 20)));
+            Assert.Equal(1, engine.IngestRefusedTooLarge);
+
+            Assert.True(engine.TryWrite(At(0), whole, template, exception), "the largest event the limits admit was refused");
+            await engine.FlushHotTierAsync();
+            Assert.True(engine.TryWrite(At(1), nearly, template, exception));
+            Assert.True(engine.TryWrite(At(2), NoProperties, "a small one"));
+            await engine.FlushHotTierAsync();
+            Assert.Equal(1, engine.IngestRefusedTooLarge);
+            Assert.Equal(0, engine.IngestTruncated);
+            Assert.Equal(2, engine.ListSegments().Count);
+        }
+
+        await using (var engine = NewEngine("largest", ingestion))
+        {
+            await engine.CatalogLoaded;
+            string[] files = engine.ListSegments().OrderBy(s => s.MinTimestamp).Select(s => s.FilePath).ToArray();
+            Assert.Equal(2, files.Length);
+            Assert.Empty(Directory.GetFiles(Path.Combine(_dir, "largest"), "*.corrupt", SearchOption.AllDirectories));
+            AssertRows(files[0], small: false, whole);
+            AssertRows(files[1], small: true, nearly);
+
+            string merged = Path.Combine(_dir, "merged.seg");
+            using (var source = MergingSegmentEventSource.Open(files))
+            using (var writer = new SegmentWriter(merged, SegmentWriter.DefaultGroupPayloadBudgetBytes, SegmentCompression.High))
+            {
+                writer.WriteEvents(source, static () => new PageIndexBuilder());
+                writer.Finalise(new NodeId(0), new SegmentId(99));
+            }
+            AssertRows(merged, small: true, whole, nearly);
+        }
+
+        // Every row of the file, by both readers: the large ones as they were written, and the small one last.
+        void AssertRows(string file, bool small, params byte[][] large)
+        {
+            using (var reader = SegmentReader.Open(file))
+                Assert.Equal(large.Length + (small ? 1 : 0), reader.ReadAllRaw(new Dictionary<string, string>(StringComparer.Ordinal)).Count());
+
+            using var source = MergingSegmentEventSource.Open([file]);
+            foreach (byte[] props in large)
+            {
+                Assert.True(source.TryReadNext(out var ev));
+                Assert.True(ev.Properties.SequenceEqual(props), $"the properties of {props.Length} bytes were read back as {ev.Properties.Length}");
+                Assert.True(ev.MessageTemplate == template, $"the template of {template.Length} characters was read back as one of {ev.MessageTemplate.Length}");
+                Assert.True(ev.ExceptionPayload.SequenceEqual(exception), $"the exception of {exception.Length} bytes was read back as {ev.ExceptionPayload.Length}");
+            }
+            if (small)
+            {
+                Assert.True(source.TryReadNext(out var last));
+                Assert.Equal("a small one", last.MessageTemplate);
+            }
+            Assert.False(source.TryReadNext(out _));
+        }
     }
 
     /// <summary>The lines an engine logs, with their level.</summary>

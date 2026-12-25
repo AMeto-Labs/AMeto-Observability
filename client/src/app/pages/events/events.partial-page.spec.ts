@@ -31,6 +31,7 @@ describe('Events store — a page that ends in an error', () => {
     const api: Partial<ApiService> = {
       streamEvents: ((q: EventQueryParams) => { searches.push(q); return page(pages.shift() ?? 0); }) as ApiService['streamEvents'],
       streamLive: () => NEVER,
+      streamEventCounts: () => NEVER,
       aggregate: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),

@@ -24,7 +24,7 @@ RUN if [ -d /build/wwwroot/browser ]; then \
     fi
 
 # ── Stage 2: Build .NET Server ────────────────────────────────────────────────
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS server-build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS server-build
 
 ENV DOTNET_NOLOGO=1 \
     DOTNET_CLI_TELEMETRY_OPTOUT=1
@@ -93,7 +93,7 @@ RUN dotnet publish src/Ameto.Server/Ameto.Server.csproj \
 # Alpine runtime-deps: musl libc + only the native libs a self-contained .NET
 # binary needs, on a ~12 MB base (vs ~190 MB Debian). No ICU is shipped — the app
 # is published with InvariantGlobalization so it doesn't need it.
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-alpine
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-alpine
 
 LABEL org.opencontainers.image.title="Ameto Server" \
       org.opencontainers.image.description="High-performance self-hosted structured log server" \

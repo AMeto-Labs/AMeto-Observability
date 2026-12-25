@@ -3,8 +3,14 @@ namespace Ameto.Query.Filtering;
 /// <summary>What a column of a <see cref="GroupQuery"/> takes from the events of its group.</summary>
 public enum GroupValueKind
 {
-    // The first five are AggregateKind's own, in its order.
+    // The first five are AggregateKind's own, in its order. All before First are made of the values of the
+    // whole group, and those from First on are values of its events.
     Count, Sum, Min, Max, Avg,
+    /// <summary>The value that half of them do not exceed, to within a part of <see cref="Percentiles.Width"/>.</summary>
+    P50,
+    P90,
+    P95,
+    P99,
     /// <summary>The earliest event's value, of those that have one.</summary>
     First,
     /// <summary>The latest event's value, of those that have one.</summary>
@@ -29,9 +35,16 @@ public sealed class GroupValue
 
     public required string Alias { get; init; }
 
-    internal bool ReadsSameAs(GroupValue other) =>
-        Kind == other.Kind
-        && (Field is null ? other.Field is null : other.Field is not null && Field.ReadsSameAs(other.Field))
+    /// <summary>Whether it is a number made of the numbers of a group: a sum, an average, a least or a greatest one, a percentile.</summary>
+    internal bool IsMeasure => Kind is > GroupValueKind.Count and < GroupValueKind.First;
+
+    internal bool IsPercentile => Kind is >= GroupValueKind.P50 and <= GroupValueKind.P99;
+
+    internal bool ReadsSameAs(GroupValue other) => Kind == other.Kind && AsksSameAs(other);
+
+    /// <summary>Whether the two take the same values of the same events, whatever each makes of them.</summary>
+    internal bool AsksSameAs(GroupValue other) =>
+        (Field is null ? other.Field is null : other.Field is not null && Field.ReadsSameAs(other.Field))
         && string.Equals(Where?.Expression, other.Where?.Expression, StringComparison.Ordinal);
 
     /// <summary>The same column as an <see cref="AggregateSpec"/>, when it is no more than one.</summary>
@@ -68,6 +81,8 @@ public sealed class GroupQuery
     /// <summary>The <c>where</c> clause verbatim, or null.</summary>
     public string? FilterText { get; init; }
 
+    public QuerySource Source { get; init; } = QuerySource.Events;
+
     /// <summary>
     /// Empty when the query does not say. Then the group with the newest event comes first if any
     /// column takes a value from one event, and the one with the largest first value if none does, as
@@ -76,6 +91,18 @@ public sealed class GroupQuery
     public IReadOnlyList<GroupOrder> OrderBy { get; init; } = [];
 
     public int Limit { get; init; } = AggregationQuery.DefaultLimit;
+
+    /// <summary>See <see cref="AggregationQuery.Admits"/>: the same question, asked by a column of this table.</summary>
+    public Func<GroupValue, object, bool>? Admits { get; init; }
+
+    /// <summary>
+    /// What else a row has to agree in, beside the value of a key, to be of one group with another; null for nothing. For a
+    /// caller that shows one value in more than one way, by the row it is of: rows shown differently are different groups.
+    /// </summary>
+    internal Func<SelectColumn, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+
+    /// <summary>See <see cref="AggregationQuery.TiesByKey"/>.</summary>
+    public bool TiesByKey { get; init; } = true;
 
     /// <summary>Whether a column takes its value from one event, so that a row reads as something that happened.</summary>
     internal bool PicksEvents

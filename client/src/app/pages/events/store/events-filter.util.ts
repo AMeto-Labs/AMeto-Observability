@@ -1,4 +1,5 @@
 import { LEVELS, Level, levelShort } from '../../../core/models/event.model';
+import { jvJoinKey } from '../../../shared/components/json-viewer/json-viewer.actions';
 import { type TimePreset, QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
 /** The levels in the order every picker and chip strip lists them, each with its badge. */
@@ -37,15 +38,8 @@ export function parsePreset(raw: string | null): TimePreset | null {
   return Object.hasOwn(PRESET_LABELS, raw) ? raw as TimePreset : null;
 }
 
-/** Safe identifier as accepted by the server-side lexer (letter/digit/_/@). */
-const IDENT_RE = /^[A-Za-z_@][A-Za-z0-9_@]*$/;
-
 /** The trailing token under the caret that the autocomplete popup completes — kept in shared/utils, which the shared filter field reads. */
 export { PREFIX_RE, currentPrefix } from '../../../shared/utils/filter-prefix';
-
-/** Matches an `@l = …` / `@l <> …` / `@l in […]` / `@l not in […]` clause for splicing. */
-const LEVEL_CLAUSE_RE =
-  /@l\s+not\s+in\s*\[[^\]]*\]|@l\s+in\s*\[[^\]]*\]|@l\s*(?:<>|!=|=)\s*'[^']*'/gi;
 
 // ── The services picker's clause ────────────────────────────────────────────
 //
@@ -75,6 +69,12 @@ const PATH_SEP = '\u0001';
  */
 const SERVICE_KEYS: ReadonlySet<string> =
   new Set(['@service', 'ServiceName', 'service.name', `service${PATH_SEP}name`]);
+
+/**
+ * The keys the server resolves to the level (BuiltinFields, the Level row). `@level`, `@L` and
+ * `level` are none of them: they name user properties there, so they are the user's text here.
+ */
+const LEVEL_KEYS: ReadonlySet<string> = new Set(['@l', 'Level']);
 
 /** A token of the server's filter lexer, as far as the picker's clause needs one. */
 interface Token {
@@ -203,41 +203,55 @@ function unwrapped(t: Token[]): Token[] {
   return t.slice(lo, hi + 1);
 }
 
+/** A test of one field against names; `excludes` for `<>`, `!=` and `not in`, which keep them out. */
+interface NameTest { names: string[]; excludes: boolean }
+
 /**
- * The services a conjunct SELECTS — `field = 'x'` or `field in ['x', …]`, `field` being any
- * spelling the server resolves to the built-in service, inside any parentheses, and `'x' = field`
- * too: the parser moves a literal on the left to the right. Null for anything else: an exclusion
- * (`<>`, `not in`), another property, a comparison with something that is not a name, a list
- * holding one, text after the clause, or an `or` of service tests. A name is never empty, and a
- * string still open — a draft being typed, `@service = 'pay` — reads as nothing, where the lexer
- * would read it to the end.
+ * The conjunct as a test of a field against names — `field = 'x'`, `field <> 'x'`, `field in
+ * ['x', …]` or `field not in ['x', …]`, `field` being any spelling that comes to one of `keys`,
+ * inside any parentheses, and `'x' = field` too: the parser moves a literal on the left to the
+ * right. Null for anything else: another property, a comparison with something that is not a name,
+ * a list holding one, text after the clause, a `not` before it, or an `or` of such tests. A name is
+ * never empty, and a string still open — a draft being typed, `@service = 'pay` — reads as nothing,
+ * where the lexer would read it to the end.
  */
-function serviceSelection(conjunct: string): string[] | null {
+function nameTest(conjunct: string, keys: ReadonlySet<string>): NameTest | null {
   const lexed = lex(conjunct);
   if (lexed.open) return null;
   const t = unwrapped(lexed.tokens);
   const isName = (k: number) => t[k]?.kind === 'string' && t[k].text.length > 0;
-  const isEq = (k: number) => t[k]?.kind === 'op' && t[k].text === '=';
+  const isEquality = (k: number) => t[k]?.kind === 'op' && ['=', '<>', '!='].includes(t[k].text);
+  const isWord = (k: number, word: string) => t[k]?.kind === 'ident' && t[k].text.toLowerCase() === word;
 
-  if (isName(0) && isEq(1)) {
+  if (isName(0) && isEquality(1)) {
     const right = readPath(t, 2);
-    return right && right.end === t.length && SERVICE_KEYS.has(right.key) ? [t[0].text] : null;
+    return right && right.end === t.length && keys.has(right.key)
+      ? { names: [t[0].text], excludes: t[1].text !== '=' }
+      : null;
   }
 
   const path = readPath(t, 0);
-  if (!path || !SERVICE_KEYS.has(path.key)) return null;
+  if (!path || !keys.has(path.key)) return null;
   let p = path.end;
-  if (isEq(p)) return isName(p + 1) && p + 2 === t.length ? [t[p + 1].text] : null;
+  if (isEquality(p))
+    return isName(p + 1) && p + 2 === t.length ? { names: [t[p + 1].text], excludes: t[p].text !== '=' } : null;
 
-  if (t[p]?.kind !== 'ident' || t[p].text.toLowerCase() !== 'in' || !isPunct(t[p + 1], '['))
-    return null;
+  const excludes = isWord(p, 'not');
+  if (excludes) p++;
+  if (!isWord(p, 'in') || !isPunct(t[p + 1], '[')) return null;
   const names: string[] = [];
   for (p += 2; isName(p); ) {
     names.push(t[p++].text);
     if (!isPunct(t[p], ',')) break;
     p++;                                                      // the parser takes a trailing comma
   }
-  return names.length > 0 && isPunct(t[p], ']') && p + 1 === t.length ? names : null;
+  return isPunct(t[p], ']') && p + 1 === t.length ? { names, excludes } : null;
+}
+
+/** The services a conjunct SELECTS, or null when it selects none: an exclusion does not. */
+function serviceSelection(conjunct: string): string[] | null {
+  const test = nameTest(conjunct, SERVICE_KEYS);
+  return test && !test.excludes && test.names.length > 0 ? test.names : null;
 }
 
 /** The picker's oldest clause, `(service.name = 'x' or ApplicationContext = 'x')`: replaced, never read. */
@@ -277,6 +291,51 @@ function topLevelConjuncts(expr: string): string[] | null {
   return parts.filter(p => p.length > 0);
 }
 
+/** How deep the server lets groups nest (FilterParser): it refuses a deeper filter, so none is opened here. */
+const MAX_NESTING = 100;
+
+/** How deep the parentheses of `expr` nest. */
+function nesting(expr: string): number {
+  let depth = 0;
+  let deepest = 0;
+  for (const t of lex(expr).tokens) {
+    if (isPunct(t, '(')) deepest = Math.max(deepest, ++depth);
+    else if (isPunct(t, ')')) depth--;
+  }
+  return deepest;
+}
+
+/**
+ * The level clauses among the AND conjuncts of `expr`, and `expr` without them; null when it has a
+ * top-level `or`. A conjunct in parentheses is looked into as well: `(@l = 'Error' and A = 1) and
+ * B = 2` is the same three conjuncts to the parser, and it is what the page itself writes when it
+ * adds a condition to a filter ({@link composeFilter}). Only the clause leaves its parentheses, and
+ * they go with it when they held nothing else; a group with an `or`, a `not (…)` and a subquery
+ * are the user's, whole.
+ */
+function takeLevels(
+  expr: string, open = nesting(expr) <= MAX_NESTING,
+): { tests: NameTest[]; rest: string } | null {
+  const conjuncts = topLevelConjuncts(expr);
+  if (!conjuncts) return null;
+  const tests: NameTest[] = [];
+  const rest: string[] = [];
+  for (const c of conjuncts) {
+    const test = nameTest(c, LEVEL_KEYS);
+    if (test) { tests.push(test); continue; }
+    const { tokens } = lex(c);
+    const inner = unwrapped(tokens);
+    const grouped = open && inner.length > 0 && inner.length < tokens.length;
+    const from = grouped ? inner[0].start : 0;
+    const to = grouped ? inner[inner.length - 1].end : 0;
+    const taken = grouped ? takeLevels(c.slice(from, to), open) : null;
+    if (!taken || taken.tests.length === 0) { rest.push(c); continue; }
+    tests.push(...taken.tests);
+    if (taken.rest) rest.push(c.slice(0, from) + taken.rest + c.slice(to));
+  }
+  return { tests, rest: rest.join(' and ') };
+}
+
 /**
  * True for a conjunct that selects services, under any name of the field, or for the picker's
  * oldest clause.
@@ -297,35 +356,6 @@ function splitSource(expr: string): [source: string, filter: string] {
 
 /** A filter the page made, behind the source its text began with — which needs a condition to stand. */
 const withSource = (source: string, filter: string) => (filter.trim() ? source + filter : '');
-
-/**
- * `expr` with the inside of every `in (select …)` taken out, and the function that puts them back.
- * What a subquery asks is asked of other events than the ones shown: `@tr in (select @tr where
- * @l = 'Error')` is every event of the traces that had an error, and read as a selection of the
- * Error level it would hide all but the errors.
- */
-function withoutSubqueries(expr: string): { text: string; restore: (text: string) => string } {
-  const { tokens } = lex(expr);
-  const isWord = (t: Token | undefined, word: string) => t?.kind === 'ident' && t.text.toLowerCase() === word;
-  const taken: string[] = [];
-  let text = '';
-  let from = 0;
-  for (let i = 0; i < tokens.length; i++) {
-    if (!isWord(tokens[i], 'in') || !isPunct(tokens[i + 1], '(') || !isWord(tokens[i + 2], 'select')) continue;
-    const start = tokens[i + 1].end;
-    let depth = 1;
-    for (i += 2; i < tokens.length; i++) {
-      if (isPunct(tokens[i], '(')) depth++;
-      else if (isPunct(tokens[i], ')') && --depth === 0) break;
-    }
-    const end = i < tokens.length ? tokens[i].start : expr.length;   // one not closed yet runs to the end
-    text += `${expr.slice(from, start)}\u0002${taken.length}\u0002`;
-    taken.push(expr.slice(start, end));
-    from = end;
-  }
-  text += expr.slice(from);
-  return { text, restore: t => t.replace(/\u0002(\d+)\u0002/g, (_, n: string) => taken[+n]) };
-}
 
 /** Milliseconds between .NET DateTime min (0001-01-01 UTC) and Unix epoch (1970-01-01 UTC). */
 const DOTNET_TICKS_UNIX_EPOCH_MS = 62_135_596_800_000;
@@ -348,11 +378,9 @@ export const BUILTIN_SUGGESTIONS = [
   'fromXml(', 'fromBase64(', 'toBase64(', 'regexMatch(', 'regexExtract(',
 ];
 
-const ALL_LEVELS = () => new Set(LEVELS as readonly string[]);
-
 /**
  * Walks a property bag and yields every reachable path in filter-language form
- * (`Foo.Bar`, `Foo['weird-key']`, `Tags[0]`). Arrays are traversed but only the
+ * (`Foo.Bar`, `Foo['weird-key']`, `@Properties['1'].Id`, `Tags[0]`). Arrays are traversed but only the
  * first element contributes suggestions — the goal is to expose shape, not values.
  */
 export function collectPropPaths(obj: unknown, prefix: string, out: Set<string>, depth: number): void {
@@ -364,7 +392,7 @@ export function collectPropPaths(obj: unknown, prefix: string, out: Set<string>,
   }
   if (typeof obj !== 'object') return;
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    const seg = IDENT_RE.test(k) ? (prefix ? `${prefix}.${k}` : k) : `${prefix}['${k.replace(/'/g, "\\'")}']`;
+    const seg = jvJoinKey(prefix, k);
     out.add(seg);
     collectPropPaths(v, seg, out, depth + 1);
   }
@@ -400,62 +428,18 @@ export function isoToDotNetUtcTicksString(iso: string): string {
 }
 
 /**
- * Removes all matches of `pattern` from a filter expression, then cleans up
- * dangling `and`/`or` connectives and extra whitespace — used to splice out a
- * previous clause before inserting a new one, without erasing the user's own text.
+ * The levels the filter SELECTS: those that pass every level test standing as an AND conjunct of
+ * the whole ({@link takeLevels}), and all of them when there is none. A level test beside an
+ * `or`, under a `not` or inside a subquery restricts no row by itself: read as a selection it went out as `levels=`, which
+ * the server applies to every row, and `@l = 'Error' or Elapsed > 1000` lost its slow requests.
  */
-export function stripFilterClause(expr: string, pattern: RegExp): string {
-  let out = expr
-    .replace(pattern, '')
-    // Two connectives left facing each other where the clause used to be. Only `and and`
-    // was collapsed, so a query joined with `or` — or with a mix — left `or  or` behind,
-    // which the server now refuses outright instead of quietly mis-reading. The user never
-    // typed the broken string: a checkbox click built it.
-    .replace(/\s+(?:and|or)(?:\s+(?:and|or))+\s+/gi, (m) => (/\bor\b/i.test(m) ? ' or ' : ' and '));
-
-  // Until it settles. One pass was not enough: stripping the level clause out of
-  // `not @l = 'Error' and X` leaves `not  and X`, where the collapse above does not fire — it
-  // wants two connectives side by side — so removing the leading `not` left `and X`, a filter
-  // opening with a dangling connective, patched straight in and sent. A checkbox click built
-  // that string; the user never typed it.
-  let previous: string;
-  do {
-    previous = out;
-    out = out
-      .replace(/^\s*(?:and|or|not)\s+/i, '')
-      .replace(/\s+(?:and|or|not)\s*$/i, '')
-      .trim();
-  } while (out !== previous);
-
-  return out;
-}
-
-/** Active log levels in a filter expression. Full set when there's no `@l` clause. */
-export function parseLevelsFromFilter(filter: string): Set<string> {
-  const expr = withoutSubqueries(filter).text;
-  // `@l not in ['A', 'B']` ⇒ every level except the listed ones.
-  const notInMatch = expr.match(/@l\s+not\s+in\s*\[([^\]]+)\]/i);
-  if (notInMatch) {
-    const levels = ALL_LEVELS();
-    for (const m of notInMatch[1].matchAll(/'([^']+)'/g)) levels.delete(m[1]);
-    return levels;
+export function parseLevelsFromFilter(expr: string): Set<string> {
+  let levels: readonly string[] = LEVELS;
+  for (const test of takeLevels(splitSource(expr)[1])?.tests ?? []) {
+    const names = new Set(test.names.map(n => n.toLowerCase()));   // the server compares in any case
+    levels = levels.filter(l => names.has(l.toLowerCase()) !== test.excludes);
   }
-  const inMatch = expr.match(/@l\s+in\s*\[([^\]]+)\]/i);
-  if (inMatch) {
-    const levels = new Set<string>();
-    for (const m of inMatch[1].matchAll(/'([^']+)'/g)) levels.add(m[1]);
-    return levels.size > 0 ? levels : ALL_LEVELS();
-  }
-  // `@l <> 'A'` / `@l != 'A'` ⇒ every level except A.
-  const neqMatch = expr.match(/@l\s*(?:<>|!=)\s*'([^']+)'/i);
-  if (neqMatch) {
-    const levels = ALL_LEVELS();
-    levels.delete(neqMatch[1]);
-    return levels;
-  }
-  const eqMatch = expr.match(/@l\s*=\s*'([^']+)'/i);
-  if (eqMatch) return new Set([eqMatch[1]]);
-  return ALL_LEVELS();
+  return new Set(levels);
 }
 
 /**
@@ -471,12 +455,21 @@ export function parseServicesFromFilter(expr: string): Set<string> {
   return new Set<string>();
 }
 
-/** Rewrites the `@l` clause of `expr` for the given active `levels` (empty clause = all levels). */
+/**
+ * Rewrites the level clause of `expr` for the given active `levels` (no clause = all levels). Only
+ * the picker's own — an AND conjunct of the whole ({@link takeLevels}) — is replaced; a level
+ * test the user wrote under a `not` or inside an `or` is left as written, and a top-level `or` is
+ * parenthesised so the selection applies to all of it.
+ */
 export function setLevelsClause(expr: string, levels: Set<string>): string {
   const [source, filter] = splitSource(expr);
-  const { text, restore } = withoutSubqueries(filter);
-  const stripped = restore(stripFilterClause(text, LEVEL_CLAUSE_RE));
-  if (levels.size === LEVELS.length) return withSource(source, stripped);
+  return withSource(source, levelsClause(filter, levels));
+}
+
+function levelsClause(expr: string, levels: Set<string>): string {
+  const taken = takeLevels(expr);
+  const stripped = taken ? taken.rest : `(${expr.trim()})`;
+  if (levels.size === LEVELS.length) return taken ? stripped : expr.trim();
   let clause: string;
   if (levels.size === 1) {
     clause = `@l = '${[...levels][0]}'`;
@@ -486,7 +479,87 @@ export function setLevelsClause(expr: string, levels: Set<string>): string {
   } else {
     clause = `@l in [${[...levels].map((l) => `'${l}'`).join(', ')}]`;
   }
-  return withSource(source, stripped.trim() ? `${clause} and ${stripped.trim()}` : clause);
+  return stripped ? `${clause} and ${stripped}` : clause;
+}
+
+/** A filter with its level picks set aside — see {@link splitLevels}. */
+export interface LevelSplit {
+  /** The filter without the conjuncts that were set aside; '' when it held nothing else. */
+  rest: string;
+  /** The levels those conjuncts admit between them, as LEVELS spells them; null when none was set aside. */
+  levels: string[] | null;
+}
+
+/**
+ * The levels one conjunct admits when it is a plain test of `@l` against level names —
+ * `@l = 'Error'`, `@l <> 'Debug'`, `@l in ['Error', 'Fatal']`, `@l not in […]`, inside any
+ * parentheses — or null for anything else. The names are the server's six, in any case: it
+ * compares them without case and knows no alias in a comparison (`@l = 'Info'` matches nothing),
+ * so a clause naming anything else is left for the server to read.
+ */
+function plainLevelTest(conjunct: string): Set<string> | null {
+  const lexed = lex(conjunct);
+  if (lexed.open) return null;
+  const t = unwrapped(lexed.tokens);
+  if (t[0]?.kind !== 'ident' || t[0].text !== '@l') return null;
+
+  const canonical = (k: number): string | null =>
+    t[k]?.kind === 'string'
+      ? (LEVELS as readonly string[]).find(l => l.toLowerCase() === t[k].text.toLowerCase()) ?? null
+      : null;
+  const except = (names: Set<string>) => new Set((LEVELS as readonly string[]).filter(l => !names.has(l)));
+
+  if (t[1]?.kind === 'op' && (t[1].text === '=' || t[1].text === '<>' || t[1].text === '!=')) {
+    const name = canonical(2);
+    if (name === null || t.length !== 3) return null;
+    return t[1].text === '=' ? new Set([name]) : except(new Set([name]));
+  }
+
+  let p = 1;
+  const word = (k: number, w: string) => t[k]?.kind === 'ident' && t[k].text.toLowerCase() === w;
+  const negated = word(p, 'not');
+  if (negated) p++;
+  if (!word(p, 'in') || !isPunct(t[p + 1], '[')) return null;
+  const names = new Set<string>();
+  for (p += 2; ; ) {
+    const name = canonical(p);
+    if (name === null) break;
+    names.add(name);
+    p++;
+    if (!isPunct(t[p], ',')) break;
+    p++;                                                      // the parser takes a trailing comma
+  }
+  if (names.size === 0 || !isPunct(t[p], ']') || p + 1 !== t.length) return null;
+  return negated ? except(names) : names;
+}
+
+/**
+ * Sets a filter's level picks aside: its top-level AND conjuncts that are plain tests of `@l`
+ * ({@link plainLevelTest}) are taken out, and the levels they admit between them are returned
+ * beside what is left. What is left is still the user's filter, word for word, and still tests
+ * whatever else it tested — a level under a `not` or in an `or`, the `Level` spelling, a bare
+ * level name — so asking the server for `rest` and keeping the series of `levels` is the same
+ * question as the whole filter, asked in a way that also answers it for every other level.
+ *
+ * <p>A filter with a top-level `or` has no conjunct that constrains every row, and one with no
+ * plain level test has nothing to set aside: both come back whole, with `levels` null.</p>
+ */
+export function splitLevels(expr: string): LevelSplit {
+  const conjuncts = topLevelConjuncts(expr);
+  if (conjuncts === null) return { rest: expr.trim(), levels: null };
+
+  const tests: Set<string>[] = [];
+  const kept: string[] = [];
+  for (const conjunct of conjuncts) {
+    const admits = plainLevelTest(conjunct);
+    if (admits === null) kept.push(conjunct); else tests.push(admits);
+  }
+  if (tests.length === 0) return { rest: expr.trim(), levels: null };
+  // Two picks are both conditions: what they admit between them is what every one of them does.
+  return {
+    rest: kept.join(' and '),
+    levels: (LEVELS as readonly string[]).filter(l => tests.every(t => t.has(l))),
+  };
 }
 
 /**
@@ -564,6 +637,11 @@ function servicesClause(expr: string, svcs: Set<string>): string {
  */
 export function isAggregationQuery(expr: string): boolean {
   return /^\s*select\s+(count|sum|min|max|avg)\s*\(/i.test(expr);
+}
+
+/** Whether a filter has `in (select …)` in it, said in a text apart: a window's values are looked up first, and a tail has no window. */
+export function hasSubquery(expr: string): boolean {
+  return /\bin\s*\(\s*select\b/i.test(expr.replace(/'(?:[^'\\]|\\[\s\S]|'')*'/g, "''"));
 }
 
 /** Comma-separated active levels for the `levels=` query param (undefined = all). */

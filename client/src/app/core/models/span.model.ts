@@ -19,6 +19,31 @@ export interface TraceRowDto {
    * a server older than the field sends none.
    */
   hasRoot?:          boolean | null;
+  /**
+   * On a TraceQL row that may lack spans of its trace: `retry` and `unreadable` as {@link TraceGap},
+   * `limit` when there are more than the server reads for a row. Absent on a row of the whole trace.
+   */
+  partial?:          TraceGap | 'limit';
+}
+
+/**
+ * Why the spans of a trace may not be all the store holds of it: a storage file did not open this time
+ * (`retry` — the same read later may find them), or cannot be read at all (`unreadable`).
+ */
+export type TraceGap = 'retry' | 'unreadable';
+
+/** The response header that says it (GET /api/traces/{traceId}; of the compare view, for either trace). */
+export const TRACE_GAP_HEADER = 'X-Ameto-Trace-Incomplete';
+
+/** The gap a word of {@link TRACE_GAP_HEADER} names; null — none: the trace was read whole. */
+export function traceGapOf(word: string | null | undefined): TraceGap | null {
+  return word === 'retry' || word === 'unreadable' ? word : null;
+}
+
+/** A trace as the server read it. */
+export interface TraceRead {
+  spans: SpanDto[];
+  gap:   TraceGap | null;
 }
 
 /** All spans within a single trace (returned by GET /api/traces/{traceId}). */
@@ -115,5 +140,11 @@ export interface LatencyServiceDto {
 export interface CompareTracesDto {
   traceA: SpanDto[];
   traceB: SpanDto[];
+}
+
+/** Two traces as the server read them. */
+export interface ComparedTraces extends CompareTracesDto {
+  gapA: TraceGap | null;
+  gapB: TraceGap | null;
 }
 

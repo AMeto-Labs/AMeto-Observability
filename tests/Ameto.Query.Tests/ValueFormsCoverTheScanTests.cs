@@ -13,12 +13,12 @@ namespace Ameto.Query.Tests;
 /// asked of every pairing of a stored value and a literal at once, rather than of the few a bug
 /// report happened to name.
 ///
-/// <para>For each stored value one event is indexed by the real <see cref="SegmentIndexBuilder"/>.
-/// For each literal, whenever the scan pairs the two — <c>P = literal</c> or <c>P in [literal]</c>,
-/// through the evaluator's own comparison — the group's index has to find the event: the bloom
-/// gate and the inverted check (<see cref="SegmentIndexReader.MightContain"/>) and the posting list
-/// (<see cref="SegmentIndexReader.Lookup"/>). And the scan has to give the same answers on every
-/// host culture, because the index's bytes do not depend on one.</para>
+/// <para>For each stored value one event is indexed by the real <see cref="PageIndexBuilder"/>,
+/// as a page of its own. For each literal, whenever the scan pairs the two — <c>P = literal</c>
+/// or <c>P in [literal]</c>, through the evaluator's own comparison — the question the literal
+/// makes (<see cref="PageIndexQuestion.Build"/>) has to leave that page to read. And the scan
+/// has to give the same answers on every host culture, because the index's bytes do not depend
+/// on one — which is held here too, section by section.</para>
 ///
 /// <para>The values are the ones that broke it: integers past 2^53 and past long.MaxValue, a
 /// double's noise, both zeros, infinities and NaN, bools against text and numbers, and numerals
@@ -63,12 +63,13 @@ public sealed class ValueFormsCoverTheScanTests
     public void Every_value_the_scan_pairs_with_a_literal_is_found_by_the_index()
     {
         var misses = new List<string>();
+        int asked  = 0;
         foreach (object? stored in Stored)
         {
-            var (invertedBytes, trigramBytes, bloomBytes) = SectionsOf(stored);
-            using var index = SegmentIndexReader.Load(invertedBytes, trigramBytes, bloomBytes);
-            using var bloom = SegmentBloomFilter.Deserialise(bloomBytes);
-            var decoded     = SegmentInvertedIndex.Deserialise(invertedBytes);   // the reference reader
+            byte[] section = InCulture("", () => SectionOf(stored));
+            Assert.True(PageIndexSection.TryOpen(section, 1, out var index), "the section does not open");
+            var shape = index.Shape;
+
             foreach (object literal in Literals)
             {
                 // The answer the scan gives on an invariant host; the next test holds every other
@@ -77,17 +78,78 @@ public sealed class ValueFormsCoverTheScanTests
                 Assert.False(eq && ne, $"{Show(stored)} is both = and != {Show(literal)}");
                 if (!eq && !inList) continue;
 
-                bool might     = index.MightContain("P", literal);
-                uint[]? posted = index.Lookup("P", literal);
-                bool bloomed   = SegmentIndexReader.MightContainValue(bloom, literal);
-                uint[]? found  = decoded.Lookup("P", literal);
-                if (!might || posted is null || !posted.Contains(0u) || !bloomed || found is null || !found.Contains(0u))
-                    misses.Add($"{Show(stored)} {(eq ? "=" : "in")} {Show(literal)}: " +
-                               $"bloom+inverted gate {might}, postings [{string.Join(",", posted ?? [])}], " +
-                               $"bloom {bloomed}, decoded postings [{string.Join(",", found ?? [])}]");
+                // The question is built on the host the query runs on, and a host may spell a
+                // number its own way: on every one of them the page has to be left to read.
+                foreach (string culture in Cultures)
+                {
+                    // "P" twice over: the bucket the value is filed in, and the key of the event's
+                    // own map it is read through — which lets the section rule a page out for not
+                    // having the property at all, and so has to be right as well.
+                    var question = InCulture(culture, () => PageIndexQuestion.Build(
+                        shape, [("P", literal)], false, null, null, [], [["P"]]));
+                    if (question.AsksNothing)
+                    {
+                        // Asked nothing, the page is read: no row is lost. On an invariant host
+                        // every spelling here is one the index can be asked for.
+                        if (culture.Length == 0 && !CaseFold.HostDisagreesOnAscii)
+                            misses.Add($"{Show(stored)} {(eq ? "=" : "in")} {Show(literal)}: asks the index nothing");
+                        continue;
+                    }
+
+                    asked++;
+                    ulong kept = 0;
+                    int left = PageIndexSection.TryOpen(section, 1, out var opened)
+                        ? opened.Narrow(question, new Span<ulong>(ref kept))
+                        : -1;
+                    if (left != 1 || kept != 1)
+                        misses.Add($"{Show(stored)} {(eq ? "=" : "in")} {Show(literal)} under '{culture}': the page was ruled out");
+                }
             }
         }
         Assert.True(misses.Count == 0, "the index lost rows the scan matches:\n" + string.Join("\n", misses));
+        Assert.True(CaseFold.HostDisagreesOnAscii || asked > Stored.Length, $"only {asked} questions were asked of a page");
+    }
+
+    /// <summary>
+    /// …and the question is not one that keeps every page whatever it holds: of the literals the
+    /// scan pairs with NO stored value of a page, the filter rules most out. A filter errs
+    /// towards reading, so it is most and not all.
+    /// </summary>
+    [Fact]
+    public void A_literal_the_scan_pairs_with_nothing_is_mostly_ruled_out()
+    {
+        if (CaseFold.HostDisagreesOnAscii) return;      // such a host asks the index nothing at all
+
+        int unpaired = 0, ruledOut = 0;
+        foreach (object? stored in Stored)
+        {
+            byte[] section = InCulture("", () => SectionOf(stored));
+            foreach (object literal in Literals)
+            {
+                var (eq, _, inList) = InCulture("", () => Scan(stored, literal));
+                if (eq || inList) continue;
+
+                unpaired++;
+                if (InCulture("", () => PageSectionProbe.PagesHolding(section, 1, "P", literal)).Length == 0) ruledOut++;
+            }
+        }
+        Assert.True(ruledOut * 10 >= unpaired * 9, $"{ruledOut} of {unpaired} literals no row matches were ruled out");
+    }
+
+    /// <summary>
+    /// The section's bytes are the same on every host: a number is filed by one spelling,
+    /// whatever the culture of the server that wrote it — so a question may be built on another.
+    /// </summary>
+    [Fact]
+    public void The_section_is_the_same_bytes_on_every_host()
+    {
+        foreach (object? stored in Stored)
+        {
+            byte[] invariant = InCulture("", () => SectionOf(stored));
+            foreach (string culture in Cultures)
+                Assert.True(invariant.AsSpan().SequenceEqual(InCulture(culture, () => SectionOf(stored))),
+                    $"the section of {Show(stored)} differs under '{culture}'");
+        }
     }
 
     /// <summary>
@@ -115,32 +177,6 @@ public sealed class ValueFormsCoverTheScanTests
         Assert.True(odd.Count == 0, string.Join("\n", odd));
     }
 
-    /// <summary>
-    /// A segment written before the index went invariant, on a host whose minus is U+2212 (sv-SE):
-    /// that build filed -5 as "\0l−5" and gave the bloom "−5". Built by hand in the old shape, with
-    /// the culture pinned — elsewhere the form does not exist.
-    /// </summary>
-    [Fact]
-    public void A_negative_integer_a_legacy_build_spelled_with_the_host_minus_is_still_found()
-    {
-        InCulture("sv-SE", () =>
-        {
-            var inv = new SegmentInvertedIndex();
-            inv.AddSpan(0, "X", "\u0000l−5");
-            var legacyBloom = SegmentBloomFilter.Create(64);
-            legacyBloom.Add("−5");
-            byte[] invBytes = inv.Serialise(), bloomBytes = legacyBloom.Serialise();
-            legacyBloom.Dispose();
-
-            var filter = CompiledFilter.Compile("X = -5");
-            using var index = SegmentIndexView.OverSections(null, "legacy.seg", 0, invBytes, default, bloomBytes);
-            Assert.True(QueryExecutor.PassesBloomGate(filter, index), "the bloom gate dropped a legacy segment holding the value");
-            Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, out uint[]? candidates));
-            Assert.Equal([0u], candidates!);
-            return 0;
-        });
-    }
-
     [Fact]
     public void The_scan_gives_the_same_answer_on_every_host()
     {
@@ -161,11 +197,12 @@ public sealed class ValueFormsCoverTheScanTests
 
     /// <summary>
     /// A stored scalar's text — what <c>contains</c>, <c>like</c> and <c>in</c> read — is the text
-    /// the index trigrammed and put in the bloom, on every host.
+    /// the index cut into trigrams, on every host: asked for by that text, its page is left to read.
     /// </summary>
     [Fact]
     public void A_stored_scalar_reads_as_the_text_the_index_holds()
     {
+        int asked = 0;
         foreach (string culture in Cultures)
             InCulture(culture, () =>
             {
@@ -176,12 +213,19 @@ public sealed class ValueFormsCoverTheScanTests
                     Assert.True(FilterEvaluator.InValues(stored, [text]), $"{Show(stored)} does not read as \"{text}\" under '{culture}'");
 
                     if (text.Length < 3 || stored is string) continue;
-                    using var index = IndexOf(stored);
-                    uint[]? found = index.LookupTrigram(text);
-                    Assert.True(found is not null && found.Contains(0u), $"the trigram index has no \"{text}\" for {Show(stored)}");
+                    byte[] section = SectionOf(stored);
+                    Assert.True(PageIndexSection.TryOpen(section, 1, out var index), "the section does not open");
+                    var question = PageIndexQuestion.Build(index.Shape, [], false, null, null, [("P", text)]);
+                    if (question.AsksNothing) continue;         // the page is read: nothing to lose
+
+                    asked++;
+                    ulong kept = 0;
+                    Assert.True(index.Narrow(question, new Span<ulong>(ref kept)) == 1 && kept == 1,
+                        $"the page index has no \"{text}\" for {Show(stored)} under '{culture}'");
                 }
                 return 0;
             });
+        Assert.True(CaseFold.HostDisagreesOnAscii || asked > 0, "no text was asked of a page");
     }
 
     /// <summary>
@@ -230,16 +274,11 @@ public sealed class ValueFormsCoverTheScanTests
         _        => $"{v} ({v.GetType().Name})",
     };
 
-    /// <summary>One event carrying <c>P</c> = <paramref name="value"/>, indexed the way a flush
-    /// indexes a group, and read back the way a query reads one.</summary>
-    private static SegmentIndexReader IndexOf(object? value)
-    {
-        var (inverted, trigram, bloom) = SectionsOf(value);
-        return SegmentIndexReader.Load(inverted, trigram, bloom);
-    }
-
-    /// <summary>The three sections the builder writes for one event carrying <c>P</c> = <paramref name="value"/>.</summary>
-    private static (byte[] Inverted, byte[] Trigram, byte[] Bloom) SectionsOf(object? value)
+    /// <summary>
+    /// The page section over one event carrying <c>P</c> = <paramref name="value"/>: a group of
+    /// one page, written the way a flush writes one.
+    /// </summary>
+    private static byte[] SectionOf(object? value)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w   = new MessagePackWriter(buf);
@@ -268,8 +307,6 @@ public sealed class ValueFormsCoverTheScanTests
             ServiceNamePoolIndex     = pool.Intern("Ledger.API"),
         }, buf.WrittenSpan, "settle", default));
 
-        using var builder = new SegmentIndexBuilder(hot.Count);
-        builder.Build(hot, pool);
-        return (builder.SerialisedInvertedIndex, builder.SerialisedTrigramIndex, builder.SerialisedBloomFilter);
+        return PageSectionProbe.OneRowAPage(hot, pool);
     }
 }

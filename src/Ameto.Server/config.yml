@@ -197,15 +197,20 @@ Ameto:
     MaxSizeBytes: 67108864   # 64 MB
     MaxAge: "00:05:00"       # 5 minutes — TimeSpan format (hh:mm:ss)
 
-    # Concurrent cold-segment flushes (index build + compress + write). 0 = auto:
-    # the smaller of (cores / 2) and what the 640 MB index-build budget affords —
-    # at the default tier that is 3. Raise for more flush throughput at the cost of
-    # peak RAM (~175 MB per concurrent flush); lower on memory-constrained hosts.
+    # Concurrent builds of cold segments: the flushes, and the one merge (index build
+    # + compress + write). 0 = auto: half the cores, between 1 and 3, and no more than
+    # the node has room for — managed memory for the builds, and native memory for the
+    # frozen tiers its flushes hold. A build is priced at the dearer of a flush (~30 MB
+    # as the limits ship) and a merge (96 MB on a host with room, 44 MB in a 512 MB
+    # container): a host with room runs 3 at a time, a 512 MB container with the tier
+    # above runs 1. A number here is taken as it is, up to 64: raise it for more flush
+    # throughput at the cost of peak RAM; lower it on memory-constrained hosts.
     #
-    # The budget is a TARGET, not a guarantee. One flush must always be able to run,
-    # so if a single tier's index build already exceeds the budget (a large
-    # MaxSizeBytes), the engine runs above it and logs a warning at startup. The
-    # effective ceilings are printed on the "Flush budgets:" line either way.
+    # The budget is a TARGET, not a guarantee. One build must always be able to run,
+    # so if one build alone exceeds the budget — the limits on an event's size raised
+    # (Ingestion.MaxEvent*Bytes below), or a very large MaxSizeBytes — the engine runs
+    # above it and logs a warning at startup. The effective ceilings are printed on
+    # the "Flush budgets:" line either way.
     FlushConcurrency: 0
 
     # A log request is answered only once its events are in the hot tier AND its WAL, so
@@ -231,7 +236,10 @@ Ameto:
     #                             # A text over its limit is cut to it and its event is stored: the
     #                             # text ends with "… [truncated by Ameto server: kept N of M B;
     #                             # limit <the setting>]" (ingestTruncated in /api/diagnostics).
-    #                             # Neither is ever more than 8 MB, or less than 4 KB.
+    #                             # Neither is ever more than 8 MB, or less than 4 KB. Every flush
+    #                             # is given memory for the largest event the three limits admit
+    #                             # together, about eight times its size: raise them only for
+    #                             # events that really are that large.
     MaxOtlpBatchBytes: 8388608    # 8 MB  — max OTLP /otlp/v1/* body (larger → 413)
     # MaxOtlpMetricPoints:        # unset (or 0 or below) = request-body share / 128 B: ~157 000 data
     #                             # points in a 512 MB container, never below 131 040 (the share is
@@ -250,26 +258,16 @@ Ameto:
     # the store by the request that carries them, and the ingest ring they sized is gone.
 
   # ── Query ────────────────────────────────────────────────────────────────────
-  # Search budgets and the cross-query cache of decoded segment indexes.
+  # Search budgets and the cache of the regular expressions filters run.
   Query:
-    # Cache of decoded index sections, charged at each entry's RETAINED size (expanded
-    # postings + dictionaries + bloom bits). Unset = min(256 MB, 12% of the managed-heap
-    # limit) — in a 512 MB container the GC's heap limit is 384 MB, so ~46 MB. 0 disables
-    # the cache entirely (every query re-reads and re-decodes what it consults).
-    # For a 512 MB stand an explicit 48 MB is a reasonable floor to pin:
-    # IndexCacheBytes: 50331648
-    #
-    # Drop cached indexes nothing has read for this long. 0 = off, which is how servers
-    # behaved before this setting existed: then only budget pressure ever evicts, and a
-    # server that answers one wide query and goes quiet keeps those postings for ever.
-    # IndexCacheIdleEvict: "00:10:00"
-    #
     # Wall-clock budget for one search; 0 or negative removes it.
     Timeout: "00:01:00"
     # Searches at once: 0 = auto (cores, clamped 2-16), negative = unlimited. Past the
     # limit a request is refused quickly (503 + Retry-After) rather than everything crawling.
     MaxConcurrent: 0
     QueueWait: "00:00:05"
+    # Budget of the regex cache, bytes. Unset = min(64 MB, 12% of the managed-heap limit).
+    # RegexCacheBytes: 67108864
 
   # Per-level default retention (days).
   # These are only used the very first time — after that the values live in SQLite.

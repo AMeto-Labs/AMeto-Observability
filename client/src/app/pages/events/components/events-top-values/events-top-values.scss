@@ -1,0 +1,311 @@
+/* "Top values" (design canvas, page `logs-next`): the drawer's view, then the phone's sheet. */
+:host { display: block; }
+
+/* ── The drawer's view ("LogsNext-top-values") ─────────────────────────── */
+.tv-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+}
+.tv-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--txt-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.tv-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: var(--fw-semibold);
+  line-height: 1.25;
+  color: var(--txt);
+}
+.tv-copy {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: none;
+  color: var(--txt-dim);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.tv-copy:disabled { opacity: .45; cursor: default; }
+
+.tv-hint {
+  font-size: 11px;
+  color: var(--txt-dim);
+}
+.tv-scope { margin: 3px 0 8px; }
+
+.tv-partial {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--warning);
+}
+.tv-partial lucide-icon { flex-shrink: 0; margin-top: 1px; }
+
+.tv-failed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0;
+  font-size: var(--fs-sm);
+  color: var(--error);
+}
+.tv-retry {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-xs);
+  color: var(--txt);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.tv-empty {
+  padding: 12px 2px;
+  font-size: var(--fs-sm);
+  color: var(--txt-muted);
+}
+
+.tv-rows { border-top: 1px solid var(--border-sub); }
+.tv-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 50px 50px 46px;
+  align-items: center;
+  column-gap: 10px;
+  height: 28px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--border-sub);
+  border-radius: 3px;
+  font-size: 11.5px;
+  color: var(--txt);
+}
+.tv-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+  font-size: 11.5px;
+}
+.tv-bar {
+  display: flex;
+  height: 8px;
+}
+.tv-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.tv-count { text-align: right; font-variant-numeric: tabular-nums; }
+.tv-share {
+  text-align: right;
+  font-size: 11px;
+  white-space: nowrap;
+  opacity: .82;
+  font-variant-numeric: tabular-nums;
+}
+.tv-acts {
+  display: flex;
+  gap: 3px;
+  justify-content: flex-end;
+  visibility: hidden;
+}
+.tv-eq {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--txt);
+  font-size: 12px;
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  cursor: pointer;
+}
+/* The two muted rows: what was folded and what is absent. No bar, and the UI's face, not the code's. */
+.tv-row.muted { color: var(--txt-dim); }
+.tv-row.muted .tv-value { font-family: var(--font-ui); }
+
+/* The buttons are a row's while it is under the cursor, and while one of them has the keyboard's focus. */
+.tv-row:focus-within .tv-acts { visibility: visible; }
+@media (hover: hover) {
+  .tv-row:not(.muted):hover { background: var(--surface-hover); }
+  .tv-row:hover .tv-acts { visibility: visible; }
+  .tv-back:hover, .tv-retry:hover { background: var(--surface-hover); color: var(--txt); }
+  .tv-copy:not(:disabled):hover { color: var(--txt); background: var(--surface-hover); border-color: var(--border-sub); }
+  .tv-eq:hover { border-color: var(--accent); color: var(--accent); }
+}
+/* A screen with no cursor has no row under it: the buttons stay. */
+@media (hover: none) { .tv-acts { visibility: visible; } }
+
+.tv-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 30px;
+  font-size: 11px;
+  color: var(--txt-muted);
+  white-space: nowrap;
+}
+.tv-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.tv-link:hover { text-decoration: underline; }
+.tv-runs {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tv-code { font-family: var(--font-code); }
+
+/* ── The phone's sheet ("LogsNext-groups-phone") ───────────────────────── */
+:host(.tv--sheet) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.tvs-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 0 16px;
+}
+.tvs-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: var(--fw-semibold);
+  line-height: 1.25;
+  color: var(--txt);
+}
+.tvs-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* A finger's 44 px; the margins give the six it grew by back to the head's height. */
+  width: 44px;
+  height: 44px;
+  margin: -6px -6px -6px auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--txt-dim);
+  flex-shrink: 0;
+}
+:host(.tv--sheet) .tv-scope { margin: 0; padding: 0 16px 8px; }
+:host(.tv--sheet) .tv-partial,
+:host(.tv--sheet) .tv-failed,
+:host(.tv--sheet) .tv-empty { margin: 0; padding: 0 16px 12px; }
+:host(.tv--sheet) .tv-rows { overflow-y: auto; min-height: 0; }
+.tvs-row {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  height: 44px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border-sub);
+  color: var(--txt);
+}
+.tvs-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.tvs-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-code);
+  font-size: 12.5px;
+}
+.tvs-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.tvs-share {
+  width: 46px;
+  text-align: right;
+  font-size: 11.5px;
+  opacity: .82;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.tvs-bar {
+  display: flex;
+  height: 4px;
+}
+.tvs-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.tvs-row.muted { color: var(--txt-dim); }
+.tvs-row.muted .tvs-value { font-family: var(--font-ui); }
+.tvs-foot { padding: 12px 16px 16px; }
+.tvs-open {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--txt);
+}

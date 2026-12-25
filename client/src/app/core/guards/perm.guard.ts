@@ -13,14 +13,14 @@ const FALLBACKS: { perm: ViewPermission; path: string }[] = [
 
 /**
  * Route guard for a per-view scope. Allows navigation when the user holds the
- * scope (admin always does); otherwise redirects to the first scoped page they
+ * scope, or one of several (admin always does); otherwise redirects to the first scoped page they
  * can access, falling back to Alerts (which is never scope-gated).
  */
-export function permGuard(scope: ViewPermission): CanActivateFn {
+export function permGuard(...scopes: readonly ViewPermission[]): CanActivateFn {
   return () => {
     const auth   = inject(AuthService);
     const router = inject(Router);
-    if (auth.can(scope)) return true;
+    if (auth.canAny(...scopes)) return true;
     const fallback = FALLBACKS.find(f => auth.can(f.perm));
     return router.createUrlTree([fallback?.path ?? '/signals']);
   };

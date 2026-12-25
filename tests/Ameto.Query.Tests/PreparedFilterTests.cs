@@ -29,7 +29,7 @@ public sealed class PreparedFilterTests : IAsyncLifetime
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         long b   = new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         var  buf = new ArrayBufferWriter<byte>(32);

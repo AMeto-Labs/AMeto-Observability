@@ -44,8 +44,7 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
         // Small enough that a few thousand ordinary events span several groups — the shape a
         // day-scale merged file has by default, reached here without writing a day of events.
         _engine._groupPayloadBudgetBytes = 256 * 1024;
-        _engine.IndexSinkFactory = (estimatedEventCount, termsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+        _engine.IndexSinkFactory = () => new PageIndexBuilder();
         return Task.CompletedTask;
     }
 
@@ -58,11 +57,11 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
     // ── The index sink, on the merge path ─────────────────────────────────────
 
     /// <summary>
-    /// A merged file built through the REAL wiring — <c>SegmentIndexBuilder</c> per group,
-    /// several groups — must serve every row through the index. Posting offsets are file
-    /// ordinals while the sections are per group, so an off-by-one at a group boundary would
-    /// return the wrong rows for one value and nothing at all for another; both look like a
-    /// query miss rather than corruption.
+    /// A merged file built with the index a server wires — a <c>PageIndexBuilder</c> per group,
+    /// several groups — must serve every row through the index. A page is ruled out by filters
+    /// read off its group's section at the page's place in the group, so an off-by-one at a
+    /// group boundary would rule out the page a value is in and keep one it is not in; both
+    /// look like a query miss rather than corruption.
     /// </summary>
     [Fact]
     public async Task AMergedFileServesEveryRowThroughItsGroupIndexes()
@@ -104,7 +103,7 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
             Assert.True(reader.Groups.Length >= 3, $"only {reader.Groups.Length} group(s) — this proves nothing");
         }
 
-        var query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
 
         Assert.Equal(Rounds * PerRound, (await RunAsync(query, null, Rounds * PerRound + 10)).Count);
 
@@ -169,7 +168,7 @@ public sealed class StreamingMergeOrderTests : IAsyncLifetime
         // routed through the TRIGRAM index the builder fills from the exception's own strings —
         // which is precisely the state that would go missing if the merge stopped handing the
         // sink a decodable exception.
-        var query    = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query    = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         int expected = await CountAsync(query, "settlementbarrier", Rounds * PerRound);
         Assert.Equal(Enumerable.Range(0, Rounds * PerRound).Count(n => n % 3 == 0), expected);
 

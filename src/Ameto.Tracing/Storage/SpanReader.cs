@@ -290,7 +290,17 @@ internal static partial class SpanReader
     /// </summary>
     public static IAsyncEnumerable<SpanRecord> ReadTraceAsync(
         string filePath, TraceId traceId, CancellationToken ct)
-        => ReadTraceCoreAsync(filePath, traceId, knownOffsets: null, ct);
+        => ReadTraceCoreAsync(filePath, traceId, knownOffsets: null, int.MaxValue, null, ct);
+
+    /// <summary>
+    /// The same walk under a limit: the first <paramref name="maxSpans"/> of the trace's spans in this file — the
+    /// earliest, in a file written in start order — and <see cref="TraceReadGaps.Limit"/> in
+    /// <paramref name="report"/> when it holds more. The positions past the limit are dropped before a span is
+    /// built. <paramref name="offsets"/> as for <see cref="ReadTraceAtAsync"/>; null — found in the file.
+    /// </summary>
+    public static IAsyncEnumerable<SpanRecord> ReadTraceAsync(
+        string filePath, TraceId traceId, List<uint>? offsets, int maxSpans, TraceReadReport report, CancellationToken ct)
+        => ReadTraceCoreAsync(filePath, traceId, offsets, maxSpans, report, ct);
 
     /// <summary>
     /// The same walk, told where to look instead of finding out.
@@ -306,12 +316,14 @@ internal static partial class SpanReader
     /// </summary>
     public static IAsyncEnumerable<SpanRecord> ReadTraceAtAsync(
         string filePath, TraceId traceId, List<uint> offsets, CancellationToken ct)
-        => ReadTraceCoreAsync(filePath, traceId, offsets, ct);
+        => ReadTraceCoreAsync(filePath, traceId, offsets, int.MaxValue, null, ct);
 
     private static async IAsyncEnumerable<SpanRecord> ReadTraceCoreAsync(
         string     filePath,
         TraceId    traceId,
         List<uint>? knownOffsets,
+        int        maxSpans,
+        TraceReadReport? report,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         var offsets = knownOffsets ?? ReadTraceOffsets(filePath, traceId);
@@ -342,8 +354,8 @@ internal static partial class SpanReader
         // disagrees with SpanWriter's fixed block size (a span at the computed position carrying
         // the wrong trace id, or an offset it could not place), and then the exact walk, which
         // counts every block's spans instead of assuming them, is authoritative.
-        var spans = WalkTraceOffsets(filePath, traceId, offsets, useBlockGeometry: true, ct)
-                 ?? WalkTraceOffsets(filePath, traceId, offsets, useBlockGeometry: false, ct)
+        var spans = WalkTraceOffsets(filePath, traceId, offsets, maxSpans, report, useBlockGeometry: true, ct)
+                 ?? WalkTraceOffsets(filePath, traceId, offsets, maxSpans, report, useBlockGeometry: false, ct)
                  ?? [];
 
         foreach (var s in spans)
@@ -363,6 +375,10 @@ internal static partial class SpanReader
     /// spans. Without it, each block's span count is read from its own array header and carried
     /// forward, which needs the block decompressed but still decodes no span the trace does not
     /// own. v2 files always take the second mode: nothing fixes their block size.</para>
+    ///
+    /// <para><paramref name="maxSpans"/> counts spans of the trace, not offsets: the index names a key — half of the
+    /// id — and in a store of 64-bit ids the first thousand offsets of it are of a thousand other traces. The walk ends
+    /// at the first span past the limit, and says so in <paramref name="report"/>.</para>
     /// </summary>
     /// <returns>
     /// The spans found, or NULL in geometry mode when the geometry was disproved — which is the
@@ -370,7 +386,7 @@ internal static partial class SpanReader
     /// <paramref name="useBlockGeometry"/> is false.
     /// </returns>
     private static List<SpanRecord>? WalkTraceOffsets(
-        string filePath, TraceId traceId, List<uint> offsets, bool useBlockGeometry,
+        string filePath, TraceId traceId, List<uint> offsets, int maxSpans, TraceReadReport? report, bool useBlockGeometry,
         CancellationToken ct)
     {
         using var fs = OpenRead(filePath);
@@ -443,6 +459,7 @@ internal static partial class SpanReader
             byte[]  comp   = ArrayPool<byte>.Shared.Rent((int)compSize);
             byte[]? rawBuf = null;
             int     spansInBlock;
+            bool    more;
             try
             {
                 fs.ReadExactly(comp, 0, (int)compSize);
@@ -456,7 +473,7 @@ internal static partial class SpanReader
 
                 spansInBlock = PickTraceSpansFromBlock(
                     rawBuf.AsMemory(0, rawLen), version, traceId, offsets, blockFirst,
-                    strict: useBlockGeometry, ref want, result);
+                    strict: useBlockGeometry, ref want, result, maxSpans, out more);
             }
             finally
             {
@@ -465,6 +482,7 @@ internal static partial class SpanReader
             }
 
             if (spansInBlock < 0) return null;               // a span was not the trace's — geometry wrong
+            if (more) { report?.Missed(TraceReadGaps.Limit); return result; }
             if (!useBlockGeometry) blockFirst += spansInBlock;
             blockIdx++;
         }
@@ -478,12 +496,14 @@ internal static partial class SpanReader
     /// <summary>
     /// Decodes one block far enough to build the spans <paramref name="offsets"/> asks for,
     /// skipping the rest. Returns the block's span count, or -1 when a wanted position held a
-    /// span belonging to another trace and <paramref name="strict"/> is set.
+    /// span belonging to another trace and <paramref name="strict"/> is set. <paramref name="more"/>: it stopped at a
+    /// span of the trace past <paramref name="maxSpans"/>.
     /// </summary>
     private static int PickTraceSpansFromBlock(
         ReadOnlyMemory<byte> raw, ushort version, TraceId traceId,
-        List<uint> offsets, long blockFirst, bool strict, ref int want, List<SpanRecord> into)
+        List<uint> offsets, long blockFirst, bool strict, ref int want, List<SpanRecord> into, int maxSpans, out bool more)
     {
+        more = false;
         var reader = new MessagePackReader(raw);
         int cnt    = reader.ReadArrayHeader();
         if (cnt > 50_000) // same per-block sanity bound ReadAll enforces
@@ -509,7 +529,8 @@ internal static partial class SpanReader
                     // is wrong, and returning another trace's span would be worse than a gap.
                     if (strict) return -1;
                 }
-                else into.Add(rec);
+                else if (into.Count < maxSpans) into.Add(rec);
+                else { more = true; break; }
 
                 // ADVANCE PAST EVERY COPY OF THIS POSITION. The caller deduplicates, but this
                 // walk must not depend on that: it is the only place that knows the cursor can

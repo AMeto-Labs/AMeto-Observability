@@ -1,6 +1,6 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using Ameto.Core;
+using MessagePack;
 using Xunit;
 
 namespace Ameto.Storage.Tests;
@@ -43,14 +43,27 @@ public sealed class SegmentBlockBufferGrowthTests : IDisposable
     [Fact]
     public void A_failed_grow_leaves_the_cursors_block_buffer_out_of_the_pool()
     {
-        // An HONEST file: its first block is a real ~64 KB frame the validator passes, and it
-        // is larger than the stand-in buffer below, so ReadBlockInto genuinely enters the
-        // grow. The rent inside the grow is then failed through the seam -- the only thrower
+        // An HONEST file: its first block is a real page the validator passes, and it is larger
+        // than the stand-in buffer below, so ReadBlockInto genuinely enters the grow. The rent inside the grow is then failed through the seam -- the only thrower
         // left, now that the frame validator intercepts every poisoned size before the pool is
         // consulted. (This test's previous vehicle WAS a poisoned size; when the validator
         // arrived, the test kept passing while a return-before-rent mutation survived it --
         // the ordering was covered by nothing.)
         string path = WriteSegment(600);
+
+        // Precondition. Since v8 a block is handed over as it is stored, and a page of regular
+        // rows packs to a few hundred bytes: the stand-in buffer would hold it, the grow would
+        // never be entered, and the assertions below would pass on a reader that never rented.
+        // The fixture's rows carry a value that does not pack for that reason; this says so if
+        // it ever stops being enough.
+        using (var probeReader = SegmentReader.Open(path))
+        {
+            byte[] whole = [];
+            int stored = probeReader.ReadBlockInto(0, ref whole);
+            ArrayPool<byte>.Shared.Return(whole);
+            Assert.True(stored > BlockBufferSize,
+                $"the first block is {stored} B as stored, which fits the {BlockBufferSize} B stand-in buffer: nothing would grow");
+        }
 
         var pool = ArrayPool<byte>.Shared;
 
@@ -90,31 +103,6 @@ public sealed class SegmentBlockBufferGrowthTests : IDisposable
         pool.Return(block);   // the cursor's Dispose, and the only return this array gets
     }
 
-    /// <summary>
-    /// Rewrites one block's uncompressed-size word. Walks in from the footer the way the reader
-    /// does: 44-byte footer, five int64 slots then the magic, slot 3 naming the block index; the
-    /// index is a uint32 count followed by 20-byte entries (since v5) that open with the block's
-    /// file offset; a block frame opens with uint32 uncompressed, uint32 compressed.
-    /// </summary>
-    private static void PatchBlockUncompressedSize(string path, int block, int value)
-    {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        Span<byte> slot = stackalloc byte[8];
-
-        fs.Seek(fs.Length - 44 + 24, SeekOrigin.Begin);
-        fs.ReadExactly(slot);
-        long blockIndexOffset = BinaryPrimitives.ReadInt64LittleEndian(slot);
-
-        fs.Seek(blockIndexOffset + 4 + block * 20, SeekOrigin.Begin);
-        fs.ReadExactly(slot);
-        long blockOffset = BinaryPrimitives.ReadInt64LittleEndian(slot);
-
-        Span<byte> word = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(word, value);
-        fs.Seek(blockOffset, SeekOrigin.Begin);
-        fs.Write(word);
-    }
-
     private string WriteSegment(int events)
     {
         var pool = new StringInternPool();
@@ -123,7 +111,19 @@ public sealed class SegmentBlockBufferGrowthTests : IDisposable
         int svc  = pool.Intern("Svc.Growth");
         long baseTicks = new DateTimeOffset(2026, 8, 5, 12, 0, 0, TimeSpan.Zero).UtcTicks;
 
+        // One property per row whose value is 32 hex digits of a multiplicative hash: the same
+        // on every run, and nothing a dictionary or zstd can fold, so the page stays some
+        // sixteen bytes a row however well the rest of it packs.
+        var props = new ArrayBufferWriter<byte>(64);
         for (int i = 0; i < events; i++)
+        {
+            props.ResetWrittenCount();
+            var w = new MessagePackWriter(props);
+            w.WriteMapHeader(1);
+            w.Write("token");
+            w.Write($"{(ulong)(i + 1) * 0x9E3779B97F4A7C15UL:x16}{(ulong)(i + 1) * 0xBF58476D1CE4E5B9UL:x16}");
+            w.Flush();
+
             Assert.True(hot.TryWrite(new LogEventHeader
             {
                 Id                       = (ulong)(i + 1),
@@ -131,7 +131,8 @@ public sealed class SegmentBlockBufferGrowthTests : IDisposable
                 Level                    = LogLevel.Information,
                 MessageTemplatePoolIndex = tmpl,
                 ServiceNamePoolIndex     = svc,
-            }, [], "block buffer growth {n}", null));
+            }, props.WrittenSpan, "block buffer growth {n}", null));
+        }
         hot.Freeze();
 
         string path = Path.Combine(_dir, "0-1-0-0.seg");

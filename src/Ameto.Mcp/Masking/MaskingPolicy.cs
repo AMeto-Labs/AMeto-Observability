@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Query.Filtering;
 using MessagePack;
 
@@ -34,7 +35,24 @@ public sealed class MaskStats
 
     private Dictionary<string, int>? _rules, _strict, _detectors, _ruleHits;
 
+    /// <summary>The count of an answer.</summary>
+    public MaskStats() => Search = new DocumentSearch();
+
+    /// <summary>The count of one event of an answer: the search through documents is the answer's, and bounded for all its events together.</summary>
+    public MaskStats(MaskStats answer) => Search = answer.Search;
+
+    /// <summary>What the search through the documents of the answer has taken so far.</summary>
+    internal DocumentSearch Search { get; }
+
     public int Total { get; private set; }
+
+    /// <summary>
+    /// Numbers stored as texts, which a sum, a minimum, a maximum or an average was not made of. None of them was hidden:
+    /// they are in no other count here.
+    /// </summary>
+    public int NumbersInText { get; private set; }
+
+    internal void AddNumberInText() => NumbersInText++;
 
     /// <summary>Values hidden by a field rule, by the path of the field they were in.</summary>
     public IReadOnlyDictionary<string, int> ByRule => _rules ?? None;
@@ -149,7 +167,7 @@ public sealed class MaskedEvent
 /// still useful: the same customer is the same token in every answer, and the AI can count,
 /// group and search by it (see <see cref="TokenVault"/>).</para>
 /// </summary>
-public sealed class MaskingPolicy
+public sealed partial class MaskingPolicy
 {
     /// <summary>
     /// What the rules do to a value. Ordered so that of two matching rules the greater decides:
@@ -174,12 +192,18 @@ public sealed class MaskingPolicy
         Remove    = 5,
     }
 
-    private sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision);
+    internal sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision);
 
     /// <summary>Nesting past this is hidden whole rather than walked.</summary>
     private const int MaxDepth = 24;
 
     private readonly Rule[]        _rules;
+
+    /// <summary>Whether any rule hides a value: without one there is nothing to look for inside a document.</summary>
+    private readonly bool          _hides;
+
+    /// <summary>The rules with a star in their pattern, which is held against every character of a path.</summary>
+    private readonly int           _starred;
 
     /// <summary>
     /// The rules on a span's name (<see cref="McpMaskRule.SpanName"/>), apart from every other:
@@ -196,7 +220,8 @@ public sealed class MaskingPolicy
     private readonly string?[]     _serviceKinds;
     private readonly MaskDetectors _detectors;
     private readonly byte[]        _secret;
-    private readonly TokenVault    _vault;
+    /// <summary>Null in a policy that remembers nothing (<see cref="Unremembering"/>).</summary>
+    private TokenVault?            _vault;
 
     [ThreadStatic] private static List<SensitiveValueDetectors.Hit>? t_hits;
 
@@ -221,6 +246,8 @@ public sealed class MaskingPolicy
         // a rule on it for logs hides that property, whether an earlier build wrote it or this one did.
         bool spans = signal == McpSignals.Traces;
         _rules     = [.. mine.Where(r => !spans || !McpMaskRule.IsSpanName(r.Field)).Select(ToRule)];
+        _hides     = Array.Exists(_rules, static r => r.Decision > Decision.Keep);
+        _starred   = _rules.Count(static r => r.Pattern.Contains('*'));
         _nameRules = spans
             ? [.. mine.Where(static r => McpMaskRule.IsSpanName(r.Field)).Select(ToRule)]
             : [];
@@ -313,13 +340,20 @@ public sealed class MaskingPolicy
             }
             return best;
         }
+        return Decide(_rules, path, service, out ruleId);
+    }
 
+    /// <summary>The same by these rules alone.</summary>
+    private static Decision Decide(Rule[] rules, ReadOnlySpan<char> path, string? service, out string? ruleId)
+    {
+        Decision best = Decision.None;
+        ruleId = null;
         for (ReadOnlySpan<char> at = path; ; )
         {
             bool above  = at.Length < path.Length;
             int lastDot = at.LastIndexOf('.');
             ReadOnlySpan<char> leaf = lastDot < 0 ? default : at[(lastDot + 1)..];
-            foreach (var rule in _rules)
+            foreach (var rule in rules)
             {
                 Decision does = !above ? rule.Decision : rule.Decision switch
                 {
@@ -652,7 +686,7 @@ public sealed class MaskingPolicy
         try
         {
             ulong bits = TokenBits(utf8[..Encoding.UTF8.GetBytes(text, utf8)]);
-            if (remember) _vault.Remember(bits, text, isNumber);
+            if (remember) _vault?.Remember(bits, text, isNumber);
             return MaskToken.Format(bits);
         }
         finally
@@ -706,18 +740,22 @@ public sealed class MaskingPolicy
     /// caller's to know, from the engine's own table; guessing it from an at sign here would
     /// send a property called <c>@anything</c> past every rule.
     /// </summary>
-    public string? MaskGroupKey(string path, string? value, MaskStats stats, IReadOnlyList<string>? services = null)
+    public string? MaskGroupKey(string path, string? value, MaskStats stats, IReadOnlyList<string>? services = null) =>
+        MaskGroupKey(path, value, stats, new RowRules(services ?? []));
+
+    /// <summary>The same by the rules for the events the group is of (<see cref="RulesFor"/>).</summary>
+    internal string? MaskGroupKey(string path, string? value, MaskStats stats, RowRules rules)
     {
         if (value is null) return null;
 
-        // A row of a table is not an event of one service, so the key is judged as a filter's
-        // field is: by what is done to it in any service the profile reads, under any path above it.
-        Verdict field = Judge(path, services);
+        // Judged as a filter's field is: by what is done to it in any of the services given, under any path above it. The
+        // tools give the one its events are of, where the rules tell the services of the profile apart.
+        Verdict field = Judge(path, rules);
         if (field.Unread)
         {
             // More readings than are tried: hidden, and not as any rule's or Strict mode's doing.
             stats.Add(MaskReason.Detector, MaskStats.TooDeep);
-            return TokenOfText(value, isNumber: false, remember: false);
+            return HiddenText;
         }
         string? rule = field.RuleId;
         MaskReason reason = rule is null ? MaskReason.Strict : MaskReason.Rule;
@@ -728,13 +766,12 @@ public sealed class MaskingPolicy
             case Decision.KeepLast4:
                 stats.Add(reason, path, rule);
                 // Its last four characters, where every event the row can be made of shows as
-                // much. Where one of them leaves the value to the detectors — a service the rule
-                // does not name, another reading of the path — and they find something in it, a
-                // search there shows less than that: `group by Pan`, under a keepLast4 for one
-                // service, gave the last four digits of the cards of all the others.
+                // much. Where one of them leaves the value to the detectors — another reading of
+                // the path, or a service the rule does not name where several were given — and they
+                // find something in it, a search there shows less than that.
                 return field.LooseSomewhere && DetectorsFindIn(value) ? TokenOfText(value, isNumber: false) : LastFour(value);
         }
-        return field.KeptEverywhere ? value : MaskText(value, stats);
+        return field.KeptEverywhere ? value : MaskText(MayHide(value) ? WithoutHidden(value, PlaceOf(path, rules, stats.Search), stats) : value, stats);
     }
 
     /// <summary>Whether the detectors would hide anything of the text. A text they cannot get through counts: it is not known to be clean.</summary>
@@ -790,14 +827,17 @@ public sealed class MaskingPolicy
     /// measurement, and comes back with its spelling gone. And not a number a search would hide
     /// — a card number, an IIN. Hiding the RESULT is not enough for those: the sum of two IINs
     /// is no IIN, and three sums of pairs are three equations in three unknowns. A value that
-    /// is left out is counted in <paramref name="leftOut"/>, by the detector that knows it.</para>
+    /// is left out is counted in <paramref name="leftOut"/>, by the detector that knows it, or as
+    /// a number in a text.</para>
     /// </summary>
     public bool AdmitsToAggregate(object value, MaskStats? leftOut)
     {
         long whole;
         switch (value)
         {
-            case string:  return false;
+            case string text:
+                if (leftOut is not null && IndexValueForms.TryReadDouble(text, out _)) leftOut.AddNumberInText();
+                return false;
             case long l:  whole = l; break;
             case int i:   whole = i; break;
             case ulong u when u <= long.MaxValue: whole = (long)u; break;
@@ -1076,12 +1116,13 @@ public sealed class MaskingPolicy
     /// <summary>
     /// A string no rule hides. Under a <c>keep</c> on its own path: as stored. Named by no rule
     /// in Strict mode: hidden. Otherwise — Standard mode, or let through by a <c>keep</c> above
-    /// it — looked through by the detectors.
+    /// it — looked through: a document in it by the rules, value by value, and the text by the detectors.
     /// </summary>
     private string Loose(string s, string path, Decision decision, in Ctx c)
     {
         if (decision == Decision.Keep) return s;
-        if (decision == Decision.Open || Mode != McpMaskingMode.Strict) return MaskText(s, c.Stats);
+        if (decision == Decision.Open || Mode != McpMaskingMode.Strict)
+            return MaskText(MayHide(s) ? WithoutHidden(s, Place.InEvent(this, path, c.Service, c.Stats.Search), c.Stats) : s, c.Stats);
         c.Stats.Add(MaskReason.Strict, path);
         return TokenOfText(s, isNumber: false);
     }
@@ -1154,7 +1195,7 @@ public sealed class MaskingPolicy
     /// What a <c>keepLast4</c> on a value's own path sends of it, as JSON: of a list, each of its
     /// elements cut — the rules name those by the list's path, and so does a table, whose
     /// <c>group by Cards[0]</c> is judged by <c>Cards</c> and cut to its last four
-    /// (<see cref="MaskGroupKey"/>). While the list was hashed whole here, that table showed four
+    /// (<see cref="MaskGroupKey(string, string, MaskStats, IReadOnlyList{string})"/>). While the list was hashed whole here, that table showed four
     /// characters of every element a search showed none of (the sixth review).
     /// </summary>
     private void WriteCut(Utf8JsonWriter w, ref MessagePackReader r, string path, in Ctx c, string? ruleId, int depth)
@@ -1212,7 +1253,7 @@ public sealed class MaskingPolicy
     /// <summary>
     /// What a <c>keepLast4</c> leaves of a value as it is written: the mark and its last four
     /// characters, or the mark alone of a value too short for four characters to be a part of
-    /// it. The one cut there is: the answer's and a table's key's (<see cref="MaskGroupKey"/>).
+    /// it. The one cut there is: the answer's and a table's key's (<see cref="MaskGroupKey(string, string, MaskStats, IReadOnlyList{string})"/>).
     /// </summary>
     private static string LastFour(string value) =>
         value.Length < ShortestCut ? "****" : string.Concat("****", value.AsSpan(value.Length - 4));

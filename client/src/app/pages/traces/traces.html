@@ -486,8 +486,8 @@
                         } @else {
                           <span class="trace-dur">{{ fmtDurNs(trace.durationNanos) }}</span>
                         }
-                        @if (trace.spanCount > 1) {
-                          <span class="span-count">{{ trace.spanCount }} spans</span>
+                        @if (trace.spanCount > 1 || trace.partial) {
+                          <span class="span-count" [title]="spansHint(trace)">{{ spansLabel(trace) }}</span>
                         }
                         <span class="status-badge" [class]="statusBadgeCls(trace.httpStatusCode, trace.status)">
                           {{ statusBadgeLabel(trace.httpStatusCode, trace.status) }}
@@ -516,8 +516,8 @@
                             {{ svc }}
                           </span>
                         }
-                        @if (trace.spanCount > 1) {
-                          <span class="span-count low">{{ trace.spanCount }} spans</span>
+                        @if (trace.spanCount > 1 || trace.partial) {
+                          <span class="span-count low" [title]="spansHint(trace)">{{ spansLabel(trace) }}</span>
                         }
                       </div>
                     </div>
@@ -566,7 +566,15 @@
             </button>
           </div>
 
-          <!-- Above the tabs: it is of the trace, whichever of them is open. -->
+          <!-- Above the tabs: they are of the trace, whichever of them is open. The gap first: a root
+               that was not received may be in the file that was not read. -->
+          @if (traceSpans().length && traceGap(); as gap) {
+            <div class="detail-note gap">
+              <lucide-icon name="alert-circle" [size]="12" />
+              <span role="status">{{ gapNote(gap) }}</span>
+              @if (gap === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
+            </div>
+          }
           @if (rootless()) {
             <div class="detail-note">
               <lucide-icon name="info" [size]="12" />
@@ -586,7 +594,10 @@
 
           <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
           @if (!traceSpans().length) {
-            <div class="panel-empty">{{ traceUnread() ? 'The trace could not be read' : 'No spans found for this trace' }}</div>
+            <div class="panel-empty no-spans">
+              <span role="status">{{ noSpansNote() }}</span>
+              @if (traceGap() === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
+            </div>
 
           <!-- ── Timeline ─────────────────────────────────────────────────── -->
           } @else if (activeTraceTab === 'timeline') {

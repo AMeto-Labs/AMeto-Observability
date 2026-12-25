@@ -3,19 +3,49 @@
   color: var(--text-secondary);
 }
 
+/* The tab's cards, one under another, no wider than a line of them reads. */
+:host {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-pad);
+  max-width: 1080px;
+}
+
+/* [hidden] has to win over the display above: the tab keeps its cards mounted while another is open. */
+:host([hidden]) {
+  display: none;
+}
+
+/* Two columns of four, filled downwards: the six levels, then metrics and traces. */
 .retention-grid {
   display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 6px 16px;
+  grid-template-columns: repeat(2, 264px);
+  grid-template-rows: repeat(4, auto);
+  grid-auto-flow: column;
+  column-gap: 56px;
+  row-gap: 6px;
+}
+
+.level-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) 72px 30px;
   align-items: center;
+  column-gap: 8px;
+  height: var(--ctl-h);
 }
 
 .level-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   font-size: var(--fs-sm);
   color: var(--text-primary);
+}
+
+/* A phone has no room for two columns of 264 px. */
+@media (max-width: 720px) {
+  .retention-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-flow: row;
+  }
 }
 
 .dot {
@@ -31,12 +61,8 @@
 .dot-w { background: var(--lvl-w); }
 .dot-e { background: var(--lvl-e); }
 .dot-f { background: var(--lvl-f); }
-
-.days-control {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+.dot-metrics { background: var(--info); }
+.dot-traces  { background: var(--svc-color); }
 
 .days-input {
   width: 72px;
@@ -66,8 +92,9 @@
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  margin-top: 4px;
   gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
 }
 
 .run-result {

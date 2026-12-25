@@ -52,8 +52,8 @@ public sealed class GroupExecutor(
         var groups  = new Dictionary<string, Group>(StringComparer.Ordinal);
         var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
-        var key     = new KeyBuilder(query.Keys);
-        var state   = new State();
+        var key     = new KeyBuilder(query);
+        var state   = new State { Admits = query.Admits, KeptBy = Shared(query.Values) };
         long scanned = 0;
         bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
 
@@ -76,11 +76,11 @@ public sealed class GroupExecutor(
                 scanned++;
 
                 fields.MoveTo(ev);
-                key.Read(fields);
+                key.Read(fields, ev);
                 if (!lookup.TryGetValue(key.Composite, out var group))
                 {
                     if (groups.Count >= AggregationParser.MaxGroups) { hitGroupCap = true; continue; }
-                    group = new Group(key.TakeParts(), query.Values.Count);
+                    group = new Group(key.TakeParts(), query.Values.Count, ev);
                     groups.Add(new string(key.Composite), group);
                     state.Bytes += 200 + 2L * 2 * key.Composite.Length + 96L * query.Values.Count;
                 }
@@ -93,7 +93,7 @@ public sealed class GroupExecutor(
 
         string? reason =
             cancelled       ? "the query ran out of time — narrow the window or the filter" :
-            hitScanCap      ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched — narrow the window or the filter") :
+            hitScanCap      ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
             hitMemory       ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
             hitGroupCap     ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
             state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" :
@@ -101,7 +101,7 @@ public sealed class GroupExecutor(
 
         return new GroupResult
         {
-            Rows          = Table(query, groups.Values),
+            Rows          = Table(query, groups.Values, state.KeptBy),
             Scanned       = scanned,
             GroupsFound   = groups.Count,
             Partial       = reason is not null,
@@ -109,19 +109,35 @@ public sealed class GroupExecutor(
         };
     }
 
-    private static object?[][] Table(GroupQuery query, IReadOnlyCollection<Group> groups)
+    /// <summary>
+    /// For each column, the one that keeps its numbers: <c>p50(D), p95(D), p99(D)</c> are three questions about the same
+    /// numbers, which are kept once, by the first of them. Of any other column, itself.
+    /// </summary>
+    private static int[] Shared(IReadOnlyList<GroupValue> values)
     {
-        var rows = new List<(object?[] Cells, SortKey[] Keys, Group Group)>(groups.Count);
+        var kept = new int[values.Count];
+        for (int i = 0; i < kept.Length; i++)
+        {
+            kept[i] = i;
+            for (int j = 0; j < i && kept[i] == i && values[i].IsPercentile; j++)
+                if (values[j].IsPercentile && values[j].AsksSameAs(values[i])) kept[i] = j;
+        }
+        return kept;
+    }
+
+    private static object?[][] Table(GroupQuery query, IReadOnlyCollection<Group> groups, int[] keptBy)
+    {
+        var rows = new List<(object?[] Cells, SortKey[] Keys, Group Group, int Met)>(groups.Count);
         foreach (var group in groups)
         {
             var cells = new object?[query.Columns.Count];
             for (int c = 0; c < cells.Length; c++)
                 cells[c] = query.Columns[c] is { IsKey: true } column
-                    ? group.Key[column.Index]
-                    : group.Values[query.Columns[c].Index].Result(query.Values[query.Columns[c].Index].Kind);
+                    ? group.KeyCell(column.Index, query)
+                    : group.Values[keptBy[query.Columns[c].Index]].Result(query.Values[query.Columns[c].Index].Kind);
             var keys = new SortKey[query.OrderBy.Count];
             for (int k = 0; k < keys.Length; k++) keys[k] = KeyOf(query, query.OrderBy[k].Column, cells);
-            rows.Add((cells, keys, group));
+            rows.Add((cells, keys, group, rows.Count));
         }
 
         // Newest first for rows that read as something that happened, largest first for a table of
@@ -145,7 +161,8 @@ public sealed class GroupExecutor(
                 int order = b.Group.Newest.CompareTo(a.Group.Newest);
                 if (order != 0) return order;
             }
-            return string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key));
+            int byKey = query.TiesByKey ? string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key)) : 0;
+            return byKey != 0 ? byKey : a.Met.CompareTo(b.Met);
         });
         return [.. rows.Take(query.Limit).Select(static r => r.Cells)];
     }
@@ -166,13 +183,22 @@ public sealed class GroupExecutor(
     {
         public long Bytes;
         public bool ListIsCut;
+        public Func<GroupValue, object, bool>? Admits { get; init; }
+        public required int[] KeptBy { get; init; }
     }
 
-    private sealed class Group(string?[] key, int values)
+    private sealed class Group(string?[] key, int values, LogEvent? first = null)
     {
+        private readonly bool    _ofSpan  = first is SpanEvent;
+        private readonly string? _service = first?.ServiceName;
+
         public string?[] Key    { get; } = key;
         public Value[]   Values { get; } = new Value[values];
         public long      Newest { get; private set; } = long.MinValue;
+
+        /// <summary>The cell of a key. With the row the group was made for, which stands for all of it (<see cref="GroupQuery.Apart"/>).</summary>
+        public object? KeyCell(int index, GroupQuery query) =>
+            query.Keys[index].WithRow && Key[index] is { } text ? new FromRow(text, _ofSpan, _service) : Key[index];
 
         public void Add(LogEvent ev, SelectFieldReader fields, IReadOnlyList<GroupValue> columns, State state)
         {
@@ -180,6 +206,7 @@ public sealed class GroupExecutor(
             for (int i = 0; i < columns.Count; i++)
             {
                 var column = columns[i];
+                if (state.KeptBy[i] != i) continue;
                 if (column.Where is { } where && !where.Matches(ev)) continue;
                 Values[i].Add(ev, fields, column, state);
             }
@@ -195,6 +222,7 @@ public sealed class GroupExecutor(
         private SortKey _key;
         private (long Ticks, ulong Id) _at;
         private List<((long Ticks, ulong Id) At, object Value)>? _list;
+        private Percentiles? _percentiles;
 
         public void Add(LogEvent ev, SelectFieldReader fields, GroupValue column, State state)
         {
@@ -206,9 +234,12 @@ public sealed class GroupExecutor(
             if (_count > 0 && column.Kind == GroupValueKind.First && at.CompareTo(_at) > 0) return;
             if (_count > 0 && column.Kind == GroupValueKind.Last  && at.CompareTo(_at) < 0) return;
 
-            object? value = fields.Read(field);
-            if (value is null) return;     // an event without the field has nothing to say about it
-            bool flag = value is bool && column.Kind is GroupValueKind.Sum or GroupValueKind.Avg or GroupValueKind.Min or GroupValueKind.Max;
+            object? read = fields.Read(field);
+            if (read is null) return;     // an event without the field has nothing to say about it
+            object value  = read is FromRow row ? row.Value : read;
+            bool measures = column.IsMeasure;
+            if (measures && state.Admits is { } admits && !admits(column, value)) return;
+            bool flag = measures && value is bool;
             if (flag) value = value is true ? 1L : 0L;     // as an AggregationQuery counts them
 
             switch (column.Kind)
@@ -223,14 +254,21 @@ public sealed class GroupExecutor(
                     _sum += number;
                     return;
 
+                case >= GroupValueKind.P50 and <= GroupValueKind.P99:
+                    if (!SortKey.Of(value).TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
+                    if (_percentiles is null) { _percentiles = new Percentiles(); state.Bytes += 200; }
+                    state.Bytes += _percentiles.Add(ranked);
+                    _count++;
+                    return;
+
                 case GroupValueKind.First or GroupValueKind.Last:
-                    Keep(value, state);
+                    Keep(read, state);
                     _at = at;
                     _count++;
                     return;
 
                 case GroupValueKind.List:
-                    Insert(at, value, state);
+                    Insert(at, read, state);
                     return;
 
                 default:
@@ -244,7 +282,7 @@ public sealed class GroupExecutor(
                         if (_key.IsNumber != key.IsNumber) { if (_key.IsNumber) return; }
                         else if (SortKey.Compare(in key, in _key, descending: column.Kind == GroupValueKind.Max) >= 0) return;
                     }
-                    Keep(value, state);
+                    Keep(flag ? value : read, state);
                     _key = key;
                     _count++;
                     return;
@@ -283,6 +321,10 @@ public sealed class GroupExecutor(
             _ when _count == 0   => null,
             GroupValueKind.Sum   => Finite(_sum),
             GroupValueKind.Avg   => Finite(_sum / _count),
+            GroupValueKind.P50   => _percentiles!.At(0.50),
+            GroupValueKind.P90   => _percentiles!.At(0.90),
+            GroupValueKind.P95   => _percentiles!.At(0.95),
+            GroupValueKind.P99   => _percentiles!.At(0.99),
             // A number is a number here however it was logged, as sum and avg make of it; the first and
             // the last value are shown as they stand in the event.
             GroupValueKind.Min or GroupValueKind.Max => SortKey.Of(_value).ToNumber() ?? _value,
@@ -297,9 +339,10 @@ public sealed class GroupExecutor(
     /// allocates nothing. The encoding is <see cref="AggregationExecutor"/>'s: the parts apart by a
     /// character no value holds, and another for a value the event does not have.
     /// </summary>
-    private sealed class KeyBuilder(IReadOnlyList<SelectColumn> keys)
+    private sealed class KeyBuilder(GroupQuery query)
     {
-        private readonly string?[] _parts = new string?[keys.Count];
+        private readonly IReadOnlyList<SelectColumn> keys = query.Keys;
+        private readonly string?[] _parts = new string?[query.Keys.Count];
         private char[] _buffer = new char[256];
         private int    _length;
 
@@ -307,21 +350,29 @@ public sealed class GroupExecutor(
 
         public string?[] TakeParts() => [.. _parts];
 
-        public void Read(SelectFieldReader fields)
+        public void Read(SelectFieldReader fields, LogEvent ev)
         {
             _length = 0;
             for (int i = 0; i < _parts.Length; i++)
             {
-                object? value = fields.Read(keys[i]);
+                object? value = fields.ReadValue(keys[i]);
                 _parts[i] = value is JsonElement json
                     ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
                     : FilterScan.TextOf(value);
                 if (i > 0) Append(PropertyPath.Separator);
                 if (_parts[i] is not { } part) { Append(PropertyPath.IndexMarker); continue; }
-                Reserve(part.Length);
-                part.CopyTo(_buffer.AsSpan(_length));
-                _length += part.Length;
+                Append(part);
+                if (query.Apart?.Invoke(keys[i], part, ev) is not { } apart) continue;
+                Append(PropertyPath.IndexMarker);
+                Append(apart);
             }
+        }
+
+        private void Append(string text)
+        {
+            Reserve(text.Length);
+            text.CopyTo(_buffer.AsSpan(_length));
+            _length += text.Length;
         }
 
         private void Append(char c)

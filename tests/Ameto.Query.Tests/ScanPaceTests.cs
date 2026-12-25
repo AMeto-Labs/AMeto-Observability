@@ -54,8 +54,8 @@ public sealed class ScanPaceTests
         var tier  = new StretchedHotTier(body, Row("hit 1"), steps, atTheDefaultPace ? ScanPace.DefaultInterval : TimeSpan.Zero);
         var hot   = new HotTierOnly(tier);
         var query = atTheDefaultPace
-            ? new QueryExecutor(hot, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance)
-            : new QueryExecutor(hot, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance) { ScanYieldInterval = TimeSpan.Zero };
+            ? new QueryExecutor(hot, NullLogger<QueryExecutor>.Instance)
+            : new QueryExecutor(hot, NullLogger<QueryExecutor>.Instance) { ScanYieldInterval = TimeSpan.Zero };
         using var sse = new SseJsonWriter(body);
 
         var request = new QueryRequest
@@ -102,7 +102,7 @@ public sealed class ScanPaceTests
         try
         {
             int all   = QuerySegmentFixtures.ManySegments * QuerySegmentFixtures.EventsPerSegment;
-            var paced = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance)
+            var paced = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance)
             {
                 ScanYieldInterval = TimeSpan.Zero,
             };

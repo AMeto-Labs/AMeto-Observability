@@ -236,7 +236,8 @@ printf '%s' '{"resourceLogs":[…]}' | gzip \
 ```
 
 **Response `200 OK`:** `{ "ingested": N, "dropped": M }`. For logs it is sent once the records are written — in the hot tier and its write-ahead log, or a spill file — as for `/api/events`, so the `ingested` records survive a crash or kill of the server process; `dropped` counts records over the per-event size limit (each leaves an Error marker event, as for `/api/events`) and, rarely, records the store had no room for within `Ingestion.BackPressureWait`. For metrics, `dropped` counts the points refused while the rest of the batch was taken: one stamped more than 24 h in the future, a histogram point of more than 65 535 buckets, the most the metric WAL holds for one point (a point of several million buckets would not fit any block a reader opens), or a point of more than 256 labels — its own attributes and its resource's together, `service.name` included (a resource whose labels pass 256 with its `service.name` — its attributes other than `service.instance.id` and `telemetry.sdk.*` / `telemetry.distro.*` — refuses every point under it; a point of thousands of attributes used to cost the server half a second of one core each). For traces, `dropped` counts the spans from the first one the span ring had no room for, or could never hold: a refused batch is a prefix.  
-`resource.attributes["service.name"]` becomes the event's `@service` (the first one, when it is a non-empty string — it is then not repeated among the event's properties), cut to 1 KiB as a CLEF `@service` is, and filed under `ingested:ameto-mcp` when it claims the server's own `ameto-mcp`; `traceId` / `spanId` are indexed for log↔trace correlation.
+`resource.attributes["service.name"]` becomes the event's `@service` (the first one, when it is a non-empty string — it is then not repeated among the event's properties), cut to 1 KiB as a CLEF `@service` is, and filed under `ingested:ameto-mcp` when it claims the server's own `ameto-mcp`; `traceId` / `spanId` are indexed for log↔trace correlation.  
+A log record's `body.stringValue` is the event's message template (`@mt`). A sender that puts the rendered text there carries the template beside it, in the record attribute `{OriginalFormat}` — .NET's OpenTelemetry logging does with `IncludeFormattedMessage = true` — and the event is then stored under that template, with the attribute not repeated among its properties. That holds when the attribute (the record's first of that name) is a non-empty string and both of these are so. Every `{hole}` in it — 64 at most — names one attribute of the record, by the text before a `:` or `,`, without a leading `@` or `$`; a name two of the record's attributes carry fills no hole. And its text outside the holes is the body's: the body begins with what stands before the first hole, ends with what stands after the last, and holds the pieces between in their order (a template with no hole is the body itself; a record with no string body, or an empty one, is not compared). Otherwise the body stays the template and the attribute stays a property, so a message is never shown with a hole where its body had a value, nor with a text its body did not have — a template cut short by a limit on attribute values at the sender or in a collector, say. What the page shows of an event stored under its template is that template with the values as they are stored: how the sender wrote a value into the body (`{Elapsed:0.00}`, a `(null)`) is not kept. **Changed in this release:** such records used to be stored under their rendered text, each its own; events stored before the change keep it.
 
 **Response `413 Payload Too Large`:** the body is over `Ingestion.MaxOtlpBatchBytes` (8 MB by default) — whether it declared the size in `Content-Length`, proved it by arriving, or, gzip-compressed, **inflated** past it. The inflated size is decided on bytes already written, so a body that would inflate to gigabytes (deflate reaches ~1032:1) is stopped after at most one limit of output: no single buffer is ever rented past the limit, and the request holds at most the compressed body plus one and a half limits of inflate buffer — one limit when the gzip trailer states the size honestly, one and a half when it understates it and the buffer doubles its way up (about 20 MiB in all at the 8 MB default); that refusal is also logged as a warning (`OtlpGzipTooLarge`, shared with the gRPC receiver), since it is a misconfigured exporter or a probe — at most once a second, with the count since the last line and the latest sender: its API key as `GET /api/auth/keys` lists it (`keyPreview`, never the key) and its remote address. The batch is refused **whole**, before any decoding, so nothing was ingested; the response body is empty. The same refusal over gRPC is `RESOURCE_EXHAUSTED` (8). Split the batch or raise the limit; retrying the same bytes will always be refused.
 
@@ -303,7 +304,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `filter` | string | *(match all)* | Seq Filter Expression. It may hold a subquery, `@tr in (select @tr where …)` (see `FILTER_EXPRESSIONS.md`); when the subquery had more values than it may use, a `query-error` frame that says so comes after the rows in place of `done`. |
+| `filter` | string | *(match all)* | Seq Filter Expression. It may hold a subquery, `@tr in (select @tr where …)` (see `FILTER_EXPRESSIONS.md`); one that reads the spans, `(select @tr from spans where …)`, takes the right to the traces too, and is a `403` without it; when the subquery had more values than it may use, a `query-error` frame that says so comes after the rows in place of `done`. |
 | `from` | ISO-8601 | *(unbounded)* | Start of time range (inclusive). |
 | `to` | ISO-8601 | *(unbounded)* | End of time range (inclusive). |
 | `count` | int | `500` | Max events to return (1–10 000). |
@@ -335,9 +336,9 @@ Event JSON:
 
 ### `GET /api/query`
 
-Runs a query of any kind, and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
+Runs a query of any kind — of the log events, of the spans, or of both — and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
 
-**Auth:** JWT Bearer.
+**Auth:** JWT Bearer. The caller needs the right to what the query reads, in its subqueries too: the logs for `from events`, the traces for `from spans`.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -359,11 +360,46 @@ Runs a query of any kind, and answers with one table: rows of fields, or groups 
 }
 ```
 
-- `kind` is `rows` when a row is an event, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`.
-- A cell is the value as the event has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
+- `kind` is `rows` when a row is an event or a span, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`. `scanned` counts the events and the spans that passed the filter.
+- A cell is the value as the event or the span has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
 - `more` is true when `limit` left rows out. `groupsFound` is there for groups, `omittedColumns` when `select *` had more properties than it shows, `partialReason` when `partial` is true.
 
-**Errors:** `400` with `error` naming the mistake and its position; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
+**Errors:** `400` with `error` naming the mistake and its position, or saying that the server has no traces (`Ameto:Tracing:Enabled` is off); `403` with `error` naming what the caller may not see; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
+
+### `GET /api/query/fields`
+
+The fields there are to ask for, taken from the newest 2 000 events of the last day, or with `?source=spans` the attributes of the newest 2 000 spans. The Query page lists and suggests them.
+
+**Auth:** JWT Bearer, with the right to the logs, or to the traces for `source=spans`.
+
+```json
+{
+  "events": 2000,
+  "fields": [
+    { "path": "Body", "type": "text", "share": 0.5, "document": "xml", "samples": [ "<Reply><ErrorCode>13</ErrorCode></Reply>" ] },
+    { "path": "@Properties['1'].ServiceId", "type": "number", "share": 0.25, "document": null, "samples": null }
+  ]
+}
+```
+
+- `path` is spelled as a query reads it. At most 400 fields are listed, those most of the events have first. A property named like a field of the event itself (`Message`, `Id`) is left out: a query reads the name as that field.
+- `type` is `text`, `number`, `bool`, `list` or `time`; `share` is the part of the events that have the field, 0 to 1.
+- `document` is `json` or `xml` when most of the field's texts are such documents, and `samples` holds up to four of them.
+
+### Saved queries: `/api/query/saved`
+
+The queries a user keeps by name. Every route is held to the caller's own; a query is passed on as a link, `/query?q=…`, which holds its text.
+
+**Auth:** JWT Bearer, with the right to the logs or to the traces.
+
+| Route | Body | Answer |
+|-------|------|--------|
+| `GET /api/query/saved` | | `[ { id, name, query, updatedAt } ]`, by name |
+| `POST /api/query/saved` | `{ name, query }` | the saved query |
+| `PUT /api/query/saved/{id}` | `{ name, query }` | the saved query |
+| `DELETE /api/query/saved/{id}` | | `204` |
+
+**Errors:** `400` when the name (up to 120 characters) or the query (up to 8 000) is missing or too long; `404` when the caller has no such query; `409` when the caller already has one of that name, in any case, or has 200 of them.
 
 ### `GET /api/events/live` (SSE live tail)
 
@@ -396,13 +432,40 @@ Header-only is not free where it has to scan: a scan decodes every block it read
 
 **Auth:** JWT Bearer. **Response:** JSON `{ from, to, bucketSeconds, total, buckets[], services[], levels[] }`.
 
+### `GET /api/events/counts/stream`
+
+The same buckets and levels for the events a **filter** matches: the chart above the log list. Params: `filter`, `from` (default: a day before `to`), `to` (default: now), `bucket` (seconds; the same default and widening as above). Server-Sent Events.
+
+Every `data:` frame is the whole answer so far, `{ bucketSeconds, buckets[], countedFrom, total, levels[] }`, with `levels` as above (`{ level, count, points[] }`, only the levels that have an event). `buckets` are bucket starts in unix milliseconds; the first holds `from` and the last holds `to`, and an event outside `from`…`to` is not counted even where its bucket is on the axis. `countedFrom` is the start of the oldest bucket that is counted: every bucket from it on is final, every bucket before it holds zeros that are not a count yet. The stream ends with `event: done`; the last frame before it is the answer.
+
+A filter the event headers answer (none, levels, one service, joined by `and`) is the header count of `GET /api/events/counts`, in one frame, and takes a search slot only past the same seven days. Any other filter is a search of the whole window, and such counts hold at most half of the search slots between them (at least one), so the searches they are drawn beside are not kept waiting by them (with a single search slot there is no half to leave, and a count and a search take turns): it takes a search slot (503 with `Retry-After` when none is free) and the search budget, and is read in about twelve slices from the newest end, a frame after each, so the bars arrive newest first.
+
+A count the budget stops ends with one more frame carrying `partial` (the reason, as text) and then `done`: its counts are complete from `countedFrom` on and absent before it, so a client can say how far back the chart reaches. A count stopped before its first slice has nothing to show and ends with `event: query-error`, as a search does; so does a count that fails after the stream has opened (a read error, the log store closing). The frames are sent under the same budget as the scan: the time a client takes to accept them is the request's time. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400 before the stream opens.
+
+**Auth:** JWT Bearer (an SSE ticket in the browser).
+
+### `GET /api/events/groups`
+
+The events a **filter** matches, counted by message template: the Groups view of the log list. Params: `filter` (the list's filter; an aggregation or a filter with a subquery is refused), `from` and `to` (ISO 8601; default: a day before `to`, and now), `limit` (rows in the answer, default 200, at most 1 000), `newOnly` (`true` leaves only the templates first seen inside the range).
+
+**Response:** JSON `{ from, to, total, groups, allGroups, rows[], moreGroups, moreEvents, otherEvents?, trackedSince, countedFrom, partial? }`. A row is one template: `{ template, templateCut?, count, level, services[], moreServices?, firstSeen, lastSeen, isNew?, trend[] }`. Rows come largest first (equal counts in the order of their text); `groups` is how many groups answer the request, and `moreGroups` / `moreEvents` sum the ones past `limit`. `total` is every event counted and `allGroups` every group, whatever `newOnly` leaves out, so a row's share is `count / total`. `level` is the level most of the group's events have (of two with as many, the more severe; `Information` when none of them has a level the server knows). `services` names up to eight, the one with most events first; `moreServices` says there were more. `trend` is the range cut into 24 bars, the oldest first. `template` is at most 2 048 characters; `templateCut` says the template is longer. `from` and `to` are ISO 8601, as they were asked; every other time is unix milliseconds.
+
+`firstSeen` is when the server first saw the template, by a journal it keeps in `templates.seen` in the data directory: for each template that arrives at this server's own door, the time of the first event it took of it and the day of the latest. It is the event's own time, and of a day's events the first to arrive decides: one dated earlier that arrives later the same day does not move it back (the answer's `firstSeen` is still never later than the earliest event counted). It may be long before the range. `isNew` is set when it is inside the range.
+
+The journal answers for what it has been told since `trackedSince` — the first start of a version that keeps it, or a start that found the file missing or not a journal — so a template older than that reads as first seen at its next event. It holds 65 536 templates; past that it gives up the ones longest not seen, and a forgotten template that comes again reads as new. A template whose first event the server stored with its own text — the string pool takes a service's first 256 templates at once and a later one when it comes a second time — is told of too, up to 4 096 new ones a day; these are the first the journal gives up. Texts that are no templates (a message rendered into the template, each one new) take that share and no more, and a template that first arrives after them that day is not `isNew`. Nor is one the journal does not hold for another reason: events that came from a peer by replication, or were written by the server itself. Its `firstSeen` is then the earliest event counted. The file is saved every `HotTier:MaxAge` and at shutdown, and the replay of a write-ahead log after a stop that saved nothing tells the journal of the log's events again. A file another program holds at the start is left as it is and read before the next save; deleting the file costs only what it knew.
+
+The request is a search of the range: it takes a search slot (503 with `Retry-After` when none is free) and the search budget, and reads the range bar by bar from the newest end. One answer keeps apart at most 10 000 templates and 16 MB of their text; events of templates past that are counted in `total` and `otherEvents`, with `partial` saying so. The read stops once 2 000 000 events are counted, or when the budget ends: the answer is then the bars that were read whole, `partial` gives the reason and `countedFrom` the start of the oldest of them — every matching event from there to `to` is counted, none before it. A budget that ends before the first bar is a 504, as for a search. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400.
+
+**Auth:** JWT Bearer.
+
 ---
 
 ## Search history
 
 Per-user recent (10) + pinned (5) queries, kept separately per page: the events Signals panel,
-the Traces history panel and the Metrics history panel each see only their own scope. Every
-route takes a `scope` — one of `logs`, `traces`, `metrics` — as a query parameter on GET/DELETE
+the Traces history panel, the Metrics history panel and the Query page each see only their own
+scope. Every route takes a `scope` — one of `logs`, `traces`, `metrics`, `query` (whose entries
+may have 8 000 characters, and a longer one is not kept) — as a query parameter on GET/DELETE
 and a body field on POST/PUT. An **absent or empty** scope means `logs` (the pre-scope contract,
 so older clients keep working); an **unknown** value is a `400`, not a silent default — a typo
 that landed history in the wrong bucket would be invisible. Limits and eviction apply per
@@ -502,22 +565,11 @@ Server health snapshot.
 
   "logsStorageBytes": 134217728,
   "logsQuarantinedBytes": 0,
+  "logsOldFormatBytes": 0,
 
   "logsAvailability": "available",
   "metricsAvailability": "available",
   "tracesAvailability": "available",
-
-  "indexCacheEntries": 240,
-  "indexCacheBytes": 1468006,
-  "indexCacheBudgetBytes": 60129542,
-  "indexCacheHits": 1843,
-  "indexCacheMisses": 57,
-  "indexCacheIdleEvicted": 3,
-  "indexCacheNativeBytes": 0,
-  "indexCacheNativeBudgetBytes": 26843545,
-  "indexCacheShedEvicted": 0,
-  "indexCacheNativeEvicted": 0,
-  "indexCacheStaleReplaced": 0,
 
   "ingestAcceptedTotal": 1843229,
   "ingestDroppedOversized": 0,
@@ -534,8 +586,9 @@ Server health snapshot.
   "logsDespilledEvents": 49152,
   "ingestBufferPooledBytes": 4194304,
   "ingestBufferBudgetBytes": 134217728,
-  "indexBuildPooledBytes": 8388608,
   "indexMalformedExceptionPayloads": 0,
+  "indexOverfullPages": 0,
+  "indexGroupsWithCutLists": 0,
 
   "metricsHotTierBudgetBytes": 20132659,
   "metricsMinFlushBytes": 2013265,
@@ -565,17 +618,19 @@ Server health snapshot.
 
 The response carries more fields than are shown here (disk, GC, per-signal storage, ingest counters); **new fields are added without notice**, so parse it permissively.
 
-The memory figures are the ones worth watching on a constrained host, and each is a ceiling paired with what is held against it: `indexCacheBytes` / `indexCacheBudgetBytes` is the index cache — per index group, a memo of what searches worked out, kilobytes each (the budget is what the cache was BUILT with, not a fresh derivation); `indexCacheHits` / `indexCacheMisses` count group uses answered without reading any of the group's index sections and those that had to read one; `ingestBufferPooledBytes` / `ingestBufferBudgetBytes` is request bodies (and the decoded batches of log requests) parked between requests. `logsQuarantinedBytes` is inside `logsStorageBytes` and is the one part retention will never free.
+The memory figure worth watching on a constrained host is a ceiling paired with what is held against it: `ingestBufferPooledBytes` / `ingestBufferBudgetBytes` is request bodies (and the decoded batches of log requests) parked between requests. `logsQuarantinedBytes` is inside `logsStorageBytes` and is the one part retention will never free.
 
-The log ingest figures: logs are written into the store by the request that carries them — there is no ingest ring for logs any more, and its `ingestArena*`, `ingestPending`, `ingestDroppedNoSlab` and related fields are gone. `ingestAcceptedTotal` counts events written (drop markers included); `ingestDroppedOversized` events over the per-event limit, counted once the request is answered with something its client will not retry — a batch answered `503` is counted by the retry that ends it (the Warning naming the sender is logged with that answer too, at most once a second with the drops since the last one; a drop whose marker the store had no room for, after the batch's own events, is named whatever that limit says — that line is its only record — the first 20 of a request by name, and the rest of them in one line with their count and their total size); `ingestNotWritten` the client's events a request gave up on because the store had no room within `Ingestion.BackPressureWait` (or it was shutting down, or writing kept failing for that long) — a request that wrote none of its batch was answered `503` and its client retries it; drop markers the store had no room for are not counted again here (their drops are, in `ingestDroppedOversized`); `ingestNotWrittenCancelled` the same for a request whose client went away part way through its write — not a store short of room; `ingestWriteFaults` writes that threw (out of memory in the hot tier, most likely) and wrote nothing — each is retried within the wait, and the server log says why at most once a second; `ingestTruncated` events stored with a message template or an exception cut to its limit (`Ingestion.MaxEventMessageBytes`, `Ingestion.MaxEventExceptionBytes`), each counted once — an event of a request when it is written, one of a log written under higher limits as that log is read at a start — the event is kept, the cut text ends with `… [truncated by Ameto server: kept N of M B; limit <the setting>]`, and a Warning names the service and the sizes of the latest, at most once a minute with the count since the last one; `ingestRoomWaits` requests that had to wait for room at all — every tier swap makes the requests writing at that moment wait for it, so it climbs with ordinary traffic, about once per tier per busy client; it is a sign the flush is behind only when it climbs together with `logsSpilling` or `ingestNotWritten`; `ingestWalAppendFailures` events written into the hot tier whose WAL append failed (acknowledged, flushed, but not crash-durable until then — the WAL volume refused writes); at most one per WAL, because after it the tier takes nothing more until a swap gives it a fresh WAL, and the requests behind it wait for that (or spill) rather than being acknowledged from memory. `logsSpilling` says ingest is going to spill files right now because every flush slot is busy; `logsSpillFilesPending` is the backlog of spilled blocks on disk not yet in segments — waiting for a flush slot, being despilled, or waiting to be tried again after a despill that failed — whose events are durable but not yet searchable, together with the write-ahead logs a start hands to the same despill instead of replaying them as it starts (one whose flush a crash cut short, one whose replay failed); `logsSpilledEvents` / `logsDespilledEvents` count events into spill files and out of them into segments since start (an earlier run's spill files included).
-
-`indexCacheNativeBytes` / `indexCacheNativeBudgetBytes` is the part of that same cache held **off the managed heap** — segment bloom filter bits — with its own ceiling. Since #80 a search caches the bloom's verdicts rather than its bits, so on a server this reads 0; the ceiling is a backstop. It is reported separately because those bytes behave differently from the rest: no garbage collection returns them, and they do not count against the GC's heap limit that `indexCacheBudgetBytes` is a share of, so on a small host they are the part of the cache that can push the process past its container limit. `indexCacheShedEvicted` counts entries dropped because the server was **under RAM pressure** (the same condition that flushes the hot tier); a number that keeps climbing means queries are repeatedly paying to re-read index sections on a host that does not have room for them. `indexCacheNativeEvicted` counts entries dropped because that native ceiling was reached **while the total budget still had room** — the only visible sign of a cache bounded by its bloom bits rather than by the budget you set, which otherwise looks merely like `indexCacheBytes` resting far below `indexCacheBudgetBytes` with a hit rate that never improves. `indexCacheStaleReplaced` counts cached index entries thrown away because the segment file behind their path had been replaced by a different one (a replica re-imported under the same name); it should stay at or near 0, and a number that climbs means segment files are being replaced under their own names.
+The log ingest figures: logs are written into the store by the request that carries them — there is no ingest ring for logs any more, and its `ingestArena*`, `ingestPending`, `ingestDroppedNoSlab` and related fields are gone. `ingestAcceptedTotal` counts events written (drop markers included); `ingestDroppedOversized` events over the per-event limit, counted once the request is answered with something its client will not retry — a batch answered `503` is counted by the retry that ends it (the Warning naming the sender is logged with that answer too, at most once a second with the drops since the last one; a drop whose marker the store had no room for, after the batch's own events, is named whatever that limit says — that line is its only record — the first 20 of a request by name, and the rest of them in one line with their count and their total size); `ingestNotWritten` the client's events a request gave up on because the store had no room within `Ingestion.BackPressureWait` (or it was shutting down, or writing kept failing for that long) — a request that wrote none of its batch was answered `503` and its client retries it; drop markers the store had no room for are not counted again here (their drops are, in `ingestDroppedOversized`); `ingestNotWrittenCancelled` the same for a request whose client went away part way through its write — not a store short of room; `ingestWriteFaults` writes that threw (out of memory in the hot tier, most likely) and wrote nothing — each is retried within the wait, and the server log says why at most once a second; `ingestRefusedTooLarge` events the store itself refused as too large — properties no hot-tier chunk can hold, or a row no page of a segment can (28 MB): the rest of the request is written, and a Warning names the service and the sizes of the latest, at most once a second with the count since the last one; `ingestTruncated` events stored with a message template or an exception cut to its limit (`Ingestion.MaxEventMessageBytes`, `Ingestion.MaxEventExceptionBytes`), each counted once — an event of a request when it is written, one of a log written under higher limits as that log is read at a start — the event is kept, the cut text ends with `… [truncated by Ameto server: kept N of M B; limit <the setting>]`, and a Warning names the service and the sizes of the latest, at most once a minute with the count since the last one; `ingestRoomWaits` requests that had to wait for room at all — every tier swap makes the requests writing at that moment wait for it, so it climbs with ordinary traffic, about once per tier per busy client; it is a sign the flush is behind only when it climbs together with `logsSpilling` or `ingestNotWritten`; `ingestWalAppendFailures` events written into the hot tier whose WAL append failed (acknowledged, flushed, but not crash-durable until then — the WAL volume refused writes); at most one per WAL, because after it the tier takes nothing more until a swap gives it a fresh WAL, and the requests behind it wait for that (or spill) rather than being acknowledged from memory. `logsSpilling` says ingest is going to spill files right now because every flush slot is busy; `logsSpillFilesPending` is the backlog of spilled blocks on disk not yet in segments — waiting for a flush slot, being despilled, or waiting to be tried again after a despill that failed — whose events are durable but not yet searchable, together with the write-ahead logs a start hands to the same despill instead of replaying them as it starts (one whose flush a crash cut short, one whose replay failed); `logsSpilledEvents` / `logsDespilledEvents` count events into spill files and out of them into segments since start (an earlier run's spill files included).
 
 The `metrics*` and `traces*` budget fields are the **effective** figures the engines enforce — after an explicit `Ameto:Metrics` / `Ameto:Traces` value, the derivation from the memory limits and the floors — so they are what to read after tuning those knobs; each signal also prints them once at startup (`Metric budgets:`, `Trace budgets:`). They are `null` when the signal is disabled. `metricsRewriteBudgetBytes` is what one chunk of a metric compaction, merge or rollup may hold — by default the trace merge pass's share, taken in turn with it. `metricsExemplarMetricsRefused` counts exemplars dropped because `metricsMaxExemplarMetrics` names already own a ring (a correlation hint, never data). `metricsLabelPool*` is the metric label intern pool: `metricsLabelPoolStrings` of `metricsLabelPoolMaxStrings` distinct label strings held. Churning labels (`k8s.pod.name`, `container.id`, …) fill it over time; a full pool drops nothing, but each label it has not seen then costs its own string on every export. When it is full and an hour has passed since the last reset, it is emptied and refilled from live traffic — series are unaffected. `metricsLabelPoolSaturations` counts the times it filled, `metricsLabelPoolResets` the resets; resets climbing every hour mean the *live* label set is larger than the pool. The span ring's refusals are counted by cause, because they are different problems: `tracesRingRefusedForBytes` is a burst heavier than `tracesRingMaxBytes`, `tracesRingRefusedNoSlot` a drainer that fell behind, or one holding spans the trace store would not take (its Error line says so), and `tracesRingRefusedNoArena` a payload mix the ring's 64 KiB chunks pack badly (see `RingMaxBytes` in CONFIGURATION.md). `tracesInternPoolSaturations`, `tracesUnpooledSpanNames` and `tracesUnpooledServiceNames` say a span-name or service intern pool turns new names away (past half its places it takes a name only when it comes again): nothing is dropped, but each span with a name it does not take keeps a string of its own.
 
 `logsAvailability`, `metricsAvailability` and `tracesAvailability` say whether each store's answers are whole: `"loading"` in the first seconds or minutes after a start, while it reads what it holds on disk; `"available"` after that; `"degraded"` when that startup read ended without reaching everything on disk — it failed as a whole, or left behind a file it could not reach (see [Alert options](CONFIGURATION.md#alert-options-ametoalerts)) — which lasts until a restart, with two exceptions: the trace store tries such files again in the background and turns `"available"` once none is left to try — each read, or settled as something no retry reads, whose window its reads report unreadable from then on (unless its startup read failed as a whole); and the log store turns `"available"` when all it waited for was the output of an interrupted merge that it could not read at the start, once its background maintenance has decided that output — committed it whole, set it aside torn, or found it gone; `"closed"` once the store has shut down. A degraded store's query endpoints answer from what it has, as a loading store's do — only a closed store answers `503` — so this is where the state shows; its alert rules are not evaluated meanwhile (unless `Ameto:Alerts:EvaluateOnDegradedStore` is set), and the server logs an Error at startup saying what was left behind. `metricsAvailability` / `tracesAvailability` are `null` when the signal is disabled.
 
-`indexMalformedExceptionPayloads` counts exception payloads a merge could not read as an exception map. Those rows are written but their exception type and message are not indexed, so `@x.type` filters and free-text search over the merged segment miss them — a non-zero value means a producer is writing exception maps this reader cannot read. `has(@x)` still finds such a row when its payload at least opens as a map or a non-empty string; one cut off before that reads as no exception at all, to a scan as to the index. It counts **encounters, not distinct rows**: the raw payload survives into the merged segment, so the same row is counted again at every later merge level and again on a retried merge, and the counter resets on restart. Watch whether it moves, not how large it is.
+`indexMalformedExceptionPayloads` counts exception payloads the index could not read as an exception map. Those rows are written but their exception type and message are not indexed, so `@x.type` filters and free-text search miss them once they are flushed — a non-zero value means a producer is writing exception maps this reader cannot read. `has(@x)` still finds such a row when its payload at least opens as a map or a non-empty string; one cut off before that reads as no exception at all, to a scan as to the index. It counts **encounters, not distinct rows**: a row is counted when it is flushed and again at each merge that indexes its page anew (a page a merge moves as it is, is not counted again), and the counter resets on restart. Watch whether it moves, not how large it is.
+
+`indexOverfullPages` and `indexGroupsWithCutLists` count the two places where the log index is bounded, since the process started. A page's filters are sized for at most 131 072 entries; a page with more (one event of megabytes, as a rule) is *overfull*: every entry is still in its filters, so no search misses the page, but the filters answer "maybe" more often and the page is read more often than it need be. A group lists at most 65 536 property names; a group whose rows bring more has its lists *cut*, and a filter on a property such a group does not list reads the group's page filters instead of skipping the group. Neither is an error and neither is logged. A count that keeps growing says which kind of event to look for: very large events (see `Ameto:Ingestion:MaxEventPayloadBytes`, `MaxEventMessageBytes`, `MaxEventExceptionBytes`), or property names that are generated per event.
+
+> **Removed in this release — the index cache's fields.** `indexCacheEntries`, `indexCacheBytes`, `indexCacheBudgetBytes`, `indexCacheHits`, `indexCacheMisses`, `indexCacheIdleEvicted`, `indexCacheNativeBytes`, `indexCacheNativeBudgetBytes`, `indexCacheShedEvicted`, `indexCacheNativeEvicted`, `indexCacheStaleReplaced` and `indexBuildPooledBytes` are no longer in the response: the cache of decoded segment indexes and the pools its builder kept went with the index they served (see [Upgrading and rolling back](CONFIGURATION.md#upgrading-and-rolling-back-on-disk-formats)). A scrape or dashboard that reads them finds them absent, not zero.
 
 > **Changed in this release — `processThreads` counts thread-pool threads.** It now reports `ThreadPool.ThreadCount`; it used to report `Process.Threads.Count`, which snapshots every process on the machine on Windows and allocated a `ProcessThread` object per thread — the single largest allocation in this endpoint. Dedicated threads (the drainer, the flushers, the GC) are **not** in the new figure, so it is smaller than before for the same load. A scrape, alert threshold or runbook calibrated against the old meaning will see a step change after upgrading.
 
@@ -627,6 +682,269 @@ Force-runs retention enforcement immediately.
 **Auth:** JWT Bearer, role `admin` — this deletes every segment past the current horizon.
 
 **Response `200 OK`:** enforcement result summary.
+
+### `GET /api/retention/services`
+
+Returns the retention terms of services: the services that keep their log events for their own number of days, and what each has stored.
+
+**Auth:** JWT Bearer.
+
+**Response `200 OK`:**
+```json
+{
+  "unreadable": false,
+  "services": [
+    {
+      "service": "payments-api",
+      "verboseDays": null,
+      "debugDays": null,
+      "informationDays": 365,
+      "warningDays": 365,
+      "errorDays": 365,
+      "fatalDays": 365,
+      "storedEvents": 48213377,
+      "oldestEvent": "2026-09-14T08:15:00+00:00"
+    }
+  ]
+}
+```
+
+- A cell that is `null` uses the level's term from `GET /api/retention`.
+- `storedEvents` counts the service's events in segment files; what is still in memory is not counted, and a file that cannot be read at the moment is left out. `oldestEvent` is the start of the quarter-hour the oldest of them lies in, `null` with none.
+- `unreadable` is `true` when the table in the database could not be read. Until it is saved again no log event is removed for its term — the levels' own terms included — because a service that keeps its events for longer can no longer be told from the rest. The server log says so at startup. The server reads the table again by itself, at most twice a minute, and takes it as soon as it reads.
+
+### `PUT /api/retention/services`
+
+Replaces the whole table of services' terms.
+
+**Auth:** JWT Bearer, role `admin` — a shorter term deletes stored events irreversibly.
+
+**Body:** every listed service, in the order to show them; a cell left out or `null` is empty.
+```json
+{
+  "services": [
+    { "service": "payments-api", "informationDays": 365, "warningDays": 365, "errorDays": 365, "fatalDays": 365 },
+    { "service": "gateway", "verboseDays": 1, "debugDays": 1, "informationDays": 7, "warningDays": 30 }
+  ]
+}
+```
+
+A term is a whole number of days from 1 to 36 500. A service is named exactly as its events name it (case matters), by a name of 1 to 1 024 bytes; at most 1 000 services, each once.
+
+How a term is kept:
+
+- An event of a listed service whose cell is set is kept for that many days, counted in quarter-hours. Every other event is kept as before: its file goes when the file's newest event has passed the level's term.
+- A **shorter** term also removes events that are already stored. They go at an hourly pass once they are a day past the term, and the pass then removes everything in that file that is past its term; a file all of whose events are past their terms goes at once.
+- A **longer** term keeps what is still stored; it cannot bring back what was removed.
+- Removing events from a file means writing the file again without them, between merges. A file too large to be written again within the server's merge memory keeps its events until all of it is past its term; the server log names it.
+- An event past its service's term is in no answer from the quarter-hour the term runs out: search, the chart, groups, aggregations, alerts and the MCP tools leave it out, though its file holds it until the pass that removes it has run — up to a day and an hour later. `storedEvents` goes on counting it until then. Hidden, not removed: a term made longer again, or taken away, before that pass shows the event again.
+- What is still in memory and not yet in a segment file is not hidden: an event sent with a time already past its service's term is shown until it is flushed to a file.
+- `GET /api/events/counts` keeps an answer for 20 seconds, so a chart can count such an event for that long after a term is saved.
+
+**Response `200 OK`:** the saved table, as `GET /api/retention/services` answers it.
+
+**Response `400 Bad Request`:** a table that cannot be saved; nothing of the request is kept. The body names the cell by its path:
+```json
+{ "error": "informationDays of 'gateway' must be between 1 and 36500 days, or empty", "field": "services[1].informationDays" }
+```
+
+A field the table does not have — a misspelt `warningDay` — is refused with `400` as well: read as an empty cell it would put the level's term in the place of the one meant.
+
+**Response `409 Conflict`:** the table could not be read when it was last shown (`unreadable: true`, no services) and can be read now. Nothing is saved — the save was made without the terms that are there — and the table that was read is in force. Read it with `GET` and make the change again.
+
+A cell the database already holds outside the bounds is read as the longest term, 36 500 days, with a warning in the server log: a term taken as shorter than it was would remove events for good.
+
+### `GET /api/storage-limit`
+
+Returns the storage limit of logs, what the log files and the disk take now, and what the limit has done.
+
+**Auth:** JWT Bearer.
+
+**Response `200 OK`:**
+```json
+{
+  "enabled": true,
+  "maxLogBytes": 214748364800,
+  "minFreeBytes": 21474836480,
+  "logBytes": 152793513164,
+  "quarantinedBytes": 0,
+  "disk": {
+    "path": "/data",
+    "totalBytes": 549755813888,
+    "freeBytes": 338873221939,
+    "logsBytes": 152793513164,
+    "tracesBytes": 40802189312,
+    "metricsBytes": 13314398618,
+    "databaseBytes": 644245094,
+    "otherBytes": 3328245761
+  },
+  "lastRemoval": { "at": "2026-12-13T02:00:00+00:00", "files": 6, "bytes": 3328599654 },
+  "shortened": [ { "level": "Information", "keptDays": 87, "termDays": 90 } ],
+  "unkept": null
+}
+```
+
+- `logBytes` is every log file on the disk: the segments, the write-ahead logs, and the files set aside as damaged or as written by an older release. It is what `maxLogBytes` is compared with. `quarantinedBytes` is the part of it that is damaged files set aside (`*.seg.corrupt`): counted, and never removed for the limit.
+- `disk` is the disk that holds the log files, and `path` the server's data directory on it. `otherBytes` is the rest of what is on it — whoever wrote it, and what the file system keeps to itself — so the six parts with `freeBytes` add up to `totalBytes`. Traces, metrics and the database are shown for comparison: the limit removes log files only.
+- `lastRemoval` is the last pass that removed files for the limit, or `null`.
+- `shortened` lists the levels whose events the limit removed before their retention term, with the days they are kept for now. A level leaves the list once that has grown back to its term.
+- `unkept` is `null` while the limit holds. Otherwise the limit could not be kept at the last pass, because no file with an event of the last day is removed for it, or because the disk has not given back what was removed: `{ "at", "size", "leftLogBytes", "freeBytes", "onlyLastDay", "unfreedBytes" }`. `size` says whether the size is passed (`true`) or the free space is short (`false`); `leftLogBytes` is what the log files take with every file older than a day removed; `onlyLastDay` is `false` when part of that is older events in a file kept for its newest ones, or damaged files set aside. `unfreedBytes` is not 0 when log files were removed for the free space and the disk's free space did not rise by them — a program holds the removed files open, or the volume keeps snapshots; the server then removes nothing more for the same shortfall. A limit that is saved with another size forgets `unkept` until its next pass.
+
+### `PUT /api/storage-limit`
+
+Sets the storage limit. While it is on, the server keeps the log files under `maxLogBytes` and the disk's free space above `minFreeBytes` by removing the log files whose newest event is oldest, whatever their level or service. It checks every hour, and within a minute of either being passed. Events past their retention term go first, and no file with an event newer than a day is ever removed for the limit. A change saved while a pass waits for a merge to end is what that pass removes by.
+
+**Auth:** JWT Bearer, role `admin` — a smaller limit deletes stored events irreversibly, within a minute.
+
+**Body:**
+```json
+{ "enabled": true, "maxLogBytes": 214748364800, "minFreeBytes": 21474836480 }
+```
+
+Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is at least 1 048 576 and `minFreeBytes` is less than the size of the disk; `minFreeBytes: 0` keeps no reserve. The sizes are kept while the limit is off.
+
+**Response `200 OK`:** the same object as `GET /api/storage-limit`.
+
+**Response `400 Bad Request`:** a size outside the bounds; nothing of the request is kept. The body names the field:
+```json
+{ "error": "minFreeBytes must be less than the size of the disk, 549755813888 bytes", "field": "minFreeBytes" }
+```
+
+### `POST /api/storage-limit/plan`
+
+Says what a storage limit would remove if it were saved now. Nothing is saved and nothing is removed; the Settings page asks it before it saves a limit that is on, and asks the administrator first when the answer names files the limit in force keeps.
+
+**Auth:** JWT Bearer, role `admin`.
+
+**Body:** the same as `PUT /api/storage-limit`, with the same bounds.
+
+**Response `200 OK`:**
+```json
+{
+  "files": 82,
+  "bytes": 45741401702,
+  "newestAt": "2026-10-11T08:40:00+00:00",
+  "savedFiles": 0,
+  "unkept": null
+}
+```
+
+- `files` and `bytes` are the log files a pass would remove for the limit in the body, oldest first, and `newestAt` the newest event among them: nothing later than it is removed. (Files go whole, so an earlier event stays where its file is kept — one that also holds an event of the last day.) `newestAt` is `null` when no file goes. Files past their retention term are not among them — retention removes those whatever the limit is — and the space they give back is counted as free.
+- `savedFiles` is the same count for the limit in force. The limit in the body removes more than the one in force when `files` is the larger.
+- `unkept` is `null` when the limit would hold once those files are gone. Otherwise the limit would still not be kept with every file older than a day removed: `{ "size", "leftLogBytes", "freeBytes" }`, where `size` says whether the size would still be passed (`true`) or the free space still short (`false`), `leftLogBytes` is what the log files would take and `freeBytes` what the disk would have free (-1 when the disk cannot say).
+- A limit that is off, and one that holds now, answer `files: 0` and `unkept: null`. That includes a limit that holds only by the space the disk has yet to give back for files removed earlier; `GET /api/storage-limit` says that state (`unkept.unfreedBytes`) after a pass.
+
+The count is of the moment it is asked for: events that arrive before the limit is saved may cost a file more. It takes the space of files past their retention term as given back at once. On a disk that gives space back late — a snapshot, some network shares — a pass may take files for the free-space reserve that this count does not name.
+
+**Response `400 Bad Request`:** as `PUT /api/storage-limit` answers the same body.
+
+**Response `503 Service Unavailable`:** the server has just started and is still listing its log files; a count of the files listed so far would be taken for the count of them all. Ask again in a moment. The body is `{ "error": "…" }`.
+
+### Deleting events by a filter: `/api/events/deletions`
+
+Removes the log events a filter matches in a time range. It takes two calls: a preview that counts what would go, and a confirmation that repeats the count. A deletion is of what its preview showed — the confirmation carries no filter of its own. Deleted events cannot be restored.
+
+**Auth:** JWT Bearer, role `admin`, for all three endpoints.
+
+#### `POST /api/events/deletions/preview`
+
+**Body:** the filter, and the range as its two ends or as everything stored.
+```json
+{ "filter": "@service = 'gateway' and @l = 'Debug'", "from": "2026-12-11T00:00:00+00:00", "to": "2026-12-13T14:29:00+00:00" }
+```
+```json
+{ "filter": "@service = 'gateway' and @l = 'Debug'", "allStored": true }
+```
+
+- `filter` is a filter of `GET /api/events`, at most 8000 characters, with these left out: a statement (`select …`), a subquery, and any comparison of the time (`@t`, `now()`) — the range says when. A filter that says nothing — none, a blank, punctuation alone, a lone `*` — is refused: it would match every event of the range.
+- Both ends of the range are included. An end later than now is taken as now: an event that has not arrived yet is not deleted ahead of time.
+
+**Response `200 OK`:**
+```json
+{
+  "preview": 12,
+  "filter": "@service = 'gateway' and @l = 'Debug'",
+  "from": "2026-12-11T00:00:00+00:00",
+  "to": "2026-12-13T14:29:00+00:00",
+  "allStored": false,
+  "events": 1482906,
+  "services": 1,
+  "firstEvent": "2026-12-11T00:00:00.1040000+00:00",
+  "lastEvent": "2026-12-13T14:28:59.9120000+00:00",
+  "files": 31,
+  "bytes": 2576980377,
+  "seconds": 322,
+  "chartFrom": "2026-12-11T00:00:00+00:00",
+  "bucketSeconds": 3749.0,
+  "counts": [ 24110, 25873, 0 ],
+  "samples": [ { "@t": "2026-12-13T14:28:59.9120000+00:00", "@mt": "GET /healthz responded {StatusCode}", "@l": "Debug", "id": "…", "@service": "gateway", "props": { "StatusCode": 200 } } ]
+}
+```
+
+- `events` is how many events match and are shown to a reader now — the number the confirmation repeats. `services` is how many services they are of, `firstEvent` and `lastEvent` their oldest and newest (`null` with none).
+- `files` is the segment files that hold a match, `bytes` their size as stored, and `seconds` a rough time to write them again.
+- `counts` is 60 bars of `bucketSeconds` each from `chartFrom`, over what is stored of the range. `samples` is the four newest matches, as `GET /api/events` returns events.
+- What the server still holds in memory is written to segment files first, and the preview waits for it up to a minute: the count is of everything the server had taken when the preview was asked for. A server that cannot get those events into files in that time — one that is behind with its writing — answers `503` and counts nothing.
+- The server keeps the last preview only, for 15 minutes, and keeps its files out of merges meanwhile. One preview is counted at a time.
+
+**Response `400 Bad Request`:** `{ "error": "…", "field": "filter" }` for a filter that does not parse or is not one a deletion takes, `"field": "range"` for a range that is not its two ends or everything stored. A member the body does not have is refused as well.
+
+**Response `409 Conflict`:** another deletion is still running, or another preview is being counted.
+
+**Response `503 Service Unavailable`:** the server is still reading its log files after a start; it is busy writing the events it holds in memory to files; a merge kept the files for five minutes; it could not read its record of deletions from the database; or it is at its limit of searches (`Retry-After: 5`) — a preview reads as a search does. Try again. **`504 Gateway Timeout`:** the count took longer than ten minutes; narrow the range or the filter.
+
+#### `POST /api/events/deletions`
+
+Confirms the last preview.
+
+**Body:** the preview's number and the count it gave.
+```json
+{ "preview": 12, "events": 1482906 }
+```
+
+From the answer on, the events are in no answer: search, the chart, groups, aggregations, alerts and the MCP tools leave them out. The disk space returns as the files are written again without them, one at a time between merges; `GET /api/events/deletions` says how far that is. A restart goes on from where it stopped, with the events hidden from its first read; a file the server could not open at that start is waited for, not taken for gone.
+
+**Response `200 OK`:** the deletion, as one row of `GET /api/events/deletions`.
+
+**Response `400 Bad Request`:** `events` is not the preview's count (`"field": "events"`), or the preview matched nothing.
+
+**Response `409 Conflict`:** the preview named is not the last one or is older than 15 minutes; a file it counted has since been removed whole (its term, the storage limit); or another deletion is still running. Nothing is deleted: preview again.
+
+What a deletion does not reach:
+
+- An event that arrived after the preview, whatever it matches.
+- A file that cannot be written again — damaged, too large for the server's merge memory, one whose matches no longer add up to what the preview counted, or one the server could not take for 24 hours on end. Its matching events stay hidden and go when the whole file is past its term; the deletion ends as `incomplete`, and the server log names the file.
+- The copies of the events on replication peers, and the files an older release wrote that are kept until their term.
+
+#### `GET /api/events/deletions`
+
+The deletions made, newest first, at most 100.
+
+**Response `200 OK`:**
+```json
+{
+  "deletions": [
+    {
+      "id": 7,
+      "at": "2026-12-13T14:31:00+00:00",
+      "user": "admin",
+      "filter": "@service = 'gateway' and @l = 'Debug'",
+      "from": "2026-12-11T00:00:00+00:00",
+      "to": "2026-12-13T14:29:00+00:00",
+      "allStored": false,
+      "events": 1482906,
+      "filesTotal": 31,
+      "filesDone": 19,
+      "filesLeft": 0,
+      "state": "running",
+      "finishedAt": null
+    }
+  ]
+}
+```
+
+- `state` is `running` while files are being written again, `done` when every file is, `incomplete` when it has written every file it could and `filesLeft` could not be (they stay hidden), and `stopped` for one a restart could not go on with because its filter no longer reads — the events it had not removed are shown again and stay.
+- `from` of a deletion of everything stored is the first moment there is, `0001-01-01T00:00:00+00:00`, with `allStored: true`.
 
 ---
 
@@ -694,13 +1012,17 @@ Distributed-tracing query surface (spans ingested via OTLP). All require JWT Bea
 | `GET /api/traces/stats` | Aggregate trace stats over a window: `totalTraces`, `errorRate`, `p50LatencyMs` / `p95LatencyMs` / `p99LatencyMs` / `maxLatencyMs`, `throughputRps`, `spanCount`, `serviceCount`, `totalSparkline` / `errorSparkline` (`buckets` **equal slices of `[from, to]`**, default 20, at most 2 000 — not aligned to any clock, so a caller that wants them on a grid sends the grid's own bounds, as the Statistics page does), `histogram` (`boundsMs`, `counts`: the merged duration histogram, the last bucket open — a percentile is placed within the bucket its rank falls in, whose edges are drawn in to the shortest and the longest span counted, so it is never above `maxLatencyMs`) and, with `store=true`, `store` (`spans`, `hotSpans`, `segments`, `fileBytes`, `services`, `oldestStartMs`, `newestStartMs` — the whole store, window or no window; `null` without the flag), and `spanRead`: what the span figures (`spanCount`, `serviceCount`, the percentiles, `maxLatencyMs`, `histogram` — not the trace counts and sparklines) vouch for — `exact` (every span counted started in `[from, to]`, and the whole window was read), `outsideAtMost` (how many of the spans counted may have started outside the window: an upper bound, `0` when none), `coveredFromMs` / `coveredToMs` (the earliest and the latest a counted span may have started: the window itself, or wider where a segment or a block was counted whole across an edge; `null` when it cannot be bounded) and `unreadable` (part of the window could not be read: spans there are missing from the counts, not estimated — except a block an edge cuts whose spans would not read, or read and are not the ones its `.stats` describes (the segment changed since its sidecar was written; it is not rebuilt), counted whole and in `outsideAtMost`). While the store is still loading what it holds on disk after a start, every window is `unreadable`: the segments on disk are not counted until the load has ended. From the `.stats` and `.tracesum` sidecars and the segment catalogue, and of the spans themselves only the block (4 096 spans) each edge of the window falls in, in each segment it cuts; spans are counted by their start, both ends inclusive. A segment wholly inside the window is answered from its `.stats` alone: its `.trc` is not opened, so a `.trc` gone from under it goes unnoticed by these figures — its spans are counted, as exact, from the sidecar written from them — until a read that opens the file (a search, a trace by id, a window whose edge cuts a block of the segment) meets it missing; from then on its windows are `unreadable`. A segment whose `.stats` an older release wrote is counted whole across an edge and said to be, until its sidecar is rebuilt in the background (see `CompactionMinAge` in [CONFIGURATION.md](CONFIGURATION.md)). |
 | `GET /api/traces/latency` | Latency distribution / percentiles by service, over the same counts as `/api/traces/stats`. Each row — `service`, `spanCount`, `errorCount`, `p50Ms` / `p95Ms` / `p99Ms` / `p999Ms` (between the service's shortest and longest span counted), `buckets` — says what it vouches for: `exact`, `outsideAtMost` (that service's spans counted that may have started outside the window) and `unreadable` (the window's, the same on every row: a row cannot know which service a file it could not read held). The window's word is also in the **`X-Ameto-Span-Unreadable`** response header, `true` or `false` with every array of rows — the only place it is said when no row came of the window: an empty array with `true` is a window that could not be read, not one without spans. A store that is shutting down answers `503` without it; a server that sends its rows without the header predates it. |
 | `GET /api/traces/service-graph` | Service dependency graph inferred from spans: `nodes` (`serviceName`, `spanCount`, `errorRate`, `p95Ms`) and `edges` (`from`, `to`, `callCount`, `errorCount`, `errorRate`, `p95Ms`). A `p95Ms` lies between the shortest and the longest of the durations it is of; of a segment whose `.svcgraph` an older release wrote, which holds neither, or that was merged from one, an edge's is held to the edges of the histogram buckets that counted a call. The two are **not cut alike**, and the answer does not say which is which — this does. **Nodes** are the window's own: the span counts of `/api/traces/stats` for the same window — exact at both edges when its `spanRead` says `exact`. The graph carries no such word: a node may count the spans of a segment counted whole across an edge, or lack those of a part of the window that could not be read, without saying so — `spanRead` of `/api/traces/stats` for the same window tells. A node whose service has no span in the window, but an edge, says `spanCount` 0. **Edges** of spans not yet in a segment are the window's too; a segment's edges come from its `.svcgraph` sidecar, which cannot be cut, so every segment the window touches gives **all** its edges — a merged segment's those of its whole time range, up to hours past the window (see `CompactionMinAge` in [CONFIGURATION.md](CONFIGURATION.md)). A narrow window over merged segments can therefore show more calls on an edge than its nodes have spans. |
-| `GET /api/traces/compare` | Compare two traces / time windows. |
-| `GET /api/traces/{traceId}` | Full span tree for one trace. |
-| `GET /api/traces/{traceId}/flamegraph` | Flamegraph layout for the trace: the root node `{ spanId, name, service, kind, status, totalMs, selfMs, children: [ …nodes ] }`, the root being the first span without a parent (`404` for an unknown trace). A span whose parent was not received stands after the root's own children with `"orphan": true`; a second span without a parent stands there too, without the flag. Neither counts in the root's `selfMs`. When the trace has no span without a parent, the top is an empty node with `"noRoot": true`: no span, its `spanId`, `name` and `service` empty, its `totalMs` what the spans cover, cut down to the microsecond — the trace lasted at least that. `orphan` and `noRoot` are sent only when true. Spans whose parents form a cycle are in no graph; when the trace has no others the answer is `null`. Any depth up to 4 096 levels; a node on level 4 096 that still has children is sent with `children: []` and `"truncated": true` (the only node that ever carries the field), its own `totalMs` / `selfMs` still counting them. |
+| `GET /api/traces/compare` | Compare two traces / time windows. When either was not read whole, the header `X-Ameto-Trace-Incomplete` says which and why: `a=retry`, `b=unreadable`, `a=retry, b=retry` — see the next row. |
+| `GET /api/traces/{traceId}` | Full span tree for one trace. When spans of it may be missing from the answer, the header **`X-Ameto-Trace-Incomplete`** says why: `retry` — a storage file that may hold some did not open this time (another process has it, or the store is still loading after a start), and the same request later may find them; `unreadable` — such a file is damaged, gone, left out at the start or of a newer format, and asking again does not help, though a file held at the start is read once it is let go of. A file that does not open is no reason for the header when the trace-id index says it holds none of the trace; one that is gone or was left out at the start is said of every trace of its time. No header: the answer is every span the store holds of the trace. An empty array with the header is a trace that may exist all the same. |
+| `GET /api/traces/{traceId}/flamegraph` | Flamegraph layout for the trace: the root node `{ spanId, name, service, kind, status, totalMs, selfMs, children: [ …nodes ] }`, the root being the first span without a parent (`404` for an unknown trace). A span whose parent was not received stands after the root's own children with `"orphan": true`; a second span without a parent stands there too, without the flag. Neither counts in the root's `selfMs`. `X-Ameto-Trace-Incomplete` is sent as with the trace itself, on a `404` too: the trace was not found, and may be in a file that was not read. When the trace has no span without a parent, the top is an empty node with `"noRoot": true`: no span, its `spanId`, `name` and `service` empty, its `totalMs` what the spans cover, cut down to the microsecond — the trace lasted at least that. `orphan` and `noRoot` are sent only when true. Spans whose parents form a cycle are in no graph; when the trace has no others the answer is `null`. Any depth up to 4 096 levels; a node on level 4 096 that still has children is sent with `children: []` and `"truncated": true` (the only node that ever carries the field), its own `totalMs` / `selfMs` still counting them. |
 | `GET /api/traces/{traceId}/logs` | Logs correlated to the trace (via `@tr`). |
 | `GET /api/spans/{spanId}/logs` | Logs correlated to a single span (via `@sp`). |
 
 The trace list also streams as Server-Sent Events: `GET /api/traces/stream` (the filters of `GET /api/traces`) and `GET /api/traces/query/stream?ql=` (TraceQL). Each row is one `data:` line carrying **the same JSON bytes** the REST answers carry for it — ASP.NET Core's relaxed encoder: non-ASCII text, `<`, `&`, `'` and `+` go out as UTF-8; `"` and `\` as `\"` and `\\`; control characters as `\n`, `\r`, `\t` or `\uXXXX`; U+2028, U+2029 and characters outside the BMP (a surrogate pair) as `\uXXXX` — so a `data:` line never contains a raw line break of any kind. The stream ends with `event: done` or `event: query-error`.
+
+A TraceQL list — `POST /api/traces/query` and its stream — has **each trace once**. Its row is of every span of the trace the query selects in the window: `spanCount`, `services` and an `Error` status are of all of them, and the span shown is the earliest without a parent, or the earliest. The rows stand by the start of the trace's **earliest** selected span, the newest first; as a rule that is the span shown, whose start is `startTimeUnixNano`. A row that may lack spans of its trace says why in `partial` — `retry` and `unreadable` as above, `limit` for a trace of more than 100 000 selected spans, whose row is then of the newest of them, the root as a rule not among them; for a page whose traces have more than 500 000 between them; and for one that had to go through more than 1 000 000 spans of the store to find its own, as happens in a long window when the trace-id index does not cover it or the ids are of 64 bits. A row without the field is whole. What the search itself could not read — a file that may hold traces of which nothing was found — the stream says in its last event; the `POST` answer has no place for it. The stream sends rows as it finds them, so a query over long traces may be silent at first: a trace's row waits until the search has come down to where the trace began. Stopped by its time limit, it sends the rows that waited before it says so.
+
+> **Changed in this release — a trace longer than a page of a TraceQL list, and an answer that is not of the whole trace.** The stream made its rows from the 2 000 newest selected spans at a time, and a trace with spans above and below that cut was a row of the part above: fewer spans than it has, no error when the error was below. Now every row is of the whole trace, at the place of its earliest selected span, so a long trace stands lower in the list than it did. More than 200 traces that begin in one millisecond no longer end the stream as truncated. And a trace whose storage file could not be read was answered as if it had only the spans of the other files: `X-Ameto-Trace-Incomplete` now says so.
 
 > **Changed in this release — the flame graph of a trace with a lost parent.** `GET /api/traces/{traceId}/flamegraph` took the last span without a received parent for the root and dropped every other one, with all that was under it: one lost span in the middle of a trace replaced the whole graph, the real root included. It now sends every such span, under the root or, when the root was not received, under an empty top node. So for a trace without its root **the top node is no longer a span** — `"noRoot": true` tells it — and the nodes with `"orphan": true` are not calls of the node they stand under. A trace with one root and every parent received is sent as it was.
 
@@ -989,7 +1311,7 @@ An HTTP flow writes every `{{alert.*}}` value as text of the place it goes into:
 
 ## AI access (MCP)
 
-`POST /mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) endpoint for AI assistants: read-only log tools — five built in, and the saved queries you publish as tools — with confidential values replaced by tokens in every answer, and every call recorded. It is described in [MCP.md](MCP.md), together with its settings API under `/api/mcp`.
+`POST /mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) endpoint for AI assistants: read-only log tools — six built in, and the saved queries you publish as tools — with confidential values replaced by tokens in every answer, and every call recorded. It is described in [MCP.md](MCP.md), together with its settings API under `/api/mcp`.
 
 **Auth:** `Authorization: Bearer <profile key>`. A profile key is created under Settings → AI / MCP and is accepted on `/mcp` only: it is not an API key and opens no other route. An API key or a user's token is not a profile key.
 
@@ -1078,8 +1400,9 @@ agree; a hand-made push need not, and this is the one place that shows.
 `413` is worth setting deliberately rather than leaving to the framework, whose own default is
 30 MB. What a peer pushes is a hot-tier **level segment** — replication is triggered by a flush
 publishing and by nothing else, so merged segments are not offered to peers — and one flush
-starts from a 64 MB budget (`Ameto:HotTier:MaxSizeBytes`, configurable upward) with LZ4 the only
-thing between that and the wire, so 30 MB is cleared without anything unusual happening. The
+starts from a 64 MB budget (`Ameto:HotTier:MaxSizeBytes`, configurable upward) with the segment's
+own compression the only thing between that and the wire, so 30 MB can be cleared without anything
+unusual happening. The
 default ceiling of 512 MB is the merge target measured before compression: larger than anything
 this system builds, so a legitimate body is never what it refuses. The receiver raises the limit
 for this endpoint alone, and only after the secret matches.

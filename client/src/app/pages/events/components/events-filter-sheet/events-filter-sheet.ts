@@ -7,6 +7,7 @@ import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet
 import { LEVELS } from '../../../../core/models/event.model';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { EventsStore } from '../../store/events.store';
+import { fmtShort } from '../../store/events-volume.util';
 import {
   DEFAULT_PRESET, LEVEL_ITEMS, PRESET_LABELS, TimePreset, fmtPoint, parseCustomDate, presetRange,
 } from '../../store/events-filter.util';
@@ -142,15 +143,13 @@ export class EventsFilterSheetComponent implements OnInit {
   }
 
   servicePercent(svc: string): string {
-    const total = this.store.totalCount();
+    const total = this.store.loadedCount();   // the services are counted over the rows on the page
     if (!total) return '0 %';
     return `${Math.round(((this.store.serviceCounts()[svc] ?? 0) / total) * 100)} %`;
   }
 
-  fmtCount(n: number | undefined): string {
-    if (!n) return '0';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
-  }
+  /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
+  readonly fmtCount = fmtShort;
 
   /** The toolbar's Clear: the filter text, the levels and services it carried, and the window. */
   clear(): void {

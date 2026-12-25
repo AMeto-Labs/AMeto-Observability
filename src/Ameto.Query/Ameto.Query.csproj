@@ -9,9 +9,13 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Ameto.Query.Tests" />
     <!-- The allocation probes live in Ameto.Perf, not in the functional suite: they compare
-         two readings of a GC counter against a ratio. IndexGroupNarrowAllocProbe measures
-         QueryExecutor.TryNarrowWithIndex directly. -->
+         two readings of a GC counter against a ratio, and reach the executor's own steps
+         (QueryExecutor.NarrowPages, PageQuestions) to do it. -->
     <InternalsVisibleTo Include="Ameto.Perf" />
+    <!-- The MCP guard rewrites a query from its judged tree, which only the parser made so far. -->
+    <InternalsVisibleTo Include="Ameto.Mcp" />
+    <!-- Which queries the guard gives a rule for telling groups apart is asked of the guard itself. -->
+    <InternalsVisibleTo Include="Ameto.Integration.Tests" />
   </ItemGroup>
 
   <ItemGroup>
@@ -21,7 +25,7 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>

@@ -49,7 +49,7 @@ public sealed class QueryWindowPinTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         (_engine, _) = await QuerySegmentFixtures.ManyIndexedSegmentsAsync(_dir, _engineLog);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), _queryLog);
+        _query = new QueryExecutor(_engine, _queryLog);
     }
 
     public async Task DisposeAsync()

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Ameto.Core;
 using Ameto.Mcp;
 using Ameto.Mcp.Masking;
@@ -57,6 +58,36 @@ public sealed class McpMaskingTests
     [InlineData("GB82WEST12345698765433", false)]
     public void AnIban_PassesModulo97(string text, bool expected) =>
         Assert.Equal(expected, SensitiveValueDetectors.IsIban(text));
+
+    /// <summary>
+    /// A search is out of time when a busy machine stops its thread, whatever the text: a short one is read again, and what the
+    /// search had found by then is not found twice. A long one may be the reason itself, and is not.
+    /// </summary>
+    [Theory]
+    [InlineData(SensitiveValueDetectors.ShortText,     0, 1, true)]
+    [InlineData(SensitiveValueDetectors.ShortText,     2, 3, true)]
+    [InlineData(SensitiveValueDetectors.ShortText,     3, 3, false)]
+    [InlineData(SensitiveValueDetectors.ShortText + 1, 0, 1, true)]
+    [InlineData(SensitiveValueDetectors.ShortText + 1, 1, 1, false)]
+    public void AShortTextOutOfTime_IsReadAgain(int length, int stops, int reads, bool found)
+    {
+        string text = new('x', length);
+        var    own  = new SensitiveValueDetectors.Hit(0, 4, MaskDetectors.Secret);
+        var    hits = new List<SensitiveValueDetectors.Hit> { own };
+        int    read = 0;
+        void Once(string given, MaskDetectors enabled, List<SensitiveValueDetectors.Hit> into)
+        {
+            Assert.Same(text, given);
+            Assert.Equal(MaskDetectors.Email, enabled);
+            into.Add(new(9, 7, MaskDetectors.Email));
+            if (++read <= stops) throw new RegexMatchTimeoutException();
+        }
+
+        if (found) SensitiveValueDetectors.Find(text, MaskDetectors.Email, hits, Once);
+        else Assert.Throws<RegexMatchTimeoutException>(() => SensitiveValueDetectors.Find(text, MaskDetectors.Email, hits, Once));
+        Assert.Equal(reads, read);
+        if (found) Assert.Equal([own, new(9, 7, MaskDetectors.Email)], hits);
+    }
 
     [Theory]
     [InlineData("paid with 4111 1111 1111 1111 today", "4111 1111 1111 1111")]

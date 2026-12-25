@@ -18,10 +18,9 @@ public static class MetricsServiceExtensions
     {
         // RegisterForMemoryPressure HERE and not in the constructor: registration is a
         // process-wide effect, so it belongs to the composition that means it, not to every
-        // engine a test builds. Until this, the only shedder in the process was the
-        // segment-index cache — the RAM pressure loop could flush the LOG tier and drop cached
-        // indexes while the metric tier, which is the larger of the two on a metrics-heavy
-        // deployment, sat there holding everything it had.
+        // engine a test builds. Until this, the RAM pressure loop could flush the LOG tier while
+        // the metric tier, which is the larger of the two on a metrics-heavy deployment, sat
+        // there holding everything it had.
         //
         // The options come out of the container rather than through this method's signature, so
         // `Ameto:Metrics` in config.yml reaches the engine without Program.cs having to know the

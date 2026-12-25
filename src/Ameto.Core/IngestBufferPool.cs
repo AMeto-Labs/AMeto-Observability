@@ -22,7 +22,7 @@ namespace Ameto.Core;
 /// ever by 32 concurrent 2 MB batches, on a stand whose whole budget is 512 MB. So:</para>
 /// <list type="bullet">
 ///   <item>A TOTAL BYTE CAP across every bucket, <see cref="MaxPooledTotalBytes"/>, taken from
-///   the same memory model as the flush, tier and index-cache ceilings
+///   the same memory model as the flush and tier ceilings
 ///   (<see cref="MemoryBudgets.IngestBufferBytes"/>): a return that would exceed it is dropped
 ///   and becomes ordinary garbage. This is the bound that binds, and it is the one that was
 ///   missing — see the arithmetic below for what depth alone allowed.</item>

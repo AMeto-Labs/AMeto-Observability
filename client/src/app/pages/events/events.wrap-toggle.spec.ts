@@ -12,6 +12,7 @@ const api: Partial<ApiService> = {
   streamEvents: () => NEVER,
   streamLive: () => NEVER,
   aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
   getServiceNames: () => of([]),
   recordSearch: () => of(undefined as void),
 };

@@ -6,10 +6,10 @@ using Xunit;
 namespace Ameto.Storage.Tests;
 
 /// <summary>
-/// WHAT A CANDIDATE ROW COSTS BEFORE THE FILTER HAS SEEN IT.
+/// WHAT A ROW COSTS BEFORE THE FILTER HAS SEEN IT.
 ///
-/// <para>A trigram hint produces a SUPERSET of the matches, so most rows a cold scan decodes
-/// are about to be rejected. The decoder used to hand each of them a fully built
+/// <para>An index leaves a SUPERSET of the matches — the pages it could not rule out — so most
+/// rows a cold scan decodes are about to be rejected. The decoder used to hand each of them a fully built
 /// <see cref="ExceptionInfo"/> tree — a stack trace is 1-5 KB and a level-split Error segment
 /// is ~100 % exception-bearing — and a freshly transcoded template and service string, even
 /// though a block of 2 000 rows is drawn from a vocabulary of a few dozen.</para>
@@ -36,7 +36,7 @@ public sealed class SegmentReaderLazyDecodeTests : IDisposable
         using var reader = SegmentReader.Open(path);
 
         int seen = 0;
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+        await foreach (var ev in reader.ReadEventsAsync(null, null))
         {
             // The row carries an exception and knows so WITHOUT building one.
             Assert.True(ev.HasException);
@@ -65,11 +65,14 @@ public sealed class SegmentReaderLazyDecodeTests : IDisposable
         string path = WriteSegment();
         using var reader = SegmentReader.Open(path);
 
+        // The premise: the strings are one across the pages of the read, not only inside one.
+        Assert.True(reader.BlockCount > 1, $"the fixture is {reader.BlockCount} page(s)");
+
         var templates = new Dictionary<string, string>(StringComparer.Ordinal);
         string? service = null;
         int rows = 0;
 
-        await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+        await foreach (var ev in reader.ReadEventsAsync(null, null))
         {
             if (templates.TryGetValue(ev.MessageTemplate, out var first))
                 Assert.Same(first, ev.MessageTemplate);

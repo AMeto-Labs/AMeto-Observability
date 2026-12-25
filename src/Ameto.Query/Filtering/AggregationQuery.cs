@@ -71,6 +71,16 @@ public sealed class AggregationQuery
     /// </summary>
     public Func<AggregateSpec, object, bool>? Admits { get; init; }
 
+    /// <summary>
+    /// Whether rows that are alike in what they are ordered by come in the order of their keys. False for a caller that
+    /// does not show the keys as they are stored: the order alone would say which of two is the greater. Such rows come
+    /// in the order the scan met their groups, which is as steady.
+    /// </summary>
+    public bool TiesByKey { get; init; } = true;
+
+    /// <summary>See <see cref="GroupQuery.Apart"/>: the same question, asked of a key of this table. Unset, a null check is all it costs.</summary>
+    internal Func<GroupKeySpec, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+
     /// <summary>True when there is no <c>group by</c> — a single row over the whole window.</summary>
     public bool IsScalar => Keys.Count == 0;
 }

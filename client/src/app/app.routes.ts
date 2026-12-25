@@ -27,6 +27,11 @@ export const routes: Routes = [
         loadComponent: () => import('./pages/events/events').then(m => m.EventsComponent),
       },
       {
+        path: 'query',
+        canActivate: [permGuard(ViewPermission.Logs, ViewPermission.Traces)],
+        loadComponent: () => import('./pages/query/query').then(m => m.QueryComponent),
+      },
+      {
         path: 'stats',
         canActivate: [permGuard(ViewPermission.Stats)],
         loadComponent: () => import('./pages/stats/stats').then(m => m.StatsComponent),

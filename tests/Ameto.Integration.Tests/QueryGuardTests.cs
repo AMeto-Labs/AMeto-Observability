@@ -125,6 +125,84 @@ public sealed class QueryGuardTests
         next.Value.Dispose();
     }
 
+    // ── Counts under a filter: at most half of the slots ────────────────────────
+
+    /// <summary>
+    /// The Logs page starts a count beside every search, and a count holds its slot far longer.
+    /// Counts therefore hold half of the slots, rounded down and never none, and each of them a
+    /// search slot with it — so the other half is left to everything else, exactly.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(3, 1)]
+    [InlineData(4, 2)]
+    [InlineData(5, 2)]
+    [InlineData(16, 8)]
+    public async Task Counts_hold_at_most_half_of_the_slots_and_at_least_one(int slots, int counts)
+    {
+        var guard = Guard(slots, queueWait: TimeSpan.FromMilliseconds(30));
+
+        var held = new List<QueryGuard.Lease>();
+        while (guard.TryEnterCountNow(out var lease))
+        {
+            held.Add(lease);
+            Assert.True(held.Count <= slots, "more counts were let in than there are slots");
+        }
+        Assert.Equal(counts, held.Count);
+
+        // What is left to the searches is the rest, and nothing more.
+        var searches = new List<QueryGuard.Lease>();
+        for (int i = 0; i < slots - counts; i++)
+        {
+            var search = await guard.TryEnterAsync(default, out _);
+            Assert.NotNull(search);
+            searches.Add(search.Value);
+        }
+        Assert.Null(await guard.TryEnterAsync(default, out _));
+
+        // A count's lease gives back both of the things it took: with every other slot still
+        // held, the next count needs the count slot and the search slot this one had.
+        held[0].Dispose();
+        Assert.True(guard.TryEnterCountNow(out var again));
+        Assert.False(guard.TryEnterCountNow(out _));
+        again.Dispose();
+
+        // And the search slot alone is a search's to take.
+        var freed = await guard.TryEnterAsync(default, out _);
+        Assert.NotNull(freed);
+        Assert.False(guard.TryEnterCountNow(out _));          // a count slot is free; no search slot is
+        freed.Value.Dispose();
+
+        for (int i = 1; i < held.Count; i++) held[i].Dispose();
+        foreach (var search in searches) search.Dispose();
+    }
+
+    [Fact]
+    public async Task A_count_that_finds_no_search_slot_keeps_no_count_slot()
+    {
+        var guard = Guard(slots: 2, queueWait: TimeSpan.FromMilliseconds(30));
+        var a = await guard.TryEnterAsync(default, out _);
+        var b = await guard.TryEnterAsync(default, out _);
+        Assert.NotNull(a);
+        Assert.NotNull(b);
+
+        // Every search slot is busy: each try takes the one count slot and has to put it back.
+        for (int i = 0; i < 5; i++) Assert.False(guard.TryEnterCountNow(out _));
+
+        a.Value.Dispose();
+        Assert.True(guard.TryEnterCountNow(out var count));   // kept by a failed try, it would be gone for good
+        count.Dispose();
+        b.Value.Dispose();
+    }
+
+    [Fact]
+    public void With_no_limit_on_searches_there_is_none_on_counts()
+    {
+        var guard = Guard(slots: -1, queueWait: TimeSpan.FromMilliseconds(30));
+        for (int i = 0; i < 64; i++) Assert.True(guard.TryEnterCountNow(out _));   // none given back, none refused
+    }
+
     /// <summary>A caller shaped like the endpoints: the guard's await is its first real suspension.</summary>
     [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(OwnerTaskMethodBuilder))]
     private static async Task EnterAndDropAsync(QueryGuard guard)

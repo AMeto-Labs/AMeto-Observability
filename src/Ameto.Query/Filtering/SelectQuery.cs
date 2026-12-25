@@ -28,6 +28,18 @@ public sealed class SelectColumn
     /// <summary>Column name on the wire: the source spelling, or whatever <c>as</c> renamed it to.</summary>
     public required string Alias { get; init; }
 
+    /// <summary>
+    /// For <see cref="SelectColumnKind.Xml"/>: read a node as a <see cref="FoundInXml"/>, which says where in the document
+    /// it stood. For a caller that judges a value by its place, as <c>//Card</c> does not name one.
+    /// </summary>
+    internal bool WithPlace { get; init; }
+
+    /// <summary>
+    /// Read a value as a <see cref="FromRow"/>, which says what row it was in. For a caller that judges a value by its row,
+    /// as a table of events and spans does not say which of the two a cell is of.
+    /// </summary>
+    internal bool WithRow { get; init; }
+
     /// <summary>Whether the two read the same value, whatever each is called.</summary>
     internal bool ReadsSameAs(SelectColumn other) =>
         Kind == other.Kind
@@ -44,7 +56,7 @@ public sealed class OrderKeySpec(SelectColumn column, bool descending)
 }
 
 /// <summary>
-/// A query that answers with one row per EVENT:
+/// A query that answers with one row per EVENT, or per span where it reads those:
 /// <c>select @t, UserId, fromJson(Payload).order.id as orderId from events where @l = 'Error' limit 100</c>.
 ///
 /// <para>The <c>where</c> clause is kept as its original text, for the reason
@@ -63,6 +75,8 @@ public sealed class SelectQuery
 
     /// <summary>The <c>where</c> clause verbatim, or null.</summary>
     public string? FilterText { get; init; }
+
+    public QuerySource Source { get; init; } = QuerySource.Events;
 
     /// <summary>Empty when the query does not say: newest first, as a search lists its events.</summary>
     public IReadOnlyList<OrderKeySpec> OrderBy { get; init; } = [];
@@ -91,8 +105,16 @@ public sealed class QueryStatement
     /// <summary>The <c>where</c> clause verbatim, or null.</summary>
     public string? FilterText => Rows is not null ? Rows.FilterText : Aggregation is not null ? Aggregation.FilterText : Groups?.FilterText;
 
-    internal static QueryStatement Of(SelectQuery query) => new() { Rows = query };
-    internal static QueryStatement Of(GroupQuery query)  => new() { Groups = query };
-    internal static QueryStatement Of(AggregationQuery query, IReadOnlyList<GroupColumn> columns) =>
-        new() { Aggregation = query, AggregationColumns = columns };
+    /// <summary>What the rows are made of. An <see cref="Aggregation"/> is of the events alone.</summary>
+    public QuerySource Source => Rows?.Source ?? Groups?.Source ?? QuerySource.Events;
+
+    /// <summary>All that the query reads, its subqueries too: what whoever asks it has to be allowed.</summary>
+    public QuerySource Reads { get; private init; }
+
+    internal static QueryStatement Of(SelectQuery query, QuerySource subqueries = 0) =>
+        new() { Rows = query, Reads = query.Source | subqueries };
+    internal static QueryStatement Of(GroupQuery query, QuerySource subqueries = 0) =>
+        new() { Groups = query, Reads = query.Source | subqueries };
+    internal static QueryStatement Of(AggregationQuery query, IReadOnlyList<GroupColumn> columns, QuerySource subqueries = 0) =>
+        new() { Aggregation = query, AggregationColumns = columns, Reads = QuerySource.Events | subqueries };
 }

@@ -1,10 +1,15 @@
 <!-- The highlight overlay, the transparent textarea over it and, wider than a phone, the Ctrl+Space popup. -->
 <div class="filter-hl-wrap">
-  <div class="filter-hl" [innerHTML]="highlight()" aria-hidden="true"></div>
+  @if (off()) {
+    <div class="filter-hl filter-hl--off" aria-hidden="true">{{ value() }}<span class="filter-off">off</span></div>
+  } @else {
+    <div class="filter-hl" [innerHTML]="highlight()" aria-hidden="true"></div>
+  }
   <textarea
     #area
     class="filter-input"
-    [attr.aria-label]="label()"
+    [readOnly]="off()"
+    [attr.aria-label]="off() ? label() + ', off' : label()"
     [attr.aria-invalid]="invalid() || null"
     [placeholder]="placeholder()"
     [rows]="rows()"

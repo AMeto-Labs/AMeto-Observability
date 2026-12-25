@@ -212,7 +212,7 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         Assert.Contains("Hidden values", client.ServerInstructions);
 
         Assert.Equal(
-            ["logs_aggregate", "logs_context", "logs_fields", "logs_overview", "logs_search"],
+            ["logs_aggregate", "logs_context", "logs_fields", "logs_overview", "logs_query", "logs_search"],
             tools.Select(static t => t.Name).Order(StringComparer.Ordinal));
     }
 
@@ -620,7 +620,7 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
         var admin = await _host.AdminAsync();
         var (_, key) = await McpTesting.CreateProfileAsync(admin, new { name = "tool switch" });
         await using var client = await McpTesting.ConnectAsync(_host, key);
-        Assert.Equal(5, (await client.ListToolsAsync()).Count);
+        Assert.Equal(6, (await client.ListToolsAsync()).Count);
 
         static bool Enabled(JsonElement tools, string name) =>
             tools.EnumerateArray().Single(t => t.GetProperty("name").GetString() == name).GetProperty("enabled").GetBoolean();
@@ -636,7 +636,7 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
             // The profile still has the tool switched on; the server's switch is above it.
             var names = (await client.ListToolsAsync()).Select(static t => t.Name).ToList();
             Assert.DoesNotContain("logs_fields", names);
-            Assert.Equal(4, names.Count);
+            Assert.Equal(5, names.Count);
 
             // Not listed, and not callable by a client that remembers the name.
             var (text, isError) = await McpTesting.CallAsync(client, "logs_fields", Args());

@@ -11,11 +11,12 @@ namespace Ameto.Indexing;
 /// <c>FilterEvaluator</c> reads values through both, so the index and the scan cannot come to
 /// disagree about them again.
 ///
-/// <para>Two encodings live here because the index uses both. The inverted index stores a
-/// TYPE-TAGGED form (<see cref="Serialise"/>: <c>\0l5</c>, <c>\0d5</c>, <c>\0true</c>, bare
-/// text for a string) so two properties with the same digits but different msgpack types stay
-/// apart. The bloom filter stores the PLAIN text (<see cref="PlainText"/>) because it is
-/// keyless and only ever asked "did any value in this segment look like this".</para>
+/// <para>Two encodings live here because the index uses both. Under its property's bucket a
+/// value is filed in a TYPE-TAGGED form (<see cref="Serialise"/>: <c>\0l5</c>, <c>\0d5</c>,
+/// <c>\0true</c>, bare text for a string) so two properties with the same digits but different
+/// msgpack types stay apart. Among a page's texts it is filed as PLAIN text
+/// (<see cref="PlainText"/>): those filters are keyless and only ever asked "did any value in
+/// this page look like this".</para>
 ///
 /// <para>The query side has neither luxury: it knows only what the user typed, and
 /// <c>FilterEvaluator</c>'s property comparison is deliberately coercing — a stored number by
@@ -25,17 +26,16 @@ namespace Ameto.Indexing;
 /// them. Probing only the exact encoding let the index answer "absent" for a value the scan
 /// matches, and both gates read absence as proof, so the segment was dropped unread.</para>
 ///
-/// <para>Every rule the scan has here must be one the forms can follow with a short list, and
-/// one the KEYLESS bloom can follow without passing everything. An index that covers more than
-/// the scan costs a re-check, never a row; but "every double within 1e-15" and "every integer
-/// that rounds to this double" cannot be listed at all, and "a stored false equals every literal
-/// but 'true'" could only be followed by asking the bloom for <c>false</c> on behalf of every
-/// literal — which every group holding a false anywhere answers yes to. The scan no longer has
-/// those three rules.</para>
+/// <para>Every rule the scan has here must be one the forms can follow with a short list. An
+/// index that covers more than the scan costs a re-check, never a row; but "every double within
+/// 1e-15" and "every integer that rounds to this double" cannot be listed at all, and "a stored
+/// false equals every literal but 'true'" could only be followed by asking for <c>false</c> on
+/// behalf of every literal — which every page holding a false answers yes to. The scan no
+/// longer has those three rules.</para>
 ///
 /// <para>Numbers are formatted INVARIANTLY. The grammar parses <c>2.5</c> with
 /// <c>CultureInfo.InvariantCulture</c> (<c>FilterParser.ParseValue</c>, <see cref="TryReadDouble"/>)
-/// while the index used to write it with <c>CurrentCulture</c>: on a <c>ru-KZ</c> host the bloom
+/// while the index used to write it with <c>CurrentCulture</c>: on a <c>ru-KZ</c> host the index
 /// held <c>2,5</c> and every quoted decimal literal missed it. Worse, the on-disk index silently
 /// depended on the host locale, so changing a container's <c>LANG</c> would have orphaned every
 /// numeric bucket already written. Segments written by an earlier build under such a locale are
@@ -59,7 +59,7 @@ public static class IndexValueForms
 
     // ── Write side: the single encoding a stored value gets ───────────────────
 
-    /// <summary>The type-tagged form the inverted index files a value under.</summary>
+    /// <summary>The type-tagged form a value is filed under in its property's bucket.</summary>
     public static string Serialise(object? value) => value switch
     {
         null     => "\0null",
@@ -73,9 +73,8 @@ public static class IndexValueForms
     };
 
     /// <summary>
-    /// The untagged text of a value: what the bloom filter holds for it, the text
-    /// <c>SegmentIndexBuilder</c> must add so the two agree by construction — and the text the
-    /// scan reads a non-string scalar as, for <c>contains</c>, <c>like</c>, <c>in</c> and every
+    /// The untagged text of a value: what <c>IndexWalk</c> files for it as text — and the text
+    /// the scan reads a non-string scalar as, for <c>contains</c>, <c>like</c>, <c>in</c> and every
     /// other comparison of text. Invariant, so a filter means the same on every host: <c>12.5</c>,
     /// never <c>12,5</c>, and a minus that is <c>-</c>, never U+2212.
     /// </summary>
@@ -94,6 +93,25 @@ public static class IndexValueForms
         IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
         _         => value.ToString() ?? string.Empty,
     };
+
+    /// <summary>The most characters <see cref="WritePlainText(long, Span{char})"/> or its twin for a double writes.</summary>
+    public const int MaxNumberTextChars = 32;
+
+    /// <summary>
+    /// <see cref="PlainText"/> of an integer, written into <paramref name="destination"/> (at least
+    /// <see cref="MaxNumberTextChars"/>) and not allocated: for a reader that compares a number as
+    /// text for every row of a column. Returns the characters written.
+    /// </summary>
+    public static int WritePlainText(long value, Span<char> destination) =>
+        value.TryFormat(destination, out int written, default, CultureInfo.InvariantCulture)
+            ? written
+            : throw new ArgumentException("The destination is shorter than a number's text.", nameof(destination));
+
+    /// <summary><see cref="PlainText"/> of a double, written and not allocated; see the twin for an integer.</summary>
+    public static int WritePlainText(double value, Span<char> destination) =>
+        value.TryFormat(destination, out int written, "R", CultureInfo.InvariantCulture)
+            ? written
+            : throw new ArgumentException("The destination is shorter than a number's text.", nameof(destination));
 
     // ── What number a value is ────────────────────────────────────────────────
     //
@@ -298,6 +316,84 @@ public static class IndexValueForms
     private static int CompareIntegerWithReal(Int128 integer, double real)
         => Math.Abs(real) >= TwoTo127 ? (real > 0 ? -1 : 1) : ((double)integer).CompareTo(real);
 
+    // ── The doubles a number lies between ──────────────────────────────────────
+
+    /// <summary>Up to here, and down to its negative, a double holds every integer.</summary>
+    private const long ExactInDouble = 1L << 53;
+
+    /// <summary>
+    /// The doubles an integer lies between: the greatest not above it and the least not below it —
+    /// the integer itself twice wherever a double holds it. What a page's range of numbers is
+    /// kept in (<c>PageIndexFormat</c>) and what a literal is put to it as: each rounded AWAY from
+    /// the number, so that a range never loses a number it holds, and a literal never one it
+    /// compares with.
+    /// </summary>
+    public static void DoubleBounds(Int128 integer, out double floor, out double ceiling)
+    {
+        double nearest = (double)integer;
+        if (integer >= -ExactInDouble && integer <= ExactInDouble)
+        {
+            floor = ceiling = nearest;
+            return;
+        }
+        if (Math.Abs(nearest) >= TwoTo127)   // nothing to convert back into: a step each way holds it
+        {
+            floor   = Math.BitDecrement(nearest);
+            ceiling = Math.BitIncrement(nearest);
+            return;
+        }
+
+        // Past 2^53 a double is an integer, so converting it back is exact, and tells which side
+        // of the integer the conversion fell on.
+        var back = (Int128)nearest;
+        floor   = back > integer ? Math.BitDecrement(nearest) : nearest;
+        ceiling = back < integer ? Math.BitIncrement(nearest) : nearest;
+    }
+
+    /// <summary><see cref="DoubleBounds(Int128, out double, out double)"/> of a long: nothing wider than a long for the ones a double holds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void DoubleBounds(long integer, out double floor, out double ceiling)
+    {
+        if (integer is >= -ExactInDouble and <= ExactInDouble) floor = ceiling = integer;
+        else DoubleBounds((Int128)integer, out floor, out ceiling);
+    }
+
+    /// <summary>
+    /// The doubles a filter's numeric literal lies between; false for what a range cannot be
+    /// asked about — a NaN, and whatever is not a number by its own type: text that reads as a
+    /// number is compared otherwise (<see cref="CompareNumber"/>).
+    /// </summary>
+    public static bool TryDoubleBounds(object? literal, out double floor, out double ceiling)
+    {
+        switch (literal)
+        {
+            case double d when !double.IsNaN(d):
+                floor = ceiling = d;
+                return true;
+
+            case float f when !float.IsNaN(f):
+                floor = ceiling = f;
+                return true;
+
+            case decimal m:
+                // Against a double it is read as the double nearest it, against an integer
+                // exactly: a step each way holds both readings.
+                double nearest = (double)m;
+                floor   = Math.BitDecrement(nearest);
+                ceiling = Math.BitIncrement(nearest);
+                return true;
+
+            case long or ulong or int or uint or short or ushort or byte or sbyte:
+                TryReadInteger(literal, out Int128 integer);
+                DoubleBounds(integer, out floor, out ceiling);
+                return true;
+
+            default:
+                floor = ceiling = double.NaN;
+                return false;
+        }
+    }
+
     // ── Read side: every encoding one literal may legitimately match ──────────
 
     /// <summary>
@@ -316,8 +412,8 @@ public static class IndexValueForms
         int n = 0;
         Append(forms, ref n, Serialise(value));
 
-        // A stored STRING is compared against the literal's text (OrdinalIgnoreCase, which the
-        // posting dictionary itself uses), so the untagged, invariant spelling always qualifies.
+        // A stored STRING is compared against the literal's text, case ignored, so the untagged,
+        // invariant spelling always qualifies.
         string text = PlainText(value);
         Append(forms, ref n, text);
 
@@ -378,10 +474,8 @@ public static class IndexValueForms
     }
 
     /// <summary>
-    /// Every PLAIN text the bloom filter could be holding for a value the scan would accept.
-    /// The bloom is keyless, so this is the only question it can be asked correctly — and it
-    /// has to be asked for every bucket <see cref="Serialised"/> names, or the cheap gate drops
-    /// a group the inverted index would have kept.
+    /// Every PLAIN text an index could be holding for a value the scan would accept, where the
+    /// value is filed under no bucket and asked for by its text alone — the message template.
     /// </summary>
     public static int Plain(object? value, Span<string?> forms)
     {
@@ -402,11 +496,11 @@ public static class IndexValueForms
             if (d == 0) AppendDoubleText(forms, ref n, -d);
         }
 
-        // A stored bool reaches the bloom as "true"/"false" (folded). The only non-bool literals
-        // that equal one are those texts, which the filter finds through the literal's own text
-        // above, since it folds case. Nothing else is asked for here, and that is deliberate: the
-        // bloom is keyless, and a "false" asked on behalf of every literal would pass every group
-        // holding a false anywhere — see the bool rule in FilterEvaluator.Compare.
+        // A stored bool is filed as "true"/"false" (folded). The only non-bool literals that
+        // equal one are those texts, which the filter finds through the literal's own text above,
+        // since it folds case. Nothing else is asked for here, and that is deliberate: a "false"
+        // asked on behalf of every literal would pass every page holding a false — see the bool
+        // rule in FilterEvaluator.Compare.
         return n;
     }
 

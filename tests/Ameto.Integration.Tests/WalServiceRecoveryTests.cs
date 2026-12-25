@@ -108,7 +108,7 @@ public sealed class WalServiceRecoveryTests : IDisposable
 
         await using var restarted = NewEngine(opts);
         await restarted.CatalogLoaded;
-        var query = new QueryExecutor(restarted, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(restarted, NullLogger<QueryExecutor>.Instance);
 
         // Every event, back with its own service — the value the event JSON writes as @service.
         var events = await QueryAsync(query, filter: null);
@@ -178,7 +178,7 @@ public sealed class WalServiceRecoveryTests : IDisposable
 
         await using var restarted = NewEngine(opts);
         await restarted.CatalogLoaded;
-        var query  = new QueryExecutor(restarted, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query  = new QueryExecutor(restarted, NullLogger<QueryExecutor>.Instance);
         var events = await QueryAsync(query, filter: null, count: Events + 1);
         Assert.Equal(Events, events.Count);
         Assert.All(events, ev => Assert.Equal(cut, ev.ServiceName));
@@ -217,7 +217,7 @@ public sealed class WalServiceRecoveryTests : IDisposable
             Assert.Equal(new LogIngestResult(3, 0, Busy: false), await batch.CommitAsync());
         }
 
-        var query  = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query  = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
         var events = await QueryAsync(query, filter: null, count: 10);
         Assert.Equal(3, events.Count);
         Assert.All(events, ev => Assert.Equal(cut, ev.ServiceName));

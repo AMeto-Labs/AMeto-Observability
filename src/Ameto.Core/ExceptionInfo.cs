@@ -359,7 +359,7 @@ public sealed class ExceptionInfo
     /// <paramref name="wanted"/>; false, and <paramref name="at"/> unset, when the key is absent.
     /// Every value is skipped, read or not, so the reader ends past the map.
     /// </summary>
-    private static bool FindLast(ref MessagePackReader reader, ExcField wanted, out MessagePackReader at)
+    private static bool FindLast(scoped ref MessagePackReader reader, ExcField wanted, out MessagePackReader at)
     {
         at = default;
         bool found  = false;
@@ -395,6 +395,112 @@ public sealed class ExceptionInfo
     }
 
     /// <summary>
+    /// <see cref="ReadField"/> without the string: the field's text as the bytes the payload
+    /// holds it in, for a reader that judges or counts many rows and builds none of them — a page
+    /// of a segment answering a predicate on <c>@x.type</c>, an aggregation grouping by it.
+    ///
+    /// <para>True with <paramref name="isNull"/> where <see cref="ReadField"/> answers null; true
+    /// with <paramref name="utf8"/> where it answers a string, and the string is what a reader of
+    /// the event decodes those bytes to (U+FFFD for what is not UTF-8). FALSE where this reader
+    /// does not say: a payload <see cref="ReadField"/> throws on, and a string that cannot be
+    /// handed out as one span. Its caller then reads the event, which answers — or throws — as
+    /// it did before. The span aliases <paramref name="bytes"/>, or is the constant
+    /// <c>Exception</c>.</para>
+    ///
+    /// <para>The walk is <see cref="ReadField"/>'s own, step for step: <see cref="FindLast"/> for
+    /// the last occurrence of a key, the legacy string, <c>Exception</c> for a type that is absent
+    /// or nil. <c>ExceptionFieldUtf8Tests</c> holds the two to each other.</para>
+    /// </summary>
+    public static bool TryReadFieldUtf8(ReadOnlyMemory<byte> bytes, Field field, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (bytes.IsEmpty) return true;
+        try
+        {
+            var reader = new MessagePackReader(bytes);
+            if (reader.TryReadNil()) return true;
+
+            if (reader.NextMessagePackType == MessagePackType.String)
+                return LegacyFieldUtf8(ref reader, field == Field.Type, field == Field.Message, out utf8, out isNull);
+
+            if (reader.NextMessagePackType != MessagePackType.Map) return true;
+
+            ExcField wanted = field switch
+            {
+                Field.Type       => ExcField.Type,
+                Field.Message    => ExcField.Message,
+                Field.StackTrace => ExcField.Stack,
+                _                => ExcField.Inner,
+            };
+
+            if (!FindLast(ref reader, wanted, out MessagePackReader at))
+                return wanted != ExcField.Type || DefaultTypeUtf8(out utf8, out isNull);
+
+            if (wanted != ExcField.Inner)
+                return StringValueUtf8(ref at, wanted == ExcField.Type, out utf8, out isNull);
+
+            if (at.TryReadNil()) return true;
+            if (at.NextMessagePackType == MessagePackType.String)
+                return LegacyFieldUtf8(ref at, field == Field.InnerType, field == Field.InnerMessage, out utf8, out isNull);
+            if (at.NextMessagePackType != MessagePackType.Map) return true;
+
+            ExcField innerWanted = field == Field.InnerType ? ExcField.Type : ExcField.Message;
+            if (!FindLast(ref at, innerWanted, out MessagePackReader innerAt))
+                return innerWanted != ExcField.Type || DefaultTypeUtf8(out utf8, out isNull);
+            return StringValueUtf8(ref innerAt, innerWanted == ExcField.Type, out utf8, out isNull);
+        }
+        // What ReadField throws on is the event's to answer for: the list is FileBounds's, as in
+        // TryReadIndexFields.
+        catch (Exception ex) when (FileBounds.DescribesContent(ex))
+        {
+            utf8   = default;
+            isNull = true;
+            return false;
+        }
+    }
+
+    private static bool DefaultTypeUtf8(out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = "Exception"u8;
+        isNull = false;
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="ReadStringValue"/> as bytes: nil is no value — <c>Exception</c> for a type — and
+    /// what is neither a string nor nil throws here as <c>ReadString</c> does, for the caller to
+    /// tell as not read.
+    /// </summary>
+    private static bool StringValueUtf8(scoped ref MessagePackReader at, bool isType, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (at.TryReadNil()) return !isType || DefaultTypeUtf8(out utf8, out isNull);
+
+        // False for a string that is not one span of the payload: of one piece of memory it is.
+        if (!at.TryReadStringSpan(out utf8)) return false;
+        isNull = false;
+        return true;
+    }
+
+    /// <summary><see cref="LegacyField"/> as bytes, positioned on the string.</summary>
+    private static bool LegacyFieldUtf8(scoped ref MessagePackReader at, bool wantType, bool wantMessage, out ReadOnlySpan<byte> utf8, out bool isNull)
+    {
+        utf8   = default;
+        isNull = true;
+        if (!at.TryReadStringSpan(out var legacy)) return false;
+        if (legacy.IsEmpty) return true;        // no exception at all
+        if (wantMessage)
+        {
+            utf8   = legacy;
+            isNull = false;
+            return true;
+        }
+        return !wantType || DefaultTypeUtf8(out utf8, out isNull);
+    }
+
+    /// <summary>
     /// Reads just what the segment index files — <c>type</c>, <c>msg</c> and the inner
     /// exception's <c>type</c> — as UTF-8 spans into <paramref name="payload"/>, skipping the
     /// stack trace and everything else without decoding it.
@@ -411,8 +517,9 @@ public sealed class ExceptionInfo
     /// rather than throwing. The spans alias <paramref name="payload"/>, which is a
     /// <see cref="ReadOnlyMemory{T}"/> only because <see cref="MessagePackReader"/> has no span
     /// constructor — a caller holding a span pins it and wraps it, without a copy — and they are the
-    /// bytes as stored: a client's ill-formed UTF-8 comes back as it is, and the index builder
-    /// re-encodes it as the tree's string would be (U+FFFD) before it files a term.</para>
+    /// bytes as stored: a client's ill-formed UTF-8 comes back as it is. The index builder files
+    /// it as it is too: the fold a term is hashed from reads each invalid sequence as U+FFFD,
+    /// which is how the tree's string reads it and how a question about it is spelled.</para>
     /// </summary>
     public static bool TryReadIndexFields(ReadOnlyMemory<byte> payload,
         out ReadOnlySpan<byte> type, out ReadOnlySpan<byte> message, out ReadOnlySpan<byte> innerType)
@@ -552,17 +659,16 @@ public sealed class ExceptionInfo
     /// the payload still throws, and the caller that hits it sees the same exception it always
     /// did. <c>ExceptionInfoReadTests</c> pins each of these shapes.</para>
     ///
-    /// <para>THIS TRUTH TABLE IS ON DISK. The segment index files a row under its exception
-    /// marker on this method's answer alone, and a group whose builder left its word
-    /// (<see cref="ClefFields.ExceptionExistsComplete"/>) lets that list stand in for a scan:
-    /// a search for exceptions reads the rows it names and drops a group it is missing from.
-    /// Every such group therefore holds the answers this method gave on the day it was built.
-    /// Making it accept FEWER payloads later is safe — the old lists then name too many rows,
-    /// and the scan re-checks each one it is handed. Making it accept MORE is not: a payload it
-    /// starts to accept is a row the old lists leave out, and <c>has(@x)</c> would silently stop
-    /// short of it in every group already written. A change in that direction needs a new word
-    /// — another bucket name for the builder to vouch under — so that groups vouched under this
-    /// table go back to answering "no information" and are scanned.</para>
+    /// <para>THIS TRUTH TABLE IS ON DISK. The segment index marks a page as holding an exception
+    /// on this method's answer alone, and the mark stands in for a scan: a search for exceptions
+    /// reads the pages that carry it and no others. Every index section therefore holds the
+    /// answers this method gave on the day it was built. Making it accept FEWER payloads later
+    /// is safe — the old marks then keep too many pages, and the scan re-checks every row it
+    /// reads. Making it accept MORE is not: a payload it starts to accept is a row an unmarked
+    /// page may hold, and <c>has(@x)</c> would silently stop short of it in every section
+    /// already written. A change in that direction needs a new version of the section
+    /// (<c>PageIndexFormat.Version</c>), so that the sections written under this table are no
+    /// longer asked and their groups are read whole.</para>
     /// </summary>
     public static bool IsPresent(ReadOnlySpan<byte> bytes)
     {
@@ -646,6 +752,26 @@ public sealed class ExceptionInfo
         if (hasMsg && !msgAt.TryReadNil() && ReadStringContains(ref msgAt, term)) return true;
 
         return typeIsDefault && Contains(DefaultType, term);
+    }
+
+    /// <summary>
+    /// <see cref="RootTextContains"/> for a reader that must not fault: a page of a segment
+    /// turning down the rows free text cannot match, none of which it builds. False where
+    /// <see cref="RootTextContains"/> throws — the bytes do not read — and its caller then
+    /// leaves the row to the event, which throws as it did before.
+    /// </summary>
+    public static bool TryRootTextContains(ReadOnlyMemory<byte> bytes, string term, out bool contains)
+    {
+        try
+        {
+            contains = RootTextContains(bytes, term);
+            return true;
+        }
+        catch (Exception ex) when (FileBounds.DescribesContent(ex))
+        {
+            contains = false;
+            return false;
+        }
     }
 
     /// <summary>The Type a payload takes when it does not carry one — see <see cref="ReadAtDepth"/>.</summary>

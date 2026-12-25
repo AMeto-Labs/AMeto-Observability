@@ -8,8 +8,8 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 - **Three signals, one server** — structured logs, distributed traces and metrics share the same storage and query primitives
 - **OTLP ingestion** — native `POST /v1/{logs,traces,metrics}` over HTTP (JSON or protobuf) and OTLP/gRPC on an optional port, no collector required
 - **Seq-compatible Filter Expressions** — use the same query syntax you know
-- **Off-heap storage** — ring buffer + hot-tier arena in `NativeMemory`, LZ4-compressed cold segments
-- **Inverted index + Bloom filters** — fast segment-skip without decompressing blocks
+- **Off-heap storage** — ring buffer + hot-tier arena in `NativeMemory`, compressed cold segments (columnar zstd pages for logs)
+- **Page index** — small per-page filters skip the pages a search cannot match, without decompressing them
 - **Alert rules** — threshold-based signals with webhook / SMTP / chat dispatch; a log rule takes a Logs page filter (or a `select … group by` straight from the Logs page's Alert button), watches a count or a property's sum / average / min / max, can raise a separate alert per group, and is checked against the last hours of history before it is saved; a trace rule takes a TraceQL filter from the Traces page and watches a span count, error rate, percentile, max or mean duration, per service, route or any span attribute — in a window of more than 10 000 spans, those of its newest 10 000, as the alert says; a metric rule filters by labels and can alert per label value ([docs/API.md](docs/API.md#alerts))
 - **Symmetric replication** — each node replicates its own flushed segments to all peers, no leader election
 - **AI access (MCP)** — a Model Context Protocol endpoint with read-only log tools for AI assistants; confidential values are replaced by tokens before an answer leaves the server, and every call is recorded; set up under Settings → AI / MCP ([docs/MCP.md](docs/MCP.md))
@@ -21,14 +21,14 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 
 | Layer | Technology |
 |-------|-----------|
-| Runtime | .NET 10, C# 14 |
+| Runtime | .NET 11, C# 15 |
 | HTTP server | Kestrel (HTTP/1.1 + HTTP/2) |
 | Configuration | YAML (`config.yml`) via `NetEscapades.Configuration.Yaml` |
 | Auth | JWT Bearer (8 h lifetime) + API-key cache for ingest hot path + OAuth |
 | Auth storage | SQLite (`Microsoft.Data.Sqlite`) |
 | Ingest protocols | Seq-compatible CLEF (MessagePack) + OTLP (Google.Protobuf) |
 | Wire format | MessagePack (`application/x-msgpack`) |
-| Compression | LZ4 (K4os.Compression.LZ4) |
+| Compression | Zstandard, built into .NET (logs); LZ4 (K4os.Compression.LZ4) for traces and metrics |
 | Frontend | Angular 21, standalone components, Vitest |
 | Serilog sink | `Serilog.Sinks.Ameto` (net8.0 / net9.0 / net10.0, on NuGet) |
 
@@ -36,7 +36,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 
 ### 1. Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 - [Node.js 22+ / npm 10+](https://nodejs.org/) — only required for UI development
 
 ### 2. Run the server
@@ -174,8 +174,8 @@ See [docs/OBSERVABILITY_PLAN.md](docs/OBSERVABILITY_PLAN.md) for the logs/traces
 Ameto.slnx
 ├── src/
 │   ├── Ameto.Core/          — shared models, interfaces, serialization
-│   ├── Ameto.Storage/       — hot-tier NativeMemory arena, WAL, cold LZ4 segments
-│   ├── Ameto.Indexing/      — inverted index, trigram index, Bloom filter
+│   ├── Ameto.Storage/       — hot-tier NativeMemory arena, WAL, cold compressed segments
+│   ├── Ameto.Indexing/      — the page index of a log segment: per-page filters, built at flush and merge
 │   ├── Ameto.Ingestion/     — MPMC ring buffer, HTTP ingest endpoint
 │   ├── Ameto.Query/         — Seq Filter parser, evaluator, query executor
 │   ├── Ameto.Tracing/       — span storage and trace model
@@ -190,7 +190,7 @@ Ameto.slnx
 └── tests/
     ├── Ameto.Core.Tests/
     ├── Ameto.Storage.Tests/
-    ├── Ameto.Indexing.Tests/ — posting-list codec, segment format, zero-alloc gates
+    ├── Ameto.Indexing.Tests/ — the page index and what it files, case folding, bloom sizing
     ├── Ameto.Query.Tests/
     ├── Ameto.Integration.Tests/
     └── Ameto.Perf/           — BenchmarkDotNet benchmarks + allocation/parity probes

@@ -121,17 +121,18 @@ public static class AggregationParser
     /// <returns>Whether there was one.</returns>
     internal static bool TakeSourceOffFilter(List<Token> tokens, string source)
     {
-        if (tokens.Count >= 3 && IsWord(tokens[0], "from") && IsWord(tokens[2], "where")
-            && tokens[1].Kind == TokenKind.Ident && QuerySources.TryResolve(tokens[1].Raw, out var from))
+        if (IsWord(tokens[0], "from") && EndOfSources(tokens, 1) is > 1 and var where && IsWord(tokens[where], "where"))
         {
-            QuerySources.RefuseUnreadable(from, tokens[1]);
-            int head = FindClauseHead(tokens, 3);
+            int at = 1;
+            if (QuerySources.Read(tokens, ref at) != QuerySource.Events)
+                throw new FormatException($"'{Written(tokens, 1, where, source)}' at pos {tokens[1].Pos}: a filter here is asked of the events alone. {AskForSpans}");
+            int head = FindClauseHead(tokens, where + 1);
             if (tokens[head].Kind != TokenKind.Eof)
                 throw new FormatException(
                     $"'{tokens[head].Raw}' at pos {tokens[head].Pos} is a clause of a query, and this is a filter: " +
                     "it ends with its condition.");
-            if (head == 3) throw new FormatException("'where' needs a filter expression after it.");
-            tokens.RemoveRange(0, 3);
+            if (head == where + 1) throw new FormatException("'where' needs a filter expression after it.");
+            tokens.RemoveRange(0, where + 1);
             return true;
         }
 
@@ -139,6 +140,24 @@ public static class AggregationParser
             throw new FormatException(TableOfFields);
         return false;
     }
+
+    /// <summary>
+    /// Index of the token after the names of sources, with commas between them, that start at <paramref name="i"/>. A comma
+    /// with no source after it is not between two of them: <c>from events, where …</c> is words.
+    /// </summary>
+    private static int EndOfSources(List<Token> tokens, int i)
+    {
+        while (IsSource(i))
+            if (tokens[++i].Kind == TokenKind.Comma && IsSource(i + 1)) i++;
+            else break;
+        return i;
+
+        // The end of the text is a token too, so there is one after a comma.
+        bool IsSource(int at) => tokens[at].Kind == TokenKind.Ident && QuerySources.TryResolve(tokens[at].Raw, out _);
+    }
+
+    private static string Written(List<Token> tokens, int from, int to, string source) =>
+        source[tokens[from].Pos..tokens[to].Pos].TrimEnd();
 
     /// <summary>
     /// Whether SQL's test for a missing value is at <paramref name="i"/>, after what it tests: <c>is null</c>, or
@@ -176,12 +195,18 @@ public static class AggregationParser
         return read ?? tokens;
     }
 
+    /// <summary>Where the refusals below send the reader. A caller with another door to the same answers puts its own in this place.</summary>
+    internal const string AskConsole = "The Query page answers it (GET /api/query).";
+
+    /// <summary>The same for a question about spans, which has other answers too.</summary>
+    internal const string AskForSpans = "The Query page reads spans (GET /api/query), and the Traces page searches them.";
+
     private const string ConsoleAggregation =
-        "This aggregation takes more than numbers from plain properties (first, last, list, a condition or a document " +
-        "inside an aggregate, 'order by'). Ask GET /api/query for it.";
+        "This aggregation takes more than numbers from plain properties (first, last, list, a percentile, a condition or a " +
+        "document inside an aggregate, a subquery, 'order by'). " + AskConsole;
 
     private const string TableOfFields =
-        "This query answers with a table of fields, not with events. Ask GET /api/query for it.";
+        "This query answers with a table of fields, not with events. " + AskConsole;
 
     /// <summary>
     /// Parses text the caller has already decided should be an aggregation — the aggregation
@@ -244,6 +269,12 @@ public static class AggregationParser
         private readonly List<Token> _t = tokens;
         private int _pos;
 
+        /// <summary>What the query reads. Of spans alone, the fields a span has not are refused where they are read.</summary>
+        private QuerySource _source = QuerySource.Events;
+
+        /// <summary>What its subqueries read.</summary>
+        private QuerySource _subqueriesRead;
+
         private Token     Peek(int ahead = 0) => _pos + ahead < _t.Count ? _t[_pos + ahead] : new Token(TokenKind.Eof, "", source.Length);
         private TokenKind Kind(int ahead = 0) => Peek(ahead).Kind;
         private bool      AtWord(string w, int ahead = 0) => IsWord(Peek(ahead), w);
@@ -272,6 +303,7 @@ public static class AggregationParser
         public QueryStatement ParseStatement(bool aggregatesOnly = false)
         {
             List<Item> items = [];
+            int list = _pos + 1;
             if (AtWord("select"))
             {
                 _pos++;
@@ -290,6 +322,19 @@ public static class AggregationParser
                     : $"Expected count, sum, min, max or avg at pos {_t[1].Pos}, not '{_t[1].Raw}'.");
 
             bool hasFrom = ReadFrom();
+            if (_source != QuerySource.Events)
+            {
+                if (aggregatesOnly)
+                    throw new FormatException($"An aggregation here is of the events alone. {AskForSpans}");
+                if (items.Count > 0)
+                {
+                    // The list stands before the word that says what it is read of: read once more, now that it is known.
+                    int after = _pos;
+                    _pos  = list;
+                    items = ReadSelectList();
+                    _pos  = after;
+                }
+            }
             string? filterText = ReadWhere(subqueries: !aggregatesOnly);
 
             if (aggregates == 0)
@@ -303,8 +348,8 @@ public static class AggregationParser
                 ExpectEnd(hasFrom ? "'where', 'order by' or 'limit'" : "'from', 'where', 'order by' or 'limit'");
                 return QueryStatement.Of(new SelectQuery
                 {
-                    Columns = fields, FilterText = filterText, OrderBy = order, Limit = rows,
-                });
+                    Columns = fields, FilterText = filterText, Source = _source, OrderBy = order, Limit = rows,
+                }, _subqueriesRead);
             }
 
             var keys    = ReadGroupBy(items);
@@ -320,7 +365,7 @@ public static class AggregationParser
             // greatest are of numbers alone, so a table, which has the least text as well, takes the
             // other road for them: 'order by' must not change what a column says.
             var plain = values.ConvertAll(static v => v.AsAggregate());
-            if (orderBy.Count == 0 && !plain.Contains(null) && keys.TrueForAll(static k => k.Kind == SelectColumnKind.Property)
+            if (_source == QuerySource.Events && orderBy.Count == 0 && !plain.Contains(null) && keys.TrueForAll(static k => k.Kind == SelectColumnKind.Property)
                 && (aggregatesOnly || !values.Exists(static v => v.Kind is GroupValueKind.Min or GroupValueKind.Max)))
                 return QueryStatement.Of(new AggregationQuery
                 {
@@ -328,13 +373,13 @@ public static class AggregationParser
                     Keys       = keys.ConvertAll(static k => new GroupKeySpec(k.Property, k.Alias)),
                     FilterText = filterText,
                     Limit      = limit,
-                }, columns);
+                }, columns, _subqueriesRead);
 
             if (aggregatesOnly) throw new FormatException(ConsoleAggregation);
             return QueryStatement.Of(new GroupQuery
             {
-                Keys = keys, Values = values, Columns = columns, FilterText = filterText, OrderBy = orderBy, Limit = limit,
-            });
+                Keys = keys, Values = values, Columns = columns, FilterText = filterText, Source = _source, OrderBy = orderBy, Limit = limit,
+            }, _subqueriesRead);
         }
 
         /// <summary>
@@ -366,13 +411,7 @@ public static class AggregationParser
         {
             if (!AtWord("from")) return false;
             _pos++;
-            var tok = Peek();
-            if (tok.Kind == TokenKind.Eof)
-                throw new FormatException("'from' needs a source after it: events.");
-            if (tok.Kind != TokenKind.Ident || !QuerySources.TryResolve(tok.Raw, out var source))
-                throw new FormatException($"Unknown source '{tok.Raw}' at pos {tok.Pos}: a query reads from events.");
-            QuerySources.RefuseUnreadable(source, tok);
-            _pos++;
+            _source = QuerySources.Read(_t, ref _pos);
             return true;
         }
 
@@ -405,9 +444,25 @@ public static class AggregationParser
             // Report a bad filter here, not mid-scan. A subquery is answered by whoever runs the
             // query, so only a statement run through StatementExecutor may have one.
             string placed = InPlace(text, start);
-            if (subqueries) CompiledFilter.OfTree(placed, FilterParser.ParseWithSubqueries(placed));
-            else            CompiledFilter.Compile(placed);
+            if (subqueries)
+            {
+                var condition = FilterParser.ParseWithSubqueries(placed, _source);
+                CompiledFilter.OfTree(placed, condition);
+                _subqueriesRead = FilterScan.SourcesOf(condition);
+            }
+            else
+            {
+                // The filter's own refusal says who cannot answer a subquery; here it is known who can.
+                try { CompiledFilter.Compile(placed); }
+                catch (FormatException) when (HasSubquery(placed)) { throw new FormatException(ConsoleAggregation); }
+            }
             return text;
+        }
+
+        private static bool HasSubquery(string text)
+        {
+            try { return FilterScan.HasSubquery(text); }
+            catch (FormatException) { return false; }
         }
 
         private static bool IsFilter(string text)
@@ -532,7 +587,7 @@ public static class AggregationParser
             {
                 case TokenKind.FromJson:
                 {
-                    var (property, path) = FilterParser.ReadJsonSourceAt(_t, ref _pos);
+                    var (property, path) = FilterParser.ReadJsonSourceAt(_t, ref _pos, _source);
                     return new SelectColumn
                     {
                         Kind = SelectColumnKind.Json, Property = property, JsonPath = path, Alias = SliceSource(start, _pos),
@@ -540,7 +595,7 @@ public static class AggregationParser
                 }
                 case TokenKind.FromXml:
                 {
-                    var (property, xpath) = FilterParser.ReadXmlSourceAt(_t, ref _pos);
+                    var (property, xpath) = FilterParser.ReadXmlSourceAt(_t, ref _pos, _source);
                     return new SelectColumn
                     {
                         Kind = SelectColumnKind.Xml, Property = property, XPath = xpath, Alias = SliceSource(start, _pos),
@@ -548,7 +603,7 @@ public static class AggregationParser
                 }
                 case TokenKind.Ident or TokenKind.LBracket:
                 {
-                    string path = FilterParser.ReadPathAt(_t, ref _pos);
+                    string path = FilterParser.ReadPathAt(_t, ref _pos, _source);
                     return new SelectColumn
                     {
                         Kind = SelectColumnKind.Property, Property = path, Alias = PropertyPath.ToDisplay(path),
@@ -589,7 +644,7 @@ public static class AggregationParser
             if (nameTok.Kind != TokenKind.Ident || !TryKind(nameTok.Raw, out var kind))
                 throw new FormatException(
                     $"Expected count, sum, min, max or avg at pos {nameTok.Pos}, not '{nameTok.Raw}' " +
-                    "(first, last and list take a value from the events of a group).");
+                    "(p50, p90, p95 and p99 are percentiles; first, last and list take a value from the events of a group).");
             _pos++;
 
             if (Kind() != TokenKind.LParen)
@@ -605,7 +660,7 @@ public static class AggregationParser
                 else
                 {
                     int before = _pos;
-                    string property = FilterParser.ReadPathAt(_t, ref _pos);
+                    string property = FilterParser.ReadPathAt(_t, ref _pos, _source);
                     if (_pos == before)
                         throw new FormatException($"Expected a property inside {nameTok.Raw}() at pos {Peek().Pos}.");
                     field = new SelectColumn
@@ -630,7 +685,7 @@ public static class AggregationParser
                 _pos = ClosingParenthesis(condition);
                 string text = SliceCondition(condition, _pos);
                 if (text.Length == 0) throw new FormatException($"'where' inside {nameTok.Raw}() needs a filter expression after it.");
-                where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(InPlace(text, condition)));
+                where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(InPlace(text, condition), _source));
             }
 
             if (Kind() != TokenKind.RParen)
@@ -690,6 +745,10 @@ public static class AggregationParser
                 case "min":   kind = GroupValueKind.Min;   return true;
                 case "max":   kind = GroupValueKind.Max;   return true;
                 case "avg":   kind = GroupValueKind.Avg;   return true;
+                case "p50":   kind = GroupValueKind.P50;   return true;
+                case "p90":   kind = GroupValueKind.P90;   return true;
+                case "p95":   kind = GroupValueKind.P95;   return true;
+                case "p99":   kind = GroupValueKind.P99;   return true;
                 case "first": kind = GroupValueKind.First; return true;
                 case "last":  kind = GroupValueKind.Last;  return true;
                 case "list":  kind = GroupValueKind.List;  return true;
