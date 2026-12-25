@@ -78,8 +78,12 @@ public sealed class AggregationQuery
     /// </summary>
     public bool TiesByKey { get; init; } = true;
 
-    /// <summary>See <see cref="GroupQuery.Apart"/>: the same question, asked of a key of this table. Unset, a null check is all it costs.</summary>
-    internal Func<GroupKeySpec, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+    /// <summary>
+    /// See <see cref="GroupQuery.Apart"/>: the same question, asked of a key of this table and the service of the row
+    /// (null for a row without one). Of the service alone, for a row counted off a page's columns is no event. The answer
+    /// has to be the same whenever the same is asked: it is asked once and remembered. Unset, a null check is all it costs.
+    /// </summary>
+    internal Func<GroupKeySpec, string, string?, string?>? Apart { get; init; }
 
     /// <summary>True when there is no <c>group by</c> — a single row over the whole window.</summary>
     public bool IsScalar => Keys.Count == 0;

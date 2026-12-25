@@ -208,16 +208,15 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     }
 
     /// <summary>
-    /// Keys a caller tells apart by the event they are of (<see cref="AggregationQuery.Apart"/>)
-    /// are told apart by every event: no row is counted off columns, where there is no event to
-    /// ask of, and a group names the service of the event it was made for. The same keys with
-    /// nothing asked are counted off columns as before.
+    /// Keys a caller tells apart by the service of their row (<see cref="AggregationQuery.Apart"/>)
+    /// are counted off columns like any others, for the service is one of them; and a group names
+    /// the service of a row it was made for.
     /// </summary>
     [Fact]
-    public async Task KeysToldApartByTheEventAreCountedFromEvents()
+    public async Task KeysToldApartByTheServiceAreCountedOffColumns()
     {
         var plain = AggregationParser.Parse("select count(*) group by @l");
-        AggregationQuery Asking(Func<GroupKeySpec, string, LogEvent, string?>? apart) =>
+        AggregationQuery Asking(Func<GroupKeySpec, string, string?, string?>? apart) =>
             new() { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = apart };
 
         long made = SegmentReader.RowsMaterialised, offColumns = SegmentReader.RowsTakenOffColumns;
@@ -226,12 +225,11 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         Assert.Equal(Cold, SegmentReader.RowsTakenOffColumns - offColumns);
         Assert.All(untold.Rows, static r => Assert.Null(r.Service));
 
-        // Told apart by the service, which is the event's to say.
-        var telling = Asking(static (_, _, ev) => ev.ServiceName);
+        var telling = Asking(static (_, _, service) => service);
         made = SegmentReader.RowsMaterialised; offColumns = SegmentReader.RowsTakenOffColumns;
         var told = await _columns.ExecuteAsync(telling, null, null);
-        Assert.Equal(Cold, SegmentReader.RowsMaterialised - made);
-        Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+        Assert.Equal(0, SegmentReader.RowsMaterialised - made);
+        Assert.Equal(Cold, SegmentReader.RowsTakenOffColumns - offColumns);
 
         // A level of two services is two groups, each with its service: the table of both keys.
         var both = await _columns.ExecuteAsync(AggregationParser.Parse("select count(*) group by @l, @service"), null, null);
@@ -243,6 +241,62 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         var fromEvents = await _events.ExecuteAsync(telling, null, null);
         AssertSame(fromEvents, told);
         Assert.Equal(fromEvents.Rows.Select(static r => r.Service), told.Rows.Select(static r => r.Service));
+    }
+
+    /// <summary>
+    /// The table of keys told apart is the one events give, for every query above: some keys are
+    /// told apart by the service, some by whether there is one, some by nothing. Rows that are
+    /// alike in what they are ordered by may come in another order, and a group may name another
+    /// of the services nothing tells apart: so the tables are compared as sets, with what the
+    /// named service answers in place of its name.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllQueries))]
+    public async Task TheTableOfKeysToldApartIsTheOneEventsGive(string text)
+    {
+        static string? Tell(GroupKeySpec key, string part, string? service) => (part.Length % 3) switch
+        {
+            0 => service,
+            1 => service is null ? "none" : null,
+            _ => null,
+        };
+
+        var plain   = AggregationParser.Parse(text);
+        var asked   = new List<(string, string, string?)>();
+        var telling = new AggregationQuery
+        {
+            Aggregates = plain.Aggregates, Keys = plain.Keys, FilterText = plain.FilterText, Limit = AggregationParser.MaxGroups,
+            Apart = (key, part, service) => { asked.Add((key.Property, part, service)); return Tell(key, part, service); },
+        };
+
+        var fromEvents = await _events.ExecuteAsync(telling, null, null);
+        int of = asked.Count;
+        asked.Clear();
+        var fromColumns = await _columns.ExecuteAsync(telling, null, null);
+
+        Assert.Equal(fromEvents.Scanned, fromColumns.Scanned);
+        Assert.Equal(fromEvents.GroupsFound, fromColumns.GroupsFound);
+        Assert.Equal(fromEvents.PartialReason, fromColumns.PartialReason);
+        Assert.Equal(Table(fromEvents), Table(fromColumns));
+        Assert.Equal(of, asked.Count);
+        if (plain.Keys.Count == 1) Assert.Equal(asked.Count, asked.Distinct().Count());
+
+        IEnumerable<string> Table(AggregationResult result) => result.Rows
+            .Select(r => string.Join(" | ", r.Key.Select((part, k) => part is null ? "(none)" : $"'{part}' {Tell(plain.Keys[k], part, r.Service)}"))
+                         + ": " + string.Join(", ", r.Values.Select(static v => v?.ToString("R", CultureInfo.InvariantCulture) ?? "-")))
+            .Order(StringComparer.Ordinal);
+    }
+
+    /// <summary>The budget is one for keys told apart too, whichever way a row is counted.</summary>
+    [Fact]
+    public async Task ABudgetIsKeptForKeysToldApart()
+    {
+        var plain   = AggregationParser.Parse("select count(*) group by Path");
+        var starved = await new AggregationExecutor(_rows.Query, scanBudget: 450).ExecuteAsync(
+            new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = static (_, _, service) => service }, null, null);
+        Assert.Equal(450, starved.Scanned);
+        Assert.Contains("more than 450 events matched", starved.PartialReason);
+        Assert.Equal(450d, starved.Rows.Sum(static r => r.Values[0]!.Value));
     }
 
     /// <summary>
