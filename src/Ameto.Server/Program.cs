@@ -211,6 +211,9 @@ if (enableTracing)
     builder.Services.AddAmetoTracing(serverOptions.DataDirectory, backfillMode,
                                      serverOptions.Traces.SegmentFormatV4,
                                      serverOptions.Traces.IndexEnabled);
+    // The spans of a query the AI endpoint runs; /api/query makes its own (QueryEndpointMapper.SpansOf).
+    builder.Services.AddSingleton<Ameto.Query.ISpanSource>(
+        static sp => new Ameto.Server.TraceSpanSource(sp.GetRequiredService<Ameto.Tracing.ITraceProvider>()));
 }
 
 // Metrics

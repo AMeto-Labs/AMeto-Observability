@@ -14,6 +14,7 @@ public sealed class SpanBoundsTests
     private static string Text(SpanBounds b) => string.Join(" ", new[]
     {
         b.Service is null ? null : "service:" + b.Service,
+        b.Services is null ? null : "services:" + string.Join("|", b.Services),
         b.Status is null ? null : "status:" + b.Status,
         b.RootOnly ? "root" : null,
         b.Trace is { } t ? $"trace:{t.Hi:x}-{t.Lo:x}" : null,
@@ -28,6 +29,7 @@ public sealed class SpanBoundsTests
     [InlineData("@duration >= 5 and @duration < 7.5",                             "least most")]
     [InlineData("@duration = 5",                                                  "least most")]
     [InlineData("@parent = null",                                                 "root")]
+    [InlineData("@service in ['shop', 'pay'] and @status = 'Error'",              "services:shop|pay status:Error")]
     [InlineData("@parent is null",                                                "root")]
     [InlineData("not has(@parent)",                                               "root")]
     [InlineData("@tr = '000000000000000a000000000000000b' and @name = 'a'",       "trace:a-b")]
@@ -43,6 +45,11 @@ public sealed class SpanBoundsTests
     [InlineData("@tr != '000000000000000a000000000000000b'",                      "")]
     [InlineData("@sp = '000000000000000b'",                                       "")]
     [InlineData("@service like 'sh%'",                                            "")]
+    [InlineData("@service in ['shop', null]",                                     "")]     // a span without a service is one of these
+    [InlineData("@service in ['shop', 5]",                                        "")]
+    [InlineData("not (@service in ['shop', 'pay'])",                              "")]
+    [InlineData("@service in ['shop', 'pay'] or @status = 'Error'",               "")]
+    [InlineData("service in ['shop', 'pay']",                                     "")]
     [InlineData("@service = http.host",                                           "")]     // of two fields nothing is known beforehand
     [InlineData("@duration > http.server.duration",                               "")]
     [InlineData("@parent = http.parent",                                          "")]

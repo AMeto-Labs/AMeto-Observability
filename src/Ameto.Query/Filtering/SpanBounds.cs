@@ -12,6 +12,9 @@ public sealed class SpanBounds
 {
     public string? Service { get; private set; }
 
+    /// <summary>One of these: a list the filter has the service in, as the scope of an AI profile is.</summary>
+    public IReadOnlyList<string>? Services { get; private set; }
+
     /// <summary>As the filter spells it; it may be no status at all, and then there is no such span.</summary>
     public string? Status { get; private set; }
 
@@ -44,6 +47,11 @@ public sealed class SpanBounds
                     break;
                 case CompareNode { RightProperty: null } compare:
                     bounds.Take(compare);
+                    break;
+                case InNode { AnyElement: false, Values: { Length: > 0 } values } list
+                    when BuiltinFields.TryResolve(list.Property, out var field) && field == BuiltinField.ServiceName
+                         && Array.TrueForAll(values, static value => value is string):
+                    bounds.Services = Array.ConvertAll(values, static value => (string)value!);
                     break;
                 case NotNode { Operand: HasNode { Property: SpanFields.Parent } }:
                     bounds.RootOnly = true;

@@ -37,6 +37,7 @@ public sealed class TraceSpanSourceTests : IDisposable
     {
         var e = new TraceStorageEngine(Path.Combine(_dir, name), NullLogger<TraceStorageEngine>.Instance);
         _engines.Add(e);
+        e.LoadColdSegments();   // until it has, a trace read by its id is said to be a part
         return e;
     }
 
@@ -111,6 +112,12 @@ public sealed class TraceSpanSourceTests : IDisposable
         "@service = 'shop'",
         "@service = 'SHOP' and @status = 'error'",
         "@service = 'nobody'",
+        "@service in ['SHOP', 'pay']",
+        "@service in ['stock', 'nobody', 'shop'] and @status = 'Ok'",
+        "@service in ['nobody']",
+        "@service in ['', 'pay']",
+        "not (@service in ['shop', 'pay'])",
+        "@service in ['shop', 'pay'] and @service in ['pay', 'stock']",
         "@status = 'Ok'",
         "@status = 'Broken'",
         "@duration = 500",
@@ -275,6 +282,36 @@ public sealed class TraceSpanSourceTests : IDisposable
         // The newest ten are all here, whatever is the matter with what is older.
         (spans, partial) = await ScanAsync(e, null, count: 10, page: 10);
         Assert.Equal((10, null), (spans.Count, partial));
+    }
+
+    /// <summary>A trace asked for by its id says so when a file did not give its spans, and also when no span was found.</summary>
+    [Fact]
+    public async Task A_trace_that_is_not_read_whole_is_said_to_be_so()
+    {
+        const string trace = "@tr = '00000000000000a00000000000000001'";
+        var e = Engine("trace");
+        for (int i = 0; i < 3; i++) e.WriteSpan(Item(i));
+        Flush(e);
+        for (int i = 3; i < 5; i++) e.WriteSpan(Item(i));
+
+        var (spans, partial) = await ScanAsync(e, trace);
+        Assert.Equal((5, null), (spans.Count, partial));
+
+        foreach (var (fault, said) in new (Exception, string)[]
+        {
+            (new UnauthorizedAccessException("held"), "could not be opened just now"),
+            (new InvalidDataException("damaged"),     "cannot be read"),
+        })
+        {
+            e._traceSegmentOpeningForTest = _ => throw fault;
+            (spans, partial) = await ScanAsync(e, trace);
+            Assert.Equal(2, spans.Count);
+            Assert.Contains(said, partial);
+
+            (spans, partial) = await ScanAsync(e, trace + " and @duration > 1000000");
+            Assert.Empty(spans);
+            Assert.Contains(said, partial);
+        }
     }
 
     /// <summary>The newest ten are all here, whatever is the matter with what is older than they are.</summary>

@@ -192,7 +192,14 @@ public sealed partial class MaskingPolicy
         Remove    = 5,
     }
 
-    internal sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision);
+    internal sealed record Rule(string Id, string Pattern, bool LeafToo, string[] Services, Decision Decision)
+    {
+        /// <summary>In the policy of a table (<see cref="ForTable"/>), a rule of the traces: it knows a path as <see cref="AttributePath"/> spells it.</summary>
+        public bool OfSpans { get; init; }
+
+        /// <summary>A path as a query spells it, the way this rule knows it.</summary>
+        public string PathOf(string path) => OfSpans ? AttributePath(path) : path;
+    }
 
     /// <summary>Nesting past this is hidden whole rather than walked.</summary>
     private const int MaxDepth = 24;
@@ -412,9 +419,13 @@ public sealed partial class MaskingPolicy
     /// shows of it elsewhere.
     /// </param>
     /// <param name="Unread">The path can be read more ways than are tried: everything above is then the answer on the safe side.</param>
+    /// <param name="RuledSomewhere">
+    /// Somewhere a rule hides it, also where Strict mode, which hides more of it, does so elsewhere: a true or a false, which
+    /// the mode lets pass, is hidden then.
+    /// </param>
     private readonly record struct Verdict(
         Decision Hides, string? RuleId, bool KeptEverywhere, bool HiddenWholeEverywhere, bool ShownSomewhere,
-        bool LooseSomewhere = false, bool Unread = false);
+        bool LooseSomewhere = false, bool Unread = false, bool RuledSomewhere = false);
 
     /// <summary>
     /// Asks <see cref="Decide"/> about every reading of <paramref name="path"/> in every kind of
@@ -426,7 +437,11 @@ public sealed partial class MaskingPolicy
     /// aggregate take every value is a keep that holds throughout, and what lets a token be
     /// compared is a hash or a remove that holds throughout.</para>
     /// </summary>
-    private Verdict Judge(string path, IReadOnlyList<string>? services = null)
+    private Verdict Judge(string path, IReadOnlyList<string>? services = null) =>
+        _parts.Length == 0 ? JudgeAlone(path, services) : JudgeTable(path, services);
+
+    /// <summary><see cref="Judge"/> by the rules of one signal.</summary>
+    private Verdict JudgeAlone(string path, IReadOnlyList<string>? services)
     {
         if (Readings(path) is not { } readings)
             return new Verdict(Decision.Hash, null, KeptEverywhere: false, HiddenWholeEverywhere: false, ShownSomewhere: true,
@@ -437,7 +452,7 @@ public sealed partial class MaskingPolicy
         bool strict = Mode == McpMaskingMode.Strict;
         Decision worst = Decision.None;
         string? ruleId = null;
-        bool allKept = true, allHiddenWhole = true, shown = false, loose = false;
+        bool allKept = true, allHiddenWhole = true, shown = false, loose = false, ruled = false;
         foreach (string reading in readings)
         {
             foreach (string? service in kinds)
@@ -450,13 +465,14 @@ public sealed partial class MaskingPolicy
                 if (d == Decision.None && strict && !IsNamePath(reading)) { d = Decision.Hash; rule = null; }
 
                 if (d > Decision.Keep && (d > worst || (d == worst && ruleId is null && rule is not null))) { worst = d; ruleId = rule; }
+                if (d > Decision.Keep && rule is not null) ruled = true;
                 if (d != Decision.Keep) allKept = false;
                 if (d is Decision.Keep or Decision.KeepLast4) shown = true;
                 if (d is not (Decision.Hash or Decision.Remove)) allHiddenWhole = false;
                 if (d is Decision.None or Decision.Open) loose = true;
             }
         }
-        return new Verdict(worst, ruleId, allKept, allHiddenWhole, shown, loose);
+        return new Verdict(worst, ruleId, allKept, allHiddenWhole, shown, loose, RuledSomewhere: ruled);
     }
 
     /// <summary>More segments that read as positions than this, and a path is not read out every way (see <see cref="Readings"/>).</summary>
