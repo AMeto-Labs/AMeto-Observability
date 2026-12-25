@@ -989,7 +989,8 @@ public sealed class ServerOptions
     /// only these sources may spoof scheme/host/for — far safer than trusting every
     /// client. Empty keeps the legacy "trust any proxy" behaviour (a startup warning is
     /// logged). An entry that is neither is ignored with a startup warning, and a list
-    /// with no other entry trusts nobody.
+    /// with no other entry trusts nobody. The server reads the setting itself, through
+    /// <c>TrustedProxies</c>: one value given instead of a list does not reach this array.
     /// </summary>
     public string[]         KnownProxies { get; init; } = [];
 

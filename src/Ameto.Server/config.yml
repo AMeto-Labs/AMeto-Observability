@@ -142,7 +142,8 @@ Ameto:
   # TrustForwardedHeaders: true
   # List your proxy IP(s), or their network ("172.18.0.0/16"), so ONLY they may set
   # forwarded headers (recommended; empty = trust any source, with a startup warning).
-  # An entry that is neither, such as a host name, is ignored with a startup warning:
+  # An entry that is neither, such as a host name, is ignored with a startup warning.
+  # In an environment variable: Ameto__KnownProxies=172.18.0.2,10.0.0.0/8
   # KnownProxies: ["127.0.0.1"]
 
   # ── Sign-in providers ────────────────────────────────────────────────────────

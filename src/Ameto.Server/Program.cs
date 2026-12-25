@@ -342,7 +342,7 @@ if (serverOptions.OtlpGrpcPort > 0)
 //
 // A list none of whose entries can be used trusts NOBODY: the middleware is left out, because
 // handed two empty lists it would trust every source. The entries are named at startup.
-var trustedProxies = TrustedProxies.Parse(serverOptions.KnownProxies);
+var trustedProxies = TrustedProxies.Read(AmetoSection.GetSection(nameof(ServerOptions.KnownProxies)));
 if (serverOptions.TrustForwardedHeaders && (trustedProxies.HasUsableEntry || trustedProxies.TrustsAnySource))
 {
     var fwd = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
