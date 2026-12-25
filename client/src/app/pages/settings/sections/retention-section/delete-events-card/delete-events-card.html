@@ -1,0 +1,186 @@
+<section class="card" aria-labelledby="de-title">
+  <header class="card__header">
+    <h2 id="de-title" class="card__title"><lucide-icon name="trash-2" [size]="12" />Delete events</h2>
+  </header>
+  <span class="sublabel">
+    Removes the events that match a filter in a time range. Administrators only. Deleted events cannot be restored.
+  </span>
+
+  <!-- ── What to delete ─────────────────────────────────────────────────────── -->
+  <div class="fld">
+    <label class="filter-frame" [class.bad]="errorField() === 'filter'">
+      <app-filter-field
+        [value]="filter()"
+        (valueChange)="setFilter($event)"
+        label="Filter"
+        placeholder="@service = 'gateway' and RequestPath like '/healthz%'"
+        [invalid]="errorField() === 'filter'"
+        (submitted)="runPreview()" />
+    </label>
+    @if (logsFilter(); as recent) {
+      <button type="button" class="link" [title]="recent" (click)="useLogsFilter()">Use the filter from Logs</button>
+    }
+  </div>
+
+  <div class="range">
+    <label class="when">
+      <span>From</span>
+      <input
+        type="datetime-local"
+        [value]="from()"
+        [disabled]="allStored()"
+        [attr.aria-invalid]="errorField() === 'range' || null"
+        (input)="setFrom($any($event.target).value)" />
+    </label>
+    <span class="dash" aria-hidden="true">—</span>
+    <label class="when">
+      <span>To</span>
+      <input
+        type="datetime-local"
+        [value]="to()"
+        [disabled]="allStored()"
+        [attr.aria-invalid]="errorField() === 'range' || null"
+        (input)="setTo($any($event.target).value)" />
+    </label>
+    <div class="chips" role="group" aria-label="Quick ranges">
+      @for (c of chips; track c.key) {
+        <button type="button" class="chip" [class.on]="chip() === c.key" [attr.aria-pressed]="chip() === c.key" (click)="pick(c.key)">
+          {{ c.label }}
+        </button>
+      }
+    </div>
+  </div>
+
+  <div class="actions">
+    <button type="button" class="btn preview-btn" [disabled]="!ready() || previewing()" (click)="runPreview()">
+      <lucide-icon [name]="previewing() ? 'loader-circle' : 'search'" [size]="13" />
+      {{ previewing() ? 'Counting…' : 'Preview' }}
+    </button>
+    @if (error(); as err) {
+      <span class="error" role="alert">{{ err }}</span>
+    }
+  </div>
+
+  <!-- ── What it matches ────────────────────────────────────────────────────── -->
+  @if (preview(); as p) {
+    <div class="result">
+      <div class="result__head" role="status">
+        <span class="headline">{{ headline() }}</span>
+        @if (details(); as d) {
+          <span class="details">{{ d }}</span>
+        }
+      </div>
+
+      @if (p.events > 0) {
+        <div class="bars" role="img" aria-label="Matching events over time">
+          @for (h of bars(); track $index) {
+            <i [style.height.%]="h"></i>
+          }
+        </div>
+
+        <div class="samples">
+          <span class="caption">Sample</span>
+          @for (s of samples(); track s.id) {
+            <div class="sample">
+              <span class="s-time">{{ s.time }}</span>
+              <span class="s-level" [class]="'lvl-' + s.levelKey">{{ s.level }}</span>
+              <span class="s-service" [title]="s.service">{{ s.service }}</span>
+              <span class="s-msg" [innerHTML]="s.html"></span>
+            </div>
+          }
+        </div>
+
+        @if (logsLink(); as q) {
+          <a class="link open" [routerLink]="['/events']" [queryParams]="q" target="_blank" rel="noopener">
+            Open in Logs<lucide-icon name="external-link" [size]="11" />
+          </a>
+        }
+      }
+    </div>
+
+    @if (p.events > 0) {
+      <div class="danger-row">
+        <button type="button" class="btn danger delete-btn" (click)="openConfirm()">
+          <lucide-icon name="trash-2" [size]="13" />
+          {{ deleteLabel() }}
+        </button>
+      </div>
+    }
+  }
+
+  <!-- ── What has been deleted ──────────────────────────────────────────────── -->
+  <div class="history">
+    <h3 class="caption">History</h3>
+    @if (historyFailed()) {
+      <span class="sublabel err" role="alert">The history could not be loaded.</span>
+    } @else if (history(); as rows) {
+      <div class="scroller">
+        <div class="grid" role="table" aria-label="Deletions by a filter">
+          <div class="head line" role="row">
+            <span role="columnheader">When</span>
+            <span role="columnheader">Who</span>
+            <span role="columnheader">Filter</span>
+            <span role="columnheader">Range</span>
+            <span class="num" role="columnheader">Events</span>
+            <span role="columnheader">State</span>
+          </div>
+          @for (r of rows; track r.id) {
+            <div class="row line" role="row" [class.running]="r.state === 'running'">
+              <span role="cell">{{ r.when }}</span>
+              <span class="who" role="cell" [title]="r.who">{{ r.who }}</span>
+              <span class="filter" role="cell" [title]="r.filter">{{ r.filter }}</span>
+              <span role="cell" [title]="r.rangeTitle">{{ r.range }}</span>
+              <span class="num" role="cell">{{ r.events }}</span>
+              <span class="state" role="cell" [class]="'state--' + r.state" [attr.title]="r.stateTitle">
+                {{ r.stateText }}
+                @if (r.state === 'running') {
+                  <span
+                    class="progress"
+                    role="progressbar"
+                    aria-label="Files done with"
+                    aria-valuemin="0"
+                    [attr.aria-valuemax]="r.filesTotal"
+                    [attr.aria-valuenow]="r.filesSettled">
+                    <i [style.width.%]="r.progress"></i>
+                  </span>
+                }
+              </span>
+            </div>
+          } @empty {
+            <div class="none" role="row"><span role="cell">No events have been deleted by a filter.</span></div>
+          }
+        </div>
+      </div>
+    } @else {
+      <span class="sublabel">Loading…</span>
+    }
+  </div>
+</section>
+
+<!-- ── The count has to be typed ──────────────────────────────────────────────── -->
+<app-modal [open]="confirming()" [title]="confirmTitle()" [dismissable]="!deleting()" (close)="closeConfirm()">
+  <p class="confirm-text">{{ confirmText() }}</p>
+  <form class="confirm-form" (submit)="$event.preventDefault(); confirm()">
+    <label class="confirm-fld">
+      <span>Type {{ confirmCount() }} to confirm</span>
+      <input
+        class="confirm-input"
+        inputmode="numeric"
+        autocomplete="off"
+        cdkFocusInitial
+        [value]="typed()"
+        [disabled]="deleting()"
+        (input)="typed.set($any($event.target).value)" />
+    </label>
+    @if (confirmError(); as err) {
+      <span class="error" role="alert">{{ err }}</span>
+    }
+    <div class="confirm-actions">
+      <button type="button" class="btn" [disabled]="deleting()" (click)="closeConfirm()">Cancel</button>
+      <button type="submit" class="btn danger filled" [disabled]="!typedRight() || deleting()">
+        <lucide-icon [name]="deleting() ? 'loader-circle' : 'trash-2'" [size]="13" />
+        Delete
+      </button>
+    </div>
+  </form>
+</app-modal>

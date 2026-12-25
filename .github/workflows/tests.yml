@@ -36,19 +36,54 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  backend:
+  # THE SUITE ON WINDOWS, ONE JOB PER PART.
+  #
+  # Until 2026-12-25 this was one job that ran `dotnet test` at the root: seven projects on one
+  # runner, one after another for the long ones — 29–34 minutes when it was written, 41–57 with the
+  # log engine's tests. That day a slow runner was cut at the job's 60-minute limit with six projects
+  # green and Integration on its eleventh minute, and the re-run had all seven to do again.
+  #
+  # A RE-RUN REPEATS ONLY WHAT DID NOT PASS. "Re-run failed jobs" (`gh run rerun --failed`) keeps
+  # the jobs that are green and runs the others, together with the `backend` job below that sums
+  # them up. What a part's tests showed on this commit stands; a flake or a slow runner costs its
+  # part again, not the suite.
+  #
+  # THE PARTS RUN SIDE BY SIDE, each on a runner of its own. The run takes as long as its longest
+  # part and not the sum of them (on the slow day: Storage 22 minutes, Perf 15, Query 10), and no
+  # part's timing probes share their cores with another project's tests.
+  #
+  # A part is one test project, but for the three that take seconds: they share a job, so that
+  # their build is not paid three times. A NEW TEST PROJECT MUST BE PUT IN A PART — the `backend`
+  # job fails while Ameto.slnx holds a project under tests/ that no part names.
+  backend-tests:
+    name: backend (${{ matrix.part }})
     runs-on: windows-latest
-    # The job took 29–34 minutes in December 2026 (Storage alone about 18 on the runner) and 38–40 on
-    # a slow day; the default is six hours. A test that hangs should cost a coffee, not a runner-day.
-    # 60, not 40: a hang late in a ~40 minute run needs its 15-minute blame timeout (below) to fire and
-    # report before the job limit cancels everything silently — on 2026-12-09 a limit of 40 cancelled
-    # main's run before Integration had finished.
-    timeout-minutes: 60
+    # The default is six hours. A test that hangs should cost a coffee, not a runner-day.
+    # 45: the longest part has taken 22 minutes, and a hang late in it needs its 15-minute blame
+    # timeout (below) to fire and report before the job limit cancels everything silently — on
+    # 2026-12-09 a limit of 40 on the whole suite cancelled main's run before Integration had finished.
+    timeout-minutes: 45
+    strategy:
+      # Every part gives its verdict. With fail-fast one red part would cancel the others, and a
+      # re-run would have them to do again.
+      fail-fast: false
+      matrix:
+        include:
+          - part: core-indexing-sink
+            projects: tests/Ameto.Core.Tests tests/Ameto.Indexing.Tests tests/Serilog.Sinks.Ameto.Tests
+          - part: query
+            projects: tests/Ameto.Query.Tests
+          - part: storage
+            projects: tests/Ameto.Storage.Tests
+          - part: integration
+            projects: tests/Ameto.Integration.Tests
+          - part: perf
+            projects: tests/Ameto.Perf
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # DEBUG, deliberately, and it is the default for a reason worth stating: `dotnet test` builds
       # Debug, so that is the configuration every contributor runs and the one their green result
@@ -57,16 +92,15 @@ jobs:
       # allocation the probe exists to see, and the probe then reports a healthy number over
       # defective code.
       #
-      # SEVEN test projects are in Ameto.slnx, and `dotnet test` at the root runs all of them:
-      # Core, Query, Indexing, Storage, Integration, Serilog.Sinks.Ameto — and Ameto.Perf, which is an OutputType=Exe
-      # BenchmarkDotNet host that also carries ~53 [Fact]s and takes 2m40s-3m45s of the ~11 minute
-      # job. Its probes measure allocation and CPU on a shared two-core runner, so its timings vary
-      # by ~40% between runs of identical code; it is in the gate deliberately for now, and if it
-      # starts flaking it should be split out rather than retried.
+      # SEVEN test projects are in Ameto.slnx, and the parts name all of them (the `backend` job
+      # checks that): Core, Query, Indexing, Storage, Integration, Serilog.Sinks.Ameto — and
+      # Ameto.Perf, which is an OutputType=Exe BenchmarkDotNet host that also carries a few hundred
+      # [Fact]s. Its probes measure allocation and CPU on a shared runner, so its timings vary by
+      # ~40% between runs of identical code; it is in the gate deliberately.
       #
-      # It runs once: the integration suite is run three times locally because of a known flake,
-      # and a flake that only ever shows up on a developer's third attempt is precisely what CI
-      # should be allowed to go red on.
+      # Each project runs once: the integration suite is run three times locally because of a known
+      # flake, and a flake that only ever shows up on a developer's third attempt is precisely what
+      # CI should be allowed to go red on.
       #
       # A HANG MUST NAME ITS TEST, NOT SPEND THE JOB. Run 35964432043 (PR #84) was cancelled at the
       # 30-minute limit with the integration suite simply silent: `-v minimal` prints nothing for a
@@ -87,9 +121,14 @@ jobs:
       - name: Test (Debug)
         id: tests
         shell: pwsh
+        env:
+          PROJECTS: ${{ matrix.projects }}
         run: |
-          dotnet test -c Debug --nologo -v minimal --blame-hang-timeout 15m --blame-hang-dump-type mini 2>&1 | Tee-Object -FilePath test-output.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $projects = @($env:PROJECTS -split ' ' | Where-Object { $_ })
+          foreach ($project in $projects) {
+            dotnet test $project -c Debug --nologo -v minimal --blame-hang-timeout 15m --blame-hang-dump-type mini 2>&1 | Tee-Object -FilePath test-output.txt -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           # A SKIPPED TEST READS AS A PASSING ONE. Nothing in a green report distinguishes "the
           # test ran and the assertion held" from "the test declined to run". This job is Debug,
@@ -109,7 +148,7 @@ jobs:
           # is false, so a change in the runner's summary format (a move to Microsoft.Testing
           # Platform, say) would retire this check in silence — the exact failure it exists to
           # prevent. Requiring one summary line per test project makes that a red build instead.
-          $expectedProjects = 7   # Core, Query, Indexing, Storage, Perf, Integration, Serilog.Sinks.Ameto — see Ameto.slnx
+          $expectedProjects = $projects.Count   # the projects of this part; the `backend` job holds the parts to Ameto.slnx
           $summaries = @(Select-String -Path test-output.txt -Pattern 'Skipped:\s+(\d+)' -AllMatches |
                          ForEach-Object { $_.Matches } |
                          ForEach-Object { [int]$_.Groups[1].Value })
@@ -197,13 +236,48 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: blame-${{ github.run_id }}-${{ github.run_attempt }}
+          name: blame-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             **/TestResults/**/*.dmp
             **/TestResults/**/Sequence_*.xml
             test-output.txt
           if-no-files-found: ignore
           retention-days: 7
+
+  # ONE VERDICT FOR THE PARTS, UNDER THE NAME THE WHOLE SUITE HAD.
+  #
+  # `backend` is the check a reader of a pull request looks for: green when every part is. It also
+  # holds the parts to the solution. A test project that is in Ameto.slnx and in no part would run
+  # nowhere and leave every job green, so that is a failure here, and so is a part naming a project
+  # the solution does not hold.
+  #
+  # IT RUNS WHATEVER THE PARTS DID (`always()`). A job whose `needs` did not succeed is skipped by
+  # default, and a skipped check reads as a passing one — the verdict would be missing exactly when
+  # a part failed or was cut by its limit.
+  backend:
+    needs: backend-tests
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every test project is in a part, and every part passed
+        shell: bash
+        env:
+          PARTS_RESULT: ${{ needs.backend-tests.result }}
+        run: |
+          set -euo pipefail
+          in_solution=$(grep -oE 'Path="tests/[^"/]+/' Ameto.slnx | sed -E 's/^Path="//; s/\/$//' | sort -u)
+          in_parts=$(sed -n '/^  backend-tests:/,/^    steps:/p' .github/workflows/tests.yml | grep -E '^ +projects:' | sed -E 's/^ +projects: *//' | tr ' ' '\n' | tr -d '\r' | sed '/^$/d' | sort -u)
+          echo "test projects of Ameto.slnx:"; echo "$in_solution" | sed 's/^/  /'
+          echo "test projects of the parts:";   echo "$in_parts" | sed 's/^/  /'
+          if [ -z "$in_solution" ]; then echo "::error::no test project was read from Ameto.slnx"; exit 1; fi
+          missing=$(comm -23 <(echo "$in_solution") <(echo "$in_parts"))
+          unknown=$(comm -13 <(echo "$in_solution") <(echo "$in_parts"))
+          if [ -n "$missing" ]; then echo "::error::in Ameto.slnx and in no part of backend-tests: $(echo $missing)"; exit 1; fi
+          if [ -n "$unknown" ]; then echo "::error::named by a part of backend-tests and not in Ameto.slnx: $(echo $unknown)"; exit 1; fi
+          if [ "$PARTS_RESULT" != "success" ]; then echo "::error::the parts of the suite ended as: $PARTS_RESULT"; exit 1; fi
+          echo "every test project is in a part, and every part passed"
 
   # THE LINUX INGEST ARENA, ON LINUX.
   #
@@ -241,7 +315,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Test the arena's huge-page opt-out (Debug)
         shell: bash

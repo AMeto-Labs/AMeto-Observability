@@ -504,20 +504,8 @@ public static class EndpointMapper
             if (fromUtc > toUtc)
                 return Results.BadRequest(new { error = "'from' is later than 'to'." });
 
-            double rangeSec = Math.Max(1, (toUtc - fromUtc).TotalSeconds);
-            int bucketSeconds = bucket is > 0 ? bucket.Value : AutoBucketSeconds(rangeSec);
-
-            // Keep the bucket axis manageable; widen the bucket if the requested
-            // size would produce more than 2 000 columns.
-            long minB = fromUtc.ToUnixTimeSeconds() / bucketSeconds;
-            long maxB = toUtc.ToUnixTimeSeconds()   / bucketSeconds;
-            if (maxB - minB + 1 > 2_000)
-            {
-                bucketSeconds = AutoBucketSeconds(rangeSec);
-                minB = fromUtc.ToUnixTimeSeconds() / bucketSeconds;
-                maxB = toUtc.ToUnixTimeSeconds()   / bucketSeconds;
-            }
-            int nBuckets = (int)(maxB - minB + 1);
+            CountsAxis(fromUtc, toUtc, bucket, out int bucketSeconds, out long minB, out int nBuckets);
+            long maxB = minB + nBuckets - 1;
 
             var svcFilter = string.IsNullOrEmpty(service) ? null : service;
 
@@ -530,6 +518,7 @@ public static class EndpointMapper
             var cacheKey = new CountsCacheKey(minB, maxB, bucketSeconds, svcFilter);
             if (cache.TryGet(cacheKey, out var cached))
                 return Results.Json(cached, EventCountsJsonContext.Default.EventCountsResponse);
+            int counting = cache.Generation;   // an answer counted across a clearing of the cache is not kept
 
             // AND AFTER THE READ, before anything is cached: a store that closed during it either
             // threw (its snapshot refuses once the teardown has collected its tiers) or answered
@@ -608,8 +597,182 @@ public static class EndpointMapper
                 Levels        = levelsOut,
             };
 
-            cache.Set(cacheKey, response);
+            cache.Set(cacheKey, response, counting);
             return Results.Json(response, EventCountsJsonContext.Default.EventCountsResponse);
+        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
+
+        // ── Counts under a filter: GET /api/events/counts/stream  (SSE) ───────
+        // The chart above the log list: the same buckets and levels as /api/events/counts, for
+        // the events a FILTER matches. Parameters: filter, from, to, bucket.
+        //
+        // Every frame is the whole answer so far; the last one before `done` is the answer.
+        //
+        // A filter the headers can answer — none, levels, one service — is the header count the
+        // endpoint above runs, in one frame, and takes a slot only where that one does.
+        //
+        // Any other filter is a search of the whole window, so it is guarded like one: a slot and
+        // the search budget — and, because the page starts one beside every search and it reads
+        // far more than the search does, counts hold at most half of the slots between them
+        // (QueryGuard.TryEnterCountNow). It is read in slices from the newest end, a frame after each, so the
+        // bars appear newest first, and a count the budget stops still says exactly how far back
+        // it got (`partial`, with `countedFrom` at the last whole slice) instead of losing what it
+        // had. A count stopped before its first slice has nothing to show and ends in
+        // `query-error`.
+        app.MapGet("/api/events/counts/stream", async (
+            HttpContext           ctx,
+            IQueryExecutor        executor,
+            StorageEngine         storage,
+            QueryGuard            guard,
+            ILoggerFactory        loggerFactory,
+            string?               filter = null,
+            string?               from   = null,
+            string?               to     = null,
+            int?                  bucket = null) =>
+        {
+            if (!TryParseInstant(to,   "to",   out var toParsed,   out string? toError))   return Results.BadRequest(new { error = toError });
+            if (!TryParseInstant(from, "from", out var fromParsed, out string? fromError)) return Results.BadRequest(new { error = fromError });
+            if (!TryCompileFilter(filter, out string? filterError))
+                return Results.BadRequest(new { error = filterError });
+
+            // The window's defaults are the counts endpoint's, not the list's: a chart has to have
+            // two ends. A caller that draws it beside a list sends the list's own bounds.
+            var now     = DateTimeOffset.UtcNow;
+            var toUtc   = toParsed   ?? now;
+            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            if (fromUtc > toUtc)
+                return Results.BadRequest(new { error = "'from' is later than 'to'." });
+
+            CountsAxis(fromUtc, toUtc, bucket, out int bucketSeconds, out long minB, out int nBuckets);
+            var buckets = new long[nBuckets];
+            for (int i = 0; i < nBuckets; i++)
+                buckets[i] = (minB + i) * bucketSeconds * 1000L;
+
+            var  compiled   = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+            bool headerOnly = compiled.TryGetHeaderOnlyShape(out var headerLevels, out string? headerService);
+
+            if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
+
+            QueryGuard.Lease? lease = null;
+            if (!headerOnly)
+            {
+                // The wait is this loop, in this frame: a try and a pause, the guard's own cadence,
+                // for as long as a search would queue. Nothing is held across a pause, so a request
+                // that goes away, or a pause that cannot be set up, leaves nothing behind.
+                long until = Environment.TickCount64 + (long)guard.QueueWait.TotalMilliseconds;
+                for (int pause = 1; ; pause = Math.Min(2 * pause, QueryGuard.QueuePollMaxMs))
+                {
+                    if (guard.TryEnterCountNow(out var held)) { lease = held; break; }
+                    long left = until - Environment.TickCount64;
+                    if (left <= 0) return Refused(ctx);
+                    try { await Task.Delay((int)Math.Min(pause, left), ctx.RequestAborted); }
+                    catch (OperationCanceledException) { return Results.Empty; }
+                }
+            }
+            else if (toUtc - fromUtc > WideCountsWindow)
+            {
+                QueryGuard.Claim? claim = null;
+                try { lease = await guard.TryEnterAsync(ctx.RequestAborted, out claim); }
+                catch (Exception e)
+                {
+                    claim?.Abandon();   // a wait whose caller's await threw owes the guard its slot (see /api/events)
+                    if (e is OperationCanceledException) return Results.Empty;
+                    throw;
+                }
+                if (lease is null) return Refused(ctx);
+            }
+
+            using (lease)
+            {
+                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;   // #95, after the queue (the count's)
+
+                ctx.Response.ContentType = "text/event-stream";
+                ctx.Response.Headers.CacheControl = "no-cache";
+                ctx.Response.Headers.Connection   = "keep-alive";
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+
+                using var deadline = guard.StartDeadline(ctx.RequestAborted);
+                using var sse      = new SseJsonWriter(ctx.Response.Body);
+                string outOfTime   = $"The count exceeded its {guard.Timeout.TotalSeconds:0}s budget — narrow the time range or the filter.";
+                try
+                {
+                    if (headerOnly)
+                    {
+                        var counts = await storage.AggregateLogVolumeAsync(
+                            fromUtc, toUtc, minB, bucketSeconds, nBuckets, headerService, deadline.Token);
+                        if (LogStoreGate.IsClosed(storage))
+                        {
+                            await SafeErrorAsync(sse, LogStoreGate.ClosedMessage, ctx);
+                            return Results.Empty;
+                        }
+                        // Under the budget, as every frame below is.
+                        await sse.WriteEventAsync(
+                            CountsFrame(counts, headerLevels, buckets, bucketSeconds),
+                            EventCountsJsonContext.Default.EventCountsFrame, deadline.Token);
+                        await SafeDoneAsync(sse, ctx);
+                        return Results.Empty;
+                    }
+
+                    var scan    = new Ameto.Query.LogVolumeScan(executor, filter, compiled, minB, bucketSeconds, nBuckets);
+                    int step    = Math.Max(1, (nBuckets + CountSlices - 1) / CountSlices);
+                    int counted = nBuckets;   // the oldest bucket that is whole; nBuckets while none is
+                    for (int hi = nBuckets - 1; hi >= 0; hi -= step)
+                    {
+                        int lo = Math.Max(0, hi - step + 1);
+
+                        // A slice is whole buckets, cut at the window's own ends: the axis starts at
+                        // or before `from` and ends at or after `to`. One tick short of the next
+                        // bucket, so no instant is in two slices.
+                        // The last bucket may end after the last date there is: the window's own end
+                        // stands in for an edge that is not a date. (A bucket never begins before the
+                        // first one: the axis starts at the bucket `from` is in.)
+                        long endSec   = (minB + hi + 1) * bucketSeconds;
+                        var sliceFrom = DateTimeOffset.FromUnixTimeSeconds((minB + lo) * bucketSeconds);
+                        var sliceTo   = endSec > MaxUnixSeconds ? toUtc : DateTimeOffset.FromUnixTimeSeconds(endSec).AddTicks(-1);
+                        if (sliceFrom < fromUtc) sliceFrom = fromUtc;
+                        if (sliceTo   > toUtc)   sliceTo   = toUtc;
+
+                        if (!await scan.CountAsync(sliceFrom, sliceTo, deadline.Token)) break;
+                        counted = lo;
+
+                        // Under the budget, as the rows of a search are sent: the time a reader takes
+                        // to accept a frame is the request's time too. A frame the budget cuts short
+                        // does not take the slices already counted with it: the ending below says
+                        // how far the count got.
+                        try
+                        {
+                            await sse.WriteEventAsync(
+                                CountsFrame(scan, buckets, bucketSeconds, buckets[lo], partial: null),
+                                EventCountsJsonContext.Default.EventCountsFrame, deadline.Token);
+                        }
+                        catch (OperationCanceledException) when (deadline.TimedOut) { break; }
+                    }
+
+                    if (counted == 0)
+                        await SafeDoneAsync(sse, ctx);
+                    else if (!deadline.TimedOut)
+                        { /* the client left between two slices */ }
+                    else if (counted == nBuckets)
+                        await SafeErrorAsync(sse, outOfTime, ctx);
+                    else
+                        await SafePartialCountAsync(sse, CountsFrame(scan, buckets, bucketSeconds, buckets[counted], outOfTime), ctx);
+                }
+                catch (OperationCanceledException) when (deadline.TimedOut)
+                {
+                    await SafeErrorAsync(sse, outOfTime, ctx);
+                }
+                catch (OperationCanceledException) { /* client disconnected */ }
+                catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage))
+                {
+                    await SafeErrorAsync(sse, LogStoreGate.ClosedMessage, ctx);   // the store closed under the count
+                }
+                catch (Exception ex)
+                {
+                    loggerFactory.CreateLogger(QueryLogCategory)
+                                 .LogError(ex, "Count failed after the stream had opened");
+                    await SafeErrorAsync(sse, "The count failed. See the server log for details.", ctx);
+                }
+            }
+            return Results.Empty;
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
 
         // ── Live tail: GET /api/events/live  (SSE) ────────────────────────────
@@ -904,7 +1067,7 @@ public static class EndpointMapper
                 return;
             }
 
-            // Build filter that hits the inverted index on @sp
+            // A filter a segment's page index answers for: an equality on @sp
             string spanFilter = $"@sp = '{spanId}'";
 
             var request = new QueryRequest
@@ -951,7 +1114,7 @@ public static class EndpointMapper
                 return;
             }
 
-            // Build filter that hits the inverted index on @tr
+            // A filter a segment's page index answers for: an equality on @tr
             string traceFilter = $"@tr = '{traceId}'";
 
             var request = new QueryRequest
@@ -1053,7 +1216,126 @@ public static class EndpointMapper
         int[] steps = { 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 21_600, 43_200, 86_400, 172_800, 604_800 };
         foreach (var s in steps)
             if (s >= raw) return s;
-        return (int)Math.Ceiling(raw / 604_800.0) * 604_800;
+        // Whole weeks, and no more of them than an int of seconds holds (about 68 years): a window
+        // of every date there is then has some 150 columns, not a width that wrapped round.
+        return (int)Math.Min(Math.Ceiling(raw / 604_800.0), int.MaxValue / 604_800) * 604_800;
+    }
+
+    /// <summary>
+    /// The bucket axis of a counts request: buckets of <paramref name="bucketSeconds"/> aligned to
+    /// the Unix epoch, the first holding <paramref name="fromUtc"/> and the last
+    /// <paramref name="toUtc"/>. The width is the caller's, or one that gives about 120 columns;
+    /// a width that would give more than 2 000 is widened to that one too.
+    /// </summary>
+    private static void CountsAxis(
+        DateTimeOffset fromUtc, DateTimeOffset toUtc, int? bucket,
+        out int bucketSeconds, out long minBucket, out int nBuckets)
+    {
+        double rangeSec = Math.Max(1, (toUtc - fromUtc).TotalSeconds);
+        bucketSeconds = bucket is > 0 ? bucket.Value : AutoBucketSeconds(rangeSec);
+
+        minBucket = fromUtc.ToUnixTimeSeconds() / bucketSeconds;
+        long maxBucket = toUtc.ToUnixTimeSeconds() / bucketSeconds;
+        if (maxBucket - minBucket + 1 > 2_000)
+        {
+            bucketSeconds = AutoBucketSeconds(rangeSec);
+            minBucket = fromUtc.ToUnixTimeSeconds() / bucketSeconds;
+            maxBucket = toUtc.ToUnixTimeSeconds()   / bucketSeconds;
+        }
+        nBuckets = (int)(maxBucket - minBucket + 1);
+    }
+
+    /// <summary>
+    /// How many windows a filtered count is read in, newest first
+    /// (<c>GET /api/events/counts/stream</c>). Each one is a frame the chart can draw and, when
+    /// the budget runs out, a true edge to say "counted back to here" at; each one is also a
+    /// snapshot, a pin and a prefilter of its own, so not more of them than a chart needs.
+    /// </summary>
+    private const int CountSlices = 12;
+
+    /// <summary>A frame of the filtered count: the levels that have an event so far, off the scan's own arrays.</summary>
+    private static EventCountsFrame CountsFrame(
+        Ameto.Query.LogVolumeScan scan, long[] buckets, int bucketSeconds, long countedFromMs, string? partial)
+    {
+        int n = 0;
+        for (int l = 0; l < Ameto.Query.LogVolumeScan.LevelCount; l++)
+            if (scan.LevelTotal((Ameto.Core.LogLevel)l) > 0) n++;
+
+        var levels = new CountSeriesDto[n];
+        for (int l = 0, i = 0; l < Ameto.Query.LogVolumeScan.LevelCount; l++)
+        {
+            var  level = (Ameto.Core.LogLevel)l;
+            long count = scan.LevelTotal(level);
+            if (count > 0)
+                levels[i++] = new CountSeriesDto { Level = Ameto.Core.LogLevelExtensions.ToSeqString(level), Count = count, Points = scan.Points(level) };
+        }
+        return new EventCountsFrame
+        {
+            BucketSeconds = bucketSeconds,
+            Buckets       = buckets,
+            CountedFrom   = countedFromMs,
+            Total         = scan.Total,
+            Levels        = levels,
+            Partial       = partial,
+        };
+    }
+
+    /// <summary>
+    /// A frame of the header count: the same levels the aggregator found, less the ones the
+    /// filter leaves out. It is the whole window, so it is the only frame.
+    /// </summary>
+    private static EventCountsFrame CountsFrame(
+        LogVolumeCounts counts, HashSet<Ameto.Core.LogLevel>? wanted, long[] buckets, int bucketSeconds)
+    {
+        var  levels = new List<CountSeriesDto>(counts.Levels.Count);
+        long total  = 0;
+        foreach (var series in counts.Levels)
+        {
+            if (wanted is not null
+                && !(Ameto.Core.LogLevelExtensions.TryParse(series.Name.AsSpan(), out var level) && wanted.Contains(level)))
+                continue;
+            levels.Add(new CountSeriesDto { Level = series.Name, Count = series.Count, Points = series.Points });
+            total += series.Count;
+        }
+        return new EventCountsFrame
+        {
+            BucketSeconds = bucketSeconds,
+            Buckets       = buckets,
+            CountedFrom   = buckets.Length > 0 ? buckets[0] : 0,
+            Total         = total,
+            Levels        = [.. levels],
+        };
+    }
+
+    /// <summary>The last second a <see cref="DateTimeOffset"/> can hold, as Unix seconds.</summary>
+    private const long MaxUnixSeconds = 253_402_300_799;
+
+    /// <summary>
+    /// The <c>done</c> that ends a count. Bounded by a deadline of its own, like
+    /// <see cref="SafeErrorAsync"/>: the budget may be spent by the time it is written.
+    /// </summary>
+    private static async Task SafeDoneAsync(SseJsonWriter sse, HttpContext ctx)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        try { await sse.WriteDoneAsync(cts.Token); }
+        catch { /* the client is gone, or will not read — nothing left to tell */ }
+    }
+
+    /// <summary>
+    /// The last frame of a count its budget stopped, and the <c>done</c> after it. Bounded by a
+    /// deadline of its own, like <see cref="SafeErrorAsync"/>: the request's budget is spent.
+    /// </summary>
+    private static async Task SafePartialCountAsync(SseJsonWriter sse, EventCountsFrame frame, HttpContext ctx)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await sse.WriteEventAsync(frame, EventCountsJsonContext.Default.EventCountsFrame, cts.Token);
+            await sse.WriteDoneAsync(cts.Token);
+        }
+        catch { /* the client is gone, or will not read — nothing left to tell */ }
     }
 
     // ── Request validation (runs BEFORE the response is committed) ─────────────
@@ -1125,7 +1407,7 @@ public static class EndpointMapper
     /// Whether the caller runs the filter through <see cref="FilterScan"/>. Without it a subquery is
     /// refused here, in the parser's words.
     /// </param>
-    private static bool TryCompileFilter(string? filter, out string? error, bool subqueries = false)
+    internal static bool TryCompileFilter(string? filter, out string? error, bool subqueries = false)
     {
         error = null;
         if (string.IsNullOrWhiteSpace(filter)) return true;

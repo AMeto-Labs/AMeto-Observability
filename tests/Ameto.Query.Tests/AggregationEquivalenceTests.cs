@@ -39,8 +39,8 @@ public sealed class AggregationEquivalenceTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         _agg   = new AggregationExecutor(_query);
 
         var buf = new ArrayBufferWriter<byte>(128);

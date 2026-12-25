@@ -27,6 +27,9 @@ internal sealed class QueryGuard
 
     private readonly SemaphoreSlim? _slots;
 
+    /// <summary>The share of <see cref="_slots"/> that counts under a filter may hold at once; see <see cref="TryEnterCountNow"/>.</summary>
+    private readonly SemaphoreSlim? _countSlots;
+
     public TimeSpan Timeout   { get; }
     public TimeSpan QueueWait { get; }
 
@@ -43,6 +46,10 @@ internal sealed class QueryGuard
             _   => q.MaxConcurrent,
         };
         _slots = limit > 0 ? new SemaphoreSlim(limit, limit) : null;
+
+        // Half of the slots, and at least one: with a single slot a count and a search take turns.
+        int counts  = Math.Max(1, limit / 2);
+        _countSlots = limit > 0 ? new SemaphoreSlim(counts, counts) : null;
     }
 
     /// <summary>
@@ -89,6 +96,36 @@ internal sealed class QueryGuard
         if (_slots.Wait(0)) return new(new Lease(_slots));
         claim = new Claim(_slots);   // before the wait begins: one that cannot be made throws here, with nothing pending
         return WaitForSlotAsync(claim, wait > TimeSpan.Zero ? wait : QueueWait, ct);
+    }
+
+    /// <summary>
+    /// One try, without waiting, at a slot for a COUNT under a filter (the chart above the log list):
+    /// true with the lease to dispose, false when the caller should pause and try again, or refuse.
+    ///
+    /// <para><b>Counts hold at most half of the slots.</b> The Logs page starts a count beside every
+    /// search, and a count reads the whole window where the search stops at its first page, so it
+    /// holds its slot for up to the whole <see cref="Timeout"/>. Without a bound of their own, a few
+    /// open tabs' counts were enough to hold every slot, and the searches they were started for got
+    /// the 503. A count therefore takes two things, one of the count slots and one of the search
+    /// slots, both here in one frame or neither: the half that counts cannot hold is always left to
+    /// the searches, the tails, the alert checks and the assistants.</para>
+    ///
+    /// <para><b>No waiting here</b>: a wait is the caller's own loop of this try and a pause, in its
+    /// own frame, so nothing detached from a request can take a slot for a caller that is gone —
+    /// what <see cref="Claim"/> has to mend for <see cref="TryEnterAsync(CancellationToken, out Claim?)"/>.
+    /// Allocates nothing.</para>
+    /// </summary>
+    public bool TryEnterCountNow(out Lease lease)
+    {
+        _onEnteringForTest?.Invoke();
+        if (_slots is null) { lease = new Lease(null); return true; }
+        if (_countSlots!.Wait(0))
+        {
+            if (_slots.Wait(0)) { lease = new Lease(_slots, _countSlots); return true; }
+            _countSlots.Release();   // no search slot: the count slot is not held while waiting for one
+        }
+        lease = default;
+        return false;
     }
 
     private async ValueTask<Lease?> WaitForSlotAsync(Claim claim, TimeSpan wait, CancellationToken ct)
@@ -146,8 +183,9 @@ internal sealed class QueryGuard
         => new(requestAborted, Timeout);
 
     /// <summary>
-    /// Test seam: called by every <see cref="TryEnterAsync"/> before it waits for a slot — the
-    /// instant a request is past everything it checked before queueing. Null in production.
+    /// Test seam: called by every <see cref="TryEnterAsync"/> before it waits for a slot, and by
+    /// every <see cref="TryEnterCountNow"/> — the instant a request is past everything it checked
+    /// before queueing. Null in production.
     /// </summary>
     internal Action? _onEnteringForTest;
 
@@ -158,9 +196,14 @@ internal sealed class QueryGuard
     /// </summary>
     internal Action? _beforeQueuePollForTest;
 
-    internal readonly struct Lease(SemaphoreSlim? slots) : IDisposable
+    /// <summary>A search slot, and for a count under a filter its count slot with it; disposed once.</summary>
+    internal readonly struct Lease(SemaphoreSlim? slots, SemaphoreSlim? countSlots = null) : IDisposable
     {
-        public void Dispose() => slots?.Release();
+        public void Dispose()
+        {
+            slots?.Release();
+            countSlots?.Release();
+        }
     }
 }
 

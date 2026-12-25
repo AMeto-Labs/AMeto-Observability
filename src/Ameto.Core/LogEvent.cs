@@ -99,6 +99,7 @@ public class LogEvent
     // Written by the initialisers and by Refill alone.
     private EventId        _id;
     private DateTimeOffset _timestamp;
+    private LogLevel       _level;
     private string         _messageTemplate = string.Empty;
     private ulong          _traceIdHi;
     private ulong          _traceIdLo;
@@ -107,7 +108,7 @@ public class LogEvent
 
     public required EventId Id                           { get => _id;              init => _id              = value; }
     public required DateTimeOffset Timestamp             { get => _timestamp;       init => _timestamp       = value; }
-    public required LogLevel Level                       { get; init; }
+    public required LogLevel Level                       { get => _level;           init => _level           = value; }
     public required string MessageTemplate               { get => _messageTemplate; init => _messageTemplate = value; }
 
     /// <summary>
@@ -127,6 +128,20 @@ public class LogEvent
         _serviceName     = serviceName;
         _rawProperties   = rawProperties;
         _properties      = null;   // the last row's, if anything decoded them
+    }
+
+    /// <summary>
+    /// As above, for a row whose level and exception change from one row to the next as well: a stored event that is read
+    /// to be asked one question, and is not handed on.
+    /// </summary>
+    protected void Refill(
+        EventId id, DateTimeOffset timestamp, LogLevel level, string messageTemplate, ulong traceIdHi, ulong traceIdLo, ulong spanId,
+        string? serviceName, ReadOnlyMemory<byte> rawProperties, ReadOnlyMemory<byte> rawException)
+    {
+        Refill(id, timestamp, messageTemplate, traceIdHi, traceIdLo, spanId, serviceName, rawProperties);
+        _level        = level;
+        _rawException = rawException;
+        _exception    = null;   // the last row's, if anything read it
     }
 
     private ExceptionInfo? _exception;
@@ -353,57 +368,38 @@ public static class ClefFields
     public const string EventId         = "@i";
     /// <summary>
     /// The service/application name, a header field like <c>@tr</c> and <c>@sp</c>: the key
-    /// every event JSON carries it under, the key CLEF ingest reads it from, the inverted-index
-    /// bucket it is filed in, and the canonical filter spelling.
+    /// every event JSON carries it under, the key CLEF ingest reads it from, the index bucket
+    /// it is filed in, and the canonical filter spelling.
     /// </summary>
     public const string ServiceName     = "@service";
 
     /// <summary>
     /// The service's spelling before <see cref="ServiceName"/>, and still OpenTelemetry's: the
     /// OTLP resource attribute the service is READ from, a key CLEF ingest still accepts (the
-    /// Serilog sink writes it), a filter alias, and the inverted-index bucket segments built
-    /// before <c>@service</c> filed the service in. Those segments are never rewritten, so the
-    /// index readers fall back to this bucket when a group has no <see cref="ServiceName"/>
-    /// one. Metric labels and span attributes keep this name — it is the semantic convention
+    /// Serilog sink writes it), and a filter alias. Metric labels and span attributes keep this
+    /// name — it is the semantic convention
     /// there, and only the log event's header field was renamed.
     /// </summary>
     public const string LegacyServiceName = "service.name";
 
     // ── Segment-index bucket names for the structured exception ───────────────
     // An exception is not one indexable value: the builder writes the type, the inner
-    // type and an existence marker into separate inverted buckets. These constants are
-    // the ONLY spelling of those bucket names — SegmentIndexBuilder writes them and
+    // type and an existence marker into separate buckets. These constants are
+    // the ONLY spelling of those bucket names — the index builder writes them and
     // BuiltinFields maps filter-side aliases (@x, Exception, @x.type, …) onto them, so
     // the writer and the query hint cannot drift apart. Note the literal dots: unlike a
     // user property path (joined with <see cref="PropertyPathSeparator"/>) these are
     // single opaque key names, not paths.
 
-    /// <summary>Inverted bucket holding <c>ExceptionInfo.Type</c>.</summary>
+    /// <summary>Bucket holding <c>ExceptionInfo.Type</c>.</summary>
     public const string ExceptionType      = "@x.type";
-    /// <summary>Inverted bucket holding <c>ExceptionInfo.Inner.Type</c>.</summary>
+    /// <summary>Bucket holding <c>ExceptionInfo.Inner.Type</c>.</summary>
     public const string ExceptionInnerType = "@x.inner.type";
-    /// <summary>Inverted bucket marking "this event carries an exception".</summary>
-    public const string ExceptionExists    = "@x.exists";
-
     /// <summary>
-    /// An inverted bucket with NO value in it: the builder's word that
-    /// <see cref="ExceptionExists"/> is COMPLETE in the index group that holds it — every row
-    /// whose exception column <c>ExceptionInfo.IsPresent</c> accepts is filed there, which is
-    /// every row <see cref="LogEvent.HasException"/> is true for. Only in such a group may the
-    /// marker answer <c>has(@x)</c>: its posting list is the answer, and its absence is proof
-    /// that no row carries an exception.
-    ///
-    /// <para>A builder before this one filed the marker only for an exception it could READ,
-    /// and its groups hold no such bucket, so they are scanned as they always were. An empty
-    /// bucket is also something only a builder can write: a property enters the index with its
-    /// first value, so neither an older group nor a user property that happens to have this
-    /// name can pass for one — a property of this name with a value in it vouches for nothing.</para>
-    ///
-    /// <para>The word is given for <c>ExceptionInfo.IsPresent</c> AS IT STOOD when the group was
-    /// built, and every group that carries it holds that method's answers. So the name is also
-    /// a version: should <c>IsPresent</c> ever come to accept a payload it rejects today, the
-    /// builder has to vouch under a NEW name, or the groups already written would be trusted
-    /// about rows their lists leave out. See the note on that method.</para>
+    /// Bucket marking "this event carries an exception": every row whose exception column
+    /// <c>ExceptionInfo.IsPresent</c> accepts is filed there, which is every row
+    /// <see cref="LogEvent.HasException"/> is true for. Every index group knows the bucket,
+    /// filed in or not, so a page without the mark holds no such row.
     /// </summary>
-    public const string ExceptionExistsComplete = "@x.exists.complete";
+    public const string ExceptionExists    = "@x.exists";
 }

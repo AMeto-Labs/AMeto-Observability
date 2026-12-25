@@ -7,7 +7,9 @@ namespace Ameto.Storage;
 
 /// <summary>
 /// Background service that periodically enforces the retention policy.
-/// Runs every hour; deletes cold-tier segments whose max timestamp is past their TTL.
+/// Runs every hour: deletes cold-tier segments whose events are all past their term, prunes the
+/// metric and trace files, and then writes again the log files that hold events past a service's
+/// own term beside events that stay (<see cref="StorageEngine.EnforceServiceTermsAsync(CancellationToken)"/>).
 /// </summary>
 public sealed class RetentionBackgroundService : BackgroundService
 {
@@ -15,7 +17,8 @@ public sealed class RetentionBackgroundService : BackgroundService
     private readonly RetentionStore                       _retentionStore;
     private readonly IEnumerable<IRetentionTarget>        _targets;
     private readonly ILogger<RetentionBackgroundService>  _logger;
-    private static readonly TimeSpan                      _interval = TimeSpan.FromHours(1);
+    private readonly TimeSpan                             _firstRunAfter = TimeSpan.FromMinutes(1);
+    private readonly TimeSpan                             _interval      = TimeSpan.FromHours(1);
 
     public RetentionBackgroundService(
         StorageEngine storage,
@@ -29,34 +32,80 @@ public sealed class RetentionBackgroundService : BackgroundService
         _logger         = logger;
     }
 
+    /// <summary>For tests: the same service on a clock of their own.</summary>
+    internal RetentionBackgroundService(
+        StorageEngine storage,
+        RetentionStore retentionStore,
+        IEnumerable<IRetentionTarget> targets,
+        ILogger<RetentionBackgroundService> logger,
+        TimeSpan firstRunAfter,
+        TimeSpan interval)
+        : this(storage, retentionStore, targets, logger)
+    {
+        _firstRunAfter = firstRunAfter;
+        _interval      = interval;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Initial run shortly after startup
-        await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
+        await Task.Delay(_firstRunAfter, stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            // Each step by itself: one that fails, every hour, does not take the steps after it
+            // with it. A stop ends them all.
             try
             {
-                var result = await _storage.EnforceRetentionAsync(stoppingToken);
-                if (result.DeletedSegments > 0)
-                    _logger.LogInformation(
-                        "Retention run: deleted {Count} segments, freed {Bytes:N0} bytes",
-                        result.DeletedSegments, result.FreedBytes);
+                try
+                {
+                    var result = await _storage.EnforceRetentionAsync(stoppingToken);
+                    if (result.DeletedSegments > 0)
+                        _logger.LogInformation(
+                            "Retention run: deleted {Count} segments, freed {Bytes:N0} bytes",
+                            result.DeletedSegments, result.FreedBytes);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex, "Retention enforcement failed");
+                }
 
                 var dto = _retentionStore.Get();
                 foreach (var target in _targets)
                 {
-                    var days = target.RetentionKey switch
+                    try
                     {
-                        "metrics" => dto.MetricsDays,
-                        "traces"  => dto.TracesDays,
-                        _         => 30,
-                    };
-                    var pruned = await target.PruneAsync(RetentionMath.TtlOf(days), stoppingToken);
-                    if (pruned > 0)
+                        var days = target.RetentionKey switch
+                        {
+                            "metrics" => dto.MetricsDays,
+                            "traces"  => dto.TracesDays,
+                            _         => 30,
+                        };
+                        var pruned = await target.PruneAsync(RetentionMath.TtlOf(days), stoppingToken);
+                        if (pruned > 0)
+                            _logger.LogInformation(
+                                "Retention run: pruned {Count} {Key} file(s)", pruned, target.RetentionKey);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogError(ex, "Retention enforcement of {Key} failed", target.RetentionKey);
+                    }
+                }
+
+                // The rows of services with a term of their own, last: a file written again may
+                // wait minutes for a merge to end, and nothing above should wait with it.
+                try
+                {
+                    var rows = await _storage.EnforceServiceTermsAsync(stoppingToken);
+                    if (rows.RewrittenFiles > 0 || rows.PutOff > 0)
                         _logger.LogInformation(
-                            "Retention run: pruned {Count} {Key} file(s)", pruned, target.RetentionKey);
+                            "Retention run: {Events} event(s) past their service's term removed from {Files} file(s), {Bytes:N0} bytes " +
+                            "freed; {PutOff} file(s) left for the next run",
+                            rows.RemovedEvents, rows.RewrittenFiles, rows.FreedBytes, rows.PutOff);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex, "Retention enforcement of the terms of services failed");
                 }
             }
             catch (OperationCanceledException) { break; }
@@ -66,6 +115,90 @@ public sealed class RetentionBackgroundService : BackgroundService
             }
 
             await Task.Delay(_interval, stoppingToken);
+        }
+    }
+}
+
+/// <summary>
+/// Keeps the storage limit (<see cref="StorageLimitStore"/>): once the boot catalog scan has
+/// finished and a minute has passed, a pass an hour, and between passes a look a minute at what
+/// costs nothing to ask — the catalog's sizes and the disk's free space — which starts a pass
+/// as soon as the limit is passed. A limit that is off costs one read of a field a minute.
+///
+/// <para>It waits for the catalog as the engine's maintenance loop does: until the boot scan ends
+/// the catalog is a partial view, and the oldest file of a partial view is not the oldest file.</para>
+/// </summary>
+public sealed class StorageLimitBackgroundService : BackgroundService
+{
+    private readonly StorageEngine                           _storage;
+    private readonly StorageLimitStore                       _store;
+    private readonly ILogger<StorageLimitBackgroundService>  _logger;
+
+    /// <summary>Between looks, and before the first pass.</summary>
+    internal TimeSpan Look = TimeSpan.FromMinutes(1);
+
+    /// <summary>Between passes that nothing asked for.</summary>
+    internal TimeSpan Interval = TimeSpan.FromHours(1);
+
+    /// <summary>How many passes have run to their end (tests).</summary>
+    internal int Passes => Volatile.Read(ref _passes);
+    private int _passes;
+
+    public StorageLimitBackgroundService(
+        StorageEngine storage, StorageLimitStore store, ILogger<StorageLimitBackgroundService> logger)
+    {
+        _storage = storage;
+        _store   = store;
+        _logger  = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await _storage.CatalogLoaded.WaitAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        catch (Exception)
+        {
+            // A faulted scan has ended, and the engine says why; one its teardown stopped keeps the
+            // merge gate shut, and a pass that cannot take the gate removes nothing.
+        }
+
+        // What the disk had not given back when the server stopped is still owed, or was given back since.
+        var kept = _store.GetState();
+        _storage.RestoreStorageLimitUnfreed(kept.UnfreedBytes, kept.UnfreedBase);
+
+        long lastPass = 0;   // Environment.TickCount64 of the last pass that ran; 0 before the first
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await Task.Delay(Look, stoppingToken); }
+            catch (OperationCanceledException) { break; }
+
+            try
+            {
+                var limit = _store.Get();
+                if (!limit.Enabled)
+                {
+                    _storage.ForgetStorageLimitUnfreed();
+                    continue;
+                }
+
+                // A limit that could not be kept is asked of again at every look, passed or not:
+                // the page says so until a pass finds that it holds.
+                long now = Environment.TickCount64;
+                bool due = lastPass == 0 || now - lastPass >= (long)Interval.TotalMilliseconds;
+                if (!due && _store.GetState().Unkept is null && !_storage.StorageLimitIsPassed(limit)) continue;
+
+                // Put off (a merge held the files): nothing was found out, and the next look asks again.
+                // By the limit as it is once the pass holds the files, not as it was when it began to wait.
+                if (await _storage.EnforceStorageLimitAsync(_store.Get, stoppingToken) is not { } run) continue;
+                lastPass = now == 0 ? 1 : now;
+                _store.Apply(run);
+                Interlocked.Increment(ref _passes);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "The storage limit pass failed");
+            }
         }
     }
 }
@@ -167,6 +300,9 @@ public static class StorageServiceExtensions
     public static IServiceCollection AddAmetoStorage(this IServiceCollection services)
     {
         services.AddSingleton<RetentionStore>();
+        services.AddSingleton<StorageLimitStore>();
+        services.AddSingleton<ServiceTermsStore>();
+        services.AddSingleton<LogDeletionStore>();
         // The server's engine: its despill waits (bounded) for the indexing layer to wire the index
         // sink, which happens only once the hosted services start — see StorageEngine._indexSinkWait.
         services.AddSingleton(static sp => new StorageEngine(
@@ -174,12 +310,20 @@ public static class StorageServiceExtensions
             sp.GetRequiredService<RetentionStore>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<StorageEngine>>(),
             MemoryBudgets.Current(),
-            indexSinkWait: ServerIndexSinkWait));
+            indexSinkWait: ServerIndexSinkWait)
+        {
+            ServiceTermsStore = sp.GetRequiredService<ServiceTermsStore>(),
+            DeletionStore     = sp.GetRequiredService<LogDeletionStore>(),
+            // The query layer's, when there is one: it reads the filter of a deletion a stopped server left unfinished.
+            VeilCompiler      = sp.GetService<IEventVeilCompiler>(),
+        });
         services.AddSingleton<ISegmentProvider>(sp => sp.GetRequiredService<StorageEngine>());
         services.AddSingleton<ISegmentManager>(sp => sp.GetRequiredService<StorageEngine>());
         // Expose the engine's shared intern pool so Ingestion can inject it directly
         services.AddSingleton(sp => sp.GetRequiredService<StorageEngine>().TemplatePool);
         services.AddHostedService<RetentionBackgroundService>();
+        services.AddHostedService<StorageLimitBackgroundService>();
+        services.AddHostedService<LogDeletionBackgroundService>();
         services.AddHostedService<CountsSummaryBackfillService>();
         // Shared so the 30 s attribution line and /api/diagnostics measure the same interval
         // — a CPU percentage only exists between two reads of the process total.

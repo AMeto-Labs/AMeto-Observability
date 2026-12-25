@@ -31,6 +31,8 @@
     </div>
   </header>
 
+  <!-- A look-around: the banner (events.html) stands where the search row and the chips do. -->
+  @if (!store.around()) {
   <!-- ── The search row: the filter field and "Filters · N" ─────────────────────────────── -->
   <div class="ph-search">
     <label class="ph-field" [class.focused]="phoneFocused()">
@@ -78,10 +80,13 @@
       <span>Aggregation — levels, services and page size come from the query itself</span>
     </div>
   } @else {
+    <!-- ── Events | Groups, the two halves across the row (design canvas, "LogsNext-groups-phone") ── -->
+    <div class="ph-strip ph-view"><app-events-view-switch class="wide" /></div>
+    @if (store.view() !== 'groups') {
     <!-- ── The level chips, scrolled sideways; the counts the filter bar shows wider ───────── -->
     <div class="ph-strip ph-chips">
       <button type="button" class="lc-chip lc-all" [class.active]="store.allLevelsActive()" [attr.aria-pressed]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
-        ALL <span class="lc-num">{{ fmtCount(store.totalCount()) }}</span>
+        ALL <span class="lc-num">{{ fmtCount(store.allLevelsCount()) }}</span>
       </button>
       @for (lvl of levelItems; track lvl.key) {
         <button
@@ -95,6 +100,8 @@
         </button>
       }
     </div>
+    }
+  }
   }
 } @else {
   <div class="toolbar">
@@ -154,7 +161,8 @@
      phone, the Ctrl+Space popup. On a phone it grows to three lines at most. -->
 <ng-template #filterField>
   <app-filter-field
-    [value]="store.filterInput()"
+    [value]="filterOff() ? store.filter() : store.filterInput()"
+    [off]="filterOff()"
     (valueChange)="store.setFilterInput($event)"
     [suggestions]="suggestions()"
     [placeholder]="phone() ? 'Filter expression…' : 'Filter expression… (Enter = run, Ctrl+Enter = newline, Ctrl+Space = suggest)'"

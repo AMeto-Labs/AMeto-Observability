@@ -136,6 +136,9 @@
   color: var(--txt-dim);
 }
 .bs-act--lead lucide-icon { color: var(--accent); }
+/* A row the sheet points out: its label and its icon in the accent, its caption as any other's. */
+.bs-act--accent lucide-icon,
+.bs-act--accent .bs-act-a { color: var(--accent); }
 .bs-act-t {
   display: flex;
   flex-direction: column;

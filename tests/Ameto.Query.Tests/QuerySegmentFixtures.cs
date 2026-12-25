@@ -32,8 +32,8 @@ internal static class QuerySegmentFixtures
 
     /// <summary>
     /// One flushed segment spanning several index groups, written through the SAME wiring
-    /// production uses: a fresh <see cref="SegmentIndexBuilder"/> per group, posting offsets
-    /// based at the group's first file ordinal.
+    /// production uses: a fresh <see cref="PageIndexBuilder"/> per group, over that group's own
+    /// pages.
     ///
     /// <para>Property shapes matter to what can be asserted: <c>OrderId</c> is unique per
     /// event (so a value lives in exactly one group), <c>Customer</c> repeats every 40 (so a
@@ -49,10 +49,9 @@ internal static class QuerySegmentFixtures
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         engine._groupPayloadBudgetBytes = GroupBudget;
-        engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         int  tmplIdx   = engine.TemplatePool.Intern("order {OrderId} processed for {Customer}");
@@ -109,7 +108,7 @@ internal static class QuerySegmentFixtures
             Options.Create(new ServerOptions { DataDirectory = dir }),
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         var  buf       = new ArrayBufferWriter<byte>(128);
@@ -166,9 +165,8 @@ internal static class QuerySegmentFixtures
             Options.Create(new ServerOptions { DataDirectory = dir }),
             new RetentionStore(new ServerOptions { DataDirectory = dir }, NullLogger<RetentionStore>.Instance),
             engineLog ?? NullLogger<StorageEngine>.Instance);
-        engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks;
         int  tmplIdx   = engine.TemplatePool.Intern("evt {n}");
@@ -227,9 +225,7 @@ internal static class QuerySegmentFixtures
     /// <para><c>Row</c> is unique and ascending, so a result can be checked for which rows it
     /// holds and in what order. <c>Lane</c> alternates between <see cref="EvenLane"/> and
     /// <see cref="OddLane"/> by row, so an equality on it names every other row of every group:
-    /// the ordinary indexed equality, neither a lookup of one row nor the whole group.
-    /// <paramref name="cache"/> is the index cache production runs with; null answers every query
-    /// from the sections.</para>
+    /// the ordinary indexed equality, neither a lookup of one row nor the whole group.</para>
     /// </summary>
     /// <param name="segments">
     /// How many flushes the rows are written in, <see cref="ErrorSegments"/> unless said otherwise.
@@ -240,7 +236,7 @@ internal static class QuerySegmentFixtures
     /// default budget makes each segment here a single group.
     /// </param>
     public static async Task<(StorageEngine Engine, QueryExecutor Query)> ErrorSegmentsAsync(
-        string dir, int rowsPerSegment, int percentWithException, SegmentIndexCache? cache = null,
+        string dir, int rowsPerSegment, int percentWithException,
         int segments = ErrorSegments, long? groupPayloadBudgetBytes = null)
     {
         Directory.CreateDirectory(dir);
@@ -254,9 +250,8 @@ internal static class QuerySegmentFixtures
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         if (groupPayloadBudgetBytes is { } budget) engine._groupPayloadBudgetBytes = budget;
-        engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-            new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
 
         byte[] exception = new ExceptionInfo
         {

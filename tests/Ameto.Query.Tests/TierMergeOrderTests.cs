@@ -33,7 +33,7 @@ public sealed class TierMergeOrderTests : IAsyncLifetime
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         _base  = new DateTimeOffset(2026, 8, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
         // Cold: one event per minute at :00, flushed to a segment.

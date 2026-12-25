@@ -103,10 +103,9 @@ public sealed class SegmentBloomFilterLifetimeTests
     }
 
     /// <summary>
-    /// The two counters are managed state and <c>ISegmentIndexSink</c> requires them to outlive
-    /// disposal — the writer seals a group, disposes the sink, and sizes the next group from what
-    /// this one measured. Guarding them alongside the bits would have broken that contract, so the
-    /// exemption is pinned here rather than left to the comment on it.
+    /// The two counters are managed state and are documented to outlive disposal: only the bits
+    /// are native. Guarding them alongside the bits would break that, so the exemption is pinned
+    /// here rather than left to the comment on it.
     /// </summary>
     [Fact]
     public void Term_counters_stay_readable_after_dispose()
@@ -121,27 +120,5 @@ public sealed class SegmentBloomFilterLifetimeTests
         Assert.Equal(added,    filter.AddedTermCount);
         Assert.Equal(capacity, filter.Capacity);
         Assert.Equal(2,        filter.AddedTermCount);
-    }
-
-    /// <summary>
-    /// The accessor the review named. It reaches the same bits through
-    /// <c>SegmentIndexBuilder</c>, whose <c>Dispose</c> is what frees them.
-    /// </summary>
-    [Fact]
-    public void Builder_bloom_accessor_after_dispose_throws()
-    {
-        var builder = new SegmentIndexBuilder(expectedEventCount: 16);
-        _ = builder.SerialisedBloomFilter;
-        builder.Dispose();
-
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedBloomFilter; });
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.Serialise(); });
-
-        // The two accumulators are pooled state now (slot tables, entries, term slabs and
-        // posting slabs are ArrayPool rentals returned by Dispose), so reading either after
-        // disposal is the same freed-memory hazard as the bloom's and is guarded the same way.
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedTrigramIndex; });
-        Assert.Throws<ObjectDisposedException>(() => { _ = builder.SerialisedInvertedIndex; });
-        Assert.Equal(0, builder.BloomTermsAdded);
     }
 }

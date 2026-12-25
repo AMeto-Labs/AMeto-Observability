@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -19,23 +19,22 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Segments an earlier build wrote, read by this one (CaseFoldTierParityTests). -->
-    <None Include="Fixtures\**\*.seg" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
-  <ItemGroup>
     <!-- Removes a test's data directory, and fails the test when something still holds a file in it;
          QuerySegmentFixtures.DeleteDataDirectory is this. -->
     <Compile Include="..\Shared\TestDataDirectory.cs" Link="Shared\TestDataDirectory.cs" />
     <!-- What a call allocates, read in up to five windows: a collection can move the count by kilobytes. -->
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
+    <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
+    <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
+    <!-- Every shape of an exception the wire accepts: what a page reads of one is held to the event over them. -->
+    <Compile Include="..\Shared\ExceptionShapes.cs" Link="Shared\ExceptionShapes.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Ameto.Core\Ameto.Core.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Query\Ameto.Query.csproj" />
     <!-- Both arrive transitively through Ameto.Query; named here because this suite now writes
-         real segments (StorageEngine) and builds real indexes over them (SegmentIndexBuilder)
+         real segments (StorageEngine) and builds real indexes over them (PageIndexBuilder)
          to test the prefilter against, rather than only parsing and evaluating filters. -->
     <ProjectReference Include="..\..\src\Ameto.Storage\Ameto.Storage.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Indexing\Ameto.Indexing.csproj" />

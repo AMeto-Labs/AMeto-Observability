@@ -115,9 +115,8 @@ public sealed class SegmentOpenCountTests : IAsyncLifetime
     /// <para>Nothing downstream ever sees a rejected segment, so the prefilter body's own
     /// <c>finally</c> is the only thing that closes it, and the Perf probe cannot reach that
     /// path: its filter is one all 40 segments survive. Two ways in: an <c>OrderId</c> that
-    /// exists nowhere (the bloom, or failing that the inverted index, drops every group), and
-    /// a level the all-Information segment does not hold (the <c>@l</c> bloom drops every
-    /// group before a big section is read).</para>
+    /// exists nowhere (no page of any group holds it), and a level the all-Information segment
+    /// does not hold (no page of it holds a row of that level).</para>
     /// </summary>
     [Theory]
     [InlineData("OrderId = 'order-nowhere'")]

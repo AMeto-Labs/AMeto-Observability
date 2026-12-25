@@ -34,6 +34,7 @@ describe('Events — the levels sent to the server never narrow the filter', () 
         return NEVER;
       },
       aggregate: () => NEVER,
+      streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };

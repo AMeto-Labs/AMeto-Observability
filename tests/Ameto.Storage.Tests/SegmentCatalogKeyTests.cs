@@ -292,7 +292,7 @@ public sealed class SegmentCatalogKeyTests : IAsyncLifetime
         // Through the executor, not the aggregator: the tier is frozen, its id block is covered,
         // and the peer's segment shares one of those ids.
         var query = new Ameto.Query.QueryExecutor(
-            _engine, new Ameto.Indexing.SegmentIndexReaderFactory(),
+            _engine,
             NullLogger<Ameto.Query.QueryExecutor>.Instance);
 
         var hits = new List<LogEvent>();
@@ -1012,8 +1012,16 @@ public sealed class SegmentCatalogKeyTests : IAsyncLifetime
         // And the honest uncompressed size, re-read OUTSIDE the import lock, replaces the
         // file-size placeholder: understatement is the harmful direction here — the planner
         // budgets batches by max(Uncompressed, Compressed), so a shrunken entry overfills one.
-        Assert.True(entry.UncompressedBytes > entry.CompressedBytes,
-            $"the entry still carries the placeholder ({entry.UncompressedBytes} B) instead of the block sum");
+        // Compared with what the file's own block frames add up to, and not with the file's
+        // length: which of the two is larger is a property of the block codec and of a five-row
+        // fixture, and for a file this small it has gone both ways.
+        long honest;
+        using (var reader = SegmentReader.Open(finalPath, computeUncompressedBytes: true))
+            honest = reader.Info.UncompressedBytes;
+        Assert.True(honest != incumbent.LongLength,
+            $"the fixture proves nothing: its blocks add up to its length, {honest} B, so the placeholder and the block sum are one number");
+        Assert.True(entry.UncompressedBytes == honest,
+            $"the entry carries {entry.UncompressedBytes} B, not the {honest} B its blocks add up to (the file is {incumbent.LongLength} B)");
     }
 
     /// <summary>

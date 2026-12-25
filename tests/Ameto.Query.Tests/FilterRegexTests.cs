@@ -207,8 +207,8 @@ public sealed class FilterRegexTests
         try
         {
             FilterRegex.TakeTheLoopAs(false);
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
-            _ = new QueryExecutor(new NoSegments(), new SegmentIndexReaderFactory(), logger);
+            _ = new QueryExecutor(new NoSegments(), logger);
+            _ = new QueryExecutor(new NoSegments(), logger);
             Assert.Equal(1, logger.Warnings);
             Assert.NotEqual(Pattern, FilterRegex.Build(Pattern, ignoreCase: false).ToString());
         }

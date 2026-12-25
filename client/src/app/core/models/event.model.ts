@@ -89,6 +89,76 @@ export interface EventCountsDto {
   levels?: EventCountLevel[];
 }
 
+/**
+ * One frame of GET /api/events/counts/stream: the events a FILTER matches, by time bucket and
+ * level, as far as they are counted. Every frame is the whole answer so far; the last one before
+ * the stream ends is the answer.
+ */
+export interface EventCountsFrameDto {
+  bucketSeconds: number;
+  /** Bucket start timestamps (unix milliseconds). The first holds the window's start, the last its end. */
+  buckets: number[];
+  /**
+   * The start (unix milliseconds) of the oldest bucket that is counted. Every bucket from it on is
+   * final; every bucket before it holds zeros that are not a count yet — or, in a frame that
+   * carries `partial`, never will be.
+   */
+  countedFrom: number;
+  /** The events counted so far. */
+  total: number;
+  /** Only the levels that have an event so far. */
+  levels: EventCountLevel[];
+  /** Why the count stopped before the start of the window; the frame is then the last one. */
+  partial?: string;
+}
+
+/** One message template of the Groups view (GET /api/events/groups). */
+export interface EventGroupDto {
+  /** The message template, or its beginning (`templateCut`). */
+  template: string;
+  /** True when the template is longer than `template` shows. */
+  templateCut?: boolean;
+  count: number;
+  /** The level most of the events have, by its full name. */
+  level: string;
+  /** The services the events came from, the one with most events first. */
+  services: string[];
+  /** True when there were more services than `services` names. */
+  moreServices?: boolean;
+  /** When the server first saw the template (unix milliseconds); it may be long before the range. */
+  firstSeen: number;
+  /** The latest event counted (unix milliseconds). */
+  lastSeen: number;
+  /** True when the server first saw the template inside the range. */
+  isNew?: boolean;
+  /** The events of each of the range's 24 bars, the oldest first. */
+  trend: number[];
+}
+
+/** The events a filter matches, counted by message template (GET /api/events/groups). */
+export interface EventGroupsDto {
+  from: string;
+  to: string;
+  /** Every event counted, whatever "new only" leaves out. */
+  total: number;
+  /** The groups that answer the request; `rows` are the largest of them. */
+  groups: number;
+  /** The groups of the range, new or not. */
+  allGroups: number;
+  rows: EventGroupDto[];
+  /** The groups `rows` leaves out, and their events. */
+  moreGroups: number;
+  moreEvents: number;
+  /** Events of templates past what one answer keeps apart; they are in `total`. */
+  otherEvents?: number;
+  /** Since when (unix milliseconds) the server has kept when it first saw a template. */
+  trackedSince: number;
+  /** The start (unix milliseconds) of what was counted; the range's own start unless `partial`. */
+  countedFrom: number;
+  /** Why the answer is not the whole of what was asked. */
+  partial?: string;
+}
+
 /** One row of an aggregation table (GET /api/events/aggregate). */
 export interface AggregationRowDto {
   /** Group key values, aligned with `keyColumns`. Null = the event carried no such value. */

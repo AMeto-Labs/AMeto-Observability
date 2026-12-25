@@ -105,7 +105,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
       # ── Build the Angular SPA once, into the server's wwwroot ────────────────
       - name: Build client
@@ -255,7 +255,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y

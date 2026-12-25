@@ -53,10 +53,7 @@ public sealed partial class StorageEngine
         NoRoom,
         /// <summary>The write path is closed for shutdown.</summary>
         Closed,
-        /// <summary>
-        /// No tier can ever hold it: a payload larger than one hot-tier chunk, or an exception past its
-        /// limit that is bytes no cut can read (<see cref="CutToLimits"/>).
-        /// </summary>
+        /// <summary>No tier can ever hold it: a payload larger than one hot-tier chunk, a row no page of a segment holds, or an exception past its limit that no reader of one takes.</summary>
         TooLarge,
         /// <summary>
         /// The write threw — out of memory allocating a tier chunk or its template slots, a swap
@@ -372,7 +369,7 @@ public sealed partial class StorageEngine
                     NoteWriteFaultLocked(ex);
                 }
                 if (outcome == WriteOutcome.Written)       written++;
-                else if (outcome == WriteOutcome.TooLarge) { refused++; Interlocked.Increment(ref _ingestRefusedTooLarge); }
+                else if (outcome == WriteOutcome.TooLarge) refused++;   // counted, and named, at the door (NoteRefusedLocked)
                 else break;
                 next++;
             }
@@ -405,6 +402,64 @@ public sealed partial class StorageEngine
         template is not null && template.Length > _maxMessageBytes / 3
         && (template.Length > _maxMessageBytes || System.Text.Encoding.UTF8.GetByteCount(template) > _maxMessageBytes);
 
+    /// <summary>
+    /// What a row of these parts is staged at in a segment (<see cref="SegmentWriter"/>'s cost of a row):
+    /// exactly — or, where even three bytes for every UTF-16 unit of its texts keep it within
+    /// <paramref name="within"/>, that upper bound, which is all a caller comparing against
+    /// <paramref name="within"/> or more needs. So the texts of an ordinary event are not counted.
+    /// Allocates nothing.
+    /// </summary>
+    internal static long RowBytes(int payload, string? template, int exception, string? service, long within)
+    {
+        long parts = SegmentWriter.FixedRowCostBytes + payload + exception;
+        long units = (long)(template?.Length ?? 0) + (service?.Length ?? 0);
+        if (parts + 3 * units <= within) return parts + 3 * units;
+        return parts + (template is null ? 0 : System.Text.Encoding.UTF8.GetByteCount(template))
+                     + (service is null ? 0 : System.Text.Encoding.UTF8.GetByteCount(service));
+    }
+
+    /// <summary>
+    /// Whether a row of these parts is one a page of a segment may hold (<see cref="SegmentWriter.MaxRowBytes"/>).
+    /// The door admits no other. A log an older release wrote may hold one — it bounded neither a message
+    /// template nor, before it had an exception arena, an exception — and its replay leaves the event out
+    /// (<see cref="PastTheLimits"/>): written, its page would be one no reader opens.
+    /// </summary>
+    internal static bool FitsARow(int payload, string? template, int exception, string? service) =>
+        RowBytes(payload, template, exception, service, SegmentWriter.MaxRowBytes) <= SegmentWriter.MaxRowBytes;
+
+    /// <summary>When a refusal was last named (TickCount64; 0 = never), and <see cref="_ingestRefusedTooLarge"/> as that line had it; under <see cref="_writerLock"/>.</summary>
+    private long _refusedLoggedAt, _refusedLogged;
+
+    /// <summary>
+    /// An event no tier is given (<see cref="WriteOutcome.TooLarge"/>). Counted, and named at most once a
+    /// second with the count since the last line: a client that sends one such event sends many, and a
+    /// line apiece would bury the rest of the log. Named, because nothing else says where it went — its
+    /// request is answered for the events that were written, and until an event's message and exception
+    /// had limits of their own, one of a megabyte was taken. The caller holds <see cref="_writerLock"/>.
+    /// </summary>
+    private void NoteRefusedLocked(in LogEventHeader header, int payload, string? template, int exception, string? service)
+    {
+        long n   = Interlocked.Increment(ref _ingestRefusedTooLarge);
+        long now = Environment.TickCount64;
+        if (_refusedLoggedAt != 0 && now - _refusedLoggedAt < 1000) return;
+        long since = n - _refusedLogged;
+        _refusedLoggedAt = now;
+        _refusedLogged   = n;
+        try
+        {
+            string? from = service ?? (header.ServiceNamePoolIndex >= 0 ? TemplatePool.Get(header.ServiceNamePoolIndex) : null);
+            _logger.LogWarning(
+                "{Count} log event(s) were refused as too large since the last such line; the rest of each batch was " +
+                "written. The last, from service '{Service}': properties {Properties} B (a hot-tier chunk holds {Chunk}), " +
+                "message template {Message} B (Ingestion.MaxEventMessageBytes admits {MaxMessage}), exception {Exception} B " +
+                "(Ingestion.MaxEventExceptionBytes admits {MaxException}). Counted in ingestRefusedTooLarge",
+                since, string.IsNullOrEmpty(from) ? "(none)" : from, payload, HotTierSegment.ChunkPayloadBytes,
+                template is null ? 0 : System.Text.Encoding.UTF8.GetByteCount(template), _maxMessageBytes,
+                exception, _maxExceptionBytes);
+        }
+        catch (Exception) { /* counted; the line is lost */ }
+    }
+
     /// <summary>The body of every write; the caller holds <see cref="_writerLock"/>.</summary>
     private WriteOutcome WriteLocked(in LogEventHeader header, ReadOnlySpan<byte> payload, string? template, ReadOnlySpan<byte> exception,
                                      string? service = null)
@@ -418,18 +473,35 @@ public sealed partial class StorageEngine
 
         _afterWriteGate?.Invoke();
 
-        // Never admitted by any tier, empty or not: waiting for room would wait for ever. The properties
-        // must fit a chunk's payload area.
+        // Never admitted by any tier, empty or not — waiting for room would wait for ever: properties that
+        // do not fit a chunk's payload area. Their own limit (Ingestion.MaxEventPayloadBytes) is the
+        // endpoint's, which drops such an event and leaves a marker in its place before its batch comes
+        // here; a caller that writes straight to the engine is held to a chunk, and a flush is priced as
+        // if it kept to the setting.
         if (payload.Length > HotTierSegment.ChunkPayloadBytes)
+        {
+            NoteRefusedLocked(in header, payload.Length, template, exception.Length, service);
             return WriteOutcome.TooLarge;
+        }
 
         // The exception and the message template are held to their limits (Ingestion.MaxEventExceptionBytes
         // and MaxEventMessageBytes, at most a block of the exception arena each): one that is longer is CUT
         // to its limit, a mark at its end, and the event is written (WriteCutLocked, EventTextCut). So a
-        // spill file is never asked to hold a longer one. A replay or a despill of a log written under
-        // other limits cuts by the same rule (CutToLimits).
+        // spill file is never asked to hold a longer one, and every flush is priced for the largest event
+        // this admits (FlushBuildBytes). A replay or a despill of a log written under other limits cuts
+        // by the same rule (CutToLimits).
         if (exception.Length > _maxExceptionBytes || MessageTooLong(template))
             return WriteCutLocked(in header, payload, template, exception, service);
+
+        // And the row as a whole, last (FitsARow): its three large parts at their most leave 4 MB of what
+        // a page of a segment may hold (SegmentWriter.MaxRowBytes), and the one part nothing else here
+        // bounds is the name of its service (ingestion keeps a kilobyte of it). A row past a page's most
+        // would be written as a page no reader opens.
+        if (!FitsARow(payload.Length, template, exception.Length, service))
+        {
+            NoteRefusedLocked(in header, payload.Length, template, exception.Length, service);
+            return WriteOutcome.TooLarge;
+        }
         return WriteAdmittedLocked(in header, payload, template, exception, service);
     }
 
@@ -438,9 +510,9 @@ public sealed partial class StorageEngine
     /// the limit (<see cref="CutToLimits"/>) and the event written as any other. Counted once it is
     /// written (<see cref="NoteCut"/>), where a text of it was cut — an event the tier had no room for
     /// comes here again and is cut again. Refused, as before, where the exception is not one a cut can
-    /// read. The caller holds <see cref="_writerLock"/>: what such an event costs here — the walk of its
-    /// exception, a copy of what is kept of it, a new string for a template the endpoint did not cut —
-    /// it costs every writer waiting, and only such an event does.
+    /// read, or the row still fits no page. The caller holds <see cref="_writerLock"/>: what such an
+    /// event costs here — the walk of its exception, a copy of what is kept of it, a new string for a
+    /// template the endpoint did not cut — it costs every writer waiting, and only such an event does.
     /// </summary>
     private WriteOutcome WriteCutLocked(in LogEventHeader header, ReadOnlySpan<byte> payload, string? template, ReadOnlySpan<byte> exception,
                                         string? service)
@@ -449,9 +521,17 @@ public sealed partial class StorageEngine
         string? cutTemplate = template;
         ReadOnlySpan<byte> cutException = exception;
         if (!CutToLimits(ref h, ref cutTemplate, ref cutException, out byte[]? rented, out int messageWas, out int exceptionWas, rows: null))
+        {
+            NoteRefusedLocked(in header, payload.Length, template, exception.Length, service);
             return WriteOutcome.TooLarge;
+        }
         try
         {
+            if (!FitsARow(payload.Length, cutTemplate, cutException.Length, service))
+            {
+                NoteRefusedLocked(in header, payload.Length, template, exception.Length, service);
+                return WriteOutcome.TooLarge;
+            }
             WriteOutcome outcome = WriteAdmittedLocked(in h, payload, cutTemplate, cutException, service);
             if (outcome == WriteOutcome.Written && (messageWas | exceptionWas) != 0)
                 NoteCut(1, service ?? (header.ServiceNamePoolIndex >= 0 ? TemplatePool.Get(header.ServiceNamePoolIndex) : null), messageWas, exceptionWas);
@@ -945,9 +1025,10 @@ public sealed partial class StorageEngine
     public long IngestNotWrittenCancelled => Interlocked.Read(ref _ingestNotWrittenCancelled);
 
     /// <summary>
-    /// Events refused because no tier can hold them: a payload over one hot-tier chunk, or an exception
-    /// past its limit that no reader of one takes. A message template or an exception that is merely
-    /// longer than its limit is cut, not refused (<see cref="IngestTruncated"/>).
+    /// Events refused because no tier is given them: properties over one hot-tier chunk, a row no page of
+    /// a segment holds, or an exception past its limit that no reader of one takes. A batch's and a single
+    /// write's alike. A message template or an exception that is merely longer than its limit is cut, not
+    /// refused (<see cref="IngestTruncated"/>).
     /// </summary>
     public long IngestRefusedTooLarge => Interlocked.Read(ref _ingestRefusedTooLarge);
 

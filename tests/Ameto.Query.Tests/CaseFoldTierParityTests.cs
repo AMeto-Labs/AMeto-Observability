@@ -13,18 +13,16 @@ namespace Ameto.Query.Tests;
 /// <summary>
 /// CASE FOLDING MAY COST A QUERY ITS ACCELERATION, NEVER ITS ROWS. The scan compares strings
 /// <see cref="StringComparison.OrdinalIgnoreCase"/> (<c>=</c>, <c>in</c>, free text,
-/// <c>ci</c> functions) and lower-case char by char (<c>like</c>); the segment's bloom filter and
-/// trigram index used to fold with <c>ToLowerInvariant</c>, which keeps apart characters both of
+/// <c>ci</c> functions) and lower-case char by char (<c>like</c>); the segment's index used
+/// to fold with <c>ToLowerInvariant</c>, which keeps apart characters both of
 /// those call equal — <c>ς</c>/<c>σ</c>, <c>µ</c>/<c>μ</c>, the archaic Cyrillic <c>ᲀ</c> against
 /// <c>в</c>, and on ICU hosts every astral case pair ICU does not know (Garay). A row the hot tier
 /// returned for <c>Place = 'ΟΔΟΣ'</c> was gone the moment it was flushed.
 ///
 /// <para>Every filter here is asked of the hot tier and of the flushed segment through the real
-/// <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>, with and without the index cache,
-/// and the answers must agree with each other and with the expectation spelled next to the
-/// filter — so a hot tier that stopped matching cannot make the comparison vacuous. The same
-/// corpus is also served from a segment the PREVIOUS build wrote (<see cref="LegacyFoldSegment"/>),
-/// whose sections are folded the old way and say so by not saying otherwise.</para>
+/// <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>, and the answers must agree with
+/// each other and with the expectation spelled next to the filter — so a hot tier that stopped
+/// matching cannot make the comparison vacuous.</para>
 /// </summary>
 public sealed class CaseFoldTierParityTests : IAsyncLifetime
 {
@@ -43,10 +41,6 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
     }
 
     // ── The corpus ────────────────────────────────────────────────────────────
-    //
-    // FROZEN: LegacyFoldSegment holds these rows as the previous build flushed them. A change here
-    // is a change to what that segment is compared against, and the comparison would fail on the
-    // corpus, not on the index.
 
     internal delegate void Props(ref MessagePackWriter w);
 
@@ -74,19 +68,19 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
     ];
 
     /// <summary>
-    /// The filters and the rows the SCAN returns for them. What each one reaches in the index is
-    /// noted; "bloom" is the phase-1 gate on an equality hint, "trigram" the substring hint.
+    /// The filters and the rows the SCAN returns for them. What each one asks the index is noted:
+    /// "value" is an equality filed under its property or field, "text" a substring of one.
     /// </summary>
     public static TheoryData<string, string[]> Filters() => new()
     {
         // OrdinalIgnoreCase equates ς and σ (both Σ); lowercase keeps them apart.
-        { "Place = 'ΟΔΟΣ'",                        ["gr"] },               // bloom, property value
+        { "Place = 'ΟΔΟΣ'",                        ["gr"] },               // value of a property
         { "Place in ['ΟΔΟΣ']",                     ["gr"] },
-        { "ΟΔΟΣ",                                  ["gr", "odos-ex"] },    // trigram: value, exception type
-        { "ΛΟΓΟΣ",                                 ["logos"] },            // trigram: template
-        { "ΝΟΜΟΣ",                                 ["odos-ex"] },          // trigram: exception message
-        { "@x.type = 'SYSTEM.ΟΔΟΣ.EXCEPTION'",     ["odos-ex"] },          // bloom: exception type
-        { "@service = 'ΛΟΓΑΡΙΑΣΜΟΣ'",              ["account"] },          // bloom: service
+        { "ΟΔΟΣ",                                  ["gr", "odos-ex"] },    // text: value, exception type
+        { "ΛΟΓΟΣ",                                 ["logos"] },            // text: template
+        { "ΝΟΜΟΣ",                                 ["odos-ex"] },          // text: exception message
+        { "@x.type = 'SYSTEM.ΟΔΟΣ.EXCEPTION'",     ["odos-ex"] },          // value: exception type
+        { "@service = 'ΛΟΓΑΡΙΑΣΜΟΣ'",              ["account"] },          // value: service
         // µ (U+00B5) uppercases to Μ, as μ (U+03BC) does.
         { "Unit = 'μs'",                           ["micro"] },
         { "Unit in ['μs']",                        ["micro"] },
@@ -132,183 +126,48 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
             Assert.Equal(1, reader.Groups.Length);
 
         string[] cold = await RowsAsync(query, filter);
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-        string[] coldCached = await RowsAsync(cached, filter);
 
-        _out.WriteLine($"{filter}: hot [{string.Join(", ", hot)}], flushed [{string.Join(", ", cold)}], cached [{string.Join(", ", coldCached)}]");
+        _out.WriteLine($"{filter}: hot [{string.Join(", ", hot)}], flushed [{string.Join(", ", cold)}]");
         Assert.Equal(expected, hot);
         Assert.Equal(hot, cold);
-        Assert.Equal(hot, coldCached);
     }
 
-    // ── A segment the previous build flushed ──────────────────────────────────
+    // ── What the segment's index still proves ─────────────────────────────────
 
     /// <summary>
-    /// THE SEGMENT THE PREVIOUS BUILD WROTE. <see cref="Corpus"/>, written through
-    /// <see cref="WriteCorpus"/> into a <see cref="StorageEngine"/> with the production index
-    /// wiring (<c>new SegmentIndexBuilder(events, 5, terms)</c>) and flushed with
-    /// <see cref="StorageEngine.FlushHotTierAsync"/> — by <c>main</c> at <c>bc182d60</c>, a build whose
-    /// bloom and trigram sections fold with <c>ToLowerInvariant</c> (as every build before the
-    /// canonical fold does), on a Windows host with ICU. Byte-identical over two runs; SHA-256
-    /// <c>738556e4f97372c069032739f2472d4e715eaebf47ad64e027131b643a4e1b23</c>. One index group of
-    /// fourteen events. Nothing in this build can write it again: that is what makes it the old
-    /// format rather than a description of it.
+    /// The other half of "never its rows": the fold that keeps every row must not have cost the
+    /// index its word. Asked of the group's own section (<see cref="QueryExecutor.NarrowPages"/>),
+    /// a literal the store does not hold is ruled out — whatever the script, as a value and as
+    /// text — and one it holds in another casing is not. The corpus is one page, so the index has
+    /// two answers to give: no row, or the page.
     /// </summary>
-    internal const string LegacyFoldSegment = "0-4-639236772000000000-639236772130000000.seg";
-
-    internal static string LegacyFoldSegmentSource =>
-        Path.Combine(AppContext.BaseDirectory, "Fixtures", "LegacyFoldSegment", LegacyFoldSegment);
-
     [Theory]
-    [MemberData(nameof(Filters))]
-    public async Task A_segment_the_previous_build_flushed_returns_the_rows_the_hot_tier_does(string filter, string[] expected)
+    [InlineData("Place = 'ΑΘΗΝΑΣ'",            false)]
+    [InlineData("ΑΘΗΝΑΣ",                      false)]
+    [InlineData("Msg = 'nothing here'",        false)]
+    [InlineData("nothing",                     false)]
+    [InlineData("Place = 'ΟΔΟΣ'",              true)]
+    [InlineData("ΟΔΟΣ",                        true)]
+    [InlineData("Unit = 'μs'",                 true)]
+    [InlineData("Msg = 'connection REFUSED'",  true)]
+    public async Task The_section_rules_out_a_literal_the_store_does_not_hold_and_no_other(string filter, bool held)
     {
-        var (hotEngine, hotQuery) = Store("hot");
-        WriteCorpus(hotEngine);
-        string[] hot = await RowsAsync(hotQuery, filter);
+        var (engine, _) = Store("section");
+        WriteCorpus(engine);
+        await engine.FlushHotTierAsync();
 
-        var (engine, query) = await StoreOverLegacySegmentAsync("legacy");
-        string[] cold = await RowsAsync(query, filter);
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-        string[] coldCached = await RowsAsync(cached, filter);
-
-        _out.WriteLine($"{filter}: hot [{string.Join(", ", hot)}], old segment [{string.Join(", ", cold)}], cached [{string.Join(", ", coldCached)}]");
-        Assert.Equal(expected, hot);
-        Assert.Equal(hot, cold);
-        Assert.Equal(hot, coldCached);
-    }
-
-    // ── What each kind of segment still prunes ────────────────────────────────
-
-    /// <summary>
-    /// A literal the group does not hold, asked of the executor's own decisions
-    /// (<see cref="QueryExecutor.PassesBloomGate"/>, then <see cref="QueryExecutor.TryNarrowWithIndex(CompiledFilter, ISegmentIndex, out uint[])"/>)
-    /// over the group's real sections. "bloom" — phase 1 dropped the group; "inverted" — phase 2
-    /// did; "trigram" — the substring hint did; "scan" — nothing could, so every block of the group
-    /// is read. A present literal must narrow to its row and nothing may drop it.
-    /// </summary>
-    public static TheoryData<string, string, string> Pruning() => new()
-    {
-        // A segment this build writes proves absence in its cheapest section, whatever the script.
-        { "new",    "Place = 'ΑΘΗΝΑΣ'",      "bloom" },
-        { "new",    "ΑΘΗΝΑΣ",                "trigram" },
-        { "new",    "Msg = 'nothing here'",  "bloom" },
-        { "new",    "nothing",               "trigram" },
-        // An old segment keeps its pruning for ASCII literals...
-        { "legacy", "Msg = 'nothing here'",  "bloom" },
-        { "legacy", "nothing",               "trigram" },
-        // ...and loses it in the bloom and the trigram for anything else, because the old fold of
-        // a non-ASCII value was the WRITER's lowercase, which nobody recorded and which is not the
-        // comparer's equivalence anyway. Equality still prunes one phase later, in the inverted
-        // index; a substring with no ASCII window is answered by reading the group.
-        { "legacy", "Place = 'ΑΘΗΝΑΣ'",      "inverted" },
-        { "legacy", "ΑΘΗΝΑΣ",                "scan" },
-    };
-
-    [Theory]
-    [MemberData(nameof(Pruning))]
-    public async Task An_absent_literal_is_pruned_where_the_section_can_prove_it(string kind, string filter, string expected)
-    {
-        string path = await SegmentPathAsync(kind);
-        using var segment = SegmentReader.Open(path);
+        using var segment = SegmentReader.Open(Assert.Single(engine.ListSegments()).FilePath);
         Assert.Equal(1, segment.Groups.Length);
+        Assert.Equal(1, segment.Groups[0].BlockCount);
 
-        var compiled = CompiledFilter.Compile(filter);
-        using var view = SegmentIndexView.Open(null, path, 0, segment);
-        string verdict =
-              compiled.TryGetIndexHint(out _, out _) && !QueryExecutor.PassesBloomGate(compiled, view) ? "bloom"
-            : !QueryExecutor.TryNarrowWithIndex(compiled, view, out uint[]? candidates)
-                ? (compiled.GetTrigramHints().Count > 0 ? "trigram" : "inverted")
-            : candidates is null ? "scan"
-            : $"narrowed to [{string.Join(", ", candidates)}]";
+        var asked   = new QueryExecutor.PageQuestions(CompiledFilter.Compile(filter), null);
+        var verdict = QueryExecutor.NarrowPages(segment, 0, asked, out _);
 
-        _out.WriteLine($"{kind} {filter}: {verdict}");
-        Assert.Equal(expected, verdict);
-    }
-
-    /// <summary>
-    /// A literal the group holds narrows to its row in either kind of segment — on an old one
-    /// through the inverted index (equality) or through the term's ASCII windows (substring).
-    /// </summary>
-    [Theory]
-    [InlineData("new",    "Place = 'ΟΔΟΣ'",          "gr")]
-    [InlineData("new",    "ΟΔΟΣ",                    "gr,odos-ex")]
-    [InlineData("new",    "Unit = 'μs'",             "micro")]
-    [InlineData("new",    "Msg = 'connection REFUSED'", "ascii")]
-    [InlineData("legacy", "Place = 'ΟΔΟΣ'",          "gr")]
-    [InlineData("legacy", "Unit = 'μs'",             "micro")]
-    [InlineData("legacy", "Msg = 'connection REFUSED'", "ascii")]
-    [InlineData("legacy", "REFUSED",                 "ascii")]
-    [InlineData("legacy", "ΟΔΟΣ.EXCEPTION",          "odos-ex")]   // the ASCII windows of a mixed term
-    public async Task A_present_literal_narrows_to_its_rows(string kind, string filter, string rows)
-    {
-        string path = await SegmentPathAsync(kind);
-        using var segment = SegmentReader.Open(path);
-
-        var compiled = CompiledFilter.Compile(filter);
-        using var view = SegmentIndexView.Open(null, path, 0, segment);
-        if (compiled.TryGetIndexHint(out _, out _))
-            Assert.True(QueryExecutor.PassesBloomGate(compiled, view), "the bloom gate dropped a group holding the value");
-        Assert.True(QueryExecutor.TryNarrowWithIndex(compiled, view, out uint[]? candidates), "the index dropped a group holding the value");
-
-        uint[] expected = [.. rows.Split(',').Select(static r => (uint)Array.FindIndex(Corpus, c => c.Name == r))];
-        Assert.Equal(expected, candidates);
+        _out.WriteLine($"{filter}: {verdict}");
+        Assert.Equal(held ? QueryExecutor.GroupVerdict.EveryRow : QueryExecutor.GroupVerdict.Dropped, verdict);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
-
-    /// <summary>The one segment of a store holding <see cref="Corpus"/>: flushed by this build,
-    /// or the previous build's (<see cref="LegacyFoldSegment"/>).</summary>
-    private async Task<string> SegmentPathAsync(string kind)
-    {
-        if (kind == "legacy")
-        {
-            var (legacy, _) = await StoreOverLegacySegmentAsync("legacy-" + Guid.NewGuid().ToString("N")[..8]);
-            return Assert.Single(legacy.ListSegments()).FilePath;
-        }
-        var (engine, _) = Store("new-" + Guid.NewGuid().ToString("N")[..8]);
-        WriteCorpus(engine);
-        await engine.FlushHotTierAsync();
-        return Assert.Single(engine.ListSegments()).FilePath;
-    }
-
-    /// <summary>A store whose data directory holds <see cref="LegacyFoldSegment"/> when it starts,
-    /// as an upgraded node's would.</summary>
-    private async Task<(StorageEngine Engine, QueryExecutor Query)> StoreOverLegacySegmentAsync(string name)
-    {
-        string segments = Path.Combine(_dir, name, "segments");
-        Directory.CreateDirectory(segments);
-        File.Copy(LegacyFoldSegmentSource, Path.Combine(segments, LegacyFoldSegment));
-
-        var (engine, query) = Store(name);
-        await engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
-        var info = Assert.Single(engine.ListSegments());
-        using var reader = SegmentReader.Open(info.FilePath);
-        Assert.Equal(1, reader.Groups.Length);
-        Assert.Equal((uint)Corpus.Length, reader.Groups[0].EventCount);
-        return (engine, query);
-    }
-
-    /// <summary>
-    /// The fixture is what its comment says: the bytes the previous build wrote, and sections that
-    /// carry the old fold — a regenerated one would test the new path twice and the old one never.
-    /// </summary>
-    [Fact]
-    public void The_previous_builds_segment_is_the_old_format()
-    {
-        byte[] file = File.ReadAllBytes(LegacyFoldSegmentSource);
-        Assert.Equal("738556e4f97372c069032739f2472d4e715eaebf47ad64e027131b643a4e1b23",
-                     Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(file)));
-
-        using var reader = SegmentReader.Open(LegacyFoldSegmentSource);
-        using var bloom  = SegmentBloomFilter.Deserialise(reader.ReadBloomFilterBytes(0));
-        Assert.Equal(SegmentBloomFilter.TextFold.LowerInvariant, bloom.Fold);
-        var trigram = SegmentTrigramIndex.ReadPackedHeader(reader.ReadTrigramIndexBytes(0));
-        Assert.Equal(SegmentTrigramIndex.TrigramFold.Lower, trigram.Fold);
-        Assert.True(trigram.Count > 0);
-    }
 
     private (StorageEngine Engine, QueryExecutor Query) Store(string name)
     {
@@ -320,8 +179,8 @@ public sealed class CaseFoldTierParityTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
-        return (engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        return (engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     internal static readonly long BaseTicks = new DateTimeOffset(2026, 8, 30, 9, 0, 0, TimeSpan.Zero).UtcTicks;

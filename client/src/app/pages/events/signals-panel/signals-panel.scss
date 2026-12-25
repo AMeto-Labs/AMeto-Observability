@@ -225,3 +225,65 @@ app-search-history:not(:first-child) { margin-top: 4px; }
     .sh-query { font-size: var(--fs-sm); color: var(--txt-muted); }
   }
 }
+
+/* ── New messages · 24 h (design canvas, "LogsNext-groups-new") ─────────── */
+.sig-section-label--new { color: var(--accent); white-space: nowrap; }
+.sig-count {
+  font-size: 9.5px;
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 15px;
+}
+.sig-link {
+  margin-left: auto;
+  background: none;
+  border: none;
+  padding: 0;
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--accent);
+  cursor: pointer;
+}
+.sig-link:hover { text-decoration: underline; }
+
+.sig-new {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  min-width: 0;
+  cursor: pointer;
+  transition: background .1s;
+}
+.sig-new:hover { background: var(--surface-hover); }
+.sig-new--fixed { cursor: default; }
+.sig-new--fixed:hover { background: none; }
+.sig-new[data-level="verbose"]     { --lc: var(--lvl-v); --lc-bg: var(--lvl-v-bg); }
+.sig-new[data-level="debug"]       { --lc: var(--lvl-d); --lc-bg: var(--lvl-d-bg); }
+.sig-new[data-level="information"] { --lc: var(--lvl-i); --lc-bg: var(--lvl-i-bg); }
+.sig-new[data-level="warning"]     { --lc: var(--lvl-w); --lc-bg: var(--lvl-w-bg); }
+.sig-new[data-level="error"]       { --lc: var(--lvl-e); --lc-bg: var(--lvl-e-bg); }
+.sig-new[data-level="fatal"]       { --lc: var(--lvl-f); --lc-bg: var(--lvl-f-bg); }
+.sig-new-l1 { display: flex; align-items: flex-start; gap: 7px; min-width: 0; font-size: var(--fs-sm); line-height: 1.4; color: var(--msg-tmpl); }
+.sig-badge {
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--ls-badge);
+  line-height: 14px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--lc-bg);
+  color: var(--lc);
+  white-space: nowrap;
+}
+.sig-new-tpl { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-width: 0; overflow-wrap: anywhere; }
+.sig-new-l2 { font-size: 10.5px; color: var(--txt-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

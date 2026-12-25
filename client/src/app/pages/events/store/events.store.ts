@@ -8,14 +8,18 @@ import {
 
 import { ApiService } from '../../../core/services/api.service';
 import { SearchHistoryService } from '../../../core/services/search-history.service';
-import { EventDto, LEVELS, AggregationDto } from '../../../core/models/event.model';
+import { EventDto, LEVELS, AggregationDto, EventCountsFrameDto, EventGroupsDto } from '../../../core/models/event.model';
 import {
   TimePreset, DEFAULT_PRESET,
   parseLevelsFromFilter, parseServicesFromFilter,
   setLevelsClause, setServicesClause, levelsParam,
   parseCustomDate, fmtDateInput, endOfMinuteIso, presetRange, parsePreset, customRangeLabel,
-  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery, hasSubquery,
+  collectPropPaths, isoToDotNetUtcTicksString, isAggregationQuery, hasSubquery, splitLevels, quoted,
 } from './events-filter.util';
+import {
+  volumeBucketSeconds, zoomMinutes,
+  VOLUME_LIVE_WINDOW_MS, VOLUME_LIVE_BUCKET_S, VOLUME_LIVE_EVERY_MS,
+} from './events-volume.util';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
 /** Page sizes offered next to the event counter — also the whitelist for the `size` URL param. */
@@ -33,6 +37,75 @@ function loadWrap(): boolean {
 
 function saveWrap(on: boolean): void {
   try { localStorage.setItem(WRAP_KEY, on ? '1' : '0'); } catch { /* quota / private mode */ }
+}
+
+/**
+ * Whether the chart above the list is open. Kept in this browser; collapsed to its one line until
+ * the reader asks for it (design canvas, "LogsNext-chart-states": "Collapsed (default)").
+ */
+const CHART_KEY = 'Ameto-events-chart-open';
+
+function loadChartOpen(): boolean {
+  try { return localStorage.getItem(CHART_KEY) === '1'; } catch { return false; }
+}
+
+function saveChartOpen(on: boolean): void {
+  try { localStorage.setItem(CHART_KEY, on ? '1' : '0'); } catch { /* quota / private mode */ }
+}
+
+/** For this long a count that has come in answers the same question asked again. */
+const VOLUME_FRESH_MS = 15_000;
+
+/**
+ * Where the count behind the chart is: nothing asked (an aggregation, or a tail with the chart
+ * closed), running, whole, stopped by the server short of the window's start (`volumeError` says
+ * why), or not answered at all.
+ */
+export type VolumeState = 'idle' | 'counting' | 'done' | 'partial' | 'failed';
+
+/** What the list area shows: the events, or their message templates counted. */
+export type EventsView = 'events' | 'groups';
+
+/** Where the Groups view's answer stands. */
+export type GroupsState = 'idle' | 'loading' | 'done' | 'failed';
+
+/** How many events a look-around reads on each side of its event, a load. */
+export const AROUND_PAGE = 50;
+/** A look-around reads no further than this from its event, either way. */
+const AROUND_REACH_MS = 86_400_000;
+/** Its chart: half an hour either side of the event's minute, a minute a bar. */
+const AROUND_CHART_HALF_MS = 30 * 60_000;
+const AROUND_BUCKET_S = 60;
+
+/** The neighbours a look-around reads: the event's own service, or every service. */
+export type AroundScope = 'service' | 'all';
+
+/**
+ * Looking around one event (design canvas, "LogsNext-around"): the rows that came just after
+ * and just before it, whatever the filter says — the filter is set aside, not changed, and
+ * "Back to results" puts the list back as it was.
+ */
+export interface AroundState {
+  /** The event looked around, by value: the list that is put back may not hold it. */
+  anchor: EventDto;
+  scope: AroundScope;
+  /**
+   * The rows on the page that the set-aside filter matches, by id — they carry a dot. Null when
+   * there is no filter to match, and when the server could not say.
+   */
+  matches: ReadonlySet<string> | null;
+  /** There may be more rows after the newest on the page, and before the oldest. */
+  hasLater: boolean;
+  hasEarlier: boolean;
+  loadingLater: boolean;
+  loadingEarlier: boolean;
+}
+
+/** The range a zoom left behind — what "Reset zoom" puts back. */
+interface ZoomReturn {
+  preset: TimePreset;
+  from: string;
+  to: string;
 }
 
 /**
@@ -143,6 +216,58 @@ interface EventsState {
   newEventIds: ReadonlySet<string>;
   /** The table a `select … group by …` query answered with; null whenever the page lists events. */
   aggregation: AggregationDto | null;
+  /**
+   * The count of what the query matches over its whole window, by time and level: the chart, the
+   * level chips and "of N". The server's last frame — every frame is the whole answer so far —
+   * or null while there is none.
+   */
+  volume: EventCountsFrameDto | null;
+  volumeState: VolumeState;
+  /** Why the count stopped ({@link VolumeState} `partial`) or was not answered (`failed`). */
+  volumeError: string;
+  /**
+   * The applied filter's levels, when the count was asked WITHOUT them — it comes back split by
+   * level, so one count serves every chip — and the chart draws only these. Null when nothing
+   * was set aside (see splitLevels): then every series that came back is a match.
+   */
+  volumeLevels: readonly string[] | null;
+  /** True when the frame counts a tail's last fifteen minutes rather than the range. */
+  volumeLive: boolean;
+  /**
+   * The list area: the events, or the message templates of the same filter and range, counted
+   * (design canvas, page `logs-next`, board "LogsNext-groups"). An aggregation's table and a
+   * look-around are shown whatever this says; a tail is of events, so it ends the Groups view.
+   */
+  view: EventsView;
+  /** The Groups view's answer; null while there is none. */
+  groups: EventGroupsDto | null;
+  groupsState: GroupsState;
+  /** Why the groups were not answered (`failed`). */
+  groupsError: string;
+  /** "New only": the templates the server first saw inside the range. */
+  groupsNewOnly: boolean;
+  chartOpen: boolean;
+  zoomReturn: ZoomReturn | null;
+  /**
+   * The list does not start at the end of the window: it was moved to a bar of the chart, and
+   * there are newer rows above its first one.
+   */
+  hasNewer: boolean;
+  loadingNewer: boolean;
+  /**
+   * The row that was first before newer rows were put above it, with a number that changes on
+   * every such load: the page keeps the reader on that row instead of at the new top.
+   */
+  prependAnchor: { id: string; seq: number } | null;
+  /** Non-null while the page looks around one event; `events` is then its neighbours and itself. */
+  around: AroundState | null;
+  /**
+   * A row to bring to the middle of the list, with a number that changes each time: the event a
+   * look-around has just read the neighbours of.
+   */
+  centerOn: { id: string; seq: number } | null;
+  /** Changes each time "Back to results" puts the list back: the page puts the reader back in it. */
+  aroundReturn: number;
 }
 
 /**
@@ -196,6 +321,24 @@ export const EventsStore = signalStore(
     selectedEventPinned: null,
     newEventIds: EMPTY_IDS,
     aggregation: null,
+    volume: null,
+    volumeState: 'idle',
+    volumeError: '',
+    volumeLevels: null,
+    volumeLive: false,
+    view: 'events',
+    groups: null,
+    groupsState: 'idle',
+    groupsError: '',
+    groupsNewOnly: false,
+    chartOpen: loadChartOpen(),
+    zoomReturn: null,
+    hasNewer: false,
+    loadingNewer: false,
+    prependAnchor: null,
+    around: null,
+    centerOn: null,
+    aroundReturn: 0,
   })),
 
   withComputed((store) => {
@@ -224,10 +367,12 @@ export const EventsStore = signalStore(
      * answered the service clause — case-insensitively, under every spelling, inside `not` and
      * `or` — and the rows it returned are the answer; filtering them again here could only hide
      * some. For a draft, the selection is a preview: matched case-insensitively, as the server will.
+     * Not during a look-around: its rows are an event's neighbours, the filter is set aside, and
+     * a draft of one is a question about neither.
      */
     const displayedEvents = computed(() => {
       let evs = store.events();
-      const svcs = store.filterInput() === store.filter() ? EMPTY_SERVICES : selectedServices();
+      const svcs = store.around() !== null || store.filterInput() === store.filter() ? EMPTY_SERVICES : selectedServices();
       if (svcs.size > 0) {
         const wanted = new Set([...svcs].map(s => s.toLowerCase()));
         evs = evs.filter(e => wanted.has((e['@service'] ?? '').toLowerCase()));
@@ -247,7 +392,56 @@ export const EventsStore = signalStore(
       return [...svcs].sort();
     });
 
+    /**
+     * What the count says of the RANGE: every level's events, their sum, and how many of them
+     * the applied filter's levels take. Null where the loaded rows are all there is to count — a
+     * tail, an aggregation, a count that has sent nothing yet — and the chips then count rows,
+     * as they always did. During a look-around the count is of ITS hour and scope, so that is
+     * what the chips say.
+     */
+    const rangeCounts = computed(() => {
+      const frame = store.volume();
+      if (!frame || store.live() || store.volumeLive()) return null;
+      const byLevel: Record<string, number> = {};
+      let all = 0;
+      for (const series of frame.levels) {
+        byLevel[series.level.toLowerCase()] = series.count;
+        all += series.count;
+      }
+      const want = store.volumeLevels();
+      let matched = all;
+      if (want) {
+        matched = 0;
+        for (const level of want) matched += byLevel[level.toLowerCase()] ?? 0;
+      }
+      return { byLevel, all, matched };
+    });
+
+    /** The rows on the page, whatever the range holds. */
+    const loadedCount = computed(() => store.events().length);
+
+    /** The service a look-around is narrowed to; null for every service, and outside one. */
+    const aroundService = computed<string | null>(() => {
+      const around = store.around();
+      return around && around.scope === 'service' ? around.anchor['@service'] ?? null : null;
+    });
+
+    /** How many rows of a look-around came after its event, and how many before. */
+    const aroundSides = computed(() => {
+      const around = store.around();
+      if (!around) return null;
+      const list = store.events();
+      const at = list.findIndex(e => e.id === around.anchor.id);
+      return at < 0 ? { after: 0, before: 0 } : { after: at, before: list.length - at - 1 };
+    });
+
+    /**
+     * Events per level, keyed by the lower-case level name: over the whole range once the count
+     * has an answer ({@link rangeCounts}), over the loaded rows until then.
+     */
     const levelCounts = computed(() => {
+      const range = rangeCounts();
+      if (range) return range.byLevel;
       const counts: Record<string, number> = {};
       for (const ev of store.events()) {
         const lvl = (ev['@l'] ?? 'information').toLowerCase();
@@ -265,7 +459,25 @@ export const EventsStore = signalStore(
       return counts;
     });
 
-    const totalCount = computed(() => store.events().length);
+    /**
+     * How many events the applied query matches in the range — the N of "Showing 50 of N" — or
+     * the loaded rows while there is no count. Never less than what is on the page: a count that
+     * is still running has not reached the rows the list already shows.
+     */
+    const totalCount = computed(() => {
+      const range = rangeCounts();
+      return range ? Math.max(range.matched, store.events().length) : store.events().length;
+    });
+
+    /** The number on the ALL chip: every level's events in the range, which the level chips add up to. */
+    const allLevelsCount = computed(() => {
+      const range = rangeCounts();
+      return range ? Math.max(range.all, store.events().length) : store.events().length;
+    });
+
+    /** True while the range's numbers are a floor: the count is running, or stopped short. */
+    const countIsFloor = computed(() =>
+      rangeCounts() !== null && (store.volumeState() === 'counting' || store.volumeState() === 'partial'));
 
     /**
      * How many rows the live tail retains. Floored at {@link LIVE_BUFFER_MIN} so the buffer is
@@ -347,7 +559,9 @@ export const EventsStore = signalStore(
 
     return {
       activeLevels, selectedServices, displayedEvents, availableServices,
-      levelCounts, serviceCounts, totalCount, allLevelsActive, liveBufferSize,
+      levelCounts, serviceCounts, totalCount, allLevelsCount, loadedCount, countIsFloor,
+      aroundService, aroundSides,
+      allLevelsActive, liveBufferSize,
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
       isAggregation, tailless, restrictionCount,
@@ -365,6 +579,35 @@ export const EventsStore = signalStore(
     // new one starts, and both are disposed on destroy (via _disposeStreams).
     let querySub: Subscription | undefined;
     let liveSub: Subscription | undefined;
+    /** A page of NEWER rows on its way (see loadNewer): its own subscription, so it and an older page can both be in flight. */
+    let newerSub: Subscription | undefined;
+    let prependSeq = 0;
+    // ── The count behind the chart ───────────────────────────────────────
+    let volumeSub: Subscription | undefined;
+    /** The Groups view's request. */
+    let groupsSub: Subscription | undefined;
+    /** Asks a tail's chart again every few seconds; nothing else re-asks a count. */
+    let volumeTimer: ReturnType<typeof setInterval> | undefined;
+    /**
+     * The question the count on screen, or on its way, answers: the window, the bar width and
+     * the filter without its level picks. See loadVolume for what the same question asked again
+     * does; any other question clears the frame, because bars of another filter are not an
+     * approximation of this one.
+     */
+    let volumeKey = '';
+    /** What "Back to results" puts back; null outside a look-around. */
+    let aroundSaved: {
+      events: EventDto[]; hasMore: boolean; hasNewer: boolean; reload: boolean; error: string | null;
+      selectedId: string | null; selectedEventPinned: EventDto | null; selectedEvent: EventDto | null;
+      volume: EventCountsFrameDto | null; volumeState: VolumeState; volumeError: string;
+      volumeLevels: readonly string[] | null; volumeKey: string; volumeAt: number;
+    } | null = null;
+    /** A look-around's reads of rows, and its reads of which rows the filter matches. */
+    let aroundSubs: Subscription[] = [];
+    let aroundMarkSubs: Subscription[] = [];
+    let aroundSeq = 0;
+    /** When the last count came in whole (or stopped at its budget), by this browser's clock. */
+    let volumeAt = 0;
     // What the RUNNING tail was opened with — the only two things it carries. A mutation
     // that leaves both unchanged needs no reconnect (see loadEvents).
     let liveFilter = '';
@@ -580,6 +823,11 @@ export const EventsStore = signalStore(
       return d ? endOfMinuteIso(d) : undefined;
     }
 
+    /** The page's range as a request sends it now: for a count asked beside the list, of the same events. */
+    function queryRange(): { from: string; to?: string } {
+      return { from: getFromDate().toISOString(), to: getToDate() };
+    }
+
     /** Writes a preset's bounds as of now. `custom` leaves the current range untouched. */
     function applyPresetDates(preset: TimePreset): void {
       if (preset === 'custom') return;
@@ -602,12 +850,226 @@ export const EventsStore = signalStore(
         levels: null,
         size: store.pageSize() === 50 ? null : String(store.pageSize()),
         wrap: store.wrapMessages() ? '1' : null,
+        view: store.view() === 'groups' ? 'groups' : null,
+        new: store.view() === 'groups' && store.groupsNewOnly() ? '1' : null,
       };
       router.navigate([], { queryParams, replaceUrl: true });
     }
 
+    // ── The count behind the chart, the level chips and "of N" ──────────────────
+    function stopVolume(): void {
+      volumeSub?.unsubscribe();
+      volumeSub = undefined;
+      if (volumeTimer !== undefined) { clearInterval(volumeTimer); volumeTimer = undefined; }
+    }
+
+    /** No count: an aggregation's table has no events to chart, a tail's are counted for the open chart only. */
+    function clearVolume(): void {
+      stopVolume();
+      volumeKey = '';
+      if (store.volume() !== null || store.volumeState() !== 'idle')
+        patchState(store, { volume: null, volumeState: 'idle', volumeError: '', volumeLevels: null, volumeLive: false });
+    }
+
+    /**
+     * Counts what the applied query matches over its whole window (the list reads fifty of them).
+     *
+     * <p>ASKED WITHOUT THE LEVELS where they can be set aside ({@link splitLevels}): the answer
+     * is split by level whatever was asked, so one count gives every chip its number, and a chip
+     * toggled afterwards changes which series are drawn, not what has to be counted. It also
+     * leaves the server more filters it can answer from the events' headers alone.</p>
+     *
+     * <p>THE SAME QUESTION IS NOT ASKED TWICE IN A ROW. A level chip, a page size, Search pressed
+     * again: the window and what is left of the filter are what they were, so the count that is
+     * running goes on, and one that has just come in ({@link VOLUME_FRESH_MS}) stands. An older
+     * answer to the same question is asked again QUIETLY: it stays on screen until the new one
+     * is whole, where bars redrawn from the newest end would only be the same bars arriving
+     * twice. `force` asks regardless — Retry, and a tail's chart on its timer.</p>
+     *
+     * <p>During a tail the window is the last fifteen minutes and the count is for the chart
+     * only: the chips go on counting the rows the tail delivered. During a look-around it is the
+     * hour around the event, of its scope and without the filter.</p>
+     */
+    function volumeQuestion(now: number): {
+      key: string; filter: string | undefined; from: string; to: string; bucket: number;
+      live: boolean; levels: readonly string[] | null;
+    } {
+      const around = store.around();
+      if (around) {
+        // Whole minutes, the event's own in the middle: sixty bars, and the server lays its
+        // buckets on the same grid.
+        const fromMs = Math.floor(new Date(around.anchor['@t']).getTime() / 60_000) * 60_000 - AROUND_CHART_HALF_MS;
+        return {
+          key: `around|${around.anchor.id}|${around.scope}`,
+          filter: aroundFilter(around),
+          from: new Date(fromMs).toISOString(),
+          to: new Date(fromMs + 2 * AROUND_CHART_HALF_MS - 1).toISOString(),
+          bucket: AROUND_BUCKET_S, live: false, levels: null,
+        };
+      }
+      const live = store.live();
+      const fromMs = live ? now - VOLUME_LIVE_WINDOW_MS : getFromDate().getTime();
+      const toIso = live ? undefined : getToDate();
+      const toMs = toIso ? new Date(toIso).getTime() : now;
+      const split = splitLevels(store.filter());
+      const bucket = live ? VOLUME_LIVE_BUCKET_S : volumeBucketSeconds(toMs - fromMs);
+      const range = live ? 'live'
+        : store.timePreset() !== 'custom' ? store.timePreset()
+        : `${store.customFrom()}|${store.customTo()}`;
+      return {
+        key: `${range}|${bucket}|${split.rest}`,
+        filter: split.rest || undefined,
+        from: new Date(fromMs).toISOString(),
+        to: toIso ?? new Date(now).toISOString(),
+        bucket, live, levels: split.levels,
+      };
+    }
+
+    function loadVolume(force = false): void {
+      const now = Date.now();
+      const { key, filter, from, to, bucket, live, levels } = volumeQuestion(now);
+      const answered = store.volume() !== null
+        && (store.volumeState() === 'done' || store.volumeState() === 'partial');
+      const same = key === volumeKey;
+      if (same && !force && (volumeSub !== undefined || (answered && now - volumeAt < VOLUME_FRESH_MS))) {
+        patchState(store, { volumeLevels: levels });
+        return;
+      }
+
+      const quiet = same && answered;
+      volumeSub?.unsubscribe();
+      volumeSub = undefined;
+      volumeKey = key;
+      patchState(store, quiet
+        ? { volumeLevels: levels }
+        : { volume: null, volumeState: 'counting', volumeError: '', volumeLive: live, volumeLevels: levels });
+
+      let last: EventCountsFrameDto | null = null;
+      const publish = (frame: EventCountsFrameDto, whole: boolean) => patchState(store, frame.partial
+        ? { volume: frame, volumeState: 'partial', volumeError: frame.partial }
+        : whole ? { volume: frame, volumeState: 'done', volumeError: '' } : { volume: frame });
+
+      volumeSub = api.streamEventCounts({ filter, from, to, bucket }).subscribe({
+        next: frame => {
+          last = frame;
+          if (!quiet) publish(frame, false);
+        },
+        complete: () => {
+          volumeSub = undefined;
+          volumeAt = Date.now();
+          if (last) publish(last, true);
+          else if (!quiet) patchState(store, { volumeState: 'done' });
+        },
+        error: (err: Error) => {
+          volumeSub = undefined;
+          // The answer on screen is still an answer to this question; a refused re-ask leaves it.
+          if (quiet) return;
+          patchState(store, { volume: null, volumeState: 'failed', volumeError: err?.message || 'The count failed' });
+        },
+      });
+    }
+
+    /**
+     * Brings the count in line with what is on the page; every path that changes the question
+     * ends here. An aggregation has none. A tail has one only while the chart is open, asked
+     * again every {@link VOLUME_LIVE_EVERY_MS} — skipping a turn while the last is still out.
+     */
+    function refreshVolume(force = false): void {
+      if (volumeTimer !== undefined) { clearInterval(volumeTimer); volumeTimer = undefined; }
+      if (isAggregationQuery(store.filter()) || store.aggregation() !== null) { clearVolume(); return; }
+      if (store.live()) {
+        if (!store.chartOpen()) { clearVolume(); return; }
+        loadVolume(force);
+        volumeTimer = setInterval(() => { if (!volumeSub) loadVolume(true); }, VOLUME_LIVE_EVERY_MS);
+        return;
+      }
+      loadVolume(force);
+    }
+
+    /** Opens or collapses the chart, and remembers which. */
+    function toggleChart(): void {
+      const on = !store.chartOpen();
+      patchState(store, { chartOpen: on });
+      saveChartOpen(on);
+      if (store.live()) refreshVolume();   // a tail is counted for the open chart only
+    }
+
+    /** Asks the count again — the strip's Retry. */
+    function retryVolume(): void {
+      refreshVolume(true);
+    }
+
+    // ── The Groups view ─────────────────────────────────────────────────────
+    function clearGroups(): void {
+      groupsSub?.unsubscribe();
+      groupsSub = undefined;
+      if (store.groups() !== null || store.groupsState() !== 'idle')
+        patchState(store, { groups: null, groupsState: 'idle', groupsError: '' });
+    }
+
+    /**
+     * Counts the applied filter's events by message template, over the page's range. One answer,
+     * not a stream: the server reads the range from its newest end and says, in the answer, how
+     * far back it got. The rows of another question are not this one's, so they go at once.
+     */
+    function loadGroups(): void {
+      groupsSub?.unsubscribe();
+      patchState(store, { groups: null, groupsState: 'loading', groupsError: '' });
+      groupsSub = api.getEventGroups({
+        filter: store.filter() || undefined,
+        from: getFromDate().toISOString(),
+        to: getToDate(),
+        newOnly: store.groupsNewOnly(),
+      }).subscribe({
+        next: groups => {
+          patchState(store, { groups, groupsState: 'done' });
+          syncRoute();
+        },
+        error: (err: { error?: { error?: string } }) => {
+          // The server's own sentence where it sent one: a syntax error, a budget, a busy server.
+          patchState(store, { groupsState: 'failed', groupsError: err?.error?.error?.trim() || 'The groups could not be counted.' });
+        },
+      });
+    }
+
+    /**
+     * Shows the events or their groups. Either is the answer to the question on the page, so it is
+     * asked afresh — which ends a tail and a look-around: both are of events.
+     */
+    function setView(view: EventsView): void {
+      if (view === store.view()) return;
+      if (view === 'groups' && store.live()) endTail();
+      patchState(store, { view });
+      loadEvents();
+    }
+
+    /** "Show events" of a group: the list of the filter narrowed to its template. */
+    function showEvents(filter: string): void {
+      patchState(store, { view: 'events' });
+      applyFilter(filter);
+    }
+
+    /** The bell's "See all": every message first seen in the last day — the Groups view, new only, of no filter. */
+    function showNewMessages(): void {
+      if (store.live()) endTail();
+      patchState(store, {
+        view: 'groups', groupsNewOnly: true, filterInput: '', filter: '',
+        timePreset: DEFAULT_PRESET, zoomReturn: null,
+      });
+      loadEvents();
+    }
+
+    /** "New only": the templates first seen inside the range, or all of them. */
+    function setGroupsNewOnly(on: boolean): void {
+      if (on === store.groupsNewOnly()) return;
+      patchState(store, { groupsNewOnly: on });
+      if (store.view() === 'groups') loadGroups();
+    }
+
     // ── Actions ─────────────────────────────────────────────────────────────
     function loadEvents(): void {
+      // Another question was asked: its answer is what the page shows, not the look-around.
+      dropAround();
       // A preset is relative: it is resolved against the clock on every load rather than frozen
       // when it was picked, or a "Last 15 min" re-applied twenty minutes later would cover 35.
       applyPresetDates(store.timePreset());
@@ -624,11 +1086,31 @@ export const EventsStore = signalStore(
         liveSub?.unsubscribe();
         liveSub = undefined;
         querySub?.unsubscribe();
+        newerSub?.unsubscribe();
         clearNew();
         patchState(store, { live: false });
+        clearVolume();
+        clearGroups();
         loadAggregation(query);
         return;
       }
+
+      // The groups of the range, in place of its rows: the chart and the level chips stay, they
+      // count the same filter.
+      if (store.view() === 'groups') {
+        querySub?.unsubscribe();
+        newerSub?.unsubscribe();
+        clearNew();
+        liveWasRunning = false;
+        patchState(store, {
+          loading: false, error: null, events: [], aggregation: null, hasMore: false,
+          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+        });
+        refreshVolume();
+        loadGroups();
+        return;
+      }
+      clearGroups();
 
       // The other question a tail refuses, asked by "Every event of each trace…": it ends the tail too, and is a search.
       if (store.live() && hasSubquery(query)) stopLive();
@@ -645,13 +1127,27 @@ export const EventsStore = signalStore(
           startLive();
         return;
       }
+      loadList();
+      refreshVolume();
+    }
+
+    /**
+     * Reads the list's first page: the newest rows of the window, or — `top` given — the newest
+     * rows at or before that instant, for a list moved to a bar of the chart ({@link jumpTo}).
+     * The window, the filter and the count stay what they were; only where the list starts
+     * moves, and {@link loadNewer} reads back up from there.
+     */
+    function loadList(top?: string): void {
+      const query = store.filter();
       querySub?.unsubscribe();
+      newerSub?.unsubscribe();
       clearNew();
       liveWasRunning = false;
 
       patchState(store, {
         loading: true, error: null, events: [], aggregation: null, hasMore: true,
         selectedId: null, selectedEventPinned: null,
+        hasNewer: top !== undefined, loadingNewer: false,
       });
 
       const acc: EventDto[] = [];
@@ -659,7 +1155,7 @@ export const EventsStore = signalStore(
       querySub = api.streamEvents({
         filter: store.filter() || undefined,
         from: getFromDate().toISOString(),
-        to: getToDate(),
+        to: top ?? getToDate(),
         count: size,
         dir: 'backward',
         // The applied filter's levels, as in the tail: `activeLevels` reads the draft.
@@ -683,7 +1179,7 @@ export const EventsStore = signalStore(
           // take it at its word and run the query where it belongs instead of showing the
           // user a banner telling them to make an HTTP call. That makes the server's
           // tokeniser the single definition and the regex merely a fast path.
-          if (message.includes('/api/events/aggregate')) { loadAggregation(query); return; }
+          if (message.includes('/api/events/aggregate')) { clearVolume(); loadAggregation(query); return; }
 
           // Keep what arrived. A search stopped by the server's time budget reports an
           // error AFTER streaming real rows, and throwing them away leaves the user with
@@ -716,7 +1212,7 @@ export const EventsStore = signalStore(
       liveWasRunning = false;
       patchState(store, {
         loading: true, error: null, events: [], aggregation: null, hasMore: false,
-        selectedId: null, selectedEventPinned: null,
+        selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
       });
 
       querySub = api.aggregate({
@@ -743,7 +1239,8 @@ export const EventsStore = signalStore(
      * Triggered when the user scrolls near the bottom of the list.
      */
     function loadMore(): void {
-      if (store.live() || store.loading() || store.loadingMore() || !store.hasMore()) return;
+      // A look-around pages by its own two rows (loadAroundSide), never by the scroll.
+      if (store.around() || store.live() || store.loading() || store.loadingMore() || !store.hasMore()) return;
 
       const list = store.events();
       const last = list[list.length - 1];
@@ -800,6 +1297,394 @@ export const EventsStore = signalStore(
       });
     }
 
+    /**
+     * Loads the page of rows NEWER than the list's first one — the way back up after the list
+     * was moved to a bar of the chart. The server reads forward from the first row's (@t, id)
+     * cursor and sends oldest first; they go on top newest first.
+     */
+    function loadNewer(): void {
+      if (store.around() || store.live() || store.loading() || store.loadingNewer() || !store.hasNewer()) return;
+      const first = store.events()[0];
+      if (!first) return;
+
+      patchState(store, { loadingNewer: true, error: null });
+
+      const acc: EventDto[] = [];
+      const size = store.pageSize();
+      const land = (failure?: string) => {
+        const evs = store.events();
+        const seen = new Set(evs.map(e => e.id));
+        const fresh = acc.filter(e => !seen.has(e.id)).reverse();
+        patchState(store, {
+          loadingNewer: false,
+          // A full page may have more above it; a short one reached the end of the window. A
+          // page that failed is not asked for again by itself.
+          hasNewer: failure === undefined && acc.length >= size,
+          ...(failure === undefined ? {} : { error: failure }),
+          ...(fresh.length > 0
+            ? { events: [...fresh, ...evs], prependAnchor: { id: first.id, seq: ++prependSeq } }
+            : {}),
+        });
+      };
+      newerSub?.unsubscribe();
+      newerSub = api.streamEvents({
+        filter: store.filter() || undefined,
+        from: getFromDate().toISOString(),
+        to: getToDate(),
+        count: size,
+        dir: 'forward',
+        afterId: first.id,
+        afterTs: isoToDotNetUtcTicksString(first['@t']),
+        levels: levelsParam(store.activeLevels()),
+      }).subscribe({
+        next: ev => acc.push(ev),
+        complete: () => land(),
+        error: err => land((err as Error).message ?? 'Failed to load newer events'),
+      });
+    }
+
+    /**
+     * Moves the list to a bar of the chart: its first page is re-read to end with the bar's last
+     * instant. The range, the filter and the count do not change — a click looks, a drag zooms.
+     * A bar that ends at or after the window's own end is the head of the list.
+     */
+    function jumpTo(barEndMs: number): void {
+      // A look-around's chart shows where its event sits; its list is not the range's to move.
+      if (store.around() || store.aggregation() !== null || isAggregationQuery(store.filter())) return;
+      if (store.view() === 'groups') return;   // there is no list to move
+      const wasLive = store.live();
+      const to = getToDate();
+      const windowEnd = to ? new Date(to).getTime() : Date.now();
+      // A tail's chart is the last fifteen minutes whatever the range is. A bar the range does
+      // not reach has no rows of the range to show: the tail runs on.
+      if (wasLive && (barEndMs <= getFromDate().getTime() || barEndMs - VOLUME_LIVE_BUCKET_S * 1000 > windowEnd)) return;
+      if (wasLive) endTail();
+      // The To bound is inclusive and a bar's end is the next bar's start: one millisecond in.
+      if (barEndMs >= windowEnd) loadList();
+      else loadList(new Date(barEndMs - 1).toISOString());
+      // A tail's chart was its last fifteen minutes; the list is the range's again, so is the count.
+      if (wasLive) refreshVolume();
+    }
+
+    // ── Surrounding events ──────────────────────────────────────────────────────
+    /** The filter a look-around's reads carry: its event's service, or none. */
+    function aroundFilter(around: AroundState): string | undefined {
+      const service = around.scope === 'service' ? around.anchor['@service'] : undefined;
+      return service ? `@service = ${quoted(service)}` : undefined;
+    }
+
+    function stopAround(): void {
+      for (const sub of aroundSubs) sub.unsubscribe();
+      for (const sub of aroundMarkSubs) sub.unsubscribe();
+      aroundSubs = [];
+      aroundMarkSubs = [];
+    }
+
+    /** Ends a look-around with nothing put back: another question was asked, and is loading. */
+    function dropAround(): void {
+      if (!store.around()) return;
+      stopAround();
+      aroundSaved = null;
+      volumeKey = '';
+      patchState(store, { around: null });
+    }
+
+    /**
+     * Looks around `anchor`: the list becomes the events next to it in time — {@link AROUND_PAGE}
+     * after, itself, {@link AROUND_PAGE} before — of its service, with the filter set aside.
+     * Nothing of the question is changed: the filter, the range and the list are kept for
+     * {@link leaveAround}. Asked again from inside a look-around, it moves to the new event and
+     * still goes back to where the first one started.
+     */
+    function lookAround(anchor: EventDto): void {
+      if (store.aggregation() !== null || isAggregationQuery(store.filter())) return;
+      const from = store.around();
+      if (!from) {
+        if (store.live()) {
+          // The tail's rows are what is gone back to; its chart was its last fifteen minutes.
+          endTail();
+          clearVolume();
+        }
+        // A read still out is cancelled below, so what it had not delivered is read again on
+        // the way back — the whole list where its first page was the one in flight.
+        aroundSaved = {
+          events: store.events(), hasMore: store.hasMore(), hasNewer: store.hasNewer(),
+          reload: store.loading(), error: store.error(),
+          selectedId: store.selectedId(), selectedEventPinned: store.selectedEventPinned(),
+          selectedEvent: store.selectedEvent(),
+          volume: store.volume(), volumeState: store.volumeState(), volumeError: store.volumeError(),
+          volumeLevels: store.volumeLevels(), volumeKey, volumeAt,
+        };
+      }
+      querySub?.unsubscribe();
+      querySub = undefined;
+      newerSub?.unsubscribe();
+      newerSub = undefined;
+      clearNew();
+      liveWasRunning = false;
+
+      patchState(store, {
+        around: {
+          anchor,
+          // The same service by default; "All services" chosen once stays chosen.
+          scope: !anchor['@service'] ? 'all' : from ? from.scope : 'service',
+          matches: null, hasLater: false, hasEarlier: false, loadingLater: false, loadingEarlier: false,
+        },
+        selectedId: anchor.id, selectedEventPinned: anchor,
+        hasMore: false, hasNewer: false, loadingMore: false, loadingNewer: false,
+      });
+      loadAround();
+    }
+
+    /** "This service" or "All services": the same event, other neighbours. */
+    function setAroundScope(scope: AroundScope): void {
+      const around = store.around();
+      if (!around || around.scope === scope) return;
+      if (scope === 'service' && !around.anchor['@service']) return;
+      patchState(store, { around: { ...around, scope } });
+      loadAround();
+    }
+
+    /**
+     * Reads both sides of a look-around's event. Two ordinary reads from the event as a cursor,
+     * one each way, each nearest first; the event itself is in neither and is put between them
+     * here (the server holds to that in EventsAroundAnAnchorTests). The bound at the event's
+     * end of each read is a millisecond wide of it — the cursor is what splits the instant.
+     */
+    function loadAround(): void {
+      const around = store.around();
+      if (!around) return;
+      stopAround();
+      const anchor = around.anchor;
+      const at = new Date(anchor['@t']).getTime();
+      const filter = aroundFilter(around);
+      const cursor = { afterId: anchor.id, afterTs: isoToDotNetUtcTicksString(anchor['@t']) };
+
+      patchState(store, {
+        events: [anchor], loading: true, error: null,
+        around: { ...around, matches: null, hasLater: false, hasEarlier: false, loadingLater: false, loadingEarlier: false },
+      });
+
+      const later: EventDto[] = [];
+      const earlier: EventDto[] = [];
+      let open = 2;
+      let failure: string | undefined;
+      const land = () => {
+        if (--open > 0) return;
+        const now = store.around();
+        if (!now) return;
+        const rows = [
+          ...later.filter(e => e.id !== anchor.id).reverse(),
+          anchor,
+          ...earlier.filter(e => e.id !== anchor.id),
+        ];
+        patchState(store, {
+          events: rows, loading: false,
+          ...(failure === undefined ? {} : { error: failure }),
+          around: {
+            ...now,
+            // A full page may have more past it; a read that failed is not asked on by itself.
+            hasLater: failure === undefined && later.length >= AROUND_PAGE,
+            hasEarlier: failure === undefined && earlier.length >= AROUND_PAGE,
+          },
+          centerOn: { id: anchor.id, seq: ++aroundSeq },
+        });
+        markAround(rows, true);
+      };
+      const side = (into: EventDto[], dir: 'forward' | 'backward', from: number, to: number) =>
+        api.streamEvents({
+          filter, from: new Date(from).toISOString(), to: new Date(to).toISOString(),
+          count: AROUND_PAGE, dir, ...cursor,
+        }).subscribe({
+          next: ev => into.push(ev),
+          complete: land,
+          error: err => {
+            failure ??= (err as Error).message ?? 'Failed to load the surrounding events';
+            land();
+          },
+        });
+      aroundSubs = [
+        side(later, 'forward', at - 1, at + AROUND_REACH_MS),
+        side(earlier, 'backward', at - AROUND_REACH_MS, at + 1),
+      ];
+      refreshVolume();
+    }
+
+    /**
+     * Finds which of `rows` the set-aside filter matches — the dots — with one read of the
+     * filter itself over the time the rows span, in the look-around's scope. `fresh` starts the
+     * set over (a new event, another scope); otherwise the matches join the ones known.
+     *
+     * <p>Not an error on the page when it fails: the rows are right without it, and what is
+     * taken away is the dots and their legend — a row without a dot must not read as "does not
+     * match" when nobody could say.</p>
+     */
+    function markAround(rows: readonly EventDto[], fresh: boolean): void {
+      const around = store.around();
+      const applied = store.filter();
+      if (!around || !applied || rows.length === 0) return;
+      if (!fresh && around.matches === null) return;   // it could not be said for the rows before these
+      if (fresh) patchState(store, { around: { ...around, matches: EMPTY_IDS } });
+
+      let lo = Infinity, hi = -Infinity;
+      for (const row of rows) {
+        const t = new Date(row['@t']).getTime();
+        if (t < lo) lo = t;
+        if (t > hi) hi = t;
+      }
+      const scope = aroundFilter(around);
+      const onPage = new Set(rows.map(r => r.id));
+      const found: string[] = [];
+      const land = (known: boolean) => {
+        const now = store.around();
+        if (!now) return;
+        if (!known) { patchState(store, { around: { ...now, matches: null } }); return; }
+        if (now.matches === null || found.length === 0) return;
+        patchState(store, { around: { ...now, matches: new Set([...now.matches, ...found]) } });
+      };
+      aroundMarkSubs.push(api.streamEvents({
+        filter: scope ? `(${scope}) and (${applied})` : applied,
+        from: new Date(lo - 1).toISOString(),
+        to: new Date(hi + 1).toISOString(),
+        // Every row of the span is on the page but those sharing its two end instants.
+        count: rows.length + AROUND_PAGE,
+        dir: 'backward',
+      }).subscribe({
+        next: ev => { if (onPage.has(ev.id)) found.push(ev.id); },
+        complete: () => land(true),
+        error: () => land(false),
+      }));
+    }
+
+    /** "Load 50 later" and "Load 50 earlier": the next page past the newest row, or the oldest. */
+    function loadAroundSide(later: boolean): void {
+      const around = store.around();
+      if (!around || store.loading()) return;
+      if (later ? around.loadingLater || !around.hasLater : around.loadingEarlier || !around.hasEarlier) return;
+      const list = store.events();
+      const edge = later ? list[0] : list[list.length - 1];
+      if (!edge) return;
+      const at = new Date(around.anchor['@t']).getTime();
+      const edgeAt = new Date(edge['@t']).getTime();
+
+      patchState(store, {
+        error: null,
+        around: later ? { ...around, loadingLater: true } : { ...around, loadingEarlier: true },
+      });
+
+      const acc: EventDto[] = [];
+      const land = (failure?: string) => {
+        const now = store.around();
+        if (!now) return;
+        const evs = store.events();
+        const seen = new Set(evs.map(e => e.id));
+        const fresh = acc.filter(e => !seen.has(e.id));
+        const more = failure === undefined && acc.length >= AROUND_PAGE;
+        patchState(store, {
+          ...(failure === undefined ? {} : { error: failure }),
+          ...(fresh.length === 0 ? {}
+            : later ? { events: [...[...fresh].reverse(), ...evs], prependAnchor: { id: edge.id, seq: ++prependSeq } }
+            : { events: [...evs, ...fresh] }),
+          around: later
+            ? { ...now, loadingLater: false, hasLater: more }
+            : { ...now, loadingEarlier: false, hasEarlier: more },
+        });
+        markAround(fresh, false);
+      };
+      aroundSubs.push(api.streamEvents({
+        filter: aroundFilter(around),
+        from: new Date(later ? edgeAt - 1 : at - AROUND_REACH_MS).toISOString(),
+        to: new Date(later ? at + AROUND_REACH_MS : edgeAt + 1).toISOString(),
+        count: AROUND_PAGE,
+        dir: later ? 'forward' : 'backward',
+        afterId: edge.id,
+        afterTs: isoToDotNetUtcTicksString(edge['@t']),
+      }).subscribe({
+        next: ev => acc.push(ev),
+        complete: () => land(),
+        error: err => land((err as Error).message ?? 'Failed to load more of the surrounding events'),
+      }));
+    }
+
+    /**
+     * "Back to results": the list, the selection and the count are put back as they were when
+     * the look-around began. The filter and the range never changed.
+     */
+    function leaveAround(): void {
+      if (!store.around()) return;
+      const saved = aroundSaved;
+      stopAround();
+      stopVolume();
+      aroundSaved = null;
+      if (!saved || saved.reload) {
+        volumeKey = '';
+        patchState(store, { around: null });
+        loadEvents();
+        // The list is read again from its head, and a new read opens with nothing selected. The
+        // event that was open is opened again — pinned, for the list has yet to bring it back.
+        if (saved?.selectedId) {
+          patchState(store, {
+            selectedId: saved.selectedId,
+            selectedEventPinned: saved.selectedEventPinned ?? saved.selectedEvent,
+          });
+        }
+        return;
+      }
+      volumeKey = saved.volumeKey;
+      volumeAt = saved.volumeAt;
+      patchState(store, {
+        around: null,
+        events: saved.events, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
+        loading: false, loadingMore: false, loadingNewer: false, error: saved.error,
+        selectedId: saved.selectedId, selectedEventPinned: saved.selectedEventPinned,
+        volume: saved.volume, volumeState: saved.volumeState, volumeError: saved.volumeError,
+        volumeLevels: saved.volumeLevels, volumeLive: false,
+        aroundReturn: store.aroundReturn() + 1,
+      });
+      // A count that had its answer — whole, stopped at its budget, or refused — stands as it
+      // was, however long the look took: going back asks the server nothing. One that was still
+      // running was cancelled for the hour's, and a tail had none of the range: those are asked.
+      const answered = saved.volumeKey !== ''
+        && (saved.volumeState === 'done' || saved.volumeState === 'partial' || saved.volumeState === 'failed');
+      if (!answered) refreshVolume();
+    }
+
+    /**
+     * Zooms: the range becomes the selection — the list, the chips and the chart follow it — and
+     * the range it replaced is kept for {@link resetZoom}. A zoom inside a zoom keeps the FIRST
+     * range: "Reset zoom" goes back to where the reader was before any of them.
+     */
+    function zoomTo(startMs: number, endMs: number): void {
+      if (store.around()) return;
+      // A bar is a bucket of the server's grid, and the first and the last of them reach past
+      // the window they were counted in. The zoom is of what was asked, and of no time to come.
+      const now = Date.now();
+      if (!store.live()) {
+        const until = getToDate();
+        startMs = Math.max(startMs, getFromDate().getTime());
+        endMs = Math.min(endMs, until ? new Date(until).getTime() + 1 : now);
+      } else {
+        endMs = Math.min(endMs, now);
+      }
+      const { from, to } = zoomMinutes(startMs, endMs);
+      const back = store.zoomReturn()
+        ?? { preset: store.timePreset(), from: store.customFrom(), to: store.customTo() };
+      if (store.live()) endTail();
+      patchState(store, {
+        customFrom: fmtDateInput(from), customTo: fmtDateInput(to), timePreset: 'custom', zoomReturn: back,
+      });
+      loadEvents();
+    }
+
+    /** Puts back the range the reader had before zooming. */
+    function resetZoom(): void {
+      const back = store.zoomReturn();
+      if (!back || store.around()) return;
+      if (store.live()) endTail();
+      patchState(store, { timePreset: back.preset, customFrom: back.from, customTo: back.to, zoomReturn: null });
+      loadEvents();
+    }
+
     function search(): void {
       if (!store.canSearch()) return;
       patchState(store, { filter: store.filterInput() });
@@ -819,7 +1704,7 @@ export const EventsStore = signalStore(
     }
 
     function reset(): void {
-      patchState(store, { filterInput: '', filter: '', timePreset: DEFAULT_PRESET });
+      patchState(store, { filterInput: '', filter: '', timePreset: DEFAULT_PRESET, zoomReturn: null });
       loadEvents();
     }
 
@@ -833,8 +1718,8 @@ export const EventsStore = signalStore(
      * tail ignores the window, so the click would otherwise change the label and nothing else.
      */
     function setTimePreset(preset: TimePreset): void {
-      if (store.live()) stopLive();
-      patchState(store, { timePreset: preset });
+      if (store.live()) endTail();
+      patchState(store, { timePreset: preset, zoomReturn: null });
       loadEvents();
     }
 
@@ -848,8 +1733,8 @@ export const EventsStore = signalStore(
       const start = parseCustomDate(from);
       const end = to ? parseCustomDate(to) : null;
       if (!start || (to && (!end || end <= start))) return;
-      if (store.live()) stopLive();
-      patchState(store, { customFrom: from, customTo: to, timePreset: 'custom' });
+      if (store.live()) endTail();
+      patchState(store, { customFrom: from, customTo: to, timePreset: 'custom', zoomReturn: null });
       loadEvents();
     }
 
@@ -910,6 +1795,8 @@ export const EventsStore = signalStore(
     }
 
     function startLive(): void {
+      // A tail is a list of events arriving: it takes the page back from the groups.
+      if (store.view() === 'groups') { clearGroups(); patchState(store, { view: 'events' }); }
       // Unsubscribe first: this is also the restart path when the filter or the level
       // selection changes mid-tail, and leaving the old stream running would interleave
       // rows the new filter excludes.
@@ -920,6 +1807,8 @@ export const EventsStore = signalStore(
       // of history on top of the live rows, or sets an error banner while the live dot is on.
       querySub?.unsubscribe();
       querySub = undefined;
+      newerSub?.unsubscribe();
+      newerSub = undefined;
       // This is also the RESTART path — loadEvents reconnects when the filter or the level set
       // changes mid-tail — and it was the only reset in this file that emptied `newEventIds`
       // without cancelling what feeds it. Rows captured under the old query would then land on
@@ -927,13 +1816,17 @@ export const EventsStore = signalStore(
       // against state they no longer described.
       clearNew();
 
+      // A tail is another question too; and the rows of a look-around are not rows it continues.
+      const wasAround = store.around() !== null;
+      dropAround();
+
       const nextFilter = store.filter();
       const nextLevels = levelsParam(parseLevelsFromFilter(nextFilter));
       // Restarting on the SAME question is a continuation, not a new answer. This is a
       // deliberate softening of "nothing on screen may belong to a query other than the one in
       // the box": the guard is that the query is byte-identical, and when it is not, the list is
       // still emptied exactly as before.
-      const sameQuery = liveFilter === nextFilter && liveLevels === nextLevels;
+      const sameQuery = !wasAround && liveFilter === nextFilter && liveLevels === nextLevels;
       liveFilter = nextFilter;
       liveLevels = nextLevels;
       received = 0;
@@ -954,7 +1847,11 @@ export const EventsStore = signalStore(
 
       patchState(store, {
         live: true, error: null, newEventIds: EMPTY_IDS,
+        // The read cancelled above — a list's page, a look-around's two sides — is not coming.
+        loading: false, loadingMore: false,
         livePending: 0, liveRate: 0, liveReceived: 0, liveDropped: 0,
+        // A tail is the head of the stream: nothing is "newer" than where it writes.
+        hasNewer: false, loadingNewer: false,
         // The table belongs to the query it came from. Leaving it up while a tail runs put a
         // snapshot of totals on screen with the live dot lit beside it.
         aggregation: null,
@@ -963,13 +1860,16 @@ export const EventsStore = signalStore(
         // down. Forcing follow there would answer "I was reading this" by writing over it.
         // Where the list IS cleared there is nothing to be parked in front of, so the head is
         // the only sensible place to be.
+        // And below an emptied list there may be anything: what was known of the old one's end
+        // (a short page, a look-around's fifty) says nothing of the rows under the tail's.
         ...(continues ? {} : {
-          events: [], selectedId: null, selectedEventPinned: null, liveFollow: true,
+          events: [], selectedId: null, selectedEventPinned: null, liveFollow: true, hasMore: true,
         }),
       });
 
       liveWasRunning = true;
       openTail(from);
+      refreshVolume();
     }
 
     /**
@@ -1017,6 +1917,7 @@ export const EventsStore = signalStore(
           landEverything();
           clearNew();
           patchState(store, { live: false, error: err?.message || 'Live tail stopped' });
+          refreshVolume();
         },
       });
     }
@@ -1033,6 +1934,16 @@ export const EventsStore = signalStore(
      * something the user asks for rather than something stop implies.</p>
      */
     function stopLive(): void {
+      endTail();
+      // The chips and the chart go back to the range; the rows stay the tail's.
+      refreshVolume();
+    }
+
+    /**
+     * {@link stopLive} without the count: for a path that goes on to load, which asks for the
+     * count of what it loads — asking here as well would start one only to cancel it.
+     */
+    function endTail(): void {
       patchState(store, { live: false });
       liveSub?.unsubscribe();
       liveSub = undefined;
@@ -1063,6 +1974,8 @@ export const EventsStore = signalStore(
       flushLive();
       cancelFlushHandle();
       patchState(store, { liveRate: 0 });
+      stopVolume();                       // a hidden tab asks for no chart either
+      volumeKey = '';                     // and the count it may have cut short is not "on its way"
     }
 
     /**
@@ -1083,6 +1996,7 @@ export const EventsStore = signalStore(
       const floor = new Date(Date.now() - SEED_WINDOW_MS).toISOString();
       const newest = held[0]?.['@t'] ?? store.events()[0]?.['@t'];
       openTail(newest && newest > floor ? newest : floor);
+      refreshVolume();
     }
 
     /**
@@ -1136,7 +2050,9 @@ export const EventsStore = signalStore(
      * user still had on screen.</p>
      */
     function retry(): void {
-      if (liveWasRunning) startLive(); else loadEvents();
+      if (store.around()) loadAround();
+      else if (liveWasRunning) startLive();
+      else loadEvents();
     }
 
     function toggleLive(): void {
@@ -1158,12 +2074,13 @@ export const EventsStore = signalStore(
      * so the picked event stays inside an otherwise sub-minute (± seconds) window.
      */
     function seek(from: Date, to: Date): void {
-      if (store.live()) stopLive();
+      if (store.live()) endTail();
       const floorMin = (d: Date) => new Date(Math.floor(d.getTime() / 60_000) * 60_000);
       patchState(store, {
         customFrom: fmtDateInput(floorMin(from)),
         customTo: fmtDateInput(floorMin(to)),
         timePreset: 'custom',
+        zoomReturn: null,
       });
       loadEvents();
     }
@@ -1179,14 +2096,15 @@ export const EventsStore = signalStore(
         customFrom: fmtDateInput(new Date(fromIso)),
         customTo: fmtDateInput(new Date(toIso)),
         timePreset: 'custom',
+        zoomReturn: null,
       });
       loadEvents();
     }
 
     /** A row's timestamp was chosen as the start/end of the active time range. */
     function onTimeRangeBound(e: { side: 'from' | 'to'; date: Date }): void {
-      if (e.side === 'from') patchState(store, { customFrom: fmtDateInput(e.date), timePreset: 'custom' });
-      else patchState(store, { customTo: fmtDateInput(e.date), timePreset: 'custom' });
+      if (e.side === 'from') patchState(store, { customFrom: fmtDateInput(e.date), timePreset: 'custom', zoomReturn: null });
+      else patchState(store, { customTo: fmtDateInput(e.date), timePreset: 'custom', zoomReturn: null });
       loadEvents();
     }
 
@@ -1265,7 +2183,8 @@ export const EventsStore = signalStore(
           patch.timePreset = 'custom';
         }
       }
-      if (windowMoved && store.live()) stopLive();
+      if (windowMoved && store.live()) endTail();
+      if (windowMoved) patch.zoomReturn = null;
 
       if (PAGE_SIZE_OPTIONS.includes(draft.pageSize)) patch.pageSize = draft.pageSize;
       if (draft.wrap !== store.wrapMessages()) {
@@ -1297,6 +2216,7 @@ export const EventsStore = signalStore(
       const urlLevels = qp.get('levels');
       const urlSize = Number(qp.get('size'));
       const urlWrap = qp.get('wrap');
+      const urlGroups = qp.get('view') === 'groups';
 
       // A preset is relative, so a link carrying one opens on that preset from NOW — the `from`
       // beside it is only where the window started when the link was made. Explicit bounds are
@@ -1308,6 +2228,8 @@ export const EventsStore = signalStore(
         filterInput: urlFilter, filter: urlFilter, timePreset,
         // The link's own wrap wins; without one, the page comes back the way it was left.
         wrapMessages: urlWrap === null ? loadWrap() : urlWrap === '1',
+        view: urlGroups ? 'groups' : 'events',
+        groupsNewOnly: urlGroups && qp.get('new') === '1',
       };
       if (PAGE_SIZE_OPTIONS.includes(urlSize)) patch.pageSize = urlSize;
       if (timePreset === 'custom') { patch.customFrom = urlFrom; patch.customTo = urlTo; }
@@ -1341,6 +2263,10 @@ export const EventsStore = signalStore(
     function _disposeStreams(): void {
       querySub?.unsubscribe();
       liveSub?.unsubscribe();
+      newerSub?.unsubscribe();
+      stopAround();
+      stopVolume();
+      groupsSub?.unsubscribe();
       cancelFlushHandle();
       pending = [];
       held = [];
@@ -1350,9 +2276,25 @@ export const EventsStore = signalStore(
     }
 
     return {
+      setView,
+      setGroupsNewOnly,
+      retryGroups: loadGroups,
+      showEvents,
+      showNewMessages,
+      queryRange,
       initFromUrl,
       loadEvents,
       loadMore,
+      loadNewer,
+      jumpTo,
+      zoomTo,
+      resetZoom,
+      toggleChart,
+      retryVolume,
+      lookAround,
+      setAroundScope,
+      loadAroundSide,
+      leaveAround,
       search,
       applyFilter,
       setFilterInput,

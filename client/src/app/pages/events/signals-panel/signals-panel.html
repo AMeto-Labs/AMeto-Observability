@@ -29,6 +29,26 @@
     }
   }
 
+  <!-- ── New messages · 24 h ─────────────────────────────────────────────── -->
+  @if (newMessages().length) {
+    <div class="sig-section-label sig-section-label--new">
+      <lucide-icon name="sparkles" [size]="12" [strokeWidth]="1.9" />
+      <span>New messages · 24 h</span>
+      <span class="sig-count">{{ newMessageCount() }}</span>
+      <button type="button" class="sig-link" (click)="newMessagesRequested.emit()">See all</button>
+    </div>
+    @for (m of newMessages(); track m.template) {
+      <div class="sig-new" [class.sig-new--fixed]="!m.canApply" [attr.data-level]="m.level"
+           (click)="applyNewMessage(m)" [title]="m.template">
+        <div class="sig-new-l1">
+          <span class="sig-badge">{{ m.levelShort }}</span>
+          <span class="sig-new-tpl" [innerHTML]="m.html"></span>
+        </div>
+        <div class="sig-new-l2">{{ m.meta }}</div>
+      </div>
+    }
+  }
+
   <!-- ── Search history (shared with the Traces/Metrics panels) ──────────── -->
   <app-search-history scope="logs" (querySelected)="apply($event)" />
 </div>

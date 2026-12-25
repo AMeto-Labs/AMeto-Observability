@@ -9,10 +9,15 @@ namespace Ameto.Query.Tests;
 
 /// <summary>
 /// Covers the gap between <c>FilterEvaluatorTests</c> (which never builds an index) and
-/// <c>SegmentIndexCodecFormatTests</c> (which never compiles a filter): real events, a real
-/// segment index, and the exact prefilter <c>QueryExecutor</c> runs against it — bloom gate,
-/// <c>MightContain</c> gate, then <c>LookupIntersect</c> candidate narrowing — before the
-/// surviving rows are evaluated.
+/// <c>PageIndexTests</c> (which never compiles a filter): real events, a real page-index
+/// section over them — one row a page, so a page left is a row left — and the question
+/// <c>QueryExecutor</c> puts to it for a compiled filter (<see cref="PageSectionProbe"/>), before
+/// the surviving rows are evaluated.
+///
+/// <para>What is at stake is rows, not speed. A section that knows no bucket an equality is
+/// filed in is asked whether any row has the property at all, and where none has, the group is
+/// dropped unread. So a hint keyed to a bucket the builder never writes, or to a field it files
+/// nowhere, does not merely fail to narrow: it rules out the rows it was for.</para>
 ///
 /// <para>Every defect in this class was invisible to both existing suites because the hot
 /// tier consults no index at all: a filter matched while the events were in memory and
@@ -43,9 +48,7 @@ public sealed class IndexHintKeyTests : IDisposable
     private readonly HotTierSegment   _hot  = new(16, 64 * 1024);
     private readonly StringInternPool _pool = new();
     private readonly List<LogEvent>   _events;
-    private readonly byte[]           _invertedBytes;
-    private readonly byte[]           _trigramBytes;
-    private readonly byte[]           _bloomBytes;
+    private readonly byte[]           _section;
 
     public IndexHintKeyTests()
     {
@@ -82,11 +85,7 @@ public sealed class IndexHintKeyTests : IDisposable
         _hot.Freeze();
         _events = [.. _hot.ReadAll(_pool)];
 
-        var builder = new SegmentIndexBuilder(_hot.Count);
-        builder.Build(_hot, _pool);
-        _invertedBytes = builder.SerialisedInvertedIndex;
-        _trigramBytes  = builder.SerialisedTrigramIndex;
-        _bloomBytes    = builder.SerialisedBloomFilter;
+        _section = PageSectionProbe.OneRowAPage(_hot, _pool);
     }
 
     public void Dispose() => _hot.Dispose();
@@ -150,8 +149,8 @@ public sealed class IndexHintKeyTests : IDisposable
 
     /// <summary>
     /// The positive question is answered BY the marker, not merely in spite of it: the
-    /// prefilter hands back the two rows that carry an exception, and the row without one is
-    /// never read.
+    /// section leaves the two rows that carry an exception, and the row without one is never
+    /// read.
     /// </summary>
     [Theory]
     [InlineData("has(@x)")]
@@ -175,9 +174,9 @@ public sealed class IndexHintKeyTests : IDisposable
         Assert.Null(candidates);
     }
 
-    // ── Coverage axis: fields no inverted bucket holds ────────────────────────
+    // ── Coverage axis: fields no bucket holds ────────────────────────────────────
     // The hint must be suppressed entirely. A hint here is unanswerable, and the index
-    // answered "no matching events", which dropped the segment.
+    // answers "no matching events", which drops the group.
 
     [Fact] public void MessageTemplateAt()      => AssertIndexPath($"@mt = '{ShippedTpl}'", 9001);
     [Fact] public void MessageTemplatePascal()  => AssertIndexPath($"MessageTemplate = '{ShippedTpl}'", 9001);
@@ -318,12 +317,12 @@ public sealed class IndexHintKeyTests : IDisposable
         Assert.True(Prefilter(filter, out _));
     }
 
-    // ── Trigram coverage axis: the same defect, one index over ────────────────
-    // SegmentTrigramIndex.Lookup reads a missing trigram in a POPULATED index as proof of
-    // absence, so a substring/prefix hint on text the builder never trigrammed drops the
-    // segment exactly as fatally as the seed defect's unanswerable bucket name did. The
-    // builder trigrams the message template, the exception type and message, and property
-    // values — never a hex id, a level, an event id, a service name or a stack trace.
+    // ── Text coverage axis: the same defect, asked as text ─────────────────────
+    // A page that holds none of a text's trigrams is ruled out, so a substring or prefix hint
+    // on text the builder never cuts drops the rows exactly as fatally as the seed defect's
+    // unanswerable bucket name did. The builder cuts the message template, the exception type
+    // and message, and property values — never a hex id, a level, an event id, a service name,
+    // an inner exception's type or a stack trace.
 
     [Fact] public void ContainsTraceId()      => AssertIndexPath($"contains(@tr, '{TraceHex[..8]}')", 9001);
     [Fact] public void StartsWithTraceId()    => AssertIndexPath($"startsWith(@tr, '{TraceHex[..8]}')", 9001);
@@ -346,20 +345,20 @@ public sealed class IndexHintKeyTests : IDisposable
 
     /// <summary>
     /// The LIKE single-character wildcard is a PATTERN character, not a character of the
-    /// value: hinting the raw <c>ae_dxb</c> looks up trigrams the event never had.
+    /// value: hinting the raw <c>ae_dxb</c> asks for trigrams the event never had.
     /// </summary>
     [Fact] public void LikeSingleCharWildcard() => AssertIndexPath("Region like 'ae_dxb'", 9001);
 
     [Fact] public void LikeSingleCharWildcardMidPattern() => AssertIndexPath("Region like '%e_dx%'", 9001);
 
-    // ── The trigram index must still narrow, not just stop being wrong ────────
+    // ── Text must still narrow, not just stop being wrong ─────────────────────
 
     [Fact]
     public void AbsentTrigramInCoveredText_StillSkipsTheSegment()
     {
-        // The message template IS trigrammed, so its silence is proof and must keep pruning.
+        // The message template IS cut into trigrams, so its silence is proof and must keep pruning.
         var filter = CompiledFilter.Compile("contains(@mt, 'zzqqxx')");
-        Assert.False(Prefilter(filter, out _), "trigrammed text the index lacks must still skip the segment");
+        Assert.False(Prefilter(filter, out _), "text the index covers and lacks must still skip the segment");
     }
 
     // ── Value type-form axis: the index is typed, the scan coerces ────────────
@@ -372,48 +371,22 @@ public sealed class IndexHintKeyTests : IDisposable
     [Fact] public void DoubleLiteral()        => AssertIndexPath("Ratio = 2.5", 9001);
 
     // A quoted numeral spelled otherwise than the stored number: the scan coerces both sides to
-    // a double, but the bloom holds only the stored spelling, "12345" — which is the SECOND plain
-    // form of these literals, not the first. A gate that probed one form dropped the segment.
+    // a double, but the index holds only the stored number, 12345 — which is the SECOND form of
+    // these literals, not the first. A question that asked one form dropped the segment.
     [Fact] public void QuotedIntegerSpelledAsDecimal() => AssertIndexPath("Score = '12345.0'", 9001);
     [Fact] public void QuotedIntegerWithLeadingZero()  => AssertIndexPath("Score = '012345'", 9001);
-
-    /// <summary>
-    /// The THIRD plain form, the host culture's spelling, and the only one a segment written before
-    /// the index went invariant can match: on a <c>ru-KZ</c> host that build filed 2.5 as "2,5" in
-    /// the bloom and "\0d2,5" in the bucket. <c>Ratio = '2.50'</c> probes "2.50", then "2.5", then
-    /// "2,5" — third. No segment this build writes can need the third form (an integral double's
-    /// round-trip spelling is its digits, already the second), so this one is built by hand, in
-    /// the old shape, and the culture is pinned: on an en-US or invariant host the culture form
-    /// does not exist.
-    /// </summary>
-    [Fact]
-    public void QuotedDecimalAgainstALegacySegmentSpelledInTheHostCulture()
-    {
-        var saved = System.Globalization.CultureInfo.CurrentCulture;
-        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("ru-KZ");
-        try
-        {
-            var inv = new SegmentInvertedIndex();
-            inv.AddSpan(0, "Ratio", "\u0000d2,5");
-            var bloom = SegmentBloomFilter.Create(64);
-            bloom.Add("2,5");
-            byte[] invBytes = inv.Serialise(), bloomBytes = bloom.Serialise();
-            bloom.Dispose();
-
-            var filter = CompiledFilter.Compile("Ratio = '2.50'");
-            using var index = SegmentIndexView.OverSections(null, "legacy.seg", 0, invBytes, default, bloomBytes);
-            Assert.True(QueryExecutor.PassesBloomGate(filter, index), "the bloom gate dropped a legacy segment holding the value");
-            Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, out uint[]? candidates));
-            Assert.Equal([0u], candidates!);
-        }
-        finally { System.Globalization.CultureInfo.CurrentCulture = saved; }
-    }
 
     [Fact]
     public void WrongNumericValue_StillSkipsTheSegment()
     {
-        var filter = CompiledFilter.Compile("Score = 999");
-        Assert.False(Prefilter(filter, out _));
+        // A page's filter errs towards reading, and on a page of one row a wrong number in
+        // fifteen or so is its error (999 is one, here). So the claim is put to two hundred
+        // numbers no row holds: a question that asked nothing, or a bucket the section does not
+        // know, would leave the pages for every one of them.
+        int skipped = 0;
+        for (int wrong = 900; wrong < 1100; wrong++)
+            if (!Prefilter(CompiledFilter.Compile($"Score = {wrong}"), out _)) skipped++;
+        Assert.True(skipped >= 170, $"only {skipped} of 200 numbers no row holds were ruled out");
     }
 
     // ── The constants BuiltinFields hints with must name real buckets ─────────
@@ -425,19 +398,17 @@ public sealed class IndexHintKeyTests : IDisposable
     [InlineData(ClefFields.ServiceName,        "Auth.API",   1u)]
     public void HintKey_NamesABucketTheBuilderWrote(string indexKey, string value, uint offset)
     {
-        // If a constant here ever stops matching what SegmentIndexBuilder writes, the lookup
-        // returns null ("unknown property") instead of the event — which is the whole defect,
-        // caught at the seam rather than through a filter expression.
-        var idx = SegmentIndexReader.Load(_invertedBytes, _trigramBytes, _bloomBytes);
-        Assert.Equal([offset], idx.LookupIntersect([(indexKey, (object?)value)]));
+        // If a constant here ever stops matching what the builder files under, the section does
+        // not know the bucket and leaves every page instead of the event's own — which is the
+        // whole defect, caught at the seam rather than through a filter expression.
+        Assert.Equal([(int)offset], PageSectionProbe.PagesHolding(_section, _events.Count, indexKey, value));
     }
 
     [Fact]
     public void TraceAndSpanHintKeys_NameBucketsTheBuilderWrote()
     {
-        var idx = SegmentIndexReader.Load(_invertedBytes, _trigramBytes, _bloomBytes);
-        Assert.Equal([0u], idx.LookupIntersect([(ClefFields.TraceId, (object?)TraceHex)]));
-        Assert.Equal([0u], idx.LookupIntersect([(ClefFields.SpanId,  (object?)SpanHex)]));
+        Assert.Equal([0], PageSectionProbe.PagesHolding(_section, _events.Count, ClefFields.TraceId, TraceHex));
+        Assert.Equal([0], PageSectionProbe.PagesHolding(_section, _events.Count, ClefFields.SpanId,  SpanHex));
     }
 
     // ── The index must still narrow, not just stop being wrong ────────────────
@@ -509,32 +480,20 @@ public sealed class IndexHintKeyTests : IDisposable
     }
 
     /// <summary>
-    /// Runs <c>QueryExecutor</c>'s own prefilter over this fixture's segment: the phase-1
-    /// bloom gate on the equality hint, then phase-2's definitive <c>MightContain</c>,
-    /// trigram offsets and inverted narrowing. Returns false when the segment would be
-    /// dropped outright.
+    /// Puts the filter's question to this fixture's section as <c>QueryExecutor</c> does
+    /// (<see cref="PageSectionProbe.PagesFor"/>). Returns false when no page is left — the group
+    /// would be dropped outright; <paramref name="candidates"/> are the rows of the pages left,
+    /// and null when the filter asks the index nothing.
     ///
-    /// <para>These are the production methods, not a copy of them. A copy passed this suite
-    /// green while <c>PrefilterSegmentsAsync</c> itself was reverted to a losing version —
-    /// which is precisely the failure these tests exist to catch.</para>
+    /// <para>The question is the production one, not a copy of it. A copy passed this suite
+    /// green while the prefilter itself was reverted to a losing version — which is precisely
+    /// the failure these tests exist to catch.</para>
     /// </summary>
     private bool Prefilter(CompiledFilter filter, out uint[]? candidates)
     {
-        candidates          = null;
-        var trigramHints    = filter.GetTrigramHints();
-        var invertedHints   = filter.GetInvertedHints();
-        bool hasIndexHint   = !filter.IsMatchAll && filter.TryGetIndexHint(out _, out _);
-
-        // The executor's own fast path: nothing to ask the index, so nothing may be dropped.
-        if (!hasIndexHint && invertedHints.Count == 0 && trigramHints.Count == 0)
-            return true;
-
-        // The view production opens per group — here over this fixture's sections, with a memo
-        // of its own — so the gate and the narrowing below are the very calls the executor makes.
-        using var index = SegmentIndexView.OverSections(null, "fixture.seg", 0, _invertedBytes, _trigramBytes, _bloomBytes);
-        if (hasIndexHint && !QueryExecutor.PassesBloomGate(filter, index)) return false;
-
-        return QueryExecutor.TryNarrowWithIndex(filter, index, out candidates);
+        int[]? pages = PageSectionProbe.PagesFor(_section, _events.Count, filter);
+        candidates = pages is null ? null : [.. pages.Select(static p => (uint)p)];
+        return pages is not { Length: 0 };
     }
 
     // ── Fixture helpers ───────────────────────────────────────────────────────

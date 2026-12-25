@@ -150,7 +150,7 @@ public sealed class HotHeaderPushdownTests : IDisposable
         string field, string typed, string canonical)
     {
         // The index files ids as lowercase hex; the hint must be that spelling, not the
-        // user's, so the posting-list lookup and the bloom probe see the value stored.
+        // user's, so a page's filter is asked for the value as it is stored.
         var f = CompiledFilter.Compile($"{field} = '{typed}'");
         var hints = f.GetInvertedHints();
         Assert.Single(hints);

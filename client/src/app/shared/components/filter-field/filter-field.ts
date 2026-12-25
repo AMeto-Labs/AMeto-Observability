@@ -43,6 +43,11 @@ export class FilterFieldComponent {
   readonly maxRows = input<number | null>(null);
   /** Marks the field as holding an expression the parser refused. */
   readonly invalid = input(false);
+  /**
+   * The expression is set aside for now: shown greyed with an `off` badge after it, and not
+   * editable — it is what will apply again, not what is being asked.
+   */
+  readonly off = input(false);
 
   /** Enter with no suggestion to accept. */
   readonly submitted = output<void>();
@@ -85,6 +90,7 @@ export class FilterFieldComponent {
   }
 
   onInput(value: string): void {
+    if (this.off()) return;
     this.value.set(value);
     const el = this.area().nativeElement;
     const caret = el.selectionStart ?? value.length;
@@ -104,6 +110,8 @@ export class FilterFieldComponent {
 
   /** Enter → submit (or accept a suggestion); Ctrl+Space → open the popup; ↑/↓/Tab/Esc → move. */
   onKeydown(e: KeyboardEvent): void {
+    // Off, it neither suggests nor submits: Enter would run the very filter that is set aside.
+    if (this.off()) { if (e.key === 'Enter') e.preventDefault(); return; }
     if (e.ctrlKey && e.code === 'Space') { e.preventDefault(); this.openAtCaret(); return; }
 
     // The phone's keyboard has a Search key and no arrows: Enter submits whatever the strip is

@@ -72,7 +72,7 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Program Files + service registration both require elevation.
 PrivilegesRequired=admin
-; .NET 10 supports Windows 10 1607+ / Server 2016+.
+; .NET 11 supports Windows 10 1607+ / Server 2016+.
 MinVersion=10.0.14393
 
 #if Arch == "x64"

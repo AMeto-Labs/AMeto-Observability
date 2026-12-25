@@ -11,7 +11,9 @@ import { AuthService } from '../../../../core/services/auth.service';
 import { SearchHistoryService } from '../../../../core/services/search-history.service';
 import { ViewportService } from '../../../../core/services/viewport.service';
 import { EventsStore } from '../../store/events.store';
+import { EventsViewSwitchComponent } from '../events-view-switch/events-view-switch';
 import { BUILTIN_SUGGESTIONS, LEVEL_ITEMS } from '../../store/events-filter.util';
+import { fmtShort } from '../../store/events-volume.util';
 
 /** The phone's suggestion strip holds this many chips; the rest is a letter away. */
 const PHONE_SUGGEST_MAX = 12;
@@ -33,7 +35,7 @@ const PHONE_RECENT_MAX = 5;
  */
 @Component({
   selector: 'app-events-toolbar',
-  imports: [LucideAngularModule, NgTemplateOutlet, FilterFieldComponent],
+  imports: [LucideAngularModule, NgTemplateOutlet, FilterFieldComponent, EventsViewSwitchComponent],
   templateUrl: './events-toolbar.html',
   styleUrls: ['./events-toolbar.scss', './events-toolbar.responsive.scss'],
   host: { style: 'display: contents' },
@@ -135,14 +137,15 @@ export class EventsToolbarComponent {
   }
 
   /** The phone field's × : the same as the toolbar's Clear filter. */
+  /** A look-around sets the applied filter aside: the field shows it greyed, with `off`. */
+  readonly filterOff = computed(() => this.store.around() !== null && this.store.filter() !== '');
+
   clearFilter(): void {
     this.store.applyFilter('');
   }
 
-  fmtCount(n: number | undefined): string {
-    if (!n) return '0';
-    return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
-  }
+  /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
+  readonly fmtCount = fmtShort;
 
   isLevelActive(level: string): boolean {
     return this.store.activeLevels().has(level);

@@ -193,6 +193,14 @@ lucide-icon {
   color: var(--error);
 }
 
+/* The one action of a menu that leads somewhere of its own ("Surrounding events"). */
+.ctx-menu button.accent {
+  color: var(--accent);
+}
+.ctx-menu button.accent lucide-icon {
+  opacity: 1;
+}
+
 .ctx-menu hr {
   border: none;
   border-top: 1px solid var(--border);

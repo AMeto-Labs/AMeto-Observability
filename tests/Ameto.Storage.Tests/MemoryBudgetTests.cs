@@ -35,26 +35,22 @@ public sealed class MemoryBudgetTests
 
         Assert.Equal((long)(384 * MB * 0.25), b.ManagedBuildBytes);   //  96 MB
         Assert.Equal((long)(512 * MB * 0.25), b.NativeTierBytes);     // 128 MB
-        Assert.Equal((long)(384 * MB * 0.12), b.IndexCacheBytes);     //  46 MB
         Assert.Equal((long)(384 * MB * 0.12), b.RegexCacheBytes);     //  46 MB: one pattern grown to its cap, beside the ordinary ones
         Assert.Equal((long)(384 * MB * 0.06), b.LogOwnTextBytes);     //  23 MB of the live log tier's own text
         Assert.True(b.IsConstrained);
 
-        // The index cache's NATIVE share (bloom bits) is the second budget taken of the
-        // CONTAINER rather than of the heap limit, and that choice is the whole point of having
-        // it: 5 % of 512 MB is 25.6 MB, where 5 % of the 384 MB heap limit would be 20.1 MB —
-        // managed headroom spent on bytes the GC cannot see. Spelled out in bytes as well as in
-        // the formula, so swapping the base under it fails here rather than moving with it.
-        Assert.Equal(26_843_545L, b.IndexCacheNativeBytes);
-        Assert.Equal((long)(512 * MB * 0.05), b.IndexCacheNativeBytes);
-        Assert.NotEqual((long)(384 * MB * 0.05), b.IndexCacheNativeBytes);
-        Assert.True(b.IndexCacheNativeBytes < b.IndexCacheBytes,
-            "the native ceiling is a backstop on part of the cache, never larger than the whole");
+        // The native share is the one budget taken of the CONTAINER rather than of the heap
+        // limit, and that choice is the whole point of having two limits: a quarter of 512 MB
+        // is 128 MB, where a quarter of the 384 MB heap limit would be 96 MB. Spelled out in
+        // bytes as well as in the formula, so swapping the base under it fails here rather than
+        // moving with it.
+        Assert.Equal(134_217_728L, b.NativeTierBytes);
+        Assert.NotEqual((long)(384 * MB * 0.25), b.NativeTierBytes);
 
         // The managed shares must leave the heap room for queries, ASP.NET and the GC itself, and
-        // all three must leave the container room for the runtime, the ring and the live tier.
-        Assert.True(b.ManagedBuildBytes + b.IndexCacheBytes < 384 * MB / 2);
-        Assert.True(b.ManagedBuildBytes + b.NativeTierBytes + b.IndexCacheBytes < 512 * MB * 0.70);
+        // with the native one they must leave the container room for the runtime and the live tier.
+        Assert.True(b.ManagedBuildBytes + b.RegexCacheBytes < 384 * MB / 2);
+        Assert.True(b.ManagedBuildBytes + b.NativeTierBytes + b.RegexCacheBytes < 512 * MB * 0.70);
     }
 
     /// <summary>
@@ -73,11 +69,11 @@ public sealed class MemoryBudgetTests
         Assert.True(stand.IngestBufferBytes < MemoryBudgets.IngestBufferCapBytes);
 
         // Every managed ceiling together still has to leave the heap room for queries, ASP.NET
-        // and the GC itself — the sum the pool used to sit outside of. The three logs ceilings
-        // are 0.42 of the heap limit since the re-cut, and the three tier ceilings that share it
-        // with them take it to 0.58; with the regex cache and the live log tier's own text every
-        // managed share is 0.76 (MetricBudgetWiringTests holds that total).
-        Assert.True(stand.ManagedBuildBytes + stand.IndexCacheBytes + stand.IngestBufferBytes < 384 * MB * 0.43);
+        // and the GC itself — the sum the pool used to sit outside of. Builds, the regex cache and
+        // these buffers are 0.42 of the heap limit, and the three tier ceilings that share it
+        // with them take it to 0.58, the live log tier's own text to 0.64 (MetricBudgetWiringTests
+        // holds that total).
+        Assert.True(stand.ManagedBuildBytes + stand.RegexCacheBytes + stand.IngestBufferBytes < 384 * MB * 0.43);
 
         // A host with room keeps the absolute ceiling, and an unknown limit falls back to it
         // rather than strangling a healthy machine.
@@ -148,14 +144,9 @@ public sealed class MemoryBudgetTests
 
         Assert.Equal((long)(512 * MB * 0.25), b.ManagedBuildBytes);
         Assert.Equal(MemoryBudgets.NativeTierCapBytes, b.NativeTierBytes);
-        Assert.Equal((long)(512 * MB * 0.12), b.IndexCacheBytes);
-
-        // Including the cache's own native share, which is the sharpest reading of the rule:
-        // on a 64 GB host it takes the fixed ceiling, where the managed base would have given
-        // 5 % of 512 MB = 26.8 MB — a quarter of it, on a host with 64 GB of room.
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
-        Assert.True(b.IndexCacheNativeBytes > (long)(512 * MB * 0.05),
-            "a heap hard limit says nothing about native memory and must not shrink this either");
+        Assert.Equal((long)(512 * MB * 0.12), b.RegexCacheBytes);
+        Assert.True(b.NativeTierBytes > (long)(512 * MB * 0.25),
+            "a heap hard limit says nothing about native memory and must not shrink it");
     }
 
     [Fact]
@@ -165,8 +156,7 @@ public sealed class MemoryBudgetTests
 
         Assert.Equal(MemoryBudgets.ManagedBuildCapBytes, b.ManagedBuildBytes);  // 25 % = 1.0 GB > cap
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,   b.NativeTierBytes);    // 25 % = 1.0 GB > cap
-        Assert.Equal(MemoryBudgets.IndexCacheCapBytes,   b.IndexCacheBytes);    // 12 % = 491 MB > cap
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes); // 5 % = 205 MB > cap
+        Assert.Equal(MemoryBudgets.RegexCacheCapBytes,   b.RegexCacheBytes);    // 12 % = 491 MB > cap
         Assert.False(b.IsConstrained);
     }
 
@@ -174,7 +164,7 @@ public sealed class MemoryBudgetTests
     /// THE RE-CUT IS FREE ABOVE THE STAND, which is the claim that made it safe to make. The
     /// managed logs shares went 0.30 / 0.15 / 0.10 -> 0.25 / 0.12 / 0.05 to pay for the metric
     /// and trace tiers that WP3 appended beside them, and a fraction change is only ever a
-    /// behaviour change where the fraction BINDS. Every one of the eight ceilings is
+    /// behaviour change where the fraction BINDS. Every one of the seven ceilings is
     /// <c>min(cap, share)</c>, and the first share to stop binding is the largest — 640 MB of a
     /// 16 GB limit is 3.9 %, six times below the smallest fraction here — so every derived figure
     /// on a host with room is its constant, before and after.
@@ -191,10 +181,8 @@ public sealed class MemoryBudgetTests
         var b = MemoryBudgets.Derive(hostGb * GB);
 
         Assert.Equal(MemoryBudgets.ManagedBuildCapBytes,     b.ManagedBuildBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheCapBytes,       b.IndexCacheBytes);
         Assert.Equal(MemoryBudgets.IngestBufferCapBytes,     b.IngestBufferBytes);
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,       b.NativeTierBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
         Assert.Equal(MemoryBudgets.MetricHotTierCapBytes,    b.MetricHotTierBytes);
         Assert.Equal(MemoryBudgets.TraceHotTierCapBytes,     b.TraceHotTierBytes);
         Assert.Equal(MemoryBudgets.TraceMergeCapBytes,       b.TraceMergeBytes);
@@ -207,7 +195,7 @@ public sealed class MemoryBudgetTests
         // And the margin, so the next cut can see how much room it is spending: the largest cap
         // as a share of this host is the bar every managed fraction has to stay above.
         double bar = MemoryBudgets.ManagedBuildCapBytes / (double)(hostGb * GB);
-        foreach (double f in (double[])[MemoryBudgets.ManagedBuildFraction, MemoryBudgets.IndexCacheFraction,
+        foreach (double f in (double[])[MemoryBudgets.ManagedBuildFraction,
                                         MemoryBudgets.IngestBufferFraction, MemoryBudgets.MetricHotTierFraction,
                                         MemoryBudgets.TraceHotTierFraction, MemoryBudgets.TraceMergeFraction,
                                         MemoryBudgets.RegexCacheFraction])
@@ -245,8 +233,6 @@ public sealed class MemoryBudgetTests
 
         Assert.Equal(MemoryBudgets.ManagedBuildCapBytes, b.ManagedBuildBytes);
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,   b.NativeTierBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheCapBytes,   b.IndexCacheBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
         Assert.Equal(MemoryBudgets.RegexCacheCapBytes,   b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
     }
@@ -296,7 +282,6 @@ public sealed class MemoryBudgetTests
 
             bool cut = b.ManagedBuildBytes  < MemoryBudgets.ManagedBuildCapBytes
                     || b.NativeTierBytes    < MemoryBudgets.NativeTierCapBytes
-                    || b.IndexCacheBytes    < MemoryBudgets.IndexCacheCapBytes
                     || b.MetricHotTierBytes < MemoryBudgets.MetricHotTierCapBytes
                     || b.TraceHotTierBytes  < MemoryBudgets.TraceHotTierCapBytes
                     || b.TraceMergeBytes    < MemoryBudgets.TraceMergeCapBytes
@@ -322,8 +307,6 @@ public sealed class MemoryBudgetTests
 
         Assert.Equal(MemoryBudgets.ManagedBuildCapBytes, b.ManagedBuildBytes);
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,   b.NativeTierBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheCapBytes,   b.IndexCacheBytes);
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, b.IndexCacheNativeBytes);
         Assert.Equal(MemoryBudgets.RegexCacheCapBytes,   b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
     }
@@ -334,7 +317,6 @@ public sealed class MemoryBudgetTests
     {
         var b = MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 0);
         Assert.Equal((long)(384 * MB * 0.25), b.NativeTierBytes);
-        Assert.Equal((long)(384 * MB * 0.05), b.IndexCacheNativeBytes);
         Assert.Equal(384 * MB, b.PhysicalLimitBytes);
     }
 
@@ -346,27 +328,20 @@ public sealed class MemoryBudgetTests
 
         Assert.True(b.ManagedBuildBytes >= 16 * MB);
         Assert.True(b.NativeTierBytes   >= 16 * MB);
-        Assert.True(b.IndexCacheBytes   >=  8 * MB);
         Assert.Equal(8 * MB, b.RegexCacheBytes);    // 12 % of 32 MB is 3.8 MB: a few ordinary patterns
-
-        // 5 % of 32 MB is 1.6 MB, which would not hold one production group's bloom section:
-        // the native ceiling has a floor of its own, and it is the floor that applies here.
-        Assert.Equal(4 * MB, b.IndexCacheNativeBytes);
     }
 
     [Fact]
     public void Budgets_rise_monotonically_with_available_memory()
     {
-        long prevManaged = 0, prevNative = 0, prevCache = 0, prevCacheNative = 0;
+        long prevManaged = 0, prevNative = 0, prevRegex = 0;
         for (long available = 64 * MB; available <= 64 * GB; available *= 2)
         {
             var b = MemoryBudgets.Derive(available * 3 / 4, available);
-            Assert.True(b.ManagedBuildBytes     >= prevManaged);
-            Assert.True(b.NativeTierBytes       >= prevNative);
-            Assert.True(b.IndexCacheBytes       >= prevCache);
-            Assert.True(b.IndexCacheNativeBytes >= prevCacheNative);
-            (prevManaged, prevNative, prevCache, prevCacheNative) =
-                (b.ManagedBuildBytes, b.NativeTierBytes, b.IndexCacheBytes, b.IndexCacheNativeBytes);
+            Assert.True(b.ManagedBuildBytes >= prevManaged);
+            Assert.True(b.NativeTierBytes   >= prevNative);
+            Assert.True(b.RegexCacheBytes   >= prevRegex);
+            (prevManaged, prevNative, prevRegex) = (b.ManagedBuildBytes, b.NativeTierBytes, b.RegexCacheBytes);
         }
     }
 
@@ -414,92 +389,6 @@ public sealed class MemoryBudgetTests
             "frozen tiers must stay inside a quarter of the host");
     }
 
-    /// <summary>An explicit configuration value wins over anything derived, in both directions.</summary>
-    [Fact]
-    public void Configured_index_cache_budget_wins()
-    {
-        Assert.Equal(48 * MB, new QueryOptions { IndexCacheBytes = 48 * MB }.EffectiveIndexCacheBytes);
-        Assert.Equal(0,       new QueryOptions { IndexCacheBytes = 0 }.EffectiveIndexCacheBytes);
-        Assert.Equal(4 * GB,  new QueryOptions { IndexCacheBytes = 4 * GB }.EffectiveIndexCacheBytes);
-
-        long derived = new QueryOptions().EffectiveIndexCacheBytes;
-        Assert.Equal(MemoryBudgets.Current().IndexCacheBytes, derived);
-        Assert.True(derived > 0 && derived <= MemoryBudgets.IndexCacheCapBytes);
-    }
-
-    /// <summary>
-    /// The native ceiling is a backstop, not a cap on a cache an operator asked for. Fixed at
-    /// min(96 MB, 5 % of physical) whatever the budget said, it silently capped anyone who raised
-    /// IndexCacheBytes: at the worst measured native share of an entry it binds at roughly 1.2 GB
-    /// of configured cache, and past that every insert evicts the LRU tail while indexCacheBytes
-    /// rests far below indexCacheBudgetBytes and the hit rate never improves.
-    /// </summary>
-    [Fact]
-    public void An_explicitly_configured_cache_budget_carries_its_native_ceiling_up_with_it()
-    {
-        // A big host: 64 GB, no container. The backstop is the 96 MB constant, and 20 % of a 4 GB
-        // budget — well past where the fixed ceiling used to start binding — is far under what the
-        // host clamp allows there (10 % of 64 GB), so the scaling is what decides.
-        var host = MemoryBudgets.Derive(64 * GB);
-        long derived = host.IndexCacheNativeBytes;
-        Assert.Equal(MemoryBudgets.IndexCacheNativeCapBytes, derived);
-
-        long big = new QueryOptions { IndexCacheBytes = 4 * GB }.IndexCacheNativeBytesFor(host);
-        Assert.Equal((long)(4 * GB * MemoryBudgets.IndexCacheNativeEntryShare), big);   // 819 MB
-        Assert.True(big > derived, "a budget an operator set must not be capped by the backstop");
-        Assert.True(big < 4 * GB, "and the native share is still a part of the total, never all of it");
-
-        // It never follows the budget DOWN: a small cache keeps the derived backstop, which is
-        // what bounds where these bytes actually live.
-        Assert.Equal(derived, new QueryOptions { IndexCacheBytes = 1 * MB }.IndexCacheNativeBytesFor(host));
-        // A disabled cache has no native ceiling question to answer.
-        Assert.Equal(derived, new QueryOptions { IndexCacheBytes = 0 }.IndexCacheNativeBytesFor(host));
-
-        // And the property the server actually reads is that same rule against THIS process.
-        var here = MemoryBudgets.Current();
-        Assert.Equal(here.IndexCacheNativeBytes, new QueryOptions().EffectiveIndexCacheNativeBytes);
-        Assert.Equal(new QueryOptions { IndexCacheBytes = 4 * GB }.IndexCacheNativeBytesFor(here),
-                     new QueryOptions { IndexCacheBytes = 4 * GB }.EffectiveIndexCacheNativeBytes);
-    }
-
-    /// <summary>
-    /// ...and the scaling stays anchored to what the HOST can afford. These bytes are the ones the
-    /// GC cannot see and RAM pressure cannot reclaim, so a knob that raises the MANAGED budget must
-    /// not raise the native pin without bound: on the 512 MB stand this whole round was sized for,
-    /// 20 % of a 1 GB budget is 204 MB of bloom bits — 40 % of the container, outside the heap
-    /// limit — which is the class of defect the backstop exists to prevent.
-    /// </summary>
-    [Fact]
-    public void A_configured_budget_cannot_raise_the_native_ceiling_past_the_hosts_share()
-    {
-        var stand = MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB);
-        Assert.Equal(26_843_545L, stand.IndexCacheNativeBytes);                   // 5 % of 512 MB
-
-        long hostCeiling = (long)(512 * MB * MemoryBudgets.IndexCacheNativeMaxFraction);   // 51.2 MB
-        Assert.True(hostCeiling < (long)(1 * GB * MemoryBudgets.IndexCacheNativeEntryShare),
-            "the case only means anything if the scaling would otherwise have gone higher");
-
-        Assert.Equal(hostCeiling, new QueryOptions { IndexCacheBytes = 1 * GB }.IndexCacheNativeBytesFor(stand));
-        // However large the budget gets. The managed knob cannot move this figure past the host.
-        Assert.Equal(hostCeiling, new QueryOptions { IndexCacheBytes = 64 * GB }.IndexCacheNativeBytesFor(stand));
-
-        // A clamp, never a floor: it only ever lowers a SCALED ceiling. On a host small enough
-        // that its own 10 % is under the 4 MB floor, a configured cache still keeps the backstop.
-        var tiny = MemoryBudgets.Derive(managedLimitBytes: 24 * MB, physicalLimitBytes: 32 * MB);
-        Assert.True(tiny.IndexCacheNativeBytes > (long)(32 * MB * MemoryBudgets.IndexCacheNativeMaxFraction),
-            "the case only means anything where the clamp is below the floor the backstop sits on");
-        Assert.Equal(tiny.IndexCacheNativeBytes, new QueryOptions { IndexCacheBytes = 8 * MB }.IndexCacheNativeBytesFor(tiny));
-        Assert.True(new QueryOptions { IndexCacheBytes = 4 * GB }.IndexCacheNativeBytesFor(tiny)
-                        >= tiny.IndexCacheNativeBytes,
-            "the clamp must never cut a configured host below the backstop");
-
-        // A runtime that cannot report a physical limit has nothing to clamp against, so it gets
-        // no scaling at all rather than a scaling anchored to a figure nobody can vouch for.
-        var unknown = MemoryBudgets.Derive(0, 0);
-        Assert.Equal(unknown.IndexCacheNativeBytes,
-                     new QueryOptions { IndexCacheBytes = 4 * GB }.IndexCacheNativeBytesFor(unknown));
-    }
-
     // ── Current(), end to end, in a process started under a GC memory setting ─────────────
 
     /// <summary>
@@ -519,14 +408,12 @@ public sealed class MemoryBudgetTests
         var expected = MemoryBudgets.Derive(384 * MB, 512 * MB);
         Assert.Equal(expected.ManagedBuildBytes, child.ManagedBuild);   //  96 MB
         Assert.Equal(expected.NativeTierBytes,   child.NativeTier);     // 128 MB
-        Assert.Equal(expected.IndexCacheBytes,   child.IndexCache);     //  46 MB
+        Assert.Equal(expected.RegexCacheBytes,   child.RegexCache);     //  46 MB
 
-        // The index cache's native share is the other budget this test exists for: bloom bits are
-        // NativeMemory, so they are bounded by the CONTAINER, not by the heap limit the rest of
-        // the cache is a share of. 25.6 MB here; taken of the managed limit it would be 20.1 MB,
-        // and the difference is managed headroom spent on bytes the GC never sees.
-        Assert.Equal(expected.IndexCacheNativeBytes, child.IndexCacheNative);
-        Assert.Equal(26_843_545L, child.IndexCacheNative);
+        // The native share is the budget this test exists for: frozen tiers are NativeMemory, so
+        // they are bounded by the CONTAINER, not by the heap limit. 128 MB here; taken of the
+        // managed limit it would be 96 MB.
+        Assert.Equal(128 * MB, child.NativeTier);
     }
 
     /// <summary>
@@ -547,11 +434,9 @@ public sealed class MemoryBudgetTests
         var expected = MemoryBudgets.Derive(512 * MB, hostPhysical);
         Assert.Equal(expected.ManagedBuildBytes, child.ManagedBuild);
         Assert.Equal(expected.NativeTierBytes,   child.NativeTier);
-        Assert.Equal(expected.IndexCacheNativeBytes, child.IndexCacheNative);
+        Assert.Equal(expected.RegexCacheBytes,   child.RegexCache);
         Assert.True(child.NativeTier > MemoryBudgets.Derive(512 * MB).NativeTierBytes,
             "a heap hard limit must not shrink the native budget");
-        Assert.True(child.IndexCacheNative > MemoryBudgets.Derive(512 * MB).IndexCacheNativeBytes,
-            "nor the cache's native ceiling, which is native memory for exactly the same reason");
     }
 
     /// <summary>
@@ -573,8 +458,7 @@ public sealed class MemoryBudgetTests
     }
 
     private readonly record struct ChildBudgets(
-        long ManagedLimit, long PhysicalLimit, long ManagedBuild, long NativeTier, long IndexCache,
-        long IndexCacheNative);
+        long ManagedLimit, long PhysicalLimit, long ManagedBuild, long NativeTier, long RegexCache);
 
     /// <summary>Runs this test assembly's own entry point (<see cref="ChildProcessEntry"/>) under the given GC settings.</summary>
     private static ChildBudgets RunChild(params ReadOnlySpan<(string Name, string Value)> gcSettings)
@@ -622,7 +506,6 @@ public sealed class MemoryBudgetTests
 
         return new ChildBudgets(
             values["managedLimit"], values["physicalLimit"],
-            values["managedBuild"], values["nativeTier"], values["indexCache"],
-            values["indexCacheNative"]);
+            values["managedBuild"], values["nativeTier"], values["regexCache"]);
     }
 }

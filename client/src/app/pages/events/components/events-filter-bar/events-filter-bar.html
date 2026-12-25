@@ -1,6 +1,12 @@
 <div class="filter-bar">
 <div class="filter-bar-inner">
 
+  <!-- Events | Groups: what the list area shows. An aggregation's table is neither. -->
+  @if (!store.isAggregation()) {
+    <app-events-view-switch />
+    <div class="sep-v"></div>
+  }
+
   <!-- Date range -->
   <div class="fb-group" (click)="$event.stopPropagation()">
     <button #dateBtn class="fb-btn fb-date" [class.open]="dateDropdownOpen()"
@@ -47,7 +53,7 @@
   <div class="sep-v"></div>
   <div class="lc-chips">
     <button class="lc-chip lc-all" [class.active]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
-      ALL <span class="lc-num">{{ fmtCount(store.totalCount()) }}</span>
+      ALL <span class="lc-num">{{ fmtCount(store.allLevelsCount()) }}</span>
     </button>
     @for (lvl of levelItems; track lvl.key) {
       <button
