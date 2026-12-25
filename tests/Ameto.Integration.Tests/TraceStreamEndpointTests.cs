@@ -550,20 +550,15 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
     }
 
     [Fact]
-    public async Task QlStream_WhenTheStalledCursorSitsOnTheWindowFLOOR_StillReportsTheStall()
+    public async Task QlStream_OverAWindowOfOneInstant_GivesEveryTraceOfIt()
     {
-        // The two endings overlap, and the order they are tested in decides which one wins.
-        //
-        // `next <= from` (the window is read out — `done`) and `next >= cursor` (the cursor
-        // cannot move — truncated) can both be true at once, and when they are the answer must
-        // be the stall: `done` is a positive claim of completeness, and here rows are demonstrably
-        // unread. Both hold whenever the cursor has reached the floor, which a zero-width window
-        // does on its very first page — ParseFromTo validates nothing, so `from == to` is an
-        // ordinary request the endpoint has to answer honestly.
+        // `from == to`, and more traces in it than an internal page: ParseFromTo validates nothing,
+        // so it is an ordinary request. The page used to be cut at 200 rows and the cursor could not
+        // leave the window's floor: the stream ended as truncated, honestly, with 50 traces unread.
+        // An instant is not split between pages any more (TraceQLPager): all of it is one page.
         //
         // Every start is an exact multiple of 1e6 here, which is not a contrivance: it is what
-        // every exporter that emits millisecond precision and converts to nanos produces, and it
-        // is what makes ceil(oldest) land exactly on `from` rather than a millisecond above it.
+        // every exporter that emits millisecond precision and converts to nanos produces.
         const string Service = "stream-floorstall";
         const int    Count   = 250;                     // more than one 200-row internal page
         long baseNano = BaseOf(12);
@@ -578,10 +573,11 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
             timeout: TimeSpan.FromSeconds(20));
 
         Assert.Equal(HttpStatusCode.OK, capture.Status);
-        Assert.Equal("query-error", capture.Terminal);
+        Assert.Equal("done", capture.Terminal);
         Assert.Equal(1, capture.TerminalCount);
-        Assert.Contains("truncated", capture.Error ?? "", StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(200, capture.Rows.Count);          // one page's worth, and it stopped
+        AssertDone(capture, complete: true, reason: "exhausted");
+        Assert.Equal(Count, capture.Rows.Count);
+        Assert.Equal(Count, TraceIdsOf(capture).Distinct().Count());
     }
 
     [Fact]
@@ -622,39 +618,29 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
     }
 
     [Fact]
-    public async Task QlStream_WhenTheCursorCannotLeaveAMillisecond_SaysTheResultsAreTruncated()
+    public async Task QlStream_WithMoreTracesInAMillisecondThanAPage_GivesThemAllAndGoesBelowIt()
     {
-        // Every trace inside ONE millisecond, more of them than fit in an internal page. The
-        // cursor is the oldest row's start rounded up to its millisecond while rows carry
-        // nanoseconds, so it lands back where it started: the second page is the first page
-        // again, and everything below that millisecond is unreachable.
-        //
-        // TWO things are asserted, and the first one is why this test was written: the stream
-        // TERMINATES. Without the stalled-cursor check the loop spins for ever on the same
-        // request, emitting nothing and holding the connection open, and this fails by timeout.
-        //
-        // The second is that it terminates HONESTLY. This used to end with `done` — a positive
-        // claim that the list was complete — after silently dropping the rest of that
-        // millisecond and every trace older than it in the window.
+        // Every trace but one inside ONE millisecond, more of them than fit in an internal page.
+        // The cursor used to be a millisecond and could not leave it: the stream ended as
+        // truncated (and before that spun for ever, and before that said `done`), and the trace
+        // older than the millisecond was unreachable. The pager's cursor is in nanoseconds.
         const string Service = "stream-samems";
         const int    Count   = 250;
         long baseNano = BaseOf(5);
         for (int k = 0; k < Count; k++)
             WriteRootSpan(5_000_000 + (ulong)k, baseNano + k * 1_000L, Service);
+        WriteRootSpan(5_000_000 + Count, baseNano - 500 * Ms, Service);
 
         var capture = await TestHelpers.CaptureSseAsync(_client,
             $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" }}")}&max=1000" +
             $"&{Window(baseNano, baseNano + Ms)}",
             timeout: TimeSpan.FromSeconds(20));
 
-        Assert.Equal("query-error", capture.Terminal);
+        Assert.Equal("done", capture.Terminal);
         Assert.Equal(1, capture.TerminalCount);
-        Assert.Contains("truncated", capture.Error ?? "", StringComparison.OrdinalIgnoreCase);
-
-        // One page's worth and no more: the loop cannot reach past a cursor that a
-        // millisecond-resolution bound will not let move, and it stops rather than spin.
-        Assert.Equal(200, capture.Rows.Count);
-        Assert.Equal(capture.Rows.Count, TraceIdsOf(capture).Distinct().Count());
+        AssertDone(capture, complete: true, reason: "exhausted");
+        Assert.Equal(Count + 1, capture.Rows.Count);
+        Assert.Equal(Count + 1, TraceIdsOf(capture).Distinct().Count());
     }
 
     /// <summary>

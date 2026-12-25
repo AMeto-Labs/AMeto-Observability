@@ -299,7 +299,7 @@ internal static partial class SpanReader
             Status            = status,
             HttpStatusCode    = hsc,
             // COPIED, NOT SLICED: the block is a pooled buffer, unpacked over by the next one.
-            AttributesBytes   = run.WithAttributes && !attrs.IsEmpty ? attrs.ToArray() : default,
+            AttributesBytes   = !attrs.IsEmpty && run.WantsAttributes(trace, parent, ts) ? attrs.ToArray() : default,
         });
     }
 
@@ -313,13 +313,13 @@ internal static partial class SpanReader
         for (int i = 0; i < cnt; i++)
         {
             var s = DeserializeSpan(ref r, filter);
-            if (s is null || !run.Services.Admits(s.ServiceName)) continue;
+            if (s is null || !run.Wants(s.TraceId) || !run.Services.Admits(s.ServiceName)) continue;
             run.Ct.ThrowIfCancellationRequested();
             if (!run.PassesHints(s.ParentSpanId, s.DurationNanos, s.Status, s.HttpStatusCode)) continue;
             run.Examined++;
             if (run.Evaluator.Evaluate(s) != true) continue;
             if (run.Judge(s.TraceId, s.SpanId, s.StartTimeUnixNano) != SpanScanRun.Verdict.Keep) continue;
-            run.Add(run.WithAttributes || s.AttributesBytes.IsEmpty ? s : WithoutAttributes(s));
+            run.Add(s.AttributesBytes.IsEmpty || run.WantsAttributes(s.TraceId, s.ParentSpanId, s.StartTimeUnixNano) ? s : WithoutAttributes(s));
         }
     }
 

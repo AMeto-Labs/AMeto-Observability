@@ -21,7 +21,7 @@ namespace Ameto.Tracing.Storage;
 /// instant is cut: the spans kept of it are handed over, the floor is that instant, and the cut is said
 /// (<see cref="SpanScanFloor.InstantCut"/>).</para>
 /// </summary>
-internal sealed class SpanScanRun
+internal class SpanScanRun
 {
     public readonly long   FromNano;
     public readonly long   ToNano;
@@ -133,7 +133,7 @@ internal sealed class SpanScanRun
     /// <see cref="Verdict.TurnedAway"/> — the heap is full, and it is older than every span kept, or of the
     /// oldest instant with no room left beside the limit: that instant is cut (<see cref="CutAt"/>).
     /// </summary>
-    public Verdict Judge(TraceId trace, SpanId span, long start)
+    public virtual Verdict Judge(TraceId trace, SpanId span, long start)
     {
         if (!span.IsEmpty && _present.Contains((trace, span.RawValue))) return Verdict.Copy;
         if (!Full) return Verdict.Keep;
@@ -152,7 +152,7 @@ internal sealed class SpanScanRun
     /// Adds a span <see cref="Judge"/> said to keep — pushing out the oldest instant whole once the rest fill
     /// the limit without it, or cutting a span off it when no room is left beside the limit.
     /// </summary>
-    public void Add(SpanRecord r)
+    public virtual void Add(SpanRecord r)
     {
         long start = r.StartTimeUnixNano;
         if (!r.SpanId.IsEmpty) _present.Add((r.TraceId, r.SpanId.RawValue));
@@ -199,6 +199,12 @@ internal sealed class SpanScanRun
     }
 
     public enum Verdict : byte { Keep, Copy, TurnedAway }
+
+    /// <summary>Whether a span of <paramref name="trace"/> is asked for at all: a scan asks for every trace's, a read by id for its own.</summary>
+    public virtual bool Wants(TraceId trace) => true;
+
+    /// <summary>Whether a span about to be kept is copied out with its attributes.</summary>
+    public virtual bool WantsAttributes(TraceId trace, SpanId parent, long start) => WithAttributes;
 
     /// <summary>
     /// The scalar hints of the filter — necessary conditions, cheaper than the filter — on a span's own

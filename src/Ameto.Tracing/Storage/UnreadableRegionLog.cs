@@ -164,9 +164,28 @@ internal sealed class UnreadableRegionLog
     /// Whether <c>[fromNano, toNano]</c> overlaps any recorded range, bounds inclusive — the rule a
     /// cold walk opens a segment by. No lock, no allocation.
     /// </summary>
-    public bool Overlaps(long fromNano, long toNano)
+    public bool Overlaps(long fromNano, long toNano) => Overlaps(_merged, fromNano, toNano);
+
+    /// <summary>
+    /// The ranges as they are now, to be asked later. For a read that learns the times it was about only at its end:
+    /// a file read again after a start is published first and its range removed after, so a read that asked at its
+    /// end could find the range gone and hold a snapshot from before the file was in it.
+    /// </summary>
+    public Captured Capture() => new(_merged);
+
+    /// <summary>What <see cref="Capture"/> took.</summary>
+    public readonly struct Captured
     {
-        var merged = _merged;
+        private readonly Region[]? _regions;
+        internal Captured(object regions) => _regions = (Region[])regions;
+
+        /// <summary><see cref="UnreadableRegionLog.Overlaps(long, long)"/>, of the ranges as they were.</summary>
+        public bool Overlaps(long fromNano, long toNano) =>
+            _regions is not null && UnreadableRegionLog.Overlaps(_regions, fromNano, toNano);
+    }
+
+    private static bool Overlaps(Region[] merged, long fromNano, long toNano)
+    {
         // Disjoint and sorted, so the first range ending at or after `from` is the only one that can
         // reach back into the window: every range before it ends below `from`, every one after it
         // starts above its start.

@@ -252,7 +252,8 @@ internal sealed class TraceIndexStore : IDisposable
     /// Every segment any open run places this trace in. An empty result means "no run named it",
     /// which is NOT the same as "it is not there" — see the class docstring.
     /// </summary>
-    public TraceIndexAnswer Lookup(TraceId traceId)
+    /// <param name="rowsPerBlock">Zero for the spans' offsets, else for the blocks they are in: see <see cref="TraceIndexReader.Lookup"/>.</param>
+    public TraceIndexAnswer Lookup(TraceId traceId, uint rowsPerBlock = 0)
     {
         // THE TWO WORKING LISTS ARE THE THREAD'S, NOT THE LOOKUP'S — the pinned readers and the
         // hits being collected, which every lookup used to allocate afresh, a bloom miss included
@@ -306,7 +307,7 @@ internal sealed class TraceIndexStore : IDisposable
             ulong key = TraceIndexFile.KeyOf(traceId);
             foreach (var r in held)
             {
-                if (r.Lookup(key, hits) != TraceIndexOutcome.Unreadable) continue;
+                if (r.Lookup(key, hits, rowsPerBlock) != TraceIndexOutcome.Unreadable) continue;
 
                 // A RUN THAT COULD NOT ANSWER UN-COVERS ITS SEGMENTS FOR THIS REQUEST. Silence
                 // from a covered run is what lets the engine skip a segment, and this run proved

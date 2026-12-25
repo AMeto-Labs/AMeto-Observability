@@ -205,10 +205,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// (#194 round 2). A damaged file a retry settled
     /// is the one a restart may yet read — if whatever was writing it went on after two looks agreed —
     /// and its window is reported unreadable until then by every read that has a word for it: the trace
-    /// list, the span search, the window statistics — and so by the trace alert rules, which read the
-    /// last two and read such a window in part. A trace by id, the volume and the aggregates
-    /// (<see cref="GetTraceAsync"/>, <see cref="GetTraceVolumeAsync"/>, <see cref="GetAggregateStatsAsync"/>)
-    /// have none, and answer that window without the file. Held Degraded until a
+    /// list, the span search, the window statistics, a trace read by its id whose time it reaches into —
+    /// and so by the trace alert rules, which read the search and the statistics and read such a window in
+    /// part. The volume and the aggregates (<see cref="GetTraceVolumeAsync"/>,
+    /// <see cref="GetAggregateStatsAsync"/>) have none, and answer that window without the file. Held Degraded until a
     /// restart, a file moved aside — an antivirus's quarantine, or the operator's own cure for a file
     /// that will not read — silenced every trace alert rule for the life of the process over a window
     /// reported unreadable anyway, and outlived even that window: retention forgets its range, nothing
@@ -477,11 +477,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     ///
     /// <para>WHICH READS SAY SO, precisely: the trace LIST, the span SEARCH and the window
     /// STATISTICS (<c>GetWindowStatsAsync</c>), which are the three that have somewhere to put it.
-    /// <c>GetTraceAsync</c>, <c>GetTraceVolumeAsync</c> and <c>GetAggregateStatsAsync</c> return
-    /// plain data with no channel for a fault, so a trace detail view still renders a truncated trace
-    /// as a whole one — the same gap those three have for a vanished region, and not one this flag
-    /// introduced. Naming it here because an earlier version of this comment claimed every read
-    /// reports it, which was not true.</para>
+    /// A trace read by id says it too (<see cref="TraceReadReport"/>, Д5). <c>GetTraceVolumeAsync</c> and
+    /// <c>GetAggregateStatsAsync</c> return plain data with no channel for a fault — the same gap those
+    /// two have for a vanished region, and not one this flag introduced. Naming it here because an
+    /// earlier version of this comment claimed every read reports it, which was not true.</para>
     ///
     /// <para>Process-wide and never cleared: a failed scan is not repeated, and no retry of this
     /// build reads a newer format or a damaged file. A restart — on a build that reads the format,
@@ -1584,24 +1583,51 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// is read lazily out of cold segments; a reader counted only at the first MoveNext would
     /// leave the teardown free to dispose the lock between two of them.
     /// </summary>
-    public async IAsyncEnumerable<SpanRecord> GetTraceAsync(
-        TraceId traceId,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+    public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) =>
+        GetTraceAsync(traceId, new TraceReadReport(), int.MaxValue, ct);
+
+    /// <summary>
+    /// <see cref="ITraceProvider.GetTraceAsync(TraceId, TraceReadReport, int, CancellationToken)"/> — the same wrapping,
+    /// and what the read could not give said in <paramref name="report"/>. A file it could not read is said only when
+    /// it held spans of the trace or may have: one the trace-id index clears is not opened, and its state is nothing
+    /// to this trace.
+    /// </summary>
+    public IAsyncEnumerable<SpanRecord> GetTraceAsync(
+        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSpans, 1);
+        return GetTraceIterator(traceId, report, maxSpans, ct);
+    }
+
+    private async IAsyncEnumerable<SpanRecord> GetTraceIterator(
+        TraceId traceId, TraceReadReport report, int maxSpans,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         _beforeTraceReadForTest?.Invoke();
-        if (!TryEnterEngine()) yield break;   // shut down: an empty trace, not an ObjectDisposedException
+        if (!TryEnterEngine())
+        {
+            // Shut down: an empty trace, not an ObjectDisposedException — and not a trace of no spans either.
+            report.Missed(TraceReadGaps.Retry);
+            yield break;
+        }
         try
         {
-            await foreach (var s in GetTraceCoreAsync(traceId, ct).ConfigureAwait(false))
+            await foreach (var s in GetTraceCoreAsync(traceId, report, maxSpans, ct).ConfigureAwait(false))
                 yield return s;
         }
         finally { ExitEngine(); }
     }
 
     private async IAsyncEnumerable<SpanRecord> GetTraceCoreAsync(
-        TraceId traceId,
+        TraceId traceId, TraceReadReport report, int maxSpans,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
+        // WHAT THE STORE CANNOT READ, taken before the snapshot of the segments is: see UnreadableRegionLog.Capture.
+        // Whether any of it concerns this trace is known at the end, with the trace's times.
+        var unreadable = _unreadable.Capture();
+        if (!_coldLoaded.Task.IsCompleted) report.Missed(TraceReadGaps.Retry);   // cold segments are still coming in
+
         // A span can legitimately reach a reader twice. The WAL replays spans into the hot
         // tier that a segment written just before the crash may already hold, and a crash
         // between a compaction's merge write and its source deletion leaves the same spans
@@ -1697,13 +1723,16 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         var  answer = useIndex ? _index.Lookup(traceId) : default;
         int  opened = 0, skipped = 0;
 
-        // Segments of THIS request's snapshot whose file was already gone when it went to read.
-        // Compaction unlinks its sources, so this is the signal that the snapshot has been
-        // overtaken — see the recovery pass after the scan.
-        int vanished = 0;
+        // Segments of THIS request's snapshot it could not read, each with its verdict. Compaction
+        // unlinks its sources, so a file already gone is the signal that the snapshot has been
+        // overtaken — see the recovery pass after the scan, which settles what each is to the caller.
+        List<(SpanSegmentInfo Segment, ColdReadFault Fault)>? faults = null;
+        var coldGate = new Lock();
 
         if (segs.Length > 0)
         {
+            cold = new List<SpanRecord>();
+            var limited = maxSpans == int.MaxValue ? null : cold;
             using var gate = new SemaphoreSlim(Math.Clamp(Environment.ProcessorCount / 2, 2, 8));
             var tasks = new Task<List<SpanRecord>?>[segs.Length];
             for (int i = 0; i < segs.Length; i++)
@@ -1738,34 +1767,29 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                     await gate.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
+                        _traceSegmentOpeningForTest?.Invoke(seg);
                         List<SpanRecord>? found = null;
-                        var walk = known is null
-                            ? SpanReader.ReadTraceAsync(seg.FilePath, traceId, ct)
-                            : SpanReader.ReadTraceAtAsync(seg.FilePath, traceId, known, ct);
+                        var walk = SpanReader.ReadTraceAsync(seg.FilePath, traceId, known, maxSpans, report, ct);
                         await foreach (var r in walk.ConfigureAwait(false))
                             (found ??= new List<SpanRecord>()).Add(r);
-                        return found;
+                        if (limited is null || found is null) return found;
+
+                        // UNDER A LIMIT the parts are put together here, before the next file is let in, and
+                        // cut to the limit each time: a trace in twenty files would otherwise be held as
+                        // twenty times the limit.
+                        lock (coldGate)
+                        {
+                            limited.AddRange(found);
+                            if (limited.Count > maxSpans) KeepEarliest(limited, maxSpans, report);
+                        }
+                        return null;
                     }
                     catch (OperationCanceledException) { throw; }
-                    catch (FileNotFoundException)
-                    {
-                        // Classified through the same door as the other two cold walks, so a
-                        // directory fault cannot heal a segment out of the snapshot here either.
-                        // This walk reports no fault bit of its own — a trace lookup either finds
-                        // the trace or does not — so the verdict is used only for its side effect.
-                        MeetMissingSegmentFile(seg);
-                        Interlocked.Increment(ref vanished);
-                        return null;
-                    }
-                    catch (DirectoryNotFoundException ex)
-                    {
-                        _logger.LogWarning(ex,
-                            "Trace lookup: could not reach segment {File} — the data directory is not " +
-                            "there; the segment stays in the snapshot", seg.FilePath);
-                        return null;
-                    }
                     catch (Exception ex)
                     {
+                        // Classified through the same door as the other cold walks, so a directory
+                        // fault cannot heal a segment out of the snapshot here either.
+                        //
                         // ANY FAILED READ COUNTS AS AN OVERTAKEN SNAPSHOT, not only a missing file.
                         // On Windows a source that compaction has unlinked keeps its directory
                         // entry in delete-pending while another process holds it open with
@@ -1779,15 +1803,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                         // A false positive is nearly free: the pass only looks at segments that
                         // were not in this request's snapshot, so with no replacement to find it
                         // costs one set comparison.
-                        Interlocked.Increment(ref vanished);
-                        _logger.LogWarning(ex, "Trace lookup: skipping unreadable segment {File}", seg.FilePath);
+                        var fault = MeetTraceReadFault(seg, ex);
+                        lock (coldGate) (faults ??= []).Add((seg, fault));
                         return null;
                     }
                     finally { gate.Release(); }
                 }, ct);
             }
 
-            cold = new List<SpanRecord>();
             foreach (var t in tasks)
                 if (await t.ConfigureAwait(false) is { } part)
                     cold.AddRange(part);
@@ -1814,20 +1837,23 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // worst. A second overtaking during the recovery pass is left alone deliberately: the loss
         // it could cause is one more compaction deep and the next request answers in full, whereas
         // looping here would put an unbounded amount of work behind an event the caller cannot see.
-        if (Volatile.Read(ref vanished) > 0)
+        if (faults is not null)
         {
+            var now = _coldSegments;
             var scanned = new HashSet<string>(segs.Length, StringComparer.Ordinal);
             foreach (var s in segs) scanned.Add(s.FilePath);
 
             List<SpanSegmentInfo>? appeared = null;
-            foreach (var s in _coldSegments)
+            foreach (var s in now)
                 if (!scanned.Contains(s.FilePath)) (appeared ??= new List<SpanSegmentInfo>()).Add(s);
+
+            foreach (var (segment, fault) in faults) report.Missed(GapOf(segment, fault, now));
 
             if (appeared is not null)
             {
                 _logger.LogDebug(
                     "Trace lookup: {Gone} segment(s) of the snapshot were replaced mid-request; "
-                  + "consulting the {New} segment(s) that appeared since", vanished, appeared.Count);
+                  + "consulting the {New} segment(s) that appeared since", faults.Count, appeared.Count);
 
                 // THE SAME RULE AS THE MAIN PASS, ON A FRESH ANSWER. The first version of this
                 // skipped nothing, on the reasoning that "skipping is what got us here" — which
@@ -1870,18 +1896,18 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                     opened++;
                     try
                     {
-                        var walk = known is null
-                            ? SpanReader.ReadTraceAsync(s.FilePath, traceId, ct)
-                            : SpanReader.ReadTraceAtAsync(s.FilePath, traceId, known, ct);
+                        _traceSegmentOpeningForTest?.Invoke(s);
+                        var walk = SpanReader.ReadTraceAsync(s.FilePath, traceId, known, maxSpans, report, ct);
                         await foreach (var r in walk.ConfigureAwait(false))
                             (cold ??= new List<SpanRecord>()).Add(r);
+                        if (cold?.Count > maxSpans) KeepEarliest(cold, maxSpans, report);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning(ex,
-                            "Trace lookup: could not read {File}, which replaced a segment that went "
-                          + "away mid-request", s.FilePath);
+                        // The second overtaking the note above leaves alone — left alone, and said: there is no
+                        // third pass, and the next read finds what replaced this file too.
+                        report.Missed(IsPermanentFault(MeetTraceReadFault(s, ex)) ? TraceReadGaps.Unreadable : TraceReadGaps.Retry);
                     }
                 }
             }
@@ -1928,7 +1954,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             if (ordered is null) ordered = cold;
             else                 ordered.AddRange(cold);
         }
-        if (ordered is null) yield break;
+        if (ordered is null)
+        {
+            // Nothing found: the trace may be in whatever the store cannot read, wherever that is.
+            if (LossOverlaps(unreadable, long.MinValue, long.MaxValue)) report.Missed(TraceReadGaps.Unreadable);
+            yield break;
+        }
 
         // In place, front-to-back, which is hot-then-cold: List.RemoveAll visits in index order,
         // so the first copy of each span id is the one `seen` admits. `ordered` is always a list
@@ -1946,8 +1977,100 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // be reordered. Stability is not lost either: the RemoveAll above already left one record
         // per span id, and two records with different start times were never equal keys.
         ordered.Sort(static (a, b) => a.StartTimeUnixNano.CompareTo(b.StartTimeUnixNano));
+        if (ordered.Count > maxSpans)
+        {
+            ordered.RemoveRange(maxSpans, ordered.Count - maxSpans);
+            report.Missed(TraceReadGaps.Limit);
+        }
+
+        // WHAT THE STORE KNOWS IT CANNOT READ, WHERE THIS TRACE WAS. A file lost on an earlier request, or one
+        // startup left out, is in no snapshot, so nothing above could meet it. It concerns this trace when its
+        // range of starts reaches into the trace's own time: from its first start to its last END, because a file
+        // holding only later spans of it holds its root too — a root is exported last, and starts first.
+        long first = ordered[0].StartTimeUnixNano, last = first;
+        foreach (var r in ordered) last = Math.Max(last, EndOf(r));
+        if (LossOverlaps(unreadable, first, last)) report.Missed(TraceReadGaps.Unreadable);
+
         foreach (var r in ordered)
             yield return r;
+    }
+
+    /// <summary>
+    /// Test seam: a read by id is opening a cold segment — what it throws, the open threw. As
+    /// <see cref="_scanSegmentOpeningForTest"/> is for the span scan.
+    /// </summary>
+    internal Action<SpanSegmentInfo>? _traceSegmentOpeningForTest;
+
+    /// <summary>When a span ended; its start when its duration is negative or runs past the last nanosecond there is.</summary>
+    internal static long EndOf(SpanRecord s) =>
+        s.DurationNanos > 0 && s.StartTimeUnixNano <= long.MaxValue - s.DurationNanos
+            ? s.StartTimeUnixNano + s.DurationNanos
+            : s.StartTimeUnixNano;
+
+    /// <summary>
+    /// Whether data the store cannot read — left out at startup (<paramref name="unreadable"/>, as it was when the
+    /// read began), or lost since — reaches into <c>[fromNano, toNano]</c>. The lost ranges are asked as they are
+    /// NOW: a reader that finds a file gone records its range before it takes the segment out of the snapshot, so what
+    /// this read's snapshot lacks is recorded.
+    /// </summary>
+    private bool LossOverlaps(UnreadableRegionLog.Captured unreadable, long fromNano, long toNano) =>
+        _coldTierIncomplete || unreadable.Overlaps(fromNano, toNano) || _vanished.Overlaps(fromNano, toNano);
+
+    /// <summary>The verdict on a segment a read by id could not read, logged.</summary>
+    private ColdReadFault MeetTraceReadFault(SpanSegmentInfo seg, Exception ex)
+    {
+        if (ex is FileNotFoundException) return MeetMissingSegmentFile(seg);
+        if (ex is DirectoryNotFoundException)
+        {
+            _logger.LogWarning(ex,
+                "Trace lookup: could not reach segment {File} — the data directory is not " +
+                "there; the segment stays in the snapshot", seg.FilePath);
+            return ColdReadFault.Transient;
+        }
+        return ClassifyReadFailure(ex, "Trace lookup", seg.FilePath);
+    }
+
+    /// <summary>
+    /// What a segment the first pass could not read leaves its caller without, once the segments that appeared
+    /// since are read too. <paramref name="now"/> is the snapshot those were taken from.
+    /// <list type="bullet">
+    ///   <item>Damaged or gone: its spans, for good.</item>
+    ///   <item>Handed over — merged, or expired: nothing. What replaced it is in <paramref name="now"/>.</item>
+    ///   <item>Refused for the moment: its spans, until the next read — unless it is no longer listed. Then the
+    ///   refusal was a handover seen from the other side (a file being deleted refuses to open on Windows), and
+    ///   its replacement has been read.</item>
+    /// </list>
+    /// </summary>
+    private static TraceReadGaps GapOf(SpanSegmentInfo segment, ColdReadFault fault, SpanSegmentInfo[] now) =>
+        IsPermanentFault(fault)                                                 ? TraceReadGaps.Unreadable
+      : fault == ColdReadFault.Transient && IsListed(segment, now)              ? TraceReadGaps.Retry
+      :                                                                          TraceReadGaps.None;
+
+    /// <summary>Whether a snapshot still lists the segment's file — by its path: a listed segment may be described anew.</summary>
+    private static bool IsListed(SpanSegmentInfo segment, SpanSegmentInfo[] now)
+    {
+        foreach (var s in now)
+            if (string.Equals(s.FilePath, segment.FilePath, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Cuts <paramref name="spans"/> to the <paramref name="max"/> earliest, one copy of each, and says so when any
+    /// is left out. Copies go first: a trace a crash left in two files must not count twice against its limit.
+    /// </summary>
+    private static void KeepEarliest(List<SpanRecord> spans, int max, TraceReadReport report)
+    {
+        var ids = new HashSet<ulong>(spans.Count);
+        spans.RemoveAll(s => !s.SpanId.IsEmpty && !ids.Add(s.SpanId.RawValue));
+        if (spans.Count <= max) return;
+        // By start, then by id: the files' parts arrive in any order, and the cut must not depend on it.
+        spans.Sort(static (a, b) =>
+        {
+            int byStart = a.StartTimeUnixNano.CompareTo(b.StartTimeUnixNano);
+            return byStart != 0 ? byStart : a.SpanId.RawValue.CompareTo(b.SpanId.RawValue);
+        });
+        spans.RemoveRange(max, spans.Count - max);
+        report.Missed(TraceReadGaps.Limit);
     }
 
     /// <summary>
@@ -2015,7 +2138,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             var next  = Array.FindAll(_coldSegments, s => !ReferenceEquals(s, seg));
             wasListed = next.Length != _coldSegments.Length;
-            if (wasListed) _coldSegments = next;
+            if (wasListed)
+            {
+                // RECORDED FIRST. A read that takes the snapshot without the segment, or meets its file gone and finds
+                // it unlisted, asks these for the loss — and would take a trace with a part missing for a whole one.
+                _vanished.Record(seg.MinStartNano, seg.MaxStartNano);
+                _vanished.RecordPath(seg.FilePath);
+                _coldSegments = next;
+            }
         }
         finally { _lock.ExitWriteLock(); }
 
@@ -2031,8 +2161,6 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             return false;
         }
 
-        _vanished.Record(seg.MinStartNano, seg.MaxStartNano);
-        _vanished.RecordPath(seg.FilePath);
         _logger.LogWarning(
             "Cold span segment {File} vanished from disk — removed from the segment list; reads " +
             "over [{MinNano}, {MaxNano}] will report truncation until retention passes that range",
