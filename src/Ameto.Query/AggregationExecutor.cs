@@ -414,9 +414,8 @@ public sealed class AggregationExecutor(
     /// <para>The composite used to be a <c>string.Join</c> over a LINQ <c>Select</c> over a
     /// fresh <c>string?[]</c>, with a <c>char.ToString()</c> for every absent part — three to
     /// four heap objects per event, for a lookup that almost always finds a group that already
-    /// exists. Here the parts land in a buffer owned by the aggregation, the composite is
-    /// written into a second one, and the dictionary is probed through its span alternate
-    /// lookup; nothing is allocated until a group is genuinely NEW, and then exactly once.</para>
+    /// exists. Here the parts land in a buffer owned by the aggregation, which is the composite
+    /// as it stands, and the dictionary is probed through its span alternate lookup; nothing is allocated until a group is genuinely NEW, and then exactly once.</para>
     ///
     /// <para>Every text stands behind its own length (<see cref="Put"/>), so <c>['a','b']</c> and
     /// <c>['ab']</c> are different groups, and so are a value the event did not carry and the empty
