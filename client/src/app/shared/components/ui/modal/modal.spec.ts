@@ -147,6 +147,32 @@ describe('ModalComponent', () => {
 
   // ── Coming up ────────────────────────────────────────────────────────────────
 
+  it('is named by its title, and by nothing when it has none', async () => {
+    const { fixture, host, box } = await opened();
+    const title = el(fixture, '.modal__title');
+
+    expect(title.textContent).toBe('Question');
+    expect(title.id).not.toBe('');
+    expect(box.getAttribute('role')).toBe('dialog');
+    expect(box.getAttribute('aria-labelledby')).toBe(title.id);
+
+    host.title.set('');
+    await fixture.whenStable();
+    expect(box.hasAttribute('aria-labelledby')).toBe(false);
+  });
+
+  it('names each of several dialogs by its own title', async () => {
+    const fixture = await create(DialogsComponent);
+    fixture.componentInstance.one.set(true);
+    fixture.componentInstance.two.set(true);
+    await fixture.whenStable();
+
+    const names = all(fixture, '[role="dialog"]').map(d => d.getAttribute('aria-labelledby') ?? '');
+    expect(names.length).toBe(2);
+    expect(new Set(names).size).toBe(2);
+    expect(names.map(id => el(fixture, '#' + id).textContent)).toEqual(['One', 'Two']);
+  });
+
   it('takes the focus to its first control when it comes up', async () => {
     // A dialog that can be put away has its Close button first, in the header.
     const dismissable = await opened();

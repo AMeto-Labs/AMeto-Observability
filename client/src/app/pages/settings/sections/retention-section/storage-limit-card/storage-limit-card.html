@@ -90,6 +90,7 @@
 
     <span class="sublabel">
       When logs pass the limit, the oldest events are removed first, whatever their level or service, until they fit.
+      The same is done when the disk has less free space than set, and events newer than a day are never removed for either.
       Checked every hour and whenever the disk runs low.
     </span>
     <span class="hint">Last removal for the limit: {{ lastRemoval() }}</span>
@@ -109,3 +110,20 @@
     }
   }
 </app-section>
+
+<!-- ── A save that removes log files asks first ───────────────────────────────── -->
+<app-modal [open]="!!confirming()" [title]="confirmTitle()" [dismissable]="!saving()" (close)="cancelConfirm()">
+  <p class="confirm-text">{{ confirmText() }}</p>
+  @if (confirmStill(); as still) {
+    <p class="confirm-text still">{{ still }}</p>
+  }
+  <div class="confirm-actions">
+    <button type="button" class="btn" [disabled]="saving()" (click)="cancelConfirm()">Cancel</button>
+    <button type="button" class="btn danger filled" [disabled]="saving()" (click)="confirmSave()">
+      @if (saving()) {
+        <lucide-icon name="loader-circle" [size]="13" />
+      }
+      {{ saving() ? 'Saving…' : 'Save and remove' }}
+    </button>
+  </div>
+</app-modal>

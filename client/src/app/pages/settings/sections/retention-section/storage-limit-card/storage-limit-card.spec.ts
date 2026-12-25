@@ -6,7 +6,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { AuthService } from '../../../../../core/services/auth.service';
-import { StorageLimitStatus } from '../../../../../core/models/storage-limit.model';
+import { StorageLimitPlan, StorageLimitStatus } from '../../../../../core/models/storage-limit.model';
 import { STORAGE_LIMIT_REFRESH_MS, StorageLimitCardComponent, fmtBeside, fmtDiskSize, fmtRoundSize } from './storage-limit-card';
 
 const GB = 1024 ** 3;
@@ -15,6 +15,18 @@ const MB = 1024 ** 2;
 /** A moment of this year in the browser's own zone, so the card writes it without a year. */
 const at = (month: number, day: number, hour: number): string =>
   new Date(new Date().getFullYear(), month - 1, day, hour, 0).toISOString();
+
+/** A moment of this year to the minute, in the browser's own zone. */
+const atMinute = (month: number, day: number, hour: number, minute: number): string =>
+  new Date(new Date().getFullYear(), month - 1, day, hour, minute).toISOString();
+
+/** What the server answers of a limit that removes nothing the limit in force keeps. */
+const nothingMore: StorageLimitPlan = { files: 0, bytes: 0, newestAt: null, savedFiles: 0, unkept: null };
+
+/** The board's window: 82 files, 42.6 GB, with events up to 11 Oct 08:40. */
+function plan(over: Partial<StorageLimitPlan> = {}): StorageLimitPlan {
+  return { files: 82, bytes: 42.6 * GB, newestAt: atMinute(10, 11, 8, 40), savedFiles: 0, unkept: null, ...over };
+}
 
 /** The disk of the approved board: 512 GB, logs 142.3 GB of a 200 GB limit. */
 function status(over: Partial<StorageLimitStatus> = {}): StorageLimitStatus {
@@ -71,6 +83,19 @@ describe('Settings → Retention: the storage limit card', () => {
     el().querySelector<HTMLElement>(selector)!.click();
     await fixture.whenStable();
   }
+
+  /** Answers what Save asks of a limit that is on — what it would remove — and gives the request back. */
+  async function answerPlan(answer: StorageLimitPlan = nothingMore) {
+    const asked = http.expectOne('/api/storage-limit/plan');
+    expect(asked.request.method).toBe('POST');
+    asked.flush(answer);
+    await fixture.whenStable();
+    return asked;
+  }
+
+  const SAVE = '.card-footer .btn';
+  const dialog = () => el().querySelector<HTMLElement>('[role="dialog"]');
+  const dialogButtons = () => [...el().querySelectorAll<HTMLButtonElement>('.confirm-actions .btn')];
 
   beforeEach(() => {
     admin.set(true);
@@ -375,6 +400,7 @@ describe('Settings → Retention: the storage limit card', () => {
     const asked = http.expectOne('/api/storage-limit');
     await type('sl-max', '100');
     await click('.card-footer .btn');
+    await answerPlan();
     const put = http.expectOne(r => r.method === 'PUT');
     card.refresh();                              // and none is asked for while a save is on its way
     http.expectNone(r => r.method === 'GET');
@@ -417,6 +443,13 @@ describe('Settings → Retention: the storage limit card', () => {
     expect(card.dirty()).toBe(true);
     await click('.card-footer .btn');
 
+    // Asked about first, in the same bytes, and saving from the press on.
+    expect(text('.card-footer .btn')).toBe('Saving…');
+    expect(el().querySelector<HTMLButtonElement>('.card-footer .btn')!.disabled).toBe(true);
+    const asked = await answerPlan();
+    expect(asked.request.body).toEqual({ enabled: true, maxLogBytes: 214_748_364_800, minFreeBytes: 536_870_912 });
+    expect(dialog()).toBeNull();
+
     const put = http.expectOne('/api/storage-limit');
     expect(put.request.method).toBe('PUT');
     expect(put.request.body).toEqual({ enabled: true, maxLogBytes: 214_748_364_800, minFreeBytes: 536_870_912 });
@@ -456,6 +489,7 @@ describe('Settings → Retention: the storage limit card', () => {
     await type('sl-free', '');
     await click('.card-footer .btn');
 
+    http.expectNone('/api/storage-limit/plan');   // off, it removes nothing: there is nothing to ask
     const put = http.expectOne('/api/storage-limit');
     expect(put.request.body).toEqual({ enabled: false, maxLogBytes: 0, minFreeBytes: 0 });
     put.flush(status({ enabled: false, maxLogBytes: 0, minFreeBytes: 0 }));
@@ -469,12 +503,14 @@ describe('Settings → Retention: the storage limit card', () => {
     await click('.card-footer .btn');
 
     http.expectNone('/api/storage-limit');
+    http.expectNone('/api/storage-limit/plan');
     expect(text('.save-error')).toBe('Set the size to keep the log files under.');
     expect(el().querySelector('.save-error')!.getAttribute('role')).toBe('alert');
 
     // And lets it through once there is one.
     await type('sl-max', '100');
     await click('.card-footer .btn');
+    await answerPlan();
     http.expectOne('/api/storage-limit').flush(status({ maxLogBytes: 100 * GB }));
     await fixture.whenStable();
     expect(el().querySelector('.save-error')).toBeNull();
@@ -487,6 +523,7 @@ describe('Settings → Retention: the storage limit card', () => {
     await click('.card-footer .btn');
 
     http.expectNone('/api/storage-limit');
+    http.expectNone('/api/storage-limit/plan');
     expect(text('.save-error')).toBe('The free space to keep must be less than the disk, 512 GB.');
 
     // With the limit off the reserve is only kept for later, and is sent.
@@ -500,6 +537,7 @@ describe('Settings → Retention: the storage limit card', () => {
     await mount();
     await type('sl-free', '30');
     await click('.card-footer .btn');
+    await answerPlan();
 
     http.expectOne('/api/storage-limit').flush(
       { error: 'minFreeBytes must be less than the size of the disk, 549755813888 bytes', field: 'minFreeBytes' },
@@ -515,11 +553,232 @@ describe('Settings → Retention: the storage limit card', () => {
     await mount();
     await type('sl-free', '30');
     await click('.card-footer .btn');
+    await answerPlan();
 
     http.expectOne('/api/storage-limit').flush('gone', { status: 502, statusText: 'Bad Gateway' });
     await fixture.whenStable();
 
     expect(text('.save-error')).toBe('Failed to save the storage limit.');
+  });
+
+  // ── A save that removes log files asks first ──────────────────────────────
+
+  it('asks before a save that removes log files, and saves nothing until the red button', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+
+    const asked = await answerPlan(plan());
+    expect(asked.request.body).toEqual({ enabled: true, maxLogBytes: 100 * GB, minFreeBytes: 20 * GB });
+    http.expectNone(r => r.method === 'PUT');
+
+    // The window of the board: what goes, up to which event, and that it is for good.
+    expect(text('.modal__title')).toBe('Remove 82 log files?');
+    expect(dialog()!.getAttribute('aria-labelledby')).toBe(el().querySelector('.modal__title')!.id);
+    expect([...el().querySelectorAll('.confirm-text')].map(p => (p.textContent ?? '').trim())).toEqual([
+      'With this limit the oldest log files are removed within a minute: 82 files, 42.6\u00A0GB, with events up to 11 Oct 08:40. They cannot be restored.',
+    ]);
+    expect(dialogButtons().map(b => (b.textContent ?? '').trim())).toEqual(['Cancel', 'Save and remove']);
+    expect(dialogButtons().map(b => b.disabled)).toEqual([false, false]);
+    expect(dialogButtons()[1].classList.contains('danger')).toBe(true);
+    // Not saving yet: the page waits for the answer.
+    expect(text(SAVE)).toBe('Save');
+    expect(fixture.componentInstance.dirty()).toBe(true);
+
+    dialogButtons()[1].click();
+    await fixture.whenStable();
+
+    const put = http.expectOne('/api/storage-limit');
+    expect(put.request.method).toBe('PUT');
+    expect(put.request.body).toEqual({ enabled: true, maxLogBytes: 100 * GB, minFreeBytes: 20 * GB });
+    // While it saves the window stays, says so on the red button, and cannot be put away.
+    expect(dialogButtons().map(b => (b.textContent ?? '').trim())).toEqual(['Cancel', 'Saving…']);
+    expect(dialogButtons().map(b => b.disabled)).toEqual([true, true]);
+    expect(el().querySelector('.modal__header .btn-icon')).toBeNull();
+    fixture.componentInstance.cancelConfirm();
+    fixture.componentInstance.confirmSave();     // a second press saves nothing twice
+    await fixture.whenStable();
+    expect(dialog()).not.toBeNull();
+
+    put.flush(status({ maxLogBytes: 100 * GB, logBytes: 99.7 * GB }));
+    await fixture.whenStable();
+
+    expect(dialog()).toBeNull();
+    expect(fixture.componentInstance.dirty()).toBe(false);
+    expect(text('.meter-head')).toBe('Logs99.7 GB of 100 GB');
+    expect(el().querySelector('.save-error')).toBeNull();
+  });
+
+  it('saves nothing on Cancel or the cross, and leaves the form as it was typed', async () => {
+    await mount();
+    await type('sl-max', '100');
+
+    for (const putAway of ['.confirm-actions .btn', '.modal__header .btn-icon']) {
+      await click(SAVE);
+      await answerPlan(plan());
+      expect(dialog()).not.toBeNull();
+
+      await click(putAway);
+
+      expect(dialog()).toBeNull();
+      http.expectNone(r => r.method === 'PUT');
+      expect(input('sl-max').value).toBe('100');
+      expect(fixture.componentInstance.dirty()).toBe(true);
+      expect(text(SAVE)).toBe('Save');
+      expect(el().querySelector<HTMLButtonElement>(SAVE)!.disabled).toBe(false);
+      expect(el().querySelector('.save-error')).toBeNull();
+    }
+  });
+
+  it('gives one file its singular, and a count in thousands its spaces', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    await answerPlan(plan({ files: 1, bytes: 0.5 * GB, newestAt: atMinute(9, 14, 9, 12) }));
+
+    expect(text('.modal__title')).toBe('Remove 1 log file?');
+    expect(text('.confirm-text')).toBe(
+      'With this limit the oldest log file is removed within a minute: 1 file, 0.5\u00A0GB, with events up to 14 Sep 09:12. It cannot be restored.');
+
+    await click('.confirm-actions .btn');
+    await click(SAVE);
+    await answerPlan(plan({ files: 1271, bytes: 640.2 * GB }));
+
+    expect(text('.modal__title')).toBe('Remove 1\u202F271 log files?');
+    expect(text('.confirm-text')).toContain(': 1\u202F271 files, 640.2\u00A0GB, with events up to 11 Oct 08:40. They cannot be restored.');
+    await click('.confirm-actions .btn');
+  });
+
+  it('says before the save that the limit will still not be kept', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    await answerPlan(plan({
+      files: 271, bytes: 140.2 * GB, newestAt: atMinute(12, 12, 14, 31),
+      unkept: { size: true, leftLogBytes: 2.1 * GB, freeBytes: 455.8 * GB },
+    }));
+
+    const lines = [...el().querySelectorAll('.confirm-text')];
+    expect(lines.map(p => (p.textContent ?? '').trim())).toEqual([
+      'With this limit the oldest log files are removed within a minute: 271 files, 140.2\u00A0GB, with events up to 12 Dec 14:31. They cannot be restored.',
+      'The limit will still not be kept: 2.1\u00A0GB of log files are left, and they are never removed for it.',
+    ]);
+    expect(lines.map(p => p.classList.contains('still'))).toEqual([false, true]);
+    await click('.confirm-actions .btn');
+  });
+
+  it('says before the save that the free space will still not be kept', async () => {
+    await mount();
+    await type('sl-free', '470');
+    await click(SAVE);
+    const asked = await answerPlan(plan({
+      files: 271, bytes: 140.2 * GB, newestAt: atMinute(12, 12, 14, 31),
+      unkept: { size: false, leftLogBytes: 2.1 * GB, freeBytes: 455.8 * GB },
+    }));
+    expect(asked.request.body).toEqual({ enabled: true, maxLogBytes: 200 * GB, minFreeBytes: 470 * GB });
+
+    expect(text('.confirm-text.still')).toBe(
+      'The free space will still not be kept: the disk will have 455.8\u00A0GB free, less than the 470\u00A0GB to keep.');
+    await click('.confirm-actions .btn');
+  });
+
+  it('writes what is left in megabytes beside a limit that is in megabytes', async () => {
+    await mount();
+    await type('sl-max', '0.03');
+    await click(SAVE);
+    await answerPlan(plan({ files: 2, bytes: 3.4 * MB, unkept: { size: true, leftLogBytes: 64.2 * MB, freeBytes: 315.6 * GB } }));
+
+    expect(text('.confirm-text')).toContain(': 2 files, 3.4\u00A0MB, with events up to');
+    expect(text('.confirm-text.still')).toBe(
+      'The limit will still not be kept: 64.2\u00A0MB of log files are left, and they are never removed for it.');
+    await click('.confirm-actions .btn');
+  });
+
+  it('saves without a question a limit that removes no more than the one in force', async () => {
+    await mount();
+    await type('sl-max', '300');
+
+    // Three files are due by the limit in force already: a larger limit takes none the other keeps.
+    for (const due of [plan({ files: 3, savedFiles: 3 }), plan({ files: 2, savedFiles: 3 }), nothingMore]) {
+      await click(SAVE);
+      await answerPlan(due);
+
+      expect(dialog()).toBeNull();
+      http.expectOne(r => r.method === 'PUT').flush(status({ maxLogBytes: 300 * GB }));
+      await fixture.whenStable();
+    }
+
+    // And one file more than the limit in force takes is a question.
+    await type('sl-max', '250');
+    await click(SAVE);
+    await answerPlan(plan({ files: 4, savedFiles: 3 }));
+    expect(text('.modal__title')).toBe('Remove 4 log files?');
+    await click('.confirm-actions .btn');
+  });
+
+  it('saves nothing when the server cannot count what would go', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+
+    http.expectOne('/api/storage-limit/plan').flush('no', { status: 500, statusText: 'Server Error' });
+    await fixture.whenStable();
+
+    http.expectNone(r => r.method === 'PUT');
+    expect(dialog()).toBeNull();
+    expect(text('.save-error')).toBe('Failed to save the storage limit.');
+    expect(text(SAVE)).toBe('Save');
+    expect(el().querySelector<HTMLButtonElement>(SAVE)!.disabled).toBe(false);
+    expect(fixture.componentInstance.dirty()).toBe(true);
+  });
+
+  it('says in the server\'s words why a limit asked about cannot be saved', async () => {
+    await mount();
+    await type('sl-max', '0.0005');
+    await click(SAVE);
+
+    http.expectOne('/api/storage-limit/plan').flush(
+      { error: 'maxLogBytes must be at least 1048576 bytes while the limit is on', field: 'maxLogBytes' },
+      { status: 400, statusText: 'Bad Request' });
+    await fixture.whenStable();
+
+    http.expectNone(r => r.method === 'PUT');
+    expect(text('.save-error')).toBe('maxLogBytes must be at least 1048576 bytes while the limit is on');
+    expect(dialog()).toBeNull();
+
+    // The next press starts clean.
+    await type('sl-max', '100');
+    await click(SAVE);
+    expect(el().querySelector('.save-error')).toBeNull();
+    await answerPlan();
+    http.expectOne(r => r.method === 'PUT').flush(status({ maxLogBytes: 100 * GB }));
+    await fixture.whenStable();
+  });
+
+  it('puts the window away and says so when the save from it fails', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    await answerPlan(plan());
+    dialogButtons()[1].click();
+    await fixture.whenStable();
+
+    http.expectOne(r => r.method === 'PUT').flush('gone', { status: 502, statusText: 'Bad Gateway' });
+    await fixture.whenStable();
+
+    expect(dialog()).toBeNull();
+    expect(text('.save-error')).toBe('Failed to save the storage limit.');
+    expect(fixture.componentInstance.dirty()).toBe(true);
+    expect(el().querySelector<HTMLButtonElement>(SAVE)!.disabled).toBe(false);
+  });
+
+  it('says under the meters what the limit removes, for which of the two, and what it never does', async () => {
+    await mount();
+
+    expect(text('.sublabel')).toBe(
+      'When logs pass the limit, the oldest events are removed first, whatever their level or service, until they fit. ' +
+      'The same is done when the disk has less free space than set, and events newer than a day are never removed for either. ' +
+      'Checked every hour and whenever the disk runs low.');
   });
 
   // ── Who may set it, and a load that fails ─────────────────────────────────

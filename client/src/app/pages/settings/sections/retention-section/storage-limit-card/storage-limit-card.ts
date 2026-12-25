@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
-import { SectionComponent } from '../../../../../shared/components/ui';
+import { ModalComponent, SectionComponent } from '../../../../../shared/components/ui';
 import { ApiService } from '../../../../../core/services/api.service';
 import { AuthService } from '../../../../../core/services/auth.service';
-import { StorageLimitStatus } from '../../../../../core/models/storage-limit.model';
+import { StorageLimitPlan, StorageLimitRequest, StorageLimitStatus } from '../../../../../core/models/storage-limit.model';
 import { fmtPoint } from '../../../../../shared/utils/time-range';
+import { fmtCount } from '../delete-events-card/delete-events-card';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -36,6 +37,9 @@ export function fmtBeside(bytes: number, limit: number, round = false): string {
   return round ? fmtRoundSize(bytes) : fmtDiskSize(bytes);
 }
 
+/** A size that stays on one line: the number is not parted from its unit where the text wraps. */
+const whole = (size: string): string => size.replace(' ', '\u00A0');
+
 /** Bytes as the gigabytes a size input shows: at most three decimals, none it does not need. */
 function toGb(bytes: number): number | null {
   return bytes > 0 ? +(bytes / GB).toFixed(3) : null;
@@ -57,10 +61,15 @@ interface DiskPart {
  * Settings → Retention, the card "Storage limit": a size the log files are kept under and the
  * free space the disk is kept at, with what the logs and the disk take now and what keeping the
  * limit has cost. Its unsaved edits are read by the section it sits in (`dirty`).
+ *
+ * A limit that is on is not saved at once: the server is asked first what it would remove, and
+ * when that is a file the limit in force keeps, a window says how many go and up to which event —
+ * nothing is saved until its red button. The count is of the moment the window opens; the limit
+ * removes within a minute of the save, and what arrives in between may cost a file or two more.
  */
 @Component({
   selector: 'app-storage-limit-card',
-  imports: [LucideAngularModule, FormsModule, SectionComponent],
+  imports: [LucideAngularModule, FormsModule, SectionComponent, ModalComponent],
   templateUrl: './storage-limit-card.html',
   styleUrl: './storage-limit-card.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -81,6 +90,8 @@ export class StorageLimitCardComponent implements OnInit {
   readonly saving = signal(false);
   /** Why the last save was refused. */
   readonly saveError = signal<string | null>(null);
+  /** The limit Save was pressed with and what it would remove, while the window asks about it. */
+  readonly confirming = signal<{ limit: StorageLimitRequest; plan: StorageLimitPlan } | null>(null);
 
   readonly enabled = signal(false);
   readonly maxGb = signal<number | null>(null);
@@ -176,6 +187,33 @@ export class StorageLimitCardComponent implements OnInit {
         `${fmtRoundSize(s.maxLogBytes)} limit. A file with an event newer than a day is never removed for the limit — raise the limit or send fewer events.`;
   });
 
+  readonly confirmTitle = computed(() => {
+    const files = this.confirming()?.plan.files ?? 0;
+    return files === 1 ? 'Remove 1 log file?' : `Remove ${fmtCount(files)} log files?`;
+  });
+
+  readonly confirmText = computed(() => {
+    const plan = this.confirming()?.plan;
+    if (!plan) return '';
+    const size = whole(fmtRoundSize(plan.bytes));
+    const upTo = plan.newestAt ? fmtPoint(new Date(plan.newestAt), new Date()) : '';
+    return plan.files === 1
+      ? `With this limit the oldest log file is removed within a minute: 1 file, ${size}, with events up to ${upTo}. It cannot be restored.`
+      : `With this limit the oldest log files are removed within a minute: ${fmtCount(plan.files)} files, ${size}, with events up to ${upTo}. They cannot be restored.`;
+  });
+
+  /** With every file older than a day gone the limit is passed still: said before anything is saved. */
+  readonly confirmStill = computed(() => {
+    const asked = this.confirming();
+    const left = asked?.plan.unkept;
+    if (!asked || !left) return null;
+    const { maxLogBytes, minFreeBytes } = asked.limit;
+    return left.size
+      ? `The limit will still not be kept: ${whole(fmtBeside(left.leftLogBytes, maxLogBytes, true))} of log files are left, and they are never removed for it.`
+      : `The free space will still not be kept: the disk will have ${whole(fmtBeside(left.freeBytes, minFreeBytes, true))} free, ` +
+        `less than the ${whole(fmtRoundSize(minFreeBytes))} to keep.`;
+  });
+
   ngOnInit(): void {
     this.api.getStorageLimit().subscribe({
       next: s => this.take(s),
@@ -224,16 +262,58 @@ export class StorageLimitCardComponent implements OnInit {
       return;
     }
 
+    const limit: StorageLimitRequest = { enabled, maxLogBytes, minFreeBytes };
+    this.saveError.set(null);
+    // A limit that is off removes nothing, and is saved as it always was. One that is on is asked
+    // about first — against the limit the server has in force, whoever saved that one.
+    if (!enabled) {
+      this.put(limit);
+      return;
+    }
+    this.saving.set(true);
+    this.api.planStorageLimit(limit).subscribe({
+      next: plan => {
+        if (plan.files > plan.savedFiles) {
+          this.saving.set(false);
+          this.confirming.set({ limit, plan });
+        } else {
+          this.put(limit);
+        }
+      },
+      // Not counted, not saved: a limit is never saved without the question it may need.
+      error: e => this.failed(e),
+    });
+  }
+
+  /** The window's red button: the limit is saved as it was asked about. */
+  confirmSave(): void {
+    const asked = this.confirming();
+    if (asked && !this.saving()) this.put(asked.limit);
+  }
+
+  /** Cancel, the cross, Escape, the backdrop: nothing is saved, and the form stays as it was typed. */
+  cancelConfirm(): void {
+    if (!this.saving()) this.confirming.set(null);
+  }
+
+  private put(limit: StorageLimitRequest): void {
     this.saves++;
     this.saving.set(true);
-    this.saveError.set(null);
-    this.api.putStorageLimit({ enabled, maxLogBytes, minFreeBytes }).subscribe({
-      next: saved => { this.take(saved); this.saving.set(false); },
-      error: e => {
-        this.saveError.set(e?.error?.error ?? 'Failed to save the storage limit.');
+    this.api.putStorageLimit(limit).subscribe({
+      next: saved => {
+        this.take(saved);
         this.saving.set(false);
+        this.confirming.set(null);
       },
+      error: e => this.failed(e),
     });
+  }
+
+  /** A count or a save that failed: said beside Save, with the window — if it was up — put away. */
+  private failed(e: { error?: { error?: string } } | null): void {
+    this.saveError.set(e?.error?.error ?? 'Failed to save the storage limit.');
+    this.saving.set(false);
+    this.confirming.set(null);
   }
 
   private take(s: StorageLimitStatus): void {

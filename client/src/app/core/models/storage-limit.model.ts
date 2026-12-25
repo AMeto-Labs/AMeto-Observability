@@ -43,6 +43,28 @@ export interface StorageLimitUnkept {
   unfreedBytes?: number;
 }
 
+/**
+ * `POST /api/storage-limit/plan`: what a limit would remove if it were saved now. Nothing is saved
+ * or removed to find it out.
+ */
+export interface StorageLimitPlan {
+  /** The log files a pass would remove for the limit asked about. */
+  files: number;
+  bytes: number;
+  /** The newest event among those files: events up to it would be gone. `null` when no file goes. */
+  newestAt: string | null;
+  /** The files the limit in force removes by itself now: the limit asked about removes more when `files` is the larger. */
+  savedFiles: number;
+  /** What the limit would still not be kept by with every file older than a day removed. */
+  unkept: {
+    /** The size is still passed (`true`) or the free space is still short (`false`). */
+    size: boolean;
+    leftLogBytes: number;
+    /** What the disk would have free; -1 when it cannot say. */
+    freeBytes: number;
+  } | null;
+}
+
 /** `GET /api/storage-limit`: the limit, what the disk holds now, and what the limit has done. */
 export interface StorageLimitStatus extends StorageLimitRequest {
   logBytes: number;

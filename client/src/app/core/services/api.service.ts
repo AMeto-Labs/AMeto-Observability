@@ -10,7 +10,7 @@ import {
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
-import { StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
+import { StorageLimitPlan, StorageLimitRequest, StorageLimitStatus } from '../models/storage-limit.model';
 import { ServiceTermsRow, ServiceTermsStatus } from '../models/service-terms.model';
 import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '../models/log-deletion.model';
 import { DiagnosticsDto } from '../models/diagnostics.model';
@@ -460,6 +460,11 @@ export class ApiService {
 
   putStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitStatus> {
     return this.http.put<StorageLimitStatus>('/api/storage-limit', limit);
+  }
+
+  /** What `limit` would remove if it were saved now; nothing is saved or removed. */
+  planStorageLimit(limit: StorageLimitRequest): Observable<StorageLimitPlan> {
+    return this.http.post<StorageLimitPlan>('/api/storage-limit/plan', limit);
   }
 
   /** Counts what a filter matches in a range and holds the files that have a match, for a confirmation to name. */

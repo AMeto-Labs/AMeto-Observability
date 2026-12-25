@@ -273,3 +273,31 @@
   font-size: var(--fs-xs);
   color: var(--error);
 }
+
+/* ── The window before a save that removes log files ─────────────────────── */
+.confirm-text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-body);
+
+  &.still {
+    color: var(--error);
+  }
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.btn.danger.filled {
+  background: var(--error);
+  border-color: var(--error);
+  color: #fff;
+
+  &:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--error) 88%, #000);
+  }
+}
