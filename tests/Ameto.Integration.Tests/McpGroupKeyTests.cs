@@ -298,7 +298,7 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         foreach (string query in new[] { "select count(*) group by body limit 1", "select count(*), first(@l) from events group by body limit 1" })
         {
             string table = await Table(client, query);
-            Assert.Contains($"{2 * Bodies} events read · {Bodies} groups", table);
+            Assert.True(table.Contains($"{2 * Bodies} events read · {Bodies} groups"), table);
             Assert.DoesNotContain("PARTIAL", table);
             Assert.True(Regex.IsMatch(table, "\\s2\\s*$", RegexOptions.Multiline), table);
         }
