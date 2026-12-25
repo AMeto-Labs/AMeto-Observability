@@ -35,6 +35,26 @@ concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# WHAT HAS PASSED ON THESE FILES IS NOT RUN AGAIN.
+#
+# A test job's verdict is about the files it ran on, and the same files come back: a commit pushed
+# to a second pull request, a branch moved forward to a commit that was tested already, and main
+# right after a merge, whose merge commit holds what the pull request's last run tested when main
+# had not moved meanwhile. On 2026-12-25 a commit with a whole green run 26 minutes old had every
+# job started again, because the same commit became the head of another pull request.
+#
+# So each test job first asks whether a run of this repository has passed it on the same files
+# (.github/actions/already-passed; the files are the git tree of the checked-out commit, so the
+# tests and this workflow are part of the question). If one has, the job's steps are skipped and it
+# is green in seconds, with a notice that links the run that passed. A job that runs its tests and
+# passes leaves the record for the next one (.github/actions/remember-passed), kept for a week.
+#
+# A RE-RUN RUNS ITS TESTS. Only a run's first attempt asks, so "Re-run all jobs" is the way to
+# have the same files tested once more, and "Re-run failed jobs" repeats what did not pass.
+#
+# A STEP ADDED TO A TEST JOB TAKES THE SAME `if` AS ITS NEIGHBOURS. One without it would run in a
+# job whose setup was skipped and fail there, which is the loud way round. The `backend` job that
+# sums the parts up has no tests of its own and always runs.
 jobs:
   # THE SUITE ON WINDOWS, ONE JOB PER PART.
   #
@@ -81,7 +101,13 @@ jobs:
             projects: tests/Ameto.Perf
     steps:
       - uses: actions/checkout@v4
+      - name: Has this part already passed on these files?
+        id: seen
+        uses: ./.github/actions/already-passed
+        with:
+          name: backend-${{ matrix.part }}
       - uses: actions/setup-dotnet@v4
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         with:
           dotnet-version: '11.0.x'
 
@@ -120,6 +146,7 @@ jobs:
       # test takes 41 s on a developer box and fitted inside the 11-13 minute Storage run before.
       - name: Test (Debug)
         id: tests
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: pwsh
         env:
           PROJECTS: ${{ matrix.projects }}
@@ -197,7 +224,7 @@ jobs:
       # only: a test that puts its files under another name (tracesum-*, secretprotector*) is
       # outside it.
       - name: Report what the suite left in TEMP
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.seen.outputs.passed != 'true' }}
         continue-on-error: true
         shell: pwsh
         env:
@@ -243,6 +270,14 @@ jobs:
             test-output.txt
           if-no-files-found: ignore
           retention-days: 7
+
+      # The last step, and only after tests that ran and passed: the skip guard is inside the test
+      # step, and the TEMP report above never fails the job.
+      - name: Remember that this part passed on these files
+        if: ${{ success() && steps.seen.outputs.passed != 'true' }}
+        uses: ./.github/actions/remember-passed
+        with:
+          mark: ${{ steps.seen.outputs.mark }}
 
   # ONE VERDICT FOR THE PARTS, UNDER THE NAME THE WHOLE SUITE HAD.
   #
@@ -313,11 +348,18 @@ jobs:
       AMETO_REQUIRE_THP: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Has this job already passed on these files?
+        id: seen
+        uses: ./.github/actions/already-passed
+        with:
+          name: backend-linux
       - uses: actions/setup-dotnet@v4
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         with:
           dotnet-version: '11.0.x'
 
       - name: Test the arena's huge-page opt-out (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -339,6 +381,7 @@ jobs:
       # silently zero live span payloads, so the ring's arena facts run on the platform they are
       # about. Same guard as above: each named fact must appear as Passed, or the job fails.
       - name: Test the span ring's arena trim (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -374,6 +417,7 @@ jobs:
       # listed for what they still check (the fold, the segment round trip); the culture half of
       # them runs for real in the Windows (ICU) backend job above.
       - name: Test the span bloom under invariant globalization (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         env:
           DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1'
@@ -408,6 +452,7 @@ jobs:
       # second handle while it is mapped — coherent through the page cache here, through the cache
       # manager on Windows. Same guard as above: each named fact must appear as Passed.
       - name: Test the WALs' durable upgrade and the span WAL's relocation (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -436,6 +481,7 @@ jobs:
       # image, the stands), and no CI run took it. Same guard as above: each named fact must appear
       # as Passed.
       - name: Test the log WAL's flush tick (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -480,6 +526,7 @@ jobs:
       # log is gone (round-5 L-18) reads a file system's answer, which is the platform's. These ran in
       # the Windows job alone. Same guard as above: each named fact must appear as Passed.
       - name: Test the startup sweeps (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -516,6 +563,7 @@ jobs:
       # reservation through FileSpace's seam: the file must be left as the open found it, which is
       # ftruncate and unlink here.
       - name: Test the WALs' block reservation (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -557,6 +605,7 @@ jobs:
       # holder are [WindowsFact] and reported skipped here. Same guard as above: each named fact must
       # appear as Passed.
       - name: Test log-merge recovery (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -590,6 +639,7 @@ jobs:
       # there is held here too: the reading must find as many as the sources declare, each must
       # appear as Passed, and none may be skipped.
       - name: Test the trace store's deferred cold segments (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
@@ -626,6 +676,13 @@ jobs:
             done
           done
 
+      # The last step, and only after tests that ran and passed.
+      - name: Remember that this job passed on these files
+        if: ${{ success() && steps.seen.outputs.passed != 'true' }}
+        uses: ./.github/actions/remember-passed
+        with:
+          mark: ${{ steps.seen.outputs.mark }}
+
   client:
     runs-on: ubuntu-latest
     defaults:
@@ -633,11 +690,26 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@v4
+      - name: Has this job already passed on these files?
+        id: seen
+        uses: ./.github/actions/already-passed
+        with:
+          name: client
       - uses: actions/setup-node@v4
+        if: ${{ steps.seen.outputs.passed != 'true' }}
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: client/package-lock.json
-      - run: npm ci
-      - run: npx ng test --watch=false
-      - run: npm run build
+      - if: ${{ steps.seen.outputs.passed != 'true' }}
+        run: npm ci
+      - if: ${{ steps.seen.outputs.passed != 'true' }}
+        run: npx ng test --watch=false
+      - if: ${{ steps.seen.outputs.passed != 'true' }}
+        run: npm run build
+      # The last step, and only after tests that ran and passed.
+      - name: Remember that this job passed on these files
+        if: ${{ success() && steps.seen.outputs.passed != 'true' }}
+        uses: ./.github/actions/remember-passed
+        with:
+          mark: ${{ steps.seen.outputs.mark }}
