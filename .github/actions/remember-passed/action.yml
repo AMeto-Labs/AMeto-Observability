@@ -1,0 +1,44 @@
+# THIS JOB PASSED ON THESE FILES: LEAVE THE RECORD.
+#
+# The last step of a test job in tests.yml, and only of one that ran its tests and passed: the
+# step's own `if` there is `success()` and "not already passed". already-passed says what the
+# record is and who reads it.
+#
+# A WEEK. The same files come back within hours — a pull request and then main after its merge —
+# and a record a week old would vouch for a runner image and an SDK patch that have since moved.
+#
+# `overwrite`: a re-run of a job that passed before runs its tests again and passes again, in the
+# same run, where an artifact of this name is already held.
+name: Remember that this job passed on these files
+description: Records that the job passed on the files of the checked-out commit, for already-passed to find.
+
+inputs:
+  mark:
+    description: The `mark` output of already-passed.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MARK: ${{ inputs.mark }}
+      run: |
+        set -euo pipefail
+        if [[ ! "${MARK}" =~ ^passed-[A-Za-z0-9._-]+-[0-9a-f]{40,64}$ ]]; then
+          echo "::error::'${MARK}' is not a name already-passed gives; the record is not written"
+          exit 1
+        fi
+        {
+          echo "${MARK}"
+          echo "passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} (attempt ${GITHUB_RUN_ATTEMPT})"
+          echo "commit ${GITHUB_SHA}, ${GITHUB_EVENT_NAME} on ${GITHUB_REF}"
+        } > "${RUNNER_TEMP}/${MARK}.txt"
+        cat "${RUNNER_TEMP}/${MARK}.txt"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.mark }}
+        path: ${{ runner.temp }}/${{ inputs.mark }}.txt
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
