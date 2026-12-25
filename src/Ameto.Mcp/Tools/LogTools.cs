@@ -71,6 +71,9 @@ internal sealed class ToolCall
     /// <summary>True once the call's time budget has run out: what it has found so far is a part.</summary>
     public required Func<bool> TimedOut { get; init; }
 
+    /// <summary>Whether <see cref="BuiltInTools.Query"/> may read spans in this call (<see cref="McpToolHost.MayQuerySpans"/>).</summary>
+    public bool MayQuerySpans { get; init; }
+
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
 
     /// <summary>The policy of the traces rules: the hiding rules that apply to traces, and the span name's own.</summary>
@@ -141,7 +144,9 @@ internal sealed class ToolCall
 /// does with the result: narrows it to what the profile may see, hides what the rules hide, and
 /// writes it in as few characters as carry the meaning.
 /// </summary>
-internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, McpStore store)
+/// <param name="spans">Where a query's spans come from; null, as <paramref name="traces"/>, on a server with tracing switched off.</param>
+internal sealed class LogTools(
+    IQueryExecutor executor, StorageEngine storage, McpStore store, ISpanSource? spans = null, Ameto.Tracing.ITraceProvider? traces = null)
 {
     private const string Stamp = "yyyy-MM-dd HH:mm:ss";
 
@@ -153,7 +158,7 @@ internal sealed class LogTools(IQueryExecutor executor, StorageEngine storage, M
         BuiltInTools.Overview  => OverviewAsync(call, ct),
         BuiltInTools.Search    => SearchAsync(call, ct),
         BuiltInTools.Aggregate => AggregateAsync(call, ct),
-        BuiltInTools.Query     => new QueryTool(executor, storage, store).RunAsync(call, ct),
+        BuiltInTools.Query     => new QueryTool(executor, storage, store, spans, traces).RunAsync(call, ct),
         BuiltInTools.Context   => ContextAsync(call, ct),
         BuiltInTools.Fields    => FieldsAsync(call, ct),
         _                      => Task.FromResult(ToolResult.Refused(RefusalKind.Input, $"There is no tool named '{tool}'.")),

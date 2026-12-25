@@ -5,15 +5,17 @@ using Ameto.Mcp.Masking;
 using Ameto.Query;
 using Ameto.Query.Filtering;
 using Ameto.Storage;
+using Ameto.Tracing;
 
 namespace Ameto.Mcp.Tools;
 
 /// <summary>
 /// <c>logs_query</c>: a whole query of the language the Query page speaks — fields of events as a table, or a row for each
-/// group of events with the values it takes from them. The query is judged and narrowed by <see cref="QueryGuard"/>, runs as
-/// it does there, and every cell is masked on its way out.
+/// group of events with the values it takes from them; for a profile with the trace search too, of spans and of both
+/// (<see cref="ToolCall.MayQuerySpans"/>). The query is judged and narrowed by <see cref="QueryGuard"/>, runs as it does
+/// there, and every cell is masked on its way out.
 /// </summary>
-internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, McpStore store)
+internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, McpStore store, ISpanSource? spans, ITraceProvider? traces)
 {
     private const string Stamp = "yyyy-MM-dd HH:mm:ss";
 
@@ -28,10 +30,19 @@ internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, 
 
         string? asWritten = call.Str("query");
         var leftOut  = new MaskStats();
-        var prepared = QueryGuard.Prepare(asWritten, call.Policy, store.Vault, call.Profile, call.MaxEvents, leftOut);
+        var prepared = QueryGuard.Prepare(
+            asWritten, call.Policy, store.Vault, call.Profile, call.MaxEvents, leftOut, call.MayQuerySpans && spans is not null ? call.TracesPolicy : null);
         if (prepared.Statement is not { } statement) return ToolResult.Refused(prepared.Kind, prepared.Error!, asWritten);
 
-        var table = await new StatementExecutor(executor, storage).ExecuteAsync(statement, from, to, ct);
+        bool readsSpans = (statement.Reads & QuerySource.Spans) != 0;
+        var  before     = TraceStore;
+        if (readsSpans && before == QueryAvailability.Closed) return ClosedTraces(asWritten);
+
+        QueryTable table;
+        try { table = await new StatementExecutor(executor, storage, spans).ExecuteAsync(statement, from, to, ct); }
+        catch (ObjectDisposedException) when (readsSpans && TraceStore == QueryAvailability.Closed) { return ClosedTraces(asWritten); }
+        // One that shut down while it was read answers with nothing from then on, and what was made of that is no answer.
+        if (readsSpans && TraceStore == QueryAvailability.Closed) return ClosedTraces(asWritten);
 
         var stats  = new MaskStats();
         var hidden = new List<MaskStats>(table.Rows.Count);   // of each row: what is counted is what is sent
@@ -51,14 +62,16 @@ internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, 
         bool cut  = shown < rows.Count;
         foreach (var own in hidden.Take(shown)) stats.Merge(own);
 
+        string rowsAre = QuerySources.NameOf(statement.Source);
         var sb = new StringBuilder(body.Length + 400);
         sb.Append(from.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" … ")
           .Append(to.UtcDateTime.ToString(Stamp, CultureInfo.InvariantCulture)).Append(" UTC · ")
-          .Append(table.Scanned).Append(" events read · ");
+          .Append(table.Scanned).Append(' ').Append(rowsAre).Append(" read · ");
         int found = table.Grouped ? table.GroupsFound : rows.Count;
         sb.Append(found).Append(table.Grouped ? found == 1 ? " group\n" : " groups\n" : found == 1 ? " row\n" : " rows\n");
 
         if (windowNote is not null) sb.Append("note: ").Append(windowNote).Append('\n');
+        bool storePartial = readsSpans && TraceTools.NoteAvailability(sb, before, TraceStore);
         if (table.PartialReason is { } reason)
             sb.Append("note: PARTIAL — ").Append(reason)
               .Append(table.Grouped ? ". The numbers are floors, not totals, and a group may lack values.\n" : ". Rows may be missing.\n");
@@ -68,11 +81,13 @@ internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, 
         if (table.Grouped && found > rows.Count)
             sb.Append("note: the query's limit, or this profile's, left out ").Append(found - rows.Count).Append(" of the ").Append(found).Append(" groups.\n");
         else if (!table.Grouped && table.More && table.PartialReason is null)
-            sb.Append("note: more events match than these rows (an answer has at most ").Append(call.MaxEvents)
+            sb.Append("note: more ").Append(rowsAre).Append(" match than these rows (an answer has at most ").Append(call.MaxEvents)
               .Append("). Narrow the query, or raise its limit.\n");
         LogTools.AppendLeftOut(sb, leftOut);
         stats.Merge(leftOut);
-        if (rows.Count == 0) sb.Append(table.Grouped ? "No groups in this window.\n" : "No events match in this window.\n");
+        if (rows.Count == 0)
+            sb.Append("No ").Append(table.Grouped ? "groups" : rowsAre + " match")
+              .Append(storePartial || table.PartialReason is not null ? " in the part of the window that was read.\n" : " in this window.\n");
         else sb.Append('\n').Append(body);
 
         return new ToolResult
@@ -85,6 +100,11 @@ internal sealed class QueryTool(IQueryExecutor executor, StorageEngine storage, 
             Filter = asWritten,
         };
     }
+
+    private QueryAvailability TraceStore => traces?.Availability ?? QueryAvailability.Closed;
+
+    private static ToolResult ClosedTraces(string? query) =>
+        ToolResult.Refused(RefusalKind.Unavailable, McpToolHost.ClosedStore(McpSignals.Traces), query);
 
     /// <summary>
     /// Writes the rows, as many as fit, and says how many: a grid while every value is short, and otherwise — a request's

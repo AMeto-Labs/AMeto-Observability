@@ -72,7 +72,24 @@ internal static class FilterGuard
         /// <summary>The filter reads well and asks what the masking rules do not answer.</summary>
         public static Prepared Hidden(string error) => new(null, error, RefusalKind.Masking);
 
+        /// <summary>The filter asks about what the profile does not see.</summary>
+        public static Prepared OutOfScope(string error) => new(null, error, RefusalKind.Scope);
+
         public static readonly Prepared Nothing = new(null, null);
+    }
+
+    /// <summary>
+    /// What the conditions of one query are judged by: the rules of the source each is asked of, the services the profile
+    /// reads — null or empty for all of them —, and the events and spans it is let through to.
+    /// </summary>
+    /// <param name="Of">The policy of a source (<see cref="MaskingPolicy.ForTable"/>); null where nothing but the events is asked.</param>
+    /// <param name="Scope">What a subquery is asked of, by what it reads, and no more (<see cref="ScopeOf"/>); without it there may be none.</param>
+    internal sealed record Terms(
+        MaskingPolicy Policy, TokenVault Vault, IReadOnlyList<string>? Services,
+        Func<QuerySource, MaskingPolicy>? Of = null, Func<QuerySource, FilterNode>? Scope = null)
+    {
+        public MaskingPolicy PolicyOf(QuerySource source) =>
+            Of is not null ? Of(source) : source == QuerySource.Events ? Policy : throw new InvalidOperationException("Spans are read here by no rules.");
     }
 
     /// <summary>A <c>select …</c> query ready to run, or the sentence that says why it will not.</summary>
@@ -88,16 +105,14 @@ internal static class FilterGuard
     public static Prepared Prepare(string? filter, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services = null)
     {
         int words = 0;
-        return Prepare(filter, policy, vault, services, scope: null, ref words);
+        return Prepare(filter, QuerySource.Events, new Terms(policy, vault, services), ref words);
     }
 
     /// <summary>
-    /// The same for the where-clause of a whole query (<see cref="QueryGuard"/>). A subquery in it is asked of the events
-    /// <paramref name="scope"/> lets through and no others; without a scope there may be none. The plain words of all the
-    /// conditions of one query are counted together, in <paramref name="words"/>.
+    /// The same for a condition of a whole query (<see cref="QueryGuard"/>), which may be asked of spans. The plain words of
+    /// all the conditions of one query are counted together, in <paramref name="words"/>.
     /// </summary>
-    internal static Prepared Prepare(
-        string? filter, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope, ref int words)
+    internal static Prepared Prepare(string? filter, QuerySource source, Terms terms, ref int words)
     {
         if (string.IsNullOrWhiteSpace(filter)) return Prepared.Nothing;
         filter = filter.Trim();
@@ -117,14 +132,14 @@ internal static class FilterGuard
         }
 
         FilterNode root;
-        try { root = Read(filter); }
+        try { root = Read(filter, source); }
         catch (Exception e)
         {
             return Prepared.Unreadable($"Invalid filter: {Said(e)}");
         }
 
         if (root is MatchAllNode) return Prepared.Nothing;
-        var judged = Judged(root, policy, vault, services, scope, ref words);
+        var judged = Judged(root, source, terms, ref words);
         if (judged.Node is not { } ready) return judged;
 
         // Counted on the tree, where a 'not' can be counted exactly: the parentheses of the
@@ -136,7 +151,7 @@ internal static class FilterGuard
         // Written out once here, so that a filter called ready is one that can be run: a value
         // the language has no spelling for is found now, and said to the caller, rather than
         // when the answer is being put together.
-        try { Write(ready); }
+        try { Write(ready, source); }
         catch (InvalidOperationException)
         {
             return Prepared.Unreadable("The filter holds a name or a value this server cannot pass on exactly as written. Write it more simply.");
@@ -152,22 +167,21 @@ internal static class FilterGuard
     internal static Prepared Judged(FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services = null)
     {
         int words = 0;
-        return Judged(root, policy, vault, services, scope: null, ref words);
+        return Judged(root, QuerySource.Events, new Terms(policy, vault, services), ref words);
     }
 
-    private static Prepared Judged(
-        FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope, ref int words)
+    private static Prepared Judged(FilterNode root, QuerySource source, Terms terms, ref int words)
     {
-        var judge = new Judge(policy, vault, services, scope) { Words = words };
+        var judge = new Judge(terms, source) { Words = words };
         var ready = judge.Visit(root);
         words = judge.Words;
         return ready is not null ? new Prepared(ready, null) : judge.Refusal!;
     }
 
     /// <summary>A filter's text as its tree, read and compiled as the engine will. A subquery in it is a node like any other.</summary>
-    private static FilterNode Read(string filter)
+    private static FilterNode Read(string filter, QuerySource source)
     {
-        var root = FilterParser.ParseWithSubqueries(filter);
+        var root = FilterParser.ParseWithSubqueries(filter, source);
         CompiledFilter.OfTree(filter, root);
         return root;
     }
@@ -182,10 +196,10 @@ internal static class FilterGuard
         $"{BuiltInTools.TracesSearch} finds spans and {BuiltInTools.TracesFields} lists what they carry, where the profile has those tools.";
 
     /// <summary>
-    /// Said of a query that reads spans, itself or in a subquery: a profile is given the logs and the traces apart, and what
-    /// is hidden in the attributes of a span is for the trace tools to say.
+    /// Said of a query that reads spans, itself or in a subquery, to a profile without <see cref="BuiltInTools.TracesSearch"/>:
+    /// a profile is given the logs and the traces apart.
     /// </summary>
-    internal const string EventsOnly = $"The log tools read from events. {AskForSpans}";
+    internal const string EventsOnly = $"This profile reads from events alone. {AskForSpans} With {BuiltInTools.TracesSearch}, {BuiltInTools.Query} reads spans too.";
 
     /// <summary>
     /// How deep <see cref="Write"/> nests a tree: a level for each <c>not</c>, and for each
@@ -310,7 +324,7 @@ internal static class FilterGuard
 
         // The keys the rules judge, and how each is shown.
         var ruled = asWritten.Keys.Where(static key => !BuiltinFields.TryResolve(key.Property, out _)).ToList();
-        var forms = ruled.Count == 0 ? null : KeyForms.For(policy, profile.Services);
+        var forms = ruled.Count == 0 ? null : KeyForms.For(new RowKinds(policy, ofEvents: policy, ofSpans: null, profile.Services));   // spans are never read so
         var shown = new Dictionary<GroupKeySpec, KeyForms.Key>(ReferenceEqualityComparer.Instance);
         if (forms is not null)
             foreach (var key in ruled) shown.TryAdd(key, forms.Of(RulePath(key.Property)));
@@ -325,7 +339,7 @@ internal static class FilterGuard
             // The keys of rows with the same first number would come in their own order, and the order of two tokens is
             // the order of the values behind them. A field no rule names may hold a document with such values in it.
             TiesByKey  = ruled.Count == 0,
-            Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ev.ServiceName, text) : null,
+            Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ofSpan: false, ev.ServiceName, text) : null,
             // Which stored values a sum, a minimum, a maximum or an average is made of: the
             // measurements. Not a text that reads as a number — an identifier, more often than
             // not — and not a number a search would hide. Masking the RESULT covers one value;
@@ -342,9 +356,10 @@ internal static class FilterGuard
     /// profile's scope — its services, or, for a profile that sees every service, everything
     /// but the AI's own audit trail.
     /// </summary>
-    public static string Compose(FilterNode? prepared, McpProfile profile, string? service = null)
+    /// <param name="source">What the filter is asked of.</param>
+    public static string Compose(FilterNode? prepared, McpProfile profile, string? service = null, QuerySource source = QuerySource.Events)
     {
-        FilterNode scope = ScopeOf(profile);
+        FilterNode scope = ScopeOf(profile, source);
 
         // One chain, leaning left: the filter, then the service, then the scope. Written out it
         // is `… and @service = '…' and @service in […]`, with the filter in parentheses when it
@@ -352,13 +367,25 @@ internal static class FilterGuard
         // writes: a scope that an `or` could slip out from under would be a different tree.
         FilterNode? node = prepared;
         if (service is not null) node = node is null ? Equal(Service, service) : new AndNode(node, Equal(Service, service));
-        return Write(node is null ? scope : new AndNode(node, scope));
+        return Write(node is null ? scope : new AndNode(node, scope), source);
     }
 
-    /// <summary>The events a profile may see, as a condition.</summary>
-    internal static FilterNode ScopeOf(McpProfile profile) => profile.Services.Count == 0
-        ? new CompareNode(Service, CompareOp.Ne, AuditService)
-        : new InNode(Service, [.. profile.Services]);
+    /// <summary>
+    /// The rows of a source a profile may see, as a condition. Of the events that stand in a table beside spans, not one that
+    /// carries a property called as a field of a span's own: <c>@name</c> would be the span's name in one row and in the next
+    /// a value a service logged, which other rules are for.
+    /// </summary>
+    internal static FilterNode ScopeOf(McpProfile profile, QuerySource source = QuerySource.Events)
+    {
+        FilterNode services = profile.Services.Count == 0
+            ? new CompareNode(Service, CompareOp.Ne, AuditService)
+            : new InNode(Service, [.. profile.Services]);
+        return source is QuerySource.Events or QuerySource.Spans ? services : new AndNode(services, NoEventCalledAsASpan);
+    }
+
+    // A span has no level, and every event has one.
+    private static readonly FilterNode NoEventCalledAsASpan = new NotNode(new AndNode(
+        new HasNode("@l"), SpanFields.All.Select(static name => (FilterNode)new HasNode(name)).Aggregate(static (one, next) => new OrNode(one, next))));
 
     /// <summary><c>property = 'value'</c>, as a node.</summary>
     public static FilterNode Equal(string property, string value) => new CompareNode(property, CompareOp.Eq, value);
@@ -422,6 +449,9 @@ internal static class FilterGuard
     ///
     /// <para>A path of one segment is a property's name as it is stored, whatever it begins
     /// with: the engine looks that name up as it is.</para>
+    ///
+    /// <para>The one position that stays is in <c>@name[0]</c>, an element of an attribute called so: without it the path
+    /// would be that of the span's own name, which other rules are for. The policy takes a position both ways.</para>
     /// </summary>
     internal static string RulePath(string encodedPath)
     {
@@ -434,7 +464,7 @@ internal static class FilterGuard
             if (PropertyPath.IsIndexSegment(name)) continue;
             path = path is null ? name.ToString() : MaskingPolicy.Under(path, name);
         }
-        return path ?? "";
+        return path is null ? "" : SpanFields.IsOwn(path) ? MaskingPolicy.Under(path, "0") : path;
     }
 
     // ── Judging a tree ────────────────────────────────────────────────────────
@@ -445,8 +475,15 @@ internal static class FilterGuard
     /// what an AI's filter may be built from, and each entry is here because it is known which
     /// values it reads — the value at its path, or the elements of a list there, and nothing else.
     /// </summary>
-    private sealed class Judge(MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services, FilterNode? scope)
+    private sealed class Judge(Terms terms, QuerySource source)
     {
+        private readonly TokenVault             _vault    = terms.Vault;
+        private readonly IReadOnlyList<string>? _services = terms.Services;
+
+        // Of what the condition being walked is asked: a subquery has a source of its own.
+        private QuerySource   _source = source;
+        private MaskingPolicy _policy = terms.PolicyOf(source);
+
         public Prepared? Refusal { get; private set; }
 
         /// <summary>
@@ -478,6 +515,7 @@ internal static class FilterGuard
 
         private FilterNode? Condition(FilterNode node)
         {
+            if (TellsOfAnUnseenService(node)) return Refuse(Prepared.OutOfScope(ParentLimited));
             switch (node)
             {
                 case CompareNode compare:
@@ -490,7 +528,7 @@ internal static class FilterGuard
                     var values = new object?[list.Values.Length];
                     for (int i = 0; i < values.Length; i++)
                     {
-                        if (IsToken(list.Values[i], out _) && BuiltinFields.TryResolve(list.Property, out _))
+                        if (IsToken(list.Values[i], out _) && IsBuiltIn(list.Property, _source))
                             return Refuse(Prepared.Hidden(TokenOnBuiltIn(list.Values[i]!, list.Property)));
                         if (!Operand(list.Values[i], list.Property, out values[i])) return null;
                     }
@@ -559,8 +597,8 @@ internal static class FilterGuard
             {
                 // Two fields compared with each other: whether they are equal is something about
                 // both values, so neither may be a hidden one.
-                if (IsHidden(policy, compare.Property, services)) return Refuse(Prepared.Hidden(HiddenField(compare.Property)));
-                if (IsHidden(policy, right, services))            return Refuse(Prepared.Hidden(HiddenField(right)));
+                if (IsHidden(_policy, compare.Property, _services)) return Refuse(Prepared.Hidden(HiddenField(compare.Property)));
+                if (IsHidden(_policy, right, _services))            return Refuse(Prepared.Hidden(HiddenField(right)));
                 return compare;
             }
 
@@ -570,10 +608,10 @@ internal static class FilterGuard
                 // `Elapsed > 'h:…'` would order the hidden value against a visible one, and a
                 // few such questions are a binary search for it.
                 if (!equality) return Refuse(Prepared.Hidden(TokenMisplaced(compare.Value!)));
-                if (BuiltinFields.TryResolve(compare.Property, out _)) return Refuse(Prepared.Hidden(TokenOnBuiltIn(compare.Value!, compare.Property)));
+                if (IsBuiltIn(compare.Property, _source)) return Refuse(Prepared.Hidden(TokenOnBuiltIn(compare.Value!, compare.Property)));
                 return Operand(compare.Value, compare.Property, out object? value) ? new CompareNode(compare.Property, compare.Op, value) : null;
             }
-            if (!equality && IsHidden(policy, compare.Property, services)) return Refuse(Prepared.Hidden(HiddenField(compare.Property)));
+            if (!equality && IsHidden(_policy, compare.Property, _services)) return Refuse(Prepared.Hidden(HiddenField(compare.Property)));
             return compare;
         }
 
@@ -585,7 +623,7 @@ internal static class FilterGuard
         private bool InJson(string property, string[] path, CompareOp? op, object? operand)
         {
             if (IsToken(operand, out _)) { Refuse(Prepared.Hidden(TokenInDocument(operand!))); return false; }
-            if (op is CompareOp.Eq or CompareOp.Ne || !policy.HidesField(DocumentPath.OfJson(property, path), services)) return true;
+            if (op is CompareOp.Eq or CompareOp.Ne || !_policy.HidesField(DocumentPath.OfJson(property, path), _services)) return true;
             Refuse(Prepared.Hidden(HiddenPlace(DocumentPath.Spell(property, path))));
             return false;
         }
@@ -600,39 +638,75 @@ internal static class FilterGuard
                 Refuse(Prepared.Unreadable(DocumentPath.NotOneText(xml.Property, xml.XPath, "a comparison of order")));
                 return false;
             }
-            if (!policy.HidesField(place.Of(xml.Property), services)) return true;
+            if (!_policy.HidesField(place.Of(xml.Property), _services)) return true;
             Refuse(Prepared.Hidden(HiddenPlace(DocumentPath.Spell(xml.Property, xml.XPath))));
             return false;
         }
 
         /// <summary>
         /// <c>P in (select Q where …)</c>: the values of Q found in P, without either being written out. The condition inside
-        /// is judged like the one around it, and asked of the same events: a subquery that read a service the profile does
-        /// not see would tell what is logged there.
+        /// is judged like the one around it, by the rules of what it reads, and asked within the same scope: a subquery that
+        /// read a service the profile does not see would tell what is logged there.
         /// </summary>
         private FilterNode? Subquery(InSubqueryNode subquery)
         {
-            if (subquery.Source != QuerySource.Events) return Refuse(Prepared.Unreadable(EventsOnly));
-            if (scope is null)
+            if (terms.Scope is not { } scopeOf)
                 return Refuse(Prepared.Unreadable(
                     $"in (select …) is answered by {BuiltInTools.Query}, where the profile has that tool: select @t, @service, @mt from events where @tr in (select @tr where @l = 'Error') limit 50."));
 
-            bool openField = BuiltinFields.TryResolve(subquery.Property, out _), openValues = BuiltinFields.TryResolve(subquery.Selected, out _);
-            if (openField  && IsHidden(policy, subquery.Selected, services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
-            if (openValues && IsHidden(policy, subquery.Property, services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
-            if (!openField && !openValues && !policy.FieldsMayMeet(RulePath(subquery.Property), RulePath(subquery.Selected), services))
+            if (subquery.Source != QuerySource.Events && terms.Of is null) return Refuse(Prepared.OutOfScope(EventsOnly));
+
+            var  inner     = terms.PolicyOf(subquery.Source);
+            var  scope     = scopeOf(subquery.Source);
+            bool openField = IsBuiltIn(subquery.Property, _source), openValues = IsBuiltIn(subquery.Selected, subquery.Source);
+            if (openField  && IsHidden(inner,   subquery.Selected, _services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
+            if (openValues && IsHidden(_policy, subquery.Property, _services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
+            if (!openField && !openValues && !_policy.FieldsMayMeet(RulePath(subquery.Property), inner, RulePath(subquery.Selected), _services))
                 return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
 
-            return Visit(subquery.Where) is { } where
-                ? new InSubqueryNode(subquery.Property, subquery.Selected, new AndNode(where, scope), subquery.Source)
-                : null;
+            var outer = (_policy, _source);
+            (_policy, _source) = (inner, subquery.Source);
+            var where = subquery.Where is MatchAllNode ? scope : Visit(subquery.Where) is { } judged ? new AndNode(judged, scope) : null;
+            (_policy, _source) = outer;
+            return where is null ? null : new InSubqueryNode(subquery.Property, subquery.Selected, where, subquery.Source);
         }
+
+        private bool TellsOfAnUnseenService(FilterNode node)
+        {
+            foreach (string path in PathsOf(node))
+                if (FilterGuard.TellsOfAnUnseenService(path, _source, _services)) return true;
+            return node is InSubqueryNode subquery && FilterGuard.TellsOfAnUnseenService(subquery.Selected, subquery.Source, _services);
+        }
+
+        /// <summary>The fields a condition reads; none for a node <see cref="Condition"/> does not know, which it refuses.</summary>
+        private static string[] PathsOf(FilterNode node) => node switch
+        {
+            CompareNode { RightProperty: { } right } n => [n.Property, right],
+            CompareNode n                     => [n.Property],
+            InNode n                          => [n.Property],
+            HasNode n                         => [n.Property],
+            IsDefinedNode n                   => [n.Property],
+            LikeNode n                        => [n.Property],
+            StartsWithNode n                  => [n.Property],
+            ContainsNode n                    => [n.Property],
+            EndsWithNode n                    => [n.Property],
+            RegexMatchNode n                  => [n.Property],
+            LengthCompareNode n               => [n.Property],
+            FromJsonPathHasNode n             => [n.Property],
+            FromJsonPathCompareNode n         => [n.Property],
+            FromJsonPathInNode n              => [n.Property],
+            FromJsonPathLikeNode n            => [n.Property],
+            FromJsonPathStringPredicateNode n => [n.Property],
+            FromXmlCompareNode n              => [n.Property],
+            InSubqueryNode n                  => [n.Property],
+            _                                 => [],
+        };
 
         /// <summary>A predicate that reads the text or the size of a value: not for a hidden field, and not with a token.</summary>
         private bool Reads(string property, object? operand)
         {
             if (IsToken(operand, out _)) { Refuse(Prepared.Hidden(TokenMisplaced(operand!))); return false; }
-            if (IsHidden(policy, property, services)) { Refuse(Prepared.Hidden(HiddenField(property))); return false; }
+            if (IsHidden(_policy, property, _services)) { Refuse(Prepared.Hidden(HiddenField(property))); return false; }
             return true;
         }
 
@@ -641,7 +715,7 @@ internal static class FilterGuard
         {
             value = written;
             if (!IsToken(written, out ulong bits)) return true;
-            if (!vault.TryResolve(bits, out var entry))
+            if (!_vault.TryResolve(bits, out var entry))
             {
                 Refuse(Prepared.Hidden(
                     $"{written} is not a token this server remembers. Tokens can be searched for a limited time after an answer contained them: " +
@@ -652,9 +726,9 @@ internal static class FilterGuard
             // Elsewhere the token would find the events where it lies in the open, and every
             // answer about them — the next call, a sum with a count beside it, an ordering of
             // the same field — would read it there (TokenMayMeet).
-            if (!policy.TokenMayMeet(RulePath(property), entry.Text, entry.IsNumber, services))
+            if (!_policy.TokenMayMeet(RulePath(property), entry.Text, entry.IsNumber, _services))
             {
-                Refuse(Prepared.Hidden(TokenInTheOpen(written!, property)));
+                Refuse(Prepared.Hidden(TokenInTheOpen(written!, property, _source)));
                 return false;
             }
             // A number is put back as a number, so that it equals the number it was read from.
@@ -663,8 +737,8 @@ internal static class FilterGuard
         }
 
         /// <summary>
-        /// Plain words: each has to occur in the message template or in the exception. Not in a
-        /// property value — there a word would be a question about every value, hidden ones included.
+        /// Plain words: each has to occur in the message template or in the exception of an event, or in the name of a span.
+        /// Not in a property value — there a word would be a question about every value, hidden ones included.
         /// </summary>
         private FilterNode? PlainWords(FreeTextNode words)
         {
@@ -674,14 +748,22 @@ internal static class FilterGuard
                     $"The filter has more plain words than one search takes ({MaxWords}). " +
                     "Search for the few that matter, or write an expression such as ci_contains(@mt, 'the phrase')."));
 
+            bool spans = (_source & QuerySource.Spans) != 0;
+            if (spans && IsHidden(_policy, SpanFields.Name, _services)) return Refuse(Prepared.Hidden(WordsInAHiddenName));
+
             FilterNode? all = null;
             foreach (string term in words.Terms)
             {
                 if (IsToken(term, out _)) return Refuse(Prepared.Hidden(TokenMisplaced(term)));
-                FilterNode one = new OrNode(
+                FilterNode? one = (_source & QuerySource.Events) == 0 ? null : new OrNode(
                     new OrNode(new ContainsNode(Template, term, ci: true), new ContainsNode(ExceptionMessage, term, ci: true)),
                     new ContainsNode(ExceptionType, term, ci: true));
-                all = all is null ? one : new AndNode(all, one);
+                if (spans)
+                {
+                    var name = new ContainsNode(SpanFields.Name, term, ci: true);
+                    one = one is null ? name : new OrNode(one, name);
+                }
+                all = all is null ? one : new AndNode(all, one!);
             }
             return all ?? Refuse(Prepared.Unreadable("The filter has an empty clause."));
         }
@@ -692,6 +774,27 @@ internal static class FilterGuard
             return null;
         }
     }
+
+    /// <summary>
+    /// A field of the row itself and no value a service logged under a name, which every answer shows as it is: one of the
+    /// events', or of the spans' but for the name.
+    /// </summary>
+    private static bool IsBuiltIn(string path, QuerySource source) =>
+        BuiltinFields.TryResolve(path, out _)
+        || (source & QuerySource.Spans) != 0 && SpanFields.IsOwn(path) && path != SpanFields.Name;
+
+    /// <summary>
+    /// Whether a field tells a profile limited to services of others: the span one was called from may be of a service the
+    /// profile does not see, as in <see cref="TraceGuard"/>.
+    /// </summary>
+    internal static bool TellsOfAnUnseenService(string path, QuerySource source, IReadOnlyList<string>? services) =>
+        path == SpanFields.Parent && (source & QuerySource.Spans) != 0 && services is { Count: > 0 };
+
+    internal const string ParentLimited =
+        $"{SpanFields.Parent} is not available to a profile limited to services: the span one was called from may be of a service this profile does not see.";
+
+    private const string WordsInAHiddenName =
+        $"Plain words are looked for in {SpanFields.Name}, the name of a span, and here it is a hidden field. Name the field to search in, for example @service = 'api'.";
 
     private static bool IsToken(object? value, out ulong bits)
     {
@@ -731,10 +834,16 @@ internal static class FilterGuard
         "Compare a token with a property, for example CardNumber = 'h:91c0e2aa5d17'.";
 
     /// <summary>A token compared with a field that shows its values as stored somewhere (see MaskingPolicy.TokenMayMeet).</summary>
-    private static string TokenInTheOpen(object token, string property) =>
+    private static string TokenInTheOpen(object token, string property, QuerySource source) =>
         $"{token} is a token for a hidden value, and {PropertyPath.ToDisplay(property)} shows its values as they are stored — whole or in part, " +
         "in some service this profile reads: compared with it, the token would find the value in the open. Compare a token with a property " +
-        "logs_fields marks \"= only\" (not \"= only, no token\"), or — for a card number, an IIN or an email address a detector hid — " +
+        source switch
+        {
+            QuerySource.Events => BuiltInTools.Fields,
+            QuerySource.Spans  => BuiltInTools.TracesFields,
+            _                  => $"{BuiltInTools.Fields} and {BuiltInTools.TracesFields} both",
+        } +
+        (source is QuerySource.Events or QuerySource.Spans ? " marks" : " mark") + " \"= only\" (not \"= only, no token\"), or — for a card number, an IIN or an email address a detector hid — " +
         "with the unmarked property it was found in.";
 
     /// <summary>A node type as a person would name the construct: <c>ToJsonCompareNode</c> is <c>toJson()</c>.</summary>
@@ -754,7 +863,8 @@ internal static class FilterGuard
     /// a bare spelling would be read as something else (a property called <c>length</c>); if
     /// neither reads back, the tree is not run.
     /// </summary>
-    internal static string Write(FilterNode node)
+    /// <param name="source">What the filter is asked of, which it is read back for.</param>
+    internal static string Write(FilterNode node, QuerySource source = QuerySource.Events)
     {
         string wanted = Describe(node);
         foreach (bool bracketed in (ReadOnlySpan<bool>)[false, true])
@@ -763,7 +873,7 @@ internal static class FilterGuard
             Write(sb, node, bracketed);
             string text = sb.ToString();
             FilterNode back;
-            try { back = Read(text); }
+            try { back = Read(text, source); }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 continue;   // this spelling does not read at all; the other may

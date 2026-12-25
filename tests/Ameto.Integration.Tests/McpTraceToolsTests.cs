@@ -889,8 +889,9 @@ public sealed class McpTraceLimitsTests(McpTraceLimitsTests.Host host) : IClassF
         string service = McpTesting.NewService();
         var trace = McpTraceTesting.NewTraceId();
         McpTraceTesting.Write(host, new McpTraceTesting.Span(trace, McpTraceTesting.NewSpanId(), service, "slotless", McpTraceTesting.Ago(TimeSpan.FromMinutes(1))));
-        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "slotless", [service]);
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "slotless", [service], tools: [.. McpTraceTesting.TraceTools, "logs_search", "logs_query"]);
         await using var client = await McpTesting.ConnectAsync(host, key);
+        const string Spans = "select @name from spans";
 
         var gate = host.Services.GetRequiredService<Ameto.Mcp.ISearchGate>();
         using (var held = await gate.TryEnterAsync(CancellationToken.None))
@@ -904,10 +905,14 @@ public sealed class McpTraceLimitsTests(McpTraceLimitsTests.Host host) : IClassF
             var (tree, treeError) = await McpTraceTesting.Call(client, "traces_get", ("trace", trace.ToString()));
             Assert.False(treeError, tree);
 
-            var (busy, busyError) = await McpTraceTesting.Call(client, "logs_search");
-            Assert.True(busyError, busy);
-            Assert.Contains("Too many searches", busy);
+            // A query is a search of the logs, whatever it reads.
+            foreach (var (busy, busyError) in new[] { await McpTraceTesting.Call(client, "logs_search"), await McpTraceTesting.Call(client, "logs_query", ("query", Spans)) })
+            {
+                Assert.True(busyError, busy);
+                Assert.Contains("Too many searches", busy);
+            }
         }
+        Assert.Contains("slotless", (await McpTraceTesting.Call(client, "logs_query", ("query", Spans))).Text);
     }
 
     [Fact]

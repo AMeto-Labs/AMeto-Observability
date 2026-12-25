@@ -180,7 +180,7 @@ public sealed partial class MaskingPolicy
             {
                 if (rule.Decision <= Decision.Keep || !places[0].IsFor(rule)) continue;
                 var reached = new bool[rule.Pattern.Length + 1];
-                foreach (var place in places) Join(reached, Beneath(rule.Pattern, place.Path));
+                foreach (var place in places) Join(reached, Beneath(rule.Pattern, rule.PathOf(place.Path)));
                 _rules.Add((rule, reached));
             }
         }
@@ -260,11 +260,21 @@ public sealed partial class MaskingPolicy
     /// Whether the rules hide the same inside a document of either field: with one on <c>Body.order.pin</c> a value found in
     /// <c>Body</c> is not looked for in a field that would show all of it.
     /// </summary>
-    private bool HidesAlikeInside(string path, string other, IReadOnlyList<string>? services)
+    private bool HidesAlikeInside(string path, MaskingPolicy others, string other, IReadOnlyList<string>? services) =>
+        ReferenceEquals(this, others) && path == other || HiddenInside(path, services).SetEquals(others.HiddenInside(other, services));
+
+    /// <summary>The rules that may hide something inside a document of a field, each with the places in its pattern that a path under the field begins at.</summary>
+    private HashSet<string> HiddenInside(string path, IReadOnlyList<string>? services)
     {
         var reach = new Reach(null, services, Any: true);
-        return path == other || Array.TrueForAll(_rules, rule =>
-            rule.Decision <= Decision.Keep || !reach.Covers(rule) ||
-            NamesUnder.Beneath(rule.Pattern, path).AsSpan().SequenceEqual(NamesUnder.Beneath(rule.Pattern, other)));
+        var all   = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rule in _rules)
+        {
+            if (rule.Decision <= Decision.Keep || !reach.Covers(rule)) continue;
+            var at = NamesUnder.Beneath(rule.Pattern, rule.PathOf(path));
+            if (rule.LeafToo || Array.IndexOf(at, true) >= 0)
+                all.Add(string.Concat(rule.Id, " ", string.Concat(at.Select(static reached => reached ? '1' : '0'))));
+        }
+        return all;
     }
 }

@@ -184,6 +184,27 @@ public static class BuiltInTools
             { Signal = McpSignals.Traces },
     ];
 
+    /// <summary>
+    /// <see cref="Query"/> as a profile is offered it that has <see cref="TracesSearch"/> too: there it reads spans beside the
+    /// events. The same tool under the same name; only what is said of it is more.
+    /// </summary>
+    public static readonly ToolDefinition QueryOfSpans = Find(Query)! with
+    {
+        Title       = "Query log events and spans as a table",
+        Description = Find(Query)!.Description +
+            " Reads spans as well: from spans, or from events, spans for one table of both, by time. A span has @t, @tr, @sp, @service, @name, " +
+            "@duration (in milliseconds), @status (Ok, Error, Unset), @kind (Server, Client, …), @parent (only for a profile that sees every service) " +
+            "and its attributes under their own names: select @tr, @name, http.route, @duration from spans where @service = 'api' and @duration > 500 " +
+            "order by @duration desc limit 20. A subquery may read the other source: select @t, @service, @mt from events where @tr in " +
+            "(select @tr from spans where @status = 'Error'). In a table of both a value is hidden by the rules for its own row, so one that spans hide and events show is two groups.",
+        InputSchema = Schema($$"""
+            { "type": "object", "required": ["query"], "properties": {
+                "query": { "type": "string", "description": "select <fields or picks> from events | spans | events, spans [where <filter>] [group by <fields>] [order by <column> [desc]] [limit <n>]. Name the fields: select * is not available." },
+                {{TimeProperties}}
+            } }
+            """),
+    };
+
     /// <summary>What a client is told about the server as a whole, once, before it uses any tool.</summary>
     public const string Instructions =
         """
@@ -245,6 +266,12 @@ public static class BuiltInTools
         Answers are cut to a budget. When traces_search ends with 'more', call again with the same arguments and the cursor it gives.
         """;
 
+    /// <summary>What a client is told, after the two above, when it is offered <see cref="QueryOfSpans"/>.</summary>
+    public const string SpanQueryInstructions =
+        """
+        logs_query reads spans too: from spans, or from events, spans for one table of both. A query is written in the syntax of the log filters, not in TraceQL: @status = 'Error', @duration > 500 (milliseconds), http.route = '/pay' — an attribute by its name, without a leading dot, and strings in single quotes. Plain words are looked for in the name of a span. Use it for spans side by side, percentiles (p95(@duration)) and the log events of traces found by their spans; traces_get for one trace as a tree.
+        """;
+
     /// <summary>The filter reference <c>traces_fields</c> ends with.</summary>
     public const string TraceQLReference =
         """
@@ -268,10 +295,11 @@ public static class BuiltInTools
     /// The server's instructions for a profile offered tools of <paramref name="offered"/>: the
     /// part of each signal it has a tool of, and no word of one it has none of.
     /// </summary>
-    public static string InstructionsFor(McpSignals offered) =>
+    /// <param name="spanQueries">Whether it is offered <see cref="QueryOfSpans"/>.</param>
+    public static string InstructionsFor(McpSignals offered, bool spanQueries = false) =>
         (offered & McpSignals.Traces) == 0 ? Instructions
         : (offered & McpSignals.Logs) == 0 ? TraceInstructions
-        : string.Concat(Instructions, "\n\n", TraceInstructions);
+        : string.Concat(Instructions, "\n\n", TraceInstructions, spanQueries ? "\n\n" + SpanQueryInstructions : "");
 
     public static ToolDefinition? Find(string name)
     {

@@ -37,7 +37,7 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
         long to   = Math.Min(toUtc?.UtcTicks ?? DateTime.MaxValue.Ticks, filter.MaxTimestampTicks ?? DateTime.MaxValue.Ticks);
         var  bounds = SpanBounds.Of(filter);
         return bounds.Trace is { } trace
-            ? OneTraceAsync(new TraceId(trace.Hi, trace.Lo), filter, from, to, ct)
+            ? OneTraceAsync(new TraceId(trace.Hi, trace.Lo), filter, from, to, report, ct)
             : PagesAsync(filter, bounds, NanoOf(from), NanoOf(to, last: true), count, report, ct);
     }
 
@@ -131,15 +131,17 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     internal static int NextPage(long bytesOfOne, int most) => (int)Math.Min(most, Math.Max(ShortestPage, PageBytes / Math.Max(bytesOfOne, 1)));
 
     /// <summary>
-    /// One trace, which the store finds by its id and not by the time: read whole, for that is how it comes.
+    /// One trace, which the store finds by its id and not by the time: read whole, for that is how it comes. What it could not
+    /// read of it is said even where nothing is found: the span asked for may stand in the file that did not open.
     /// </summary>
     private async IAsyncEnumerable<SpanEvent> OneTraceAsync(
-        TraceId trace, CompiledFilter filter, long fromTicks, long toTicks, [EnumeratorCancellation] CancellationToken ct)
+        TraceId trace, CompiledFilter filter, long fromTicks, long toTicks, SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
     {
         var found = new List<SpanEvent>();
+        var read  = new TraceReadReport();
         try
         {
-            await foreach (var span in traces.GetTraceAsync(trace, ct).ConfigureAwait(false))
+            await foreach (var span in traces.GetTraceAsync(trace, read, maxSpans: int.MaxValue, ct).ConfigureAwait(false))
             {
                 if (ct.IsCancellationRequested) break;
                 var row = RowOf(span, new SpanEvent());
@@ -148,6 +150,8 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
         }
         catch (OperationCanceledException) { /* said below */ }
         if (ct.IsCancellationRequested) yield break;
+        if ((read.Gaps & TraceReadGaps.Unreadable) != 0) report.Lacks(Unread);
+        if ((read.Gaps & TraceReadGaps.Retry) != 0)      report.Lacks(NotNow);
 
         // They come by their start, the earliest first.
         for (int i = found.Count - 1; i >= 0; i--) yield return found[i];
@@ -162,7 +166,16 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
         if (bounds.GreatestDuration is { } most)   all = new AndPredicate(new DurationPredicate(TraceQLOp.Lte, most), all);
         if (StatusOf(bounds.Status) is { } status) all = new AndPredicate(new StatusPredicate(TraceQLOp.Eq, status), all);
         if (bounds.Service is { } service)         all = new AndPredicate(new ServicePredicate(TraceQLOp.Eq, service), all);
+        if (bounds.Services is { } services)       all = new AndPredicate(AnyOf(services, 0, services.Count), all);
         return all;
+    }
+
+    /// <summary>In halves, for a chain of a thousand services would be as many calls deep on every span.</summary>
+    private static SpanPredicate AnyOf(IReadOnlyList<string> services, int from, int to)
+    {
+        if (to - from == 1) return new ServicePredicate(TraceQLOp.Eq, services[from]);
+        int middle = from + (to - from) / 2;
+        return new OrPredicate(AnyOf(services, from, middle), AnyOf(services, middle, to));
     }
 
     private static SpanStatusCode? StatusOf(string? name)

@@ -416,15 +416,15 @@ public sealed class McpDocumentMaskingTests
     public void TwoFieldsMeet_OnlyWhereTheRulesHideTheSameInTheirDocuments()
     {
         var policy = Policy(Rule("Body.order.Code"), Rule("Pin"), Rule("Reply.Code", MaskAction.Hash, "pay-api"));
-        Assert.False(policy.FieldsMayMeet("Answer", "Body"));
-        Assert.False(policy.FieldsMayMeet("Body", "Answer"));
-        Assert.False(policy.FieldsMayMeet("Answer", "Body.order"));
-        Assert.False(policy.FieldsMayMeet("Answer", "Reply"));
-        Assert.True(policy.FieldsMayMeet("Answer", "Reply", ["other-api"]));
-        Assert.True(policy.FieldsMayMeet("Body", "Body"));
-        Assert.True(policy.FieldsMayMeet("Answer", "Request"));
-        Assert.True(policy.FieldsMayMeet("Pin", "Pin"));
-        Assert.False(policy.FieldsMayMeet("Answer", "Pin"));
+        Assert.False(policy.FieldsMayMeet("Answer", policy, "Body"));
+        Assert.False(policy.FieldsMayMeet("Body", policy, "Answer"));
+        Assert.False(policy.FieldsMayMeet("Answer", policy, "Body.order"));
+        Assert.False(policy.FieldsMayMeet("Answer", policy, "Reply"));
+        Assert.True(policy.FieldsMayMeet("Answer", policy, "Reply", ["other-api"]));
+        Assert.True(policy.FieldsMayMeet("Body", policy, "Body"));
+        Assert.True(policy.FieldsMayMeet("Answer", policy, "Request"));
+        Assert.True(policy.FieldsMayMeet("Pin", policy, "Pin"));
+        Assert.False(policy.FieldsMayMeet("Answer", policy, "Pin"));
     }
 
     // ── Values of a table ─────────────────────────────────────────────────────

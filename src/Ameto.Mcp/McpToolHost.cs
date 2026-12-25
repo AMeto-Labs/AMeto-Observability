@@ -49,9 +49,14 @@ internal sealed class McpToolHost(
     /// </summary>
     public string InstructionsFor(McpProfile profile, McpSnapshot snapshot)
     {
-        var offered = McpSignals.None;
-        foreach (var tool in Offered(profile, snapshot, Kept)) offered |= tool.Signal;
-        return BuiltInTools.InstructionsFor(offered == McpSignals.None ? McpSignals.Logs : offered);
+        var  offered     = McpSignals.None;
+        bool spanQueries = false;
+        foreach (var tool in Offered(profile, snapshot, Kept))
+        {
+            offered     |= tool.Signal;
+            spanQueries |= ReferenceEquals(tool, BuiltInTools.QueryOfSpans);
+        }
+        return BuiltInTools.InstructionsFor(offered == McpSignals.None ? McpSignals.Logs : offered, spanQueries);
     }
 
     /// <summary>How long a client may keep a tool list before asking again.</summary>
@@ -109,6 +114,15 @@ internal sealed class McpToolHost(
         && !settings.DisabledTools.Contains(tool.Name, StringComparer.Ordinal);
 
     /// <summary>
+    /// True when a query of the profile (<see cref="BuiltInTools.Query"/>) may read spans: it is offered
+    /// <see cref="BuiltInTools.TracesSearch"/> too, the tool that takes a filter over them. So nobody is given the traces
+    /// by a log tool, and there is no switch of its own for it.
+    /// </summary>
+    internal static bool MayQuerySpans(McpProfile profile, McpSnapshot snapshot, McpSignals kept) =>
+        OffersBuiltIn(profile, BuiltInTools.Find(BuiltInTools.TracesSearch)!, snapshot.Settings, kept)
+        && PublishedUnder(BuiltInTools.TracesSearch, profile, snapshot) is null;
+
+    /// <summary>
     /// The published tool <paramref name="profile"/> was granted under <paramref name="name"/>, if
     /// any. It wins over a built-in tool of the same name: a tool saved before a later build gave
     /// its name to a built-in one (as the trace tools' names were given) was there first, and the
@@ -127,7 +141,7 @@ internal sealed class McpToolHost(
     {
         foreach (var tool in BuiltInTools.All)
             if (OffersBuiltIn(profile, tool, snapshot.Settings, kept) && PublishedUnder(tool.Name, profile, snapshot) is null)
-                yield return tool;
+                yield return tool.Name == BuiltInTools.Query && MayQuerySpans(profile, snapshot, kept) ? BuiltInTools.QueryOfSpans : tool;
 
         foreach (var tool in snapshot.Tools)
             if (tool.OfferedTo(profile))
@@ -252,7 +266,7 @@ internal sealed class McpToolHost(
         RunAsync(tool.Name, tool, profile, store.Current, arguments, clock.GetUtcNow(), ct);
 
     /// <summary>What a call is told when the store of its signal has shut down.</summary>
-    private static string ClosedStore(McpSignals signal) => signal == McpSignals.Traces
+    internal static string ClosedStore(McpSignals signal) => signal == McpSignals.Traces
         ? "The trace store has shut down. Traces are available again once the server has restarted."
         : "The log store has shut down. Logs are available again once the server has restarted.";
 
@@ -287,6 +301,7 @@ internal sealed class McpToolHost(
                     Args     = arguments,
                     Now      = now,
                     TimedOut = TimedOut,
+                    MayQuerySpans = MayQuerySpans(profile, snapshot, Kept),
                 };
                 if (published is not null) return await tools.RunPublishedAsync(published, call, deadline.Token).ConfigureAwait(false);
                 if (!readsTraces) return await tools.RunAsync(name, call, deadline.Token).ConfigureAwait(false);

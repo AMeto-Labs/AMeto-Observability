@@ -411,11 +411,14 @@ public sealed class QueryEndpointTests : IClassFixture<AmetoWebAppFactory>
             for (int i = 0; i <= FilterScan.MaxValues; i++) w.Write("m" + i);
         });
 
-        string stream = await _client.GetStringAsync("/api/events?filter=" + Uri.EscapeDataString("QMany in (select QMany where has(QMany))"));
-        Assert.Contains("query-ep-many", stream);
-        Assert.Contains("event: query-error", stream);
-        Assert.Contains("Results shown are partial: the subquery has more than 10,000 values", stream);
-        Assert.DoesNotContain("event: done", stream);
+        foreach (string filter in new[] { "QMany in (select QMany where has(QMany))", "QMany in (select QMany from events)" })
+        {
+            string stream = await _client.GetStringAsync("/api/events?filter=" + Uri.EscapeDataString(filter));
+            Assert.Contains("query-ep-many", stream);
+            Assert.Contains("event: query-error", stream);
+            Assert.Contains("Results shown are partial: the subquery has more than 10,000 values", stream);
+            Assert.DoesNotContain("event: done", stream);
+        }
     }
 
     [Fact]
