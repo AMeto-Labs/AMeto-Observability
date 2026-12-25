@@ -20,7 +20,18 @@ describe('the spans after a trace was read again', () => {
       expect(after([C, B], gap, [R, A, B])).toBe('r1 a2 b3 c4');
       expect(after([B, A], gap, [])).toBe('a2 b3');
     }
-    expect(after([span('0', 5)], 'retry', [span('0', 3)])).toBe('03 05');   // two that came with no id
+  });
+
+  it('are told apart by their ids, and by their starts when they came with none', () => {
+    expect(after([span('a', 9), B], 'retry', [R, A])).toBe('r1 b3 a9');
+    for (const none of ['', '0000000000000000'])
+      expect(after([span(none, 5), span(none, 6)], 'retry', [span(none, 3), span(none, 5)]))
+        .toBe([3, 5, 6].map(at => none + at).join(' '));
+  });
+
+  it('keep their places when they started at once', () => {
+    const child = span('child', 1), sibling = span('sibling', 1);
+    expect(after([child, sibling, C], 'retry', [R, child])).toBe('r1 child1 sibling1 c4');
   });
 
   it('take a span as it came last', () => {
@@ -34,5 +45,6 @@ describe('the spans after a trace was read again', () => {
     expect(spansAfterReading([], 'retry', before)).toBe(before);
     expect(spansAfterReading([A, R], 'retry', before)).toBe(before);
     expect(spansAfterReading([A, R, B], null, before)).not.toBe(before);
+    expect(before).toEqual([R, A, B]);
   });
 });

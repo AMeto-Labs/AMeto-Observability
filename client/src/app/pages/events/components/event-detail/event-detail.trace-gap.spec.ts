@@ -105,6 +105,37 @@ describe('Event detail — a trace that was not read whole', () => {
     expect(shown()).toEqual({ ...quiet, spans: ['op a'] });
   });
 
+  it('keeps what it shows when the second read finds none or fails', async () => {
+    await log('1', 't1');
+    await answer([A, B], 'retry');
+    const kept = { ...quiet, says: RETRY, over: true, button: 'ready', spans: ['op a', 'op b'] };
+    await again();
+    reads.at(-1)![1].error(new Error('no'));
+    await fixture.whenStable();
+    expect(shown()).toEqual(kept);
+    await again();
+    await answer([], 'retry');
+    expect(shown()).toEqual(kept);
+    await again();
+    await answer([], null);   // read whole, and gone from the store since
+    expect(shown()).toEqual({ ...quiet, spans: ['op a', 'op b'] });
+  });
+
+  it('does not take the answer to a log that was left', async () => {
+    await log('1', 't1');
+    await answer([A], 'retry');
+    await again();
+    const late = reads.at(-1)![1];
+    await log('2', 't2');
+    late.next({ spans: [A, B], gap: 'unreadable' });
+    await fixture.whenStable();
+    expect(shown()).toEqual({ ...quiet, waits: true });
+    await answer([C], null);
+    late.next({ spans: [A, B], gap: 'unreadable' });
+    await fixture.whenStable();
+    expect(shown()).toEqual({ ...quiet, spans: ['op c'] });
+  });
+
   it('offers no other read when a file cannot be read', async () => {
     await log('1', 't1');
     await answer([A], 'unreadable');
