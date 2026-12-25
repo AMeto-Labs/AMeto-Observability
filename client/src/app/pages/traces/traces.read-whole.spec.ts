@@ -305,16 +305,18 @@ describe('a trace that was not read whole', () => {
       expect(page.none()).toEqual(['No spans found for this trace', false]);
       await page.open('u');
       await page.fail();
-      expect(page.none()).toEqual(['The trace could not be read', false]);
+      expect([page.none(), page.chips()]).toEqual([['The trace could not be read', false], ['—']]);
     });
 
     it('may still be in that file after a read that failed, and is read again in place', async () => {
       const page = await boot();
       await page.open('t');
       await page.answer([], 'retry');
+      const chips = page.chips();
+      expect(chips).toEqual(['—', '0 spans']);
       await page.again();
       await page.fail();
-      expect([page.none(), page.button()!.busy]).toEqual([[NONE_RETRY, true], null]);
+      expect([page.none(), page.button()!.busy, page.chips()]).toEqual([[NONE_RETRY, true], null, chips]);
       await page.again();
       expect(page.reads.length).toBe(3);
     });
