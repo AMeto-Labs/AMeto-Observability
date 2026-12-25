@@ -127,9 +127,9 @@ spans that were sent.
   the calls of that hour. An edge between two spans in different segments is not there: over all of A, 2
   calls of 145,158 are missing.
 - The volume counts a trace once in each segment that holds a part of it: 120,363 traces for 120,361.
-- The list by errors or by duration stops after a fixed number of traces read, and says so. Its page is then
-  short while older traces match: 168 rows of a page of 500 where 1,905 traces have an error, and 68 where 739
-  are longer than three seconds.
+- One read of the list by errors or by duration stops after a fixed number of traces read, and says so: 168
+  rows of a page of 500 where 1,905 traces have an error, and 68 where 739 are longer than three seconds. The
+  stream behind the traces page goes on from there by itself, so nobody misses a row; it takes three reads.
 - `p95` in the query language is exact up to 64 values and within 1 % above that.
 - Spans of a trace that start in the same nanosecond come in no set order.
 
