@@ -41,7 +41,9 @@ export class UpdatesSectionComponent implements OnInit {
   readonly canDownload = computed(() => {
     const s = this.status();
     return !!s && s.updateAvailable && s.canSelfUpdate && !this.busy()
-        && (this.phase() === 'idle' || this.phase() === 'failed');
+        && (this.phase() === 'idle' || this.phase() === 'failed'
+            // Downloaded and overtaken by a newer release: there is nothing to install, so load that one.
+            || (this.phase() === 'ready' && s.downloadedVersion !== s.latestVersion));
   });
 
   /** Docker with a Watchtower beside it: one button does the whole update. */
@@ -89,9 +91,20 @@ export class UpdatesSectionComponent implements OnInit {
 
   /** Shows a status and joins what the server is in the middle of: whoever started it may be gone. */
   private accept(s: UpdateStatusDto): void {
-    this.status.set(s);
+    this.status.set(this.withKnownRelease(s));
     if (s.downloadPhase === 'downloading') this.pollDownload();
     if (s.downloadPhase === 'installing' && !this.installing()) this.awaitRestart(s.currentVersion);
+  }
+
+  /**
+   * A server that has just started, or that cannot reach GitHub, knows of no release and would pass
+   * for up to date. For the same build, what the page has seen of the release still holds.
+   */
+  private withKnownRelease(s: UpdateStatusDto): UpdateStatusDto {
+    const known = this.status();
+    if (s.latestVersion || !known?.latestVersion || known.currentVersion !== s.currentVersion) return s;
+    const { latestVersion, updateAvailable, releaseUrl, publishedAt } = known;
+    return { ...s, latestVersion, updateAvailable, releaseUrl, publishedAt };
   }
 
   checkNow(): void {
@@ -151,9 +164,10 @@ export class UpdatesSectionComponent implements OnInit {
   private pollDownload(): void {
     this.stopPolling();
     if (this.destroyRef.destroyed) return;   // the answer came after the page was left
-    this.pollTimer = setInterval(() => {
+    const timer = this.pollTimer = setInterval(() => {
       this.api.getUpdateStatus().subscribe({
         next: s => {
+          if (this.pollTimer !== timer) return;   // overtaken by the answer that ended the download
           this.status.set(s);
           if (s.downloadPhase !== 'downloading') this.stopPolling();
         },
@@ -172,6 +186,9 @@ export class UpdatesSectionComponent implements OnInit {
    * keep polling quietly until it answers with a different version, then flag
    * success (a reload picks up the freshly served SPA).
    *
+   * "Installing" is always the old process, whatever its version: the page may
+   * have been open since before an earlier update.
+   *
    * The same version in any phase but "installing" is an update that came to
    * nothing: "failed" carries the reason; anything else is a server that was
    * restarted as it was — Watchtower, for one, starts the old container again
@@ -183,33 +200,42 @@ export class UpdatesSectionComponent implements OnInit {
     const startedAt = Date.now();
     const end = () => { this.stopPolling(); this.installing.set(false); };
     // Read, then give up: a laptop that slept past the limit still sees how it ended.
-    const giveUp = () => { if (Date.now() - startedAt > 12 * 60 * 1000) end(); };
+    // Longer than the server's own wait for Watchtower (WatchtowerUpdater.Deadline), so that its reason comes first.
+    const giveUp = () => {
+      if (this.pollTimer !== timer || Date.now() - startedAt <= 12 * 60 * 1000) return;
+      end();
+      this.actionError.set('No new version answered within 12 minutes.' + this.seeLog());
+      this.status.update(known => known && { ...known, downloadPhase: 'idle' });
+    };
 
-    this.pollTimer = setInterval(() => {
+    const timer = this.pollTimer = setInterval(() => {
       this.api.getUpdateStatus().subscribe({
         next: s => {
-          if (s.currentVersion !== fromVersion) {
+          if (this.pollTimer !== timer) return;   // overtaken by the answer that ended the wait
+          if (s.downloadPhase === 'installing') {
+            fromVersion = s.currentVersion;
+            giveUp();
+          } else if (s.currentVersion !== fromVersion) {
             end();
             this.status.set(s);
             this.updated.set(true);
           } else if (s.downloadPhase === 'failed') {
             end();
             this.status.set(s);
-          } else if (s.downloadPhase !== 'installing') {
-            end();
-            this.actionError.set(`The server restarted and is still on ${s.currentVersion}: the update did not take.`
-              + (s.platform === 'docker' ? ' See Watchtower\'s log.' : ''));
-            // It has not looked at the releases since its start and would pass for up to date:
-            // keep what is known of the release, and have it look now.
-            this.status.update(known => known && { ...known, downloadPhase: s.downloadPhase });
-            this.checkNow();
           } else {
-            giveUp();
+            end();
+            this.actionError.set(`The server restarted and is still on ${s.currentVersion}: the update did not take.` + this.seeLog());
+            this.accept(s);
+            this.checkNow();   // it has not looked at the releases since its start
           }
         },
         error: giveUp,   // the server is restarting — expected
       });
     }, 5000);
+  }
+
+  private seeLog(): string {
+    return this.status()?.platform === 'docker' ? ' See Watchtower\'s log.' : '';
   }
 
   reload(): void {

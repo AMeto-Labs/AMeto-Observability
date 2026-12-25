@@ -98,7 +98,7 @@ internal sealed class ReleaseDownloader
             catch (HttpRequestException ex) when (!ct.IsCancellationRequested)
             {
                 cause  = ex;
-                reason = ex.StatusCode is { } status ? $"the server answered {(int)status}" : ex.GetBaseException().Message;
+                reason = Reason(ex);
                 // A file that is not there, or not for us, will not be there in 20 seconds either.
                 final |= ex.StatusCode is >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError
                                           and not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests;
@@ -106,9 +106,21 @@ internal sealed class ReleaseDownloader
 
             if (final) throw new HttpRequestException($"{file.Name} could not be downloaded: {reason}", cause);
 
-            _logger.LogInformation("The download of {File} broke off: {Reason}. Trying again in {Seconds} s",
+            _logger.LogWarning("The download of {File} broke off: {Reason}. Trying again in {Seconds} s",
                 file.Name, reason, RetryAfter[i].TotalSeconds);
             await Task.Delay(RetryAfter[i], _time, ct).ConfigureAwait(false);
         }
+    }
+
+    private static string Reason(HttpRequestException ex)
+    {
+        // The refusal of a proxy on the way has a status too, and is not the server's.
+        if (ex.StatusCode is { } status && ex.HttpRequestError != HttpRequestError.ProxyTunnelError)
+            return $"the server answered {(int)status}";
+
+        // The outer message names the host, which may be the CDN and not the one asked; the innermost
+        // names the cause. For a connection that was refused the first has both.
+        string cause = ex.GetBaseException().Message;
+        return ex.Message.Contains(cause, StringComparison.Ordinal) ? ex.Message : $"{ex.Message} {cause}";
     }
 }

@@ -412,10 +412,12 @@ A container cannot replace itself. With `WatchtowerUrl` and `WatchtowerToken` se
 - The services, the label and the token are in `install/docker/docker-compose.example.yml`.
 - The container has to run a moving tag (`:latest`); a pinned version has nothing to update to.
 - The image of a release can appear a few minutes after the release itself. Until then the answer is "no newer image": try again.
+- Watchtower gives an update ten minutes, and the page waits a little longer. On a link too slow for that, pull the image by hand once (`docker compose pull ameto`): the click then only replaces the container.
 - The click updates every container that Watchtower watches. With `WATCHTOWER_LABEL_ENABLE` and `WATCHTOWER_SCOPE`, as in the example, those are the ones with both labels.
 - Another Watchtower on the same host: keep the scope. At its start a Watchtower removes the others of its own scope, and one without a scope removes the others without one.
 - Watchtower holds the Docker socket, which is root on the host. Ameto never gets it, only the token; keep Watchtower's port unpublished.
 - Without the two settings, update by hand: `docker compose pull ameto && docker compose up -d`.
+- The data stays on its volume. What the first start of a new version does with files of an older format: [Upgrading and rolling back](#upgrading-and-rolling-back-on-disk-formats).
 
 ---
 

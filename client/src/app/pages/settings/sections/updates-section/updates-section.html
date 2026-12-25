@@ -50,7 +50,7 @@
         } @else if (phase() === 'downloading') {
           <span class="upd-state busy">
             <lucide-icon name="loader-circle" [size]="13" />
-            Downloading {{ s.latestVersion }} — {{ mb(s.downloadedBytes) }} /
+            Downloading {{ s.downloadedVersion ?? s.latestVersion }} — {{ mb(s.downloadedBytes) }} /
             {{ s.downloadTotalBytes > 0 ? mb(s.downloadTotalBytes) : '?' }} MB
             @if (s.downloadTotalBytes > 0) { ({{ progressPct() }}%) }
           </span>
@@ -112,7 +112,7 @@
               Install &amp; restart
             </button>
           } @else if (offersContainerUpdate()) {
-            <button class="btn primary" [disabled]="busy()" (click)="updateContainer()">
+            <button class="btn primary" [disabled]="busy() || checking()" (click)="updateContainer()">
               <lucide-icon name="arrow-up" [size]="13" />
               Update to {{ s.latestVersion }}
             </button>

@@ -171,9 +171,11 @@ public sealed class WatchtowerUpdater : IDisposable
             return FirstError(entry) ?? "Watchtower could not finish the update. See Watchtower's log.";
 
         // Before "scanned": a container whose image could not be checked or pulled is counted here
-        // and NOT there, and the entry does not carry the reason.
+        // and NOT there. So is one held back by Watchtower's own settings (its cooldown, its image
+        // signature policy), and the entry does not say which it was.
         if (Count(entry, "skipped") > 0)
-            return "Watchtower could not check or pull the image. See Watchtower's log.";
+            return "Watchtower skipped the update: it could not check or pull the image, " +
+                   "or its settings hold it back. See Watchtower's log.";
 
         if (Count(entry, "stale") > 0)
             return "Watchtower found a newer image and did not apply it. Is it set to monitor only?";

@@ -19,7 +19,10 @@ const DOCKER: UpdateStatusDto = {
   downloadPhase: 'idle', downloadedBytes: 0, downloadTotalBytes: 0, downloadedVersion: null, downloadError: null,
 };
 
-describe('Settings → Updates in Docker', () => {
+/** The Linux service: it downloads the release itself and installs it on a second click. */
+const LINUX: Partial<UpdateStatusDto> = { platform: 'linux', canSelfUpdate: true, canUpdateContainer: false };
+
+describe('Settings → Updates', () => {
   let fixture: ComponentFixture<UpdatesSectionComponent>;
   let http: HttpTestingController;
 
@@ -184,6 +187,37 @@ describe('Settings → Updates in Docker', () => {
     http.expectNone(STATUS);
   });
 
+  it('keeps the button when that server cannot reach GitHub either', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    open();
+    click('Update to v1.0.7.162');
+    http.expectOne(APPLY).flush({ message: 'ok' });
+    tick();
+    const fresh = { downloadPhase: 'idle', updateAvailable: false, latestVersion: null, releaseUrl: null, publishedAt: null } as const;
+    answer(fresh);
+    expect(button('Update to v1.0.7.162')!.disabled).toBe(true);   // until it has looked
+    http.expectOne(`${STATUS}/check`).flush({ ...DOCKER, ...fresh, checkError: 'GitHub API returned 403' });
+    fixture.detectChanges();
+
+    expect(text()).toContain('the update did not take');
+    expect(text()).not.toContain('Up to date');
+    expect(button('Update to v1.0.7.162')!.disabled).toBe(false);
+  });
+
+  it('left open across an earlier update, waits for the new version and not for another one', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    open({ currentVersion: '1.0.7.160' });
+    click('Update to v1.0.7.162');
+    http.expectOne(APPLY).flush({ message: 'ok' });
+    tick();
+    answer({ currentVersion: '1.0.7.161', downloadPhase: 'installing' });
+    expect(text()).toContain('Updating to v1.0.7.162');
+
+    tick();
+    answer({ currentVersion: '1.0.7.162', updateAvailable: false });
+    expect(text()).toContain('Updated to 1.0.7.162');
+  });
+
   it('gives up after twelve minutes, and not before it has asked once more', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     open();
@@ -203,11 +237,19 @@ describe('Settings → Updates in Docker', () => {
     click('Update to v1.0.7.162');
     http.expectOne(APPLY).flush({ message: 'ok' });
 
-    vi.setSystemTime(Date.now() + 13 * 60 * 1000);
+    // The server may take eleven to find the reason: the page waits longer than that.
+    vi.setSystemTime(Date.now() + 11.5 * 60 * 1000);
+    tick();
+    http.expectOne(STATUS).error(new ProgressEvent('error'));
+    fixture.detectChanges();
+    expect(text()).toContain('Updating to v1.0.7.162');
+
+    vi.setSystemTime(Date.now() + 60 * 1000);
     tick();
     http.expectOne(STATUS).error(new ProgressEvent('error'));
     fixture.detectChanges();
     expect(button('Update to v1.0.7.162')).toBeDefined();
+    expect(text()).toContain('No new version answered within 12 minutes. See Watchtower\'s log.');
 
     tick();
     http.expectNone(STATUS);
@@ -255,11 +297,63 @@ describe('Settings → Updates in Docker', () => {
     expect(text()).toContain('Updated to 1.0.7.162');
   });
 
+  it('having joined an update that never ends, does not wait for ever', () => {
+    open({ downloadPhase: 'installing' });
+    vi.setSystemTime(Date.now() + 13 * 60 * 1000);
+    tick();
+    answer({ downloadPhase: 'installing' });
+
+    expect(text()).not.toContain('Updating to');
+    expect(text()).toContain('No new version answered within 12 minutes.');
+    expect(button('Update to v1.0.7.162')!.disabled).toBe(false);
+    tick();
+    http.expectNone(STATUS);
+  });
+
   it('leaves the two steps of the other platforms as they were', () => {
-    open({ platform: 'linux', canSelfUpdate: true, canUpdateContainer: false });
+    open(LINUX);
 
     expect(text()).toContain('Updating is two-step');
     expect(button('Download v1.0.7.162')).toBeDefined();
     expect(button('Update to v1.0.7.162')).toBeUndefined();
+  });
+
+  it('offers to install what is downloaded and is still the latest', () => {
+    open({ ...LINUX, downloadPhase: 'ready', downloadedVersion: 'v1.0.7.162' });
+
+    expect(text()).toContain('v1.0.7.162 downloaded & verified');
+    expect(button('Install & restart')!.disabled).toBe(false);
+    expect(button('Download v1.0.7.162')).toBeUndefined();
+  });
+
+  it('a download overtaken by a newer release does not lock the button', () => {
+    open({ ...LINUX, downloadPhase: 'ready', downloadedVersion: 'v1.0.7.161' });
+
+    expect(button('Install & restart')).toBeUndefined();
+    expect(button('Download v1.0.7.162')!.disabled).toBe(false);
+    click('Download v1.0.7.162');
+    http.expectOne(`${STATUS}/download`).flush({ message: 'Downloading v1.0.7.162…' });
+    vi.advanceTimersByTime(700);
+    answer({ ...LINUX, downloadPhase: 'downloading', downloadedVersion: 'v1.0.7.162' });
+    expect(text()).toContain('Downloading v1.0.7.162');
+  });
+
+  it('names the version it is downloading, not the one released meanwhile', () => {
+    open({ ...LINUX, downloadPhase: 'downloading', downloadedVersion: 'v1.0.7.161' });
+
+    expect(text()).toContain('Downloading v1.0.7.161');
+  });
+
+  it('a late answer does not bring a finished download back', () => {
+    open({ ...LINUX, downloadPhase: 'downloading', downloadedVersion: 'v1.0.7.162' });
+    vi.advanceTimersByTime(1400);
+    const [late, last] = http.match(STATUS);
+    last.flush({ ...DOCKER, ...LINUX, downloadPhase: 'ready', downloadedVersion: 'v1.0.7.162' });
+    late.flush({ ...DOCKER, ...LINUX, downloadPhase: 'downloading', downloadedVersion: 'v1.0.7.162' });
+    fixture.detectChanges();
+
+    expect(button('Install & restart')).toBeDefined();
+    vi.advanceTimersByTime(1400);
+    http.expectNone(STATUS);
   });
 });

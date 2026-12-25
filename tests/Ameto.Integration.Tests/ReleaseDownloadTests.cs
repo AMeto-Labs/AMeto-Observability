@@ -253,6 +253,56 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.False(File.Exists(SavedAt));
     }
 
+    [Fact]
+    public async Task Checksums_without_this_file_end_it_before_the_big_download()
+    {
+        _github.Sums = _ => Task.FromResult(Text("<html>Sign in to the guest network</html>"));
+
+        await Ended(Start());
+
+        Assert.Equal(UpdatePhase.Failed, _checker.Phase);
+        Assert.Equal($"SHA256SUMS.txt does not list {_file.Name}: nothing was downloaded.", _checker.DownloadError);
+        Assert.Equal(0, _github.FileRequests);
+    }
+
+    [Fact]
+    public async Task The_installer_is_verified_again_right_before_it_starts()
+    {
+        await Ended(Start());
+        Assert.Equal(UpdatePhase.Ready, _checker.Phase);
+        await File.WriteAllBytesAsync(SavedAt, new byte[Body.Length]);
+
+        var (ok, message) = _checker.TryInstall();
+
+        Assert.False(ok);
+        Assert.Contains("no longer matches its checksum", message, StringComparison.Ordinal);
+        Assert.Equal(UpdatePhase.Failed, _checker.Phase);
+        Assert.False(File.Exists(SavedAt));
+    }
+
+    [Fact]
+    public async Task The_reason_keeps_the_host_and_the_cause_and_tells_a_proxy_from_the_server()
+    {
+        var failures = new (HttpRequestException Failure, string Reason)[]
+        {
+            // As the runtime words a refused connection, a certificate it does not trust and a proxy that wants a login.
+            (new HttpRequestException("Connection refused (cdn.test:443)", new IOException("Connection refused")),
+                "Connection refused (cdn.test:443)"),
+            (new HttpRequestException("The SSL connection could not be established, see inner exception.", new IOException("The certificate is not trusted.")),
+                "The SSL connection could not be established, see inner exception. The certificate is not trusted."),
+            (new HttpRequestException(HttpRequestError.ProxyTunnelError, "The proxy tunnel request to proxy 'http://proxy.test/' failed with status code '407'.", null, HttpStatusCode.ProxyAuthenticationRequired),
+                "The proxy tunnel request to proxy 'http://proxy.test/' failed with status code '407'."),
+        };
+        foreach (var (failure, reason) in failures)
+        {
+            _github.File = _ => throw failure;
+            var download = Start();
+            if (failure.StatusCode is null) { await PassPause(0); await PassPause(1); }
+            await Ended(download);
+            Assert.Equal($"{_file.Name} could not be downloaded: {reason}", _checker.DownloadError);
+        }
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────────
 
     private Task Start() => Task.Run(() => _checker.DownloadWorkerAsync("v1.0.7.162", _file, _sums));

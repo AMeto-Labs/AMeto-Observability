@@ -135,7 +135,8 @@ services:
   # ── Updates by a click, or automatic (optional) ─────────────────────────────
   # Settings → Updates cannot replace the container it runs in, so the Update button asks
   # Watchtower: it pulls the new image and recreates the container with the same volumes/env —
-  # data lives on the ameto-data volume, so an update is just a short restart. Requires pulling
+  # data lives on the ameto-data volume, so an update is a short restart (when it changes the format
+  # on disk: "Upgrading and rolling back" in docs/CONFIGURATION.md). Requires pulling
   # by a moving tag (image: ghcr.io/ameto-labs/ameto:latest, option B above); a pinned version
   # tag never changes, so there is nothing for Watchtower to find.
   #

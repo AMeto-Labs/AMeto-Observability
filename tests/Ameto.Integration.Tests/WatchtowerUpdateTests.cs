@@ -142,6 +142,7 @@ public sealed class WatchtowerUpdateTests
         using var stub = new StubWatchtower { History = _ => new HttpResponseMessage(HttpStatusCode.InternalServerError) };
 
         Assert.Contains("was not replaced", await Run(stub), StringComparison.Ordinal);
+        Assert.Equal(222, stub.Requests.Count);   // the probe, the update and eleven minutes of reads every three seconds
     }
 
     // ── Settings ──────────────────────────────────────────────────────────────
@@ -194,9 +195,11 @@ public sealed class WatchtowerUpdateTests
 
         Assert.True(checker.TryInstall().Ok);
         await Until(() => stub.Requests.Count == 1);
+        var running = checker.ContainerUpdate;
         Assert.True(checker.TryInstall().Ok);
 
         Assert.Equal(UpdatePhase.Installing, checker.Phase);
+        Assert.Same(running, checker.ContainerUpdate);   // no second one was started
         Assert.Single(stub.Requests);
         life.StopApplication();
     }

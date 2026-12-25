@@ -57,8 +57,9 @@ public sealed class UpdateChecker(
     private long    _dlTotal;            // 0 until Content-Length is known
     private volatile string? _dlVersion; // tag the downloaded file belongs to
     private volatile string? _dlPath;    // verified installer on disk (phase == Ready)
+    private volatile string? _dlHash;    // its published SHA-256: checked again right before it starts
     private volatile string? _dlError;
-    private readonly Lock _containerGate = new();   // two admins may click at once
+    private readonly Lock _gate = new();   // two admins may click at once
 
     /// <summary>Version stamped at build time (-p:Version=…); "1.0.0-dev" for local builds.</summary>
     public static readonly string CurrentVersion =
@@ -201,14 +202,6 @@ public sealed class UpdateChecker(
         if (latest is null)      return (false, "No release information yet — check for updates first.");
         if (!UpdateAvailable)    return (false, "Already on the latest version.");
 
-        switch (_phase)
-        {
-            case UpdatePhase.Downloading: return (true, "Download already in progress.");
-            case UpdatePhase.Installing:  return (false, "An install is already in progress.");
-            case UpdatePhase.Ready when _dlVersion == latest.Tag && File.Exists(_dlPath):
-                return (true, $"{latest.Tag} is already downloaded and verified.");
-        }
-
         ReleaseAsset? installer;
         ReleaseAsset? sums;
         if (OperatingSystem.IsWindows())
@@ -233,12 +226,23 @@ public sealed class UpdateChecker(
         if (sums is null)
             return (false, $"Release {latest.Tag} has no SHA256SUMS asset — refusing an unverifiable update.");
 
-        _phase     = UpdatePhase.Downloading;
-        _dlVersion = latest.Tag;
-        _dlError   = null;
-        _dlPath    = null;
-        Interlocked.Exchange(ref _dlBytes, 0);
-        Interlocked.Exchange(ref _dlTotal, 0);
+        lock (_gate)
+        {
+            switch (_phase)
+            {
+                case UpdatePhase.Downloading: return (true, "Download already in progress.");
+                case UpdatePhase.Installing:  return (false, "An install is already in progress.");
+                case UpdatePhase.Ready when _dlVersion == latest.Tag && File.Exists(_dlPath):
+                    return (true, $"{latest.Tag} is already downloaded and verified.");
+            }
+
+            _dlVersion = latest.Tag;
+            _dlError   = null;
+            _dlPath    = null;
+            Interlocked.Exchange(ref _dlBytes, 0);
+            Interlocked.Exchange(ref _dlTotal, 0);
+            _phase     = UpdatePhase.Downloading;
+        }
 
         _ = Task.Run(() => DownloadWorkerAsync(latest.Tag, installer, sums));
         return (true, $"Downloading {latest.Tag}…");
@@ -253,15 +257,19 @@ public sealed class UpdateChecker(
         using var cts      = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stopping);
         try
         {
-            // The checksums first: without them the 50 MB would be for nothing.
+            // The checksums first: without this file's line in them the 50 MB would be for nothing.
             string published = await Downloads.ReadTextAsync(sums, cts.Token).ConfigureAwait(false);
+            string expected  = PublishedHash(published, installer.Name)
+                ?? throw new InvalidDataException($"{sums.Name} does not list {installer.Name}: nothing was downloaded.");
             await Downloads.SaveAsync(installer, path, (done, total) =>
             {
                 Interlocked.Exchange(ref _dlBytes, done);
                 Interlocked.Exchange(ref _dlTotal, total);
             }, cts.Token).ConfigureAwait(false);
 
-            if (!await VerifySha256Async(path, installer.Name, published, cts.Token).ConfigureAwait(false))
+            bool genuine;
+            using (var file = OpenVerified(path, expected)) genuine = file is not null;
+            if (!genuine)
             {
                 File.Delete(path);
                 _dlError = "Checksum verification failed — download discarded.";
@@ -269,6 +277,7 @@ public sealed class UpdateChecker(
                 return;
             }
 
+            _dlHash = expected;
             _dlPath = path;
             _phase  = UpdatePhase.Ready;
             var bytes = Interlocked.Read(ref _dlBytes);
@@ -304,25 +313,41 @@ public sealed class UpdateChecker(
         if (CanUpdateContainer) return StartContainerUpdate();
 
         var latest = _latest;
-        if (_phase != UpdatePhase.Ready || _dlPath is null)
-            return (false, "No verified installer is ready — download the update first.");
-        if (latest is not null && _dlVersion != latest.Tag)
-            return (false, $"Downloaded {_dlVersion} but the latest release is now {latest.Tag} — download again.");
-        if (!File.Exists(_dlPath))
+        string path, hash;
+        lock (_gate)
         {
-            _phase = UpdatePhase.Idle;
-            return (false, "The downloaded installer is gone — download the update again.");
+            if (_phase != UpdatePhase.Ready || _dlPath is null || _dlHash is null)
+                return (false, "No verified installer is ready — download the update first.");
+            if (latest is not null && _dlVersion != latest.Tag)
+                return (false, $"Downloaded {_dlVersion} but the latest release is now {latest.Tag} — download again.");
+            if (!File.Exists(_dlPath))
+            {
+                _phase = UpdatePhase.Idle;
+                return (false, "The downloaded installer is gone — download the update again.");
+            }
+            (path, hash) = (_dlPath, _dlHash);
+            _phase = UpdatePhase.Installing;
         }
 
         try
         {
-            _phase = UpdatePhase.Installing;
+            // Verified again right before it starts, and kept open and closed to writers until it has.
+            using var installer = OpenVerified(path, hash);
+            if (installer is null)
+            {
+                try { File.Delete(path); } catch { /* best effort */ }
+                _dlError = "The installer no longer matches its checksum — download it again.";
+                _phase   = UpdatePhase.Failed;
+                logger.LogWarning("{Path} no longer matches its checksum: it was not started", path);
+                return (false, _dlError);
+            }
+
             if (OperatingSystem.IsWindows())
             {
-                logger.LogInformation("Launching installer {Path} for {Tag}", _dlPath, _dlVersion);
+                logger.LogInformation("Launching installer {Path} for {Tag}", path, _dlVersion);
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName        = _dlPath,
+                    FileName        = path,
                     Arguments       = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
                     // Service (LocalSystem): already elevated — CreateProcess starts the
                     // installer silently, no prompts. Interactive (portable/dev) run:
@@ -339,8 +364,8 @@ public sealed class UpdateChecker(
                 return (false, "Self-update is not supported on this platform.");
             }
 
-            logger.LogInformation("Applying update {Tag} from {Path}", _dlVersion, _dlPath);
-            InstallLinux(_dlPath);
+            logger.LogInformation("Applying update {Tag} from {Path}", _dlVersion, path);
+            InstallLinux(installer);
             ScheduleRestartExit();
             return (true, $"Installing {_dlVersion} — the service will restart in a few seconds.");
         }
@@ -360,7 +385,7 @@ public sealed class UpdateChecker(
     private (bool Ok, string Message) StartContainerUpdate()
     {
         string tag;
-        lock (_containerGate)
+        lock (_gate)
         {
             if (_phase == UpdatePhase.Installing) return (true, "An update is already in progress.");
             if (_latest is not { } latest)        return (false, "No release information yet — check for updates first.");
@@ -409,15 +434,14 @@ public sealed class UpdateChecker(
     /// for the currently executing binary (the old inode lives on until exit).
     /// </summary>
     [SupportedOSPlatform("linux")]
-    private static void InstallLinux(string archivePath)
+    private static void InstallLinux(Stream archive)
     {
         string staging = Path.Combine(Path.GetTempPath(), "ameto-update-staging");
         if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
         Directory.CreateDirectory(staging);
         try
         {
-            using (var fs = File.OpenRead(archivePath))
-            using (var gz = new GZipStream(fs, CompressionMode.Decompress))
+            using (var gz = new GZipStream(archive, CompressionMode.Decompress, leaveOpen: true))
                 TarFile.ExtractToDirectory(gz, staging, overwriteFiles: true);
 
             if (!File.Exists(Path.Combine(staging, "Ameto.Server")))
@@ -503,24 +527,41 @@ public sealed class UpdateChecker(
         return null;
     }
 
-    private static async Task<bool> VerifySha256Async(string path, string fileName, string sums, CancellationToken ct)
+    /// <summary>The SHA-256 the release publishes for a file, or null when its checksums do not list it.</summary>
+    private static string? PublishedHash(string sums, string fileName)
     {
-        string? expected = null;
         foreach (var line in sums.AsSpan().EnumerateLines())
         {
             // "abc123…  ameto-v1.0.11-setup-x64.exe"
             var trimmed = line.Trim();
-            if (trimmed.EndsWith(fileName, StringComparison.OrdinalIgnoreCase))
+            if (trimmed.Length > 64 && trimmed.EndsWith(fileName, StringComparison.OrdinalIgnoreCase))
+                return trimmed[..64].ToString();
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The file, open at its start and closed to writers for as long as it stays open; null when it
+    /// is not the one with this SHA-256.
+    /// </summary>
+    private static FileStream? OpenVerified(string path, string expected)
+    {
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (string.Equals(Convert.ToHexString(SHA256.HashData(file)), expected, StringComparison.OrdinalIgnoreCase))
             {
-                expected = trimmed[..64].ToString();
-                break;
+                file.Position = 0;
+                return file;
             }
         }
-        if (expected is null) return false;
-
-        await using var file = File.OpenRead(path);
-        var hash = await SHA256.HashDataAsync(file, ct).ConfigureAwait(false);
-        return string.Equals(Convert.ToHexStringLower(hash), expected, StringComparison.OrdinalIgnoreCase);
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+        file.Dispose();
+        return null;
     }
 
     /// <summary>"1.0.11+abc123" → "1.0.11" (SourceLink appends commit metadata).</summary>
