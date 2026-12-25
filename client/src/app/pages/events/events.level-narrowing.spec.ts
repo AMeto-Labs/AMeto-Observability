@@ -120,6 +120,13 @@ describe('Events — the levels sent to the server never narrow the filter', () 
       expect(sent).toEqual([everyLevel, everyLevel]);
     });
 
+    it('does not narrow the list moved to a bar of the chart, nor the newer rows above it', () => {
+      store.setFilterInput(DRAFT);
+      store.jumpTo(Date.now() - 2 * 3_600_000);
+      store.loadNewer();
+      expect(sent).toEqual([everyLevel, everyLevel, everyLevel]);
+    });
+
     it('does not narrow the list loaded again by the page size or the time range', () => {
       store.setFilterInput(DRAFT);
       store.setPageSize(100);
