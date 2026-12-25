@@ -226,7 +226,7 @@
                 <span class="tr-block-label-text">
                   Trace waterfall
                   @if (phone() && traceSpans().length) { · {{ traceSpans().length }} spans }
-                  @if (traceSpansLoading()) {
+                  @if (traceSpansLoading() && !traceGap()) {
                     <span class="tr-wf-loading">loading…</span>
                   }
                 </span>
@@ -237,7 +237,20 @@
                 }
               </div>
 
-              @if (traceSpansLoading() && traceSpans().length === 0) {
+              <!-- Read again, the words and the button stay until the answer. -->
+              @if (traceGap(); as gap) {
+                <div class="tr-gap" [class.none]="!traceSpans().length">
+                  @if (traceSpans().length) {
+                    <lucide-icon name="alert-circle" [size]="12" />
+                    <span role="status">{{ gapNote(gap) }}</span>
+                  } @else {
+                    <span role="status">{{ noSpansGapNote(gap) }}</span>
+                  }
+                  @if (gap === 'retry') { <app-read-again [busy]="traceSpansLoading()" (again)="readTraceAgain()" /> }
+                </div>
+              }
+
+              @if (traceSpansLoading() && traceSpans().length === 0 && !traceGap()) {
                 <div class="tr-wf-skeletons">
                   <div class="tr-wf-sk"></div>
                   <div class="tr-wf-sk tr-wf-sk--2"></div>
@@ -245,7 +258,7 @@
                 </div>
               }
 
-              @if (!traceSpansLoading() && traceSpans().length === 0 && lastFetchedTid()) {
+              @if (!traceSpansLoading() && traceSpans().length === 0 && !traceGap() && lastFetchedTid()) {
                 <div class="tr-empty">No spans found for this trace.</div>
               }
 

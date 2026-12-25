@@ -568,11 +568,11 @@
 
           <!-- Above the tabs: they are of the trace, whichever of them is open. The gap first: a root
                that was not received may be in the file that was not read. -->
-          @if (traceSpans().length && traceGap()) {
+          @if (traceSpans().length && traceGap(); as gap) {
             <div class="detail-note gap">
               <lucide-icon name="alert-circle" [size]="12" />
-              <span role="status">{{ gapNote() }}</span>
-              @if (traceGap() === 'retry') { <ng-container [ngTemplateOutlet]="readAgain" /> }
+              <span role="status">{{ gapNote(gap) }}</span>
+              @if (gap === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
             </div>
           }
           @if (rootless()) {
@@ -596,7 +596,7 @@
           @if (!traceSpans().length) {
             <div class="panel-empty no-spans">
               <span role="status">{{ noSpansNote() }}</span>
-              @if (traceGap() === 'retry') { <ng-container [ngTemplateOutlet]="readAgain" /> }
+              @if (traceGap() === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
             </div>
 
           <!-- ── Timeline ─────────────────────────────────────────────────── -->
@@ -908,14 +908,6 @@
     (orExpr)="attrExpr('||', $event)"
     (cross)="attrFindInLogs()" />
 }
-
-<!-- On the open trace that lacks spans for now: over its tabs, or under the words that none was found. -->
-<ng-template #readAgain>
-  <button type="button" class="read-again" [attr.aria-busy]="traceReading() || null" (click)="readTraceAgain()">
-    <lucide-icon name="refresh-cw" [size]="11" [class.spin]="traceReading()" />
-    Read again
-  </button>
-</ng-template>
 
 <!-- Full log details, rendered by the same component the Events page uses (overview /
      JSON / trace / metrics tabs). Its own Escape handling emits `closed`. -->

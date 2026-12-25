@@ -11,7 +11,7 @@ import { NgTemplateOutlet, DatePipe } from '@angular/common';
 import { LucideAngularModule } from 'lucide-angular';
 
 import { EventDto, levelShort } from '../../../../core/models/event.model';
-import { SpanDto } from '../../../../core/models/span.model';
+import { SpanDto, TraceGap } from '../../../../core/models/span.model';
 import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet/bottom-sheet';
 import { MetricSeriesDto } from '../../../../core/models/metric.model';
 import { UserPreferencesService } from '../../../../core/services/user-preferences.service';
@@ -19,6 +19,8 @@ import { ApiService } from '../../../../core/services/api.service';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
+import { gapNote, noSpansGapNote, spansAfterReading } from '../../../../shared/utils/trace-gap';
+import { ReadAgainComponent } from '../../../../shared/components/read-again/read-again';
 import { JsonViewerComponent } from '../../../../shared/components/json-viewer/json-viewer';
 import { DocumentViewComponent } from '../../../../shared/components/document-view/document-view';
 import { DocTarget, PropDocument, propDocument } from '../../../../shared/utils/document-tree';
@@ -182,7 +184,7 @@ function wfFmtMs(ms: number): string {
   selector: 'app-event-detail',
   imports: [
     LucideAngularModule, NgTemplateOutlet, DatePipe, JsonViewerComponent, MetricSparkComponent,
-    ModalComponent, PropertyMenuComponent, BottomSheetComponent, DocumentViewComponent,
+    ModalComponent, PropertyMenuComponent, BottomSheetComponent, DocumentViewComponent, ReadAgainComponent,
   ],
   providers: [JsonViewerActions],
   templateUrl: './event-detail.html',
@@ -229,6 +231,10 @@ export class EventDetailComponent {
   // ── Trace waterfall state ─────────────────────────────────────────────
   readonly traceSpans        = signal<SpanDto[]>([]);
   readonly traceSpansLoading = signal(false);
+  /** Why the trace may have spans that are not shown; null — it was read whole. */
+  readonly traceGap          = signal<TraceGap | null>(null);
+  readonly gapNote           = gapNote;
+  readonly noSpansGapNote    = noSpansGapNote;
   readonly selectedWfSpan    = signal<SpanDto | null>(null);
   readonly lastFetchedTid    = signal('');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -295,6 +301,7 @@ export class EventDetailComponent {
         this.detailTab.set(this.hasException() ? 'exception' : 'overview');
         this.lastFetchedTid.set('');
         this.traceSpans.set([]);
+        this.traceGap.set(null);
         this.traceSpansLoading.set(false);
         this.selectedWfSpan.set(null);
         this.lastFetchedMetricId = '';
@@ -311,19 +318,11 @@ export class EventDetailComponent {
       if (this.lastFetchedTid() === tid) return;
 
       untracked(() => {
-        this.traceSubRef?.unsubscribe();
         this.lastFetchedTid.set(tid);
-        this.traceSpansLoading.set(true);
         this.traceSpans.set([]);
+        this.traceGap.set(null);
         this.selectedWfSpan.set(null);
-
-        this.traceSubRef = this.api.getTrace(tid).subscribe({
-          next: ({ spans }) => {
-            this.traceSpans.set([...spans].sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
-            this.traceSpansLoading.set(false);
-          },
-          error: () => this.traceSpansLoading.set(false),
-        });
+        this.readTrace(tid);
       });
     });
 
@@ -426,6 +425,27 @@ export class EventDetailComponent {
         }
       });
     });
+  }
+
+  private readTrace(tid: string): void {
+    const before = this.traceSpans();
+    this.traceSubRef?.unsubscribe();
+    this.traceSpansLoading.set(true);
+    this.traceSubRef = this.api.getTrace(tid).subscribe({
+      next: ({ spans, gap }) => {
+        this.traceSpansLoading.set(false);
+        this.traceGap.set(gap);
+        const all = spansAfterReading(spans, gap, before), selected = this.selectedWfSpan()?.spanId;
+        this.traceSpans.set(all);
+        this.selectedWfSpan.set(all.find(s => s.spanId === selected) ?? null);
+      },
+      error: () => this.traceSpansLoading.set(false),
+    });
+  }
+
+  /** The button on a trace that lacks spans for now. */
+  readTraceAgain(): void {
+    if (!this.traceSpansLoading()) this.readTrace(this.lastFetchedTid());
   }
 
   ngOnDestroy(): void {

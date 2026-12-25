@@ -3,7 +3,6 @@ import {
   OnDestroy, HostListener, ChangeDetectionStrategy, ChangeDetectorRef,
   viewChild, viewChildren, afterRenderEffect, effect, untracked,
 } from '@angular/core';
-import { NgTemplateOutlet } from '@angular/common';
 import { injectVirtualizer, measureElement as measureRenderedElement, type Virtualizer } from '@tanstack/angular-virtual';
 import { Observable, Subscription } from 'rxjs';
 import { Router, ActivatedRoute } from '@angular/router';
@@ -14,6 +13,8 @@ import { ApiService } from '../../core/services/api.service';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 import { serviceColor } from '../../shared/utils/service-color';
 import { copyToClipboard } from '../../shared/utils/clipboard';
+import { gapNote, noSpansGapNote, spansAfterReading } from '../../shared/utils/trace-gap';
+import { ReadAgainComponent } from '../../shared/components/read-again/read-again';
 import { EventDto } from '../../core/models/event.model';
 import { SpanDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
@@ -166,16 +167,9 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
     + 'list. Narrow the time window to bring them back into reach.',
 };
 
-/** The spans of an answer that may lack some, and those of `before` that it lacks. */
-function withThoseItLacks(spans: SpanDto[], before: SpanDto[]): SpanDto[] {
-  const key  = (s: SpanDto) => `${s.spanId}|${s.startTimeUnixNano}`;   // a span may have come with no id
-  const came = new Set(spans.map(key));
-  return [...spans, ...before.filter(s => !came.has(key(s)))];
-}
-
 @Component({
   selector: 'app-traces',
-  imports: [FormsModule, NgTemplateOutlet, LucideAngularModule, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
+  imports: [FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
   templateUrl: './traces.html',
   styleUrls: ['./traces.scss', './traces.responsive.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -1823,8 +1817,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   /**
    * Reads the open trace's spans, in place of any read still on its way: that one may be of the trace
    * open before it, and its answer stood under this one's id. With spans on screen they stay until the
-   * new ones come, the selected span among them, and stay for good when none do. An answer that says
-   * it lacks some adds to them: those it lacks are in a file that did not open since, and are not gone.
+   * new ones come, the selected span among them, and stay for good when none do (spansAfterReading).
    */
   private readTrace(traceId: string): void {
     const before = this.traceSpans(), shown = before.length > 0;
@@ -1838,9 +1831,9 @@ export class TracesComponent implements OnInit, OnDestroy {
         this.traceLoading.set(false);
         this.traceReading.set(false);
         this.traceGap.set(gap);
-        const all = gap ? withThoseItLacks(spans, before) : spans;
-        if (shown && (!spans.length || (gap && all.length === before.length))) return;   // nothing new
-        this.traceSpans.set(all.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
+        const all = spansAfterReading(spans, gap, before);
+        if (all === before) return;   // nothing new
+        this.traceSpans.set(all);
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
           this.selectedSpan.set(all.find(s => s.spanId === selected) ?? null);
@@ -2200,21 +2193,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     return this.rootless() ? `≥ ${this.extentLabel()}` : this.extentLabel();
   }
 
-  /** Over the open trace that may lack spans. */
-  gapNote(): string {
-    return this.traceGap() === 'retry'
-      ? 'Some spans may be missing: a storage file did not open this time'
-      : 'Some spans may be missing: a storage file could not be read. The server log names it';
-  }
+  readonly gapNote = gapNote;
 
   /** In place of the open trace when there is no span of it to show. */
   noSpansNote(): string {
-    if (this.traceUnread()) return 'The trace could not be read';
-    switch (this.traceGap()) {
-      case 'retry':      return 'No spans found, but a storage file did not open: the trace may be in it';
-      case 'unreadable': return 'No spans found, but a storage file could not be read: the trace may be in it';
-      default:           return 'No spans found for this trace';
-    }
+    const gap = this.traceGap();
+    return gap ? noSpansGapNote(gap) : this.traceUnread() ? 'The trace could not be read' : 'No spans found for this trace';
   }
 
   /** A row's span count: the least there are, on a row that may lack some. */

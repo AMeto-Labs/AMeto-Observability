@@ -220,6 +220,8 @@ describe('the Compare tab over a trace that was not read whole', () => {
   it('is told from the other when neither was found', async () => {
     expect(await summary([], 'retry', [], null))
       .toEqual({ said: ['— (none): ! not found, not all read', '— (none): no spans found', '— (none)', '— (none)', '0'], ...NO_TABLE });
+    expect(await summary([], null, [], 'unreadable'))
+      .toEqual({ said: ['— (none): no spans found', '— (none): ! not found, not all read', '— (none)', '0', '— (none)'], ...NO_TABLE });
     expect(await summary([], null, [], null)).toEqual({ said: [], table: false, body: 'No spans found for either trace' });
   });
 
