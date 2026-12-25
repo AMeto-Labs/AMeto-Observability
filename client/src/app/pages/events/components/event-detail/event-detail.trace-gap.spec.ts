@@ -44,7 +44,7 @@ describe('Event detail — a trace that was not read whole', () => {
   const shown = () => {
     const gap = el().querySelector('.tr-gap');
     return {
-      says:   gap ? text(gap.querySelector('[role=status]')) : text(el().querySelector('.tr-empty')),
+      says:   [...el().querySelectorAll('.tr-gap [role=status], .tr-empty')].map(text).join(' | ') || null,
       over:   !!gap?.querySelector(':scope > lucide-icon'),
       button: button() ? (button()!.getAttribute('aria-busy') ?? 'ready') : null,
       waits:  !!el().querySelector('.tr-wf-skeletons'),
