@@ -358,6 +358,25 @@ public sealed class OldFormatMigrationTests : IDisposable
     }
 
     /// <summary>
+    /// What this host reads at once is half of what a merge may hold of its sources: a block is held
+    /// whole, and its packed bytes beside it while it is unpacked.
+    /// </summary>
+    [Fact]
+    public async Task A_block_is_held_to_half_of_what_a_merge_may_hold_of_its_sources()
+    {
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 100));
+
+        var log = new Entries();
+        await using var engine = await StartAsync(log, arm: static e => e._mergeSourcesBudgetBytes = 2000);
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((0, 0, 1), (pass.Migrated, pass.Waiting, pass.Left));
+        Assert.True(File.Exists(file + ".old"));
+        var said = Assert.Single(log.Snapshot(), static e => e.Level >= MsLogLevel.Warning && e.Message.StartsWith("Log migration", StringComparison.Ordinal));
+        Assert.Contains("larger than this host reads at once", said.Message);
+    }
+
+    /// <summary>
     /// The rewrite asks of no row whether a segment takes it, because every row of an old file does:
     /// it lay in one block, the reader opens no block larger than the releases that wrote these files
     /// made, and a row of that size — with what a segment adds to each row — is within what a page
@@ -366,6 +385,18 @@ public sealed class OldFormatMigrationTests : IDisposable
     [Fact]
     public void A_row_of_an_older_file_is_never_larger_than_a_segment_takes() =>
         Assert.True(OldFormatSegmentSource.MostAnyBlockBytes + SegmentWriter.FixedRowCostBytes <= SegmentWriter.MaxRowBytes);
+
+    /// <summary>
+    /// Memory holds a file back only when the reading is of this process against its own ceiling,
+    /// and at the target or over it: the memory of a whole host is other tenants' too.
+    /// </summary>
+    [Theory]
+    [InlineData(85, true, 85, true)]     // at the target
+    [InlineData(84, true, 85, false)]    // under it
+    [InlineData(100, true, 85, true)]
+    [InlineData(99, false, 85, false)]   // the whole host's: not waited for
+    public void Memory_holds_a_file_back_only_by_this_process_s_own_ceiling(int percent, bool scoped, int target, bool tight) =>
+        Assert.Equal(tight, StorageEngine.MemoryIsTightAt(percent, scoped, target));
 
     [Fact]
     public async Task A_file_named_after_another_segment_than_its_header_names_is_left_as_it_is()
@@ -691,6 +722,85 @@ public sealed class OldFormatMigrationTests : IDisposable
     }
 
     /// <summary>
+    /// Whether the output of an unfinished merge is served already is read off the catalog and off
+    /// its kept copy. While the look for that copy does not answer, nothing of the pass is done: a
+    /// file of the merge put away or written on a guess could not be told apart later.
+    /// </summary>
+    [Fact]
+    public async Task While_the_look_for_the_copy_of_a_merge_s_output_does_not_answer_no_file_is_written_or_put_away()
+    {
+        var (output, _, manifest, other, rows) = AnUnfinishedMerge();
+        await using var engine = await StartAsync();
+
+        StorageEngine.LookFailsForTest.Value = p => p == output + ".migrated";
+        try
+        {
+            var held = await PassAsync(engine);
+            Assert.Equal((0, 0, 4, true, "a merge manifest"), (held.Migrated, held.Settled, held.Waiting, held.PutOff, held.WaitsFor));
+            Assert.Empty(engine.ListSegments());
+            Assert.NotEqual(0, new FileInfo(manifest).Length);
+        }
+        finally { StorageEngine.LookFailsForTest.Value = null; }
+
+        await AllPassesAsync(engine);
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));
+    }
+
+    /// <summary>
+    /// A source can come to be served after a pass has judged the files and before the rewrite has
+    /// the turn of the merges: a peer's copy pushed under its key. The output is then not written
+    /// beside it — the rewrite asks again once it has the turn — and the next pass records the ruling.
+    /// </summary>
+    [Fact]
+    public async Task An_output_is_not_written_beside_a_source_that_came_to_be_served_after_the_pass_judged_it()
+    {
+        var first  = Rows(0, 30);
+        var second = Rows(30, 30);
+
+        // The peer: it holds the newer source too, and has written it again.
+        string peerDir = Path.Combine(_dir, "peer");
+        string sent    = Path.Combine(_dir, "sent.seg");
+        {
+            string theirs = OldFormatSegmentFile.Write(Path.Combine(peerDir, "segments"), 7, node: 9, id: 11, second, replica: true);
+            await using var peer = await StartAsync(dir: peerDir);
+            Assert.Equal(1, (await PassAsync(peer)).Migrated);
+            File.Copy(theirs, sent);
+        }
+
+        // A merge of two replicas, as the release before left it.
+        string waits    = OldFormatSegmentFile.Write(SegDir, 7, 9, 10, first, replica: true);
+        string pushed   = OldFormatSegmentFile.Write(SegDir, 7, 9, 11, second, replica: true);
+        string output   = OldFormatSegmentFile.Write(SegDir, 7, Node, 30, [.. first, .. second]);
+        string manifest = output + ".mergemanifest";
+        File.WriteAllLines(manifest, [Path.GetFileName(waits), Path.GetFileName(pushed)]);
+
+        var log = new Entries();
+        await using var engine = await StartAsync(log);
+
+        // The storage limit is asked about between the judging of the files and the turn: the copy arrives there.
+        bool arrived = false;
+        var pass = await PassAsync(engine, () =>
+        {
+            if (!arrived) Assert.Equal(SegmentImportOutcome.Registered, engine.ImportSegment(sent, pushed));
+            arrived = true;
+            return false;
+        });
+        Assert.True(arrived);
+        Assert.Equal((0, 1), (pass.Migrated, pass.Left));
+        Assert.False(File.Exists(output));
+        Assert.True(File.Exists(output + ".old"));
+        Assert.Single(log.Snapshot(), static e => e.Level == MsLogLevel.Warning && e.Message.Contains("merged from is served already", StringComparison.Ordinal));
+
+        await AllPassesAsync(engine);
+        Assert.Equal(0, new FileInfo(manifest).Length);   // the ruling, where the next start reads it
+        Assert.Equal(new[] { waits, pushed }, engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(first.Concat(second).Select(Stored.Of), Served(engine));   // each once
+        Assert.True(File.Exists(output + ".old"));
+        Assert.Equal(1, engine.OldFormatMigration.LeftFiles);
+    }
+
+    /// <summary>
     /// A merge that takes a replica frees its name, and a different segment can be pushed under it.
     /// Every file a merge read lies inside the times its output's name carries; one that does not is
     /// not a copy of the output's events, and is written itself — put away unwritten, its events
@@ -978,6 +1088,19 @@ public sealed class OldFormatMigrationTests : IDisposable
         Assert.Equal(0, (await PassAsync(engine)).Migrated);   // still passed over
         engine.MigrationRetryAfter = TimeSpan.Zero;
         Assert.Equal((1, 400L), await PassAsync(engine) is var last ? (last.Migrated, last.Events) : default);
+    }
+
+    /// <summary>A volume that cannot say what it has free is not a full one: the file is written.</summary>
+    [Fact]
+    public async Task A_disk_that_cannot_say_what_it_has_free_holds_no_file_back()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        await using var engine = await StartAsync();
+        engine.MigrationFreeFloorBytes = 64L * 1024 * 1024;
+        engine._volumeAvailableBytes   = static _ => -1;
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((1, 20L, 0), (pass.Migrated, pass.Events, pass.Waiting));
     }
 
     /// <summary>

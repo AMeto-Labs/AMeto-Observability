@@ -529,11 +529,11 @@ public sealed partial class StorageEngine
             // served by nothing.
             if (merges.OutputOf.TryGetValue(file.Path, out var output) && Inside(file.Times, SpanOfMergeOutputName(output)))
             {
-                if (OldMergeOutputServed(output, out bool unknown)) return OldFileTurn.Copy;
+                if (OldMergeOutputServed(output, out _)) return OldFileTurn.Copy;
                 // It waits for the output: served, this is a copy of it; ruled out, the manifest names
                 // this file no longer and it is written by itself (RuleOldMergeOutputsOut). For as long
                 // as the manifest names it, a start may still write the output.
-                why = unknown ? "a merge of the release before" : "a merge of the release before, whose output is not written again yet";
+                why = "a merge of the release before, whose output is not written again yet";
                 return OldFileTurn.Later;
             }
         }
@@ -600,11 +600,18 @@ public sealed partial class StorageEngine
     private bool MemoryIsTight()
     {
         if (_migrationMemoryTight is { } asked) return asked();
-        // Only a reading of this process against its own ceiling — a container's limit, or the one
-        // config.yml gives it (ProcessLimits): a host's other tenants are not its to wait for.
         int percent = RamPressureService.GetSystemRamPercent(out bool scopedToThisProcess);
-        return scopedToThisProcess && percent >= _options.RamTargetPercent;
+        return MemoryIsTightAt(percent, scopedToThisProcess, _options.RamTargetPercent);
     }
+
+    /// <summary>
+    /// Whether a reading of memory holds the migration back: only a reading of this process against
+    /// its own ceiling — a container's limit, or the one <c>config.yml</c> gives it
+    /// (<see cref="ProcessLimits"/>) — that is at the target or over it. The memory of a whole host
+    /// is other tenants' too, and not the migration's to wait for.
+    /// </summary>
+    internal static bool MemoryIsTightAt(int percent, bool scopedToThisProcess, int targetPercent) =>
+        scopedToThisProcess && percent >= targetPercent;
 
     /// <summary>How a rewrite of one file ended (<see cref="MigrateOldFormatUnderGateAsync"/>).</summary>
     /// <param name="ThisFileOnly">What it waits for is this file's own, and no reason not to take another.</param>
@@ -1128,7 +1135,10 @@ public sealed partial class StorageEngine
     /// <para>An output whose attempts failed for a reason of the moment (<see cref="OldFormatVerdict.Failing"/>)
     /// is not ruled out: the next start tries it, and the files of its merge wait with it.</para>
     /// </summary>
-    /// <param name="failed">A ruling that was due could not be recorded: nothing of the pass is done.</param>
+    /// <param name="failed">
+    /// A ruling that was due could not be recorded, or whether an output is served could not be
+    /// looked up: nothing of the pass is done.
+    /// </param>
     /// <returns>Whether a manifest was emptied: the merges are to be read again.</returns>
     private bool RuleOldMergeOutputsOut(OldMerges merges, List<OldFile> files, out bool failed)
     {
@@ -1138,8 +1148,15 @@ public sealed partial class StorageEngine
         {
             if (!merges.SourcesOf.TryGetValue(file.Path, out var sources)) continue;
             string output = file.Path[..^OldFormatMark.Length];
-            // Served, or maybe: the files it was merged from are copies of it, or wait for a look that answers.
-            if (OldMergeOutputServed(output, out bool unknown) || unknown) continue;
+            // Served: the files it was merged from are copies of it.
+            if (OldMergeOutputServed(output, out bool unknown)) continue;
+            // A look that did not answer: nothing says whether it is served, and nothing of the pass is
+            // done on a guess — a file of the merge put away now could not be told from a copy later.
+            if (unknown)
+            {
+                failed = true;
+                continue;
+            }
 
             bool never = file.Header is null
                 ? file.NotOne

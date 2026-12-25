@@ -8,6 +8,8 @@ once that file is done; the old file is kept as `*.seg.migrated` for 7 days, for
 cluster is upgraded as a whole. The details and the steps of a rollback:
 [docs/CONFIGURATION.md](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/docs/CONFIGURATION.md), "Log segments (`*.seg`), v7 → v8".
 
+**Already on 1.0.7.162 or later:** the files that upgrade set aside as `*.seg.old` are written again now, the same way.
+
 ## Install
 
 Self-contained binaries — **no runtime to install**. The server listens on
