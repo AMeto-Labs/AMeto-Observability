@@ -3,16 +3,17 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using Ameto.Core;
 
-namespace Ameto.Storage.Columnar;
+namespace Ameto.Columnar;
 
 /// <summary>
-/// A PAGE: up to <see cref="PageBuilder.DefaultMaxRows"/> events stored column by column.
+/// A PAGE: some thousands of rows stored column by column. The rows are its owner's: events, for the
+/// log store.
 ///
-/// <para>The block of a v7 segment keeps each event's properties as the MessagePack map it arrived as,
-/// one after another, and LZ4 over 64 KB sees the same key names and the same few values again and
-/// again without being able to say so. A page pulls the events apart instead: every property that
-/// events share becomes a column of its own, with its values side by side, encoded by their kind
-/// and then compressed with zstd. The key names are written once a page.</para>
+/// <para>Rows kept one after another, each with its properties as the MessagePack map it arrived as,
+/// show a compressor the same key names and the same few values again and again without being able
+/// to say so. A page pulls the rows apart instead: every property that rows share becomes a column
+/// of its own, with its values side by side, encoded by their kind and then compressed with zstd.
+/// The key names are written once a page.</para>
 ///
 /// <para>A page stands alone: its dictionaries, its key names and its shapes are inside it, so it can
 /// be read, checked or copied into another file without anything around it.</para>
@@ -22,7 +23,7 @@ namespace Ameto.Storage.Columnar;
 ///   header (32 bytes, little-endian)
 ///     u32 magic "AMPG"   u8 version   u8 flags (0)   u16 chunk count
 ///     u32 row count      u32 directory length
-///     i64 smallest timestamp   i64 largest timestamp   (UTC ticks)
+///     i64 smallest timestamp   i64 largest timestamp   (in the unit of its owner's rows; UTC ticks for events)
 ///   directory
 ///     per chunk:
 ///       u8 kind   varint column   u8 encoding   varint value count
@@ -40,10 +41,10 @@ namespace Ameto.Storage.Columnar;
 /// <para><b>Properties.</b> The <see cref="ChunkKind.Schema"/> chunk lists the page's key names, its
 /// paths (a key under a parent path, so <c>Order.Total</c> is the key <c>Total</c> under the path of
 /// <c>Order</c>), its columns (a path and a <see cref="PropertyType"/>) and its shapes. A SHAPE is
-/// the order in which one event's map names its columns; events of one message template nearly
+/// the order in which one row's map names its columns; events of one message template nearly
 /// always share one. Each row stores the number of its shape, and each column stores the values of
-/// the rows that have it, in row order. Shape 0 is an event with no property bytes at all, and
-/// shape 1 an event kept whole in <see cref="ChunkKind.RawProperties"/>: one whose map this page
+/// the rows that have it, in row order. Shape 0 is a row with no property bytes at all, and
+/// shape 1 a row kept whole in <see cref="ChunkKind.RawProperties"/>: one whose map this page
 /// could not pull apart (see <see cref="MsgPackCanon"/>) or whose keys would not fit its tables.</para>
 ///
 /// <para>Shape tokens: <c>varint entries</c>, then per entry either <c>column &lt;&lt; 1</c>, or
@@ -61,14 +62,6 @@ internal static class PageFormat
     /// <summary>Where a page's header has its chunk count, a u16.</summary>
     public const int  ChunkCountOffset = 6;
 
-    /// <summary>
-    /// The most chunks a page a writer makes lists: one of each kind, and of
-    /// <see cref="ChunkKind.Property"/> a column at the most each (<see cref="PageBuilder.MaxColumns"/>).
-    /// A count read ahead of the page's checksum is held to this, so that a torn one is not taken
-    /// for a page wider than pages are.
-    /// </summary>
-    public const int  MaxChunks = (int)ChunkKind.Property - 1 + PageBuilder.MaxColumns;
-
     /// <summary>The most rows a page may say it has; a writer cuts far earlier.</summary>
     public const int MaxRows = 1 << 20;
 
@@ -82,6 +75,11 @@ internal static class PageFormat
     public const int PropertyTypeCount = 6;
 }
 
+/// <summary>
+/// What a chunk holds. The numbers are in files: one is never given to anything else. Up to
+/// <see cref="Exceptions"/> they are the columns of an event; from <see cref="Schema"/> on, what the
+/// properties of any page are kept in.
+/// </summary>
 internal enum ChunkKind : byte
 {
     Timestamps        = 1,

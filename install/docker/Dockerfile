@@ -38,6 +38,7 @@ WORKDIR /build
 # Ameto.Server project reference graph.
 COPY Ameto.slnx ./
 COPY src/Ameto.Core/Ameto.Core.csproj             src/Ameto.Core/
+COPY src/Ameto.Columnar/Ameto.Columnar.csproj     src/Ameto.Columnar/
 COPY src/Ameto.Storage/Ameto.Storage.csproj       src/Ameto.Storage/
 COPY src/Ameto.Indexing/Ameto.Indexing.csproj     src/Ameto.Indexing/
 COPY src/Ameto.Query/Ameto.Query.csproj           src/Ameto.Query/

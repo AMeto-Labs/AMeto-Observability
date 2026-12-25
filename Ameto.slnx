@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Ameto.Alerts/Ameto.Alerts.csproj" />
+    <Project Path="src/Ameto.Columnar/Ameto.Columnar.csproj" />
     <Project Path="src/Ameto.Core/Ameto.Core.csproj" />
     <Project Path="src/Ameto.Indexing/Ameto.Indexing.csproj" />
     <Project Path="src/Ameto.Ingestion/Ameto.Ingestion.csproj" />

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using Ameto.Columnar;
 using Ameto.Core;
 
 namespace Ameto.Storage.Columnar;

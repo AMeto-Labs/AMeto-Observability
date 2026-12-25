@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Storage.Columnar;
 using MessagePack;
@@ -351,7 +352,7 @@ public sealed class ColumnarPageTests
     {
         // More distinct keys than a page's key table holds: the events past that are kept whole.
         var events = new List<Ev>();
-        for (int i = 0; i < PageBuilder.MaxKeys + 500; i++)
+        for (int i = 0; i < PropertyColumnsBuilder.MaxKeys + 500; i++)
         {
             int n = i;
             events.Add(Event(i, Pack(w => { w.Map(2); w.Str("key-" + n); w.Int(n); w.Str("Common"); w.Str("v" + n % 4); })));

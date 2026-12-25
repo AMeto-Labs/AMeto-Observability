@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The columnar page: rows kept column by column, compressed, checked by CRC. It knows nothing of
+       what a row is. A store builds its own page on it: the logs in Ameto.Storage/Columnar. -->
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ameto.Core\Ameto.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- A page's insides are nobody's API: the stores that keep pages are named here, and the tests
+         and probes that build pages by hand. -->
+    <InternalsVisibleTo Include="Ameto.Storage" />
+    <InternalsVisibleTo Include="Ameto.Storage.Tests" />
+    <InternalsVisibleTo Include="Ameto.Perf" />
+  </ItemGroup>
+
+</Project>

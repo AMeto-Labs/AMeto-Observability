@@ -527,7 +527,7 @@ public sealed class MergeRunPlannerTests
         Assert.Equal(96 * Mb, StorageEngine.MergeBuildBytes(64 * Mb, shipped));
         Assert.Equal(44 * Mb, StorageEngine.MergeBuildBytes(24 * Mb, shipped));
 
-        var  heavy = Lying(0, 0, 10, pageBytes: 8 << 20, chunks: Ameto.Storage.Columnar.PageFormat.MaxChunks);
+        var  heavy = Lying(0, 0, 10, pageBytes: 8 << 20, chunks: Ameto.Storage.Columnar.PageBuilder.MaxChunks);
         long alone = StorageEngine.MergeAloneBytes(heavy);
         Assert.Equal(StorageEngine.MergeSourceBytes(heavy) + 8 * 7 * Mb, alone);
         Assert.True(alone > 64 * Mb);
